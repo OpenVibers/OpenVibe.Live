@@ -5,7 +5,8 @@
  * signal that something highlight-worthy happened on a live stream. This bridge is the gated path
  * from that detector result into the running AI viewers worker (server/ai/viewers/engine.js):
  *   - live-source eligibility: valid stream/user ids, the stream is live and not ended, public
- *     visibility, channel AI viewers enabled, AI derivation enabled, global kill switch off;
+ *     visibility, channel AI viewers enabled, AI derivation enabled (fail-closed strict channel
+ *     read), global kill switch off;
  *   - timestamp gate: the detector's moment time must be an explicit strict finite number (ms) > 0,
  *     within maxAgeMs of now and not beyond maxFutureMs (150s detector window; 10m stale bound,
  *     60s future skew). Missing/malformed times stay quiet — the poll clock is never a fallback;
@@ -13,9 +14,14 @@
  *     the bridge; no chat, transcript, title, description, scene or handle text is read out;
  *   - budget gate: budget.status(userId) must be active in normal or economy mode. replies_only,
  *     streamer_only, silent, inactive, disabled/no-provider, over daily/global cap, missing or
- *     errored status fail closed (an ambient highlight wake is neither a reply nor streamer-only);
+ *     errored status (including a tally read failure) fail closed (an ambient highlight wake is
+ *     neither a reply nor streamer-only);
  *   - worker gate: a running worker for the stream must exist; the engine rechecks current,
- *     pause and kill state when onHighlightMoment() is called.
+ *     pause/kill, quiet/mode/budget, consent and permission when onHighlightMoment() is called;
+ *   - cross-poll dedupe key: recent emitted moments are remembered per stream in a bounded LRU
+ *     for dedupeWindowMs so a re-bucketed/overlapping peak wakes once; source.fromRated still
+ *     dedupes non-increasing timestamps. Every gate and dedupe check runs before source.fromRated;
+ *     a rejected (`false`) or throwing delivery rolls the source state back and remembers nothing.
  *
  * The bridge makes no provider/AI call and no DB write, logs no raw content, and never throws:
  * every dependency read error or malformed input suppresses the emission so auto-clip is intact.
@@ -28,6 +34,8 @@ const { createHighlightMomentSource } = require('./highlights');
 
 const HIGHLIGHT_MAX_AGE_MS = 10 * 60 * 1000;   // 10 minutes: well beyond the 150s detector window
 const HIGHLIGHT_MAX_FUTURE_MS = 60 * 1000;     // tolerate a minute of clock skew, no more
+const HIGHLIGHT_DEDUPE_WINDOW_MS = 60 * 1000;  // same/re-bucketed peak overlap window (bounded LRU)
+const HIGHLIGHT_WIRE_MAX_STREAMS = 200;
 
 const isOn = (v) => v === true || v === 1 || v === '1' || v === 'true';
 const isOff = (v) => v === false || v === 0 || v === '0' || v === 'false';
@@ -126,6 +134,19 @@ function budgetAllows(st) {
     return true;
 }
 
+/**
+ * Strict AI-derivation consent read through the channel row (which throws on a DB error): no row
+ * or a null flag is the default on, an explicit 0 is off. Callers catch failures and fail closed —
+ * never fall back to isAiDerivationEnabled(), whose error path answers true.
+ */
+async function isDerivationEnabledStrict(userId) {
+    if (userId == null || userId === '') return false;
+    if (typeof db.getChannelByUserId !== 'function') return false;
+    const row = await db.getChannelByUserId(userId);
+    if (!row) return true;
+    return row.ai_derivation_enabled == null || Number(row.ai_derivation_enabled) !== 0;
+}
+
 async function defaultIsKilled() {
     try {
         const v = await db.getSetting('ai_viewers_enabled');
@@ -159,9 +180,7 @@ function createLiveHighlightWire(options = {}) {
     const getConfig = typeof opts.getConfig === 'function' ? opts.getConfig : async (userId) => await db.getChannelAiConfig(userId);
     const isDerivationEnabled = typeof opts.isDerivationEnabled === 'function'
         ? opts.isDerivationEnabled
-        : async (userId) => {
-            try { return await db.isAiDerivationEnabled(userId) === true; } catch { return false; }
-        };
+        : async (userId) => await isDerivationEnabledStrict(userId) === true;
     const isKilled = typeof opts.isKilled === 'function' ? opts.isKilled : defaultIsKilled;
     const budgetStatus = typeof opts.budgetStatus === 'function'
         ? opts.budgetStatus
@@ -172,6 +191,17 @@ function createLiveHighlightWire(options = {}) {
         : async (streamId, moment) => await require('./index').onHighlightMoment(streamId, moment);
     const maxAgeMs = finiteBound(opts.maxAgeMs, HIGHLIGHT_MAX_AGE_MS);
     const maxFutureMs = finiteBound(opts.maxFutureMs, HIGHLIGHT_MAX_FUTURE_MS);
+    const dedupeWindowMs = finiteBound(opts.dedupeWindowMs, HIGHLIGHT_DEDUPE_WINDOW_MS);
+    const recent = new Map();   // String(streamId) → { at, bucket } bounded LRU of emitted moments
+
+    function restoreSource(streamId, prev) {
+        try {
+            if (typeof source.forget === 'function') source.forget(streamId);
+            if (prev && typeof source.fromRated === 'function') {
+                source.fromRated({ id: streamId }, { verdict: 'unlisted', score: prev.salience }, { at: prev.at });
+            }
+        } catch { /* rollback is best effort; the next gate still applies */ }
+    }
 
     /**
      * Gate a kept auto-clip result into the running viewers engine. Returns the emitted moment, or
@@ -188,6 +218,12 @@ function createLiveHighlightWire(options = {}) {
             if (at < nowMs - maxAgeMs || at > nowMs + maxFutureMs) return null;
             const streamId = stream.id;
             const userId = stream.user_id != null ? stream.user_id : stream.userId;
+
+            // Cross-poll dedupe key: non-increasing timestamps and overlapping/re-bucketed peaks
+            // inside the cooldown window stay quiet before any source state or wake is touched.
+            const recentKey = String(streamId);
+            const recentLast = recent.get(recentKey);
+            if (recentLast && (at <= recentLast.at || at - recentLast.at < dedupeWindowMs)) return null;
 
             let cfg;
             try { cfg = await getConfig(userId); } catch { return null; }
@@ -210,12 +246,13 @@ function createLiveHighlightWire(options = {}) {
             try { running = await hasWorker(streamId); } catch { return null; }
             if (!running) return null;
 
+            const prevState = typeof source.snapshot === 'function' ? source.snapshot(streamId) : undefined;
             let accepted;
             try { accepted = source.fromRated(stream, rated, { at }); } catch { return null; }
             if (!accepted || typeof accepted !== 'object') return null;
-            if (accepted.source !== 'highlight' || accepted.kind !== 'salient' || accepted.streamId == null) return null;
-            if (typeof accepted.salience !== 'number' || !Number.isFinite(accepted.salience) || accepted.salience < 0 || accepted.salience > 1) return null;
-            if (typeof accepted.at !== 'number' || !Number.isFinite(accepted.at) || accepted.at !== at) return null;
+            if (accepted.source !== 'highlight' || accepted.kind !== 'salient' || accepted.streamId == null) { restoreSource(streamId, prevState); return null; }
+            if (typeof accepted.salience !== 'number' || !Number.isFinite(accepted.salience) || accepted.salience < 0 || accepted.salience > 1) { restoreSource(streamId, prevState); return null; }
+            if (typeof accepted.at !== 'number' || !Number.isFinite(accepted.at) || accepted.at !== at) { restoreSource(streamId, prevState); return null; }
 
             // Only the fixed highlight event crosses the bridge; never extra detector or stream fields.
             const moment = {
@@ -225,7 +262,13 @@ function createLiveHighlightWire(options = {}) {
                 streamId: accepted.streamId,
                 at: accepted.at,
             };
-            try { await deliver(streamId, moment); } catch { return null; }
+            try {
+                const delivered = await deliver(streamId, moment);
+                if (delivered === false) { restoreSource(streamId, prevState); return null; }
+            } catch { restoreSource(streamId, prevState); return null; }
+            recent.delete(recentKey);
+            recent.set(recentKey, { at, bucket: Math.floor(at / 15000) });
+            while (recent.size > HIGHLIGHT_WIRE_MAX_STREAMS) recent.delete(recent.keys().next().value);
             return moment;
         } catch { return null; }
     }
@@ -240,6 +283,14 @@ module.exports = {
     notifyLiveHighlight: (stream, rated, atMs) => defaultWire.notify(stream, rated, atMs),
     isEligibleLiveStream,
     strictMomentAt,
+    isDerivationEnabledStrict,
+    isOn,
+    isOff,
+    isPublicStream,
+    configEnabled,
+    slotEnabled,
+    budgetAllows,
     HIGHLIGHT_MAX_AGE_MS,
     HIGHLIGHT_MAX_FUTURE_MS,
+    HIGHLIGHT_DEDUPE_WINDOW_MS,
 };

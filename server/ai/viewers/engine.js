@@ -7,6 +7,13 @@
  * structured LLM call that plans several lines, and hands them to the scheduler.
  * Streamer mentions get a guaranteed answer via a fast path when the next pass is far.
  * Nothing runs when nothing changed. Spend degrades gracefully toward the streamer's cap.
+ *
+ * Ambient highlight moments are neither addressed nor replies: quiet hours, replies_only and
+ * streamer_only drop them (they only run in active normal/economy budget, quiet off), they never
+ * trigger addressed fresh-frame Vision, and every tick/post rechecks current broadcast identity,
+ * public/live state, fresh AI derivation consent (fail-closed) and AI viewers config/slot
+ * permission after awaits. Only the exact presented intent snapshot is consumed; intents arriving
+ * during context/provider/director waits stay queued for the next prompt tick.
  */
 'use strict';
 const db = require('../../db/database');
@@ -20,6 +27,7 @@ const poster = require('./poster');
 const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
+const highlightGates = require('./highlights-live');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
@@ -27,6 +35,44 @@ const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient 
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+
+/** Highlight moments are ambient: never addressed, never a reply/streamer-only exception. */
+function isAmbientIntent(intent) {
+    return !!intent && (intent.ambient === true || intent.kind === 'highlight');
+}
+/** Only a real streamer/mention/reply hard intent counts as addressed or as a quiet-hours reply. */
+function isGenuineReplyIntent(intent) {
+    return !!intent && !intent.soft && !isAmbientIntent(intent)
+        && ['streamer', 'mention', 'reply', 'viewer'].includes(intent.kind);
+}
+
+/** Durable broadcast/stream identity compared after every await before a prompt or post. */
+function streamIdentity(stream, fallbackUserId) {
+    if (!stream || typeof stream !== 'object') return null;
+    const id = stream.id != null ? String(stream.id) : '';
+    const uid = stream.user_id != null ? String(stream.user_id) : (fallbackUserId != null ? String(fallbackUserId) : '');
+    const broadcast = stream.broadcast_id != null ? String(stream.broadcast_id) : '';
+    const started = stream.started_at != null ? String(stream.started_at) : '';
+    return `${id}\u0000${uid}\u0000${broadcast}\u0000${started}`;
+}
+
+function streamIsLive(stream) {
+    if (!stream || typeof stream !== 'object') return false;
+    if (!(stream.is_live === true || Number(stream.is_live) === 1)) return false;
+    if (stream.ended_at != null && stream.ended_at !== '') return false;
+    for (const key of ['ended', 'is_ended', 'has_ended', 'offline', 'is_offline']) {
+        const v = stream[key];
+        if (v != null && !highlightGates.isOff(v)) return false;
+    }
+    if (typeof stream.state === 'string' && ['ended', 'offline', 'not_live', 'stopped'].includes(stream.state.toLowerCase())) return false;
+    return true;
+}
+
+function streamIsLivePublic(stream, worker) {
+    if (!streamIsLive(stream)) return false;
+    const candidate = stream.user_id != null || !worker ? stream : { ...stream, user_id: worker.userId };
+    return highlightGates.isEligibleLiveStream(candidate);
+}
 
 class AiViewersEngineV3 {
     constructor() {
@@ -185,6 +231,168 @@ class AiViewersEngineV3 {
             if (w.paused && !(ctrl && ctrl.paused === false)) return false;
             return this._isCurrent(w);
         };
+    }
+    _quietNow(settings) {
+        if (!settings || typeof settings !== 'object') return true;
+        try { return !!settingsMod.isQuietNow(settings); } catch { return true; }
+    }
+    /** Budget status read that fails closed on a throw, a tally failure or a malformed answer. */
+    async _budgetStatusSafe(userId) {
+        try {
+            const st = await budget.status(userId);
+            if (!st || typeof st !== 'object' || Array.isArray(st)) return null;
+            if (typeof st.mode !== 'string' || typeof st.active !== 'boolean') return null;
+            return st;
+        } catch { return null; }
+    }
+    /** Strict AI-derivation consent: a failed channel read fails closed, never "on by default". */
+    async _consentOk(userId) {
+        try { return await highlightGates.isDerivationEnabledStrict(userId) === true; } catch { return false; }
+    }
+    /** Channel AI viewers config + per-slot permission, fresh from the database (fail closed). */
+    async _permissionOk(w, stream) {
+        let cfg = null;
+        try { cfg = await db.getChannelAiConfig(w.userId); } catch { return false; }
+        if (!highlightGates.configEnabled(cfg)) return false;
+        return highlightGates.slotEnabled(cfg, stream || w.stream || {});
+    }
+    _dropAmbient(w) {
+        if (!w || !Array.isArray(w.intents)) return;
+        w.intents = w.intents.filter(i => !isAmbientIntent(i));
+    }
+    _clearTickWork(w) {
+        if (!w) return;
+        w.intents = [];
+        if (w.scheduler && typeof w.scheduler.clear === 'function') { try { w.scheduler.clear(); } catch { /* */ } }
+    }
+    _resetBroadcastState(w, fresh) {
+        if (!w) return;
+        if (fresh) w.stream = fresh;
+        w.lastChatId = 0;
+        w.lastVolatileHash = null;
+        w.stable = null;
+        w.lastSeenMemoryId = null;
+        w.lastHighlightAt = null;
+        try {
+            if (typeof chatReads.invalidate === 'function') chatReads.invalidate(`ch:${w.userId}:`);
+        } catch { /* cache warmup is optional */ }
+    }
+    /**
+     * Recheck the worker's current broadcast identity, live/public stream, pause/kill state,
+     * derivation consent and AI viewers config/slot permission. Every awaited check is fail-closed.
+     */
+    async _checkTick(w, baseline) {
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        let allowed;
+        try { allowed = await this._aiGuard(w)(); } catch { allowed = false; }
+        if (!allowed) return { ok: false, kind: 'guard' };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        let fresh = null;
+        try { fresh = await db.getStreamById(w.streamId); } catch { fresh = null; }
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (!fresh) return { ok: false, kind: 'stream_read' };
+        const freshId = streamIdentity(fresh, w.userId);
+        if (fresh.id != null && String(fresh.id) !== String(w.streamId)) return { ok: false, kind: 'broadcast_changed', fresh };
+        if (!streamIsLivePublic(fresh, w)) return { ok: false, kind: 'stream_not_public', fresh };
+        if (baseline && freshId !== baseline) return { ok: false, kind: 'broadcast_changed', fresh };
+        if (!freshId) return { ok: false, kind: 'stream_read' };
+        if (!await this._consentOk(w.userId)) return { ok: false, kind: 'consent' };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (!await this._permissionOk(w, fresh)) return { ok: false, kind: 'permission' };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        return { ok: true, fresh };
+    }
+    /** Fresh budget/quiet/mode check just before dispatch; an ambient highlight needs active normal/economy, quiet off. */
+    async _dispatchCheck(w, baseline, presented) {
+        let base = await this._checkTick(w, baseline);
+        if (!base.ok) return base;
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        const st = await this._budgetStatusSafe(w.userId);
+        if (!st) return { ok: false, kind: 'budget', fresh: base.fresh };
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (!st.active || st.mode === 'silent') return { ok: false, kind: 'budget', reason: st.reason || st.mode, fresh: base.fresh };
+        base = await this._checkTick(w, baseline);
+        if (!base.ok) return base;
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        const s = w.settings || {};
+        const quiet = this._quietNow(s);
+        const listed = Array.isArray(w.intents) ? w.intents : [];
+        const shown = Array.isArray(presented) ? presented : [];
+        const ambientInTick = shown.some(isAmbientIntent);
+        const ambientWaiting = listed.some(isAmbientIntent);
+        const replyHard = listed.some(isGenuineReplyIntent) || shown.some(isGenuineReplyIntent);
+        if (quiet) {
+            if (ambientInTick || !(s.quiet_allow_replies && replyHard)) {
+                return { ok: false, kind: 'budget', reason: 'quiet hours', fresh: base.fresh };
+            }
+        }
+        if (st.mode !== 'normal' && st.mode !== 'economy') {
+            if (ambientInTick) return { ok: false, kind: 'budget', reason: st.reason || st.mode, fresh: base.fresh };
+            if (st.mode === 'replies_only') {
+                if (quiet && ambientWaiting) return { ok: false, kind: 'budget', reason: 'quiet hours', fresh: base.fresh };
+            } else if (st.mode === 'streamer_only') {
+                const hasStreamer = listed.some(i => !i.soft && i.kind === 'streamer') || shown.some(i => !i.soft && i.kind === 'streamer');
+                if (!hasStreamer) return { ok: false, kind: 'budget', reason: 'budget: streamer replies only', fresh: base.fresh };
+            } else {
+                return { ok: false, kind: 'budget', reason: st.reason || String(st.mode), fresh: base.fresh };
+            }
+        } else if (ambientInTick && !highlightGates.budgetAllows(st)) {
+            return { ok: false, kind: 'budget', reason: st.reason || 'budget', fresh: base.fresh };
+        }
+        if (quiet && ambientInTick) return { ok: false, kind: 'budget', reason: 'quiet hours', fresh: base.fresh };
+        return { ok: true, fresh: base.fresh, st };
+    }
+    async _handleTickAbort(w, res) {
+        if (!res || res.ok || !w) return;
+        if (res.kind === 'stopped') return;
+        if (res.kind === 'guard') { this._dropAmbient(w); return; }
+        if (res.kind === 'broadcast_changed') {
+            const idChanged = res.fresh && res.fresh.id != null && String(res.fresh.id) !== String(w.streamId);
+            const userChanged = res.fresh && res.fresh.user_id != null && w.userId != null && String(res.fresh.user_id) !== String(w.userId);
+            this._resetBroadcastState(w, res.fresh);
+            this._clearTickWork(w);
+            await this._logSkip(w, 'broadcast changed');
+            if (idChanged || userChanged) await this._stopOwn(w, { fold: false });
+            return;
+        }
+        if (res.kind === 'stream_not_public') {
+            if (!streamIsLive(res.fresh)) { await this._stopOwn(w); return; }
+            this._clearTickWork(w);
+            await this._logSkip(w, 'stream not public');
+            return;
+        }
+        if (res.kind === 'consent' || res.kind === 'permission') {
+            this._clearTickWork(w);
+            await this._logSkip(w, res.kind === 'consent' ? 'AI derivation disabled or unreadable' : 'AI viewers permission disabled');
+            return;
+        }
+        this._dropAmbient(w);
+        await this._logSkip(w, 'stream unreadable');
+    }
+    async _handleDispatchAbort(w, res, consumed) {
+        if (!res || res.ok || !w) return;
+        if (res.kind !== 'budget') { await this._handleTickAbort(w, res); return; }
+        // Non-ambient presented hard intents keep their existing retry semantics (highlight is dropped).
+        const restore = (Array.isArray(consumed) ? consumed : []).filter(i => !i.soft && !isAmbientIntent(i));
+        this._dropAmbient(w);
+        if (restore.length) w.intents.unshift(...restore);
+        if (res.fresh && streamIdentity(w.stream, w.userId) !== streamIdentity(res.fresh, w.userId)) {
+            this._resetBroadcastState(w, res.fresh);
+            this._clearTickWork(w);
+            await this._logSkip(w, 'broadcast changed');
+            return;
+        }
+        await this._logSkip(w, res.reason || 'budget check failed');
+    }
+    _removeIntents(w, items) {
+        if (!w || !Array.isArray(w.intents) || !Array.isArray(items) || !items.length) return;
+        const remove = new Set(items);
+        w.intents = w.intents.filter(i => !remove.has(i));
+    }
+    _restorePresented(w, items) {
+        if (!w || !Array.isArray(items)) return;
+        const restore = items.filter(i => !i.soft);
+        if (restore.length) w.intents.unshift(...restore);
     }
 
     // ── Lifecycle ─────────────────────────────────────────────
@@ -550,9 +758,11 @@ class AiViewersEngineV3 {
 
     /**
      * A highlight moment from the live auto-clip bridge (server/ai/viewers/highlights-live.js) wakes the
-     * stream's running worker with a hard intent and an early director pass (~1s). Only the salience number
-     * is used — the intent text is generic and carries no chat/transcript/title/user content. Missing or
-     * stopped workers, a paused worker/channel, the kill switch and stale/duplicate timestamps stay quiet.
+     * stream's running worker with an ambient hard intent and an early director pass (~1s). Only the salience
+     * number is used — the intent text is generic and carries no chat/transcript/title/user content. Missing or
+     * stopped workers, a paused worker/channel, the kill switch, quiet hours, non-normal/economy budget modes
+     * or caps, failed consent/permission reads and stale/duplicate timestamps stay quiet: every gate is
+     * rechecked after its await and again at dispatch in _tick.
      */
     async onHighlightMoment(streamId, moment) {
         try {
@@ -574,6 +784,19 @@ class AiViewersEngineV3 {
             if (!this._isCurrent(w)) return false;
             const ctrl = this.channelControl.get(Number(w.userId));
             if (ctrl && ctrl.paused === true) return false;
+            if (this._quietNow(w.settings)) return false;
+            const baseline = w.stream ? streamIdentity(w.stream, w.userId) : null;
+            let check = await this._checkTick(w, baseline);
+            if (!check.ok) return false;
+            w.stream = check.fresh;
+            const st = await this._budgetStatusSafe(w.userId);
+            if (!st || !highlightGates.budgetAllows(st)) return false;
+            if (this._quietNow(w.settings)) return false;
+            if (!this._isCurrent(w)) return false;
+            check = await this._checkTick(w, baseline || streamIdentity(w.stream, w.userId));
+            if (!check.ok) return false;
+            if (this._quietNow(w.settings)) return false;
+            w.stream = check.fresh;
             w.lastHighlightAt = at;
             this._pushIntent(w, {
                 kind: 'highlight',
@@ -726,73 +949,147 @@ class AiViewersEngineV3 {
     async _tick(w) {
         if (!this._isCurrent(w) || w.ticking) return;
         w.ticking = true;
-        const s = w.settings;
+        const s = w.settings || {};
+        let baseline = streamIdentity(w.stream, w.userId);
+        let presented = null;
+        let presentedSet = null;
         try {
             const killedAtStart = await this._killActive();
             if (!this._isCurrent(w)) return;   // a delayed old tick never stops a replacement worker
             if (killedAtStart) { await this._stopOwn(w, { fold: false }); return; }
-            let freshStream = null;
-            try { freshStream = await db.getStreamById(w.streamId); } catch { /* */ }
+            let check = await this._checkTick(w, baseline);
             if (!this._isCurrent(w)) return;
-            if (freshStream) w.stream = freshStream;
-            if (!w.stream || !w.stream.is_live) { await this._stopOwn(w); return; }
-            const hardIntents = w.intents.filter(i => !i.soft);
-            const st = await budget.status(w.userId);
-            if (!await this._stillOwned(w)) return;
-            w.mode = st.mode;
-            const quiet = settingsMod.isQuietNow(s);
-            if (w.paused || (quiet && !(s.quiet_allow_replies && hardIntents.length)) || st.mode === 'silent' || !st.active) {
-                w.intents = [];
-                this._logSkip(w, w.paused ? 'paused' : quiet ? 'quiet hours' : (st.reason || st.mode));
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
+            if (!baseline) baseline = streamIdentity(w.stream, w.userId);
+            const st = await this._budgetStatusSafe(w.userId);
+            if (!this._isCurrent(w)) return;
+            if (!st) {
+                this._dropAmbient(w);
+                await this._logSkip(w, 'budget check failed');
                 return;
             }
-            if (st.mode === 'streamer_only' && !hardIntents.some(i => i.kind === 'streamer')) { w.intents = []; this._logSkip(w, 'budget: streamer replies only'); return; }
-            if (st.mode === 'replies_only') w.intents = w.intents.filter(i => !i.soft ? true : i.kind === 'viewer');
+            check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
+            w.mode = st.mode;
+            const quiet = this._quietNow(s);
+            const currentHard = (Array.isArray(w.intents) ? w.intents : []).filter(i => !i.soft);
+            const replyHard = currentHard.filter(isGenuineReplyIntent);
+            const hadAmbient = Array.isArray(w.intents) && w.intents.some(isAmbientIntent);
+            const ambientOnly = hadAmbient && w.intents.every(isAmbientIntent);
+            if (w.paused || (quiet && !(s.quiet_allow_replies && replyHard.length)) || st.mode === 'silent' || !st.active) {
+                this._clearTickWork(w);
+                await this._logSkip(w, w.paused ? 'paused' : quiet ? 'quiet hours' : (st.reason || st.mode));
+                return;
+            }
+            if (quiet && hadAmbient) {
+                // quiet_allow_replies permits genuine replies only; ambient highlights never ride on it.
+                this._dropAmbient(w);
+                if (ambientOnly) { await this._logSkip(w, 'quiet hours'); return; }
+            }
+            if (st.mode === 'streamer_only') {
+                if (hadAmbient) this._dropAmbient(w);
+                const hardNow = (Array.isArray(w.intents) ? w.intents : []).filter(i => !i.soft);
+                if (!hardNow.some(i => i.kind === 'streamer')) { this._clearTickWork(w); await this._logSkip(w, 'budget: streamer replies only'); return; }
+            } else if (st.mode === 'replies_only') {
+                if (hadAmbient) this._dropAmbient(w);
+                w.intents = w.intents.filter(i => !isAmbientIntent(i) && (!i.soft || i.kind === 'viewer'));
+                if (ambientOnly) { await this._logSkip(w, 'budget: replies only'); return; }
+            } else if (st.mode !== 'normal' && st.mode !== 'economy') {
+                this._clearTickWork(w);
+                await this._logSkip(w, st.reason || String(st.mode));
+                return;
+            }
+            if (hadAmbient && !highlightGates.budgetAllows(st)) {
+                this._dropAmbient(w);
+                if (ambientOnly) { await this._logSkip(w, st.reason || 'budget'); return; }
+            }
 
-            // Vision: look at the screen through the shared memory pipeline when it is stale.
-            await this._maybeVision(w, hardIntents.length > 0);
+            // Snapshot the exact intents presented to this pass before any context assembly await.
+            presented = (Array.isArray(w.intents) ? w.intents : []).slice(0, 5);
+            presentedSet = new Set(presented);
+            const addressed = presented.some(isGenuineReplyIntent);
+
+            // Vision: look at the screen through the shared memory pipeline when it is stale. An ambient
+            // highlight is never addressed: only a genuine streamer/mention/reply intent can request the
+            // allowFfmpeg fresh capture of the when_addressed/periodic path.
+            await this._maybeVision(w, addressed);
             if (!await this._stillOwned(w)) return;
+            check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
 
             const bots = this.activeBots(w);
-            if (!bots.length) { this._logSkip(w, 'all viewers muted'); return; }
+            if (!bots.length) { await this._logSkip(w, 'all viewers muted'); return; }
             const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
             if (!await this._stillOwned(w)) return;
+            check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
             const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
             const tail = await context.volatileTail({
                 userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
                 botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
-                intents: w.intents.slice(0, 5), mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
+                intents: presented, mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
             });
             if (!await this._stillOwned(w)) return;
+            check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return;
+            if (!check.ok) { await this._handleTickAbort(w, check); return; }
+            w.stream = check.fresh;
             const awaiting = tail.threads.some(t => t.awaiting);
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
-            if (!changed && !w.intents.length && !awaiting && !sceneChanged) { this._logSkip(w, 'nothing new'); return; }
-            if (!tail.delta.newChat && !tail.delta.speechLines && !w.intents.length && !awaiting && !sceneChanged && w.scheduler.pending()) { this._logSkip(w, 'lines still queued'); return; }
+            if (!changed && !presented.length && !awaiting && !sceneChanged) { await this._logSkip(w, 'nothing new'); return; }
+            if (!tail.delta.newChat && !tail.delta.speechLines && !presented.length && !awaiting && !sceneChanged && w.scheduler.pending()) { await this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
-            if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+            if (sceneChanged && !presented.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
             if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
 
-            const consumed = w.intents.splice(0, w.intents.length);
-            if (!await this._stillOwned(w)) return;
-            const provider = await this._providerFor(w);
-            if (!await this._stillOwned(w)) return;
-            const allowed = this._aiGuard(w);
-            if (!await allowed()) return;
-            const res = await director.plan({
-                stableText: stable.text, volatileText, maxLines: linesAllowed,
-                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
-            });
-            if (!await this._stillOwned(w) || !await allowed()) return;
+            const dispatchPre = await this._dispatchCheck(w, baseline, presented);
+            if (!this._isCurrent(w)) return;
+            if (!dispatchPre.ok) { await this._handleDispatchAbort(w, dispatchPre, null); return; }
+            w.stream = dispatchPre.fresh;
+            w.mode = dispatchPre.st.mode;
+            this._removeIntents(w, presented);
+            let provider = null;
+            try { provider = await this._providerFor(w); } catch { this._restorePresented(w, presented); await poster.log(w, { event: 'error', reason: 'provider unavailable' }); return; }
+            const dispatchPost = await this._dispatchCheck(w, baseline, presented);
+            if (!this._isCurrent(w)) return;
+            if (!dispatchPost.ok) { await this._handleDispatchAbort(w, dispatchPost, presented); return; }
+            w.stream = dispatchPost.fresh;
+            w.mode = dispatchPost.st.mode;
+            let guardBlocked = null;
+            const allowed = async () => {
+                const r = await this._dispatchCheck(w, baseline, presented);
+                if (r.ok) { if (r.fresh) w.stream = r.fresh; if (r.st) w.mode = r.st.mode; return true; }
+                if (!guardBlocked) guardBlocked = r;
+                return false;
+            };
+            if (!await allowed()) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
+            let res = null;
+            try {
+                res = await director.plan({
+                    stableText: stable.text, volatileText, maxLines: linesAllowed,
+                    provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
+                });
+            } catch { res = null; }
+            if (!await this._isCurrent(w)) return;
+            if (guardBlocked) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
+            if (!await allowed()) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
-            if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); w.intents.unshift(...consumed.filter(i => !i.soft)); return; }
+            if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); this._restorePresented(w, presented); return; }
             w.stats.cost += res.cost || 0;
-            const accepted = await this._acceptPlan(w, res.plan, bots, consumed);
+            const accepted = await this._acceptPlan(w, res.plan, bots, presented);
             if (!await this._stillOwned(w)) return;
             await poster.log(w, {
                 event: 'tick', reason: res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`),
@@ -805,7 +1102,12 @@ class AiViewersEngineV3 {
             w.ticking = false;
             if (this._isCurrent(w)) {
                 if (await this._killActive()) await this._stopOwn(w, { fold: false });
-                else if (this._isCurrent(w)) this._scheduleTick(w, this._cadenceMs(w));
+                else if (this._isCurrent(w)) {
+                    // Any intent that arrived after the presented snapshot (or while an early return
+                    // skipped assembly) runs on a prompt tick instead of waiting for the cadence.
+                    const newPending = Array.isArray(w.intents) && w.intents.length > 0 && (!presentedSet || w.intents.some(i => !presentedSet.has(i)));
+                    this._scheduleTick(w, newPending ? 1000 : this._cadenceMs(w));
+                }
             }
         }
     }
@@ -874,6 +1176,14 @@ class AiViewersEngineV3 {
                 return;
             }
         } catch { /* settings unreadable: fall through to the cached state */ }
+        if (w.stopped || w.paused) return;
+        // Never post a line planned by an older broadcast or after consent/permission was revoked
+        // while the line sat in the scheduler: recheck before the chat write and drop the queue.
+        try {
+            const r = await this._checkTick(w, streamIdentity(w.stream, w.userId));
+            if (!r.ok) { await this._handleTickAbort(w, r); return; }
+            w.stream = r.fresh;
+        } catch { this._clearTickWork(w); return; }
         if (w.stopped || w.paused) return;
         const bot = line.botRow || w.bots.find(b => b.username === line.bot);
         if (!bot) return;

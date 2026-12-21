@@ -1,7 +1,16 @@
 'use strict';
 // Live highlight bridge + engine wake method + auto-clip wiring (follow-up to Live#1653):
 // a kept auto-clip score reaches a running AI viewers worker only through the live-source,
-// timestamp, privacy and budget gates, with no provider call and no raw content.
+// timestamp, privacy, budget, consent/permission, quiet/mode, current-broadcast and cross-poll
+// dedupe gates, with no provider call and no raw content. Covers review findings 1–4:
+//   1. ambient highlights obey quiet/replies-only/streamer-only, caps/kill/pause, tally failure
+//      and never trigger addressed Vision (rechecked at enqueue and dispatch);
+//   2. current-broadcast chat scoping and fail-closed consent/permission/broadcast revalidation
+//      through every await up to director/post;
+//   3. protected, already-used, stale and re-bucketed auto-clip signals never wake and do not
+//      advance source dedupe state; deliver rejection rolls source state back;
+//   4. only the presented intent snapshot is consumed; highlights arriving during context or
+//      provider waits remain queued and reach the next prompt tick.
 const assert = require('assert');
 const H = require('../server/ai/viewers/highlights');
 const LiveHighlights = require('../server/ai/viewers/highlights-live');
@@ -79,6 +88,186 @@ function assertQuiet(result, calls, source, label) {
     if (source && typeof source.snapshot === 'function') {
         assert.strictEqual(source.snapshot(STREAM_ID), null, `${label}: source state not created`);
     }
+}
+
+function defer() {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+}
+async function waitUntil(fn, label, tries = 400) {
+    for (let i = 0; i < tries; i++) {
+        if (await fn()) return;
+        await new Promise((r) => setImmediate(r));
+    }
+    throw new Error(`timed out waiting for ${label}`);
+}
+
+/** Inert engine tick fixture: stubs every dependency, mutates state during awaits, restores everything. */
+function createTickFixture(options = {}) {
+    const engine = require('../server/ai/viewers/engine');
+    const context = require('../server/ai/context');
+    const director = require('../server/ai/viewers/director');
+    const poster = require('../server/ai/viewers/poster');
+    const settingsMod = require('../server/ai/viewers/settings');
+    const budget = require('../server/ai/viewers/budget');
+    const db = require('../server/db/database');
+    const chatReads = require('../server/chat/chat-reads');
+    const insightClient = require('../server/chat/insight-client');
+    const restores = [];
+    const patch = (obj, key, value) => {
+        const had = Object.prototype.hasOwnProperty.call(obj, key);
+        const prev = obj[key];
+        obj[key] = value;
+        restores.push(() => { if (had) obj[key] = prev; else delete obj[key]; });
+    };
+    const state = {
+        consent: 'on', config: { enabled: true, settings_json: '{}' }, budget: { active: true, mode: 'normal', reason: null },
+        useRealBudget: false, budgetCalls: 0, quiet: false, killed: false, paused: false, streamError: false,
+        tailFactory: null, tailHook: null, stableHook: null, providerHook: null, planHook: null,
+        visionCalls: [], maybeVision: [], planCalls: [], schedules: [], logs: [], posts: [], tailCalls: [], chatRows: [],
+        consentCalls: 0, streamCalls: 0, chatMaxId: 1,
+        ...options.state,
+    };
+    const stream = {
+        id: options.streamId || 9001, user_id: options.userId || 901, is_live: 1, ended_at: null,
+        visibility: 'public', is_public: true, started_at: '2026-12-20 10:00:00',
+        broadcast_id: options.broadcastId != null ? options.broadcastId : (options.streamId || 9001),
+        managed_stream_id: null,
+    };
+    if (options.stream) Object.assign(stream, options.stream);
+    state.stream = stream;
+    const settings = {
+        runtime: { paused: false, muted: [] }, lines_per_tick: 3, vision_policy: 'off',
+        react_to_scene_changes: false, react_to_sounds: false, director_interval_sec: 20, idle_interval_sec: 60,
+        max_words: 18, mention_fast_path_sec: 6, thread_idle_close_sec: 240, max_thread_turns: 6,
+        quiet_from: '', quiet_to: '', quiet_tz: 'UTC', quiet_allow_replies: true,
+        hear_enabled: false, hear_window_sec: 90, max_open_threads: 0, bot_to_bot_ratio: 0.3,
+        tts_enabled: false, powerchat_forward: false,
+        ...(options.workerSettings || {}),
+    };
+    state.settings = settings;
+    const savedWorkers = engine.workers;
+    const savedControl = engine.channelControl;
+    engine.workers = new Map();
+    engine.channelControl = new Map();
+    const origMaybeVision = engine._maybeVision;
+    const origBudgetStatus = budget.status;
+    patch(engine, '_killActive', async () => { if (state.killError) throw new Error('kill read failed'); return !!state.killed; });
+    patch(engine, '_pausedFor', async (w) => { if (state.pauseError) return true; return !!(w && w.paused) || !!state.paused; });
+    patch(engine, '_providerFor', async () => { if (state.providerHook) return await state.providerHook(); return null; });
+    patch(engine, '_scheduleTick', (worker, delayMs) => { state.schedules.push({ streamId: worker.streamId, delayMs }); });
+    patch(engine, '_syncAiViewerCount', async () => {});
+    patch(engine, '_queueAiCount', async () => {});
+    patch(engine, '_fold', async () => {});
+    patch(engine, '_maybeVision', async (worker, addressed) => {
+        state.maybeVision.push(addressed);
+        return await origMaybeVision.call(engine, worker, addressed);
+    });
+    patch(db, 'getStreamById', async (id) => {
+        state.streamCalls++;
+        if (state.streamError) throw new Error('stream read failed');
+        if (typeof state.getStream === 'function') return await state.getStream(id);
+        return state.stream;
+    });
+    patch(db, 'getChannelByUserId', async (uid) => {
+        state.consentCalls++;
+        if (state.consent === 'throw') throw new Error('consent read failed');
+        if (state.consent === false) return { user_id: uid, ai_derivation_enabled: 0 };
+        if (state.consent === true) return { user_id: uid, ai_derivation_enabled: 1 };
+        return null;
+    });
+    patch(db, 'getChannelAiConfig', async (uid) => {
+        if (state.configError) throw new Error('config read failed');
+        if (state.config == null) return null;
+        return { user_id: uid, ...state.config };
+    });
+    patch(db, 'getAiCostTodayForUser', async () => {
+        if (state.tallyError) throw new Error('tally read failed');
+        return state.tally ?? 0;
+    });
+    patch(db, 'getSetting', async () => null);
+    patch(db, 'closeAllAiViewerThreads', async () => {});
+    patch(db, 'closeStaleAiViewerThreads', async () => {});
+    patch(db, 'closeAiViewerThread', async () => {});
+    patch(db, 'getLatestStreamMemory', async () => null);
+    patch(db, 'getOpenAiViewerThreads', async () => []);
+    patch(budget, 'status', async (uid) => {
+        state.budgetCalls++;
+        if (state.useRealBudget) return await origBudgetStatus(uid);
+        if (state.budgetError) throw new Error('budget read failed');
+        if (typeof state.budgetImpl === 'function') return await state.budgetImpl(uid, state.budgetCalls);
+        return state.budget;
+    });
+    patch(settingsMod, 'isQuietNow', (s) => {
+        if (state.quietError) throw new Error('quiet read failed');
+        if (typeof state.quietImpl === 'function') return state.quietImpl(s);
+        return !!state.quiet;
+    });
+    patch(settingsMod, 'getSettings', async () => ({ ...settings, runtime: { paused: !!state.paused, muted: [] } }));
+    patch(context, 'stablePrefix', async (args) => {
+        if (state.stableHook) await state.stableHook(args);
+        return { text: state.stableText || 'stable', at: Date.now() };
+    });
+    patch(context, 'volatileTail', async (args) => {
+        state.tailCalls.push(args);
+        if (state.tailHook) await state.tailHook(args);
+        if (typeof state.tailFactory === 'function') return await state.tailFactory(args);
+        const intents = Array.isArray(args.intents) ? args.intents : [];
+        const intentText = intents.map(i => `- ${i.text}`).join('\n');
+        const text = `${state.tailText || 'volatile'}${intentText ? `\n\nMust handle now:\n${intentText}` : ''}`;
+        const hash = state.tailHash !== undefined ? state.tailHash : `h:${intents.map(i => i.text).join('|')}`;
+        return {
+            text, hash, chatMaxId: state.chatMaxId,
+            delta: { newChat: !!state.newChat, speechLines: 0, memoryId: null, latestSound: null },
+            threads: [], sources: {},
+        };
+    });
+    patch(context, 'seenBlock', async () => ({
+        text: '', ageMs: state.seenAgeMs !== undefined ? state.seenAgeMs : null, memoryId: null, tags: [],
+    }));
+    patch(context, 'wantFreshFrame', async (s, opts) => { state.visionCalls.push({ stream: s, opts }); return true; });
+    patch(director, 'plan', async (args) => {
+        state.planCalls.push(args);
+        if (state.planHook) return await state.planHook(args);
+        return { plan: { skip: true, notes: 'stub', lines: [], threads_close: [] }, usage: { input: 1, cached: 0, output: 1 }, cost: 0, model: 'stub' };
+    });
+    patch(poster, 'log', async (worker, ev) => { state.logs.push(ev); });
+    patch(poster, 'post', async (worker, bot, text, meta) => { state.posts.push({ worker, bot, text, meta }); return 1; });
+    patch(chatReads, 'channelMessagesPeek', () => state.chatRows);
+    patch(insightClient, 'peekGlobal', () => null);
+    function addWorker(extra = {}) {
+        const id = extra.streamId || stream.id;
+        const worker = {
+            streamId: id, userId: extra.userId || stream.user_id, stream: extra.stream || { ...stream },
+            cfg: { enabled: true, use_shared_key: true, settings_json: '{}' },
+            settings: { ...settings }, bots: [{ id: 1, username: 'bot1', persona_json: '{}', avatar_color: '#fff' }],
+            stable: null, lastChatId: 0, lastTickAt: 0, nextTickAt: 0, tickTimer: null, foldTimer: null, foldDisabled: false, ticking: false,
+            lastRealInputAt: 0, lastStreamerReplyAt: 0, lastSkipLogAt: 0, lastVolatileHash: null, intents: [], botLines: new Map(), recentLines: [],
+            lastSeenMemoryId: null, lastPeriodicVisionAt: 0, paused: false, mode: 'normal',
+            stats: { ticks: 0, lines: 0, skips: 0, cost: 0 }, startedAt: Date.now(), stopped: false, generation: 1, lastHighlightAt: null,
+            scheduler: {
+                queue: [], cleared: 0, stopped: false,
+                clear() { this.cleared++; this.queue = []; },
+                stop() { this.stopped = true; this.clear(); },
+                pending() { return this.queue.length; },
+                botShare() { return 0; },
+                linesLastMinute() { return 0; },
+                enqueue(lines) { this.queue.push(...lines); },
+            },
+            ...extra,
+        };
+        worker.stream = extra.stream || { ...stream };
+        engine.workers.set(id, worker);
+        return worker;
+    }
+    function restore() {
+        for (const fn of restores.reverse()) fn();
+        engine.workers = savedWorkers;
+        engine.channelControl = savedControl;
+    }
+    const moment = (id, at, salience = 0.8) => ({ source: 'highlight', kind: 'salient', salience, streamId: id, at });
+    return { engine, context, director, poster, settingsMod, budget, db, state, stream, settings, addWorker, restore, moment };
 }
 
 const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT', 'CANARY_SCENE_OCR', 'CANARY_TITLE', 'CANARY_DESC', '@CANARY_HANDLE', 'CANARY_SOUND'];
@@ -287,7 +476,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         }
 
         // Same timestamp duplicate/rescore and older out-of-order are quiet; newer timestamp emits.
-        const dup = freshWire({ now: () => NOW });
+        const dup = freshWire({ now: () => NOW, dedupeWindowMs: 0 });
         const first = await dup.wire.notify(makeStream(), makeRated({ score: 0.8 }), AT);
         assert.ok(first);
         assert.strictEqual(await dup.wire.notify(makeStream(), makeRated({ score: 0.9 }), AT), null, 'same-time rescore ignored');
@@ -338,14 +527,27 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         // Engine intent text is generic: only salience number, even when extra raw fields are attached.
         const engine = require('../server/ai/viewers/engine');
         const w = { streamId: 501, userId: 601, stopped: false, paused: false, settings: {}, intents: [] };
+        const privacyDb = require('../server/db/database');
+        const privacyBudget = require('../server/ai/viewers/budget');
+        const privacySettings = require('../server/ai/viewers/settings');
         const origWorkers = engine.workers;
         const origPaused = engine._pausedFor;
         const origKill = engine._killActive;
         const origSchedule = engine._scheduleTick;
+        const origPrivGetChannel = privacyDb.getChannelByUserId;
+        const origPrivGetCfg = privacyDb.getChannelAiConfig;
+        const origPrivGetStream = privacyDb.getStreamById;
+        const origPrivBudget = privacyBudget.status;
+        const origPrivQuiet = privacySettings.isQuietNow;
         engine.workers = new Map([[501, w]]);
         engine._pausedFor = async () => false;
         engine._killActive = async () => false;
         engine._scheduleTick = () => {};
+        privacyDb.getChannelByUserId = async () => null;
+        privacyDb.getChannelAiConfig = async (uid) => ({ user_id: uid, enabled: true, settings_json: '{}' });
+        privacyDb.getStreamById = async (id) => makeStream({ id, user_id: 601, is_live: 1, ended_at: null });
+        privacyBudget.status = async () => ({ active: true, mode: 'normal', reason: null });
+        privacySettings.isQuietNow = () => false;
         let intent;
         try {
             const leakedMoment = { ...moment, chat: 'CANARY_CHAT_LINE_123', transcript: 'CANARY_TRANSCRIPT', title: 'CANARY_TITLE', username: 'CANARY_USERNAME', handle: '@CANARY_HANDLE' };
@@ -393,6 +595,11 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             engine._pausedFor = origPaused;
             engine._killActive = origKill;
             engine._scheduleTick = origSchedule;
+            privacyDb.getChannelByUserId = origPrivGetChannel;
+            privacyDb.getChannelAiConfig = origPrivGetCfg;
+            privacyDb.getStreamById = origPrivGetStream;
+            privacyBudget.status = origPrivBudget;
+            privacySettings.isQuietNow = origPrivQuiet;
         }
 
         // Non-public and derivation-disabled streams emit nothing at all (already covered in gate loops).
@@ -433,11 +640,19 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         assert.strictEqual(typeof viewersIndex.onHighlightMoment, 'function', 'index exports onHighlightMoment');
         assert.strictEqual(await viewersIndex.onHighlightMoment(999999, { source: 'highlight', kind: 'salient', salience: 0.8, streamId: 999999, at: AT }), false, 'missing worker rejected');
 
+        const db = require('../server/db/database');
+        const budget = require('../server/ai/viewers/budget');
+        const settingsMod = require('../server/ai/viewers/settings');
         const origWorkers = engine.workers;
         const origKill = engine._killActive;
         const origPaused = engine._pausedFor;
         const origSchedule = engine._scheduleTick;
         const origControl = engine.channelControl;
+        const origGetChannel = db.getChannelByUserId;
+        const origGetCfg = db.getChannelAiConfig;
+        const origGetStream = db.getStreamById;
+        const origBudgetStatus = budget.status;
+        const origQuiet = settingsMod.isQuietNow;
         const scheduled = [];
         let killed = false;
         let persistedPaused = false;
@@ -446,6 +661,11 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         engine._killActive = async () => killed;
         engine._pausedFor = async (worker) => persistedPaused || !!(worker && worker.paused);
         engine._scheduleTick = (worker, delayMs) => scheduled.push({ streamId: worker.streamId, delayMs });
+        db.getChannelByUserId = async () => null;
+        db.getChannelAiConfig = async (uid) => ({ user_id: uid, enabled: true, settings_json: '{}' });
+        db.getStreamById = async (id) => makeStream({ id, user_id: USER_ID, is_live: 1, ended_at: null });
+        budget.status = async () => ({ active: true, mode: 'normal', reason: null });
+        settingsMod.isQuietNow = () => false;
         const makeWorker = (id, extra = {}) => ({ streamId: id, userId: USER_ID, stopped: false, paused: false, settings: {}, intents: [], ...extra });
         const moment = (id, at, salience = 0.8, extra = {}) => ({ source: 'highlight', kind: 'salient', salience, streamId: id, at, ...extra });
         try {
@@ -527,6 +747,11 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             engine._pausedFor = origPaused;
             engine._scheduleTick = origSchedule;
             engine.channelControl = origControl;
+            db.getChannelByUserId = origGetChannel;
+            db.getChannelAiConfig = origGetCfg;
+            db.getStreamById = origGetStream;
+            budget.status = origBudgetStatus;
+            settingsMod.isQuietNow = origQuiet;
         }
     }
     console.log('✓ engine onHighlightMoment wakes only a current unpaused unkilled worker with a generic hard intent and ~1s tick');
@@ -557,6 +782,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
 
         let clipLog = '[]';
         patch(db, 'isAiDerivationEnabled', async () => true);
+        patch(db, 'getChannelByUserId', async () => null);
         patch(db, 'isStreamClipRecordingEnabled', async () => true);
         patch(db, 'getState', async (key) => (key === 'auto_clip_log' ? clipLog : '{}'));
         patch(db, 'setState', async (key, value) => { if (key === 'auto_clip_log') clipLog = value; });
@@ -602,6 +828,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             started_at: new Date(Date.now() - 3600_000).toISOString().replace('T', ' ').slice(0, 19),
             title: 'CANARY_TITLE', description: 'CANARY_DESC', username: 'CANARY_USERNAME',
         });
+        patch(db, 'getStreamById', async (id) => liveStream(id));
         const setBuckets = (peakTsEpoch) => {
             const peak = { count: 40 };
             if (peakTsEpoch !== undefined) peak.tsEpoch = peakTsEpoch;
@@ -706,6 +933,926 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         }
     }
     console.log('✓ auto-clip live detector calls the gated highlight bridge with peak.tsEpoch ms and keeps clipping intact');
+
+    // ── 9. Cross-poll dedupe, deliver rejection rollback, strict default consent (findings 2/3) ──
+    {
+        const db = require('../server/db/database');
+        const origGetChannel = db.getChannelByUserId;
+        try {
+            // Default derivation gate reads the channel row strictly: DB error and explicit 0 stay quiet.
+            let consent = 'throw';
+            db.getChannelByUserId = async () => {
+                if (consent === 'throw') throw new Error('channel read failed');
+                if (consent === 'off') return { ai_derivation_enabled: 0 };
+                return { ai_derivation_enabled: 1 };
+            };
+            const made = makeDeps();
+            delete made.deps.isDerivationEnabled;
+            const strictWire = LiveHighlights.createLiveHighlightWire(made.deps);
+            assert.strictEqual(await strictWire.notify(makeStream({ id: 7701 }), makeRated(), AT), null, 'strict default consent fails closed on a channel read error');
+            consent = 'off';
+            assert.strictEqual(await strictWire.notify(makeStream({ id: 7701 }), makeRated(), AT), null, 'strict default consent fails closed on opt-out');
+            assert.strictEqual(made.calls.deliver.length, 0, 'no delivery on failed consent reads');
+            assert.strictEqual(made.deps.source.snapshot(7701), null, 'failed consent leaves source untouched');
+            consent = 'on';
+            assert.ok(await strictWire.notify(makeStream({ id: 7701 }), makeRated(), AT), 'strict default consent emits once the row is on');
+            assert.strictEqual(made.calls.deliver.length, 1);
+        } finally { db.getChannelByUserId = origGetChannel; }
+
+        // A deliver rejection rolls source state back and remembers no recent wake, so the same moment can retry.
+        {
+            let deliveries = 0;
+            const { wire, calls, deps } = freshWire({
+                deliver: async () => { deliveries++; return deliveries > 1; },
+            });
+            assert.strictEqual(await wire.notify(makeStream({ id: 7702 }), makeRated(), AT), null, 'deliver false suppresses emission');
+            assert.strictEqual(calls.deliver.length, 1);
+            assert.strictEqual(deps.source.snapshot(7702), null, 'deliver rejection advances no source timestamp');
+            const retried = await wire.notify(makeStream({ id: 7702 }), makeRated(), AT);
+            assert.ok(retried, 'same timestamp retries after a rejected delivery');
+            assert.strictEqual(calls.deliver.length, 2);
+            assert.deepStrictEqual(deps.source.snapshot(7702), { at: AT, salience: 0.8 });
+        }
+
+        // Re-bucketed/overlapping peaks inside the configurable window wake once; a newer distinct moment after the window emits.
+        {
+            const at0 = NOW - 120_000;
+            const { wire, calls, deps } = freshWire({ now: () => NOW });
+            const s = makeStream({ id: 7703 });
+            assert.ok(await wire.notify(s, makeRated(), at0), 'first moment emits');
+            assert.strictEqual(await wire.notify(s, makeRated(), at0 + 15_000), null, 're-bucketed peak +15s is quiet');
+            assert.strictEqual(await wire.notify(s, makeRated(), at0 + 30_000), null, 'overlapping peak +30s is quiet');
+            assert.strictEqual(await wire.notify(s, makeRated(), at0 - 15_000), null, 'older alternating bucket is quiet');
+            assert.deepStrictEqual(deps.source.snapshot(7703), { at: at0, salience: 0.8 }, 'suppressed re-buckets advance no source state');
+            assert.strictEqual(calls.deliver.length, 1, 'only the first wake delivered');
+            const later = at0 + LiveHighlights.HIGHLIGHT_DEDUPE_WINDOW_MS;
+            assert.ok(await wire.notify(s, makeRated(), later), 'distinct newer moment at the window edge emits');
+            assert.strictEqual(calls.deliver.length, 2);
+        }
+        {
+            const at0 = NOW - 40_000;
+            const { wire, calls } = freshWire({ now: () => NOW, dedupeWindowMs: 5_000 });
+            const s = makeStream({ id: 7704 });
+            assert.ok(await wire.notify(s, makeRated(), at0));
+            assert.strictEqual(await wire.notify(s, makeRated(), at0 + 4_000), null, 'custom dedupe window suppresses inside');
+            assert.ok(await wire.notify(s, makeRated(), at0 + 5_000), 'custom dedupe window allows at its edge');
+            assert.strictEqual(calls.deliver.length, 2);
+        }
+    }
+    console.log('✓ cross-poll dedupe, deliver rejection rollback and strict default consent fail closed');
+
+    // ── 10. Engine ambient rules: quiet/replies-only/streamer-only, caps/kill/pause, tally failure,
+    //        and addressed-only Vision (finding 1) ──
+    {
+        const freshAt = () => NOW - 20_000;
+        // Normal and economy allow the ambient highlight; it reaches the prompt and never triggers addressed Vision.
+        for (const mode of ['normal', 'economy']) {
+            const fx = createTickFixture({
+                streamId: mode === 'normal' ? 9101 : 9102,
+                workerSettings: { vision_policy: 'when_addressed', lines_per_tick: 3 },
+            });
+            try {
+                const w = fx.addWorker();
+                fx.state.budget = { active: true, mode, reason: null };
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true, `${mode} enqueue allows highlight`);
+                assert.strictEqual(w.intents.length, 1, `${mode} queues highlight`);
+                assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs >= 250 && s.delayMs <= 1500), `${mode} schedules early tick`);
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1, `${mode} highlight reaches director`);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'), `${mode} prompt carries generic highlight`);
+                assert.deepStrictEqual(fx.state.maybeVision, [false], `${mode} highlight is not addressed`);
+                assert.strictEqual(fx.state.visionCalls.length, 0, `${mode} highlight triggers no fresh capture`);
+                assert.strictEqual(w.intents.length, 0, `${mode} presented highlight consumed`);
+                assert.strictEqual(fx.state.posts.length, 0);
+            } finally { fx.restore(); }
+        }
+
+        // Quiet hours with quiet_allow_replies true: highlight rejected at enqueue and dropped at dispatch.
+        {
+            const fx = createTickFixture({
+                streamId: 9103,
+                workerSettings: { quiet_allow_replies: true, vision_policy: 'when_addressed' },
+            });
+            try {
+                const w = fx.addWorker();
+                fx.state.quiet = true;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, 'quiet hours reject highlight enqueue even with quiet_allow_replies');
+                assert.strictEqual(w.intents.length, 0);
+                assert.strictEqual(fx.state.schedules.length, 0);
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 0, 'quiet highlight does not call director');
+                assert.strictEqual(fx.state.maybeVision.length, 0, 'quiet highlight does not reach vision');
+                assert.strictEqual(fx.state.visionCalls.length, 0);
+                assert.strictEqual(w.intents.length, 0, 'quiet drops the highlight intent');
+                assert.ok(fx.state.logs.some((l) => l.reason === 'quiet hours'), 'quiet skip logged');
+                // A genuine streamer reply may still run under quiet_allow_replies, but the highlight is dropped from that pass.
+                fx.state.logs.length = 0;
+                fx.state.planCalls.length = 0;
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'streamer said hi', bots: [], at: Date.now(), msgId: 1 });
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() + 1 });
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1, 'genuine streamer reply still runs in quiet hours');
+                assert.ok(fx.state.planCalls[0].volatileText.includes('streamer said hi'));
+                assert.ok(!fx.state.planCalls[0].volatileText.includes('highlight-worthy'), 'highlight never rides a quiet streamer reply');
+                assert.strictEqual(w.intents.length, 0);
+            } finally { fx.restore(); }
+        }
+
+        // replies_only / streamer_only: no highlight wake, prompt, or Vision.
+        for (const mode of ['replies_only', 'streamer_only']) {
+            const fx = createTickFixture({
+                streamId: mode === 'replies_only' ? 9104 : 9105,
+                workerSettings: { vision_policy: 'when_addressed' },
+            });
+            try {
+                const w = fx.addWorker();
+                fx.state.budget = { active: true, mode, reason: null };
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, `${mode} rejects highlight enqueue`);
+                assert.strictEqual(w.intents.length, 0);
+                assert.strictEqual(fx.state.schedules.length, 0);
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 0, `${mode} highlight does not call director`);
+                assert.strictEqual(fx.state.maybeVision.length, 0, `${mode} highlight does not reach vision`);
+                assert.strictEqual(fx.state.visionCalls.length, 0);
+                assert.strictEqual(w.intents.length, 0, `${mode} drops highlight intent`);
+            } finally { fx.restore(); }
+        }
+
+        // Only a genuine streamer/mention/reply intent triggers addressed Vision; highlight alone never does.
+        {
+            const fx = createTickFixture({
+                streamId: 9106,
+                workerSettings: { vision_policy: 'when_addressed' },
+            });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                await fx.engine._tick(w);
+                assert.deepStrictEqual(fx.state.maybeVision, [false], 'highlight tick is not addressed');
+                assert.strictEqual(fx.state.visionCalls.length, 0, 'highlight alone calls no capture');
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'streamer addressed chat', bots: [], at: Date.now() + 5, msgId: 7 });
+                // streamer_only with both the streamer and a highlight: the streamer proceeds addressed, highlight is dropped.
+                fx.state.budget = { active: true, mode: 'streamer_only', reason: null };
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() + 6 });
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 2, 'streamer_only lets the genuine streamer pass run');
+                assert.ok(fx.state.planCalls[1].volatileText.includes('streamer addressed chat'));
+                assert.ok(!fx.state.planCalls[1].volatileText.includes('highlight-worthy'));
+                assert.deepStrictEqual(fx.state.maybeVision, [false, true], 'only the real streamer is addressed');
+                assert.strictEqual(fx.state.visionCalls.length, 1, 'addressed Vision capture runs for the streamer');
+                assert.strictEqual(fx.state.visionCalls[0].opts.allowFfmpeg, true);
+            } finally { fx.restore(); }
+        }
+
+        // Kill, pause, caps, inactive/silent and malformed budget modes block both enqueue and dispatch.
+        {
+            const cases = [
+                { name: 'kill', state: { killed: true }, expectLog: null },
+                { name: 'pause', state: { paused: true }, expectLog: null },
+                { name: 'over daily cap', state: { budget: { active: true, mode: 'silent', reason: 'over_daily_cap' } }, expectLog: 'over_daily_cap' },
+                { name: 'global viewers cap', state: { budget: { active: false, mode: 'silent', reason: 'global_viewers_cap' } }, expectLog: 'global_viewers_cap' },
+                { name: 'inactive budget', state: { budget: { active: false, mode: 'normal', reason: 'shared_ai_disabled' } }, expectLog: 'shared_ai_disabled' },
+                { name: 'active with over daily cap reason', state: { budget: { active: true, mode: 'normal', reason: 'over_daily_cap' } }, expectLog: 'over_daily_cap' },
+                { name: 'unknown mode', state: { budget: { active: true, mode: 'weird', reason: null } }, expectLog: 'weird' },
+            ];
+            for (let i = 0; i < cases.length; i++) {
+                const c = cases[i];
+                const fx = createTickFixture({
+                    streamId: 9110 + i,
+                    state: c.state,
+                    workerSettings: { vision_policy: 'when_addressed' },
+                });
+                try {
+                    const w = fx.addWorker();
+                    assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, `${c.name} blocks enqueue`);
+                    assert.strictEqual(w.intents.length, 0, `${c.name} enqueue pushes no intent`);
+                    assert.strictEqual(fx.state.schedules.length, 0, `${c.name} enqueue schedules nothing`);
+                    fx.engine._pushIntent(w, { kind: 'highlight', text: 'A highlight-worthy moment was detected (salience 0.800). React to the moment.', bots: [], at: Date.now() });
+                    await fx.engine._tick(w);
+                    assert.strictEqual(fx.state.planCalls.length, 0, `${c.name} dispatch calls no director`);
+                    assert.strictEqual(fx.state.visionCalls.length, 0, `${c.name} dispatch calls no fresh capture`);
+                    assert.strictEqual(fx.state.posts.length, 0, `${c.name} posts nothing`);
+                    if (!c.state.killed) assert.strictEqual(w.intents.length, 0, `${c.name} drops the highlight intent`);
+                    if (c.state.killed) assert.strictEqual(w.stopped, true, 'kill stops the worker');
+                    if (c.expectLog) assert.ok(fx.state.logs.some((l) => String(l.reason || '').includes(c.expectLog)), `${c.name} logs skip reason`);
+                } finally { fx.restore(); }
+            }
+        }
+
+        // Budget tally failure (real budget.status with getAiCostTodayForUser throwing) fails closed at enqueue and dispatch.
+        {
+            const fx = createTickFixture({ streamId: 9120 });
+            try {
+                const w = fx.addWorker();
+                fx.state.config = { enabled: true, settings_json: '{}', use_shared_key: 0, daily_budget_cents: 100, byo_in_ai: 1 };
+                fx.state.useRealBudget = true;
+                fx.state.tallyError = true;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, 'tally failure blocks enqueue');
+                assert.strictEqual(w.intents.length, 0);
+                assert.strictEqual(fx.state.schedules.length, 0);
+                // Queue a highlight while budget reads fine, then make the tally throw before dispatch.
+                fx.state.tallyError = false;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true, 'enqueue succeeds with working tally');
+                fx.state.tallyError = true;
+                let threw = false;
+                try { await fx.engine._tick(w); } catch { threw = true; }
+                assert.strictEqual(threw, false, 'tally failure during tick is caught, never an unhandled tick error');
+                assert.strictEqual(fx.state.planCalls.length, 0, 'tally failure blocks director call');
+                assert.strictEqual(fx.state.visionCalls.length, 0, 'tally failure blocks vision capture');
+                assert.strictEqual(w.intents.length, 0, 'tally failure drops the highlight');
+                assert.ok(fx.state.logs.some((l) => l.reason === 'budget check failed'));
+            } finally { fx.restore(); }
+        }
+
+        // Budget status throwing at dispatch also fails closed.
+        {
+            const fx = createTickFixture({ streamId: 9121 });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                fx.state.budgetError = true;
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 0);
+                assert.strictEqual(w.intents.length, 0);
+                assert.strictEqual(fx.state.visionCalls.length, 0);
+            } finally { fx.restore(); }
+        }
+    }
+    console.log('✓ ambient highlights obey quiet/replies-only/streamer-only, caps/kill/pause, tally failure and never trigger addressed Vision');
+
+    // ── 11. Consent/permission/broadcast revalidation at enqueue and through every await, plus
+    //        current-broadcast chat scoping (finding 2) ──
+    {
+        const freshAt = () => NOW - 20_000;
+        // Consent false/error, config disabled/error, and non-live/private/changed streams reject enqueue.
+        {
+            const cases = [
+                { name: 'consent off', mutate: (fx) => { fx.state.consent = false; } },
+                { name: 'consent read error', mutate: (fx) => { fx.state.consent = 'throw'; } },
+                { name: 'config disabled', mutate: (fx) => { fx.state.config = { enabled: false, settings_json: '{}' }; } },
+                { name: 'config read error', mutate: (fx) => { fx.state.configError = true; } },
+                { name: 'slot disabled', mutate: (fx) => { fx.state.config = { enabled: true, settings_json: JSON.stringify({ slots: { 44: false } }) }; }, stream: { managed_stream_id: 44 } },
+                { name: 'stream private', mutate: (fx) => { fx.state.stream = { ...fx.state.stream, visibility: 'private' }; } },
+                { name: 'stream ended', mutate: (fx) => { fx.state.stream = { ...fx.state.stream, ended_at: '2026-12-20 11:00:00', is_live: 0 }; } },
+                { name: 'stream read error', mutate: (fx) => { fx.state.streamError = true; } },
+                { name: 'broadcast identity changed', mutate: (fx) => { fx.state.stream = { ...fx.state.stream, started_at: '2026-12-20 10:30:00' }; } },
+            ];
+            for (let i = 0; i < cases.length; i++) {
+                const c = cases[i];
+                const fx = createTickFixture({ streamId: 9200 + i, stream: c.stream });
+                try {
+                    const w = fx.addWorker();
+                    c.mutate(fx);
+                    assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), false, `${c.name} blocks enqueue`);
+                    assert.strictEqual(w.intents.length, 0, `${c.name} enqueue adds no intent`);
+                    assert.strictEqual(fx.state.schedules.length, 0, `${c.name} enqueue schedules nothing`);
+                } finally { fx.restore(); }
+            }
+        }
+
+        // Consent revoked while context is pending: abort before director, drop highlight/queue, never post.
+        {
+            const fx = createTickFixture({ streamId: 9210, workerSettings: { vision_policy: 'when_addressed' } });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                const gate = defer();
+                const entered = defer();
+                fx.state.stableHook = async () => { entered.resolve(); await gate.promise; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.state.consent = false;
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'revoked consent during context aborts before director');
+                assert.strictEqual(fx.state.posts.length, 0, 'revoked consent posts nothing');
+                assert.strictEqual(w.intents.length, 0, 'revoked consent drops the highlight');
+                assert.ok(w.scheduler.cleared >= 1, 'revoked consent clears queued work');
+                assert.ok(fx.state.logs.some((l) => /derivation disabled or unreadable/i.test(String(l.reason || ''))));
+            } finally { fx.restore(); }
+        }
+
+        // Consent read error while provider is pending: abort before director, drop presented/new work.
+        {
+            const fx = createTickFixture({ streamId: 9211 });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                const gate = defer();
+                const entered = defer();
+                fx.state.providerHook = async () => { entered.resolve(); await gate.promise; return null; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.state.consent = 'throw';
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'consent read error while provider pending aborts before director');
+                assert.strictEqual(fx.state.posts.length, 0);
+                assert.strictEqual(w.intents.length, 0, 'failed consent drops pending highlight');
+                assert.ok(w.scheduler.cleared >= 1);
+            } finally { fx.restore(); }
+        }
+
+        // Config/slot permission revoked while provider is pending: same fail-closed abort.
+        {
+            const fx = createTickFixture({ streamId: 9212 });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                const gate = defer();
+                const entered = defer();
+                fx.state.providerHook = async () => { entered.resolve(); await gate.promise; return null; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.state.config = { enabled: false, settings_json: '{}' };
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'disabled config mid-tick aborts before director');
+                assert.strictEqual(fx.state.posts.length, 0);
+                assert.strictEqual(w.intents.length, 0);
+                assert.ok(w.scheduler.cleared >= 1);
+                assert.ok(fx.state.logs.some((l) => /permission disabled/i.test(String(l.reason || ''))));
+            } finally { fx.restore(); }
+        }
+
+        // Broadcast identity changed while context is pending: abort, reset chat/context state, never mix old chat.
+        {
+            const fx = createTickFixture({ streamId: 9213 });
+            try {
+                const w = fx.addWorker();
+                w.lastChatId = 77;
+                w.lastVolatileHash = 'old-hash';
+                w.stable = { text: 'old', hash: 'h', at: 1 };
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                const gate = defer();
+                const entered = defer();
+                fx.state.stableHook = async () => { entered.resolve(); await gate.promise; };
+                const oldStream = { ...fx.state.stream };
+                const newStarted = '2026-12-20 10:30:00';
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.state.stream = { ...oldStream, started_at: newStarted };
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'broadcast change mid-tick aborts before director');
+                assert.strictEqual(fx.state.posts.length, 0, 'broadcast change posts nothing');
+                assert.strictEqual(w.intents.length, 0, 'broadcast change drops pending highlight');
+                assert.strictEqual(w.lastChatId, 0, 'broadcast change resets the chat cursor');
+                assert.strictEqual(w.lastVolatileHash, null, 'broadcast change resets volatile cache');
+                assert.strictEqual(w.stable, null, 'broadcast change resets stable cache');
+                assert.ok(fx.state.logs.some((l) => l.reason === 'broadcast changed'));
+                // Next tick uses the fresh broadcast identity and chat cursor 0 (no old cursor/context mixing).
+                const beforeTails = fx.state.tailCalls.length;
+                fx.state.stableHook = null;
+                fx.state.tailHash = 'fresh-hash';
+                await fx.engine._tick(w);
+                assert.ok(fx.state.tailCalls.length > beforeTails, 'next tick assembles fresh context');
+                const lastTail = fx.state.tailCalls[fx.state.tailCalls.length - 1];
+                assert.strictEqual(lastTail.sinceChatId, 0, 'fresh broadcast starts from chat cursor 0');
+                assert.strictEqual(lastTail.stream.started_at, newStarted, 'fresh broadcast stream passed to context');
+            } finally { fx.restore(); }
+        }
+
+        // Channel/stream id switch while awaiting stops the old worker instead of mixing broadcasts.
+        {
+            const fx = createTickFixture({ streamId: 9214 });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                const gate = defer();
+                const entered = defer();
+                fx.state.stableHook = async () => { entered.resolve(); await gate.promise; };
+                const blinking = fx.engine._tick(w);
+                await entered.promise;
+                fx.state.stream = { ...fx.state.stream, id: 9999 };
+                gate.resolve();
+                await blinking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'stream id switch aborts before director');
+                assert.strictEqual(fx.state.posts.length, 0);
+                assert.strictEqual(w.stopped, true, 'stream id switch stops the old worker');
+                assert.strictEqual(fx.engine.workers.has(w.streamId), false, 'old worker removed');
+            } finally { fx.restore(); }
+        }
+
+        // Stream goes private while awaiting context: abort, drop pending work, no vision/director/post.
+        {
+            const fx = createTickFixture({ streamId: 9215, workerSettings: { vision_policy: 'when_addressed' } });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                const gate = defer();
+                const entered = defer();
+                fx.state.stableHook = async () => { entered.resolve(); await gate.promise; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.state.stream = { ...fx.state.stream, visibility: 'private' };
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'private stream aborts before director');
+                assert.strictEqual(fx.state.posts.length, 0, 'private stream posts nothing');
+                assert.strictEqual(w.intents.length, 0, 'private stream drops pending highlight');
+                assert.ok(w.scheduler.cleared >= 1, 'private stream clears queued work');
+                assert.strictEqual(w.stopped, false, 'private live stream keeps its worker idle');
+                assert.ok(fx.state.logs.some((l) => l.reason === 'stream not public'));
+            } finally { fx.restore(); }
+        }
+
+        // Stream ends while provider is pending: abort, stop worker, no director/post.
+        {
+            const fx = createTickFixture({ streamId: 9216 });
+            try {
+                const w = fx.addWorker();
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, freshAt())), true);
+                const gate = defer();
+                const entered = defer();
+                fx.state.providerHook = async () => { entered.resolve(); await gate.promise; return null; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.state.stream = { ...fx.state.stream, ended_at: '2026-12-20 11:00:00', is_live: 0 };
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'ended stream aborts before director');
+                assert.strictEqual(fx.state.posts.length, 0, 'ended stream posts nothing');
+                assert.strictEqual(w.stopped, true, 'ended stream stops the worker');
+                assert.strictEqual(fx.engine.workers.has(w.streamId), false);
+            } finally { fx.restore(); }
+        }
+
+        // Current-broadcast chat selection: mixed channel-cached rows from another broadcast/channel/stream are excluded.
+        {
+            const context = require('../server/ai/context');
+            const chatReads = require('../server/chat/chat-reads');
+            const insightClient = require('../server/chat/insight-client');
+            const db = require('../server/db/database');
+            const origPeek = chatReads.channelMessagesPeek;
+            const origMood = insightClient.peekGlobal;
+            const origMem = db.getLatestStreamMemory;
+            const origThreads = db.getOpenAiViewerThreads;
+            const origSub = db.isActiveSubscriber;
+            const origFollow = db.isFollowing;
+            const rows = [
+                { id: 11, stream_id: 90, channel_user_id: USER_ID, username: 'old', message: 'OLD_BROADCAST_CANARY', source_platform: 'chat' },
+                { id: 12, stream_id: 100, channel_user_id: USER_ID, username: 'part', message: 'SAME_BROADCAST_PART_OK', source_platform: 'chat' },
+                { id: 13, stream_id: 101, channel_user_id: USER_ID, username: 'cur', message: 'CURRENT_CHAT_OK', source_platform: 'chat' },
+                { id: 14, stream_id: 101, channel_user_id: 999, username: 'otherchan', message: 'OTHER_CHANNEL_CANARY', source_platform: 'chat' },
+                { id: 15, stream_id: 888, channel_user_id: USER_ID, username: 'other', message: 'OTHER_STREAM_CANARY', source_platform: 'chat' },
+                { id: 16, stream_id: 100, channel_user_id: 999, username: 'mixchan', message: 'MIXED_CHANNEL_CANARY', source_platform: 'chat' },
+            ];
+            chatReads.channelMessagesPeek = () => rows;
+            insightClient.peekGlobal = () => null;
+            db.getLatestStreamMemory = async () => null;
+            db.getOpenAiViewerThreads = async () => [];
+            db.isActiveSubscriber = async () => false;
+            db.isFollowing = async () => false;
+            try {
+                const stream = { id: 101, user_id: USER_ID, broadcast_id: 100, started_at: new Date().toISOString() };
+                const tail = await context.volatileTail({
+                    userId: USER_ID, stream,
+                    settings: { hear_enabled: false, hear_window_sec: 90, max_open_threads: 0, bot_to_bot_ratio: 0.3 },
+                    sinceChatId: 0, botNames: new Set(), intents: [], mode: 'normal', linesAllowed: 3,
+                });
+                assert.ok(tail.text.includes('CURRENT_CHAT_OK'), 'current broadcast chat is present');
+                assert.ok(tail.text.includes('SAME_BROADCAST_PART_OK'), 'same-broadcast part chat is present');
+                for (const canary of ['OLD_BROADCAST_CANARY', 'OTHER_CHANNEL_CANARY', 'OTHER_STREAM_CANARY', 'MIXED_CHANNEL_CANARY']) {
+                    assert.ok(!tail.text.includes(canary), `foreign chat row excluded: ${canary}`);
+                }
+                assert.deepStrictEqual(tail.chatLines.map((l) => l.id), [12, 13], 'only current broadcast chat lines reach the prompt');
+                assert.strictEqual(tail.chatMaxId, 13, 'chat cursor uses only filtered current-broadcast rows');
+                const delta = await context.chatDelta(USER_ID, 12, { stream });
+                assert.deepStrictEqual(delta.lines.map((l) => l.id), [13], 'chatDelta since cursor filters foreign cached rows');
+                assert.strictEqual(delta.maxId, 13);
+            } finally {
+                chatReads.channelMessagesPeek = origPeek;
+                insightClient.peekGlobal = origMood;
+                db.getLatestStreamMemory = origMem;
+                db.getOpenAiViewerThreads = origThreads;
+                db.isActiveSubscriber = origSub;
+                db.isFollowing = origFollow;
+            }
+        }
+    }
+    console.log('✓ consent/permission/broadcast revalidated through awaits; current-broadcast chat scoped and foreign chat filtered');
+
+    // ── 12. Auto-clip highlight gating: protected/used/stale/re-bucketed signals never wake; valid
+    //        kept moments wake once; consent opt-out/errors fail closed; clip behavior stays intact
+    //        (finding 3) ──
+    {
+        const db = require('../server/db/database');
+        const chatReads = require('../server/chat/chat-reads');
+        const ai = require('../server/ai/ai-analysis');
+        const aiService = require('../server/ai/ai-service');
+        const media = require('../server/media-client');
+        const recorder = require('../server/streaming/recorder');
+        const registry = require('../server/ai/moment-registry');
+        const publication = require('../server/ai/clip-publication');
+        const history = require('../server/streaming/stream-history');
+        const engine = require('../server/ai/viewers/engine');
+        const budget = require('../server/ai/viewers/budget');
+        const autoClip = require('../server/ai/auto-clip-job');
+        const restores = [];
+        const patch = (obj, key, value) => {
+            const had = Object.prototype.hasOwnProperty.call(obj, key);
+            const prev = obj[key];
+            obj[key] = value;
+            restores.push(() => { if (had) obj[key] = prev; else delete obj[key]; });
+        };
+        let clipLog = '[]';
+        let consentMode = 'on';
+        let usedReasonImpl = async () => null;
+        let mayCutImpl = () => true;
+        patch(db, 'getChannelByUserId', async () => {
+            if (consentMode === 'throw') throw new Error('channel read failed');
+            if (consentMode === 'off') return { ai_derivation_enabled: 0 };
+            return { ai_derivation_enabled: 1 };
+        });
+        patch(db, 'isAiDerivationEnabled', async () => true);
+        patch(db, 'isStreamClipRecordingEnabled', async () => true);
+        patch(db, 'getState', async (key) => (key === 'auto_clip_log' ? clipLog : '{}'));
+        patch(db, 'setState', async (key, value) => { if (key === 'auto_clip_log') clipLog = value; });
+        patch(db, 'getStreamMemories', async () => []);
+        patch(db, 'getStreamTranscriptSegments', async () => []);
+        patch(db, 'getTimeline', async () => []);
+        patch(db, 'getChannelAiConfig', async (uid) => ({ user_id: uid, enabled: 1, settings_json: '{}' }));
+        patch(db, 'getSetting', async () => null);
+        patch(ai, 'isEnabled', async () => true);
+        patch(ai, 'bulkWithinBudget', async () => true);
+        patch(aiService, 'structured', async () => ({ clip: true, title: '', desc: 'A person sits at a desk' }));
+        patch(chatReads, 'recentChatText', async () => []);
+        patch(chatReads, 'recentChatters', async () => 10);
+        const createdClips = [];
+        patch(media, 'createClip', async (body) => { createdClips.push(body); return { id: 2000 + createdClips.length }; });
+        patch(recorder, 'getActiveRecording', (streamId) => ({ vodId: 700 + Number(streamId), startedAt: Date.now() - 120_000, type: 'rtmp' }));
+        patch(registry, 'usedReason', async (...args) => await usedReasonImpl(...args));
+        patch(registry, 'record', async () => {});
+        patch(publication, 'mayCut', (vodId) => mayCutImpl(vodId));
+        patch(publication, 'vodVisibility', async () => 'public');
+        if (typeof history.partForVod === 'function') patch(history, 'partForVod', async () => null);
+        patch(budget, 'status', async () => ({ active: true, mode: 'normal', reason: null }));
+        const origWorkers = engine.workers;
+        const origKill = engine._killActive;
+        const origPaused = engine._pausedFor;
+        const origSchedule = engine._scheduleTick;
+        const origControl = engine.channelControl;
+        const scheduled = [];
+        engine.workers = new Map();
+        engine.channelControl = new Map();
+        engine._killActive = async () => false;
+        engine._pausedFor = async (worker) => !!(worker && worker.paused);
+        engine._scheduleTick = (worker, delayMs) => scheduled.push({ streamId: worker.streamId, delayMs });
+        const nowSec = Math.floor(Date.now() / 1000);
+        let buckets = [];
+        patch(chatReads, 'liveChatBuckets', async () => buckets);
+        const liveStream = (id) => ({
+            id, user_id: USER_ID, is_live: 1, ended_at: null,
+            started_at: new Date(Date.now() - 3600_000).toISOString().replace('T', ' ').slice(0, 19),
+            title: 'CANARY_TITLE', description: 'CANARY_DESC', username: 'CANARY_USERNAME',
+        });
+        patch(db, 'getStreamById', async (id) => liveStream(id));
+        const setBuckets = (peakTsEpoch) => {
+            const peak = { count: 40 };
+            if (peakTsEpoch !== undefined) peak.tsEpoch = peakTsEpoch;
+            buckets = [{ count: 1, tsEpoch: nowSec - 45 }, { count: 1, tsEpoch: nowSec - 30 }, peak, { count: 1, tsEpoch: nowSec - 1 }];
+        };
+        const wireOnWorker = (id) => {
+            const worker = { streamId: id, userId: USER_ID, stopped: false, paused: false, settings: {}, intents: [] };
+            engine.workers.set(id, worker);
+            return worker;
+        };
+        const scheduledFor = (id) => scheduled.filter((s) => s.streamId === id).length;
+        try {
+            // Stale detector bucket helper boundaries.
+            assert.strictEqual(autoClip._internals.highlightBucketFresh((nowSec - 150) * 1000, nowSec * 1000), true, 'bucket at detector window edge is fresh');
+            assert.strictEqual(autoClip._internals.highlightBucketFresh((nowSec - 151) * 1000, nowSec * 1000), false, 'bucket older than detector window is stale');
+            assert.strictEqual(autoClip._internals.highlightBucketFresh(null, nowSec * 1000), false, 'missing moment is never fresh');
+
+            // Protected recording: no cut and no wake; the rejected signal does not advance source state,
+            // so unprotecting the same timestamp still wakes once.
+            clipLog = '[]';
+            consentMode = 'on';
+            mayCutImpl = () => false;
+            usedReasonImpl = async () => null;
+            const wProt = wireOnWorker(9301);
+            setBuckets(nowSec - 20);
+            const beforeProt = createdClips.length;
+            await autoClip._internals.checkLiveStream(liveStream(9301));
+            assert.strictEqual(createdClips.length, beforeProt, 'protected recording is not cut');
+            assert.strictEqual(wProt.intents.length, 0, 'protected recording never wakes viewers');
+            assert.strictEqual(scheduledFor(9301), 0, 'protected recording schedules no highlight tick');
+            mayCutImpl = () => true;
+            await autoClip._internals.checkLiveStream(liveStream(9301));
+            assert.strictEqual(createdClips.length, beforeProt + 1, 'unprotected recording cuts normally');
+            assert.strictEqual(wProt.intents.length, 1, 'same timestamp wakes once after the protected rejection');
+            assert.ok(scheduledFor(9301) >= 1, 'valid moment schedules early tick');
+            assert.ok(JSON.parse(clipLog).some((e) => e.clip_id === 2000 + createdClips.length), 'valid clip log unchanged');
+
+            // Already-used registry moment: no cut and no wake; the rejection does not consume the source timestamp.
+            clipLog = '[]';
+            usedReasonImpl = async () => 'already used by a paste';
+            const wUsed = wireOnWorker(9302);
+            setBuckets(nowSec - 20);
+            const beforeUsed = createdClips.length;
+            await autoClip._internals.checkLiveStream(liveStream(9302));
+            assert.strictEqual(createdClips.length, beforeUsed, 'used moment is not cut');
+            assert.strictEqual(wUsed.intents.length, 0, 'used moment never wakes viewers');
+            assert.strictEqual(scheduledFor(9302), 0, 'used moment schedules no highlight tick');
+            usedReasonImpl = async () => null;
+            await autoClip._internals.checkLiveStream(liveStream(9302));
+            assert.strictEqual(createdClips.length, beforeUsed + 1, 'unused moment cuts normally');
+            assert.strictEqual(wUsed.intents.length, 1, 'same timestamp wakes after the used rejection');
+
+            // Stale bucket older than the detector window: clip behavior unchanged, but no viewer wake.
+            clipLog = '[]';
+            usedReasonImpl = async () => null;
+            mayCutImpl = () => true;
+            const wStale = wireOnWorker(9303);
+            setBuckets(nowSec - 200);
+            const beforeStale = createdClips.length;
+            await autoClip._internals.checkLiveStream(liveStream(9303));
+            assert.strictEqual(createdClips.length, beforeStale + 1, 'stale bucket still cuts the clip');
+            assert.strictEqual(wStale.intents.length, 0, 'stale bucket never wakes viewers');
+            assert.strictEqual(scheduledFor(9303), 0, 'stale bucket schedules no highlight tick');
+
+            // Repeated polls, alternating buckets and re-bucketed peaks wake once; a genuinely newer moment after the window wakes.
+            clipLog = '[]';
+            const wDup = wireOnWorker(9304);
+            const firstTs = nowSec - 120;
+            setBuckets(firstTs);
+            await autoClip._internals.checkLiveStream(liveStream(9304));
+            assert.strictEqual(createdClips.length > 0, true, 'valid moment clip cut');
+            assert.strictEqual(wDup.intents.length, 1, 'valid kept moment wakes once');
+            const firstSchedules = scheduledFor(9304);
+            assert.ok(firstSchedules >= 1, 'first wake schedules a tick');
+            for (const ts of [firstTs, firstTs + 15, firstTs + 30, firstTs]) {
+                clipLog = '[]';
+                setBuckets(ts);
+                await autoClip._internals.checkLiveStream(liveStream(9304));
+                assert.strictEqual(wDup.intents.length, 1, `poll/re-bucket ${ts - firstTs}s does not wake again`);
+                assert.strictEqual(scheduledFor(9304), firstSchedules, `poll/re-bucket ${ts - firstTs}s schedules nothing new`);
+            }
+            clipLog = '[]';
+            const newerTs = firstTs + Math.ceil(LiveHighlights.HIGHLIGHT_DEDUPE_WINDOW_MS / 1000) + 10;
+            setBuckets(newerTs);
+            await autoClip._internals.checkLiveStream(liveStream(9304));
+            assert.strictEqual(wDup.intents.length, 2, 'genuinely newer distinct moment after the window wakes again');
+            assert.ok(scheduledFor(9304) > firstSchedules, 'newer wake schedules another tick');
+
+            // AI-derived consent opt-out/read failure prevents both clip cutting and wakes.
+            clipLog = '[]';
+            const wOpt = wireOnWorker(9305);
+            const beforeOpt = createdClips.length;
+            consentMode = 'off';
+            setBuckets(nowSec - 20);
+            await autoClip._internals.checkLiveStream(liveStream(9305));
+            assert.strictEqual(createdClips.length, beforeOpt, 'consent opt-out cuts no clip');
+            assert.strictEqual(wOpt.intents.length, 0, 'consent opt-out wakes no viewer');
+            consentMode = 'throw';
+            await autoClip._internals.checkLiveStream(liveStream(9305));
+            assert.strictEqual(createdClips.length, beforeOpt, 'consent read error fails closed for clips');
+            assert.strictEqual(wOpt.intents.length, 0, 'consent read error fails closed for wakes');
+            consentMode = 'on';
+        } finally {
+            engine.workers = origWorkers;
+            engine._killActive = origKill;
+            engine._pausedFor = origPaused;
+            engine._scheduleTick = origSchedule;
+            engine.channelControl = origControl;
+            for (const restore of restores.reverse()) restore();
+        }
+    }
+    console.log('✓ auto-clip highlight wakes are gated by protected/used/stale/re-bucket checks and fail closed on consent');
+
+    // ── 13. Presented intent snapshot: only the exact presented intents are consumed; a highlight
+    //        arriving during context/provider/director waits stays queued and reaches the next tick
+    //        (finding 4) ──
+    {
+        // A highlight arriving during context assembly is absent from the current prompt, remains queued,
+        // schedules a prompt next tick, and is presented+consumed by the next tick.
+        {
+            const fx = createTickFixture({ streamId: 9401 });
+            try {
+                const w = fx.addWorker();
+                w.lastVolatileHash = 'old';
+                const gate = defer();
+                const entered = defer();
+                fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 10_000)), true, 'highlight arrives during context assembly');
+                assert.strictEqual(w.intents.length, 1);
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 1, 'current tick reaches the director');
+                assert.ok(!fx.state.planCalls[0].volatileText.includes('highlight-worthy'), 'new highlight absent from the current prompt');
+                assert.strictEqual(w.intents.length, 1, 'new highlight remains queued after current tick');
+                assert.strictEqual(w.intents[0].kind, 'highlight');
+                assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs >= 250 && s.delayMs <= 1500), 'queued highlight schedules a prompt next tick');
+                fx.state.tailHook = null;
+                fx.state.planCalls.length = 0;
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1, 'next tick runs the director for the queued highlight');
+                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'), 'next prompt includes the highlight');
+                assert.ok(/salience 0\.800/.test(fx.state.planCalls[0].volatileText));
+                assert.strictEqual(w.intents.length, 0, 'next tick consumes the presented highlight');
+            } finally { fx.restore(); }
+        }
+
+        // A highlight arriving while the stable prefix is pending is also absent now and queued for next tick.
+        {
+            const fx = createTickFixture({ streamId: 9407 });
+            try {
+                const w = fx.addWorker();
+                w.lastVolatileHash = 'old';
+                const gate = defer();
+                const entered = defer();
+                fx.state.stableHook = async () => { entered.resolve(); await gate.promise; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'Late highlight during stable prefix', bots: [], at: Date.now() });
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(!fx.state.planCalls[0].volatileText.includes('Late highlight during stable prefix'), 'stable-wait highlight absent from current prompt');
+                assert.strictEqual(w.intents.length, 1, 'stable-wait highlight remains queued');
+                fx.state.stableHook = null;
+                fx.state.planCalls.length = 0;
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('Late highlight during stable prefix'));
+                assert.strictEqual(w.intents.length, 0);
+            } finally { fx.restore(); }
+        }
+
+        // A highlight arriving while the provider is pending stays queued and reaches the next tick.
+        {
+            const fx = createTickFixture({ streamId: 9402 });
+            try {
+                const w = fx.addWorker();
+                w.lastVolatileHash = 'old';
+                const gate = defer();
+                const entered = defer();
+                fx.state.providerHook = async () => { entered.resolve(); await gate.promise; return null; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 9_000)), true, 'highlight arrives during provider wait');
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(!fx.state.planCalls[0].volatileText.includes('highlight-worthy'), 'provider-wait highlight absent from current prompt');
+                assert.strictEqual(w.intents.length, 1, 'provider-wait highlight remains queued');
+                fx.state.providerHook = null;
+                fx.state.planCalls.length = 0;
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1, 'next tick runs for provider-wait highlight');
+                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'));
+                assert.strictEqual(w.intents.length, 0);
+            } finally { fx.restore(); }
+        }
+
+        // Multiple new intents arriving during assembly are all preserved in order and consumed together next tick.
+        {
+            const fx = createTickFixture({ streamId: 9403 });
+            try {
+                const w = fx.addWorker();
+                w.lastVolatileHash = 'old';
+                const gate = defer();
+                const entered = defer();
+                fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'HIGHLIGHT_A', bots: [], at: Date.now() });
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'STREAMER_B', bots: [], at: Date.now() + 1, msgId: 2 });
+                fx.engine._pushIntent(w, { kind: 'viewer', text: 'VIEWER_C', bots: [], at: Date.now() + 2, soft: true });
+                const expected = w.intents.map((i) => i.text);
+                assert.strictEqual(expected.length, 3, 'three new intents queued during assembly');
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                for (const text of ['HIGHLIGHT_A', 'STREAMER_B', 'VIEWER_C']) {
+                    assert.ok(!fx.state.planCalls[0].volatileText.includes(text), `new intent absent from current prompt: ${text}`);
+                }
+                assert.deepStrictEqual(w.intents.map((i) => i.text), expected, 'all new intents preserved in order');
+                fx.state.tailHook = null;
+                fx.state.planCalls.length = 0;
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                for (const text of expected) assert.ok(fx.state.planCalls[0].volatileText.includes(text), `next prompt includes ${text}`);
+                assert.strictEqual(w.intents.length, 0, 'next tick consumes all presented new intents');
+            } finally { fx.restore(); }
+        }
+
+        // Consume exactly the presented snapshot (first 5); a sixth intent that was not presented is preserved.
+        {
+            const fx = createTickFixture({ streamId: 9404 });
+            try {
+                const w = fx.addWorker();
+                for (let i = 1; i <= 6; i++) {
+                    fx.engine._pushIntent(w, { kind: 'streamer', text: `INTENT_${i}`, bots: [], at: Date.now() + i, msgId: i });
+                }
+                assert.strictEqual(w.intents.length, 6);
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                for (let i = 1; i <= 5; i++) assert.ok(fx.state.planCalls[0].volatileText.includes(`INTENT_${i}`), `presented INTENT_${i} in prompt`);
+                assert.ok(!fx.state.planCalls[0].volatileText.includes('INTENT_6'), 'unpresented sixth intent absent from prompt');
+                assert.deepStrictEqual(w.intents.map((i) => i.text), ['INTENT_6'], 'only presented intents consumed; sixth preserved');
+                assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs <= 1500), 'preserved sixth intent schedules promptly');
+                fx.state.planCalls.length = 0;
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('INTENT_6'));
+                assert.strictEqual(w.intents.length, 0);
+            } finally { fx.restore(); }
+        }
+
+        // "Nothing new" skip with only a new intent arriving during assembly keeps it and schedules the next tick.
+        {
+            const fx = createTickFixture({ streamId: 9405 });
+            try {
+                const w = fx.addWorker();
+                w.lastVolatileHash = 'same';
+                fx.state.tailFactory = async () => ({
+                    text: 'volatile', hash: 'same', chatMaxId: 1,
+                    delta: { newChat: false, speechLines: 0, memoryId: null, latestSound: null }, threads: [], sources: {},
+                });
+                const gate = defer();
+                const entered = defer();
+                fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'NEW_HIGHLIGHT_DURING_ASSEMBLY', bots: [], at: Date.now() });
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 0, 'nothing-new skip does not call the director');
+                assert.strictEqual(w.intents.length, 1, 'new intent is not lost on the nothing-new skip');
+                assert.strictEqual(w.intents[0].text, 'NEW_HIGHLIGHT_DURING_ASSEMBLY');
+                assert.ok(fx.state.logs.some((l) => l.reason === 'nothing new'));
+                assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs >= 250 && s.delayMs <= 1500), 'nothing-new skip schedules a prompt next tick for the new intent');
+                fx.state.tailHook = null;
+                fx.state.tailFactory = async (args) => {
+                    const intents = Array.isArray(args.intents) ? args.intents : [];
+                    const t = intents.map((i) => i.text).join('|');
+                    return {
+                        text: `volatile${t ? `\n\nMust handle now:\n- ${t}` : ''}`, hash: `h:${t}`, chatMaxId: 1,
+                        delta: { newChat: false, speechLines: 0, memoryId: null, latestSound: null }, threads: [], sources: {},
+                    };
+                };
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1, 'next tick runs for the preserved highlight');
+                assert.ok(fx.state.planCalls[0].volatileText.includes('NEW_HIGHLIGHT_DURING_ASSEMBLY'));
+                assert.strictEqual(w.intents.length, 0);
+            } finally { fx.restore(); }
+        }
+
+        // Director null/fails: presented non-soft intents are restored (soft are not) while a new highlight is kept.
+        {
+            const fx = createTickFixture({ streamId: 9406 });
+            try {
+                const w = fx.addWorker();
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'PRESENTED_STREAMER', bots: [], at: Date.now(), msgId: 9 });
+                fx.engine._pushIntent(w, { kind: 'viewer', text: 'PRESENTED_SOFT', bots: [], at: Date.now() + 1, soft: true });
+                const gate = defer();
+                const entered = defer();
+                fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
+                fx.state.planHook = async () => null;
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'NEW_HIGHLIGHT_AFTER_SNAPSHOT', bots: [], at: Date.now() + 2 });
+                gate.resolve();
+                await ticking;
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                const texts = w.intents.map((i) => i.text);
+                assert.ok(texts.includes('PRESENTED_STREAMER'), 'presented non-soft restored after director null');
+                assert.ok(!texts.includes('PRESENTED_SOFT'), 'presented soft still not restored');
+                assert.ok(texts.includes('NEW_HIGHLIGHT_AFTER_SNAPSHOT'), 'new highlight not lost on director null');
+                assert.strictEqual(w.intents.length, 2);
+                assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs <= 1500), 'restored/new intents schedule promptly');
+            } finally { fx.restore(); }
+        }
+
+        // Director throws/fails: the same presented non-soft restore and new-highlight preservation apply.
+        {
+            const fx = createTickFixture({ streamId: 9408 });
+            try {
+                const w = fx.addWorker();
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'PRESENTED_STREAMER_THROW', bots: [], at: Date.now(), msgId: 11 });
+                const gate = defer();
+                const entered = defer();
+                fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
+                fx.state.planHook = async () => { throw new Error('director provider down'); };
+                const ticking = fx.engine._tick(w);
+                await entered.promise;
+                fx.engine._pushIntent(w, { kind: 'highlight', text: 'NEW_HIGHLIGHT_ON_THROW', bots: [], at: Date.now() + 1 });
+                gate.resolve();
+                await assert.doesNotReject(async () => { await ticking; }, 'director failure never escapes the tick unhandled');
+                const texts = w.intents.map((i) => i.text);
+                assert.ok(texts.includes('PRESENTED_STREAMER_THROW'), 'presented non-soft restored after director failure');
+                assert.ok(texts.includes('NEW_HIGHLIGHT_ON_THROW'), 'new highlight not lost on director failure');
+                assert.strictEqual(w.ticking, false, 'ticking guard resets after director failure');
+            } finally { fx.restore(); }
+        }
+    }
+    console.log('✓ presented intent snapshot is consumed exactly; highlights arriving during assembly/provider waits stay queued for the next tick');
 
     console.log('ai-viewers-highlight-live: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

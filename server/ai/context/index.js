@@ -167,11 +167,35 @@ async function seenBlock(stream) {
     return { text: clip(desc, 300), ageMs, memoryId: m.id, tags: Array.isArray(tags) ? tags.slice(0, 6) : [] };
 }
 
-async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Set() } = {}) {
+/**
+ * Only rows belonging to this broadcast/stream may reach the director prompt. Chat's channel page
+ * is channel-wide (and cached), so a message from an earlier or other broadcast can otherwise be
+ * read as current chat. Rows carrying a stream_id must match the current stream or its durable
+ * broadcast id; rows carrying channel_user_id must match the channel. Rows with no stream_id are
+ * legacy/channel-level rows and stay eligible when their channel matches.
+ */
+function chatRowInStream(r, stream) {
+    if (!r || !stream || typeof stream !== 'object') return true;
+    const channelUserId = stream.user_id != null ? stream.user_id : stream.userId;
+    if (r.channel_user_id != null && channelUserId != null && String(r.channel_user_id) !== String(channelUserId)) return false;
+    if (r.stream_id != null && r.stream_id !== '') {
+        const ids = new Set();
+        if (stream.id != null) ids.add(String(stream.id));
+        if (stream.broadcast_id != null) ids.add(String(stream.broadcast_id));
+        if (!ids.has(String(r.stream_id))) return false;
+    }
+    return true;
+}
+
+async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Set(), stream = null } = {}) {
     let rows = [];
     // The last `limit` lines of the channel come from Chat (or Live's own table when Live runs
     // chat); a synchronous peek answers the cached page, else empty, and warms for the next tick.
-    try { rows = (await chatReads.channelMessagesPeek(channelUserId, limit) || []).filter((r) => Number(r.id) > (sinceId || 0)); } catch { rows = []; }
+    try {
+        rows = (await chatReads.channelMessagesPeek(channelUserId, limit) || [])
+            .filter((r) => chatRowInStream(r, stream))
+            .filter((r) => Number(r.id) > (sinceId || 0));
+    } catch { rows = []; }
     const lines = rows.map(r => {
         const isBot = r.source_platform === 'ai' || botNames.has(String(r.username || '').toLowerCase());
         const tag = isBot ? ' (AI viewer)' : (r.source_platform && r.source_platform !== 'ai' ? '' : '');
@@ -241,7 +265,7 @@ function viewerCountOf(stream) {
 async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null }) {
     const heard = await heardBlock(stream, settings);
     const seen = await seenBlock(stream);
-    const chat = await chatDelta(userId, sinceChatId, { botNames });
+    const chat = await chatDelta(userId, sinceChatId, { botNames, stream });
     const mood = moodBlock();
     const threads = await threadsBlock(userId, settings.max_open_threads || 3);
     const people = [];
@@ -293,4 +317,4 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = 
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, chatDelta, chatRowInStream, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };

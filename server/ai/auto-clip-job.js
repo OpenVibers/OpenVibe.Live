@@ -14,6 +14,11 @@
  *
  * Fuses chat velocity + AI scene notes + audio transcript, and degrades gracefully when AI is
  * off (a much stronger chat spike is then required).
+ *
+ * A kept live clip that actually cut also notifies the AI viewers highlight bridge (behind its
+ * source/timestamp/privacy/budget gates), after the protected-recording, already-used registry
+ * and cut-success gates, and skips stale buckets and repeated/re-bucketed peaks across polls so a
+ * rejected signal never advances source dedupe state or wakes a worker.
  */
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
@@ -44,8 +49,18 @@ let _busy = false;
 
 async function _aiOn() { return !!(ai.isEnabled && await ai.isEnabled() && ai.bulkWithinBudget && await ai.bulkWithinBudget()); }
 // A streamer can turn AI Moments off for their channel (channels.ai_derivation_enabled, dashboard
-// Home → AI Moments from my streams): nothing is cut from their streams, live or from VODs.
-async function _derivationOn(userId) { try { return await db.isAiDerivationEnabled(userId); } catch { return true; } }
+// Home → AI Moments from my streams): nothing is cut from their streams, live or from VODs. A
+// failed consent read also fails closed instead of defaulting the channel on.
+async function _derivationOn(userId) {
+    if (userId == null || userId === '') return false;
+    try {
+        if (typeof db.getChannelByUserId === 'function') {
+            const row = await db.getChannelByUserId(userId);
+            return !row || row.ai_derivation_enabled == null || Number(row.ai_derivation_enabled) !== 0;
+        }
+        return await db.isAiDerivationEnabled(userId) === true;
+    } catch { return false; }
+}
 function _clean(t, n) { return String(t || '').replace(/\s+/g, ' ').trim().slice(0, n || 300); }
 
 // ── Auto-clip log (replaces the old clips-table queries) ────
@@ -116,6 +131,33 @@ function _highlightMomentAt(peak) {
     return Number.isFinite(ms) && ms > 0 ? ms : null;
 }
 
+/** A detector bucket older than the detector's own WINDOW_SEC is stale and never wakes viewers. */
+function _highlightBucketFresh(atMs, nowMs = Date.now()) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return false;
+    const ageSec = Math.floor(nowMs / 1000) - Math.floor(atMs / 1000);
+    return ageSec <= WINDOW_SEC;
+}
+
+// Bounded cross-poll memory of the last emitted highlight moment per stream: a re-bucketed peak
+// (same spike shifting to the next 15s bucket / overlapping detector window) wakes once; a stale
+// older bucket and repeated polls stay quiet; a genuinely newer moment after the window emits.
+const HIGHLIGHT_WAKE_MAX_STREAMS = 200;
+const _recentHighlightWakes = new Map();   // String(streamId) → { at }
+function _highlightWakeSuppressed(streamId, atMs) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return false;
+    const last = _recentHighlightWakes.get(String(streamId));
+    if (!last) return false;
+    if (atMs <= last.at) return true;
+    return (atMs - last.at) < highlightLive.HIGHLIGHT_DEDUPE_WINDOW_MS;
+}
+function _rememberHighlightWake(streamId, atMs) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return;
+    const key = String(streamId);
+    _recentHighlightWakes.delete(key);
+    _recentHighlightWakes.set(key, { at: atMs });
+    while (_recentHighlightWakes.size > HIGHLIGHT_WAKE_MAX_STREAMS) _recentHighlightWakes.delete(_recentHighlightWakes.keys().next().value);
+}
+
 /** What was said around a stream second: the registry uses it so a static camera alone is not a repeat. */
 function _speechNear(transcript, sec, windowSec = 45) {
     try {
@@ -177,12 +219,6 @@ async function _checkLiveStream(stream) {
         const chatters = await chatReads.recentChatters(streamId, BUCKET_SEC * 2).catch(() => null);
         const rated = clipScore.score({ spike: { peak: peak.count, avg }, chatters, sounds: verdict.notable || verdict.sounds, speechWords: near ? near.split(/\s+/).length : 0, ai: { clip: verdict.clip } });
         if (rated.verdict === 'skip') { console.log(`[AutoClip] stream ${streamId}: skipped a weak moment (score ${rated.score}${rated.reasons.length ? `: ${rated.reasons.join('; ')}` : ''})`); return; }
-        // A kept score is also a highlight moment for the running AI viewers, behind the live-source,
-        // timestamp, privacy and budget gates (server/ai/viewers/highlights-live.js). Uses the detector's
-        // spike bucket time; missing/malformed timestamps pass null and stay quiet. Never breaks a clip.
-        try {
-            await highlightLive.notifyLiveHighlight(stream, rated, _highlightMomentAt(peak));
-        } catch { /* highlight moments never break auto-clip */ }
         const why = await registry.usedReason({ vod_id: rec.vodId, stream_id: streamId, offset: momentOffset, desc: verdict.desc, title, speech });
         if (why) { console.log(`[AutoClip] stream ${streamId}: ${why}`); return; }
         // Start and end on sentences (server/ai/clip-trim.js): rows are in stream time, the cut in recording time.
@@ -204,6 +240,20 @@ async function _checkLiveStream(stream) {
             // the log for the caps, but it is theirs, not the AI's (syncAutoClipFlags skips it).
             await _logClip({ stream_id: streamId, vod_id: rec.vodId, start_time: clipStart, title, clip_id: clip.id, dedup: !!clip.deduplicated || undefined, desc: verdict.desc || '', speech, sig: _sceneSig(verdict.desc || title), score: rated.score, visibility: rated.verdict === 'public' ? 'public' : 'unlisted', bucket: rated.bucket, peak: peak.count, chatters: chatters == null ? undefined : chatters });
             console.log(`[AutoClip] LIVE clip for stream ${streamId} @${Math.round(momentOffset)}s ("${title}") — spike ${peak.count} msgs, score ${rated.score}, verdict ${rated.verdict}${cut.snapped ? ', on sentences' : ''}`);
+            // A kept score that actually cut a fresh clip is also an ambient highlight moment for the
+            // running AI viewers, behind the live-source, timestamp, privacy, budget, stale and
+            // cross-poll dedupe gates (server/ai/viewers/highlights-live.js). Missing/malformed
+            // timestamps pass null and stay quiet; stale/re-bucketed protected/used/failed signals
+            // never touch source state. Never breaks the clip.
+            const highlightAt = _highlightMomentAt(peak);
+            const staleBucket = highlightAt != null && !_highlightBucketFresh(highlightAt);
+            const repeatedWake = highlightAt != null && _highlightWakeSuppressed(streamId, highlightAt);
+            if (!clip.deduplicated && !staleBucket && !repeatedWake) {
+                try {
+                    const emitted = await highlightLive.notifyLiveHighlight(stream, rated, highlightAt);
+                    if (emitted && highlightAt != null) _rememberHighlightWake(streamId, highlightAt);
+                } catch { /* highlight moments never break auto-clip */ }
+            }
         }
     } catch (e) {
         console.warn(`[AutoClip] live check failed for stream ${streamId}:`, e.message);
@@ -546,7 +596,7 @@ function stop() {
     require('./clip-evaluation').stop();
 }
 
-module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, highlightMomentAt: _highlightMomentAt, VOD_POLICY } };
+module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, highlightMomentAt: _highlightMomentAt, highlightBucketFresh: _highlightBucketFresh, VOD_POLICY } };
 
 // CLI: force a historical backfill batch, e.g. `node server/ai/auto-clip-job.js --backfill --limit=4`
 if (require.main === module) {
