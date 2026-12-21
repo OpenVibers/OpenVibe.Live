@@ -29,20 +29,66 @@ const MOMENT_KINDS = Object.freeze({
 });
 const THRESHOLD = 45;
 const MAX_STREAMS = 500;
+const MAX_OCR_ENTRIES = 8;
+const MAX_OCR_ENTRY_CHARS = 240;
+const MAX_OCR_CHARS = 480;
+const MAX_TAGS = 8;
+const MAX_TAG_CHARS = 60;
 
 const clip = (value, n) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, n);
+/** Clip a single field before normalizing it, so a giant entry cannot make one event expensive. */
+const boundedField = (value, n) => {
+    if (value == null) return '';
+    let s;
+    try { s = String(value); } catch { return ''; }
+    if (s.length > n * 8) s = s.slice(0, n * 8);
+    return clip(s, n);
+};
 const num = (value) => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const clampScore = (value) => Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
 const sourceOf = (event) => {
     const raw = String(event && (event.source || (event.type === 'transcript' ? 'speech' : event.type)) || '').toLowerCase();
     return raw === 'transcript' ? 'speech' : raw;
 };
-const textOf = (event) => clip(event && (event.text != null ? event.text : event.message != null ? event.message : ''), 500);
+const textOf = (event) => boundedField(event && (event.text != null ? event.text : event.message != null ? event.message : ''), 500);
 const allowedKind = (source, kind) => !!(MOMENT_KINDS[source] && kind && MOMENT_KINDS[source].includes(kind));
+
+/** Bounded OCR text: inspect at most MAX_OCR_ENTRIES entries and keep at most MAX_OCR_CHARS in total. */
+function boundedOcr(value) {
+    if (Array.isArray(value)) {
+        const out = [];
+        let total = 0;
+        const limit = Math.min(value.length, MAX_OCR_ENTRIES);
+        for (let i = 0; i < limit && total < MAX_OCR_CHARS; i++) {
+            const sep = out.length ? 1 : 0;
+            const room = Math.min(MAX_OCR_ENTRY_CHARS, MAX_OCR_CHARS - total - sep);
+            if (room <= 0) break;
+            const piece = boundedField(value[i], room);
+            if (!piece) continue;
+            if (out.length) total += 1;
+            out.push(piece);
+            total += piece.length;
+        }
+        return out.join(' ');
+    }
+    return boundedField(value, MAX_OCR_CHARS);
+}
+
+/** Bounded tags: at most MAX_TAGS entries, each at most MAX_TAG_CHARS. */
+function boundedTags(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    const limit = Math.min(value.length, MAX_TAGS);
+    for (let i = 0; i < limit; i++) {
+        const tag = boundedField(value[i], MAX_TAG_CHARS);
+        if (tag) out.push(tag);
+    }
+    return out;
+}
 
 /** Classify a speech line as a notable kind, or null for ordinary talk (it does not wake the director). */
 function speechKind(text, { topic = null, tags = [] } = {}) {
-    const t = clip(text, 500);
+    const t = boundedField(text, 500);
     if (!t) return null;
     if (/\?\s*$/.test(t) || /^(?:who|what|when|where|why|how|which|whose|did|do|does|is|are|was|were|can|could|will|would|should|have|has|had|may|might|isn't|aren't|don't|doesn't|won't|can't)\b/i.test(t)) return 'question';
     if (/\b(?:lol|lmao|rofl|haha+|hehe|joke|joking|kidding|pun|funny)\b/i.test(t)) return 'joke';
@@ -50,7 +96,7 @@ function speechKind(text, { topic = null, tags = [] } = {}) {
     if (/\b(?:yesterday|last (?:night|week|time|month)|one time|remember when|back in|when i was|used to|earlier today|so i)\b/i.test(t)
         || t.split(/\s+/).length >= 20) return 'story';
     // A named topic (a tag or an explicit topic from transcript metadata) is worth a look even without a cue word.
-    if (topic || (Array.isArray(tags) && tags.some((x) => clip(x, 60)))) return 'story';
+    if (topic || boundedTags(tags).length) return 'story';
     return null;
 }
 
@@ -80,11 +126,11 @@ function classifyEvent(event) {
         return { source, kind, score: clampScore(35 + 30 * c), detail: { label, confidence: c } };
     }
     if (source === 'vision') {
-        const ocrText = Array.isArray(event.ocr) ? event.ocr.map((x) => clip(x, 240)).filter(Boolean).join(' ') : clip(event.ocr, 480);
+        const ocrText = boundedOcr(event.ocr);
         const kind = explicit && allowedKind('vision', explicit) ? explicit : (ocrText ? 'ocr' : 'scene_change');
         if ((kind === 'scene_change' || kind === 'ocr') && event.visualChange === false) return null;
         if (kind === 'ocr' && !ocrText && !text) return null;
-        if (kind === 'scene_change' && !text && !(Array.isArray(event.tags) && event.tags.length)) return null;
+        if (kind === 'scene_change' && !text && !boundedTags(event.tags).length) return null;
         let score = kind === 'ocr' ? 52 : 46;
         if (kind === 'scene_change' && event.visualChange === true) score += 4;
         if (kind === 'ocr' && /\d|[A-Z]{3,}/.test(ocrText || text)) score += 3;
@@ -103,11 +149,23 @@ function classifyEvent(event) {
     }
     if (source === 'highlight') {
         const kind = explicit && allowedKind('highlight', explicit) ? explicit : 'salient';
-        let salience = num(event.salience);
-        if (salience != null && salience > 1) salience = salience / 100;
-        if (salience == null) salience = num(event.confidence);
-        if (salience == null) salience = num(event.score) != null && event.score <= 100 ? event.score / 100 : null;
-        const s = Math.max(0, Math.min(1, salience == null ? 0.5 : salience));
+        // Known scales only: salience is the documented 0–100 score, confidence is 0–1, score is 0–100.
+        // A missing field is no evidence (never a default that wakes the director); an invalid present field is skipped.
+        let s = null;
+        if (event.salience != null) {
+            const v = num(event.salience);
+            if (v == null || v < 0 || v > 100) return null;
+            s = v / 100;
+        } else if (event.confidence != null) {
+            const v = num(event.confidence);
+            if (v == null || v < 0 || v > 1) return null;
+            s = v;
+        } else if (event.score != null) {
+            const v = num(event.score);
+            if (v == null || v < 0 || v > 100) return null;
+            s = v / 100;
+        }
+        if (s == null) return null;
         return { source, kind, score: clampScore(40 + 30 * s), detail: { salience: s } };
     }
     if (source === 'milestone') {
@@ -122,18 +180,25 @@ function classifyEvent(event) {
     return null;
 }
 
-const visionKey = (event) => {
-    const ocr = Array.isArray(event.ocr) ? event.ocr.map((x) => clip(x, 240)).join(' ') : clip(event.ocr, 480);
-    return `${ocr ? 'ocr' : 'scene'}:${clip(event.kind || '', 24)}:${clip(event.text, 240).toLowerCase()}:${ocr.toLowerCase()}:${(Array.isArray(event.tags) ? event.tags : []).map((x) => clip(x, 60).toLowerCase()).join(',')}`;
+/** Vision content keys: OCR changes are tracked separately from caption (scene) changes, using bounded normalized fields. */
+const visionKey = (event, kind) => {
+    const ocr = boundedOcr(event.ocr).toLowerCase();
+    const caption = boundedField(textOf(event), 240).toLowerCase();
+    if (kind === 'ocr' && ocr) return `ocr:${ocr}`;
+    const tags = boundedTags(event.tags).map((x) => x.toLowerCase()).join(',');
+    return `${kind}:${caption}:${tags}${ocr ? `:ocr:${ocr}` : ''}`;
 };
 
 class MomentGate {
     constructor({ threshold = THRESHOLD, now = Date.now, maxStreams = MAX_STREAMS } = {}) {
-        this.threshold = Math.max(0, Math.min(100, Number(threshold) || 0));
+        const thresholdNum = Number(threshold);
+        this.threshold = Number.isFinite(thresholdNum) ? Math.max(0, Math.min(100, thresholdNum)) : THRESHOLD;
         this.now = typeof now === 'function' ? now : Date.now;
-        this.maxStreams = Math.max(1, Number(maxStreams) || MAX_STREAMS);
+        const rawMax = Number(maxStreams);
+        const limit = Number.isFinite(rawMax) ? Math.floor(rawMax) : MAX_STREAMS;
+        this.maxStreams = Math.max(1, Math.min(MAX_STREAMS, limit));
         this.seq = 0;
-        this.streams = new Map();   // streamId → { visionKey }
+        this.streams = new Map();   // streamId → { visionKey, visionAt }
     }
 
     /** One event from any source; → a scored moment or null. Quiet streams produce null. */
@@ -142,28 +207,35 @@ class MomentGate {
             const key = streamId == null ? '' : String(streamId);
             if (!key) return null;
             const cls = classifyEvent(event);
-            if (!cls || cls.score < this.threshold) {
-                if (cls && cls.source === 'vision') {
-                    // A below-threshold vision event still counts as seen so the same description is not re-scored later.
-                    const state = this.streams.get(key) || {};
-                    state.visionKey = visionKey(event);
-                    this.streams.set(key, state);
-                    this._trim();
-                }
-                return null;
-            }
+            if (!cls) return null;
+            const ts = num(at) != null ? at : num(event.at) != null ? event.at
+                : num(event.at_ms) != null ? event.at_ms : num(event.timestamp) != null ? event.timestamp
+                : num(event.capturedAt) != null ? event.capturedAt : num(event.captured_at) != null ? event.captured_at : this.now();
             if (cls.source === 'vision') {
                 const state = this.streams.get(key) || {};
-                const vk = visionKey(event);
+                const prevAt = num(state.visionAt);
+                // Capture order, not completion order: a delayed older frame must not rewind or replace the baseline,
+                // even when its observation is below the threshold.
+                if (prevAt != null && num(ts) != null && ts < prevAt) return null;
+                const vk = visionKey(event, cls.kind);
+                if (cls.score < this.threshold) {
+                    // A below-threshold vision event still counts as seen so the same description is not re-scored later.
+                    state.visionKey = vk;
+                    if (num(ts) != null) state.visionAt = ts;
+                    this.streams.set(key, state);
+                    this._trim();
+                    return null;
+                }
                 // Vision reacts to changes, not repeated polls: an unchanged description is not a new moment unless the
                 // producer explicitly marked this frame as a change (visualChange: true).
                 if (event.visualChange !== true && state.visionKey === vk) return null;
                 state.visionKey = vk;
+                if (num(ts) != null) state.visionAt = ts;
                 this.streams.set(key, state);
                 this._trim();
+            } else if (cls.score < this.threshold) {
+                return null;
             }
-            const ts = num(at) != null ? at : num(event.at) != null ? event.at
-                : num(event.at_ms) != null ? event.at_ms : num(event.timestamp) != null ? event.timestamp : this.now();
             const text = textOf(event);
             const id = event.id != null && String(event.id).trim() ? clip(event.id, 80) : `mom_${++this.seq}`;
             const score = clampScore(cls.score);
@@ -174,7 +246,8 @@ class MomentGate {
             if (cls.detail && cls.detail.label) moment.label = cls.detail.label;
             if (cls.detail && cls.detail.confidence != null) moment.confidence = cls.detail.confidence;
             if (cls.detail && cls.detail.ocr) moment.ocr = cls.detail.ocr.slice(0, 240);
-            if (Array.isArray(event.tags) && event.tags.length) moment.tags = event.tags.slice(0, 8).map((x) => clip(x, 60)).filter(Boolean);
+            const tags = boundedTags(event.tags);
+            if (tags.length) moment.tags = tags;
             if (cls.source === 'vision') moment.visualChange = event.visualChange === true;
             return moment;
         } catch { return null; }

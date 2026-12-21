@@ -51,6 +51,14 @@ check('classifyEvent scores each source and rejects bots, empty audio, low confi
     assert.strictEqual(classifyEvent({ source: 'highlight', confidence: 0.8 }).kind, 'salient');
     assert.strictEqual(classifyEvent({ source: 'highlight', salience: 0 })
         .score >= 45, false, 'a zero-salience highlight stays under the threshold');
+    const salienceOne = classifyEvent({ source: 'highlight', kind: 'salient', salience: 1 });
+    const salienceTwo = classifyEvent({ source: 'highlight', kind: 'salient', salience: 2 });
+    assert.deepStrictEqual([salienceOne.score, salienceTwo.score], [40, 41], 'documented 0–100 salience is one monotonic scale');
+    assert.strictEqual(classifyEvent({ source: 'highlight', kind: 'salient', salience: 100 }).score, 70);
+    assert.strictEqual(classifyEvent({ source: 'highlight' }), null, 'missing highlight evidence is skipped, not defaulted');
+    assert.strictEqual(classifyEvent({ source: 'highlight', salience: NaN }), null);
+    assert.strictEqual(classifyEvent({ source: 'highlight', salience: 101 }), null);
+    assert.strictEqual(classifyEvent({ source: 'highlight', confidence: 1.5 }), null);
     assert.strictEqual(classifyEvent({ source: 'milestone', text: 'went live' }).kind, 'milestone');
     assert.strictEqual(classifyEvent({ source: 'manual', kind: 'nudge', text: 'preview' }).kind, 'nudge');
     assert.strictEqual(classifyEvent({ source: 'nope', text: 'x' }), null);
@@ -112,6 +120,46 @@ check('threshold and stream isolation: a quiet stream yields nothing and a high 
     assert.ok(open.push(1, { source: 'highlight', salience: 0 }), 'a lower threshold admits the zero-salience highlight');
     gate.forget('quiet-stream');
     gate.clear();
+});
+
+check('vision capture order: newer baseline is not rewound by delayed older frames or below-threshold observations', () => {
+    const gate = new MomentGate({ now: () => 5000 });
+    assert.ok(gate.push(1, { source: 'vision', text: 'newer scene', at: 2000 }));
+    assert.strictEqual(gate.push(1, { source: 'vision', text: 'older scene', at: 1000 }), null, 'delayed older frame is ignored');
+    assert.strictEqual(gate.push(1, { source: 'vision', text: 'newer scene', at: 2000 }), null, 'unchanged newer frame stays quiet');
+    const ordered = new MomentGate({ threshold: 99, now: () => 9999 });
+    assert.strictEqual(ordered.push(1, { source: 'vision', text: 'newer quiet frame', at: 2000 }), null);
+    ordered.threshold = 45;
+    assert.strictEqual(ordered.push(1, { source: 'vision', text: 'older delayed frame', at: 1000 }), null, 'below-threshold baseline respects capture order');
+    assert.strictEqual(ordered.push(1, { source: 'vision', text: 'newer quiet frame', at: 2000 }), null, 'below-threshold newer baseline was not rewound');
+});
+
+check('vision fingerprints normalize message fallbacks and track OCR separately from caption changes', () => {
+    const messages = new MomentGate({ now: () => 5000 });
+    assert.ok(messages.push(1, { source: 'vision', message: 'a cat on the desk' }));
+    assert.ok(messages.push(1, { source: 'vision', message: 'a dog on the desk' }), 'distinct message-only descriptions wake');
+    const ocr = new MomentGate({ now: () => 5000 });
+    assert.ok(ocr.push(1, { source: 'vision', kind: 'ocr', text: 'caption one', ocr: ['SCORE 1-0'] }));
+    assert.strictEqual(ocr.push(1, { source: 'vision', kind: 'ocr', text: 'caption two', ocr: ['SCORE 1-0'] }), null, 'same OCR with only a caption change does not repeat');
+    assert.ok(ocr.push(1, { source: 'vision', kind: 'ocr', text: 'caption two', ocr: ['SCORE 1-1'] }), 'new OCR text wakes');
+});
+
+check('vision OCR and tags are bounded before processing and the fingerprint is bounded; nonfinite maxStreams still evicts', () => {
+    const huge = Array.from({ length: 2000 }, (_, i) => `entry ${i} ${'x'.repeat(1000)}`);
+    const cls = classifyEvent({ source: 'vision', kind: 'ocr', ocr: huge });
+    assert.ok(cls && cls.detail.ocr.length <= 480, 'classification OCR is bounded');
+    const gate = new MomentGate({ now: () => 5000 });
+    const first = gate.push(1, { source: 'vision', kind: 'ocr', ocr: [...huge.slice(0, 8), 'ignored ninth'] });
+    assert.ok(first && first.ocr.length <= 240, 'emitted OCR is bounded');
+    assert.strictEqual(gate.push(1, { source: 'vision', kind: 'ocr', ocr: [...huge.slice(0, 8), 'different ninth'] }), null, 'entries beyond the bound do not alter the fingerprint');
+    const tagged = gate.push(2, { source: 'vision', text: 'big tag list', tags: Array.from({ length: 2000 }, (_, i) => `tag ${i} ${'y'.repeat(500)}`) });
+    assert.ok(tagged && tagged.tags.length <= 8 && tagged.tags.every((t) => t.length <= 60), 'emitted tags are bounded');
+    for (const maxStreams of [Infinity, -Infinity, NaN, 1e9, 0]) {
+        const bounded = new MomentGate({ maxStreams });
+        assert.ok(Number.isFinite(bounded.maxStreams) && bounded.maxStreams >= 1 && bounded.maxStreams <= 500, `maxStreams ${String(maxStreams)} clamps to a finite ceiling`);
+        for (let i = 0; i < 600; i++) bounded.push(i, { source: 'manual', kind: 'nudge' });
+        assert.ok(bounded.streams.size <= bounded.maxStreams, `stream map stays bounded for ${String(maxStreams)}`);
+    }
 });
 
 check('malformed events never throw', () => {
