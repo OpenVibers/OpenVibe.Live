@@ -10,7 +10,11 @@ const { localChromeArgs } = require('./helpers/chrome-ready');
 
 const source = 'https://static-cdn.jtvnw.net/';
 const fileAvatar = '/f/79f4d7da9e6a-avatar-upload';
+const mediaOrigin = 'https://openvibe.media';
+const mediaFileAvatar = mediaOrigin + fileAvatar;
+const mediaObjectAvatar = mediaOrigin + '/o/med_test';
 const diskAvatar = '/data/avatars/avatar-42-1734200000000.png';
+const avatarImage = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="teal"/></svg>';
 const lena = { username: 'lena', display_name: 'Lena', avatar_url: fileAvatar };
 const max = { username: 'max', display_name: 'Max', avatar_url: diskAvatar };
 const pageHtml = `<!doctype html><html lang="en"><head><title>The Rundown</title>
@@ -20,14 +24,14 @@ const pageHtml = `<!doctype html><html lang="en"><head><title>The Rundown</title
 <script src="/rundown.js"></script><script>
 const alice = {username: 'alice', display_name: 'Alice', avatar_url: ${JSON.stringify(source + 'avatar-ok.png')}};
 const bob = {username: 'bob', display_name: 'Bob', avatar_url: ${JSON.stringify(source + 'avatar-missing.png')}};
-const hazel = {username: 'hazel', display_name: 'Hazel', avatar_url: 'https://openvibe.media/o/med_test'};
+const hazel = {username: 'hazel', display_name: 'Hazel', avatar_url: ${JSON.stringify(mediaObjectAvatar)}};
 const lena = ${JSON.stringify(lena)};
 const max = ${JSON.stringify(max)};
 const topic = {kind: 'tech', title: 'Live production', slug: 'live-production', people: [alice, bob, lena, max], streamers: 4, takes: 4};
 document.querySelector('#cards').innerHTML = _rdOnAir([{user: alice}, {user: bob}, {user: lena}])
     + _rdTrending([topic]) + _rdTopicCard(topic) + _rdAv(bob, 56) + _rdFace(alice, 48) + _rdAv(max, 56)
     + _rdEpisodeCard({stream_id: 4, user: lena, title: 'An episode', aired_at: '2026-12-20T20:00:00Z'})
-    + '<template id="first-party">' + _rdFace(hazel) + '</template>'
+    + '<div id="first-party">' + _rdFace(hazel) + '</div>'
     + '<template id="unapproved">' + ['', '/f/', '/about', '//example.invalid/avatar.png'].map((avatar_url) =>
         _rdFace({username: 'zara', avatar_url})).join('') + '</template>';
 const api = (url) => fetch('/api' + url).then((response) => response.json());
@@ -55,14 +59,27 @@ const server = http.createServer((req, res) => {
         res.setHeader('Content-Type', 'application/json');
         return res.end(JSON.stringify({ user: lena, episodes: [], topics: [], lines: [], crossovers: [] }));
     }
-    if (url.pathname === fileAvatar || url.pathname === diskAvatar
+    if (url.pathname === diskAvatar
         || (url.pathname === '/api/img-proxy' && url.searchParams.get('url') === source + 'avatar-ok.png')) {
         res.setHeader('Content-Type', 'image/svg+xml');
-        return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="teal"/></svg>');
+        return res.end(avatarImage);
     }
     res.statusCode = 404;
     res.end();
 });
+
+async function stubMediaAvatars(page) {
+    const urls = [mediaFileAvatar, mediaObjectAvatar];
+    page.on('Fetch.requestPaused', ({ requestId }) => {
+        page.send('Fetch.fulfillRequest', {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: 'Content-Type', value: 'image/svg+xml' }],
+            body: Buffer.from(avatarImage).toString('base64'),
+        }).catch(() => {});
+    });
+    await page.send('Fetch.enable', { patterns: urls.map((urlPattern) => ({ urlPattern, resourceType: 'Image' })) });
+}
 
 (async () => {
     if (process.env.OV_SKIP_BROWSER === '1' || !browser.findChrome()) {
@@ -78,16 +95,18 @@ const server = http.createServer((req, res) => {
             const context = await chrome.newContext();
             const page = await browser.openPage(chrome, context, { width, height: 900 });
             try {
+                await stubMediaAvatars(page);
                 for (const [theme, mode] of [['paper', 'light'], ['vibe', 'dark']]) {
                     const label = width + 'px ' + theme;
                     await page.goto(base + '/rundown?ov-try=' + theme);
                     const urls = await page.evaluate("Array.from(document.images, (image) => image.getAttribute('src'))");
                     assert.equal(urls.length >= 4, true, label + ' renders each picture');
-                    assert.ok(urls.every((url) => url.startsWith('/api/img-proxy?') || url === fileAvatar || url === diskAvatar),
-                        label + ' keeps proxy and saved upload URLs on the allowed origin');
+                    assert.ok(urls.every((url) => url.startsWith('/api/img-proxy?')
+                        || [mediaFileAvatar, mediaObjectAvatar, diskAvatar].includes(url)),
+                    label + ' resolves legacy file uploads to Media and keeps disk avatars on Live');
                     await browser.eventually(async () => {
                         const got = await page.evaluate(`(() => {
-                            const file = ${JSON.stringify(fileAvatar)};
+                            const file = ${JSON.stringify(mediaFileAvatar)};
                             const disk = ${JSON.stringify(diskAvatar)};
                             const loaded = (selector, src) => document.querySelector(selector + ' img[src="' + src + '"]')?.naturalWidth ?? 0;
                             return {
@@ -96,7 +115,7 @@ const server = http.createServer((req, res) => {
                                 uploadViews: ['.rd-onair', '.rd-episode', '.rd-streamer-head', '.rd-trend-box', '.rd-topic-card'].map((view) => loaded(view, file)),
                                 diskUpload: loaded('.rd-trend-box', disk),
                                 initials: [...document.querySelectorAll('.rd-onair-i[aria-hidden], .rd-stack i > span, a.rd-av > span')].map((el) => el.textContent),
-                                firstParty: document.querySelector('#first-party').content.querySelector('img').getAttribute('src'),
+                                firstParty: loaded('#first-party', ${JSON.stringify(mediaObjectAvatar)}),
                                 unapproved: [...document.querySelector('#unapproved').content.querySelectorAll('.rd-av > span')].map((el) => el.textContent),
                                 fits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
                             };
@@ -106,7 +125,7 @@ const server = http.createServer((req, res) => {
                         assert.equal(got.diskUpload, 32, label + ' loads older Live avatars');
                         assert.deepEqual(got.proxied, [32, 32, 32, 32], label + ' loads all four Twitch avatars through the proxy');
                         assert.deepEqual(got.initials, ['B', 'B', 'B', 'B'], label + ' shows initials for failed avatars');
-                        assert.equal(got.firstParty, 'https://openvibe.media/o/med_test', label + ' keeps Media avatars direct');
+                        assert.equal(got.firstParty, 32, label + ' loads direct Media avatars');
                         assert.deepEqual(got.unapproved, ['Z', 'Z', 'Z', 'Z'], label + ' shows initials for missing and unapproved relative paths');
                         assert.ok(got.fits, label + ' keeps the page within its viewport');
                     });

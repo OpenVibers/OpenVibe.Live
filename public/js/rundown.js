@@ -58,8 +58,8 @@ function _rdAvatar(user, size, cls = '') {
     const saved = user.avatar_url;
     let src = '';
     if (typeof saved === 'string' && RD_AVATAR_LOCAL.test(saved)) {
-        // Older uploads use Live's Media file proxy or its dedicated avatar store.
-        src = saved;
+        // Historical file uploads are served by Media. Disk avatars are still served by Live.
+        src = saved.startsWith('/f/') ? 'https://openvibe.media' + saved : saved;
     } else {
         let url;
         try { url = new URL(saved); } catch { /* missing or invalid */ }
