@@ -4170,9 +4170,11 @@ html[data-ov-motion="off"] .ovri-auto i { animation: none; }
         position: sticky;
         top: calc(var(--navbar-h, 56px) + 6px);
         width: 100%;
-        height: calc(100dvh - var(--navbar-h, 56px) - 150px);   /* the slot row above, the Go Live bar below */
+        /* 12-20 review: the space between the slot row (~75 px under the navbar) and the Go Live bar (58 px), which sits
+           on the phone's app bar and above the bottom safe-area inset: the bar never covers the picture */
+        height: calc(100dvh - var(--navbar-h, 56px) - 75px - 72px - var(--ovnav-appbar-h, 0px) - env(safe-area-inset-bottom, 0px));
         max-height: none;
-        min-height: 180px;
+        min-height: 120px;   /* a 375 px phone with its app bar leaves ~116 px: never under the bar */
         aspect-ratio: auto;
         margin: 0;
         border-radius: 16px;

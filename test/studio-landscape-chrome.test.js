@@ -70,19 +70,22 @@ const measure = `(() => {
     const base = `http://127.0.0.1:${server.address().port}`;
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-studio-landscape-')) });
     try {
-        for (const [w, ht, touch] of [[892, 412, true], [667, 375, true], [1180, 540, true], [892, 412, false]]) {
+        for (const [w, ht, touch, appbar] of [[892, 412, true], [667, 375, true, 56], [892, 412, true, 56], [1180, 540, true], [892, 412, false]]) {
             const p = await h.openPage(browser, await browser.newContext(), { width: w, height: ht });
             await p.send('Emulation.setDeviceMetricsOverride', { width: w, height: ht, deviceScaleFactor: 1, mobile: touch });
             if (touch) await p.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
             await p.goto(base, { maxMs: 5000 });
+            // the phone's bottom app bar (the Go Live bar sits on it): the preview must still end above the bar
+            if (appbar) await p.evaluate(`document.documentElement.style.setProperty('--ovnav-appbar-h', '${appbar}px')`);
             const m = await p.evaluate(measure);
-            const tag = `${w}x${ht} ${touch ? 'touch' : 'mouse'}`;
+            const tag = `${w}x${ht} ${touch ? 'touch' : 'mouse'}${appbar ? ' + app bar' : ''}`;
             if (touch) {
                 assert.strictEqual(m.docW, m.vw, `${tag}: no sideways scroll`);
                 assert.ok(m.preview.w >= m.vw * 0.44, `${tag}: the preview is large, nearly half the screen (${Math.round(m.preview.w)} px wide)`);
                 assert.ok(m.title.l >= m.preview.r, `${tag}: the setup sits beside the preview, not under it`);
                 assert.strictEqual(m.barPos, 'fixed', `${tag}: Go Live is in the bar fixed at the bottom`);
-                assert.ok(m.bar.b <= m.vh + 1 && m.bar.t > m.vh - 90, `${tag}: the bar is at the bottom of the screen`);
+                const ab = appbar || 0;   // the bar sits on the phone's app bar
+                assert.ok(Math.abs(m.bar.b - (m.vh - ab)) <= 2 && m.bar.t > m.vh - ab - 90, `${tag}: the bar is at the bottom of the screen, on the app bar (${Math.round(m.bar.t)}-${Math.round(m.bar.b)})`);
                 assert.ok(m.preview.b <= m.bar.t + 1, `${tag}: the whole preview is above the Go Live bar (${Math.round(m.preview.b)} vs ${Math.round(m.bar.t)})`);
                 assert.ok(m.h1pos === 'absolute' && m.sub === 'none', `${tag}: the heading takes no row (only its Streamer setup button, laid over the slot row) and the subtitle is gone`);
                 assert.ok(m.setup && m.setup.w > 0 && m.setup.h >= 44, `${tag}: Streamer setup stays, 44 px tall`);
