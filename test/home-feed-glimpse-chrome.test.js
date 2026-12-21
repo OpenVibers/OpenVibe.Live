@@ -114,7 +114,7 @@ async function wait(page, js) {
     try {
         return await h.eventually(async () => {
             assert.ok(await page.evaluate(js), js);
-        }, { timeout: 5500, every: 35 });
+        }, { timeout: 20000, every: 35 });   // 12-20: 5.5 s ran out on loaded CI runners; the counts stay exact
     } catch (error) {
         const state = await page.evaluate(`(() => {
             const box = document.getElementById('home-feed-glimpse-list');
@@ -124,8 +124,11 @@ async function wait(page, js) {
                 images: Array.from(box?.querySelectorAll('img') || [], img => [img.src, img.naturalWidth]),
                 titles: box?.textContent.trim().slice(0, 300) };
         })()`).catch(() => null);
-        error.message += ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')';
-        throw error;
+        // 12-20: the state went into error.message after the stack had been captured, and Node prints the stack, so the CI
+        // log of the :116 flake (#1646, #1652, #1661) never showed it: a new error carries it into the printed line
+        const shown = new Error(error.message + ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')');
+        shown.cause = error;
+        throw shown;
     }
 }
 async function imageFixture(page) {
@@ -153,6 +156,7 @@ async function checkCard(page, width) {
         return {
             // Shared 4.473 moves a site-owned card's headline into its header, while person posts keep a body title.
             titles: posts.map(x => (x.querySelector('.ovfd-title') || x.querySelector('.ovfd-who > b')).textContent),
+            rendered: posts.length,
             templated: !!first.querySelector('a.ovfd-card') && !root.querySelector('.home-fg-card'),
             sharedMounted: !!window.OpenVibeHome?.glimpse,
             columns: getComputedStyle(list).gridTemplateColumns.split(' ').length,
@@ -167,7 +171,9 @@ async function checkCard(page, width) {
             clipped: list.scrollWidth > list.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1,
         };
     }).toString() + ')()');
-    assert.deepEqual(info.titles, expectedTitles.slice(0, width === 390 ? 3 : 6));
+    // Settled state: exactly the slice for this width, titles in feed order.
+    assert.equal(info.rendered, width === 390 ? 3 : 6, 'settled glimpse renders exactly its slice');
+    assert.deepEqual(info.titles.slice(0, width === 390 ? 3 : 6), expectedTitles.slice(0, width === 390 ? 3 : 6));
     assert.ok(info.templated && info.sharedMounted && info.photo, 'the actual Shared card and loaded picture');
     assert.equal(info.columns, width === 390 ? 1 : 2);
     assert.equal(info.actualMark, 'live', 'actual Shared OpenVibe.Live mark variant');

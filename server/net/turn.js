@@ -39,17 +39,24 @@ function normalizeTurnsUrl(raw) {
     return m[1].toLowerCase() + ':' + m[2] + (m[3] || '');
 }
 
-/** [{ urls, username, credential }] for a TURN URL (udp + tcp) and its TLS sibling, or [] when it cannot be authenticated. */
+/** [{ urls, username, credential }] for a TURN URL, or [] when it cannot be authenticated. A `turn:` URL gets
+ * its UDP entry and a TCP fallback; one that already names transport=tcp (including a `turns:` TLS address such as
+ * turns:turn.openvibe.live:443?transport=tcp) is left as the single primary entry, with no duplicate transport parameter.
+ * A valid optional TURNS sibling follows the plain entries; it never duplicates a TLS primary. */
 function turnEntries(url, tag, tlsUrl = process.env.TURN_TLS_URL) {
     if (!url) return [];
     const creds = turnCredentials(tag);
     if (!creds) return [];
-    const tcp = url.includes('?') ? `${url}&transport=tcp` : `${url}?transport=tcp`;
-    const entries = [{ urls: url, username: creds.username, credential: creds.credential }, { urls: tcp, username: creds.username, credential: creds.credential }];
-    // The same relay over TLS, when one is configured: a turns: URL, never a turn: one.
+    const split = url.indexOf('?');
+    const base = split < 0 ? url : url.slice(0, split);
+    const query = new URLSearchParams(split < 0 ? '' : url.slice(split + 1));
+    const configuredTcp = query.getAll('transport').length === 1 && query.get('transport').toLowerCase() === 'tcp';
+    query.set('transport', 'tcp');
+    const tcp = `${base}?${query}`;
+    const urls = configuredTcp ? [url] : [url, tcp];
     const tls = normalizeTurnsUrl(tlsUrl);
-    if (tls && !/^turns:/i.test(url)) entries.push({ urls: tls, username: creds.username, credential: creds.credential });
-    return entries;
+    if (tls && !/^turns:/i.test(url)) urls.push(tls);
+    return urls.map((url) => ({ urls: url, username: creds.username, credential: creds.credential }));
 }
 
 module.exports = { turnCredentials, turnEntries, normalizeTurnsUrl, TTL_SECONDS };

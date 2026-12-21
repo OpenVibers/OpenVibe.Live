@@ -39,7 +39,19 @@ assert.strictEqual(e[2].urls, 'turns:turn.example.org:443', 'the // form is norm
 process.env.TURN_TLS_URL = 'turn:turn.example.org:3478';
 assert.strictEqual(turn.turnEntries(config.turn.url, 'u7').length, 2, 'TURN_TLS_URL must be a turns: URL');
 
-// A TURN url that is already TLS is not doubled.
+// A primary already naming TCP keeps main's single primary entry, with the optional sibling.
+const tcp = config.turn.url + '?transport=tcp';
+const tls = 'turns:turn.example.org:443?transport=tcp';
+const urlsFor = (primary, sibling) => turn.turnEntries(primary, 'u7', sibling).map((entry) => entry.urls);
+assert.deepStrictEqual(urlsFor(tcp, tls), [tcp, tls]);
+assert.deepStrictEqual(urlsFor(tcp, ''), [tcp]);
+const udp = config.turn.url + '?transport=udp';
+assert.deepStrictEqual(urlsFor(udp, tls), [udp, tcp, tls]);
+assert.deepStrictEqual(urlsFor(tls, tls), [tls]);
+assert.deepStrictEqual(urlsFor(tls, 'turns:other.example.org:5349?transport=tcp'), [tls]);
+assert.deepStrictEqual(urlsFor('', tls), []);
+
+// A bare TLS primary keeps main's existing list, without appending a TLS sibling.
 delete process.env.TURN_TLS_URL;
 e = turn.turnEntries('turns:turn.example.org:443', 'u7', 'turns:turn.example.org:443');
 assert.strictEqual(e.length, 2, 'no duplicate for a turns: TURN url');
