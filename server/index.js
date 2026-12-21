@@ -1665,6 +1665,8 @@ async function start() {
         // The Rundown's episode pictures: one editorial illustration per episode, due-based and capped (server/rundown/pictures.js).
         try { require('./rundown/pictures').start(); } catch (e) { console.warn('[Rundown] picture job not started:', e.message); }
         try { require('./bench-stream/service').startJobs(); } catch (e) { console.warn('[BenchStream] poll job not started:', e.message); }
+        // Every RobotStreamer chat message, any robot, logged where it was sent (Chat's relay_log; integrations/rs-chat-log.js).
+        try { require('./integrations/rs-chat-log').start(); } catch (e) { console.warn('[RS log] not started:', e.message); }
         // An agent stream whose publish ticket expired with no renewal ends; expired tickets and sharing deliveries
         // are pruned on the same minute (server/agent-streams/sweep.js).
         try { require('./agent-streams/sweep').start(); } catch (e) { console.warn('[AgentStream] sweep not started:', e.message); }

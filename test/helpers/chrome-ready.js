@@ -40,7 +40,7 @@ async function afterPaint(page, selectors = []) {
 // Drive one active, real timer callback without changing the clocks of CSS,
 // media, requests, or unrelated timers. A consumed timeout never fires twice.
 async function captureTimer(page, spec) {
-    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + (({ kind, name, contains, period }) => {
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + (({ kind, name, contains, period, manual }) => {
         const single = kind === 'timeout';
         const setter = single ? 'setTimeout' : 'setInterval', clearer = single ? 'clearTimeout' : 'clearInterval';
         const set = window[setter].bind(window), clear = window[clearer].bind(window);
@@ -52,7 +52,9 @@ async function captureTimer(page, spec) {
                 if (single && active?.id === id) active = null;
                 return fn.apply(window, args);
             };
-            const id = set(call, ms);
+            // For phase-controlled fixtures keep a cancellable native handle,
+            // but let the test consume the matched production timeout explicitly.
+            const id = set(call, single && manual ? 0x7fffffff : ms);
             active = { id, call };
             return id;
         };

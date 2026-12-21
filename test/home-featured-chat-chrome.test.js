@@ -77,8 +77,8 @@ const SEED = `(async () => {
         assert.strictEqual(featuredJson.stream.managed_stream_slug, 'robot');
         const db = require('../server/db/database');
         const rename = (username, displayName) => db.run('UPDATE users SET username = ?, display_name = ? WHERE id = ?', [username, displayName, seeded.userId]);
-        // Fixture chat on the real endpoint: phase 0 empty, then the last six, then one fresh line. The test advances
-        // the phase after observing each state and nudges the page's visible-tab poll, so timing cannot skip a state.
+        // Fixture chat on the real endpoint: phase 0 empty, then the last six, then one fresh line. Advance
+        // only a real scheduled 5 s callback after observing each phase, not a synthetic visibility fetch.
         const featuredChat = require('../server/home/featured-chat');
         featuredChat.recent = async () => {
             calls += 1;
@@ -100,7 +100,13 @@ const SEED = `(async () => {
                     return interval(fn, ms, ...args);
                 };
             })()` });
-            await captureTimer(p, { kind: 'timeout', contains: 'if (chatActive()) pollChat()', period: 5000 });
+            await captureTimer(p, { kind: 'timeout', contains: 'if (chatActive()) pollChat()', period: 5000, manual: true });
+            const advanceChat = async (phase) => {
+                chatPhase = phase;
+                await h.eventually(async () => {
+                    assert.ok(await p.evaluate('window.advanceFixtureTimer()'), `${width}: production chat scheduled the 5 s poll for phase ${phase}`);
+                }, { timeout: 5000, every: 25 });
+            };
             await gotoReady(p, srv.base + '/', { timeout: 20000 });
 
             // The real home page is on screen: its own hero/navbar and Live Now header exist, then the featured card.
@@ -123,9 +129,7 @@ const SEED = `(async () => {
             assert.deepStrictEqual(lead, { n: 1, text: 'Building a small robot and answering questions from chat.', old: 0, say: 'Open chat with Feat Carol', anyone: false }, `${width}: one Right now line, a neutral chat link, no second Now line`);
 
             // 2. The next poll brings the last lines from the stubbed source.
-            chatPhase = 1;
-            await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
-            assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'production chat scheduled the first follow-up poll');
+            await advanceChat(1);
             await h.eventually(async () => {
                 const n = await p.evaluate("document.querySelectorAll('.hf-chat-line').length");
                 assert.strictEqual(n, 6, `${width}: six lines fetched (got ${n})`);
@@ -223,9 +227,7 @@ const SEED = `(async () => {
 
             // 3. A new message with the long newest username arrives on a later poll, keeps the list at the last 6,
             // slides in (is-new), and the full newest username stays inside the visible chat list despite wrapped text.
-            chatPhase = 2;
-            await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
-            assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'production chat scheduled the next follow-up poll');
+            await advanceChat(2);
             await h.eventually(async () => {
                 const last = await p.evaluate("(() => { const l = [...document.querySelectorAll('.hf-chat-line')]; const n = l[l.length - 1]; return n ? { id: n.dataset.msgId, text: n.querySelector('.hf-chat-name').textContent, fresh: n.classList.contains('is-new'), count: l.length } : null; })()");
                 assert.ok(last && last.id === '107' && last.text === NEWEST_NAME, `${width}: the new line arrived (${JSON.stringify(last)})`);

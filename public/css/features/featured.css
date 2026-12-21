@@ -140,7 +140,7 @@ html[data-ov-motion="reduced"] .hf-chat-line.is-new { animation-duration: 0.14s;
 .hf-chat-badge--kick { color: #53fc18; }
 .hf-chat-badge--youtube, .hf-chat-badge--yt { color: #ff0000; }
 .hf-chat-badge--rs, .hf-chat-badge--robotstreamer { color: #7dd3fc; }
-.hf-chat-badge--ai, .hf-chat-badge--vip { color: var(--accent); }
+.hf-chat-badge--vip { color: var(--accent); }
 .hf-chat-name { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; font-weight: 700; color: var(--text-primary); white-space: normal; }
 .hf-chat-text { min-width: 0; overflow-wrap: anywhere; word-break: break-word; white-space: normal; color: var(--text-primary); }
 .hf-emote { display: inline-block; height: 1.35em; width: auto; max-width: 3em; margin: 0 1px; vertical-align: -0.25em; }

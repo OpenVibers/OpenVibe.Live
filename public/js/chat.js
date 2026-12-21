@@ -1066,7 +1066,7 @@ function buildFullscreenChatEntry(msg) {
     const nameAttrs = chatNameAttrs(msg);
     return {
         kind: 'chat',
-        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${(msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge">AI</span>' : ''}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
+        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
     };
 }
 
@@ -2756,7 +2756,7 @@ function buildChatMessageEl(msg, opts = {}) {
     // moderation still identifies the platform + external user.
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || '').platform || '').toLowerCase();
     const _relayBadge = relayBadgeHTML(_relayPlatform);
-    const _aiBadge = (msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge" title="AI chat viewer">AI</span>' : '';
+    const _aiBadge = window.ovChatAiMark.html(msg);
     const _visibleName = _relayBadge ? esc(_rawName) : displayName;
     const rawText = msg.message || msg.text || '';
     // Messages prefixed with "." skipped TTS — mark them muted and hide the "." marker.
@@ -3088,6 +3088,7 @@ function addGottiMessage(msg) {
     el.className = 'chat-msg gotti';
 
     const badge = chatSettings.showBadges ? getBadgeHTML(msg.role) : '';
+    const _aiBadge = window.ovChatAiMark.html(msg);
     const avatarHtml = getChatAvatarHTML(msg);
     const nameAttrs = chatNameAttrs(msg);
     const nameMarked = !!nameAttrs;
@@ -3107,7 +3108,7 @@ function addGottiMessage(msg) {
     const sourceUrl = esc(msg.source_url || gifUrl);
     const caption = esc(msg.message || 'GOTTI!');
 
-    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span><span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
+    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span>${_aiBadge}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
 
     if (hasParticles) {
         const wrap = el.querySelector('.chat-particle-wrap');
@@ -3127,7 +3128,7 @@ function addGottiMessage(msg) {
 
     queueFullscreenChatEntry({
         kind: 'gotti',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_aiBadge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
     });
 }
 
@@ -4577,6 +4578,7 @@ function _renderHistoryMainMsg(m) {
         timestamp: m.timestamp,
         reply_to: m.reply_to || null,
         source_platform: m.source_platform || undefined,
+        is_ai: m.is_ai === true,
         // Cosmetics (name/particle/hat effects + tag) so history matches live
         nameFX: m.nameFX || undefined,
         particleFX: m.particleFX || undefined,
@@ -4700,6 +4702,7 @@ function _renderGlobalHistoryMessages(msgs) {
                 source_slug: m.source_slug || null,
                 source_managed_id: m.source_managed_id || null,
                 source_is_live: m.source_is_live ? 1 : 0,
+                is_ai: window.ovChatAiMark.isMessage(m),
                 hatFX: m.hatFX || null,
                 badgeFX: m.badgeFX || null,
                 nameFX: m.nameFX || null,
@@ -6101,7 +6104,7 @@ function _buildCrossfeedEl(msg) {
     const displayName = esc(chatPersonLabel(msg));
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || msg.displayName || '').platform || '').toLowerCase();
     const _relayBadge = relayBadgeHTML(_relayPlatform);
-    const _aiBadge = (msg.is_ai || msg.source_platform === 'ai') ? '<span class="chat-ai-badge">AI</span>' : '';
+    const _aiBadge = window.ovChatAiMark.html(msg);
     const _visibleName = _relayBadge ? esc((msg.username || msg.displayName || '').replace(/^\[[^\]]+\]\s*/, '')) : displayName;
     const rawText = msg.message || msg.text || '';
     const text = (typeof parseEmotes === 'function') ? parseEmotes(rawText) : esc(rawText);

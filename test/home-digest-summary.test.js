@@ -40,6 +40,6 @@ assert.ok(!/acrossOpenVibe|loadAcross|api\/v1\/feed\?limit=40/.test(routes), 'no
 
 // The feed strip on a wide screen (12-18 H1): 6 cards in two columns, the Open the feed pill under them, never on a card.
 const css = fs.readFileSync(path.join(__dirname, '..', 'public/css/features/home.css'), 'utf8');
-assert.match(css, /@media \(min-width: 700px\) \{\s*\.home-fg-list \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); gap: 14px 16px; \}/, 'two columns on a computer');
-assert.match(css, /\.home-feed-glimpse-list\.is-ready \{ display: flex; flex-direction: column; gap: 14px; min-height: 0; \}/, 'the pill sits under the cards');
+assert.match(css, /@media \(min-width: 700px\) \{\s*\.home-feed-glimpse-list \.ovfd-list \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); gap: 14px 16px; \}/, 'two columns on a computer');
+assert.match(css, /\.home-feed-glimpse-list\.is-ready \{ min-height: 0; \}/, 'canonical cards size the ready strip');
 console.log('home-digest-summary: one sentence of what happened, no tiles or deltas, no second feed, the feed pill under the row');

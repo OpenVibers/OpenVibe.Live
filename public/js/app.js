@@ -1455,6 +1455,9 @@ function routeFromURL() {
     } else if (segments[0] === 'updates') {
         showPage('updates');
         whenRouteReady('updates', () => loadUpdatesPage());
+    } else if (segments[0] === 'glossary') {
+        showPage('glossary');
+        whenRouteReady('glossary', () => { if (typeof loadGlossaryPage === 'function') loadGlossaryPage(); });
     } else if (segments[0] === 'dmca') {
         window.location.replace('/dmca');
         return;

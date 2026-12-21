@@ -37,6 +37,7 @@ const get = (p) => new Promise((resolve, reject) => {
 
 (async () => {
     await db.initDb();
+    await db.setSetting('ai_enabled', 'true');
     const server = app.listen(0, '127.0.0.1');
     await new Promise((ok) => server.on('listening', ok));
     base = `http://127.0.0.1:${server.address().port}`;
@@ -45,7 +46,7 @@ const get = (p) => new Promise((resolve, reject) => {
         const first = await Promise.all([get('/api/home/hero'), get('/api/home/hero'), get('/api/home/hero')]);
         assert.ok(first.every((r) => r.status === 200 && r.json.stats.streams === 1), JSON.stringify(first.map((r) => r.json && r.json.stats)));
         assert.strictEqual(builds, 1, 'three asks at once, one build');
-        assert.ok(first.every((r) => Array.isArray(r.json.slogans.audiences) && !Object.hasOwn(r.json.slogans, 'activities')), 'the legacy payload leaves the activity fallback to the client');
+        assert.ok(first.every((r) => Array.isArray(r.json.slogans.audiences) && !Object.hasOwn(r.json.slogans, 'activities')), 'a cold batch leaves the activity fallback to the client');
         await get('/api/home/hero');
         assert.strictEqual(builds, 1, 'inside 15 s: no build');
 
@@ -53,6 +54,9 @@ const get = (p) => new Promise((resolve, reject) => {
             audiences: ['Coders', 'Night owls', 'Builders', 'Ride fans'], quips: ['After dark'], updated_at: realNow(),
             activities: ['live coding', 'Live CODING', 'Night rides', 'Fortnite matches', 'free sessions'],
         }));
+        const newCopy = (await get('/api/home/hero')).json;
+        assert.strictEqual(builds, 1, 'fresh copy does not rebuild the hero media and counts');
+        assert.deepStrictEqual(newCopy.slogans.activities, ['Live coding', 'Night rides']);
         // 20 s later the answer is old: served at once while one build runs behind it.
         Date.now = () => realNow() + 20_000;
         homeStatsDelay = 400;
