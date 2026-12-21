@@ -604,6 +604,25 @@ const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
                   AND NOT ${hasOpenreHistory('s.managed_stream_id')}
                   AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
 
+// Style input needs positive media publication and a current, consenting normal channel.
+// Reuse the announcement path's reservation and superseded-slot fence; a native
+// row is not published until media arrived, even if it was already marked is_live.
+async function getCurrentPublishedStyleBroadcast(userId) {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return null;
+    return await get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, 'public' AS visibility
+        FROM streams s
+        JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        WHERE s.user_id = ? AND ${CURRENT_ANNOUNCE}
+          AND EXISTS (SELECT 1 FROM channels c WHERE c.user_id = s.user_id AND c.ai_derivation_enabled = 1)
+          AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'))
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
+          AND (s.media_seen_at IS NOT NULL OR EXISTS (
+              SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'
+                AND o.managed_stream_id IS NOT DISTINCT FROM s.managed_stream_id))
+        ORDER BY s.started_at DESC NULLS LAST, s.id DESC LIMIT 1`, [userId]);
+}
+
 async function getCurrentBroadcastAnnounceStream(streamId) {
     return await get(`SELECT s.*, u.username, u.display_name, u.avatar_url, ms.slug AS managed_stream_slug
         FROM streams s JOIN users u ON u.id = s.user_id
@@ -1362,6 +1381,31 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
                 FROM stream_timeline_events
                 WHERE stream_id = ? AND kind = 'speech' AND id > ?
                 ORDER BY id DESC LIMIT ?`, [streamId, afterId || 0, Math.min(200, Math.max(1, limit))])).reverse();
+}
+
+/**
+ * Eligible live-viewer timeline rows after a stable row-id cursor, oldest id first.
+ * Only speech and sound rows are returned; text_en/lang ride along so translated speech reaches English
+ * scoring. SQL failures THROW so a caller never mistakes an outage for an empty slice (which would skip
+ * rows or replay old speech on recovery).
+ */
+async function getTimelineSince(streamId, afterId = 0, limit = 80) {
+    const after = Number(afterId);
+    const cursor = Number.isFinite(after) ? Math.max(0, Math.floor(after)) : 0;
+    const rawLimit = Number(limit);
+    const cap = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 80;
+    return await all(`SELECT id, kind, start_sec, end_sec, text, text_en, lang, label, confidence
+                FROM stream_timeline_events
+                WHERE stream_id = ? AND id > ? AND kind IN ('speech', 'sound')
+                ORDER BY id ASC LIMIT ?`, [streamId, cursor, cap]);
+}
+
+/** Highest eligible timeline row id for a stream (0 when none); SQL failures THROW. */
+async function getTimelineMaxId(streamId) {
+    const row = await get(`SELECT COALESCE(MAX(id), 0) AS max_id
+                FROM stream_timeline_events
+                WHERE stream_id = ? AND kind IN ('speech', 'sound')`, [streamId]);
+    return Number(row && row.max_id) || 0;
 }
 
 /** Read a stream's timeline, optionally filtered by kind and time window. */
@@ -2626,6 +2670,21 @@ async function isAiDerivationEnabled(userId) {
         const row = await get('SELECT ai_derivation_enabled FROM channels WHERE user_id = ?', [userId]);
         return !row || row.ai_derivation_enabled == null || Number(row.ai_derivation_enabled) !== 0;
     } catch { return true; }
+}
+/**
+ * Strict consent check: only a positive user id whose channel row explicitly has ai_derivation_enabled = 1/true
+ * is allowed. Missing row, missing/null/wrong-shape column, a disabled value or any lookup error answers false.
+ */
+async function isAiDerivationEnabledStrict(userId, lookup) {
+    const raw = typeof userId === 'number' ? userId : (typeof userId === 'string' && /^\d+$/.test(userId.trim()) ? Number(userId.trim()) : NaN);
+    if (!Number.isSafeInteger(raw) || raw <= 0) return false;
+    try {
+        const query = typeof lookup === 'function' ? lookup : get;
+        const row = await query('SELECT ai_derivation_enabled FROM channels WHERE user_id = ?', [raw]);
+        if (!row || typeof row !== 'object' || !Object.prototype.hasOwnProperty.call(row, 'ai_derivation_enabled')) return false;
+        const value = row.ai_derivation_enabled;
+        return value === true || value === 1 || value === '1';
+    } catch { return false; }
 }
 // Batched lookup → { userId: channelRow }. Avoids the N+1 in the live-streams list
 // (one query for all channels instead of one per stream).
@@ -4613,7 +4672,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
@@ -4622,14 +4681,14 @@ module.exports = {
     bumpVodCaptionPublish, bumpClipCaptionPublish, clearVodCaptionPublish, clearClipCaptionPublish, getMediaCaptionPublishDue,
     cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
-    addTimelineEvents, getTimeline, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
+    addTimelineEvents, getTimeline, getTimelineSince, getTimelineMaxId, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
     upsertStreamerOverview, markStreamerOverviewRefused, getStreamerOverview, shapeStoredStreamerOverviewShorts, getAllStreamerOverviews, getStreamersNeedingOverview,
     readStreamerAiTimelineCache, buildStreamerAiTimeline, assembleStreamerAiTimeline, setStreamAiTitle, getUntitledAiSessions, clearAiTimelineCache,
     // Homepage helpers
     getRecentlyOnlineStreamers, countRecentlyOnlineStreamers,
     getHomeStats,
     // Channels
-    getChannelByUserId, getChannelsByUserIds, getPublicChannelByUserId, getChannelByUsername, isAiDerivationEnabled, createChannel, updateChannel, ensureChannel, setUserBio,
+    getChannelByUserId, getChannelsByUserIds, getPublicChannelByUserId, getChannelByUsername, isAiDerivationEnabled, isAiDerivationEnabledStrict, createChannel, updateChannel, ensureChannel, setUserBio,
     getChannelPointsConfig, setChannelPointsConfig,
     getChannelVodRecordingPolicyByUserId, resolveStreamRecordingMode, resolveStreamVodVisibility, resolveStreamClipVisibility, isStreamClipRecordingEnabled,
     // RobotStreamer integration
