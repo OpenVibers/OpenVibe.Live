@@ -14,25 +14,15 @@
     <meta property="og:image" content="https://openvibe.live/shared/social/live.jpg">
     <meta name="twitter:card" content="summary_large_image">
     <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
+    <link rel="stylesheet" href="/css/legal-theme.css">
+    <script src="/shared/theme-loader.js" defer></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
-        :root {
-            --bg:      #0d0d0f;
-            --surface: #1a1a20;
-            --border:  #2a2a32;
-            --accent:  #8b5cf6;
-            --accent-l:#a78bfa;
-            --text:    #e8e6e3;
-            --muted:   #9a9a9a;
-            --dim:     #666;
-            --danger:  #e74c3c;
-        }
 
         html { scroll-behavior: smooth; }
         /* Every link readable on the page and its cards (12-16, UI note #1359: one fell back to the browser's blue, 2.07:1). */
         a { color: var(--accent-l); }
-        a:hover { color: #c4b5fd; }
+        a:hover { color: var(--text); }
         body {
             background: var(--bg);
             color: var(--text);
@@ -44,7 +34,7 @@
 
         /* ── Top bar ── */
         .topbar {
-            background: #111118;
+            background: var(--legal-topbar);
             border-bottom: 1px solid var(--border);
             padding: 0 24px;
             display: flex;
@@ -55,6 +45,7 @@
         .topbar-brand {
             display: flex;
             align-items: center;
+            min-height: 44px;
             gap: 8px;
             text-decoration: none;
             font-weight: 700;
@@ -129,7 +120,7 @@
             color: var(--text);
         }
         .contact-card .value a { color: var(--accent-l); }
-        .contact-card .value a:hover { color: #c4b5fd; }
+        .contact-card .value a:hover { color: var(--text); }
 
         /* ── Ordered / unordered lists ── */
         ol, ul {
@@ -142,20 +133,20 @@
 
         /* ── Warning box ── */
         .warn {
-            background: rgba(231,76,60,0.08);
-            border: 1px solid rgba(231,76,60,0.25);
+            background: color-mix(in srgb, var(--danger) 8%, transparent);
+            border: 1px solid color-mix(in srgb, var(--danger) 25%, transparent);
             border-radius: 8px;
             padding: 14px 18px;
             margin: 16px 0;
             font-size: 0.9rem;
-            color: #e88;
+            color: var(--danger-text, #e88);
         }
-        .warn strong { color: #f99; }
+        .warn strong { color: var(--danger-text, #f99); }
 
         /* ── Info box ── */
         .info {
-            background: rgba(139,92,246,0.08);
-            border: 1px solid rgba(139,92,246,0.2);
+            background: color-mix(in srgb, var(--accent-l) 8%, transparent);
+            border: 1px solid color-mix(in srgb, var(--accent-l) 20%, transparent);
             border-radius: 8px;
             padding: 14px 18px;
             margin: 16px 0;
@@ -181,7 +172,7 @@
         }
         .strike-table td {
             padding: 9px 12px;
-            border-bottom: 1px solid rgba(42,42,50,0.6);
+            border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
             color: var(--muted);
             vertical-align: top;
         }
@@ -201,8 +192,8 @@
             align-items: center;
             gap: 6px 12px;
         }
-        .page-footer a { color: var(--accent-l); text-decoration: none; }
-        .page-footer a:hover { color: #c4b5fd; }
+        .page-footer a { color: var(--accent-l); text-decoration: none; display: inline-flex; align-items: center; min-height: 44px; }
+        .page-footer a:hover { color: var(--text); }
         .page-footer .sep { color: var(--border); }
     </style>
 <!-- The OpenVibe glyphs draw every fa- icon here (no Font Awesome since 2026-11-01). -->
