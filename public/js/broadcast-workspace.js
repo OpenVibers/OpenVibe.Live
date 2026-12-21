@@ -4516,82 +4516,103 @@ function _wsApplySlotRsToLiveStreams(managedStreamId, integration) {
     if (typeof updateRsRestreamSlotUI === 'function') updateRsRestreamSlotUI();
 }
 
-function _wsPopulateSlotRsRobotSelect(robots = [], selectedRobotId = '') {
-    const select = document.getElementById('ws-rs-rs-robot-select');
-    if (!select) return;
-    select.innerHTML = '<option value="">Validate to load your robots</option>';
-    (Array.isArray(robots) ? robots : []).forEach((robot) => {
-        const option = document.createElement('option');
-        option.value = robot.robot_id;
-        const viewers = Number(robot.viewers || 0);
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${viewers} viewer${viewers === 1 ? '' : 's'}`;
-        select.appendChild(option);
-    });
-    if (selectedRobotId) select.value = String(selectedRobotId);
+function _wsPopulateSlotRsRobotCards(robots = [], selectedRobotId = '') {
+    const list = document.getElementById('ws-rs-rs-robot-list');
+    const candidates = Array.isArray(robots) ? robots.filter(robot => robot?.robot_id) : [];
+    const isOnline = (robot) => String(robot.status).toLowerCase() === 'online';
+    const selected = candidates.find(robot => String(robot.robot_id) === String(selectedRobotId))
+        || candidates.find(isOnline) || candidates[0];
+    list.replaceChildren();
+    list.closest('fieldset').hidden = !selected;
+    const visible = candidates.slice(0, 100);
+    if (selected && !visible.includes(selected)) visible[visible.length - 1] = selected;
+    for (const robot of visible) {
+        const card = document.createElement('label');
+        card.className = 'bc-restream-robot-card';
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = 'ws-rs-rs-robot';
+        input.value = robot.robot_id;
+        input.checked = robot === selected;
+        const name = document.createElement('span');
+        name.textContent = robot.robot_name || `Robot ${robot.robot_id}`;
+        const state = document.createElement('small');
+        state.textContent = isOnline(robot) ? 'Online' : 'Offline';
+        state.className = isOnline(robot) ? 'bc-restream-robot-online' : 'muted';
+        card.append(input, name, state);
+        list.append(card);
+    }
+    if (candidates.length > visible.length) {
+        const hint = document.createElement('small');
+        hint.className = 'muted';
+        hint.textContent = 'Use Advanced to enter the ID of a robot outside this list.';
+        list.append(hint);
+    }
+    return Boolean(selected);
 }
 
 function _wsSetSlotRsStatus(message, tone = 'info') {
     const el = document.getElementById('ws-rs-rs-status');
     if (!el) return;
-    const colors = { success: 'var(--success, #22c55e)', error: 'var(--danger, #ef4444)', info: 'var(--text-secondary, #9ca3af)' };
+    el.dataset.tone = tone;
     el.textContent = message;
-    el.style.color = colors[tone] || colors.info;
 }
 
-function _wsGetSlotRsFormData() {
-    const selectRobot = document.getElementById('ws-rs-rs-robot-select')?.value || '';
-    const inputRobot = document.getElementById('ws-rs-rs-robot-input')?.value.trim() || '';
+function _wsGetSlotRsFormData(slot) {
+    const field = (id) => document.getElementById(id);
+    const token = field('ws-rs-rs-token').value.trim();
+    const manualRobot = field('ws-rs-rs-robot-input').value.trim();
+    const selectedRobot = document.querySelector('[name="ws-rs-rs-robot"]:checked')?.value;
     return {
-        token: document.getElementById('ws-rs-rs-token')?.value.trim() || '',
-        robot_input: selectRobot || inputRobot,
-        enabled: !!document.getElementById('ws-rs-rs-enabled')?.checked,
-        mirror_chat: !!document.getElementById('ws-rs-rs-mirror-chat')?.checked,
-        managed_stream_id: _wsState.selectedId,
+        token,
+        robot_input: manualRobot || (token ? '' : selectedRobot || _wsSlotRsIntegration?.robot_id || ''),
+        enabled: field('ws-rs-rs-enabled').checked,
+        mirror_chat: field('ws-rs-rs-mirror-chat').checked,
+        managed_stream_id: slot,
     };
 }
 
-async function _wsRsLogin() {
-    const user_name = document.getElementById('ws-rs-rs-username')?.value.trim() || '';
-    const password = document.getElementById('ws-rs-rs-password')?.value || '';
-    if (!user_name || !password) {
+async function _wsRsLogin(button, slot) {
+    const user = document.getElementById('ws-rs-rs-username');
+    const password = document.getElementById('ws-rs-rs-password');
+    const user_name = user.value.trim();
+    if (!user_name || !password.value) {
         _wsSetSlotRsStatus('Enter your RobotStreamer username and password.', 'error');
         return;
     }
-    _wsSetSlotRsStatus('Logging in to RobotStreamer…', 'info');
+    const isCurrent = () => button.isConnected && _wsState.selectedId === slot
+        && document.getElementById('ws-rs-platform').value === 'robotstreamer';
+    button.disabled = true;
+    _wsSetSlotRsStatus('Signing in to RobotStreamer…');
     try {
         const data = await api('/robotstreamer/integration/login', {
             method: 'POST',
-            body: { user_name, password, managed_stream_id: _wsState.selectedId },
+            body: { user_name, password: password.value, managed_stream_id: slot },
         });
+        password.value = '';
+        if (_wsState.selectedId !== slot) return;
         const integration = data.integration || {};
-        _wsPopulateSlotRsRobotSelect(data.available_robots || integration.available_robots || [], integration.robot_id || '');
-        // Token is now stored server-side — clear the password and reflect it in the token field.
-        const pw = document.getElementById('ws-rs-rs-password'); if (pw) pw.value = '';
-        const tokenField = document.getElementById('ws-rs-rs-token');
-        if (tokenField) { tokenField.value = ''; tokenField.placeholder = '✓ Token fetched & stored — leave blank'; }
-        const n = data.robot_count ?? (data.available_robots || []).length;
-        if (n === 1 && integration.robot_id) {
-            _wsSetSlotRsStatus(`Logged in as ${data.user_name}. Selected robot ${integration.stream_name || integration.robot_id} — just click Save.`, 'success');
-        } else if (n > 1) {
-            _wsSetSlotRsStatus(`Logged in as ${data.user_name}. Pick your robot below, then Save.`, 'success');
+        const robots = data.available_robots || integration.available_robots || [];
+        _wsSlotRsIntegration = {
+            ...integration,
+            robot_id: robots.some(robot => String(robot.robot_id) === String(integration.robot_id)) ? integration.robot_id : '',
+            available_robots: robots,
+        };
+        if (!isCurrent()) return;
+        const token = document.getElementById('ws-rs-rs-token');
+        token.value = '';
+        token.placeholder = 'Token saved for this slot';
+        document.getElementById('ws-rs-rs-robot-input').value = '';
+        user.closest('details').open = false;
+        if (_wsPopulateSlotRsRobotCards(robots)) {
+            _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
         } else {
-            _wsSetSlotRsStatus(`Logged in as ${data.user_name}, but no robots were found — create one on RobotStreamer first.`, 'error');
+            _wsSetSlotRsStatus('No robots found. Create one on RobotStreamer, then sign in again.', 'error');
         }
     } catch (err) {
-        _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
-    }
-}
-
-async function _wsValidateSlotRs() {
-    const payload = _wsGetSlotRsFormData();
-    _wsSetSlotRsStatus('Validating RobotStreamer settings…', 'info');
-    try {
-        const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
-        const integration = data.integration || {};
-        _wsPopulateSlotRsRobotSelect(integration.available_robots, integration.robot_id);
-        _wsSetSlotRsStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`} as ${integration.owner_name || integration.owner_id || 'unknown owner'}.`, 'success');
-    } catch (err) {
-        _wsSetSlotRsStatus(err?.message || 'RobotStreamer validation failed', 'error');
+        if (isCurrent()) _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
+    } finally {
+        button.disabled = false;
     }
 }
 
@@ -4637,18 +4658,23 @@ function _wsSyncRestreamTransport() {
 
 function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     if (document.getElementById('ws-rs-platform')) return false;
+    const slot = _wsState.selectedId;
+    const trigger = document.activeElement;
     const isRsEdit = !!existing?.__rs;
     if (isRsEdit) existing = null; // RS config comes from _wsSlotRsIntegration, not a destination row
     _wsRestreamEditDestId = existing ? existing.id : null;
     const isEdit = !!existing;
     const overlay = document.createElement('div');
-    overlay.className = 'bc-ws-confirm-overlay';
+    overlay.className = 'bc-ws-confirm-overlay bc-restream-overlay';
 
-    const selPlatform = isRsEdit ? 'robotstreamer' : (existing?.platform || '');
+    const selPlatform = isRsEdit ? 'robotstreamer' : (existing?.platform || 'twitch');
     // The Go Live recovery editor edits this RTMP/SRT destination, never another slot's
     // RobotStreamer integration or OAuth connection.
     const plats = Object.entries(_wsRestreamPlatforms).filter(([, p]) => !recovery || !p.isRobotStreamer).map(([id, p]) =>
-        `<option value="${id}" ${selPlatform === id ? 'selected' : ''}>${esc(p.name)}</option>`
+        `<button type="button" class="bc-restream-platform-tile" data-restream-platform="${id}"
+            aria-pressed="${selPlatform === id}" style="--bc-platform-color:${p.color}">
+            <i class="${p.icon}" aria-hidden="true"></i><span>${esc(p.name)}</span>
+        </button>`
     ).join('');
 
     const qualityOpts = ['auto', 'low', 'medium', 'high', 'ultra', 'source'].map(q =>
@@ -4656,195 +4682,251 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     ).join('');
 
     overlay.innerHTML = `
-    <div class="bc-ws-confirm-dialog" style="max-width:480px">
-        <h3><i class="fa-solid fa-tower-broadcast"></i> ${isEdit ? 'Edit' : 'Add'} Restream Destination</h3>
-        <div class="form-group">
-            <label>Platform</label>
-            <select id="ws-rs-platform" class="form-input" onchange="_wsRestreamPlatformChanged()">
-                ${plats}
-            </select>
-        </div>
-        <div id="ws-rs-robotstreamer-fields" style="display:none">
-            <div style="background:rgba(74,158,255,0.1);border:1px solid rgba(74,158,255,0.3);border-radius:8px;padding:12px;margin:8px 0">
-                <p style="margin:0;font-size:0.82rem;color:var(--text-secondary)"><i class="fa-solid fa-robot" style="color:#4a9eff"></i> <strong>RobotStreamer</strong> uses a dedicated WebSocket connection (not RTMP). The token and robot below apply to <strong>this stream slot only</strong> — each slot can restream to a different robot.</p>
-            </div>
-            <div class="form-group">
-                <label><i class="fa-solid fa-sparkles" style="color:#4a9eff"></i> Easiest: log in with RobotStreamer</label>
-                <div style="display:flex;gap:8px">
-                    <input type="text" id="ws-rs-rs-username" class="form-input form-input-sm" style="flex:1" placeholder="RobotStreamer username" autocomplete="off">
-                    <input type="password" id="ws-rs-rs-password" class="form-input form-input-sm" style="flex:1" placeholder="Password" autocomplete="off">
-                </div>
-                <button class="btn btn-small btn-primary" type="button" style="margin-top:6px" onclick="_wsRsLogin()">
-                    <i class="fa-solid fa-right-to-bracket"></i> Log in &amp; fetch robots
-                </button>
-                <p class="muted" style="font-size:0.75rem;margin:6px 0 0">We log in to RobotStreamer to grab your token &amp; robots automatically. Your password is used once and never stored.</p>
-            </div>
-            <div style="text-align:center;color:var(--text-secondary);font-size:0.75rem;margin:2px 0 8px">— or paste your token manually —</div>
-            <div class="form-group">
-                <label>RobotStreamer Token</label>
-                <input type="password" id="ws-rs-rs-token" class="form-input form-input-sm" placeholder="Paste your robotstreamer-token cookie or JWT" autocomplete="off">
-            </div>
-            <div class="form-group">
-                <label>Robot</label>
-                <input type="text" id="ws-rs-rs-robot-input" class="form-input form-input-sm" placeholder="Robot ID or robotstreamer.com/robot/1234 URL">
-                <div style="display:flex;gap:8px;margin-top:6px">
-                    <select id="ws-rs-rs-robot-select" class="form-input" style="flex:1">
-                        <option value="">Validate to load your robots</option>
-                    </select>
-                    <button class="btn btn-small btn-outline" type="button" onclick="_wsValidateSlotRs()">
-                        <i class="fa-solid fa-circle-check"></i> Validate
-                    </button>
-                </div>
-            </div>
-            <div class="bc-ws-row" style="gap:16px">
-                <label class="bc-toggle-label" style="flex:1">
-                    <input type="checkbox" id="ws-rs-rs-enabled" checked>
-                    Auto-restream when live
-                </label>
-                <label class="bc-toggle-label" style="flex:1">
-                    <input type="checkbox" id="ws-rs-rs-mirror-chat" checked>
-                    <i class="fa-solid fa-comments"></i> Mirror RS chat
-                </label>
-            </div>
-            <p id="ws-rs-rs-status" class="muted" style="font-size:0.8rem;margin:8px 0 0"></p>
-        </div>
-        <div id="ws-rs-rtmp-fields">
-            ${recovery ? '' : '<div id="ws-rs-connect" style="display:none"></div>'}
-            <div class="form-group">
-                <label>Name</label>
-                <input type="text" id="ws-rs-name" class="form-input form-input-sm" value="${esc(existing?.name || '')}" placeholder="e.g. My Twitch" maxlength="50">
-            </div>
-            <div class="form-group">
-                <label>Server URL</label>
-                <input type="text" id="ws-rs-server-url" class="form-input form-input-sm" value="${esc(existing?.server_url || '')}" placeholder="rtmp://… rtmps://… or srt://host:port" oninput="_wsSyncRestreamTransport()">
-                <small class="muted" id="ws-rs-transport-hint"></small>
-            </div>
-            <div class="form-group">
-                <label id="ws-rs-stream-key-label">Stream Key</label>
-                <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : 'Paste stream key'}" autocomplete="off">
-            </div>
-            <div id="ws-rs-srt-fields" class="bc-ws-row" style="display:none;gap:8px">
-                <div class="form-group" style="flex:1;margin:0">
-                    <label style="font-size:0.78rem">SRT latency (ms)</label>
-                    <input type="number" id="ws-rs-srt-latency" class="form-input form-input-sm" value="${existing?.srt_latency_ms || ''}" placeholder="120" min="20" max="8000">
-                    <small class="muted">Receiver buffer. 120 ms same-continent; 300–600 ms across oceans or on Wi-Fi.</small>
-                </div>
-                <div class="form-group" style="flex:1;margin:0">
-                    <label style="font-size:0.78rem">SRT passphrase <span class="muted">(optional, 10–79 chars)</span></label>
-                    <input type="password" id="ws-rs-srt-passphrase" class="form-input form-input-sm" value="" placeholder="${existing?.has_srt_passphrase ? '•••••••• (saved — leave blank to keep)' : 'None (unencrypted)'}" autocomplete="off" minlength="10" maxlength="79">
-                    ${existing?.has_srt_passphrase ? '<label class="bc-toggle-label" style="font-size:0.75rem;margin-top:4px"><input type="checkbox" id="ws-rs-srt-clear-pass"> Remove passphrase</label>' : ''}
-                </div>
-            </div>
-            <div class="form-group">
-                <label>Channel URL <span class="muted">(for chat relay)</span></label>
-                <input type="text" id="ws-rs-channel-url" class="form-input form-input-sm" value="${esc(existing?.channel_url || '')}" placeholder="https://twitch.tv/username">
-            </div>
-            <div class="form-group">
-                <label>Quality Preset</label>
-                <select id="ws-rs-quality" class="form-input">${qualityOpts}</select>
-            </div>
-            <div class="bc-ws-toggle-group">
-                <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-tower-broadcast"></i> Restream</div>
-                <div class="bc-ws-toggle-grid">
-                    <label class="bc-toggle-label bc-ws-toggle-chip">
-                        <input type="checkbox" id="ws-rs-enabled" ${existing ? (existing.enabled ? 'checked' : '') : 'checked'}>
-                        <span>Enabled</span>
+    <div class="bc-ws-confirm-dialog bc-restream-sheet" role="dialog" aria-modal="true" aria-labelledby="ws-rs-title">
+        <header class="bc-restream-sheet-header">
+            <h3 id="ws-rs-title" tabindex="-1">${isEdit || isRsEdit ? 'Edit' : 'Add'} Restream Destination</h3>
+        </header>
+        <div class="bc-restream-sheet-body">
+            <input type="hidden" id="ws-rs-platform" value="${esc(selPlatform)}">
+            <fieldset class="bc-restream-choices">
+                <legend>Platform</legend>
+                <div class="bc-restream-platform-tiles">${plats}</div>
+            </fieldset>
+            <div id="ws-rs-robotstreamer-fields" style="display:none">
+                <details class="bc-restream-disclosure" id="ws-rs-rs-sign-in" ${_wsSlotRsIntegration?.has_token ? '' : 'open'}>
+                    <summary>Sign in to RobotStreamer</summary>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-username">Username</label>
+                        <input type="text" id="ws-rs-rs-username" class="form-input" autocomplete="username">
+                    </div>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-password">Password</label>
+                        <input type="password" id="ws-rs-rs-password" class="form-input" autocomplete="current-password">
+                    </div>
+                    <button class="btn btn-primary" type="button" id="ws-rs-rs-login">Sign in</button>
+                </details>
+                <fieldset class="bc-restream-choices" hidden>
+                    <legend>Robots</legend>
+                    <div id="ws-rs-rs-robot-list" class="bc-restream-robot-list"></div>
+                </fieldset>
+                <details class="bc-restream-disclosure">
+                    <summary>Advanced</summary>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-token">RobotStreamer token</label>
+                        <input type="password" id="ws-rs-rs-token" class="form-input" autocomplete="off">
+                    </div>
+                    <div class="form-group">
+                        <label for="ws-rs-rs-robot-input">Robot ID or URL</label>
+                        <input type="text" id="ws-rs-rs-robot-input" class="form-input" placeholder="e.g. 1234">
+                    </div>
+                </details>
+                <div class="bc-ws-row" style="gap:16px">
+                    <label class="bc-toggle-label" style="flex:1">
+                        <input type="checkbox" id="ws-rs-rs-enabled" checked>
+                        Auto-restream when live
                     </label>
-                    <label class="bc-toggle-label bc-ws-toggle-chip">
-                        <input type="checkbox" id="ws-rs-auto-start" ${existing?.auto_start ? 'checked' : ''}>
-                        <i class="fa-solid fa-bolt"></i><span>Auto-start</span>
-                    </label>
-                    <label class="bc-toggle-label bc-ws-toggle-chip" title="Mirror this platform's chat into your OpenVibe chat">
-                        <input type="checkbox" id="ws-rs-chat-relay" ${existing?.chat_relay ? 'checked' : ''}>
-                        <i class="fa-solid fa-comments"></i><span>Chat relay</span>
+                    <label class="bc-toggle-label" style="flex:1">
+                        <input type="checkbox" id="ws-rs-rs-mirror-chat" checked>
+                        <i class="fa-solid fa-comments"></i> Mirror RS chat
                     </label>
                 </div>
             </div>
-            <div class="bc-ws-toggle-group bc-ws-pc-only">
-                <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-sparkles"></i> PowerChat overlay</div>
-                <div class="bc-ws-toggle-grid">
-                    <label class="bc-toggle-label bc-ws-toggle-chip" title="Forward this platform's relayed chat to your PowerChat overlay (needs Chat relay)">
-                        <input type="checkbox" id="ws-rs-powerchat-relay" ${(!existing || existing.powerchat_relay !== false) ? 'checked' : ''}>
-                        <i class="fa-solid fa-comment-dots"></i><span>Send chat</span>
-                    </label>
-                    <label class="bc-toggle-label bc-ws-toggle-chip" title="Include this platform's viewers in the total viewer count sent to PowerChat">
-                        <input type="checkbox" id="ws-rs-powerchat-views" ${(!existing || existing.powerchat_count_views !== false) ? 'checked' : ''}>
-                        <i class="fa-solid fa-eye"></i><span>Count viewers</span>
-                    </label>
+            <div id="ws-rs-rtmp-fields">
+                ${recovery ? '' : '<div id="ws-rs-connect" style="display:none"></div>'}
+                <div class="form-group">
+                    <label for="ws-rs-name">Name</label>
+                    <input type="text" id="ws-rs-name" class="form-input form-input-sm" value="${esc(existing?.name || '')}" placeholder="e.g. My Twitch" maxlength="50">
                 </div>
-            </div>
-            <details style="margin-top:8px">
-                <summary style="font-size:0.82rem;color:var(--text-secondary);cursor:pointer"><i class="fa-solid fa-sliders"></i> Custom Encoding Overrides</summary>
-                <div class="bc-ws-row" style="margin-top:8px">
+                <div class="form-group">
+                    <label for="ws-rs-server-url">Server URL</label>
+                    <input type="text" id="ws-rs-server-url" class="form-input form-input-sm" value="${esc(existing?.server_url || '')}" placeholder="rtmp://… rtmps://… or srt://host:port" oninput="_wsSyncRestreamTransport()">
+                    <small class="muted" id="ws-rs-transport-hint"></small>
+                </div>
+                <div class="form-group">
+                    <label id="ws-rs-stream-key-label" for="ws-rs-stream-key">Stream Key</label>
+                    <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : 'Paste stream key'}" autocomplete="off">
+                </div>
+                <div id="ws-rs-srt-fields" class="bc-ws-row" style="display:none;gap:8px">
                     <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem">Video Bitrate (kbps)</label>
-                        <input type="number" id="ws-rs-video-bitrate" class="form-input form-input-sm" value="${existing?.custom_video_bitrate || ''}" placeholder="Auto" min="500" max="50000">
+                        <label style="font-size:0.78rem">SRT latency (ms)</label>
+                        <input type="number" id="ws-rs-srt-latency" class="form-input form-input-sm" value="${existing?.srt_latency_ms || ''}" placeholder="120" min="20" max="8000">
+                        <small class="muted">Receiver buffer. 120 ms same-continent; 300–600 ms across oceans or on Wi-Fi.</small>
                     </div>
                     <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem">Audio Bitrate (kbps)</label>
-                        <input type="number" id="ws-rs-audio-bitrate" class="form-input form-input-sm" value="${existing?.custom_audio_bitrate || ''}" placeholder="Auto" min="32" max="512">
-                    </div>
-                    <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem">FPS</label>
-                        <input type="number" id="ws-rs-fps" class="form-input form-input-sm" value="${existing?.custom_fps || ''}" placeholder="Auto" min="15" max="120">
-                    </div>
-                    <div class="form-group" style="flex:1;margin:0">
-                        <label style="font-size:0.78rem" title="x264 speed/quality trade-off. Faster presets use less CPU (safer with several destinations); slower ones look better at the same bitrate.">Encoder speed</label>
-                        <select id="ws-rs-encoder-preset" class="form-input form-input-sm">
-                            ${['', 'ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow'].map(v => `<option value="${v}" ${(existing?.custom_encoder_preset || '') === v ? 'selected' : ''}>${v ? v : 'Auto (per preset)'}</option>`).join('')}
-                        </select>
+                        <label style="font-size:0.78rem">SRT passphrase <span class="muted">(optional, 10–79 chars)</span></label>
+                        <input type="password" id="ws-rs-srt-passphrase" class="form-input form-input-sm" value="" placeholder="${existing?.has_srt_passphrase ? '•••••••• (saved — leave blank to keep)' : 'None (unencrypted)'}" autocomplete="off" minlength="10" maxlength="79">
+                        ${existing?.has_srt_passphrase ? '<label class="bc-toggle-label" style="font-size:0.75rem;margin-top:4px"><input type="checkbox" id="ws-rs-srt-clear-pass"> Remove passphrase</label>' : ''}
                     </div>
                 </div>
-                <p class="muted" style="font-size:.75rem;margin:6px 0 0">Browser and WHIP sources are re-encoded on the server with these settings; an OBS/RTMP source is forwarded as-is (codec copy), so only the destination sees them.</p>
-            </details>
+                <div class="form-group">
+                    <label for="ws-rs-channel-url">Channel URL <span class="muted">(for chat relay)</span></label>
+                    <input type="text" id="ws-rs-channel-url" class="form-input form-input-sm" value="${esc(existing?.channel_url || '')}" placeholder="https://twitch.tv/username">
+                </div>
+                <div class="form-group">
+                    <label for="ws-rs-quality">Quality Preset</label>
+                    <select id="ws-rs-quality" class="form-input">${qualityOpts}</select>
+                </div>
+                <div class="bc-ws-toggle-group">
+                    <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-tower-broadcast"></i> Restream</div>
+                    <div class="bc-ws-toggle-grid">
+                        <label class="bc-toggle-label bc-ws-toggle-chip">
+                            <input type="checkbox" id="ws-rs-enabled" ${existing ? (existing.enabled ? 'checked' : '') : 'checked'}>
+                            <span>Enabled</span>
+                        </label>
+                        <label class="bc-toggle-label bc-ws-toggle-chip">
+                            <input type="checkbox" id="ws-rs-auto-start" ${existing?.auto_start ? 'checked' : ''}>
+                            <i class="fa-solid fa-bolt"></i><span>Auto-start</span>
+                        </label>
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Mirror this platform's chat into your OpenVibe chat">
+                            <input type="checkbox" id="ws-rs-chat-relay" ${existing?.chat_relay ? 'checked' : ''}>
+                            <i class="fa-solid fa-comments"></i><span>Chat relay</span>
+                        </label>
+                    </div>
+                </div>
+                <div class="bc-ws-toggle-group bc-ws-pc-only">
+                    <div class="bc-ws-toggle-group-title"><i class="fa-solid fa-sparkles"></i> PowerChat overlay</div>
+                    <div class="bc-ws-toggle-grid">
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Forward this platform's relayed chat to your PowerChat overlay (needs Chat relay)">
+                            <input type="checkbox" id="ws-rs-powerchat-relay" ${(!existing || existing.powerchat_relay !== false) ? 'checked' : ''}>
+                            <i class="fa-solid fa-comment-dots"></i><span>Send chat</span>
+                        </label>
+                        <label class="bc-toggle-label bc-ws-toggle-chip" title="Include this platform's viewers in the total viewer count sent to PowerChat">
+                            <input type="checkbox" id="ws-rs-powerchat-views" ${(!existing || existing.powerchat_count_views !== false) ? 'checked' : ''}>
+                            <i class="fa-solid fa-eye"></i><span>Count viewers</span>
+                        </label>
+                    </div>
+                </div>
+                <details style="margin-top:8px">
+                    <summary style="font-size:0.82rem;color:var(--text-secondary);cursor:pointer"><i class="fa-solid fa-sliders"></i> Custom Encoding Overrides</summary>
+                    <div class="bc-ws-row" style="margin-top:8px">
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem">Video Bitrate (kbps)</label>
+                            <input type="number" id="ws-rs-video-bitrate" class="form-input form-input-sm" value="${existing?.custom_video_bitrate || ''}" placeholder="Auto" min="500" max="50000">
+                        </div>
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem">Audio Bitrate (kbps)</label>
+                            <input type="number" id="ws-rs-audio-bitrate" class="form-input form-input-sm" value="${existing?.custom_audio_bitrate || ''}" placeholder="Auto" min="32" max="512">
+                        </div>
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem">FPS</label>
+                            <input type="number" id="ws-rs-fps" class="form-input form-input-sm" value="${existing?.custom_fps || ''}" placeholder="Auto" min="15" max="120">
+                        </div>
+                        <div class="form-group" style="flex:1;margin:0">
+                            <label style="font-size:0.78rem" title="x264 speed/quality trade-off. Faster presets use less CPU (safer with several destinations); slower ones look better at the same bitrate.">Encoder speed</label>
+                            <select id="ws-rs-encoder-preset" class="form-input form-input-sm">
+                                ${['', 'ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow'].map(v => `<option value="${v}" ${(existing?.custom_encoder_preset || '') === v ? 'selected' : ''}>${v ? v : 'Auto (per preset)'}</option>`).join('')}
+                            </select>
+                        </div>
+                    </div>
+                    <p class="muted" style="font-size:.75rem;margin:6px 0 0">Browser and WHIP sources are re-encoded on the server with these settings; an OBS/RTMP source is forwarded as-is (codec copy), so only the destination sees them.</p>
+                </details>
+            </div>
         </div>
-        <div class="bc-ws-confirm-actions" style="margin-top:16px">
-            <button class="btn btn-small" id="ws-rs-cancel">Cancel</button>
-            <button class="btn btn-small btn-primary" id="ws-rs-save">
-                <i class="fa-solid fa-floppy-disk"></i> ${isEdit ? 'Save' : 'Add'}
-            </button>
-        </div>
+        <footer class="bc-restream-sheet-footer">
+            <p id="ws-rs-rs-status" role="status"></p>
+            <div class="bc-ws-confirm-actions">
+                <button type="button" class="btn" id="ws-rs-cancel">Cancel</button>
+                <button type="button" class="btn btn-primary" id="ws-rs-save">Save</button>
+            </div>
+        </footer>
     </div>`;
 
     document.body.appendChild(overlay);
-    _wsSyncRestreamTransport();
-
-    // Apply platform-specific UI on open
-    _wsRestreamPlatformChanged();
-    // Load OAuth connection status, then render the per-platform Connect UI
-    if (!recovery) _wsLoadOAuthStatus().then(() => {
-        _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
+    const field = (id) => document.getElementById(id);
+    const platformField = field('ws-rs-platform');
+    const login = field('ws-rs-rs-login');
+    const save = field('ws-rs-save');
+    let saving = false;
+    const syncSave = () => {
+        let ready;
+        if (_wsRestreamPlatforms[platformField.value]?.isRobotStreamer) {
+            const payload = _wsGetSlotRsFormData(slot);
+            ready = !login.disabled && !!payload.robot_input && !!(payload.token || _wsSlotRsIntegration?.has_token);
+        } else {
+            const hasKey = field('ws-rs-stream-key').value.trim() || existing?.has_key || existing?.stream_key;
+            ready = !!(field('ws-rs-name').value.trim() && field('ws-rs-server-url').value.trim() && hasKey);
+        }
+        save.disabled = saving || _wsState.selectedId !== slot || !ready;
+    };
+    const close = () => {
+        overlay.remove();
+        trigger?.focus({ preventScroll: true });
+    };
+    const tiles = overlay.querySelectorAll('[data-restream-platform]');
+    tiles.forEach(tile => tile.addEventListener('click', () => {
+        const previous = platformField.value;
+        const next = tile.dataset.restreamPlatform;
+        if (previous === next || saving || login.disabled) return;
+        const previousPlatform = _wsRestreamPlatforms[previous];
+        if (!isEdit && field('ws-rs-name').value === previousPlatform?.name) field('ws-rs-name').value = '';
+        if (!isEdit && field('ws-rs-server-url').value === previousPlatform?.defaultUrl) field('ws-rs-server-url').value = '';
+        platformField.value = next;
+        tiles.forEach(item => item.setAttribute('aria-pressed', String(item === tile)));
+        _wsSetSlotRsStatus('');
+        _wsRestreamPlatformChanged();
+        _wsSyncRestreamTransport();
+        syncSave();
+    }));
+    login.addEventListener('click', async () => {
+        if (saving || _wsState.selectedId !== slot) return;
+        const pending = _wsRsLogin(login, slot);
+        syncSave();
+        await pending;
+        if (overlay.isConnected) {
+            if (field('ws-rs-rs-sign-in').open === false) {
+                overlay.querySelector('[name="ws-rs-rs-robot"]:checked')?.focus();
+            }
+            syncSave();
+        }
+    });
+    overlay.addEventListener('input', syncSave);
+    overlay.addEventListener('change', (event) => {
+        if (event.target.name === 'ws-rs-rs-robot') field('ws-rs-rs-robot-input').value = '';
+        syncSave();
+    });
+    field('ws-rs-cancel').onclick = close;
+    overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
+    overlay.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            event.stopPropagation();
+            close();
+        }
+        if (event.key !== 'Tab') return;
+        const focusable = Array.from(overlay.querySelectorAll('button, input, select, summary'))
+            .filter(element => !element.disabled && element.getClientRects().length
+                && (element.type !== 'radio' || element.checked));
+        const first = focusable[0];
+        const last = focusable.at(-1);
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === field('ws-rs-title'))) {
+            event.preventDefault();
+            last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first?.focus();
+        }
     });
 
-    overlay.querySelector('#ws-rs-cancel').onclick = () => overlay.remove();
-    overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
+    _wsRestreamPlatformChanged();
+    _wsSyncRestreamTransport();
+    syncSave();
+    if (!recovery) _wsLoadOAuthStatus().then(() => {
+        if (overlay.isConnected) _wsRenderRestreamConnect(platformField.value);
+    });
 
-    overlay.querySelector('#ws-rs-save').onclick = async () => {
-        const platform = document.getElementById('ws-rs-platform').value;
-        const plat = _wsRestreamPlatforms[platform];
-
-        // RobotStreamer — saved as a per-slot integration, not an RTMP destination row
-        if (plat && plat.isRobotStreamer) {
-            const payload = _wsGetSlotRsFormData();
-            if (!payload.token && !_wsSlotRsIntegration?.has_token) {
-                toast('Paste your RobotStreamer token first', 'error');
-                return;
-            }
-            if (!payload.robot_input && !_wsSlotRsIntegration?.robot_id) {
-                toast('Enter or select a robot', 'error');
-                return;
-            }
-            try {
-                const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
+    const submit = async () => {
+        const platform = platformField.value;
+        // RobotStreamer is a per-slot integration.
+        if (_wsRestreamPlatforms[platform]?.isRobotStreamer) {
+            const data = await api('/robotstreamer/integration', {
+                method: 'PUT', body: _wsGetSlotRsFormData(slot),
+            });
+            if (_wsState.selectedId === slot) {
                 _wsSlotRsIntegration = data.integration || null;
-                _wsApplySlotRsToLiveStreams(_wsState.selectedId, _wsSlotRsIntegration);
+                _wsApplySlotRsToLiveStreams(slot, _wsSlotRsIntegration);
                 _wsRenderRestreamList();
-                overlay.remove();
-                toast('RobotStreamer configured for this stream slot', 'success');
-            } catch (err) {
-                _wsSetSlotRsStatus(err?.message || 'Failed to save RobotStreamer settings', 'error');
-                toast(err?.message || 'Failed to save RobotStreamer settings', 'error');
             }
+            if (overlay.isConnected) close();
+            toast('RobotStreamer configured for this stream slot', 'success');
             return;
         }
 
@@ -4866,45 +4948,49 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             custom_encoder_preset: document.getElementById('ws-rs-encoder-preset')?.value || null,
             srt_latency_ms: parseInt(document.getElementById('ws-rs-srt-latency')?.value) || null,
         };
-        if (!isEdit) body.managed_stream_id = _wsState.selectedId;
+        if (!isEdit) body.managed_stream_id = slot;
         // Passphrase: blank keeps the saved one; the checkbox removes it; text replaces it.
         const passEl = document.getElementById('ws-rs-srt-passphrase');
         if (document.getElementById('ws-rs-srt-clear-pass')?.checked) body.srt_passphrase = '';
         else if (passEl && passEl.value) body.srt_passphrase = passEl.value;
         if (body.srt_passphrase && (body.srt_passphrase.length < 10 || body.srt_passphrase.length > 79)) {
-            toast('SRT passphrase must be 10–79 characters', 'error');
-            return;
+            throw new Error('SRT passphrase must be 10–79 characters');
         }
 
-        if (!body.stream_key) {
-            if (!isEdit || !(existing.has_key || existing.stream_key)) {
-                toast('Stream key is required', 'error');
-                return;
-            }
-            delete body.stream_key;  // keep the saved key; never send the masked display string back
-        }
-
-        try {
+        if (!body.stream_key) delete body.stream_key; // Keep the saved key.
+        const url = isEdit ? `/restream/destinations/${existing.id}` : '/restream/destinations';
+        const data = await api(url, { method: isEdit ? 'PUT' : 'POST', body });
+        if (_wsState.selectedId === slot) {
             if (isEdit) {
-                const data = await api(`/restream/destinations/${existing.id}`, { method: 'PUT', body });
                 const idx = _wsRestreamDests.findIndex(d => d.id === existing.id);
                 if (idx >= 0) _wsRestreamDests[idx] = data.destination;
             } else {
-                const data = await api('/restream/destinations', { method: 'POST', body });
                 _wsRestreamDests.push(data.destination);
             }
             _wsRenderRestreamList();
-            overlay.remove();
-            toast(isEdit ? 'Destination updated' : 'Destination added', 'success');
-            if (recovery && typeof loadRestreamDestinations === 'function') {
-                await loadRestreamDestinations();
-                if (typeof pollRestreamStatus === 'function') await pollRestreamStatus();
-            }
-        } catch (err) {
-            toast(err?.message || 'Failed to save', 'error');
+        }
+        if (overlay.isConnected) close();
+        toast(isEdit ? 'Destination updated' : 'Destination added', 'success');
+        if (recovery && typeof loadRestreamDestinations === 'function') {
+            await loadRestreamDestinations();
+            if (typeof pollRestreamStatus === 'function') await pollRestreamStatus();
         }
     };
-    if (recovery) overlay.querySelector('#ws-rs-name')?.focus({ preventScroll: true });
+    save.onclick = async () => {
+        if (saving || _wsState.selectedId !== slot) return;
+        saving = true;
+        syncSave();
+        _wsSetSlotRsStatus('Saving…');
+        try {
+            await submit();
+        } catch (err) {
+            if (overlay.isConnected) _wsSetSlotRsStatus(err?.message || 'Failed to save', 'error');
+        } finally {
+            saving = false;
+            if (overlay.isConnected) syncSave();
+        }
+    };
+    field(recovery ? 'ws-rs-name' : 'ws-rs-title').focus({ preventScroll: true });
     return true;
 }
 
@@ -5003,7 +5089,13 @@ function _wsConnectPlatform(platform) {
     const left = window.screenX + Math.max(0, (window.outerWidth - w) / 2);
     const top = window.screenY + Math.max(0, (window.outerHeight - h) / 2);
     const popup = window.open(url, 'restream_oauth', `width=${w},height=${h},left=${left},top=${top}`);
-    if (!popup) { toast('Popup blocked — allow popups to connect your account', 'error'); return; }
+    const connectBox = document.getElementById('ws-rs-connect');
+    const showError = (message) => {
+        if (connectBox?.isConnected && document.getElementById('ws-rs-platform').value === platform) {
+            _wsSetSlotRsStatus(message, 'error');
+        }
+    };
+    if (!popup) { showError('Allow popups to connect your account.'); return; }
 
     // Snapshot the current connection so polling only finalizes on a real change
     // (avoids prematurely finishing when the user is already connected).
@@ -5040,7 +5132,7 @@ function _wsConnectPlatform(platform) {
         finished = true;
         cleanup();
         if (payload && payload.ok === false) {
-            toast(payload.error || 'Connection failed', 'error');
+            showError(payload.error || 'Connection failed');
             _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
             return;
         }
@@ -5101,13 +5193,14 @@ function _wsConnectPlatform(platform) {
             return;
         }
         // Popup closed without a new connection (cancel or an error the message channels missed) → stop waiting and say so.
-        if (popup && popup.closed && polls >= 2 && !finished) { cleanup(); finished = true; toast('The sign-in window closed before it finished — try again.', 'error'); return; }
-        if (polls >= 120 && !finished) { cleanup(); finished = true; toast('The sign-in window timed out — try again.', 'error'); } // ~4 min safety cap
+        if (popup && popup.closed && polls >= 2 && !finished) { cleanup(); finished = true; showError('The sign-in window closed before it finished. Try again.'); return; }
+        if (polls >= 120 && !finished) { cleanup(); finished = true; showError('The sign-in window timed out. Try again.'); } // ~4 min safety cap
     }, 2000);
 }
 
 /** Re-run the linked account's stream-key fetch without a new login (e.g. after enabling YouTube live streaming). */
 async function _wsRetryPlatform(platform, destId = null) {
+    const status = document.getElementById('ws-rs-rs-status');
     try {
         const r = await api(`/restream/oauth/${platform}/retry`, { method: 'POST', body: destId != null ? { destination_id: destId } : {} });
         await _wsLoadOAuthStatus();
@@ -5122,18 +5215,23 @@ async function _wsRetryPlatform(platform, destId = null) {
         if (dest && document.querySelector('.bc-ws-confirm-overlay')) _wsShowRestreamForm(dest);
         toast(`${platform === 'youtube' ? 'YouTube' : platform} stream key updated`, 'success');
     } catch (err) {
-        toast(err?.message || 'Could not fetch the stream key', 'error');
+        const message = err?.message || 'Could not fetch the stream key';
+        if (status?.isConnected) _wsSetSlotRsStatus(message, 'error');
+        else if (!status) toast(message, 'error');
     }
 }
 
 async function _wsDisconnectPlatform(platform) {
+    const status = document.getElementById('ws-rs-rs-status');
     try {
         await api(`/restream/oauth/${platform}/connection`, { method: 'DELETE' });
         await _wsLoadOAuthStatus();
         _wsRenderRestreamConnect(document.getElementById('ws-rs-platform')?.value);
         toast(`Disconnected ${platform}`, 'success');
     } catch (err) {
-        toast(err?.message || 'Failed to disconnect', 'error');
+        const message = err?.message || 'Failed to disconnect';
+        if (status?.isConnected) _wsSetSlotRsStatus(message, 'error');
+        else if (!status) toast(message, 'error');
     }
 }
 
@@ -5158,7 +5256,6 @@ function _wsRestreamPlatformChanged() {
         // Prefill from the slot's existing RS config (if any)
         const rs = _wsSlotRsIntegration;
         const tokenEl = document.getElementById('ws-rs-rs-token');
-        const robotEl = document.getElementById('ws-rs-rs-robot-input');
         const enabledEl = document.getElementById('ws-rs-rs-enabled');
         const mirrorEl = document.getElementById('ws-rs-rs-mirror-chat');
         if (tokenEl) {
@@ -5167,13 +5264,10 @@ function _wsRestreamPlatformChanged() {
                 ? 'Token saved for this slot — paste a new one only to replace it'
                 : 'Paste your robotstreamer-token cookie or JWT';
         }
-        if (robotEl && rs?.robot_id && !robotEl.value) robotEl.value = rs.robot_id;
         if (enabledEl && rs) enabledEl.checked = !!rs.enabled;
         if (mirrorEl && rs) mirrorEl.checked = rs.mirror_chat !== false;
-        _wsPopulateSlotRsRobotSelect(rs?.available_robots || [], rs?.robot_id || '');
-        _wsSetSlotRsStatus(rs
-            ? `Configured for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.`
-            : 'This config applies only to the current stream slot.', 'info');
+        _wsPopulateSlotRsRobotCards(rs?.available_robots, rs?.robot_id);
+        if (rs?.robot_id) _wsSetSlotRsStatus(`Saved for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.`);
     } else {
         if (plat && urlInput && !urlInput.value) {
             urlInput.value = plat.defaultUrl || '';

@@ -31,6 +31,11 @@ const studioPaused = { ...durable, id: 12, managed_stream_id: 1, name: 'Paused S
 const needsRelink = { ...original, id: 24, name: 'Go Live account destination', platform: 'twitch' };
 const relinkIssue = issues.issue('token_revoked', 'twitch');
 const connection = issues.forStatus(issues.issue('ingest_unreachable', 'custom'), { status: 'error', restartScheduled: true });
+const robots = [
+    { robot_id: 31, robot_name: 'Workshop', status: 'offline' },
+    { robot_id: 32, robot_name: 'Garden', status: 'online' },
+    { robot_id: 33, robot_name: 'Desk', status: 'online' },
+];
 const testHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/broadcast.css"></head><body>
 <div id="bc-restream-control"></div><div id="bc-ws-restream-list"></div>
@@ -38,9 +43,11 @@ const testHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="v
 const dest = ${JSON.stringify(original)}, studio = ${JSON.stringify(different)}, paused = ${JSON.stringify(durable)}, studioPaused = ${JSON.stringify(studioPaused)};
 const connection = ${JSON.stringify(connection)}, needsRelink = ${JSON.stringify(needsRelink)}, relinkIssue = ${JSON.stringify(relinkIssue)};
 const _wsState = { selectedId: 1 };
-const broadcastState = { activeStreamId: 901 };
+const broadcastState = { activeStreamId: 901, streams: new Map() };
 let currentSlot = 2;
 const calls = [], notices = [], actions = [];
+const robots = ${JSON.stringify(robots)};
+let rejectRobotSave = true;
 let polls = 0;
 const retryAt = Date.now() + 45000;
 document.addEventListener('ov-restream-issue-action', (e) => actions.push(e.detail));
@@ -50,6 +57,7 @@ function updateRsRestreamSlotUI() {}
 function _glSyncRestreams() {}
 function toast(text, tone) { notices.push([text, tone]); }
 function _wsConnectPlatform() { calls.push({ url: 'unexpected-oauth-popup' }); }
+async function _wsLoadOAuthStatus() { return {}; }
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function api(url, opts) {
     calls.push({ url, method: opts?.method || 'GET', body: opts?.body });
@@ -61,6 +69,12 @@ async function api(url, opts) {
             { destId: 22, status: 'error', issue: connection, nextRestartAt: retryAt - (polls - 1) * 5000 },
             { destId: 24, status: 'failed', issue: relinkIssue }
         ] } };
+    }
+    if (url === '/robotstreamer/integration/login') return { user_name: 'my-robots', available_robots: robots,
+        integration: { has_token: true, robot_id: null, available_robots: robots } };
+    if (url === '/robotstreamer/integration' && opts?.method === 'PUT') {
+        if (rejectRobotSave) { rejectRobotSave = false; throw new Error('RobotStreamer is temporarily busy'); }
+        return { integration: { has_token: true, robot_id: opts.body.robot_input, enabled: 1, available_robots: robots } };
     }
     if (url === '/restream/destinations/22' && opts?.method === 'PUT') return { destination: { ...dest, ...opts.body } };
     if (url === '/restream/destinations/23/start' && opts?.method === 'POST') return { ok: true };
@@ -92,7 +106,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
     try {
         for (const width of [390, 1280]) {
             const ctx = await browser.newContext();
-            const p = await h.openPage(browser, ctx, { width, height: 900 });
+            const p = await h.openPage(browser, ctx, { width, height: width === 390 ? 580 : 900 });
             await captureTimer(p, { kind: 'interval', name: 'pollRestreamStatus', period: 5000 });
             await gotoReady(p, 'http://127.0.0.1:' + server.address().port + '/');
             const edit = '#bc-restream-control [data-dest="22"] [data-ovri="edit"]';
@@ -137,6 +151,43 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await h.eventually(async () => assert.deepEqual(await p.evaluate('notices.at(-1)'),
                 ['Could not start the restream. Try again or check the destination settings.', 'error']));
             assert.ok(await p.evaluate("!calls.some(x => x.url.includes('oauth'))"));
+            await p.evaluate('_wsShowRestreamForm()');
+            assert.ok(await p.evaluate("!!document.querySelector('.bc-restream-sheet-body')"),
+                'the restream sheet has its own scrolling body and keeps the header and Save outside it');
+            const fit = () => p.evaluate(`(() => {
+                const body = document.querySelector('.bc-restream-sheet-body');
+                const save = document.getElementById('ws-rs-save').getBoundingClientRect();
+                const header = document.querySelector('.bc-restream-sheet-header').getBoundingClientRect();
+                return { overflowY: getComputedStyle(body).overflowY, right: save.right, bottom: save.bottom,
+                    left: save.left, top: header.top, viewport: innerHeight, width: innerWidth };
+            })()`);
+            const before = await fit();
+            assert.equal(before.overflowY, 'auto');
+            assert.ok(before.top >= 0 && before.bottom <= before.viewport && before.left >= 0 && before.right <= before.width);
+            if (width === 390) {
+                await p.evaluate("document.querySelector('.bc-restream-sheet-body').scrollTop = 100");
+                assert.ok(await p.evaluate("document.querySelector('.bc-restream-sheet-body').scrollTop > 0"));
+                assert.deepEqual(await fit(), before, 'scrolling the phone sheet leaves the header and Save in place');
+            }
+            assert.ok(await p.evaluate("document.getElementById('ws-rs-save').disabled"), 'a destination needs its details before Save');
+            await p.evaluate("document.querySelector('[data-restream-platform=robotstreamer]').click()");
+            assert.ok(await p.evaluate("!document.querySelector('#ws-rs-robotstreamer-fields').textContent.includes('Validate')"));
+            assert.ok(await p.evaluate("document.getElementById('ws-rs-rs-token').closest('details').open === false"));
+            await p.evaluate(`document.getElementById('ws-rs-rs-username').value = 'my-robots';
+                document.getElementById('ws-rs-rs-password').value = 'test-password';
+                document.getElementById('ws-rs-rs-login').click();`);
+            await h.eventually(async () => assert.equal(await p.evaluate("document.querySelectorAll('[name=ws-rs-rs-robot]').length"), 3));
+            assert.equal(await p.evaluate("document.querySelector('[name=ws-rs-rs-robot]:checked').value"), '32', 'first online robot is selected');
+            assert.equal(await p.evaluate("document.getElementById('ws-rs-rs-password').value"), '');
+            await p.evaluate(`document.querySelector('[name=ws-rs-rs-robot][value="33"]').click(); window.noticesAtSave = notices.length;
+                document.getElementById('ws-rs-save').click();`);
+            await h.eventually(async () => assert.equal(await p.evaluate("document.getElementById('ws-rs-rs-status').textContent"), 'RobotStreamer is temporarily busy'));
+            assert.equal(await p.evaluate('notices.length - noticesAtSave'), 0, 'the inline save error has no duplicate toast');
+            await p.evaluate("document.getElementById('ws-rs-save').click()");
+            await h.eventually(async () => assert.ok(await p.evaluate("!document.getElementById('ws-rs-save')")));
+            const robotSaves = await p.evaluate("calls.filter(x => x.url === '/robotstreamer/integration')");
+            assert.deepEqual(robotSaves.map(x => [x.body.managed_stream_id, x.body.robot_input, x.body.token || '']), [[1, '33', ''], [1, '33', '']]);
+            assert.equal(await p.evaluate("calls.some(x => x.url.includes('/validate'))"), false);
             assert.deepEqual(p.state.errors.filter((e) => e.source === 'exception'), []);
             await p.close();
             await ctx.dispose();
