@@ -2060,19 +2060,20 @@ html[data-ov-motion=off] .hero .hero-primary .hb.hb-stream .hb-ico::before,html[
 body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
 /* The authored copy and the generated headline share a slot from first paint. */
 #page-home .hero .hero-tagline {
-    --hero-headline-size: clamp(30px, 5.2vw, 56px);
-    --hero-headline-lines: 3;
+    --hero-headline-size: clamp(30px, 5.2vw, 46px);
+    --hero-headline-lines: 4;
     min-block-size: calc(var(--hero-headline-lines) * 1.06 * var(--hero-headline-size));
     display: grid;
     align-content: center;
     margin: 0 auto 18px;
+    inline-size: 100%;
     max-width: 1000px;
 }
-@media (max-width: 520px) { #page-home .hero .hero-tagline { --hero-headline-lines: 4; } }
 @media (max-width: 350px) { #page-home .hero .hero-tagline { --hero-headline-lines: 5; } }
 #page-home .hero #hero-tagline-generated[hidden] { display: none; }
 #page-home .hero #hero-tagline-generated {
     display: block; font-size: var(--hero-headline-size); font-weight: 800; line-height: 1.06; letter-spacing: -.025em; color: #f8fafc;
+    justify-self: stretch;
     overflow-wrap: anywhere;
     text-shadow: 0 2px 24px rgba(0, 0, 0, .45); text-wrap: balance;
 }
