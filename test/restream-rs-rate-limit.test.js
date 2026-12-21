@@ -2,7 +2,10 @@
  * RobotStreamer sign-in attempts are rate limited per person (plan-restream A2):
  * login and validate share one bucket of 10 attempts per minute; the 11th gets
  * 429 without reaching RobotStreamer. Slot-less requests fail slot resolution
- * first and do not consume the bucket; other people are unaffected.
+ * first and do not consume the bucket; other people are unaffected. Only
+ * ACTUAL upstream checks count: unchanged resends (local saves such as
+ * Disable) and incomplete setups never consume quota, changed credentials
+ * do, and a live save's chat-endpoint refresh shares the same bucket.
  *
  *   node test/restream-rs-rate-limit.test.js
  */
@@ -30,7 +33,12 @@ const robotStreamerService = require('../server/integrations/robotstreamer-servi
 let loginCalls = 0;
 let validateCalls = 0;
 robotStreamerService.loginWithCredentials = async () => { loginCalls++; return { token: 'tok-fake', user_id: 7, user_name: 'owner', robots: [] }; };
-robotStreamerService.validateConfiguration = async () => { validateCalls++; return { availableRobots: [], fields: {} }; };
+robotStreamerService.validateConfiguration = async ({ token, robotInput, rateLimitUserId } = {}) => {
+    // Mirror the real method: a metered call consumes the shared bucket first.
+    if (rateLimitUserId != null) robotStreamerService.consumeRsUpstreamCheck(rateLimitUserId);
+    validateCalls++;
+    return { availableRobots: [], fields: { token: token || '', robot_id: robotInput || '' } };
+};
 
 const app = express();
 app.use(express.json());
@@ -57,7 +65,7 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
 (async () => {
     await db.initDb();
     const raw = db.getDb();
-    await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (1, 'alex', 'alex', 'a@x', 'x', 'streamer'), (2, 'bea', 'bea', 'b@x', 'x', 'streamer'), (3, 'cam', 'cam', 'c@x', 'x', 'streamer'), (4, 'dee', 'dee', 'd@x', 'x', 'streamer'), (5, 'eli', 'eli', 'e@x', 'x', 'streamer') ON CONFLICT (id) DO NOTHING`).run();
+    await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (1, 'alex', 'alex', 'a@x', 'x', 'streamer'), (2, 'bea', 'bea', 'b@x', 'x', 'streamer'), (3, 'cam', 'cam', 'c@x', 'x', 'streamer'), (4, 'dee', 'dee', 'd@x', 'x', 'streamer'), (5, 'eli', 'eli', 'e@x', 'x', 'streamer'), (6, 'fay', 'fay', 'f@x', 'x', 'streamer'), (7, 'gil', 'gil', 'g@x', 'x', 'streamer'), (8, 'hal', 'hal', 'h@x', 'x', 'streamer'), (9, 'ivy', 'ivy', 'i@x', 'x', 'streamer') ON CONFLICT (id) DO NOTHING`).run();
     await db.ensureChannel(1);
     const chan = await db.getChannelByUserId(1);
     const runId = Date.now();
@@ -68,6 +76,10 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
     const slotD = await slot('dee-main', 4);
     const slotE = await slot('dee-second', 4);
     const slotF = await slot('eli-main', 5);
+    const slotG = await slot('fay-main', 6);
+    const slotH = await slot('gil-main', 7);
+    const slotI = await slot('hal-main', 8);
+    const slotJ = await slot('ivy-main', 9);
 
     server = app.listen(0, '127.0.0.1');
     await new Promise((r) => server.once('listening', r));
@@ -83,7 +95,7 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
 
     // Validate shares the per-person bucket.
     for (let i = 1; i <= 10; i++) {
-        const r = await call(2, '/api/robotstreamer/integration/validate', { managed_stream_id: slotB, token: 'tok-fake' });
+        const r = await call(2, '/api/robotstreamer/integration/validate', { managed_stream_id: slotB, token: 'tok-fake', robot_input: 'r1' });
         check(`validate ${i} of 10 allowed`, r.status === 200);
     }
     const loginAfterValidate = await call(2, '/api/robotstreamer/integration/login', { managed_stream_id: slotB, user_name: 'owner', password: 'pw' });
@@ -99,14 +111,15 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
     check('slot-less 400s do not burn the bucket', afterSlotless.status === 200);
 
     // Saves that run upstream validation count too (mixed paths, across slots):
-    // 10 token saves on slot D pass, the 11th is 429 without validating, and a
-    // login on the person's OTHER slot is also 429 (one bucket per person).
+    // 10 saves with CHANGED credentials on slot D pass, the 11th is 429 without
+    // validating, and a login on the person's OTHER slot is also 429 (one
+    // bucket per person).
     const validateBefore = validateCalls;
     for (let i = 1; i <= 10; i++) {
-        const r = await call(4, '/api/robotstreamer/integration', { managed_stream_id: slotD, token: 'tok-fake', robot_input: 'r1' }, 'PUT');
+        const r = await call(4, '/api/robotstreamer/integration', { managed_stream_id: slotD, token: `tok-fake-${i}`, robot_input: 'r1' }, 'PUT');
         check(`validating save ${i} of 10 allowed`, r.status === 200);
     }
-    const eleventhSave = await call(4, '/api/robotstreamer/integration', { managed_stream_id: slotD, token: 'tok-fake', robot_input: 'r1' }, 'PUT');
+    const eleventhSave = await call(4, '/api/robotstreamer/integration', { managed_stream_id: slotD, token: 'tok-fake-11', robot_input: 'r1' }, 'PUT');
     check('11th validating save gets 429', eleventhSave.status === 429);
     check('rate-limited save never validates upstream', validateCalls === validateBefore + 10);
     const loginOtherSlot = await call(4, '/api/robotstreamer/integration/login', { managed_stream_id: slotE, user_name: 'owner', password: 'pw' });
@@ -121,6 +134,57 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
     check('tokenless saves never validated upstream', validateCalls === validateBeforeTokenless);
     const loginAfterTokenless = await call(5, '/api/robotstreamer/integration/login', { managed_stream_id: slotF, user_name: 'owner', password: 'pw' });
     check('login still allowed after tokenless saves', loginAfterTokenless.status === 200);
+
+    // Unchanged resends never validate or count â€” even past quota, a local
+    // Disable save (editors resend the saved robot) succeeds. Changed
+    // credentials do count and validate.
+    const setup6 = await call(6, '/api/robotstreamer/integration', { managed_stream_id: slotG, token: 'tok-u6', robot_input: 'r1', enabled: true }, 'PUT');
+    check('first complete save validates', setup6.status === 200);
+    const validateAfterSetup6 = validateCalls;
+    let unchangedOk = true;
+    for (let i = 0; i < 12; i++) {
+        const r = await call(6, '/api/robotstreamer/integration', { managed_stream_id: slotG, token: 'tok-u6', robot_input: 'r1', enabled: true }, 'PUT');
+        if (r.status !== 200) unchangedOk = false;
+    }
+    check('unchanged resends skip validation and quota', unchangedOk && validateCalls === validateAfterSetup6);
+    for (let i = 1; i <= 9; i++) {
+        await call(6, '/api/robotstreamer/integration', { managed_stream_id: slotG, token: `tok-u6-${i}`, robot_input: 'r1', enabled: true }, 'PUT');
+    }
+    const changedWhenFull = await call(6, '/api/robotstreamer/integration', { managed_stream_id: slotG, token: 'tok-u6-new', robot_input: 'r1' }, 'PUT');
+    check('changed credentials at full quota get 429', changedWhenFull.status === 429);
+    const disableWhenFull = await call(6, '/api/robotstreamer/integration', { managed_stream_id: slotG, token: 'tok-u6-9', robot_input: 'r1', enabled: false }, 'PUT');
+    check('Disable with quota full still saves (unchanged robot)', disableWhenFull.status === 200);
+    const row6 = await db.getRobotStreamerIntegrationBySlot(6, slotG);
+    check('Disable persisted at full quota', !!row6 && !row6.enabled);
+
+    // Incomplete setups fail locally and never consume quota.
+    let incompleteAll400 = true;
+    for (let i = 0; i < 12; i++) {
+        const r = await call(7, '/api/robotstreamer/integration', { managed_stream_id: slotH, enabled: true }, 'PUT');
+        if (r.status !== 400) incompleteAll400 = false;
+    }
+    check('incomplete enables fail locally (400)', incompleteAll400);
+    const loginAfterIncomplete = await call(7, '/api/robotstreamer/integration/login', { managed_stream_id: slotH, user_name: 'owner', password: 'pw' });
+    check('incomplete enables did not burn quota', loginAfterIncomplete.status === 200);
+
+    // Incomplete logins (missing password) fail locally, uncounted.
+    for (let i = 0; i < 12; i++) await call(9, '/api/robotstreamer/integration/login', { managed_stream_id: slotJ, user_name: 'owner' });
+    const loginAfterIncompleteLogin = await call(9, '/api/robotstreamer/integration/login', { managed_stream_id: slotJ, user_name: 'owner', password: 'pw' });
+    check('incomplete logins did not burn quota', loginAfterIncompleteLogin.status === 200);
+
+    // A live-save refresh (missing chat endpoint) meters on the same bucket:
+    // one metered refresh plus nine validates fills it; the next refresh is
+    // refused before any upstream validation.
+    await db.upsertRobotStreamerIntegration(8, { token: 'tok-u8', robot_id: 'r1', chat_url: '' }, slotI);
+    const validateBeforeRefresh = validateCalls;
+    await robotStreamerService.refreshIntegration(8, slotI, { rateLimitUserId: 8 });
+    check('metered refresh validates upstream once', validateCalls === validateBeforeRefresh + 1);
+    for (let i = 0; i < 9; i++) await call(8, '/api/robotstreamer/integration/validate', { managed_stream_id: slotI, token: 'tok-u8', robot_input: 'r1' });
+    const validateBeforeRefused = validateCalls;
+    let refreshErr = null;
+    try { await robotStreamerService.refreshIntegration(8, slotI, { rateLimitUserId: 8 }); } catch (err) { refreshErr = err; }
+    check('refresh at full quota is refused before validating',
+        refreshErr?.code === 'RS_RATE_LIMITED' && validateCalls === validateBeforeRefused);
 
     server.close();
     const failed = results.filter(([, ok]) => !ok);

@@ -452,11 +452,37 @@ class RobotStreamerService {
         };
     }
 
-    async validateConfiguration({ token, robotInput }) {
+    // Shared per-person budget for ACTUAL upstream RobotStreamer checks
+    // (10/min): consumed by the routes for login/validate/validating saves,
+    // and by a live save whose start refreshes a missing chat endpoint.
+    // Local failures (incomplete setup) and saves that skip validation never
+    // reach this. Throws with code RS_RATE_LIMITED when the bucket is spent.
+    consumeRsUpstreamCheck(userId) {
+        if (userId == null || userId === '') return;
+        const now = Date.now();
+        const buckets = (this._rsUpstreamBuckets ||= new Map());
+        const stamps = (buckets.get(userId) || []).filter((t) => now - t < 60_000);
+        if (stamps.length >= 10) {
+            buckets.set(userId, stamps);
+            const err = new Error('Too many RobotStreamer sign-in attempts — try again in a minute');
+            err.code = 'RS_RATE_LIMITED';
+            throw err;
+        }
+        stamps.push(now);
+        buckets.set(userId, stamps);
+        if (buckets.size > 256) {
+            for (const [id, list] of buckets) {
+                if (!list.length || now - list[list.length - 1] >= 60_000) buckets.delete(id);
+            }
+        }
+    }
+
+    async validateConfiguration({ token, robotInput, rateLimitUserId }) {
         const resolvedToken = String(token || '').trim();
         const robotId = this.normalizeRobotInput(robotInput);
         if (!resolvedToken) throw new Error('RobotStreamer token is required');
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
+        if (rateLimitUserId != null) this.consumeRsUpstreamCheck(rateLimitUserId);
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
         const tokenPayload = this.decodeToken(resolvedToken) || {};
@@ -479,16 +505,21 @@ class RobotStreamerService {
         };
     }
 
-    // Would saving this payload run upstream validation? (The rate limiter counts
-    // exactly these saves; tokenless saves that skip validation are not counted.)
+    // Would saving this payload run an ACTUAL upstream check? Only these count
+    // against the shared limiter. An unchanged resend (the editors send the
+    // saved token/robot back on purely local saves such as Disable) skips
+    // validation entirely, and an incomplete setup fails locally before any
+    // upstream work — neither consumes quota.
     needsValidation(existing, payload = {}) {
-        const enabled = normalizeBoolean(payload.enabled, existing ? !!existing.enabled : false);
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
         const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
-        return !!providedToken
-            || !!providedRobot
-            || (!existing && enabled)
-            || (!!enabled && (!existing?.token || !existing?.robot_id));
+        const effToken = providedToken || (existing?.token || '');
+        const effRobot = providedRobot || this.normalizeRobotInput(existing?.robot_id || '');
+        if (!effToken || !effRobot) return false;
+        if (existing?.token && existing?.robot_id
+            && effToken === existing.token
+            && effRobot === this.normalizeRobotInput(existing.robot_id)) return false;
+        return !!providedToken || !!providedRobot || !existing?.token || !existing?.robot_id;
     }
 
     async upsertIntegration(userId, payload = {}, managedStreamId = null) {
@@ -502,6 +533,17 @@ class RobotStreamerService {
 
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
         const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
+        // An intended setup that stays incomplete still fails locally (as
+        // before) — it just never consumes upstream-check quota.
+        const effToken = providedToken || (existing?.token || '');
+        const effRobot = providedRobot || this.normalizeRobotInput(existing?.robot_id || '');
+        const setupIntended = !!providedToken || !!providedRobot
+            || (updates.enabled === 1 && (!existing?.token || !existing?.robot_id));
+        if (setupIntended && (!effToken || !effRobot)) {
+            throw new Error(!effToken
+                ? 'RobotStreamer token is required'
+                : 'RobotStreamer robot ID or stream URL is required');
+        }
         const needsValidation = this.needsValidation(existing, payload);
 
         let availableRobots = [];
@@ -521,12 +563,16 @@ class RobotStreamerService {
         };
     }
 
-    async refreshIntegration(userId, managedStreamId = null) {
+    async refreshIntegration(userId, managedStreamId = null, opts = {}) {
         const slotId = managedStreamId || null;
         if (!slotId) return null;   // per slot only: there is no account-level row to refresh
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         if (!existing?.token || !existing?.robot_id) return existing;
-        const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
+        const validated = await this.validateConfiguration({
+            token: existing.token,
+            robotInput: existing.robot_id,
+            rateLimitUserId: opts.rateLimitUserId,
+        });
         return await db.upsertRobotStreamerIntegration(userId, {
             ...validated.fields,
             enabled: existing.enabled,
@@ -591,7 +637,7 @@ class RobotStreamerService {
 
         if (!integration.chat_url) {
             try {
-                integration = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null);
+                integration = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null, { rateLimitUserId: opts.rateLimitUserId });
             } catch (err) {
                 console.warn(`[RS] Failed refreshing integration for stream ${stream.id}:`, err.message);
                 return null;

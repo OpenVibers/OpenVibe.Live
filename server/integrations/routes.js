@@ -41,36 +41,24 @@ async function requireSlotId(req, res) {
     return slotId;
 }
 
-// Upstream RobotStreamer validation is rate limited per person: login, validate
-// and saves that validate (PUT with a token/robot, or enabling) share one bucket
-// of 10 attempts per minute, so a scripted retry loop cannot pound
-// robotstreamer.com through us. Tokenless saves that skip validation are not
-// counted. Slot resolution runs first, so malformed requests (400/403) never
+// Only ACTUAL upstream RobotStreamer checks count against the shared
+// per-person budget (10/min, in the service so the live-save refresh shares
+// it): login/validate count when the request is complete enough to reach
+// upstream, and a PUT counts only when needsValidation says it will validate
+// (changed credentials — unchanged resends and incomplete setups never
+// count). Slot resolution runs first, so malformed requests (400/403) never
 // consume the bucket.
-const RS_AUTH_WINDOW_MS = 60_000;
-const RS_AUTH_MAX = 10;
-const rsAuthAttempts = new Map(); // userId -> attempt timestamps still in the window
-
-function rsAuthRateLimited(userId) {
-    const now = Date.now();
-    const stamps = (rsAuthAttempts.get(userId) || []).filter((t) => now - t < RS_AUTH_WINDOW_MS);
-    if (stamps.length >= RS_AUTH_MAX) {
-        rsAuthAttempts.set(userId, stamps);
+function tryConsumeRsCheck(userId) {
+    try {
+        robotStreamerService.consumeRsUpstreamCheck(userId);
         return true;
+    } catch {
+        return false;
     }
-    stamps.push(now);
-    rsAuthAttempts.set(userId, stamps);
-    // Expire idle entries so the map cannot grow without bound.
-    if (rsAuthAttempts.size > 256) {
-        for (const [id, list] of rsAuthAttempts) {
-            if (!list.length || now - list[list.length - 1] >= RS_AUTH_WINDOW_MS) rsAuthAttempts.delete(id);
-        }
-    }
-    return false;
 }
 
 function rsAuthGuard(req, res) {
-    if (!rsAuthRateLimited(req.user.id)) return false;
+    if (tryConsumeRsCheck(req.user.id)) return false;
     res.set('Retry-After', '60').status(429).json({ error: 'Too many RobotStreamer sign-in attempts — try again in a minute' });
     return true;
 }
@@ -113,13 +101,16 @@ router.get('/integration', requireAuth, async (req, res) => {
 router.post('/integration/validate', requireAuth, async (req, res) => {
     try {
         const slotId = await requireSlotId(req, res);
-        if (slotId === false || rsAuthGuard(req, res)) return;
+        if (slotId === false) return;
 
         const existing = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         const token = typeof req.body.token === 'string' && req.body.token.trim()
             ? req.body.token.trim()
             : existing?.token;
         const robotInput = req.body.robot_input || req.body.robot_id || existing?.robot_id;
+        // Count only a complete request — an incomplete one fails locally in
+        // validateConfiguration without any upstream work.
+        if (token && robotStreamerService.normalizeRobotInput(robotInput || '') && rsAuthGuard(req, res)) return;
         const validated = await robotStreamerService.validateConfiguration({ token, robotInput });
 
         // Cache RS viewer count for this user's active robot
@@ -149,7 +140,13 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
 router.post('/integration/login', requireAuth, async (req, res) => {
     try {
         const slotId = await requireSlotId(req, res);
-        if (slotId === false || rsAuthGuard(req, res)) return;
+        if (slotId === false) return;
+
+        // Count only a complete sign-in attempt; missing credentials fail
+        // locally in loginWithCredentials without upstream work.
+        const loginName = typeof req.body?.user_name === 'string' ? req.body.user_name.trim() : '';
+        const loginPass = typeof req.body?.password === 'string' ? req.body.password : '';
+        if (loginName && loginPass && rsAuthGuard(req, res)) return;
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
@@ -165,9 +162,17 @@ router.post('/integration/login', requireAuth, async (req, res) => {
         let integration = null;
         if (login.robots.length === 1) {
             try {
-                const result = await robotStreamerService.upsertIntegration(
-                    req.user.id, { robot_input: login.robots[0].robot_id }, slotId);
-                integration = result.integration;
+                // The auto-select validation is a second actual upstream check:
+                // meter it too (skipped when the robot is already the saved one).
+                const current = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+                if (robotStreamerService.needsValidation(current, { robot_input: login.robots[0].robot_id })
+                    && !tryConsumeRsCheck(req.user.id)) {
+                    console.warn('[RS] Auto-select validation rate limited; robot not pre-validated');
+                } else {
+                    const result = await robotStreamerService.upsertIntegration(
+                        req.user.id, { robot_input: login.robots[0].robot_id }, slotId);
+                    integration = result.integration;
+                }
             } catch (err) {
                 console.warn('[RS] Auto-select single robot failed:', err.message);
             }
@@ -212,8 +217,9 @@ router.put('/integration', requireAuth, async (req, res) => {
                     robotStreamerService.stopChatBridge(stream.id);
                 }
                 // startForStream handles both the native video publish and
-                // (when mirror_chat is on) the chat bridge.
-                robotStreamerService.startForStream(stream).catch((err) => {
+                // (when mirror_chat is on) the chat bridge. A live save meters
+                // its refresh validation (missing chat endpoint) on the same bucket.
+                robotStreamerService.startForStream(stream, { rateLimitUserId: req.user.id }).catch((err) => {
                     console.warn(`[RS] Failed to start RS integration for stream ${stream.id}:`, err.message);
                 });
             }
