@@ -10,6 +10,7 @@ delete process.env.TURN_AUTH_SECRET;
 delete process.env.TURN_TLS_URL;
 const config = require('../server/config');
 const turn = require('../server/net/turn');
+const cases = require('./helpers/turn-url-cases');
 
 config.turn = config.turn || {};
 config.turn.url = 'turn:turn.example.org:3478';
@@ -50,6 +51,19 @@ assert.deepStrictEqual(urlsFor(udp, tls), [udp, tcp, tls]);
 assert.deepStrictEqual(urlsFor(tls, tls), [tls]);
 assert.deepStrictEqual(urlsFor(tls, 'turns:other.example.org:5349?transport=tcp'), [tls]);
 assert.deepStrictEqual(urlsFor('', tls), []);
+
+// A browser refuses one unusable entry by refusing the whole ICE list, so a value it would refuse
+// must never reach the clients: the plain TURN relay keeps working without the TLS sibling.
+for (const item of cases) {
+    const normalized = turn.normalizeTurnsUrl(item.value);
+    if (item.server === 'yes') {
+        assert.ok(normalized, 'a usable TURN_TLS_URL is kept: ' + item.value);
+        assert.strictEqual(turn.turnEntries(config.turn.url, 'u7', item.value).length, 3, 'the turns: entry joins the list: ' + item.value);
+    } else {
+        assert.strictEqual(normalized, '', 'an unusable TURN_TLS_URL is not a turns: URL: ' + item.value);
+        assert.strictEqual(turn.turnEntries(config.turn.url, 'u7', item.value).length, 2, 'an unusable TURN_TLS_URL never joins the list: ' + item.value);
+    }
+}
 
 // A bare TLS primary keeps main's existing list, without appending a TLS sibling.
 delete process.env.TURN_TLS_URL;

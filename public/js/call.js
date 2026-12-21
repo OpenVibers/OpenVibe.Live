@@ -1391,14 +1391,64 @@ function _createPeerConnection(peerId, initiator, peerInfo) {
     return peer;
 }
 
+/** The peer connection of a call: relay-only, always. A browser refuses one unusable ICE entry by
+ * refusing the whole list, which would cost the call the plain TURN relay that still works, so the
+ * entries this browser accepts are kept and the refused ones are left out. The relay-only policy
+ * stays either way: a call is never made without the relay. */
+function _createRelayPeerConnection(iceServers) {
+    try {
+        return new RTCPeerConnection({ iceServers, iceTransportPolicy: 'relay' });
+    } catch (err) {
+        const usable = _iceServersThisBrowserAccepts(iceServers);
+        if (!usable.length) { console.warn('[Call] ICE config rejected: no connection without the relay', err.message); return null; }
+        try {
+            console.warn('[Call] The browser refused one ICE entry; the relay list keeps the ones it accepts');
+            return new RTCPeerConnection({ iceServers: usable, iceTransportPolicy: 'relay' });
+        } catch (err2) {
+            console.warn('[Call] ICE config rejected: no connection without the relay', err2.message);
+            return null;
+        }
+    }
+}
+
+/** The ICE entries this browser accepts. One unusable URL makes it refuse the whole list, so every
+ * URL is offered on its own, with the credentials it travels with, and the ones it refuses are left
+ * out of the list. */
+function _iceServersThisBrowserAccepts(iceServers) {
+    const usable = [];
+    for (const server of iceServers) {
+        if (!server || typeof server !== 'object') continue;
+        const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+        const accepted = urls.filter((url) => _browserAcceptsIceUrl(url, server));
+        if (!accepted.length) continue;
+        usable.push({ ...server, urls: accepted.length === 1 ? accepted[0] : accepted });
+    }
+    return usable;
+}
+
+/** Whether this browser builds a peer connection with one ICE URL. The credentials travel with it,
+ * so the answer is the one the whole list would get. */
+function _browserAcceptsIceUrl(url, server) {
+    if (!url || !/^(stun|turn|turns):/i.test(String(url))) return false;
+    let probe = null;
+    try {
+        probe = new RTCPeerConnection({ iceServers: [{ urls: url, username: server.username, credential: server.credential }] });
+        return true;
+    } catch {
+        return false;
+    } finally {
+        try { probe?.close(); } catch { /* the probe only answers for the URL */ }
+    }
+}
+
 /** The RTCPeerConnection for a peer record: local tracks, ICE, remote tracks, state handling. */
 function _attachPeerPc(peerId, peer) {
     if (!callState.ws || callState.relaySocket !== callState.ws) return null;
     if (peer.pc) return peer.pc;
     let pc;
     if (!_iceServers.length) { console.warn('[Call] No relay: this connection is not made (calls never connect people directly)'); return null; }
-    try { pc = new RTCPeerConnection({ iceServers: _iceServers, iceTransportPolicy: 'relay' }); }
-    catch (err) { console.warn('[Call] ICE config rejected: no connection without the relay', err.message); return null; }
+    pc = _createRelayPeerConnection(_iceServers);
+    if (!pc) return null;
     peer.pc = pc;
 
     // Add local tracks to the connection
