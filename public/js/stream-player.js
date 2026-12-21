@@ -950,7 +950,7 @@ function createRecvTransportWithIceFallback(device, params, iceServers) {
         // Keep the base TURN endpoint and credentials, then retry the same transport.
         if (error?.name !== 'SyntaxError') throw error;
         // The list this browser accepts: the plain TURN URL loses its transport query, the TLS URL keeps
-        // the one it was given and falls back to its bare form, and a URL the browser refuses is left out.
+        // its own, and a URL the browser refuses is left out.
         const list = (keepTlsQuery) => {
             const out = [];
             const seen = new Set();
