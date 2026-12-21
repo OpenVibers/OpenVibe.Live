@@ -2795,12 +2795,23 @@ async function getRobotStreamerIntegrationForStream(userId, managedStreamId) {
     return null;
 }
 
-async function deleteRobotStreamerIntegrationForSlot(userId, managedStreamId) {
-    if (!managedStreamId) return;
-    await run('DELETE FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ?', [userId, managedStreamId]);
+// Serialize the short DB writes on the owning slot, including when its integration
+// row doesn't exist yet. Capture the displaced token only after obtaining this lock.
+async function lockRobotStreamerSlot(userId, slotId) {
+    return get('SELECT id FROM managed_streams WHERE id = ? AND user_id = ? FOR NO KEY UPDATE', [slotId, userId]);
 }
 
-async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = null) {
+async function deleteRobotStreamerIntegrationForSlot(userId, managedStreamId, { onCommit } = {}) {
+    if (!managedStreamId) return;
+    const database = getDb();
+    await database.tx(async () => {
+        if (!await lockRobotStreamerSlot(userId, managedStreamId)) return;
+        const removed = await get('DELETE FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ? RETURNING token', [userId, managedStreamId]);
+        if (removed && onCommit) database.afterCommit(() => onCommit(removed.token, null));
+    });
+}
+
+async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = null, { onCommit } = {}) {
     const allowed = new Set([
         'enabled',
         'mirror_chat',
@@ -2814,35 +2825,30 @@ async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = 
         'owner_name',
         'last_validated_at',
     ]);
-    // RobotStreamer is configured per stream slot; account-level rows are no longer written.
     const slotId = managedStreamId || null;
     if (!slotId) throw new Error('RobotStreamer settings belong to a stream slot (managed_stream_id is required)');
-    const existing = await getRobotStreamerIntegrationBySlot(userId, slotId);
     const filtered = Object.entries(fields || {}).filter(([key, val]) => allowed.has(key) && val !== undefined);
+    if (!filtered.length) return getRobotStreamerIntegrationBySlot(userId, slotId);
 
-    if (!filtered.length) return existing;
-
-    if (existing) {
-        const updates = [];
-        const params = [];
-        for (const [key, val] of filtered) {
-            updates.push(`${key} = ?`);
-            params.push(val);
+    const database = getDb();
+    return database.tx(async () => {
+        if (!await lockRobotStreamerSlot(userId, slotId)) throw new Error('RobotStreamer stream slot is no longer available');
+        const existing = await getRobotStreamerIntegrationBySlot(userId, slotId);
+        let row;
+        if (existing) {
+            const updates = filtered.map(([key]) => key + ' = ?');
+            const params = filtered.map(([, val]) => val);
+            row = await get(`UPDATE robotstreamer_integrations SET ${updates.join(', ')}, updated_at = ov_now()
+                WHERE id = ? RETURNING *`, [...params, existing.id]);
+        } else {
+            const keys = ['user_id', 'managed_stream_id', ...filtered.map(([key]) => key), 'updated_at'];
+            const placeholders = keys.map(() => '?').join(', ');
+            const params = [userId, slotId, ...filtered.map(([, val]) => val), new Date().toISOString()];
+            row = await get(`INSERT INTO robotstreamer_integrations (${keys.join(', ')}) VALUES (${placeholders}) RETURNING *`, params);
         }
-        updates.push('updated_at = ov_now()');
-        params.push(userId, slotId);
-        await run(`UPDATE robotstreamer_integrations SET ${updates.join(', ')} WHERE user_id = ? AND managed_stream_id IS NOT DISTINCT FROM ?`, params);
-    } else {
-        const keys = ['user_id', 'managed_stream_id', ...filtered.map(([key]) => key), 'updated_at'];
-        const placeholders = keys.map(() => '?').join(', ');
-        const params = [userId, slotId, ...filtered.map(([, val]) => val), new Date().toISOString()];
-        await run(
-            `INSERT INTO robotstreamer_integrations (${keys.join(', ')}) VALUES (${placeholders})`,
-            params,
-        );
-    }
-
-    return await getRobotStreamerIntegrationBySlot(userId, slotId);
+        if (row && onCommit) database.afterCommit(() => onCommit(existing?.token, row.token));
+        return row;
+    });
 }
 
 // ── Restream Destination helpers ─────────────────────────────

@@ -37,7 +37,7 @@ auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
 
 const robotStreamerService = require('../server/integrations/robotstreamer-service');
 let pageLoadCalls = 0;
-let pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
+let pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: '1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: '2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
 robotStreamerService.robotPageLoad = async (...args) => { pageLoadCalls++; return pageLoadImpl(...args); };
 
 const results = [];
@@ -48,19 +48,19 @@ const TTL = 5 * 60_000;
 (async () => {
     // Unit: the cache seam itself.
     const t0 = Date.now();
-    const a = await robotStreamerService.cachedRobots('tok-unit', 'r1', t0);
-    const b = await robotStreamerService.cachedRobots('tok-unit', 'r1', t0 + TTL - 1);
+    const a = await robotStreamerService.cachedRobots('tok-unit', '1', t0);
+    const b = await robotStreamerService.cachedRobots('tok-unit', '1', t0 + TTL - 1);
     check('second read inside 5 min is cached', pageLoadCalls === 1 && b === a && a.length === 2);
-    await robotStreamerService.cachedRobots('tok-unit', 'r1', t0 + TTL);
+    await robotStreamerService.cachedRobots('tok-unit', '1', t0 + TTL);
     check('read after 5 min refetches', pageLoadCalls === 2);
-    await robotStreamerService.cachedRobots('tok-other', 'r1', t0 + TTL);
+    await robotStreamerService.cachedRobots('tok-other', '1', t0 + TTL);
     check('a different token does not share the entry', pageLoadCalls === 3);
     check('cache keys carry no raw token', [...robotStreamerService._robotsCache.keys()].every((k) => !k.includes('tok-unit') && !k.includes('tok-other')));
 
     // Provider error as HTTP 200 (no robots array): not cached, recovery visible.
     pageLoadImpl = async () => ({ error: 'upstream hiccup' });
     let threw = false;
-    try { await robotStreamerService.cachedRobots('tok-err', 'r1'); } catch { threw = true; }
+    try { await robotStreamerService.cachedRobots('tok-err', '1'); } catch { threw = true; }
     check('invalid provider response throws', threw);
 
     // Provider failure as HTTP 200 WITH an empty robots array: still a failure,
@@ -68,29 +68,29 @@ const TTL = 5 * 60_000;
     pageLoadImpl = async () => ({ ok: false, error: 'login required', robots: [] });
     const callsBeforeFailEmpty = pageLoadCalls;
     let threwFailEmpty = false;
-    try { await robotStreamerService.cachedRobots('tok-fail-empty', 'r1'); } catch { threwFailEmpty = true; }
+    try { await robotStreamerService.cachedRobots('tok-fail-empty', '1'); } catch { threwFailEmpty = true; }
     check('failure-as-200 with robots:[] throws and is not cached', threwFailEmpty && pageLoadCalls === callsBeforeFailEmpty + 1
-        && ![...robotStreamerService._robotsCache.keys()].some((k) => k === robotStreamerService.robotsCacheKey('tok-fail-empty', 'r1')));
-    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r9', robot_name: 'Nine', status: 'online', viewers: 1 }] }] });
-    const recovered = await robotStreamerService.cachedRobots('tok-err', 'r1');
-    check('recovery is visible immediately (error was not cached)', recovered.length === 1 && recovered[0].robot_id === 'r9');
+        && ![...robotStreamerService._robotsCache.keys()].some((k) => k === robotStreamerService.robotsCacheKey('tok-fail-empty', '1')));
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: '9', robot_name: 'Nine', status: 'online', viewers: 1 }] }] });
+    const recovered = await robotStreamerService.cachedRobots('tok-err', '1');
+    check('recovery is visible immediately (error was not cached)', recovered.length === 1 && recovered[0].robot_id === '9');
 
     // A genuine empty list caches normally.
     pageLoadImpl = async () => ({ robots: [] });
-    const empty1 = await robotStreamerService.cachedRobots('tok-empty', 'r1');
+    const empty1 = await robotStreamerService.cachedRobots('tok-empty', '1');
     const callsAfterEmpty = pageLoadCalls;
-    const empty2 = await robotStreamerService.cachedRobots('tok-empty', 'r1');
+    const empty2 = await robotStreamerService.cachedRobots('tok-empty', '1');
     check('genuine empty list is cached', empty1.length === 0 && empty2 === empty1 && pageLoadCalls === callsAfterEmpty);
 
     // Concurrent cold reads coalesce to one outbound call.
     let release;
-    pageLoadImpl = () => new Promise((resolve) => { release = () => resolve({ robots: [{ robots: [{ robot_id: 'r5', robot_name: 'Five', status: 'online', viewers: 0 }] }] }); });
+    pageLoadImpl = () => new Promise((resolve) => { release = () => resolve({ robots: [{ robots: [{ robot_id: '5', robot_name: 'Five', status: 'online', viewers: 0 }] }] }); });
     const callsBeforeCoalesce = pageLoadCalls;
-    const p1 = robotStreamerService.cachedRobots('tok-conc', 'r1');
-    const p2 = robotStreamerService.cachedRobots('tok-conc', 'r1');
+    const p1 = robotStreamerService.cachedRobots('tok-conc', '1');
+    const p2 = robotStreamerService.cachedRobots('tok-conc', '1');
     release();
     const [c1, c2] = await Promise.all([p1, p2]);
-    check('concurrent cold reads coalesce', pageLoadCalls === callsBeforeCoalesce + 1 && c1 === c2 && c1[0].robot_id === 'r5');
+    check('concurrent cold reads coalesce', pageLoadCalls === callsBeforeCoalesce + 1 && c1 === c2 && c1[0].robot_id === '5');
 
     // Invalidate a pending flight. The cache cannot decide whether its slot still exists,
     // so it must return a superseded marker and leave the next selection to the mounted GET.
@@ -98,24 +98,24 @@ const TTL = 5 * 60_000;
     let loads = 0;
     pageLoadImpl = async () => {
         if (++loads === 1) await new Promise((resolve) => { release2 = resolve; });
-        return { robots: [{ robots: [{ robot_id: 'r1' }] }] };
+        return { robots: [{ robots: [{ robot_id: '1' }] }] };
     };
-    const staleRead = robotStreamerService.cachedRobots('tok-stale', 'r1');
+    const staleRead = robotStreamerService.cachedRobots('tok-stale', '1');
     robotStreamerService.invalidateRobotsCache('tok-stale');
     release2();
     check('superseded cache lookup neither returns targets nor refetches', await staleRead === null && loads === 1);
 
-    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }] }] });
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: '1', robot_name: 'One', status: 'online', viewers: 3 }] }] });
 
     // Explicit invalidation forces a refetch.
     const callsBeforeInvalidate = pageLoadCalls;
     robotStreamerService.invalidateRobotsCache('tok-unit');
-    await robotStreamerService.cachedRobots('tok-unit', 'r1');
+    await robotStreamerService.cachedRobots('tok-unit', '1');
     check('invalidation forces refetch', pageLoadCalls === callsBeforeInvalidate + 1);
 
     // The cache is bounded.
     pageLoadImpl = async () => ({ robots: [] });
-    for (let i = 0; i < 510; i++) await robotStreamerService.cachedRobots(`tok-bound-${i}`, 'r1');
+    for (let i = 0; i < 510; i++) await robotStreamerService.cachedRobots(`tok-bound-${i}`, '1');
     check('cache is bounded', robotStreamerService._robotsCache.size <= 500);
 
     // Invalidation state does not grow per token: one generation counter, no map.
@@ -123,7 +123,7 @@ const TTL = 5 * 60_000;
     check('invalidation state is bounded (no retained generations or completed flights)', robotStreamerService._robotsGens === undefined && robotStreamerService._robotsGen === undefined && robotStreamerService._robotsInflight.size === 0);
 
     // Served: two GETs for one slot make one outbound page load.
-    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: '1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: '2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
     await db.initDb();
     const raw = db.getDb();
     const runId = Date.now();
@@ -131,7 +131,7 @@ const TTL = 5 * 60_000;
     await db.ensureChannel(41);
     const chan = await db.getChannelByUserId(41);
     const slotId = Number((await db.createManagedStream({ user_id: 41, channel_id: chan.id, slug: `cache-${runId}`, title: 'cache', stream_key: `key-cache-${runId}` })).lastInsertRowid);
-    await db.upsertRobotStreamerIntegration(41, { token: 'tok-served', robot_id: 'r1', owner_id: '7', owner_name: 'owner' }, slotId);
+    await db.upsertRobotStreamerIntegration(41, { token: 'tok-served', robot_id: '1', owner_id: '7', owner_name: 'owner' }, slotId);
 
     const app = express();
     app.use(express.json());
@@ -165,7 +165,7 @@ const TTL = 5 * 60_000;
     // A settings-only save (no upstream validation) still invalidates the cache.
     const callsBeforeSave = pageLoadCalls;
     await robotStreamerService.upsertIntegration(41, { mirror_chat: false }, slotId);
-    await robotStreamerService.cachedRobots('tok-served', 'r1');
+    await robotStreamerService.cachedRobots('tok-served', '1');
     check('settings-only save invalidates cached targets', pageLoadCalls === callsBeforeSave + 1);
     // The committed request uses the current slot row, even when another slot shares its
     // account's cache. Serve all reads/writes via the real router and disposable store.
@@ -217,7 +217,11 @@ const TTL = 5 * 60_000;
         ['failure with targets', { status: 'failed', robots: payload('old').robots }],
         ['invalid nested array', { status: 'ok', robots: [{ robots: {} }] }],
         ['missing robot ID', { status: 'ok', robots: [{ robots: [{ robot_name: 'incomplete' }] }] }],
-        ['nonscalar robot ID', { status: 'ok', robots: [{ robots: [{ robot_id: {} }] }] }],
+        ...[{}, [11], null, false, 0, '0', '000', '', '  ', -1, '-1', '+1', 1.5, '1.5', '1e2', 'null',
+            'undefined', 'unknown', 9007199254740992, '9007199254740992'].map((id) => [
+            'invalid robot ID ' + JSON.stringify(id), payload('ignored invalid ID', id),
+        ]),
+        ['mixed valid and malformed IDs', { robots: [{ robots: [{ robot_id: 11 }] }, { robots: [{ robot_id: '0' }] }] }],
     ]) {
         await reset();
         pageLoadImpl = async (token, robot) => requestedAccounts.length === 1 ? malformed : payload(token, robot);
@@ -318,6 +322,121 @@ const TTL = 5 * 60_000;
     check('delayed and overlapping GETs join one current flight; another account cannot supersede it',
         didJoin && saved.status === 200 && targets(latestOld)[0] === original && targets(latestNew)[0] === original
         && requestedAccounts.length === 2);
+
+    await reset();
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 11 }, { robot_id: '11' }, { robot_id: ' 22 ' }] }] });
+    check('numeric and decimal string IDs serve the same canonical target, with a distinct next target',
+        JSON.stringify((await get()).body.integration.available_robots.map((robot) => robot.robot_id)) === '["11","22"]');
+
+    // Hold a mutation immediately before its actual DB write, not before provider validation.
+    // The second request commits meanwhile. Next load a fresh roster for the intermediate
+    // account on another slot: the delayed write must invalidate the token it truly displaces.
+    const addSlot = async (name) => Number((await db.createManagedStream({ user_id: 41, channel_id: chan.id,
+        slug: name + '-' + runId, title: name, stream_key: name + '-' + runId })).lastInsertRowid);
+    const replacementSlot = await addSlot('cache-replacement');
+    const nextSlot = await addSlot('cache-next-token');
+    const independentSlot = await addSlot('cache-independent');
+    const nextToken = 'fixture-next-account';
+    const independent = 'fixture-independent-account';
+    const addBinding = (slot, token) => db.upsertRobotStreamerIntegration(41, {
+        token, robot_id: '11', enabled: 0, mirror_chat: 1,
+    }, slot);
+    const readPeer = (slot) => send('GET', '', null, slot);
+    const mutateSlot = (kind, token) => {
+        if (kind === 'remove') return send('DELETE');
+        if (kind === 'save') return send('PUT', '', { token, robot_input: '11' });
+        loginToken = token;
+        return send('POST', '/login', { user_name: 'fixture', password: 'fixture-value' });
+    };
+    for (const [delayedKind, fastKind, sameToken] of [
+        ['login', 'save', false], ['save', 'login', false],
+        ['remove', 'login', false], ['login', 'remove', false],
+        ['remove', 'save', false], ['save', 'remove', false],
+        ['login', 'save', true], ['save', 'login', true],
+    ]) {
+        await reset();
+        await addBinding(replacementSlot, replacement);
+        await addBinding(nextSlot, nextToken);
+        await addBinding(independentSlot, independent);
+        robotStreamerService.invalidateRobotsCache(nextToken);
+        robotStreamerService.invalidateRobotsCache(independent);
+        const peer = fastKind === 'remove' ? sharedSlot : replacementSlot;
+        const secondToken = fastKind === 'remove' ? original : replacement;
+        const finalToken = sameToken ? replacement : nextToken;
+        const method = delayedKind === 'remove' ? 'deleteRobotStreamerIntegrationForSlot' : 'upsertRobotStreamerIntegration';
+        const write = db[method];
+        let entered, release;
+        const queued = new Promise((resolve) => { entered = resolve; });
+        const held = new Promise((resolve) => { release = resolve; });
+        db[method] = async function (...args) {
+            // Exactly one delayed write; the next real request uses the real DB helper.
+            db[method] = write;
+            entered();
+            await held;
+            return write(...args);
+        };
+        const delayed = mutateSlot(delayedKind, finalToken);
+        await Promise.race([queued, delayed.then(() => { throw new Error('mutation did not enter its real write'); })]);
+        const fast = await mutateSlot(fastKind, replacement);
+        const initialLabel = (await readPeer(peer)).body.integration.available_robots[0]?.robot_name;
+        await readPeer(nextSlot);
+        await readPeer(independentSlot);
+        let lateFlight, finishLate, lateStarted;
+        if (delayedKind === 'remove' && fastKind === 'save') {
+            // Expire the intermediate generation, hold its refresh, then remove the other slot.
+            // The late reply must join/reuse the committed generation, not install stale targets.
+            robotStreamerService.invalidateRobotsCache(secondToken);
+            const enteredLate = new Promise((resolve) => { lateStarted = resolve; });
+            pageLoadImpl = async (token, robot) => {
+                if (token !== secondToken) return payload(token, robot);
+                lateStarted();
+                return new Promise((resolve) => { finishLate = () => resolve(payload('superseded', robot)); });
+            };
+            lateFlight = readPeer(peer);
+            await Promise.race([enteredLate, lateFlight.then(() => { throw new Error('old intermediate GET did not wait'); })]);
+        }
+        release();
+        const result = await delayed;
+        pageLoadImpl = async (token, robot) => payload(token + '-refreshed', robot);
+        const beforeReaders = requestedAccounts.length;
+        finishLate?.();
+        const [latest, unrelated, newPeer] = await Promise.all([readPeer(peer), readPeer(independentSlot), readPeer(nextSlot)]);
+        const lateResult = lateFlight && await lateFlight;
+        const actual = await db.getRobotStreamerIntegrationBySlot(41, slotId);
+        const requested = requestedAccounts.slice(beforeReaders);
+        const useNext = delayedKind !== 'remove' && !sameToken;
+        check('committed token invalidation: ' + delayedKind + ' after ' + fastKind + (sameToken ? ' (same token)' : ''), fast.status === 200 && result.status === 200
+            && initialLabel === secondToken
+            && (actual?.token || null) === (delayedKind === 'remove' ? null : finalToken)
+            && targets(latest)[0] === (fastKind === 'remove' ? secondToken : secondToken + '-refreshed')
+            && targets(unrelated)[0] === independent && !requested.includes(independent)
+            && targets(newPeer)[0] === (useNext ? nextToken + '-refreshed' : nextToken)
+            && (!lateResult || targets(lateResult)[0] === secondToken + '-refreshed')
+            && requested.filter((token) => token === secondToken).length === (fastKind === 'remove' ? 0 : 1));
+    }
+
+    await reset();
+    await readPeer(sharedSlot);
+    await assert.rejects(raw.tx(async () => {
+        await robotStreamerService.writeIntegration(41, { token: replacement }, slotId);
+        await robotStreamerService.removeIntegration(41, slotId);
+        throw new Error('fixture rolls back');
+    }), /fixture rolls back/);
+    const beforeRollbackRead = requestedAccounts.length;
+    const afterRollback = await readPeer(sharedSlot);
+    check('rolled-back saves and removals cannot invalidate a committed shared roster',
+        (await db.getRobotStreamerIntegrationBySlot(41, slotId))?.token === original
+        && targets(afterRollback)[0] === original && requestedAccounts.length === beforeRollbackRead);
+
+    // No integration row to lock yet. Both ordinary links still complete and each
+    // write returns its own committed snapshot, without violating the slot uniqueness.
+    const unconfigured = await addSlot('cache-unconfigured');
+    const linked = await Promise.all([original, replacement].map((token) =>
+        robotStreamerService.writeIntegration(41, { token, robot_id: '11' }, unconfigured).catch(() => null)));
+    const oneBinding = await raw.prepare('SELECT token FROM robotstreamer_integrations WHERE managed_stream_id = ?').all(unconfigured);
+    check('concurrent first links serialize on the slot, each returning its own row',
+        linked[0]?.token === original && linked[1]?.token === replacement
+        && oneBinding.length === 1 && [original, replacement].includes(oneBinding[0].token));
 
     await new Promise((resolve) => server.close(resolve));
 

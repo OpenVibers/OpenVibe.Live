@@ -366,8 +366,10 @@ class RobotStreamerService {
             try {
                 const data = await this.robotPageLoad(token, robotId);
                 if (inflight.get(key) !== flight) return null;
-                const validId = (id) => (typeof id === 'string' && id.trim() !== '')
-                    || (Number.isSafeInteger(id) && id > 0);
+                const validId = (id) => {
+                    if (typeof id === 'string' && /^\d+$/.test(id.trim())) id = Number(id);
+                    return Number.isSafeInteger(id) && id > 0;
+                };
                 if (this.robotsPageFailed(data) || !Array.isArray(data.robots)
                     || !data.robots.every((owner) => Array.isArray(owner?.robots)
                         && owner.robots.every((robot) => validId(robot?.robot_id)))) {
@@ -544,6 +546,23 @@ class RobotStreamerService {
         };
     }
 
+    invalidateCommittedRobots(previousToken, currentToken) {
+        this.invalidateRobotsCache(previousToken);
+        if (currentToken !== previousToken) this.invalidateRobotsCache(currentToken);
+    }
+
+    writeIntegration(userId, fields, slotId) {
+        return db.upsertRobotStreamerIntegration(userId, fields, slotId, {
+            onCommit: (previousToken, currentToken) => this.invalidateCommittedRobots(previousToken, currentToken),
+        });
+    }
+
+    removeIntegration(userId, slotId) {
+        return db.deleteRobotStreamerIntegrationForSlot(userId, slotId, {
+            onCommit: (removedToken) => this.invalidateRobotsCache(removedToken),
+        });
+    }
+
     async upsertIntegration(userId, payload = {}, managedStreamId = null) {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
@@ -570,11 +589,7 @@ class RobotStreamerService {
             availableRobots = validated.availableRobots;
         }
 
-        // Validation can await the provider; read the displaced account just before a token write.
-        const previous = updates.token ? await db.getRobotStreamerIntegrationBySlot(userId, slotId) : existing;
-        const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
-        // Settings-only saves also invalidate, and other slots may share either token.
-        for (const token of new Set([previous?.token, row?.token])) this.invalidateRobotsCache(token);
+        const row = await this.writeIntegration(userId, updates, slotId);
         return {
             row,
             integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
@@ -587,7 +602,7 @@ class RobotStreamerService {
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         if (!existing?.token || !existing?.robot_id) return existing;
         const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
-        return await db.upsertRobotStreamerIntegration(userId, {
+        return await this.writeIntegration(userId, {
             ...validated.fields,
             enabled: existing.enabled,
             mirror_chat: existing.mirror_chat,

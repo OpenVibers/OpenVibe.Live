@@ -126,15 +126,12 @@ router.post('/integration/login', requireAuth, async (req, res) => {
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
-        const prior = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-        // Persist the fetched token (write-only), then fence both accounts so a
-        // GET cannot repopulate the former token's list during the write.
-        const linked = await db.upsertRobotStreamerIntegration(req.user.id, {
+        // The committed write invalidates both the replaced and linked account.
+        await robotStreamerService.writeIntegration(req.user.id, {
             token: login.token,
             owner_id: login.user_id || undefined,
             owner_name: login.user_name || undefined,
         }, slotId);
-        for (const token of new Set([prior?.token, linked?.token])) robotStreamerService.invalidateRobotsCache(token);
 
         // If the account has exactly one robot, fully configure + validate it now so
         // the user only has to hit Save (or nothing, if they enable it).
@@ -247,9 +244,7 @@ router.delete('/integration', requireAuth, async (req, res) => {
         for (const stream of await liveStreamsForConfig(req.user.id, slotId)) {
             robotStreamerService.stopForStream(stream.id);
         }
-        const removed = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-        await db.deleteRobotStreamerIntegrationForSlot(req.user.id, slotId);
-        if (removed?.token) robotStreamerService.invalidateRobotsCache(removed.token);
+        await robotStreamerService.removeIntegration(req.user.id, slotId);
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message || 'Failed to remove RobotStreamer settings' });
