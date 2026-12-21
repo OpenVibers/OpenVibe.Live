@@ -37,4 +37,34 @@ function styleGuidance(style) {
     return lines;
 }
 
-module.exports = { styleGuidance };
+const MAX_SAMPLES = 2000;
+
+/**
+ * Bounded aggregates over real (non-bot) chat lines, in the shape styleGuidance consumes.
+ * Lines are `{ message|text, isBot|is_ai }` (volatileTail chat lines); bot/AI rows never calibrate
+ * the room's style. At most the newest MAX_SAMPLES usable lines count.
+ */
+function aggregate(lines) {
+    const usable = [];
+    for (const l of Array.isArray(lines) ? lines : []) {
+        if (!l || l.isBot || l.is_ai) continue;
+        const text = String(l.message != null ? l.message : (l.text != null ? l.text : '')).trim();
+        if (text) usable.push(text.slice(0, 500));
+    }
+    const sample = usable.slice(-MAX_SAMPLES);
+    if (!sample.length) return { samples: 0, length: { median_words: 0, mix: { short: 0, medium: 0, long: 0 } }, emote_rate: 0, question_rate: 0 };
+    const counts = sample.map((t) => t.split(/\s+/).length).sort((a, b) => a - b);
+    const median = counts.length % 2 ? counts[(counts.length - 1) / 2] : (counts[counts.length / 2 - 1] + counts[counts.length / 2]) / 2;
+    const bucket = (n) => (n <= 3 ? 'short' : n <= 9 ? 'medium' : 'long');
+    const mix = { short: 0, medium: 0, long: 0 };
+    for (const n of counts) mix[bucket(n)] += 1;
+    for (const k of Object.keys(mix)) mix[k] /= counts.length;
+    return {
+        samples: sample.length,
+        length: { median_words: median, mix },
+        emote_rate: sample.filter((t) => /:[a-z0-9_]+:/i.test(t)).length / sample.length,
+        question_rate: sample.filter((t) => /\?\s*$/.test(t)).length / sample.length,
+    };
+}
+
+module.exports = { styleGuidance, aggregate };

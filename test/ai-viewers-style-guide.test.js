@@ -32,4 +32,25 @@ assert.deepStrictEqual(styleGuidance({ samples: 10, length: { median_words: 5, m
 assert.deepStrictEqual(styleGuidance({ samples: 10, length: { median_words: -1, mix: { short: 0.2, medium: 0.6, long: 0.2 } }, emote_rate: 0.1 }),
     ['Emotes: about 10% of lines carry a colon emote.'], 'negative median is ignored');
 
+// aggregate(): real chat only, bounded, in styleGuidance's shape (fails without aggregate).
+const { aggregate } = require('../server/ai/viewers/style-guide');
+assert.deepStrictEqual(aggregate(null).samples, 0);
+assert.deepStrictEqual(aggregate([{ message: 'hi', isBot: true }, { message: 'bot line here now', is_ai: 1 }]).samples, 0, 'bot lines never calibrate');
+const agg = aggregate([
+    { message: 'lol' },
+    { message: 'what is that?' },
+    { message: 'big play right there :PogChamp:' },
+    { message: 'a much longer line with quite a few words in it yes indeed' },
+    { message: 'ignored bot', isBot: true },
+]);
+assert.equal(agg.samples, 4);
+assert.equal(agg.length.median_words, 4);
+assert.ok(Math.abs(agg.question_rate - 0.25) < 1e-9 && Math.abs(agg.emote_rate - 0.25) < 1e-9);
+assert.deepStrictEqual(styleGuidance(agg), [
+    'Length: aim for about 4 words per line (50% short, 25% medium, 25% long).',
+    'Emotes: about 25% of lines carry a colon emote.',
+    'Questions: about 25% of lines end with a question.',
+]);
+assert.equal(aggregate(Array.from({ length: 2500 }, (_, i) => ({ message: 'x ' + i }))).samples, 2000, 'samples capped');
+
 console.log('ai-viewer-style-guide: channel style aggregates become bounded director calibration lines');

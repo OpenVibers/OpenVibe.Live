@@ -736,6 +736,13 @@ class AiViewersEngineV3 {
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
             if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+            // Channel style calibration (plan-ai-viewers §6): aggregates over the real chat in this
+            // tail, never bot lines and never raw text — the director aims at how this room talks.
+            try {
+                const guide = require('./style-guide');
+                const lines = guide.styleGuidance(guide.aggregate(tail.chatLines));
+                if (lines.length) volatileText += '\n\nChannel style (from real chat):\n' + lines.join('\n');
+            } catch { /* calibration is best-effort */ }
             if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
 
             const consumed = w.intents.splice(0, w.intents.length);
