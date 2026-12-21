@@ -189,6 +189,11 @@ check('malformed events never throw', () => {
         assert.doesNotThrow(() => gate.push(1, ev));
         assert.strictEqual(gate.push(1, ev), null);
     }
+    const nul = gate.push(1, { source: 'manual', kind: 'nudge', text: 'preview' }, null);
+    assert.ok(nul && nul.kind === 'nudge', 'null options are treated like omitted options');
+    const withAt = gate.push(2, { source: 'manual', kind: 'nudge', text: 'preview' }, { at: 123 });
+    assert.strictEqual(withAt.at, 123, 'object options still carry at');
+    assert.strictEqual(gate.push(1, { source: 'speech', text: 'hello all' }, null), null, 'a quiet event with null options stays null');
 });
 
 if (failures) process.exit(1);

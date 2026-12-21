@@ -203,8 +203,9 @@ class MomentGate {
     }
 
     /** One event from any source; → a scored moment or null. Quiet streams produce null. */
-    push(streamId, event, { at = null } = {}) {
+    push(streamId, event, opts = {}) {
         try {
+            const { at = null } = opts && typeof opts === 'object' ? opts : {};
             const key = streamId == null ? '' : String(streamId);
             if (!key) return null;
             const cls = classifyEvent(event);
