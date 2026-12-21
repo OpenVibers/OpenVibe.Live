@@ -41,10 +41,12 @@ async function requireSlotId(req, res) {
     return slotId;
 }
 
-// RobotStreamer sign-in attempts (login + validate) are rate limited per person:
-// 10 attempts per minute in one shared bucket, so a scripted retry loop cannot
-// pound robotstreamer.com through us. Slot resolution runs first, so malformed
-// requests (400/403) never consume the bucket.
+// Upstream RobotStreamer validation is rate limited per person: login, validate
+// and saves that validate (PUT with a token/robot, or enabling) share one bucket
+// of 10 attempts per minute, so a scripted retry loop cannot pound
+// robotstreamer.com through us. Tokenless saves that skip validation are not
+// counted. Slot resolution runs first, so malformed requests (400/403) never
+// consume the bucket.
 const RS_AUTH_WINDOW_MS = 60_000;
 const RS_AUTH_MAX = 10;
 const rsAuthAttempts = new Map(); // userId -> attempt timestamps still in the window
@@ -58,6 +60,12 @@ function rsAuthRateLimited(userId) {
     }
     stamps.push(now);
     rsAuthAttempts.set(userId, stamps);
+    // Expire idle entries so the map cannot grow without bound.
+    if (rsAuthAttempts.size > 256) {
+        for (const [id, list] of rsAuthAttempts) {
+            if (!list.length || now - list[list.length - 1] >= RS_AUTH_WINDOW_MS) rsAuthAttempts.delete(id);
+        }
+    }
     return false;
 }
 
@@ -185,6 +193,11 @@ router.put('/integration', requireAuth, async (req, res) => {
     try {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
+
+        // A save that runs upstream validation counts against the same bucket;
+        // a tokenless save that skips validation does not.
+        const existing = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        if (robotStreamerService.needsValidation(existing, req.body || {}) && rsAuthGuard(req, res)) return;
 
         const result = await robotStreamerService.upsertIntegration(req.user.id, req.body || {}, slotId);
         const affected = await liveStreamsForConfig(req.user.id, slotId);

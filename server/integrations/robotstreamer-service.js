@@ -479,6 +479,18 @@ class RobotStreamerService {
         };
     }
 
+    // Would saving this payload run upstream validation? (The rate limiter counts
+    // exactly these saves; tokenless saves that skip validation are not counted.)
+    needsValidation(existing, payload = {}) {
+        const enabled = normalizeBoolean(payload.enabled, existing ? !!existing.enabled : false);
+        const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
+        const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
+        return !!providedToken
+            || !!providedRobot
+            || (!existing && enabled)
+            || (!!enabled && (!existing?.token || !existing?.robot_id));
+    }
+
     async upsertIntegration(userId, payload = {}, managedStreamId = null) {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
@@ -490,10 +502,7 @@ class RobotStreamerService {
 
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
         const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
-        const needsValidation = !!providedToken
-            || !!providedRobot
-            || (!existing && updates.enabled)
-            || (!!updates.enabled && (!existing?.token || !existing?.robot_id));
+        const needsValidation = this.needsValidation(existing, payload);
 
         let availableRobots = [];
         if (needsValidation) {
