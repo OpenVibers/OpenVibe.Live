@@ -1372,6 +1372,7 @@ router.get('/', optionalAuth, async (req, res) => {
                 ai_viewer_count: counts.ai,
                 ai_counted: counts.ai === 0 || counts.total === counts.native + counts.external + counts.ai,
                 total_viewer_count: counts.total,
+                viewer_count_complete: counts.complete,
                 viewer_counts: { native: counts.native, external: counts.external, ai: counts.ai, total: counts.total },
                 ...(stageLive ? { stage_live: stageLive } : {}),
             });
