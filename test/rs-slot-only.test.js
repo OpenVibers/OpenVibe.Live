@@ -70,6 +70,12 @@ let server;
     await assert.rejects(rs.upsertIntegration(1, { enabled: 1 }, null), /stream slot/);
 
     // ── Routes ───────────────────────────────────────────────────────────────────────
+    // GET with a saved slot also loads its robot list; it must never contact the provider in tests.
+    rs.robotPageLoad = async (token, robotId) => {
+        assert.equal(token, 'tok');
+        assert.equal(String(robotId), '777');
+        return { robots: [{ robots: [{ robot_id: robotId, viewers: 3 }] }] };
+    };
     rs.validateConfiguration = async ({ token, robotInput }) => {
         if (!token) throw new Error('RobotStreamer token is required');
         return { fields: { token, robot_id: String(robotInput), stream_name: `Robot ${robotInput}`, last_validated_at: new Date().toISOString() }, availableRobots: [{ robot_id: String(robotInput), viewers: 3 }] };
@@ -99,6 +105,7 @@ let server;
     r = await call('GET', `/api/robotstreamer/integration?managed_stream_id=${a2}`, 1);
     assert.strictEqual(r.json.exists, true);
     assert.strictEqual(r.json.integration.robot_id, '777');
+    assert.deepEqual(r.json.integration.available_robots.map(robot => robot.robot_id), ['777']);
 
     for (const [method, p, body] of [
         ['POST', '/api/robotstreamer/integration/validate', { robot_input: '777' }],

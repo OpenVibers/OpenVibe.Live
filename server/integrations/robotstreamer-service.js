@@ -6,6 +6,9 @@ const WebSocket = require('ws');
 const db = require('../db/database');
 const { viewerCount, isCurrent, latestMeasurement } = require('../streaming/viewer-measurement');
 const chatReads = require('../chat/chat-reads');
+const viewerCredentialKey = crypto.randomBytes(32);
+const viewerCredential = (token) => typeof token === 'string' && token
+    ? crypto.createHmac('sha256', viewerCredentialKey).update(token).digest('hex') : null;
 const delivery = require('../chat/chat-delivery');
 const { authenticateWs } = require('../auth/auth');
 
@@ -193,7 +196,13 @@ class RobotStreamerService {
     setRsViewerCount(userId, count, managedStreamId = null, sample) {
         const key = `${userId}:${managedStreamId || 0}`;
         const cached = this._rsViewerCounts.get(key);
-        const measurement = latestMeasurement(cached?.measurement, sample);
+        // Older completions must not change the displayed number independently of its evidence.
+        if (sample && latestMeasurement(cached?.measurement, sample) !== sample) return;
+        if (!sample && cached?.measurement && Date.now() - cached.measurement.sampledAt <= 120000) return;
+        const measurement = sample && {
+            streamId: sample.streamId, sampledAt: sample.sampledAt, count: sample.count,
+            robotId: sample.robotId, credential: viewerCredential(sample.token),
+        };
         this._rsViewerCounts.set(key, { count: Number(count) || 0, fetchedAt: Date.now(), measurement });
     }
 
@@ -205,8 +214,18 @@ class RobotStreamerService {
         if (count == null || count !== cached.count) return false;
         if (measurement.robotId == null) return false;
         const current = await this.getIntegrationForStream(stream);
-        return !!current?.enabled && current.token === measurement.token
+        return !!current?.enabled && !!measurement.credential && viewerCredential(current.token) === measurement.credential
             && String(current.robot_id) === String(measurement.robotId);
+    }
+
+    clearRsViewerCount(userId, managedStreamId) {
+        this._rsViewerCounts.delete(`${userId}:${managedStreamId || 0}`);
+    }
+
+    clearStreamViewerCount(streamId) {
+        for (const [key, entry] of this._rsViewerCounts) {
+            if (Number(entry.measurement?.streamId) === Number(streamId)) this._rsViewerCounts.delete(key);
+        }
     }
 
     /**
@@ -215,7 +234,11 @@ class RobotStreamerService {
      */
     getRsViewerCount(userId, managedStreamId = null) {
         const cached = this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`);
-        if (!cached || Date.now() - cached.fetchedAt > 120000) return 0;
+        if (!cached) return 0;
+        if (Date.now() - cached.fetchedAt > 120000) {
+            this.clearRsViewerCount(userId, managedStreamId);
+            return 0;
+        }
         return cached.count;
     }
 
@@ -526,6 +549,9 @@ class RobotStreamerService {
         }
 
         const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
+        if (!row?.enabled || !!existing?.enabled !== !!row.enabled || existing?.token !== row.token || String(existing?.robot_id) !== String(row.robot_id)) {
+            this.clearRsViewerCount(userId, slotId);
+        }
         return {
             row,
             integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
@@ -771,6 +797,7 @@ class RobotStreamerService {
     }
 
     stopForStream(streamId) {
+        this.clearStreamViewerCount(streamId);
         this.stopChatBridge(streamId);
         try { require('./rs-passthrough-relay').stop(streamId); } catch { /* ignore */ }
     }
@@ -850,6 +877,7 @@ class RobotStreamerService {
             try { existing.upstream?.close(1000); } catch {}
             try { existing.ws?.close(1000); } catch {}
             this._activePublish.delete(streamId);
+            this.clearStreamViewerCount(streamId);
         }
 
         // Track this connection
@@ -909,6 +937,7 @@ class RobotStreamerService {
             // Clean up tracking — only if we're still the active session for this stream
             if (this._activePublish.get(streamId) === publishEntry) {
                 this._activePublish.delete(streamId);
+                if (!this.chatBridges.has(streamId)) this.clearStreamViewerCount(streamId);
             }
         });
 

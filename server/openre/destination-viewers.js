@@ -74,12 +74,14 @@ function placesFromDestinations(destinations, existingPlatforms = []) {
     return out;
 }
 
-function countsComplete(destinations, from) {
+const sampleKey = (d, at) => JSON.stringify([d?.platform, d?.channel_ref, at]);
+
+function countsComplete(destinations, from, observedAt, rejectedFuture) {
     const now = Date.now();
     return destinations.every((d) => {
         const at = atMs(d?.at);
         return viewerCount(d?.viewers) != null && from != null && at != null
-            && at >= from && at <= now && now - at <= CACHE_MS;
+            && at >= from && at <= observedAt && now - at <= CACHE_MS && !rejectedFuture.has(sampleKey(d, at));
     });
 }
 
@@ -97,15 +99,25 @@ async function destinationsForSlot(managedStreamId, { streamId = null, startedAt
     const t = Date.now();
     const hit = cache.get(key);
     if (hit && hit.until > t) {
-        return { destinations: hit.destinations, complete: !hit.excluded && countsComplete(hit.destinations, from) };
+        return { destinations: hit.destinations, complete: !hit.excluded && countsComplete(hit.destinations, from, hit.observedAt, hit.rejectedFuture) };
     }
     try {
         const r = await client.destinationViewers(managedStreamId);
         if (!r || !Array.isArray(r.destinations)) return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
         const destinations = belongs(r.destinations);
         const excluded = destinations.length !== r.destinations.length;
-        cache.set(key, { until: t + CACHE_MS, destinations, excluded });
-        return { destinations, complete: !excluded && countsComplete(destinations, from) };
+        const observedAt = Date.now();
+        // Re-fetching the same observation after its impossible clock time passes isn't
+        // a new measurement. Retain rejections only for rows still in this response.
+        const rejectedFuture = new Set();
+        for (const d of destinations) {
+            const at = atMs(d?.at);
+            if (at == null) continue;
+            const sample = sampleKey(d, at);
+            if (at > observedAt || hit?.rejectedFuture.has(sample)) rejectedFuture.add(sample);
+        }
+        cache.set(key, { until: t + CACHE_MS, destinations, excluded, observedAt, rejectedFuture });
+        return { destinations, complete: !excluded && countsComplete(destinations, from, observedAt, rejectedFuture) };
     } catch {
         return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
     }

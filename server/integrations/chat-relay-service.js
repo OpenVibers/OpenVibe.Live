@@ -389,16 +389,17 @@ class ChatRelayService {
      * Immediately push a bridge's viewer count into the restream manager cache.
      * This avoids the 60s polling delay for Kick Pusher real-time events.
      */
-    _pushViewerCountToCache(bridge, measuredCount, measuredLive, broadcast) {
-        if (bridge.stopped) return;
+    _pushViewerCountToCache(bridge, measuredCount, measuredLive, broadcast, count = bridge.viewerCount, live = bridge.platformLive) {
+        if (bridge.stopped) return false;
         try {
             const restreamManager = require('../streaming/restream-manager');
-            restreamManager.setViewerCount(
+            return restreamManager.setViewerCount(
                 bridge.destId,
-                bridge.viewerCount,
-                bridge.platformLive,
+                count,
+                live,
                 {
                     streamId: bridge.streamId,
+                    destination: bridge.channelUrl,
                     sampledAt: Date.now(),
                     count: measuredCount,
                     platformLive: measuredLive,
@@ -407,7 +408,14 @@ class ChatRelayService {
                     providerStart: broadcast?.start_time || broadcast?.started_at,
                 },
             );
-        } catch { /* restream manager not available — non-critical */ }
+        } catch { return true; /* restream manager not available — non-critical */ }
+    }
+
+    _noteKickViewerEvent(bridge, count, live, broadcast) {
+        const display = count ?? bridge.viewerCount;
+        if (!this._pushViewerCountToCache(bridge, count, live, broadcast, display, live)) return;
+        bridge.viewerCount = display;
+        bridge.platformLive = live;
     }
 
     async _broadcastMessage(bridge, username, message, extras = {}) {
@@ -719,17 +727,13 @@ class ChatRelayService {
                 case 'App\\Events\\StreamerIsLive': {
                     const payload = safeJsonParse(msg.data);
                     const count = payload?.viewer_count ?? payload?.livestream?.viewer_count ?? null;
-                    if (count != null) bridge.viewerCount = count;
-                    bridge.platformLive = true;
-                    this._pushViewerCountToCache(bridge, count, true, payload?.livestream || payload);
+                    this._noteKickViewerEvent(bridge, count, true, payload?.livestream || payload);
                     break;
                 }
 
                 case 'App\\Events\\StopStreamBroadcast': {
-                    bridge.platformLive = false;
-                    bridge.viewerCount = 0;
                     const payload = safeJsonParse(msg.data);
-                    this._pushViewerCountToCache(bridge, 0, false, payload?.livestream || payload);
+                    this._noteKickViewerEvent(bridge, 0, false, payload?.livestream || payload);
                     break;
                 }
 

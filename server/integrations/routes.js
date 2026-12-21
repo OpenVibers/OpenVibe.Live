@@ -96,7 +96,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
 
         const current = stream && await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         const sameConfig = current?.enabled && current.token === token && String(current.robot_id) === String(robotId);
-        const stillLive = sameConfig && (await liveStreamsForConfig(req.user.id, slotId)).some(s => s.id === stream.id);
+        const stillLive = sameConfig && (await liveStreamsForConfig(req.user.id, slotId))[0]?.id === stream.id;
         const activeRobot = validated.availableRobots.find(r => String(r.robot_id) === String(robotId));
         if (activeRobot && (!stream || stillLive)) {
             robotStreamerService.setRsViewerCount(req.user.id, activeRobot.viewers, slotId, stillLive && {
@@ -134,6 +134,7 @@ router.post('/integration/login', requireAuth, async (req, res) => {
             owner_id: login.user_id || undefined,
             owner_name: login.user_name || undefined,
         }, slotId);
+        robotStreamerService.clearRsViewerCount(req.user.id, slotId);
 
         // If the account has exactly one robot, fully configure + validate it now so
         // the user only has to hit Save (or nothing, if they enable it).
@@ -231,6 +232,7 @@ router.post('/restream/stop', requireAuth, async (req, res) => {
         const stream = await ownLiveStream(req, res);
         if (!stream) return;
         require('./rs-passthrough-relay').stop(stream.id);
+        robotStreamerService.clearStreamViewerCount(stream.id);
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message || 'Failed to stop RobotStreamer restream' });
@@ -247,6 +249,7 @@ router.delete('/integration', requireAuth, async (req, res) => {
             robotStreamerService.stopForStream(stream.id);
         }
         await db.deleteRobotStreamerIntegrationForSlot(req.user.id, slotId);
+        robotStreamerService.clearRsViewerCount(req.user.id, slotId);
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message || 'Failed to remove RobotStreamer settings' });

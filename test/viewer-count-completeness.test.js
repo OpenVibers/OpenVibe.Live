@@ -60,7 +60,7 @@ async function run() {
         streamId: stream.id, sampledAt: Date.now(), count: raw, token: 'saved-fixture', robotId: '14', ...options,
     });
     const destSample = (dest, count, platformLive, options = {}) => restream.setViewerCount(dest.id, count, platformLive, {
-        streamId: stream.id, sampledAt: Date.now(), count, platformLive, providerId: 'current', providerStart: start + 1, ...options,
+        streamId: stream.id, destination: dest.channel_url, sampledAt: Date.now(), count, platformLive, providerId: 'current', providerStart: start + 1, ...options,
     });
     const session = (dest, broadcast = stream, status = 'live') => {
         const key = `${broadcast.id}:${dest.id}`;
@@ -87,6 +87,20 @@ async function run() {
         rsSample(4);
         rsSample(4, { streamId: previous.id });
         await check('a late earlier broadcast does not overwrite verified evidence', 4, true);
+        for (const [current, older] of [[14, 9], [0, 9], [9, 0]]) {
+            for (const oldFirst of [false, true]) {
+                rs._rsViewerCounts.clear();
+                if (oldFirst) rsSample(older, { streamId: previous.id });
+                rsSample(current);
+                if (!oldFirst) rsSample(older, { streamId: previous.id });
+                await check('RobotStreamer keeps current display and proof with either completion order', current, true);
+                assert.ok(!JSON.stringify(rs._rsViewerCounts.get('7:9')).includes('saved-fixture'));
+            }
+        }
+        rs.clearStreamViewerCount(previous.id);
+        await check('old stop cannot erase the replacement’s evidence', 9, true);
+        rs.clearStreamViewerCount(stream.id);
+        await check('current stop clears evidence', 0, false);
         rs._activePublish.clear();
         rs.chatBridges.set(stream.id, {});
         rsSample(-1);
@@ -122,7 +136,32 @@ async function run() {
         releaseRobot({ robots: [{ robots: [{ robot_id: '14', viewers: 0 }] }] });
         await oldValidation;
         await check('late validation cannot verify the replacement robot', 0, false);
+
+        // The live-stream query can still contain both rows until the older capture is finalized.
+        robotConfig = { ...robotConfig, robot_id: '14' };
+        rs.robotPageLoad = () => new Promise(resolve => { releaseRobot = resolve; signalRobot(); });
+        const oldReady = new Promise(resolve => { signalRobot = resolve; });
+        db.getLiveStreamsByUserId = async () => [stream];
+        const displaced = validateRobot(7, 9, 200);
+        await oldReady;
+        const replaced = { ...stream, id: stream.id + 1 };
+        db.getLiveStreamsByUserId = async () => [replaced, stream];
+        rsSample(14, { streamId: replaced.id });
+        releaseRobot({ robots: [{ robots: [{ robot_id: '14', viewers: 9 }] }] });
+        await displaced;
+        assert.equal(rs.getRsViewerCount(7, 9), 14, 'late validation cannot replace the newer count while both rows are live');
+        assert.equal(await rs.hasRsViewerMeasurement(replaced), true);
+        db.getLiveStreamsByUserId = db.getLiveStreams;
         rs.chatBridges.clear();
+
+        rs._rsViewerCounts.clear();
+        rsSample(7);
+        db.deleteRobotStreamerIntegrationForSlot = async () => { robotConfig = null; };
+        const unlinked = await fetch(`${base}/robot/integration?managed_stream_id=9`, {
+            method: 'DELETE', headers: { 'x-test-user': '7' },
+        });
+        assert.equal(unlinked.status, 200);
+        assert.equal(rs._rsViewerCounts.has('7:9'), false, 'normal unlink discards the whole measurement');
 
         destinations = [twitch];
         const original = session(twitch, previous);
@@ -170,11 +209,18 @@ async function run() {
         resolveRequest({ count: 99, platformLive: true, providerId: 'old', providerStart: start - 1 });
         await pending;
         await check('in-flight old Twitch result cannot overwrite the new broadcast', 2, true);
+        const oldChannel = twitch.channel_url;
+        twitch.channel_url = 'https://twitch.tv/replacement';
+        await check('changing a configured channel keeps the fallback but invalidates the old evidence', 2, false);
+        destSample(twitch, 0, true);
+        await check('a current reading on the replacement channel can verify zero', 0, true);
+        twitch.channel_url = oldChannel;
+        destSample(twitch, 2, true);
 
         destinations.push(kick, custom);
         session(kick);
         session(custom);
-        const kickBridge = { streamId: stream.id, destId: kick.id, platformLive: false, viewerCount: '10' };
+        const kickBridge = { streamId: stream.id, destId: kick.id, channelUrl: kick.channel_url, platformLive: false, viewerCount: '10' };
         relay._pushViewerCountToCache(kickBridge);
         destinations = [twitch, kick];
         await check('an unclassified Kick event cannot attest the saved offline state', 2, false);
@@ -186,6 +232,45 @@ async function run() {
         await check('a custom destination with no reading leaves mixed totals incomplete', 12, false);
         destinations = [twitch, kick];
         await check('all active destinations have a current measurement', 12, true);
+        const kickOld = { id: 'current', start_time: start + 1 };
+        const kickNew = { id: 'replacement', start_time: start + 2 };
+        relay._noteKickViewerEvent(kickBridge, '8', true, kickNew);
+        await check('a replacement Kick broadcast supplies the current count', 10, true);
+        for (const [count, live] of [['50', true], [0, false]]) {
+            relay._noteKickViewerEvent(kickBridge, count, live, kickOld);
+            assert.deepEqual([kickBridge.viewerCount, kickBridge.platformLive], ['8', true], 'fallback cannot replay the obsolete event');
+            await check('a delayed previous start/update/stop cannot attest or overwrite replacement', 10, true);
+        }
+        relay._noteKickViewerEvent(kickBridge, 0, false, kickNew);
+        relay._noteKickViewerEvent(kickBridge, '18', true, kickNew);
+        await check('same-broadcast delayed update does not undo its confirmed stop', 2, true);
+        const nextKick = { id: 'next', start_time: start + 3 };
+        relay._noteKickViewerEvent(kickBridge, '10', true, nextKick);
+        await check('a subsequent Kick broadcast can provide positive evidence', 12, true);
+        const originalConfig = restream.getViewerPollingConfig;
+        const originalClock = Date.now;
+        const beforeKickPoll = Date.now();
+        let tick = beforeKickPoll;
+        let releaseKick;
+        let pollingKick;
+        const kickPolling = new Promise((resolve) => { pollingKick = resolve; });
+        restream.getViewerPollingConfig = async () => ({ kick: { serverFetchEnabled: true }, youtube: { serverFetchEnabled: false } });
+        restream._fetchTwitchViewerCount = async () => ({ count: 2, platformLive: true, providerId: 'current', providerStart: start + 1 });
+        restream._fetchKickViewerCount = () => new Promise((resolve) => { releaseKick = resolve; pollingKick(); });
+        try {
+            Date.now = () => tick;
+            const earlierKickPoll = restream._pollViewerCounts();
+            await kickPolling;
+            tick += 20;
+            relay._noteKickViewerEvent(kickBridge, '11', true, nextKick);
+            releaseKick({ count: 6, platformLive: true, providerId: nextKick.id, providerStart: nextKick.start_time });
+            await earlierKickPoll;
+            await check('a late official Kick poll cannot rewind a fresher event’s number or evidence', 13, true);
+        } finally {
+            Date.now = originalClock;
+            restream.getViewerPollingConfig = originalConfig;
+        }
+        relay._noteKickViewerEvent(kickBridge, '10', true, nextKick);
         restream._fetchTwitchViewerCount = async () => ({ count: 2, platformLive: true, providerId: 'current', providerStart: start + 1 });
         relay.getViewerCount = () => 10;
         relay.getPlatformLive = () => true;
@@ -199,17 +284,67 @@ async function run() {
         const fetchYouTube = restream._fetchYouTubeViewerCount.bind(restream);
         db.getSetting = async () => 'fixture';
         restream._resolveYouTubeChannelId = async () => 'fixture-channel';
-        let videoId = 'old-video';
-        restream._searchYouTubeLiveVideoId = async () => videoId;
-        restream._fetchYouTubeVideoViewers = async (_, id) => ({
-            count: 8, platformLive: true, providerId: id, providerStart: id === 'old-video' ? start - 1 : start + 1,
-        });
-        await fetchYouTube(youtube.channel_url, previous.id, start - 1000);
-        let reading = await fetchYouTube(youtube.channel_url, stream.id, start);
-        assert.equal(reading.providerId, 'old-video');
-        videoId = 'new-video';
-        reading = await fetchYouTube(youtube.channel_url, stream.id, start);
-        assert.equal(reading.providerId, 'new-video', 'the old video cannot block new discovery after restart');
+        // Normal provider transport is stubbed, not the search/video decoders or viewer selection.
+        const https = require('node:https');
+        const { EventEmitter } = require('node:events');
+        const actualGet = https.get;
+        const realClock = Date.now;
+        const requests = [];
+        const clock = Date.now();
+        let now = clock;
+        let youtubeResults = ['old-video', 'new-video'];
+        let unavailable = false;
+        https.get = (url, _opts, callback) => {
+            const u = new URL(url);
+            assert.equal(u.hostname, 'www.googleapis.com');
+            const kind = u.pathname.split('/').at(-1);
+            const ids = u.searchParams.get('id')?.split(',') || [];
+            requests.push({ kind, ids });
+            const result = kind === 'search'
+                ? { items: youtubeResults.map(videoId => ({ id: { videoId } })) }
+                : { items: ids.map(id => ({ id, liveStreamingDetails: {
+                    actualStartTime: new Date(id === 'old-video' ? start - 1 : start + 1).toISOString(),
+                    concurrentViewers: id === 'old-video' ? '3' : '0',
+                } })) };
+            queueMicrotask(() => {
+                const response = new EventEmitter();
+                response.statusCode = unavailable ? 503 : 200;
+                callback(response);
+                response.emit('data', JSON.stringify(result));
+                response.emit('end');
+            });
+            return new EventEmitter();
+        };
+        try {
+            Date.now = () => now;
+            assert.equal((await fetchYouTube(youtube.channel_url, previous.id, start - 1000)).providerId, 'new-video');
+            let reading = await fetchYouTube(youtube.channel_url, stream.id, start);
+            assert.equal(reading.providerId, 'new-video', 'the second current video beats a stale first result');
+            assert.equal(reading.measuredCount, '0');
+            assert.deepEqual(requests.at(-1), { kind: 'videos', ids: ['old-video', 'new-video'] });
+            await fetchYouTube(youtube.channel_url, stream.id, start);
+            assert.deepEqual(requests.at(-1), { kind: 'videos', ids: ['new-video'] }, 'regular sampling uses the pinned current ID');
+            youtubeResults = ['old-video'];
+            reading = await fetchYouTube(youtube.channel_url, stream.id + 1, start);
+            assert.equal(reading.providerId, 'old-video', 'stale readings retain a legacy subtotal but are not pinned');
+            const firstSearchCount = requests.filter(r => r.kind === 'search').length;
+            now += 300001;
+            assert.equal((await fetchYouTube(youtube.channel_url, stream.id + 1, start)).retained, true);
+            assert.equal(requests.filter(r => r.kind === 'search').length, firstSearchCount, 'did not repeat the costly search within the retry window');
+            now += 300001;
+            youtubeResults = ['old-video', 'new-video'];
+            assert.equal((await fetchYouTube(youtube.channel_url, stream.id + 1, start)).providerId, 'new-video');
+            youtubeResults = [];
+            assert.equal((await fetchYouTube(youtube.channel_url, stream.id + 2, start)).measuredLive, false);
+            unavailable = true;
+            assert.equal((await fetchYouTube(youtube.channel_url, stream.id + 3, start)).measuredLive, null);
+            const onFailure = requests.length;
+            assert.equal((await fetchYouTube(youtube.channel_url, stream.id + 3, start)).retained, true);
+            assert.equal(requests.length, onFailure, 'unavailable upstream is also cooled down');
+        } finally {
+            https.get = actualGet;
+            Date.now = realClock;
+        }
         restream._fetchYouTubeViewerCount = async () => ({ count: 0, platformLive: true, measuredCount: null });
         await restream._pollViewerCounts();
         await check('a YouTube display zero without concurrentViewers is incomplete', 0, false);
@@ -217,6 +352,14 @@ async function run() {
         destSample(youtube, 8, true, { sampledAt: Date.now() - 361000 });
         await restream._pollViewerCounts();
         await check('YouTube throttling can retain the number without renewing evidence', 8, false);
+        const pollSlot = restream._ytLastPoll.get(youtube.id);
+        assert.ok(pollSlot && typeof pollSlot.generation === 'symbol' && !Object.hasOwn(pollSlot, 'session'));
+        restream.stopAllForStream(stream.id);
+        assert.equal(restream._ytLastPoll.has(youtube.id), false, 'ordinary stop clears the polling marker');
+        await check('ordinary stop retires proof without discarding the still-fresh legacy subtotal', 8, false);
+        assert.equal(restream._viewerCountCache.get(youtube.id).measurement, undefined);
+        restream.clearDestinationViewerCount(youtube.id);
+        await check('disabling, unlinking or editing a destination purges even the legacy subtotal', 0, true);
 
         destinations = [];
         const destinationViewers = openRestream.destinationsForSlot;
@@ -228,6 +371,30 @@ async function run() {
             });
             await check('OpenRestream retains the subtotal without certifying timestamp ' + at, 3, false);
         }
+        openRestream._reset();
+        const recordedAt = Date.now();
+        let reads = 0;
+        let upstreamAt = recordedAt + 15_000;
+        openRestream.destinationsForSlot = (slot, options) => destinationViewers(slot, {
+            ...options, injected: { destinationViewers: async () => {
+                reads++;
+                return { destinations: [{ platform: 'kick', viewers: '4', at: upstreamAt }] };
+            } },
+        });
+        try {
+            Date.now = () => recordedAt;
+            await check('future sample is visible only as a subtotal on receipt', 4, false);
+            Date.now = () => recordedAt + 15_001;
+            await check('future sample stays incomplete after its timestamp passes on a cache hit', 4, false);
+            assert.equal(reads, 1);
+            Date.now = () => recordedAt + 60_001;
+            await check('the same rejected future observation is still not evidence after a new fetch', 4, false);
+            assert.equal(reads, 2);
+            Date.now = () => recordedAt + 120_002;
+            upstreamAt = Date.now();
+            await check('a genuinely new observation recovers completeness', 4, true);
+            assert.equal(reads, 3);
+        } finally { Date.now = realClock; }
         openRestream._reset();
         openRestream.destinationsForSlot = (slot, options) => destinationViewers(slot, {
             ...options, injected: { destinationViewers: async () => ({ destinations: [{ platform: 'kick', viewers: '0', at: Date.now() }] }) },

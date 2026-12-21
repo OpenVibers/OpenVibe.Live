@@ -357,6 +357,10 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         const updated = await db.updateRestreamDestination(dest.id, updates);
+        if (updates.enabled === 0 || ['channel_url', 'managed_stream_id', 'server_url', 'stream_key']
+            .some((key) => updates[key] !== undefined && updates[key] !== dest[key])) {
+            restreamManager.clearDestinationViewerCount(dest.id);
+        }
 
         // Fixing a broken destination (new stream key, or re-enabling it) is the streamer's signal
         // that it should work now — lift any failure cooldown so it retries on the next go-live.
@@ -408,6 +412,7 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         await db.deleteRestreamDestination(dest.id);
+        restreamManager.clearDestinationViewerCount(dest.id);
         res.json({ ok: true });
     } catch (err) {
         console.error('[Restream] Delete destination error:', err.message);
