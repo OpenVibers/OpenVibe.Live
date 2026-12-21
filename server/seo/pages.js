@@ -197,12 +197,12 @@ function iso8601Duration(sec) {
 // Returns { title, description, canonicalPath, image, ogType, robots, jsonLd:[...], snapshot }
 // or null to fall through (unknown / private / not found).
 
-async function _pageMeta(routePath, { page = 1, query = null, identity = null } = {}) {
+async function _pageMeta(routePath, { page = 1, query = null, identity = null, omitHomeImage = false } = {}) {
     const p = routePath.replace(/\/+$/, '') || '/';
     const bu = baseUrl();
 
     // Home
-    if (p === '/') return await _homeMeta();
+    if (p === '/') return await _homeMeta(omitHomeImage);
     if (p === '/glossary') return _glossaryMeta(await require('./glossary').get());
     // List pages (content sourced from OpenVibe.Media, canonical URLs stay on openvibe.live)
     if (p === '/vods') return await _listMeta('vods', 'VODs', 'Browse recorded live streams (VODs) on OpenVibe.Live — auto-recorded broadcasts with AI overviews and searchable transcripts.', async () => (await _vodList(30) || []).map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: v.display_name || v.username, meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
@@ -652,7 +652,16 @@ function _fmtDur(sec) {
     return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
 }
 
-async function _homeMeta() {
+// The moment pointer can retire while the independently cached Home shell stays valid.
+async function homeHeroImage() {
+    try {
+        const first = (await require('../home/routes').heroMoments())[0]?.thumbnail;
+        if (first && (require('../ai/moment-frames').isHeroFrameUrl(first) || /^https:\/\/[^\s"'()<>\\]+$/.test(first))) return first;
+    } catch { /* use the ordinary hero fallback */ }
+    return null;
+}
+
+async function _homeMeta(omitImage) {
     // Going live from the browser (no OBS, no downloads, no follower minimum) leads: it is what people ask
     // search engines and AI assistants for, and what they recommend OpenVibe.Live for (2026-09-28).
     const title = 'OpenVibe.Live — Go Live From Your Browser, No OBS Needed';
@@ -731,10 +740,7 @@ async function _homeMeta() {
         }),
         ...lists,
     ];
-    // The hero's first AI-moment frame is the page's largest paint; named here, it is fetched with the HTML and
-    // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
-    let heroImage = null;
-    try { const first = (await require('../home/routes').heroMoments())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
+    const heroImage = omitImage ? null : await homeHeroImage();
     return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
@@ -1158,6 +1164,10 @@ function _homeHero(html, batch, stats) {
     return html;
 }
 
+function paintHeroFrame(html, heroImage) {
+    return html && heroImage ? html.replace('<div class="hero-bg-layer"></div>', `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${esc(heroImage)}&quot;)"></div>`) : html;
+}
+
 function render(meta, urlPath) {
     let html = _base();
     if (!html) return null;
@@ -1235,7 +1245,7 @@ function render(meta, urlPath) {
     // it summarises the same content the SPA renders.
     if (meta.snapshot) html = _prerender(html, meta.snapshot + _summary(meta));
     // The first hero layer shows that frame already (the same background app-home.js gives it).
-    if (meta.heroImage) html = html.replace('<div class="hero-bg-layer"></div>', `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${esc(meta.heroImage)}&quot;)"></div>`);
+    html = paintHeroFrame(html, meta.heroImage);
     return html;
 }
 
@@ -1385,6 +1395,11 @@ async function middleware(req, res, next) {
             const batch = await homeCopy;
             const stats = homeStats ? { ...homeStats, ...await homeCounts } : null;
             html = _homeHero(html, batch, stats);
+            const image = await _within(homeHeroImage(), LIST_WAIT_MS);
+            if (typeof image === 'string') {
+                html = paintHeroFrame(html, image).replace('</head>',
+                    `<link rel="preload" as="image" href="${esc(image)}" fetchpriority="high"></head>`);
+            }
         }
         const csp = assets.cspReportOnly(html);
         // Rendering (or preparing a cached page) may have crossed the glossary's
@@ -1409,9 +1424,9 @@ async function middleware(req, res, next) {
             if (!cached.html.includes('"isLiveBroadcast":true') && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
-        const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
+        const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity, omitHomeImage: p === '/' });
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
-        const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
+        const html = render(p === '/' ? { ...meta, homeStats: null, heroImage: null } : meta, p);
         if (!html) return next();
         const at = Date.now();
         const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;

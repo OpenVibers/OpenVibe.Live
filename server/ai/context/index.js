@@ -226,7 +226,7 @@ function chatRowInStream(r, stream) {
     return at >= started;
 }
 
-async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Set(), stream = null } = {}) {
+async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Set(), stream = null, excludeIds = null } = {}) {
     let rows = [];
     // The last `limit` lines of the channel come from Chat (or Live's own table when Live runs
     // chat); a synchronous peek answers the cached page, else empty, and warms for the next tick.
@@ -237,14 +237,14 @@ async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Se
         const currentRows = page.filter((r) => chatRowInStream(r, stream));
         rows = currentRows.filter((r) => Number(r.id) > (sinceId || 0));
     } catch { rows = []; }
-    const lines = rows.map(r => {
+    const lines = rows.filter(r => !excludeIds?.has(String(r.id))).map(r => {
         const isBot = r.source_platform === 'ai' || botNames.has(String(r.username || '').toLowerCase());
         const tag = isBot ? ' (AI viewer)' : (r.source_platform && r.source_platform !== 'ai' ? '' : '');
         return { id: r.id, username: r.username, message: clip(r.message, 160), isBot, userId: r.user_id, anonId: r.anon_id, platform: r.source_platform || null, replyTo: r.reply_to_id || null, tag };
     });
     const text = lines.map(l => `${l.username}${l.isBot ? ' (AI viewer)' : ''}: ${l.message}`).join('\n');
     const maxId = rows.reduce((max, r) => Math.max(max, Number(r.id) || 0), Number(sinceId) || 0);
-    return { lines, text: text.length > 2500 ? text.slice(-2500) : text, maxId };
+    return { lines, text: text.length > 2500 ? text.slice(-2500) : text, maxId, excluded: rows.length - lines.length };
 }
 
 // The global chat-AI overview and each chatter's insight are OpenVibe.Chat's (roadmap T3): read through
@@ -339,10 +339,10 @@ function viewerCountOf(stream) {
  * Assemble the volatile tail.
  * @returns {{ text, hash, changed, chatMaxId, delta, sources }}
  */
-async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null, budget = null }) {
+async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null, budget = null, excludeChatIds = null }) {
     const heard = await heardBlock(stream, settings);
     const seen = await seenBlock(stream);
-    const chat = await chatDelta(userId, sinceChatId, { botNames, stream });
+    const chat = await chatDelta(userId, sinceChatId, { botNames, stream, excludeIds: excludeChatIds });
     const mood = moodBlock();
     const threads = await threadsBlock(userId, settings.max_open_threads || 3, stream);
     const budgetMode = budget && typeof budget === 'object' && typeof budget.mode === 'string' ? budget.mode : mode;
@@ -371,8 +371,10 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     const text = parts.join('\n\n');
     const changeKey = hash([heard.text, seen.memoryId, chat.maxId, intents.map(i => i.text).join('|')].join(''));
     return {
+        // Removing a handled intent changes the prompt, not what the stream observed.
         text, hash: changeKey, chatMaxId: chat.maxId,
-        delta: { newChat: chat.lines.filter(l => !l.isBot).length, newChatAll: chat.lines.length, speechLines: heard.count, memoryId: seen.memoryId, latestSound: heard.latestSound },
+        observationHash: hash(JSON.stringify([heard.text, heard.sounds, heard.latestSound, seen.memoryId, chat.maxId, threads.text])),
+        delta: { newChat: chat.lines.filter(l => !l.isBot).length, newChatAll: chat.lines.length, excludedChat: chat.excluded, speechLines: heard.count, memoryId: seen.memoryId, latestSound: heard.latestSound },
         sources: { heardAgeMs: heard.ageMs, seenAgeMs: seen.ageMs, seenMemoryId: seen.memoryId, chatLines: chat.lines.length, people: people.length, threads: threads.rows.length, mood: !!mood },
         chatLines: chat.lines, threads: threads.rows,
     };

@@ -31,10 +31,10 @@ async function plan({ stableText, volatileText, maxLines = 3, provider = null, o
 /**
  * Fast path: ONE line from ONE bot answering the streamer right now (no full plan): live.viewers.reply.
  */
-async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, onDispatch = null, onUnsent = null, onRefused = null }) {
+async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, idempotencyKey = null, onDispatch = null, onUnsent = null, onRefused = null }) {
     const r = await viewerRun('live.viewers.reply', {
         stable: clip(stableText, 40000), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
-    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, onDispatch, onUnsent, onRefused });
+    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, idempotencyKey, onDispatch, onUnsent, onRefused });
     return r ? { text: r.output.text, usage: r.usage, model: r.model, cost: r.cost } : null;
 }
 

@@ -20,6 +20,7 @@ const chatReads = require('../chat/chat-reads');
 const ai = require('./ai-analysis');
 const aiService = require('./ai-service');
 const media = require('../media-client');
+const frames = require('./moment-frames');
 const registry = require('./moment-registry');
 const clipPolicy = require('./clip-policy');
 const dedupe = require('./clip-dedupe');
@@ -395,7 +396,7 @@ async function _momentPool(limit) {
         const archivalAllowed = anyQuiet && clipPolicy.archiveAllowed(clipLog, now);
         const rows = [];
         for (const v of all) {
-            try { if (!await db.isAiDerivationEnabled(v.user_id)) continue; } catch { /* opt-out unreadable: keep it */ }
+            try { if (!await db.isAiDerivationEnabledStrict(v.user_id)) continue; } catch { continue; }
             let stream = null, part = null;
             if (v.stream_id) {
                 try { stream = await db.get('SELECT started_at, ended_at, is_live, peak_viewers FROM streams WHERE id = ?', [v.stream_id]); } catch { /* unknown age */ }
@@ -527,20 +528,20 @@ async function tick(opts = {}) {
             // Hero moments are still derived from the recording; automatic Pastes are off.
             // Extract and verify the frame so the visible highlights/clip picker retain their checks.
             let screenshotPath = null;
-            let sexual = false;   // the vision pass says the frame shows sexual content (server/ai/explicit.js)
-            let momentSource = null; // resolved Media URL, for clipping
-            const img = `/api/thumbnails/generate/vod/${v.vod_id}`;
+            let scratch = null;
+            const cleanup = () => { if (scratch) try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* temporary frame */ } };
+            let sexual = false;
+            let momentSource = null;
             try {
-                let source = null;
-                try {
-                    const meta = await media.getVod(v.vod_id);
-                    source = media.publicUrl(meta && meta.playback_url) || media.vodPlaybackUrl(v.vod_id);
-                } catch { source = media.vodPlaybackUrl(v.vod_id); }
-                momentSource = source || null;
-                if (thumb && source && thumb.extractFrameToFile) {
-                    const fname = `ai-moment-vod${v.vod_id}-${offset}.jpg`;
-                    const outPath = path.join(FRAMES_TMP_DIR, fname);
-                    if (await thumb.extractFrameToFile(source, offset, outPath)) {
+                const vod = await frames.currentPublicVod(media, Number(v.vod_id));
+                if (vod && await db.isAiDerivationEnabledStrict(vod.user_id)) {
+                    momentSource = media.publicUrl(vod.playback_url) || media.vodPlaybackUrl(v.vod_id);
+                }
+                if (thumb && momentSource && thumb.extractFrameToFile) {
+                    fs.mkdirSync(FRAMES_TMP_DIR, { recursive: true });
+                    scratch = fs.mkdtempSync(path.join(FRAMES_TMP_DIR, 'moment-'));
+                    const outPath = path.join(scratch, 'selected.jpg');
+                    if (await thumb.extractFrameToFile(momentSource, offset, outPath)) {
                         screenshotPath = outPath;
                         // Vision-verify the ACTUAL extracted frame → most accurate description +
                         // tags, and it confirms we didn't grab a black/loading screen.
@@ -562,18 +563,19 @@ async function tick(opts = {}) {
             // A hero highlight should still be grounded in an available frame, not a missing VOD.
             if (!screenshotPath) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — could not extract moment frame (no local file).`);
+                cleanup();
                 continue;
             }
             // Never promote or clip a frame of sexual content.
             if (sexual) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — the frame shows sexual content; nothing promoted or clipped.`);
-                try { require('node:fs').unlinkSync(screenshotPath); } catch { /* */ }
+                cleanup();
                 continue;
             }
             // Pixel backstop: never promote or clip a black or empty frame.
             if (await _frameTooDark(screenshotPath)) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — extracted frame is too dark/empty.`);
-                try { require('node:fs').unlinkSync(screenshotPath); } catch { /* */ }
+                cleanup();
                 continue;
             }
 
@@ -582,12 +584,18 @@ async function tick(opts = {}) {
             // catches same-scene duplicates (e.g. a split-image close-up re-picked).
             if ((await registry.isUsed({ desc, title, speech: moment.speech })) || seenThisRun(desc, moment.speech)) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — duplicate scene after vision`);
-                try { fs.unlinkSync(screenshotPath); } catch { /* tmp frame */ }
+                cleanup();
                 continue;
             }
+            let img = null;
+            try {
+                // The exact vetted bytes, not the VOD's generic poster or a Community Paste.
+                const current = await frames.currentPublicVod(media, Number(v.vod_id));
+                if (current && await db.isAiDerivationEnabledStrict(current.user_id)) img = frames.storeHeroFrame(v.vod_id, screenshotPath);
+            } catch { /* no eligible published thumbnail */ }
+            finally { cleanup(); }
+            if (!img) continue;
             thisMoments.push({ desc, speech: moment.speech });
-            try { fs.unlinkSync(screenshotPath); } catch { /* tmp frame */ }
-
             moments.push({ vodId: v.vod_id, offset, title: title.slice(0, 80), thumbnail: img, username: v.username, pasteSlug: null });
             await registry.record({ kind: 'moment', vod_id: v.vod_id, stream_id: v.stream_id, offset, title, desc, speech: moment.speech });
 

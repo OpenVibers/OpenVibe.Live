@@ -329,11 +329,12 @@ class AiViewersEngineV3 {
     }
     _dropAmbient(w) {
         if (!w || !Array.isArray(w.intents)) return;
-        w.intents = w.intents.filter(i => !isAmbientIntent(i));
+        this._removeIntents(w, w.intents.filter(isAmbientIntent));
     }
     _clearTickWork(w) {
         if (!w) return;
         w.intents = [];
+        w.intentReservation = null;
         if (w.scheduler && typeof w.scheduler.clear === 'function') { try { w.scheduler.clear(); } catch { /* */ } }
     }
     _resetBroadcastState(w, fresh) {
@@ -341,6 +342,8 @@ class AiViewersEngineV3 {
         if (fresh) w.stream = fresh;
         w.lastChatId = 0;
         w.lastVolatileHash = null;
+        w.lastDispatchedObservation = null;
+        w.handledChatIds = null;
         w.stable = null;
         w.lastSeenMemoryId = null;
         w.lastHighlightAt = null;
@@ -468,6 +471,25 @@ class AiViewersEngineV3 {
         if (!w || !Array.isArray(w.intents) || !Array.isArray(items) || !items.length) return;
         const remove = new Set(items);
         w.intents = w.intents.filter(i => !remove.has(i));
+        this._releaseIntents(w, remove);
+    }
+    _reserveIntents(w, items) {
+        const claims = w.intentReservation || new Set();
+        const owned = new Set(items.filter(i => w.intents.includes(i) && !claims.has(i)));
+        for (const i of owned) claims.add(i);
+        if (claims.size) w.intentReservation = claims;
+        return owned;
+    }
+    _releaseIntents(w, owned) {
+        if (!w.intentReservation) return;
+        for (const i of owned) w.intentReservation.delete(i);
+        if (!w.intentReservation.size) w.intentReservation = null;
+    }
+    _rememberHandledChat(w, id) {
+        if (id == null || id === '') return;
+        const known = w.handledChatIds || (w.handledChatIds = new Set());
+        known.add(String(id));
+        if (known.size > 64) known.delete(known.values().next().value);
     }
     _deferPresented(w, items) {
         this._removeIntents(w, items.filter(i => i.soft));
@@ -811,6 +833,8 @@ class AiViewersEngineV3 {
         const det = mention.detect(text, w.bots, { isStreamer });
         if (isStreamer && (det.addressedChat || det.bots.length)) {
             const intent = { kind: 'streamer', text: `The streamer (${uname}) said: "${clip(text, 220)}"${det.bots.length ? ` — addressed to ${det.bots.join(', ')}` : ' — addressed to chat'}. A reply is REQUIRED.`, bots: det.bots, line: text, at: Date.now(), msgId: ev.msgId || null };
+            if (intent.msgId != null && (w.handledChatIds?.has(String(intent.msgId))
+                || w.intents.some(i => i.kind === 'streamer' && i.msgId != null && String(i.msgId) === String(intent.msgId)))) return;
             if (this._pushIntent(w, intent)) this._fastPath(w, { line: text, bots: det.bots, replyTo: uname, msgId: ev.msgId || null, intent }).catch(() => {});
             return;
         }
@@ -840,7 +864,7 @@ class AiViewersEngineV3 {
         if (w.intents.length >= MAX_INTENTS) {
             const priority = intentPriority(intent);
             const available = w.intents.map((item, index) => ({ item, index, priority: intentPriority(item) }))
-                .filter(it => !w.intentReservation?.has(it.item));
+                .filter(it => !w.intentReservation?.has(it.item) && !isAmbientIntent(it.item));
             const victim = available.filter(it => it.priority < priority)
                 .sort((a, b) => a.priority - b.priority || a.index - b.index)[0];
             if (!victim) return false;
@@ -1062,10 +1086,15 @@ class AiViewersEngineV3 {
             w.mode = pre.st.mode;
             const mode = pre.st.mode;
             const linesAllowed = this._linesAllowed(s, mode);
+            // An unrelated director pass must not use the fast reply's line as another intent.
+            const excludeChatIds = new Set(w.handledChatIds || []);
+            for (const i of w.intentReservation || []) {
+                if (!presented.includes(i) && i.msgId != null) excludeChatIds.add(String(i.msgId));
+            }
             const tail = await context.volatileTail({
                 userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
                 botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
-                intents: presented, mode, linesAllowed, botShare: w.scheduler.botShare(),
+                intents: presented, mode, linesAllowed, botShare: w.scheduler.botShare(), excludeChatIds,
                 budget: { mode, active: pre.st.active === true, reason: pre.st.reason || null },
             });
             if (!await this._stillOwned(w)) return { ok: false, kind: 'stopped' };
@@ -1134,7 +1163,7 @@ class AiViewersEngineV3 {
                 if (!hardNow.some(i => i.kind === 'streamer')) { this._clearTickWork(w); await this._logSkip(w, 'budget: streamer replies only'); return; }
             } else if (st.mode === 'replies_only') {
                 if (hadAmbient) this._dropAmbient(w);
-                w.intents = w.intents.filter(i => !isAmbientIntent(i) && (!i.soft || i.kind === 'viewer'));
+                this._removeIntents(w, w.intents.filter(i => isAmbientIntent(i) || (i.soft && i.kind !== 'viewer')));
                 if (ambientOnly) { await this._logSkip(w, 'budget: replies only'); return; }
             } else if (st.mode !== 'normal' && st.mode !== 'economy') {
                 this._clearTickWork(w);
@@ -1147,9 +1176,10 @@ class AiViewersEngineV3 {
             }
 
             // Snapshot the exact intents presented to this pass before any context assembly await.
-            presented = (Array.isArray(w.intents) ? w.intents : []).slice(0, 5);
-            presentedSet = new Set(presented);
-            w.intentReservation = presentedSet;
+            const pending = Array.isArray(w.intents) ? w.intents : [];
+            const fastPending = pending.some(i => w.intentReservation?.has(i));
+            presentedSet = this._reserveIntents(w, pending.filter(i => !w.intentReservation?.has(i)).slice(0, 5));
+            presented = [...presentedSet];
             const addressed = presented.some(isGenuineReplyIntent);
 
             // Vision: look at the screen through the shared memory pipeline when it is stale. An ambient
@@ -1187,6 +1217,14 @@ class AiViewersEngineV3 {
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
             const changed = tail.hash !== w.lastVolatileHash;
+            const observed = () => tail.observationHash ?? tail.hash;
+            if (!presented.length && observed() === w.lastDispatchedObservation) {
+                await this._logSkip(w, 'already dispatched this observation'); return;
+            }
+            if ((fastPending || tail.delta.excludedChat) && !presented.length && !tail.delta.newChat && !tail.delta.speechLines && !awaiting && !sceneChanged) {
+                w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
+                await this._logSkip(w, 'fast reply owns current work'); return;
+            }
             if (!changed && !presented.length && !awaiting && !sceneChanged) { await this._logSkip(w, 'nothing new'); return; }
             if (!tail.delta.newChat && !tail.delta.speechLines && !presented.length && !awaiting && !sceneChanged && w.scheduler.pending()) { await this._logSkip(w, 'lines still queued'); return; }
             w.lastVolatileHash = tail.hash;
@@ -1239,6 +1277,8 @@ class AiViewersEngineV3 {
                 if (!built.ok) { await deferBudget(built); return; }
             }
             const consumeObserved = () => {
+                w.lastDispatchedObservation = observed();
+                for (const i of presented) if (i.kind === 'streamer') this._rememberHandledChat(w, i.msgId);
                 this._removeIntents(w, presented);
                 // Retire the exact already-dispatched context as well as its intent objects.
                 // Do not re-read that chat window as new on the next tick after the budget recovers.
@@ -1379,7 +1419,7 @@ class AiViewersEngineV3 {
             for (const id of res.plan.threads_close || []) { const n = parseInt(id, 10); if (n) { try { await db.closeAiViewerThread(n, w.userId, threadScope); } catch { /* */ } } }
             try { await db.closeStaleAiViewerThreads(w.userId, s.thread_idle_close_sec, s.max_thread_turns, threadScope); } catch { /* */ }
         } finally {
-            if (w.intentReservation === presentedSet) w.intentReservation = null;
+            if (presentedSet) this._releaseIntents(w, presentedSet);
             w.ticking = false;
             if (this._isCurrent(w)) {
                 if (await this._killActive()) await this._stopOwn(w, { fold: false });
@@ -1513,40 +1553,66 @@ class AiViewersEngineV3 {
         const waitMs = Math.max(0, (s.mention_fast_path_sec || 0) * 1000);
         const nextIn = w.nextTickAt ? w.nextTickAt - Date.now() : Infinity;
         if (nextIn <= waitMs + 1500) { this._scheduleTick(w, Math.min(nextIn, 1500)); return; }   // the director will handle it in time
-        const baseline = streamIdentity(w.stream, w.userId);
-        const allowed = async () => {
-            const checked = await this._dispatchCheck(w, baseline, [intent || { kind: 'streamer' }]);
-            if (!checked.ok) return false;
-            w.stream = checked.fresh;
-            return this._isCurrent(w);
-        };
-        if (!await allowed()) return;
-        const muted = new Set(((s.runtime && s.runtime.muted) || []).map(x => String(x).toLowerCase()));
-        const pool = w.bots.filter(b => !muted.has(b.username.toLowerCase()));
-        if (!pool.length) return;
-        const bot = (named.length && pool.find(b => b.username === named[0])) || pool[Math.floor(Math.random() * pool.length)];
-        await this._maybeVision(w, true);
-        if (!await allowed()) return;
-        const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
-        const heard = await context.heardBlock(w.stream, s);
-        const seen = await context.seenBlock(w.stream);
-        const situation = [
-            heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
-            seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
-        ].filter(Boolean).join('\n\n');
-        if (!await allowed()) return;
-        const provider = await this._providerFor(w);
-        if (!await allowed()) return;
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
-        if (!r || !r.text || !await allowed()) return;
-        const text = poster.clean(r.text, s.max_words);
-        const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
-        if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
-        w.stats.cost += r.cost || 0;
-        if (intent) this._removeIntents(w, [intent]); // never erase another streamer message
-        w.recentLines.push(norm(text)); if (w.recentLines.length > 30) w.recentLines.shift();
-        await poster.log(w, { event: 'mention', bot_username: bot.username, target: `streamer:${replyTo}`, text, reason: 'fast path — streamer addressed chat', tokens_in: r.usage.input, tokens_cached: r.usage.cached, tokens_out: r.usage.output, cost_usd: r.cost, model: r.model });
-        w.scheduler.enqueue([{ bot: bot.username, botRow: bot, text, target: 'streamer', replyTo, threadId: null, delay_ms: 0, reason: 'answering the streamer', replyToId: msgId || null }], { basePrio: 3 });
+        const owned = intent ? this._reserveIntents(w, [intent]) : new Set();
+        if (intent && !owned.size) return;
+        try {
+            const baseline = streamIdentity(w.stream, w.userId);
+            const allowed = async () => {
+                if (intent && (!w.intents.includes(intent) || !w.intentReservation?.has(intent))) return false;
+                const checked = await this._dispatchCheck(w, baseline, [intent || { kind: 'streamer' }]);
+                if (!checked.ok) return false;
+                w.stream = checked.fresh;
+                return this._isCurrent(w) && (!intent || (w.intents.includes(intent) && w.intentReservation?.has(intent)));
+            };
+            if (!await allowed()) return;
+            const muted = new Set(((s.runtime && s.runtime.muted) || []).map(x => String(x).toLowerCase()));
+            const pool = w.bots.filter(b => !muted.has(b.username.toLowerCase()));
+            if (!pool.length) return;
+            const bot = (named.length && pool.find(b => b.username === named[0])) || pool[Math.floor(Math.random() * pool.length)];
+            await this._maybeVision(w, true);
+            if (!await allowed()) return;
+            const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
+            const heard = await context.heardBlock(w.stream, s);
+            const seen = await context.seenBlock(w.stream);
+            const situation = [
+                heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
+                seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
+            ].filter(Boolean).join('\n\n');
+            if (!await allowed()) return;
+            const provider = await this._providerFor(w);
+            if (!await allowed()) return;
+            let dispatched = false, unsent = false, refused = false;
+            let r = null;
+            try {
+                r = await director.quickReply({
+                    stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words,
+                    provider, ownerUserId: w.userId, guard: allowed,
+                    idempotencyKey: msgId == null ? null : 'live-viewer-reply:' + require('node:crypto').createHash('sha256')
+                        .update(JSON.stringify([baseline, String(msgId)])).digest('hex'),
+                    onDispatch: () => { dispatched = true; refused = false; },
+                    onUnsent: () => { if (!dispatched) unsent = true; },
+                    onRefused: () => { refused = true; },
+                });
+            } catch { /* no receipt: the director must not repeat this unknown request */ }
+            if (intent && (r || !(refused || (unsent && !dispatched)))) {
+                if (this._isCurrent(w) && streamIdentity(w.stream, w.userId) === baseline) this._rememberHandledChat(w, msgId);
+                this._removeIntents(w, [intent]);
+            }
+            if (!r?.text) return;
+            // Recheck without requiring the already-consumed queue entry.
+            const final = await this._dispatchCheck(w, baseline, [{ kind: 'streamer' }]);
+            if (!final.ok || !this._isCurrent(w)) return;
+            w.stream = final.fresh;
+            const text = poster.clean(r.text, s.max_words);
+            const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
+            if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
+            w.stats.cost += r.cost || 0;
+            w.recentLines.push(norm(text)); if (w.recentLines.length > 30) w.recentLines.shift();
+            await poster.log(w, { event: 'mention', bot_username: bot.username, target: `streamer:${replyTo}`, text, reason: 'fast path — streamer addressed chat', tokens_in: r.usage.input, tokens_cached: r.usage.cached, tokens_out: r.usage.output, cost_usd: r.cost, model: r.model });
+            w.scheduler.enqueue([{ bot: bot.username, botRow: bot, text, target: 'streamer', replyTo, threadId: null, delay_ms: 0, reason: 'answering the streamer', replyToId: msgId || null }], { basePrio: 3 });
+        } finally {
+            this._releaseIntents(w, owned);
+        }
     }
 
     // ── Vision policy ────────────────────────────────────────

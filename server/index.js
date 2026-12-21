@@ -775,10 +775,8 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js)
-app.use('/data/ai-moments', express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '30d', immutable: true, index: false, dotfiles: 'deny',
-}));
+// AI moment frames are eligible only while their exact thumbnail is published.
+app.use('/data/ai-moments', require('./ai/moment-frames').createRoutes({ db, media: require('./media-client') }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
 // media.vod.* / media.clip.* / media.storage.* (MEDIA_EVENTS_SECRET), applied once per outcome

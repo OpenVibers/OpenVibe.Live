@@ -492,10 +492,22 @@ router.get('/hero', async (req, res) => {
         // An older client still expects numeric Chat fields during mixed-version deploys.
         const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
         const [hit, slogans, chatCounts] = await Promise.all([heroPayload(), heroSlogans(), counts]);
+        const moments = await heroMoments();
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
         const stats = { ...hit.payload.stats, ...chatCounts };
-        res.json({ ...hit.payload, stats, slogans });
+        const old = hit.payload;
+        let media = old.media;
+        // A cached collage may contain a pointer retired by a new moment batch. Keep the
+        // other cached cards and do not reshuffle on an unchanged batch.
+        if (JSON.stringify(moments) !== JSON.stringify(old.moments)) {
+            const first = media.findIndex(item => item.kind === 'moment');
+            media = media.filter(item => item.kind !== 'moment');
+            media.splice(first < 0 ? Math.max(0, media.length - moments.length) : first,
+                0, ...moments.map(item => ({ ...item, kind: 'moment' })));
+            media = media.slice(0, 28);
+        }
+        res.json({ ...old, media, moments, stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -568,15 +580,16 @@ let _pulseCache = { at: 0, data: null };
 let _pulseBuilding = null;
 router.get('/pulse', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=30');
+        res.set('Cache-Control', 'no-store');
+        const send = async data => res.json({ ...data, moments: (await heroMoments()).slice(0, 10) });
         const age = Date.now() - _pulseCache.at;
-        if (_pulseCache.data && age < 30_000) return res.json(_pulseCache.data);
+        if (_pulseCache.data && age < 30_000) return await send(_pulseCache.data);
         if (!_pulseBuilding) {
             _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
             _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
         }
-        if (_pulseCache.data && age < 10 * 60_000) return res.json(_pulseCache.data);
-        res.json(await _pulseBuilding);
+        if (_pulseCache.data && age < 10 * 60_000) return await send(_pulseCache.data);
+        await send(await _pulseBuilding);
     } catch (err) {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
@@ -667,7 +680,6 @@ async function buildPulse() {
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
     pulse.dailyFinished = Number(quest && quest.quest && quest.quest.finished_today) || 0;
-    pulse.moments = (await heroMoments()).slice(0, 10);
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,

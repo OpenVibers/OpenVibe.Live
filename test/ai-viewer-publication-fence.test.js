@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const sharp = require('sharp');
+const express = require('express');
 process.env.NODE_ENV = 'test';
 const spool = fs.mkdtempSync(path.join(os.tmpdir(), 'live-publication-fence-'));
 process.env.AI_MOMENTS_PATH = spool;
@@ -17,6 +18,7 @@ const vision = require('../server/ai/stream-vision');
 const timeline = require('../server/ai/timeline-job');
 const job = require('../server/ai/stream-memory-job');
 const mode = process.argv[2];
+let server;
 
 async function main() {
     await db.initDb();
@@ -37,6 +39,10 @@ async function main() {
         return await db.getStreamById(sid);
     };
     if (mode !== 'threads') {
+        const app = express();
+        app.use('/data/ai-moments', require('../server/ai/moment-frames').createRoutes({db, media:{}}));
+        server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
+        const request = (url, options) => fetch('http://127.0.0.1:' + server.address().port + url, options);
         const stream = await start(owner);
         const pending = await start(other, false);
         const positive = await sharp({create:{width:64,height:64,channels:3,background:'red'}}).png().toBuffer();
@@ -68,8 +74,17 @@ async function main() {
 
             clock += 1000;
             db.addStreamMemory = async (...args) => {
-                assert.deepEqual(publicFiles(), [path.basename(disk)], 'new frame not public before the write commits');
-                return await originalAdd(...args);
+                const url = args[0].thumbnail_url;
+                const file = path.join(dir, path.basename(url));
+                assert.ok(fs.existsSync(file), 'bytes exist before the row can be seen');
+                assert.equal((await request(url)).status, 404, 'prepared bytes are not public without a row');
+                const inserted = await originalAdd(...args);
+                assert.ok((await rows()).some(row => row.thumbnail_url === url), 'another reader can see the committed pointer');
+                const beforeWriterReturns = await request(url);
+                assert.equal(beforeWriterReturns.status, 200, 'a reader of the first committed row can fetch its JPEG');
+                assert.equal(beforeWriterReturns.headers.get('cache-control'), 'private, no-store');
+                assert.deepEqual(Buffer.from(await beforeWriterReturns.arrayBuffer()), fs.readFileSync(file));
+                return inserted;
             };
             assert.equal(await job.captureMemoryNow(stream), true);
             assert.equal((await rows()).length, 2);
@@ -82,14 +97,36 @@ async function main() {
             assert.equal(fs.readdirSync(dir).length, 2, 'a failed write cleans staged bytes');
 
             clock += 1000;
+            let ambiguous;
             db.addStreamMemory = async (...args) => {
+                ambiguous = args[0].thumbnail_url;
+                await originalAdd(...args);
+                throw Error('fixture lost commit reply');
+            };
+            assert.equal(await job.captureMemoryNow(stream), false, 'no write success claimed without the receipt');
+            assert.equal((await rows()).length, 3);
+            const afterLost = await request(ambiguous);
+            assert.equal(afterLost.status, 200);
+            const surviving = Buffer.from(await afterLost.arrayBuffer());
+            db.addStreamMemory = originalAdd;
+            frame = positive;
+            assert.equal(await job.captureMemoryNow(stream), false, 'the same offset cannot replace the committed frame');
+            assert.deepEqual(Buffer.from(await (await request(ambiguous)).arrayBuffer()), surviving);
+            assert.equal(publicFiles().length, 3);
+
+            clock += 1000;
+            let rejected;
+            db.addStreamMemory = async (...args) => {
+                rejected = args[0].thumbnail_url;
                 const receipt = await originalAdd(...args);
                 if (receipt.changes) await raw.prepare('UPDATE channels SET ai_derivation_enabled = 0 WHERE user_id = ?').run(owner);
                 return receipt;
             };
             assert.equal(await job.captureMemoryNow(stream), false);
-            assert.equal((await rows()).length, 2, 'denial before promotion discards only that receipt');
-            assert.equal(fs.readdirSync(dir).length, 2);
+            assert.equal((await rows()).length, 3, 'denied handoff discards only that receipt');
+            assert.equal(fs.readdirSync(dir).length, 3);
+            assert.equal((await request(rejected)).status, 404);
+            assert.equal((await request(ambiguous, {method:'HEAD'})).status, 404, 'current opt-out also gates existing frames');
             await raw.prepare('UPDATE channels SET ai_derivation_enabled = 1 WHERE user_id = ?').run(owner);
             db.addStreamMemory = originalAdd;
             const priorCalls = analyzed;
@@ -133,4 +170,4 @@ async function main() {
     }
     console.log('✓ published frames, durable rollback and collision; current explicit/idle/turn thread fences');
 }
-main().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => fs.rmSync(spool, { recursive:true, force:true }));
+main().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => { server?.close(); fs.rmSync(spool, { recursive:true, force:true }); });

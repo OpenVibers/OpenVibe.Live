@@ -134,7 +134,7 @@ async function stageMomentFrame(image, streamId, offset, guard) {
         const name = `${Math.max(0, Math.round(offset))}-${randomUUID()}.jpg`;
         fs.mkdirSync(dir, { recursive: true });
         tmp = path.join(dir, `.${name}.tmp`);
-        // The production static mount denies dotfiles. Promotion happens only after the row commits.
+        // The temporary name is never a routed image. The final name needs a committed database pointer.
         fs.writeFileSync(tmp, buffer, { flag: 'wx', mode: 0o644 });
         return { tmp, file: path.join(dir, name), url: `/data/ai-moments/${streamId}/${name}` };
     } catch (e) {
@@ -255,10 +255,15 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
 
     let staged = null;
     let stored = null;
+    let databaseAttempted = false;
     let committed = false;
     try {
         staged = await stageMomentFrame(image, stream.id, offset, allowed);
         if (!await allowed()) return false;
+        // The file must already exist when PostgreSQL first makes the row visible.
+        // Until then, the same-URL lookup in moment-frames refuses the prepared JPEG.
+        if (staged) fs.renameSync(staged.tmp, staged.file);
+        databaseAttempted = true;
         stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
             description: memDesc, tags: r.tags, thumbnail_url: staged?.url || _stableThumb(stream.thumbnail_url),
@@ -266,7 +271,6 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
             commitGuard: allowed, expectedBroadcast: stream.broadcast_id ?? stream.id, expectedStart: stream.started_at,
         });
         if (!stored?.changes || !await allowed()) return false;
-        if (staged) fs.renameSync(staged.tmp, staged.file);
         committed = true;
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
@@ -314,10 +318,17 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     } finally {
         removeFrameFile(staged?.tmp);
         if (stored?.changes && !committed) {
-            // Remove only this admitted row when revocation or I/O prevented its publication.
+            // Remove only this insert; concurrent readers never see its pointer without the file.
             try { await db.discardStreamMemory(stored.lastInsertRowid, stream.id); } catch (err) {
-                console.warn('[AI] uncommitted frame reference not discarded:', err.message);
+                console.warn('[AI] rejected frame reference not discarded:', err.message);
             }
+        }
+        if (staged && !committed) {
+            // A failed response may hide a successful COMMIT. Never remove bytes still named by a
+            // row, and leave an unreadable/ambiguous orphan inaccessible rather than breaking a receipt.
+            let referenced = databaseAttempted;
+            try { if (databaseAttempted) referenced = await db.hasStreamMemoryFrame(stream.id, staged.url); } catch { /* cannot prove absence */ }
+            if (!referenced) removeFrameFile(staged.file);
         }
     }
 }

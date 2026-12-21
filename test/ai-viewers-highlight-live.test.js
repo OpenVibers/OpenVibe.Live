@@ -2964,5 +2964,101 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             fx.restore();
         }
     }
+
+    // A streamer message is owned by one path until its admission outcome is known.
+    {
+        for (const outcome of ['ok', 'unknown', 'unsent', 'refused']) {
+            const fx = createTickFixture();
+            const oldFast = fx.director.quickReply;
+            const oldHeard = fx.context.heardBlock;
+            const w = fx.addWorker();
+            try {
+                fx.context.heardBlock = async () => ({text:''});
+                fx.state.tailFactory = args => ({
+                    text: args.intents.map(i => i.text).join(' '), hash:'prompt-' + args.intents.length,
+                    observationHash:'fixture-observation', chatMaxId:21, delta:{newChat:0}, threads:[],
+                });
+                let entered;
+                const inside = new Promise(resolve => { entered = resolve; });
+                let finish;
+                const release = new Promise(resolve => { finish = resolve; });
+                fx.director.quickReply = async a => {
+                    if (outcome !== 'unsent') a.onDispatch?.();
+                    entered(a);
+                    await release;
+                    if (outcome === 'refused') a.onRefused?.();
+                    if (outcome === 'unsent') a.onUnsent?.();
+                    return outcome === 'ok' ? {text:'That was a clean jump', usage:{}, cost:0, model:'fixture'} : null;
+                };
+                const intent = {kind:'streamer', text:'ORIGINAL_QUESTION', at: 1, msgId: 21};
+                fx.engine._pushIntent(w, intent);
+                const first = fx.engine._fastPath(w, {intent, line:'ORIGINAL_QUESTION', bots:[], replyTo:'fixture', msgId:21});
+                const api = await inside;
+                const second = fx.engine._fastPath(w, {intent, line:'ORIGINAL_QUESTION', bots:[], replyTo:'fixture', msgId:21});
+                try {
+                    fx.engine._pushIntent(w, {kind:'mention', text:'OTHER_QUESTION', at:2});
+                    await fx.engine._tick(w);
+                    assert.match(fx.state.planCalls[0].volatileText, /OTHER_QUESTION/);
+                    assert.doesNotMatch(fx.state.planCalls[0].volatileText, /ORIGINAL_QUESTION/, 'the director cannot repeat a fast-owned question');
+                    assert.ok(fx.state.tailCalls[0].excludeChatIds?.has('21'));
+                    assert.ok(api.idempotencyKey, 'fast work has a stable request identity');
+                } finally {
+                    finish();
+                    await Promise.all([first, second]);
+                }
+                assert.equal(w.scheduler.queue.length, outcome === 'ok' ? 1 : 0);
+                await fx.engine._tick(w);
+                const retry = outcome === 'unsent' || outcome === 'refused';
+                assert.equal(fx.state.planCalls.length, retry ? 2 : 1, outcome);
+                if (retry) assert.match(fx.state.planCalls[1].volatileText, /ORIGINAL_QUESTION/);
+            } finally { fx.director.quickReply = oldFast; fx.context.heardBlock = oldHeard; fx.restore(); }
+        }
+        // Once the director owns a question, a subsequent fast request cannot bill it.
+        const fx = createTickFixture();
+        const oldFast = fx.director.quickReply;
+        try {
+            const w = fx.addWorker();
+            const intent = {kind:'streamer', text:'DIRECTOR_QUESTION', msgId:22};
+            fx.engine._pushIntent(w, intent);
+            let attemptedFast = 0;
+            fx.director.quickReply = async () => { attemptedFast++; return null; };
+            let fresh = 1;
+            fx.state.tailFactory = args => ({
+                text: args.intents.map(i => i.text).join(' '), hash:'prompt-' + args.intents.length,
+                observationHash:'observation-' + fresh, chatMaxId:fresh,
+                delta:{newChat:fresh > 1}, threads:[{awaiting:'viewer'}],
+            });
+            fx.state.planHook = async ({onDispatch}) => {
+                onDispatch();
+                if (fx.state.planCalls.length === 1) await fx.engine._fastPath(w, {intent, line:'DIRECTOR_QUESTION', bots:[], replyTo:'fixture', msgId:22});
+                return null; // lost reply, not known unsent
+            };
+            await fx.engine._tick(w);
+            assert.equal(attemptedFast, 0);
+            await fx.engine._tick(w);
+            assert.equal(fx.state.planCalls.length, 1, 'unchanged awaiting thread must not repeat ambiguous work');
+            fresh++;
+            await fx.engine._tick(w);
+            assert.equal(fx.state.planCalls.length, 2, 'genuinely new observation remains eligible');
+        } finally { fx.director.quickReply = oldFast; fx.restore(); }
+
+        const cap = createTickFixture();
+        try {
+            const w = cap.addWorker();
+            const events = Array.from({length:4}, (_, i) => ({kind:'mention', text:'RESERVED ' + i, at:i}));
+            events.forEach(i => cap.engine._pushIntent(w, i));
+            const claims = w.intentReservation = new Set(events);
+            const moment = cap.moment(w.streamId, Date.now());
+            assert.equal(await cap.engine.onHighlightMoment(w.streamId, moment), true);
+            assert.equal(cap.engine._pushIntent(w, {kind:'mention', text:'FIRST NEW'}), true);
+            assert.equal(cap.engine._pushIntent(w, {kind:'streamer', text:'SECOND NEW'}), false);
+            assert.equal(w.intents.length, 6);
+            assert.ok(w.intents.some(i => i.kind === 'highlight'));
+            assert.ok(events.every(i => w.intents.includes(i)));
+            cap.engine._releaseIntents(w, claims);
+            assert.equal(await cap.engine.onHighlightMoment(w.streamId, moment), false);
+        } finally { cap.restore(); }
+    }
+    console.log('✓ fast/director one reservation, confirmed vs unknown admission, next observation, and admitted queue capacity');
     console.log('ai-viewers-highlight-live: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

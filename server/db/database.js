@@ -844,13 +844,31 @@ async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, 
             if (!out || !out.changes) return out;
             if (typeof commitGuard === 'function' && !await commitGuard()) throw stale;
             const locked = await lockCurrentPublishedBroadcast(stream_id, { userId: user_id, broadcastId: expectedBroadcast, startedAt: expectedStart });
-            if (!locked) throw stale;
+            if (!locked || (typeof commitGuard === 'function' && !await commitGuard())) throw stale;
             return out;
         });
     } catch (err) {
         if (err === stale) return { changes: 0, rows: [], lastInsertRowid: null };
         throw err;
     }
+}
+async function hasStreamMemoryFrame(streamId, url) {
+    return !!await get('SELECT 1 FROM stream_memories WHERE stream_id = ? AND thumbnail_url = ? LIMIT 1', [streamId, url]);
+}
+async function canReadStreamMemoryFrame(streamId, url) {
+    return !!await get(`SELECT 1 FROM stream_memories sm
+        JOIN streams s ON s.id = sm.stream_id AND (sm.user_id IS NULL OR s.user_id = sm.user_id)
+        JOIN users u ON u.id = s.user_id
+        JOIN channels c ON c.user_id = s.user_id
+        LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+        WHERE sm.stream_id = ? AND sm.thumbnail_url = ?
+          AND u.is_banned = 0 AND u.deleted_at IS NULL AND c.ai_derivation_enabled = 1
+          AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND (m.kind = 'normal'
+              OR EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = m.id
+                  AND a.visibility = 'public' AND a.state = 'live' AND a.curtain_up = 0))))
+          AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id
+              AND (a.visibility <> 'public' OR a.state <> 'live' OR a.curtain_up <> 0))
+        LIMIT 1`, [streamId, url]);
 }
 async function discardStreamMemory(id, streamId) {
     if (id == null) return { changes: 0 };
@@ -4734,7 +4752,7 @@ module.exports = {
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedBroadcast, lockCurrentPublishedBroadcast, getCurrentPublishedStyleBroadcast, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
-    addStreamMemory, discardStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
+    addStreamMemory, discardStreamMemory, hasStreamMemoryFrame, canReadStreamMemoryFrame, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,

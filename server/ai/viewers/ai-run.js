@@ -12,7 +12,7 @@ const aiService = require('../ai-service');
 const llm = require('../llm');
 
 /** → { output, usage: { input, output, cached }, model, cost, latencyMs } or null (quiet). */
-async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, onDispatch = null, onUnsent = null, onRefused = null }) {
+async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, idempotencyKey = null, onDispatch = null, onUnsent = null, onRefused = null }) {
     const unsent = () => { try { if (typeof onUnsent === 'function') onUnsent(); } catch { /* */ } };
     const own = provider ? provider.credentialSubject : null;
     if (provider && !own) { unsent(); return null; }
@@ -23,7 +23,7 @@ async function viewerRun(workflow, input, { provider = null, ownerUserId = null,
         if (guard && !await guard()) { unsent(); return null; }
     } catch { unsent(); return null; }
     const started = Date.now();
-    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard, onDispatch, onUnsent, onRefused });
+    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard, idempotencyKey, onDispatch, onUnsent, onAdmissionRefused: onRefused });
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
     const output = aiService.usable(r);
     if (!output) return null;

@@ -57,9 +57,13 @@ function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
 async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, hooks = null) {
-    const unsent = () => { try { if (hooks && typeof hooks.onUnsent === 'function') hooks.onUnsent(); } catch { /* */ } };
-    const dispatched = () => { try { if (typeof hooks?.onDispatch === 'function') hooks.onDispatch(); } catch { /* */ } };
-    const refused = () => { try { if (typeof hooks?.onRefused === 'function') hooks.onRefused(); } catch { /* */ } };
+    const refused = (status) => { try { hooks?.onAdmissionRefused?.(status); } catch { /* */ } };
+    const unsent = () => {
+        // A 401 first attempt didn't admit work either, even if its one retry can't be sent.
+        if (retried) refused(401);
+        else { try { hooks?.onUnsent?.(); } catch { /* */ } }
+    };
+    const dispatched = () => { try { hooks?.onDispatch?.(); } catch { /* */ } };
     let headers;
     try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); unsent(); return null; }
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
@@ -77,14 +81,13 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
         });
     } catch (e) { warn(`${method} ${path} failed: ${e.message}`); return null; }
     const json = await res.json().catch(() => null);
-    // A run POST denied by authentication/permission/quota did not admit model work.
-    // Do not classify 5xx, malformed success replies, or a disconnected request as unsent.
-    if (hooks && [401, 402, 403, 429].includes(res.status)) refused();
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
-        if (guard && !await guard()) { unsent(); return null; }
         principal.invalidate(AUDIENCE);
         return await _fetchJson(method, path, body, timeoutMs, true, guard, hooks);
     }
+    // A terminal run POST denied by authentication/permission/quota did not admit model work.
+    // Neither a recovered 401 nor an HTTP admission refusal is a content policy-floor result.
+    if (method === 'POST' && [401, 402, 403, 429].includes(res.status)) refused(res.status);
     if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); return null; }
     if (!res.ok && res.status !== 202) {
         // AI is resting (ai.resting): keep its sentence so a product can show it instead of "could not answer".
@@ -100,7 +103,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
  * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, onDispatch = null, onUnsent = null, onRefused = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, onDispatch = null, onUnsent = null, onAdmissionRefused = null } = {}) {
     if (!enabled()) { try { onUnsent?.(); } catch { /* */ } return null; }
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -109,7 +112,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
-    }, wait + 15000, false, guard, { onDispatch, onUnsent, onRefused });
+    }, wait + 15000, false, guard, { onDispatch, onUnsent, onAdmissionRefused });
     let r = created && created.run;
     if (!r) return null;
     // Still queued/running after the wait: poll (the service caps a wait at 60 s; pollMs keeps polling longer,
