@@ -1146,11 +1146,13 @@ function _homeHero(html, batch, stats) {
             ['All time', [['liveSessions', 'Streams', 'tower-broadcast'], ['chatMessages', 'Messages', 'comments'], ['hoursWatched', 'Watch hrs', 'couch']]],
         ];
         const strip = groups.map(([title, fields]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${fields.map(([key, label, icon]) => {
-            const unknown = (key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(stats[key]);
+            const chat = key === 'chatMessages' || key === 'weeklyActive';
+            const unknown = chat && !Number.isFinite(stats[key]);
             const num = Math.max(0, Math.round(Number(stats[key]) || 0));
             const formatted = unknown ? '—' : num >= 1000000 ? (num / 1000000).toFixed(num >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M'
                 : num >= 100000 ? Math.round(num / 1000) + 'k' : num.toLocaleString('en-US');
-            return `<div class="hero-stat" data-stat="${key}"><i class="fa-solid fa-${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${unknown ? ' aria-label="Unavailable"' : ''}>${formatted}</span><span class="hero-stat-label">${label}</span></div></div>`;
+            const count = unknown ? ' aria-label="Unavailable"' : chat ? ` data-n="${num}"` : '';
+            return `<div class="hero-stat" data-stat="${key}"><i class="fa-solid fa-${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${count}>${formatted}</span><span class="hero-stat-label">${label}</span></div></div>`;
         }).join('')}</div></section>`).join('');
         html = html.replace('<div class="hero-stats" id="hero-stats" aria-label="Site stats"></div>',
             `<div class="hero-stats" id="hero-stats" aria-label="Site stats"><div class="hero-stat-strip">${strip}</div></div>`);

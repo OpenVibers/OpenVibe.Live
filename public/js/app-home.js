@@ -629,21 +629,23 @@ function _renderHeroStats(stats) {
  * backs off when a request fails so a server having a bad minute does not get hammered.
  */
 let _heroStatsTimer = null, _heroStatsBackoff = 0;
+const HERO_CHAT_COUNT_KEYS = ['weeklyActive', 'chatMessages', 'prevWeeklyActive'];
 function _acceptHeroStatsResult(view, request) {
     if (!_heroSlogansCurrent(view) || request <= view.statsApplied) return false;
     view.statsApplied = request;
     return true;
 }
 
-function _markHeroChatStatsStale(wrap, stale) {
+function _markHeroChatStatsStale(wrap, outages) {
     const suffix = ' — last confirmed count';
     wrap?.querySelectorAll('[data-stat="weeklyActive"], [data-stat="chatMessages"]').forEach(chip => {
         const number = chip.querySelector('.hero-stat-num');
-        const mark = stale && !!number && number.textContent !== '—';
+        const mark = outages.includes(chip.getAttribute('data-stat')) && !!number && number.textContent !== '—';
         if (mark === chip.hasAttribute('data-stat-stale')) return;
         chip.toggleAttribute('data-stat-stale', mark);
         const label = chip.getAttribute('aria-label');
         if (mark) {
+            chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
             chip.insertAdjacentHTML('beforeend', '<span class="hero-stat-delta is-flat hero-stat-stale-note" title="Last confirmed count">Stale</span>');
             if (label) chip.setAttribute('aria-label', label + suffix);
         } else {
@@ -672,8 +674,7 @@ function _startHeroStatsLive() {
             _heroStatsBackoff = 0;
             const counts = _heroChatStats(d);
             view.liveStats = counts;
-            view.statsStale = false;
-            _markHeroChatStatsStale(wrap, false);
+            const outages = view.chatCountOutages = counts.chatCountOutages;
 
             // Deltas move too — refresh them in place rather than rebuilding the chip.
             const DELTA_FOR = {
@@ -685,9 +686,10 @@ function _startHeroStatsLive() {
             };
             // Keep the same chip and focus in both views. One unknown window hides the comparison
             // without hiding a verified count; a later complete pair can restore the pill.
-            const comparison = _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+            const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
+                ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
             wrap.querySelectorAll('[data-stat="weeklyActive"]').forEach(chip => {
-                const pill = chip.querySelector('.hero-stat-delta');
+                const pill = chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)');
                 if (!comparison) pill?.remove();
                 else if (!pill) chip.insertAdjacentHTML('beforeend', comparison);
                 else if (pill.outerHTML !== comparison) pill.outerHTML = comparison;
@@ -705,12 +707,13 @@ function _startHeroStatsLive() {
                 });
             }
             for (const [key, rec] of Object.entries(DELTA_FOR)) {
+                if (outages.includes(key)) continue;
                 const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
                 if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
             }
             for (const [key, value] of Object.entries(counts)) {
-                if (key === 'recent') continue;
+                if (key === 'recent' || key === 'chatCountOutages' || outages.includes(key)) continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
                     if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
                         delete el.dataset.n;
@@ -718,7 +721,7 @@ function _startHeroStatsLive() {
                         el.classList.remove('ovnum', 'is-up', 'is-down');
                         el.setAttribute('aria-label', 'Unavailable');
                         if (el.textContent !== '—') el.textContent = '—';
-                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta')?.remove();
+                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
                         return;
                     }
                     el.removeAttribute('aria-label');
@@ -727,6 +730,7 @@ function _startHeroStatsLive() {
                     el.dataset.n = String(value);
                 });
             }
+            _markHeroChatStatsStale(wrap, outages);
             // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
             // disclosure follow the same poll, not just the first render.
             const aiNow = Number(d.aiViewersNow) || 0;
@@ -747,8 +751,8 @@ function _startHeroStatsLive() {
             next(BASE);
         } catch {
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
-            view.statsStale = true;
-            _markHeroChatStatsStale(wrap, true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(wrap, view.chatCountOutages);
             _heroStatsBackoff = Math.min(6, _heroStatsBackoff + 1);
             next(BASE * (1 + _heroStatsBackoff));
         }
@@ -1057,6 +1061,8 @@ function _heroChatStats(stats) {
         weeklyActive: stats.weeklyActive ?? null,
         prevWeeklyActive: stats.prevWeeklyActive ?? null,
         chatMessages: stats.chatMessages ?? null,
+        chatCountOutages: Array.isArray(stats.chatCountOutages)
+            ? HERO_CHAT_COUNT_KEYS.filter(key => stats.chatCountOutages.includes(key)) : [],
     };
 }
 
@@ -1065,7 +1071,7 @@ async function loadHeroData() {
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
     const view = _heroSloganView = {
-        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null, statsStale: false,
+        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null, chatCountOutages: [],
         loading: true, clock: null, retry: null, overdue: null,
     };
     _mountHeroCopy(view);
@@ -1095,14 +1101,26 @@ async function loadHeroData() {
                     // live counts and outage state, so overlay those before mounting the board.
                     if (_acceptHeroStatsResult(view, request)) {
                         view.liveStats = null;
-                        view.statsStale = false;
+                        view.chatCountOutages = stats.chatCountOutages;
                     } else if (view.liveStats) {
                         const live = view.liveStats;
-                        stats = { ...stats, ...live, recent: { ...stats.recent, ...live.recent } };
+                        const full = stats;
+                        stats = { ...full, ...live, recent: { ...full.recent, ...live.recent } };
+                        for (const key of live.chatCountOutages) stats[key] = full[key];
                     }
+                    const wrap = page.querySelector('#hero-stats');
+                    for (const key of view.chatCountOutages) {
+                        // A newer poll may report an outage before this request mounts the board.
+                        // Keep its outage marker, filling the value from the full response or the displayed chip.
+                        if (key === 'prevWeeklyActive' || Number.isFinite(stats[key])) continue;
+                        const number = Number(wrap?.querySelector(`[data-stat="${key}"] .hero-stat-num`)?.dataset.n);
+                        if (Number.isFinite(number)) stats[key] = number;
+                    }
+                    if (view.chatCountOutages.some(key => key === 'weeklyActive' || key === 'prevWeeklyActive')) stats.prevWeeklyActive = null;
+                    if (view.chatCountOutages.includes('chatMessages')) stats.recent = { ...stats.recent, messages: null };
                 }
                 _renderHeroData({ ...data, stats });
-                if (stats && view.statsStale) _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+                if (stats) _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
                 _applyHeroSlogans(view, data?.slogans);
             },
         });
@@ -1111,8 +1129,8 @@ async function loadHeroData() {
         view.loading = false;
         // A cached collage can make apiSWR resolve even when the fresh request failed.
         if (!receivedStats && _acceptHeroStatsResult(view, request)) {
-            view.statsStale = true;
-            _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
         }
         // Recover the SSR counts through the live stats endpoint, even when the
         // initial hero request failed and no cached stats were rendered.

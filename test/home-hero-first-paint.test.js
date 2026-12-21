@@ -33,7 +33,7 @@ async function run() {
             return hero[0];
         };
 
-        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"([^>]*)>([^<]*)</span>`))?.slice(1);
+        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"(?: data-n="[0-9]+")?([^>]*)>([^<]*)</span>`))?.slice(1);
         await reads.siteStats();
         await getHome(); // Fill the HTML cache and confirm the home counts.
         await getHero(); // Fill the hero cache with the intentionally stale DB snapshot.
@@ -61,13 +61,16 @@ async function run() {
         for (const stats of [(await getHero()).stats, await getPulse()]) {
             assert.equal(stats.chatMessages, null);
             assert.equal(stats.weeklyActive, null);
+            assert.deepEqual(stats.chatCountOutages, ['chatMessages', 'weeklyActive', 'prevWeeklyActive'], 'HTTP 200 must say Chat did not answer');
         }
 
         reads._reset();
         let finishRead;
         const heldRead = new Promise(resolve => { finishRead = resolve; });
         chat.readStats = async () => heldRead;
-        assert.equal((await getPulse()).chatMessages, null, 'a stalled Chat read returns as unavailable');
+        const stalled = await getPulse();
+        assert.equal(stalled.chatMessages, null);
+        assert.deepEqual(stalled.chatCountOutages, ['chatMessages', 'weeklyActive', 'prevWeeklyActive'], 'the Home deadline is an outage too');
         finishRead({ messages: 0, chatters: 123 });
         assert.equal((await getPulse()).chatMessages, 0, 'a later pulse can confirm zero after the read settles');
         chat.readStats = async () => counts;
@@ -75,8 +78,10 @@ async function run() {
         const legacyPulse = await server.request('GET', '/api/home/stats-live');
         assert.equal(legacyPulse.headers['cache-control'], 'public, max-age=5');
         assert.equal(JSON.parse(legacyPulse.text).chatMessages, 103);
+        assert.equal(Object.hasOwn(JSON.parse(legacyPulse.text), 'chatCountOutages'), false);
         const legacyHero = await server.request('GET', '/api/home/hero');
         assert.equal(JSON.parse(legacyHero.text).stats.chatMessages, 103);
+        assert.equal(Object.hasOwn(JSON.parse(legacyHero.text).stats, 'chatCountOutages'), false);
 
         const pulse = await server.request('GET', '/api/home/stats-live?chat=fresh');
         assert.equal(pulse.headers['cache-control'], 'no-store');
@@ -117,8 +122,21 @@ async function run() {
         counts = {};
         await getHome();
         assert.equal((await getHero()).stats.chatMessages, null, 'missing fields do not establish a zero');
+        chat.readStats = async ({ since, until }) => until != null ? { chatters: null }
+            : since != null ? { chatters: 0 } : null;
+        reads._reset();
+        for (const stats of [(await getHero()).stats, await getPulse()]) {
+            assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [null, 0, null]);
+            assert.deepEqual(stats.chatCountOutages, ['chatMessages'], 'a healthy zero and a reachable unknown have separate outcomes');
+        }
+        chat.available = () => false;
+        const disabledChat = await getPulse();
+        assert.equal(disabledChat.weeklyActive, null);
+        assert.deepEqual(disabledChat.chatCountOutages, [], 'a disabled Chat integration is unavailable');
+        chat.available = () => true;
         reads._reset();
         counts = { messages: 0, chatters: 123 };
+        chat.readStats = async () => counts;
         await getHome();
         for (const headers of [undefined, member]) {
             const recovered = await getHome(headers);
@@ -145,6 +163,7 @@ async function run() {
             }
             for (const stats of [(await getHero()).stats, await getPulse()]) {
                 assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [messages, current, previous]);
+                assert.deepEqual(stats.chatCountOutages, []);
             }
         }
         console.log('home-hero-first-paint: dated copy, fresh clock, withdrawals and independently verified Chat windows in HTML, hero and pulse');
