@@ -127,6 +127,36 @@ const server = http.createServer((req, res) => {
                 return { a, b, back, coverLifted: cover.hasAttribute('popover') };
             })()`);
             assert.deepEqual(cold, { a: 'buy-cold', b: 'buy-link', back: 'redeem', coverLifted: false }, `${w}: a wallet whose CSS arrives late still opens above the dialog, and closing it returns to the dialog`);
+            // zero balance: Donate says so in a toast, then opens the wallet; the wallet's Close under the toast still answers,
+            // and once the wallet closes a toast takes clicks again
+            const zero = await p.evaluate(`(async () => {
+                toast('You don’t have any Vibes yet', 'info');
+                const w = document.createElement('div'); w.className = 'zero-wallet';
+                w.innerHTML = '<button id="wallet-close" style="position:absolute;right:20px;top:4px;width:120px;height:48px">Close</button>';
+                document.body.appendChild(w);
+                const st = document.createElement('style');
+                st.textContent = '.zero-wallet{position:fixed;left:0;right:0;top:60px;height:240px;z-index:3100;background:#123}';
+                document.head.appendChild(st);
+                await new Promise((r) => setTimeout(r, 400));
+                const tb = document.querySelector('#toast-container .toast').getBoundingClientRect();
+                const cb = document.getElementById('wallet-close').getBoundingClientRect();
+                const overlap = !(tb.right < cb.left || tb.left > cb.right || tb.bottom < cb.top || tb.top > cb.bottom);
+                const pts = [[cb.left + 4, cb.top + cb.height / 2], [cb.left + cb.width / 2, cb.top + cb.height / 2], [cb.right - 4, cb.top + cb.height / 2]];
+                const closeHits = pts.map(([x, y]) => document.elementFromPoint(x, y)?.id);
+                const toastShown = document.getElementById('toast-container').matches(':popover-open') && getComputedStyle(document.querySelector('#toast-container .toast')).visibility !== 'hidden';
+                w.remove();
+                await new Promise((r) => setTimeout(r, 30));
+                // the earlier wallet (#wallet) is still open over the dialog: clicks still pass; once it closes too, they don't
+                const stillThrough = getComputedStyle(document.querySelector('#toast-container .toast')).pointerEvents;
+                document.getElementById('wallet').remove();
+                await new Promise((r) => setTimeout(r, 30));
+                const back = stillThrough + '/' + getComputedStyle(document.querySelector('#toast-container .toast')).pointerEvents;
+                document.querySelectorAll('#toast-container .toast').forEach((x) => x.remove());
+                return { overlap, closeHits, toastShown, back };
+            })()`);
+            assert.ok(zero.overlap, `${w}: the fixture puts the toast over the wallet's Close`);
+            assert.deepEqual({ closeHits: zero.closeHits, toastShown: zero.toastShown, back: zero.back },
+                { closeHits: ['wallet-close', 'wallet-close', 'wallet-close'], toastShown: true, back: 'none/auto' }, `${w}: a toast over the wallet stays readable and lets its Close through`);
             // an error toast while the dialog is open is above it
             const toasted = await p.evaluate(`(async () => {
                 toast('Payment failed: try again', 'error');
@@ -136,7 +166,7 @@ const server = http.createServer((req, res) => {
                 return { above: t.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) };
             })()`);
             assert.deepEqual(toasted, { above: true }, `${w}: an error toast shows above the open dialog`);
-            await p.evaluate("document.getElementById('wallet').remove(); closeModal()");
+            await p.evaluate("document.getElementById('wallet')?.remove(); closeModal()");
             // opened again (a second dialog in the same visit)
             assert.ok(await p.evaluate(`(() => { showModal('login'); return document.getElementById('modal-overlay').matches(':popover-open'); })()`), `${w}: it opens again`);
             await p.close();

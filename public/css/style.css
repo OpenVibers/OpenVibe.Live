@@ -4057,6 +4057,7 @@ textarea.form-input { resize: vertical; min-height: 60px; }
     border: 0; background: transparent; color: inherit; overflow: visible; }
 :where([data-ov-top][popover])::backdrop { background: transparent; }
 :where(#toast-container[popover]) { inset: auto; top: 76px; right: 14px; }
+#toast-container.ov-toast-through .toast { pointer-events: none; }
 /* A dialog taller than the window (zoomed in, a short window) must not be centred off both edges: these overlays
    scroll, the dialog stays centred while it fits (safe center; browsers without it keep plain center), and scrolling
    stops at the overlay instead of moving the page behind it (owner, 2026-10-20). `body :is()` outranks each

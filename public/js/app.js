@@ -697,10 +697,13 @@ function _ovRaiseToasts() {
     const t = document.getElementById('toast-container');
     if (!t || typeof t.showPopover !== 'function') return;
     try {
-        if (!_ovTopOpen()) { if (t.matches(':popover-open')) t.hidePopover(); return; }
+        if (!_ovTopOpen()) { if (t.matches(':popover-open')) t.hidePopover(); t.classList.remove('ov-toast-through'); return; }
         if (!t.hasAttribute('popover')) { t.setAttribute('popover', 'manual'); t.setAttribute('data-ov-top', ''); }
         if (t.matches(':popover-open')) t.hidePopover();
         t.showPopover();   // shown again = on top of what opened since
+        // over a layer opened from the dialog (the Buy Vibes wallet), a toast stays readable but lets clicks through to it
+        // (12-20 review: the zero-balance toast sat over the wallet's Close)
+        t.classList.toggle('ov-toast-through', !!document.querySelector('[data-ov-top]:popover-open:not(#toast-container)'));
     } catch { /* no top layer */ }
 }
 
@@ -742,6 +745,8 @@ function _ovRaiseToasts() {
             if (!_ovTopOpen()) return;
             for (const r of records) {
                 if (r.type === 'childList') {
+                    // a layer over the dialog closed: toasts take clicks again
+                    if ([...r.removedNodes].some((n) => n.nodeType === 1 && n.hasAttribute('data-ov-top'))) _ovRaiseToasts();
                     for (const n of r.addedNodes) {
                         if (n.nodeType !== 1 || n.parentNode !== document.body) continue;
                         candidates.add(n);
