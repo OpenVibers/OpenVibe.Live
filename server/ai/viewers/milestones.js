@@ -25,15 +25,16 @@
  *     snapshots for a retired part never rebind the current capture part, tear down a newer active part, emit a
  *     false title edit, or change state. Going live again on a new part resets the speech boundary; speech only
  *     binds to the current live capture part (`speech(partId, at)` or an object whose `id` matches it), rejecting
- *     retired part ids and old broadcast ids even if they alias the same broadcast. A broadcast-only speech object
- *     (`{ broadcast_id }` with no part id) is accepted only when it maps to the live state's current part.
+ *     retired part ids and old broadcast ids even if they alias the same broadcast. A broadcast id by itself
+ *     never proves which capture part produced speech.
  *   - `forget(partId)` detaches an old/retired part alias without touching the active broadcast; forgetting the
  *     current part removes the broadcast state and all of its aliases.
  *   - A Go Live reservation row (`is_live = 1`, `started_at = ov_now()`) is not published until native media or a
  *     signed mirror binding confirms OpenRestream publication. Snapshots carrying pending/unpublished fields
  *     (`reservation_pending`, `openre_reservation_pending`, `pending_publication`, `awaiting_publication`,
  *     `unpublished`, `published`, `published_at`/`reservation_published_at`/`openre_published_at`, or `openre`)
- *     fail closed and are ignored; only a published/live snapshot emits Go Live once.
+ *     fail closed and are ignored; only a published/live snapshot emits Go Live once. Use `observeStream(id)`
+ *     for persisted streams: it projects publication, current part and source time without changing DB state.
  *
  * Timestamps: snapshot/speech `at` values are strict finite numbers (`null`, strings, booleans, objects, symbols,
  * NaN and Infinity are rejected without changing state or throwing). Stream metadata timestamps (`started_at`,
@@ -310,13 +311,25 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
     const streamAliases = new Map();    // String(part id) → state
     const retiredParts = new Map();     // forgotten/detached old part id → state (stale snapshots stay rejected)
     const broadcastAliases = new Map(); // String(broadcast/provisional root id) → state
+    const activeSlots = new Map();      // managed slot → latest accepted broadcast, even while offline
+    const closedParts = new Map();      // bounded tombstones for published parts that ended or were forgotten
     const limit = Math.max(1, Math.min(2000, Number(maxStreams) || MILESTONE_MAX_STREAMS));
     const quietGap = Math.max(1, Number(silenceMs) || MILESTONE_SILENCE_MS);
     const canonicalKey = (bKey) => `b:${bKey}`;
+    const slotOf = (stream) => {
+        const user = idKey(safeGet(stream, 'user_id')), slot = idKey(safeGet(stream, 'managed_stream_id'));
+        return user == null || slot == null ? null : JSON.stringify([user, slot]);
+    };
+    function closePart(key) {
+        closedParts.delete(key);
+        closedParts.set(key, true);
+        while (closedParts.size > limit * MILESTONE_MAX_PARTS) closedParts.delete(closedParts.keys().next().value);
+    }
 
     function removeState(state) {
         if (!state) return;
         if (streams.get(state.key) === state) streams.delete(state.key);
+        if (activeSlots.get(state.slotKey) === state) activeSlots.delete(state.slotKey);
         for (const streamKey of state.streamAliases) {
             if (streamAliases.get(streamKey) === state) streamAliases.delete(streamKey);
         }
@@ -351,6 +364,8 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
             key: bKey != null ? canonicalKey(bKey) : `s:${streamKey}`,
             id: null,
             streamKey: null,
+            slotKey: null,
+            persisted: false,
             broadcastKey: bKey,
             initialStreamKey: streamKey,
             provisionalRoot: bKey == null || bKey === streamKey,
@@ -390,6 +405,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         if (streamAliases.get(streamKey) === state) {
             streamAliases.delete(streamKey);
             retiredParts.set(streamKey, state);
+            while (retiredParts.size > limit * MILESTONE_MAX_PARTS) retiredParts.delete(retiredParts.keys().next().value);
         }
     }
 
@@ -438,6 +454,8 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
     function partRelation(state, streamKey, orderStart) {
         if (state.streamKey == null) return 'newer';
         if (state.streamKey === streamKey) return 'same';
+        // A known previous part cannot become a new part by reporting a later start.
+        if (state.parts.has(streamKey) || state.streamAliases.has(streamKey) || retiredParts.get(streamKey) === state) return 'stale';
         const currentStart = state.partStartedAt;
         if (orderStart != null && currentStart != null) {
             if (orderStart < currentStart) return 'stale';
@@ -445,7 +463,6 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         }
         const idCmp = comparePartIds(streamKey, state.streamKey);
         if (idCmp !== 0) return idCmp < 0 ? 'stale' : 'newer';
-        if (state.parts.has(streamKey) || state.streamAliases.has(streamKey)) return 'stale';
         return 'newer';
     }
 
@@ -502,25 +519,49 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         const streamKey = idKey(safeGet(stream, 'id'));
         if (streamKey == null) return null;
         const rawAt = options != null && (typeof options === 'object' || typeof options === 'function') ? options.at : undefined;
-        const ts = resolveAt(rawAt, now);
+        let ts = resolveAt(rawAt, now);
         if (ts == null) return null;
         if (unpublishedSnapshot(stream)) return null;
+        const persisted = hasOwnField(stream, 'current_capture');
+        if (persisted && safeGet(stream, 'published') !== true) return null;
+        // Raw DB rows cannot distinguish a reserved Go Live from a real publication.
+        if (hasOwnField(stream, 'user_id') && hasOwnField(stream, 'protocol') && !persisted) return null;
+        const ended = parseTimestampMs(fieldOf(stream, 'ended_at', 'endedAt')) != null;
+        const live = isLive(stream) && !ended;
+        if (live && (closedParts.has(streamKey) || persisted && safeGet(stream, 'current_capture') !== true)) return null;
         const bKey = broadcastIdKey(stream);
-        const started = startedAtMs(stream);
+        if (persisted && live && bKey == null) return null; // an unresolved mirror predecessor is not a new broadcast
+        const slotKey = slotOf(stream);
+        const started = parseTimestampMs(safeGet(stream, 'capture_started_at')) ?? startedAtMs(stream);
         const created = createdAtMs(stream);
-        const orderStart = started != null ? started : created;
-        let resolved = resolveObserveState(streamKey, bKey);
+        const orderStart = started ?? created;
+        const resolved = resolveObserveState(streamKey, bKey);
         if (resolved.reject) return null;
         let state = resolved.state;
+        const slotState = slotKey == null ? null : activeSlots.get(slotKey);
+        if (state?.slotKey != null && slotKey != null && state.slotKey !== slotKey) return null;
+        if (slotState && state && slotState !== state) return null;
+        const current = state || slotState;
+        if (current && (current.retired || partRelation(current, streamKey, orderStart) === 'stale')) return null;
+        let closingOlder = false;
+        if (current?.snapshotAt != null && ts <= current.snapshotAt) {
+            // A persisted End cannot be undone by a later-arriving live refresh of this same part.
+            if (!persisted || !ended || !current.live || current.streamKey !== streamKey || resolved.supersede) return null;
+            ts = current.snapshotAt;
+            closingOlder = true;
+        }
+        if (!state && slotState) {
+            if (!live || bKey == null) return null; // wait for ancestry rather than guess a new same-slot broadcast
+            const lateRoot = slotState.provisionalRoot && comparePartIds(bKey, slotState.initialStreamKey) < 0;
+            if (lateRoot) state = slotState;
+            else retireState(slotState, slotState.streamKey);
+        }
         if (resolved.supersede) {
             retireState(state, streamKey);
             state = null;
         }
         const fresh = state == null;
         if (state) {
-            if (state.retired) return null;
-            if (state.snapshotAt != null && ts <= state.snapshotAt) return null;
-            if (partRelation(state, streamKey, orderStart) === 'stale') return null;
             if (bKey != null) {
                 if (state.broadcastKey == null) adoptRoot(state, bKey, streamKey);
                 else if (state.broadcastKey === bKey) {
@@ -535,7 +576,6 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         const wasLive = !!state.live;
         const prevStreamKey = state.streamKey;
         const isNewPart = prevStreamKey != null && prevStreamKey !== streamKey;
-        const live = isLive(stream);
         const fullTitle = fullTitleOf(safeGet(stream, 'title'));
         const hasTitle = fullTitle !== '';
         const incomingTitleKey = hasTitle ? titleKey(fullTitle) : '';
@@ -549,7 +589,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         } else if (live && wasLive) {
             if (titleChanged) event = eventFor(stream.id, ts, `new title: "${fullTitle.slice(0, MILESTONE_TITLE_DISPLAY)}"`);
         }
-        if (titleChanged) {
+        if (titleChanged && !closingOlder) {
             state.fullTitle = fullTitle;
             state.fullTitleKey = incomingTitleKey;
             state.title = fullTitle.slice(0, MILESTONE_TITLE_DISPLAY);
@@ -561,7 +601,12 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
             state.lastSpeechAt = null;
         } else if (!live) {
             state.lastSpeechAt = null;
+        } else if (started != null && (state.sessionStart == null || started > state.sessionStart)) {
+            // Native confirmation can move the very same row's start to its first real media.
+            state.sessionStart = started;
+            if (state.lastSpeechAt != null && state.lastSpeechAt < started) state.lastSpeechAt = null;
         }
+        if (ended) closePart(streamKey);
         const previousPart = state.parts.get(streamKey);
         let partStart = orderStart;
         if (partStart == null) partStart = previousPart ? previousPart.startedAt : null;
@@ -578,12 +623,30 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         if (state.parts.size > MILESTONE_MAX_PARTS) {
             for (const key of state.parts.keys()) {
                 if (state.parts.size <= MILESTONE_MAX_PARTS) break;
-                if (key !== streamKey) state.parts.delete(key);
+                if (key !== streamKey) {
+                    state.parts.delete(key);
+                    detachStreamAlias(state, key);
+                    if (state.persisted) closePart(key);
+                }
             }
         }
         attachStreamAlias(state, streamKey);
+        if (persisted) state.persisted = true;
+        if (slotKey != null) {
+            state.slotKey = slotKey;
+            activeSlots.set(slotKey, state);
+        }
         touch(state);
         return event;
+    }
+
+    async function observeStream(streamId, options) {
+        if (idKey(streamId) == null) return null;
+        // Set the observation time before the read, not when an async snapshot happens to arrive.
+        const at = resolveAt(safeGet(options, 'at'), now);
+        if (at == null) return null;
+        const stream = await require('../../db/database').getViewerMilestoneStream(streamId);
+        return observe(stream, { at });
     }
 
     function speechState(streamOrId) {
@@ -593,20 +656,10 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
             const rawId = safeGet(streamOrId, 'id');
             const bKey = broadcastIdKey(streamOrId);
             const streamKey = rawId == null ? null : idKey(rawId);
-            if (rawId != null && streamKey == null) return null;
-            if (streamKey == null && bKey == null) return null;
-            if (streamKey != null) {
-                const byStream = streamAliases.get(streamKey) || null;
-                const byBroadcast = bKey != null ? (broadcastAliases.get(bKey) || null) : null;
-                if (byStream && byBroadcast && byStream !== byBroadcast) return null;
-                state = byStream || byBroadcast;
-                if (!state || state.retired || !state.live) return null;
-                if (state.streamKey !== streamKey) return null;
-                if (bKey != null && !(state.broadcastKey === bKey || state.broadcastKeys.has(bKey))) return null;
-                return state;
-            }
-            state = broadcastAliases.get(bKey) || null;
-            if (!state || state.retired || !state.live || state.streamKey == null) return null;
+            if (streamKey == null || bKey == null && fieldOf(streamOrId, 'broadcast_id', 'broadcastId') != null) return null;
+            state = streamAliases.get(streamKey) || null;
+            if (!state || state.retired || !state.live || state.streamKey !== streamKey) return null;
+            if (bKey != null && !(state.broadcastKey === bKey || state.broadcastKeys.has(bKey))) return null;
             return state;
         }
         const streamKey = idKey(streamOrId);
@@ -648,6 +701,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
 
     return {
         observe,
+        observeStream,
         speech,
         forget(streamId) {
             const key = idKey(streamId);
@@ -655,6 +709,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
             const state = streamAliases.get(key) || broadcastAliases.get(key) || null;
             if (!state) return;
             if (state.streamKey === key) {
+                if (state.persisted) for (const part of state.parts.keys()) closePart(part);
                 removeState(state);
                 return;
             }
@@ -667,6 +722,8 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
             streamAliases.clear();
             retiredParts.clear();
             broadcastAliases.clear();
+            activeSlots.clear();
+            closedParts.clear();
         },
         size: () => streams.size,
         snapshot(streamId) {

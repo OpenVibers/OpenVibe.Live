@@ -724,6 +724,33 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
         AND (c.openre_session_id IS NULL OR c.openre_state IN ('ended', 'failed'))
 ), oldest AS (SELECT * FROM path ORDER BY depth DESC LIMIT 1)`;
 
+// Private, read-only input for viewer milestones. A Go Live reservation also looks live in the
+// list and detail readers, so only this projection joins publication and source occurrence time.
+// Derive identity from the same ancestry as announcements without claiming or writing that identity.
+async function getViewerMilestoneStream(streamId) {
+    return await get(`${broadcastPath()}
+        SELECT s.id, s.title, s.user_id, s.managed_stream_id, s.is_live, s.started_at, s.created_at, s.ended_at,
+               COALESCE(s.broadcast_id, CASE
+                   WHEN (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+                        AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)
+                   THEN COALESCE(oldest.broadcast_id, oldest.id) END) AS broadcast_id,
+               CASE WHEN m.session_id IS NOT NULL THEN COALESCE(m.started_at, r.published_at, s.started_at)
+                    ELSE COALESCE(s.media_seen_at, s.started_at) END AS capture_started_at,
+               CASE WHEN r.stream_id IS NOT NULL THEN r.published_at IS NOT NULL
+                    WHEN m.session_id IS NOT NULL
+                        THEN s.media_seen_at IS NOT NULL OR m.state = 'live' OR m.confirmed_at IS NOT NULL
+                    WHEN ${hasOpenreHistory('s.managed_stream_id')} THEN s.media_seen_at IS NOT NULL
+                    ELSE true END AS published,
+               (${CURRENT_ANNOUNCE}) AS current_capture
+          FROM path c JOIN streams s ON s.id = c.id CROSS JOIN oldest
+          LEFT JOIN stream_openre_reservations r ON r.stream_id = s.id
+          LEFT JOIN LATERAL (
+              SELECT session_id, state, started_at, confirmed_at FROM openre_sessions WHERE stream_id = s.id
+              ORDER BY updated_at DESC, session_id DESC LIMIT 1
+          ) m ON true
+         WHERE c.depth = 0`, [streamId]);
+}
+
 async function streamBroadcastProof(streamId) {
     // For a blocked chain, verify its upstream-most unresolved session, not just the immediate prior part.
     return await get(`${broadcastPath()}
@@ -4530,7 +4557,7 @@ module.exports = {
     getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
-    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
+    createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
     addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,

@@ -633,9 +633,10 @@ const M = require('../server/ai/viewers/milestones');
     assert.strictEqual(relink.speech({ id: 6102, broadcast_id: 6101 }, 1_123_000), null, 'speech with an unknown/mismatched broadcast id is rejected');
     assert.strictEqual(relink.snapshot(6102).lastSpeechAt, null);
     assert.strictEqual(relink.speech({ id: 6102, broadcast_id: 6100 }, 1_123_000), null, 'new current part speech baseline');
-    ev = relink.speech({ broadcast_id: 6100 }, 1_143_000);
-    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [6102, 1_143_000, 'speaking again after 20s of silence'], 'broadcast-only speech resolves the unambiguous current capture part');
-    assert.strictEqual(relink.speech({ broadcast_id: 6100 }, 1_143_000), null, 'duplicate broadcast-only speech is quiet');
+    assert.strictEqual(relink.speech({ broadcast_id: 6100 }, 1_143_000), null, 'broadcast-only speech does not prove a current part');
+    assert.strictEqual(relink.snapshot(6102).lastSpeechAt, 1_123_000, 'partless speech cannot overwrite the current part clock');
+    ev = relink.speech({ id: 6102, broadcast_id: 6100 }, 1_143_000);
+    assert.deepStrictEqual([ev.streamId, ev.at, ev.text], [6102, 1_143_000, 'speaking again after 20s of silence']);
 
     // UTC parsing: SQL naive UTC, ISO Z, ISO offsets and naive ISO all resolve to UTC without local timezone/DST
     // drift; SQL/ISO mixed around UTC midnight and a month boundary agree with numeric speech timestamps.
