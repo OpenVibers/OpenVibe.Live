@@ -22,9 +22,11 @@ auth.requireAuth = async (req, res, next) => {
 const svc = require('../server/integrations/robotstreamer-service');
 let pageLoads = 0;
 let logins = 0;
-svc.robotPageLoad = async () => {
+let failNextLoad = false;
+svc.robotPageLoad = async (token, robotId) => {
     pageLoads += 1;
-    return { robots: [{ robots: [{ robot_id: '42', name: 'Botty' }] }] };
+    if (failNextLoad) { failNextLoad = false; return { error: 'temporarily refused' }; }
+    return { robots: [{ robots: [{ robot_id: String(robotId || '42'), name: 'Botty' }] }] };
 };
 svc.loginWithCredentials = async () => {
     logins += 1;
@@ -67,6 +69,56 @@ const check = (name, fn) => { try { fn(); console.error('ok - ' + name); } catch
     const validate = await call('POST', '/integration/validate', { managed_stream_id: slotId, token: 'tok-secret', robot_input: '42' });
     check('validate shares the same bucket (also 429)', () => assert.equal(validate.status, 429));
     check('refused attempts made no outbound login', () => assert.equal(logins, 10));
+
+    // Fix round: per-robot keys, coalescing, success-only caching, refresh, bucket order (user 2).
+    await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (2, 'sam', 'sam', 's@x', 'x', 'streamer')`).run();
+    await db.ensureChannel(2);
+    const chan2 = await db.getChannelByUserId(2);
+    const mkSlot = async (slug, robot) => {
+        const id = Number((await db.createManagedStream({ user_id: 2, channel_id: chan2.id, slug, title: 't', stream_key: 'k-' + slug })).lastInsertRowid);
+        await db.upsertRobotStreamerIntegration(2, { token: 'tok-secret', robot_id: robot }, id);
+        return id;
+    };
+    const call2 = async (method, path, body) => {
+        const r = await fetch(base + path, { method, headers: { 'x-test-user': '2', 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+        return { status: r.status, body: await r.json().catch(() => ({})) };
+    };
+    const slotB = await mkSlot('b', '43');
+    const beforeB = pageLoads;
+    const gb = await call2('GET', `/integration?managed_stream_id=${slotB}`);
+    check('same token, another robot gets its own list', () => {
+        assert.equal(gb.body.integration.available_robots[0].robot_id, '43');
+        assert.equal(pageLoads, beforeB + 1);
+    });
+    const slotC = await mkSlot('c', '44');
+    const beforeC = pageLoads;
+    await Promise.all([0, 1, 2].map(() => call2('GET', `/integration?managed_stream_id=${slotC}`)));
+    check('three simultaneous cold reads dispatch one call', () => assert.equal(pageLoads, beforeC + 1, `loads ${pageLoads - beforeC}`));
+    const slotD = await mkSlot('d', '45');
+    failNextLoad = true;
+    await call2('GET', `/integration?managed_stream_id=${slotD}`);
+    const beforeD = pageLoads;
+    const gd = await call2('GET', `/integration?managed_stream_id=${slotD}`);
+    check('a refused read is not cached; the next read retries and succeeds', () => {
+        assert.equal(pageLoads, beforeD + 1);
+        assert.equal(gd.body.integration.available_robots[0].robot_id, '45');
+    });
+    const beforeV = pageLoads;
+    const v = await call2('POST', '/integration/validate', { managed_stream_id: slotB, token: 'tok-secret', robot_input: '43' });
+    const gv = await call2('GET', `/integration?managed_stream_id=${slotB}`);
+    check('validation refreshes the cache (next GET adds no load)', () => {
+        assert.equal(v.status, 200);
+        assert.equal(pageLoads, beforeV + 1, `loads ${pageLoads - beforeV}`);
+        assert.equal(gv.body.integration.available_robots[0].robot_id, '43');
+    });
+    for (let i = 0; i < 10; i += 1) await call2('POST', '/integration/login', { managed_stream_id: slotId, user_name: 'a', password: 'p' });
+    const goodLogin = await call2('POST', '/integration/login', { managed_stream_id: slotB, user_name: 'a', password: 'p' });
+    check('unauthorized-slot attempts do not consume the bucket', () => assert.equal(goodLogin.status, 200));
+    for (let i = 0; i < 8; i += 1) await call2('POST', '/integration/login', { managed_stream_id: slotB, user_name: 'a', password: 'p' });
+    const metaSave = await call2('PUT', '/integration', { managed_stream_id: slotB, mirror_chat: false });
+    check('metadata-only save runs with a full bucket (not counted)', () => assert.equal(metaSave.status, 200));
+    const credSave = await call2('PUT', '/integration', { managed_stream_id: slotB, token: 'tok-secret', robot_input: '43' });
+    check('credential save with a full bucket is 429', () => assert.equal(credSave.status, 429));
 
     server.close();
     if (failures) { console.error(failures + ' check(s) failed'); process.exit(1); }
