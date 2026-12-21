@@ -41,6 +41,32 @@ async function requireSlotId(req, res) {
     return slotId;
 }
 
+// RobotStreamer sign-in attempts (login + validate) are rate limited per person:
+// 10 attempts per minute in one shared bucket, so a scripted retry loop cannot
+// pound robotstreamer.com through us. Slot resolution runs first, so malformed
+// requests (400/403) never consume the bucket.
+const RS_AUTH_WINDOW_MS = 60_000;
+const RS_AUTH_MAX = 10;
+const rsAuthAttempts = new Map(); // userId -> attempt timestamps still in the window
+
+function rsAuthRateLimited(userId) {
+    const now = Date.now();
+    const stamps = (rsAuthAttempts.get(userId) || []).filter((t) => now - t < RS_AUTH_WINDOW_MS);
+    if (stamps.length >= RS_AUTH_MAX) {
+        rsAuthAttempts.set(userId, stamps);
+        return true;
+    }
+    stamps.push(now);
+    rsAuthAttempts.set(userId, stamps);
+    return false;
+}
+
+function rsAuthGuard(req, res) {
+    if (!rsAuthRateLimited(req.user.id)) return false;
+    res.set('Retry-After', '60').status(429).json({ error: 'Too many RobotStreamer sign-in attempts — try again in a minute' });
+    return true;
+}
+
 /** Live streams on the slot whose RS config this is (a slot's row applies to that slot only). */
 async function liveStreamsForConfig(userId, slotId) {
     const liveStreams = await db.getLiveStreamsByUserId(userId) || [];
@@ -79,7 +105,7 @@ router.get('/integration', requireAuth, async (req, res) => {
 router.post('/integration/validate', requireAuth, async (req, res) => {
     try {
         const slotId = await requireSlotId(req, res);
-        if (slotId === false) return;
+        if (slotId === false || rsAuthGuard(req, res)) return;
 
         const existing = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         const token = typeof req.body.token === 'string' && req.body.token.trim()
@@ -115,7 +141,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
 router.post('/integration/login', requireAuth, async (req, res) => {
     try {
         const slotId = await requireSlotId(req, res);
-        if (slotId === false) return;
+        if (slotId === false || rsAuthGuard(req, res)) return;
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
