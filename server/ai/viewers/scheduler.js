@@ -78,38 +78,65 @@ class Scheduler {
         this.setTimeoutFn = (deps && deps.setTimeout) || setTimeout;
         this.clearTimeoutFn = (deps && deps.clearTimeout) || clearTimeout;
         this.rand = (deps && deps.rand) || Math.random;
+        // Novelty (plan-ai-viewers-1219 point 2): repeated phrases, another bot's opener/emoji,
+        // agree replies and fatigued topics never enter the queue. Accepted lines are noted
+        // pending here and confirmed only when actually posted (see _drain settle).
+        this.novelty = (deps && deps.novelty) || require('./novelty').createNovelty({ now: () => this.nowFn() });
+        this._sending = false;   // an async post is in flight: spacing/cooldown advance at settle, not at send start
     }
 
     settings() { return this.worker.settings || {}; }
 
-    /** Queue planned lines (from a director pass). Burst lines are one moment's reaction. */
+    /** Queue planned lines (from a director pass). Burst lines are one moment's reaction.
+     *  Returns the queued items accepted (novelty-rejected and trim-evicted lines excluded). */
     enqueue(lines, { basePrio = 1, burst = false } = {}) {
         const now = this.nowFn();
         const burstId = burst ? ++this.burstSeq : 0;
         const planned = burst
             ? planBurstOffsets(lines, this.rand).map(({ line, offset }) => ({ line, offset }))
             : lines.map((line) => ({ line, offset: 0 }));
+        let accepted = [];
         for (const { line: l, offset } of planned) {
-            const prio = l.target === 'streamer' ? 3 : basePrio;
+            // Only a verified direct answer to the streamer (replyToId grounded in a real
+            // streamer message) is exempt from the novelty check; the target label alone
+            // proves nothing. Exempt lines are still noted pending, so no bot echoes it back.
+            const verifiedStreamer = l.target === 'streamer' && l.replyToId != null && l.replyToId !== '';
+            if (!verifiedStreamer) {
+                const verdict = this.novelty.check(l.text, { bot: l.bot, target: l.target });
+                if (!verdict.ok) { this.deps.dropped && this.deps.dropped(l, verdict.reason); continue; }
+            }
+            const noveltyId = this.novelty.notePending(l.text, l.bot);
+            const prio = verifiedStreamer ? 3 : basePrio;
             const at = burst
                 ? now + offset
                 : now + (prio === 3 ? Math.min(l.delay_ms || 0, 4000) : (l.delay_ms || 0)) + rint(0, 2500, this.rand);
-            this.queue.push({ ...l, prio, burstId, postAt: at });
+            const item = { ...l, prio, burstId, noveltyId, postAt: at };
+            this.queue.push(item);
+            accepted.push(item);
         }
         this._expire(now);
         // Keep the queue bounded: newest plans win over stale unposted ambient chatter.
+        // Evicted lines abandon their pending novelty record — never posted, never suppressing.
         if (this.queue.length > 12) {
             const burstIds = new Set(this.queue.filter(q => q.burstId).map(q => q.burstId));
-            this.queue = this.queue.sort((a, b) => b.prio - a.prio || a.postAt - b.postAt).slice(0, 12);
+            const kept = this.queue.sort((a, b) => b.prio - a.prio || a.postAt - b.postAt).slice(0, 12);
+            for (const q of this.queue) if (!kept.includes(q)) this.novelty.abandonPending(q.noveltyId);
+            this.queue = kept;
+            accepted = accepted.filter((q) => kept.includes(q));
             for (const id of burstIds) this._burstGone(id);
         }
         // A new line can be due sooner than the pending wake (a burst during a cooldown): re-arm.
         if (this.timer) { this.clearTimeoutFn(this.timer); this.timer = null; }
         this._arm();
+        return accepted;
     }
 
     /** Drop everything not yet posted (config change / pause / stop). */
-    clear() { this.queue = []; this.cooldownUntil = 0; if (this.timer) { this.clearTimeoutFn(this.timer); this.timer = null; } }
+    clear() {
+        for (const q of this.queue) this.novelty.abandonPending(q.noveltyId);
+        this.queue = []; this.cooldownUntil = 0;
+        if (this.timer) { this.clearTimeoutFn(this.timer); this.timer = null; }
+    }
 
     stop() { this.stopped = true; this.clear(); }
 
@@ -149,6 +176,7 @@ class Scheduler {
         this.queue = this.queue.filter(q => {
             const stale = q.burstId ? now > q.postAt + BURST_EXPIRE_MS : now > q.postAt + AMBIENT_EXPIRE_MS;
             if (!stale) return true;
+            this.novelty.abandonPending(q.noveltyId);
             if (q.burstId) gone.add(q.burstId);
             this.deps.dropped && this.deps.dropped(q, 'expired');
             return false;
@@ -169,6 +197,7 @@ class Scheduler {
 
     _drain() {
         if (this.stopped || !this.queue.length) return;
+        if (this._sending) return this._arm(250);
         const s = this.settings();
         const now = this.nowFn();
         this._expire(now);
@@ -179,22 +208,34 @@ class Scheduler {
             return this._arm(Math.max(250, oldest + 60000 - now));
         }
 
-        const burstActive = this.queue.some(q => q.burstId);
-        const otherBotAt = (bot) => {
-            let t = Infinity;
-            for (const q of this.queue) if (q.bot !== bot) t = Math.min(t, q.postAt);
-            return t;
-        };
-        // When this line could next post: its planned time, the spacing gap, any burst cooldown, and
-        // alternation (a bot never follows itself while another bot's line is queued). Ambient lines
-        // are never eligible while a burst is pending, so no ambient post can split a burst.
-        const eligibleAt = (q) => {
-            if (burstActive && !q.burstId && q.prio < 3) return Infinity;
+        // Bursts are moments, taken in order: only the oldest queued burst competes;
+        // later bursts wait behind it instead of interleaving their lines into it.
+        const burstIds = this.queue.filter(q => q.burstId).map(q => q.burstId);
+        const activeBurstId = burstIds.length ? Math.min(...burstIds) : 0;
+        const burstActive = activeBurstId !== 0;
+        // When this line could next post, before alternation: its planned time, the spacing
+        // gap, any burst cooldown. Ambient lines are never eligible while a burst is
+        // pending, so no ambient post can split a burst.
+        const baseAt = (q) => {
+            if (q.burstId) { if (q.burstId !== activeBurstId) return Infinity; }
+            else if (burstActive && q.prio < 3) return Infinity;
             let t = Math.max(q.postAt, this.lastPostAt + this._gapFor(q, s));
             if (this._cooling(q, now)) t = Math.max(t, this.cooldownUntil);
-            if (q.bot === this.lastBot && this.lastBot != null) {
-                const other = otherBotAt(q.bot);
-                if (other !== Infinity) t = Math.max(t, other);
+            return t;
+        };
+        // Alternation from eligible candidates, applied where it is needed: burst lines
+        // only. A burst never opens with (or repeats) the bot that just posted while
+        // another bot's burst line is pending. Ambient lines keep the base behavior — a
+        // due ambient line sends even when it is the only due line, never held for a
+        // future other-bot line — and lines a burst makes ineligible (baseAt Infinity)
+        // never hold burst lines behind them.
+        const eligibleAt = (q) => {
+            const t = baseAt(q);
+            if (!Number.isFinite(t)) return t;
+            if (q.burstId && q.bot === this.lastBot && this.lastBot != null) {
+                let other = Infinity;
+                for (const o of this.queue) if (o !== q && o.bot !== q.bot) other = Math.min(other, baseAt(o));
+                if (other !== Infinity) return Math.max(t, other);
             }
             return t;
         };
@@ -210,6 +251,7 @@ class Scheduler {
             const stale = this.queue.filter(q => eligibleAt(q) <= now && ratioBlocked(q)).sort((a, b) => a.postAt - b.postAt)[0];
             if (stale) {
                 this.queue = this.queue.filter(q => q !== stale);
+                this.novelty.abandonPending(stale.noveltyId);
                 this.deps.dropped && this.deps.dropped(stale, 'bot-to-bot share cap');
                 this._burstGone(stale.burstId);
                 if (this.queue.length) return this._arm(3000);
@@ -222,16 +264,31 @@ class Scheduler {
         }
         const pick = due[0];
         this.queue = this.queue.filter(q => q !== pick);
-        try { this.deps.post(pick); } catch (e) { console.warn('[AI-Viewers] post failed:', e.message); }
-        this.lastPostAt = this.nowFn();
-        // The burst is over when its last line has gone out: cool down before ambient talk.
-        if (pick.burstId && !this.queue.some(q => q.burstId === pick.burstId)) {
-            this.cooldownUntil = this.lastPostAt + Math.max(0, s.burst_cooldown_sec == null ? 20 : s.burst_cooldown_sec) * 1000;
-        }
-        this.lastBot = pick.bot;
-        this.recent.push({ at: this.lastPostAt, target: pick.target, bot: pick.bot });
-        if (this.recent.length > 40) this.recent.shift();
-        this._arm();
+        // Sends are async in production: spacing, cooldown and the novelty record advance
+        // when the send settles, not when it starts — a slow send must not let the next
+        // line out early or too close behind it. Success confirms the pending novelty
+        // record into posted history; failure abandons it (the line may be re-planned).
+        this._sending = true;
+        const settle = (ok) => {
+            this._sending = false;
+            if (ok) this.novelty.confirmPosted(pick.noveltyId);
+            else this.novelty.abandonPending(pick.noveltyId);
+            if (this.stopped) return;
+            this.lastPostAt = this.nowFn();
+            // The burst is over when its last line has gone out: cool down before ambient talk.
+            if (pick.burstId && !this.queue.some(q => q.burstId === pick.burstId)) {
+                this.cooldownUntil = this.lastPostAt + Math.max(0, s.burst_cooldown_sec == null ? 20 : s.burst_cooldown_sec) * 1000;
+            }
+            this.lastBot = pick.bot;
+            this.recent.push({ at: this.lastPostAt, target: pick.target, bot: pick.bot });
+            if (this.recent.length > 40) this.recent.shift();
+            this._arm();
+        };
+        let sent;
+        try { sent = this.deps.post(pick); } catch (e) { console.warn('[AI-Viewers] post failed:', e.message); settle(false); return; }
+        if (sent && typeof sent.then === 'function') {
+            sent.then(() => settle(true), (e) => { console.warn('[AI-Viewers] post failed:', e && e.message); settle(false); });
+        } else settle(true);
     }
 }
 

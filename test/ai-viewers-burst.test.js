@@ -117,7 +117,7 @@ const L = (bot, text, extra = {}) => ({ bot, text, target: 'room', ...extra });
         scheduler.enqueue([L('ana', 'ambient first')]);
         clock.advance(10000);
         assert.strictEqual(posted.length, 1);
-        scheduler.enqueue([L('ana', 'burst ana short'), L('bo', 'burst bo longer line')], { burst: true });
+        scheduler.enqueue([L('ana', 'burst ana short'), L('bo', 'longer bo burst line')], { burst: true });
         clock.advance(20000);
         assert.deepStrictEqual(posted.slice(1).map(p => p.bot), ['bo', 'ana'], 'the burst opens with the other bot');
         scheduler.stop();
@@ -126,11 +126,11 @@ const L = (bot, text, extra = {}) => ({ bot, text, target: 'room', ...extra });
     // (2) An ambient line never splits a burst.
     {
         const { clock, posted, scheduler } = rig({ lines_per_min: 60, burst_cooldown_sec: 5 });
-        scheduler.enqueue([L('ana', 'burst one'), L('bo', 'burst two two'), L('cy', 'burst three three three')], { burst: true });
+        scheduler.enqueue([L('ana', 'burst one'), L('bo', 'two burst lines'), L('cy', 'three burst lines')], { burst: true });
         clock.advance(1000);
         scheduler.enqueue([L('di', 'ambient intruder')]);
         clock.advance(60000);
-        assert.deepStrictEqual(posted.slice(0, 3).map(p => p.text), ['burst one', 'burst two two', 'burst three three three'], 'burst stays together');
+        assert.deepStrictEqual(posted.slice(0, 3).map(p => p.text), ['burst one', 'two burst lines', 'three burst lines'], 'burst stays together');
         assert.strictEqual(posted[3].text, 'ambient intruder', 'ambient follows the burst (and its cooldown)');
         scheduler.stop();
     }
@@ -143,7 +143,7 @@ const L = (bot, text, extra = {}) => ({ bot, text, target: 'room', ...extra });
         assert.strictEqual(posted.length, 1, 'the priming bot-target line posted');
         scheduler.enqueue([
             L('bo', 'room short'),
-            L('cy', 'room reply too'),
+            L('cy', 'reply too room'),
             L('di', 'directed long line at the bot', { target: 'bot' }),
         ], { burst: true });
         clock.advance(15000);
@@ -186,6 +186,68 @@ const L = (bot, text, extra = {}) => ({ bot, text, target: 'room', ...extra });
             const wc = String(p.line.text).trim().split(/\s+/).filter(Boolean).length;
             assert.ok(wc <= 5, 'only shortest lines survive a huge burst, got ' + wc);
         }
+    }
+
+    // (5) Ambient-only: the only due line sends even when it repeats the last bot; a future
+    // other-bot line must not hold it (alternation ordering applies to burst lines).
+    {
+        const { clock, posted, scheduler } = rig({ lines_per_min: 60, min_gap_sec: 1 });
+        scheduler.enqueue([L('ana', 'first ambient line')]);
+        clock.advance(10000);
+        assert.strictEqual(posted.length, 1, 'priming ambient line posted');
+        scheduler.enqueue([
+            L('ana', 'second ana line soon'),
+            L('bo', 'bo line much later', { delay_ms: 30000 }),
+        ]);
+        clock.advance(6000);
+        assert.ok(posted.some((x) => x.text === 'second ana line soon'), 'only-due-line sends without waiting for a future other-bot line: ' + posted.map(x => x.text).join(','));
+        scheduler.stop();
+    }
+
+    // (6) Two queued moments post in order, never interleaved.
+    {
+        const { clock, posted, scheduler } = rig({ lines_per_min: 60, burst_cooldown_sec: 5 });
+        scheduler.enqueue([L('ana', 'alpha moment one'), L('bo', 'bravo moment one'), L('cy', 'charlie moment one')], { burst: true });
+        scheduler.enqueue([L('ana', 'delta moment two'), L('bo', 'echo moment two')], { burst: true });
+        clock.advance(60000);
+        assert.deepStrictEqual(posted.map(x => x.text), ['alpha moment one', 'bravo moment one', 'charlie moment one', 'delta moment two', 'echo moment two'], 'moments post sequentially, no interleave');
+        scheduler.stop();
+    }
+
+    // (7) Async sends serialize: spacing counts from settle, not send start; a failed send
+    // abandons its novelty record; stop() during flight posts nothing further.
+    {
+        const clock = fakeClock();
+        const calls = [];
+        let settleSend = null;
+        const scheduler = new Scheduler({ streamId: 7, settings: { lines_per_min: 60, min_gap_sec: 1 } }, {
+            post: (line) => { calls.push({ ...line, at: clock.now() }); return new Promise((res, rej) => { settleSend = { res, rej }; }); },
+            now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, rand: mulberry(42),
+        });
+        const flush = async () => { await new Promise((r) => setImmediate(r)); };
+        scheduler.enqueue([L('ana', 'first async line'), L('bo', 'second async line', { delay_ms: 5000 })]);
+        clock.advance(10000);
+        assert.strictEqual(calls.length, 1, 'second line waits for the first send to settle');
+        const settledAt = clock.now();
+        settleSend.res();
+        await flush();
+        clock.advance(10000);
+        assert.strictEqual(calls.length, 2, 'second line sends after the first settles');
+        assert.ok(calls[1].at >= settledAt + 1000, 'spacing counts from settle: second at ' + calls[1].at + ' vs settle ' + settledAt);
+        settleSend.rej(new Error('boom'));
+        await flush();
+        assert.equal(scheduler.novelty.check('second async line', { bot: 'bo' }).ok, true, 'failed send abandons its novelty record');
+        assert.strictEqual(scheduler.enqueue([L('bo', 'second async line')]).length, 1, 'the failed line can be planned again');
+        settleSend.res();
+        await flush();
+        scheduler.enqueue([L('ana', 'third async line')]);
+        clock.advance(10000);
+        const before = calls.length;
+        scheduler.stop();
+        settleSend.res();
+        await flush();
+        clock.advance(10000);
+        assert.strictEqual(calls.length, before, 'stop during flight: nothing further posts');
     }
 
     console.log('ai-viewers burst: plan offsets, short-first burst inside the window, cooldown, ambient pacing unchanged');
