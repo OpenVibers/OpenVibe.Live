@@ -49,10 +49,13 @@ function installFixture(scheme) {
     }
     const nativeFetch = window.fetch.bind(window), nativeSet = window.setTimeout.bind(window), nativeClear = window.clearTimeout.bind(window);
     const nativeInterval = window.setInterval.bind(window), nativeClearInterval = window.clearInterval.bind(window);
-    const scheduled = new Map(), rotations = new Map();
-    let id = -1, next, pending, hold = true, calls = 0, observedAt = 0;
+    const scheduled = new Map(), rotations = new Map(), statsPolls = new Map();
+    let id = -1, next, pending, hold = true, calls = 0, observedAt = 0, pulse;
     window.fetch = (input, options) => {
         const target = new URL(typeof input === 'string' ? input : input.url || input, location.href);
+        if (target.origin === location.origin && target.pathname === '/api/home/stats-live' && pulse !== undefined) {
+            return Promise.resolve(new Response(JSON.stringify(pulse), { headers: { 'Content-Type': 'application/json' } }));
+        }
         if (target.origin !== location.origin || target.pathname !== '/api/home/hero') return nativeFetch(input, options);
         calls++;
         const respond = data => {
@@ -67,11 +70,15 @@ function installFixture(scheme) {
         return new Promise(resolve => { pending = value => resolve(respond(value)); });
     };
     window.setTimeout = (fn, delay, ...args) => {
+        if (typeof fn === 'function' && fn.name === 'tick' && delay === 10000) {
+            statsPolls.set(id, fn);
+            return id--;
+        }
         if (typeof fn !== 'function' || fn.name !== 'pollHeroSlogans') return nativeSet(fn, delay, ...args);
         scheduled.set(id, { fn, delay });
         return id--;
     };
-    window.clearTimeout = (key) => scheduled.delete(key) || nativeClear(key);
+    window.clearTimeout = (key) => scheduled.delete(key) || statsPolls.delete(key) || nativeClear(key);
     window.setInterval = (fn, delay, ...args) => {
         if (typeof fn !== 'function' || fn.name !== 'rotateHeroCopy') return nativeInterval(fn, delay, ...args);
         rotations.set(id, { fn, delay });
@@ -89,6 +96,13 @@ function installFixture(scheme) {
             next = value;
             scheduled.delete(hit[0][0]);
             await hit[0][1].fn();
+        },
+        async pulse(value) {
+            const hit = [...statsPolls].at(-1);
+            if (!hit) throw new Error('no live stats poll');
+            pulse = value;
+            statsPolls.delete(hit[0]);
+            try { await hit[1](); } finally { pulse = undefined; }
         },
         delays: () => [...scheduled.values()].map(t => t.delay),
         intervals: () => [...rotations.values()].map(t => t.delay).sort((a, b) => a - b),
@@ -110,7 +124,9 @@ const read = `(() => {
     const t = document.querySelector('#hero-slogan-timer');
     const timerText = document.createRange();
     timerText.selectNodeContents(t);
-    const btn = document.querySelector('#page-home .hb-stream').getBoundingClientRect();
+    const cta = document.querySelector('#page-home .hb-stream');
+    const btn = cta.getBoundingClientRect();
+    const endOfButton = document.elementFromPoint((btn.left + btn.right) / 2, btn.bottom - 1);
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
     return { viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
         shimmer: getComputedStyle(h, '::after').content,
@@ -119,9 +135,14 @@ const read = `(() => {
         net: n ? [...n.children].map(e => e.textContent.trim()) : [], netHrefs: n ? [...n.querySelectorAll('a')].map(a => a.href) : [],
         netFits: n ? n.scrollWidth <= n.clientWidth + 1 && n.getBoundingClientRect().right <= innerWidth : false,
         netHere: n ? (n.querySelector('[aria-current="page"]') || {}).textContent : null,
+        netTapTargets: n ? [...n.querySelectorAll('a')].every(a => {
+            const r = a.getBoundingClientRect();
+            return r.width >= 44 && r.height >= 44;
+        }) : false,
         authoredAria: s.getAttribute('aria-hidden'), noLive: !h.closest('[aria-live]') && !h.querySelector('[aria-live]'),
         height: h.getBoundingClientRect().height, fits: h.scrollWidth <= h.clientWidth + 1,
-        buttonVisible: btn.bottom < innerHeight, buttonTop: btn.top, buttonLeft: btn.left,
+        buttonVisible: btn.top >= 0 && btn.bottom < innerHeight && btn.left >= 0 && btn.right <= innerWidth, buttonBottom: btn.bottom, buttonTop: btn.top, buttonLeft: btn.left,
+        buttonUncovered: cta.contains(endOfButton),
         timerHeight: t.getBoundingClientRect().height, timerAria: t.getAttribute('aria-hidden'),
         timerWraps: timerText.getBoundingClientRect().height > parseFloat(getComputedStyle(t).lineHeight),
         timerFits: t.scrollWidth <= t.clientWidth + 1,
@@ -183,7 +204,7 @@ const read = `(() => {
                 assert.strictEqual(found.netHere, 'Live', label + ': Live marked as here');
                 assert.ok(found.netFits, label + ': the row fits the width');
                 assert.ok(found.netHrefs.length === 12 && found.netHrefs.every(u => /^https:\/\/openvibe\.[a-z]+\/(#network)?$/.test(u)), label + ': each word opens its site');
-                assert.ok(found.noLive && found.fits && found.buttonVisible, label + ': no live announcements, clipping or hidden Go live button');
+                assert.ok(found.noLive && found.fits && found.buttonVisible, width + 'px ' + scheme + ' ' + label + ': no live announcements, clipping or hidden Go live button (' + JSON.stringify({ noLive: found.noLive, fits: found.fits, buttonVisible: found.buttonVisible, buttonTop: found.buttonTop, height: found.height }) + ')');
                 const ax = await page.send('Accessibility.getFullAXTree');
                 const words = ax.nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name?.value).join(' ');
                 assert.strictEqual(words.includes(authored), !generated, label + ': canonical label in accessibility tree');
@@ -194,6 +215,11 @@ const read = `(() => {
             await h.eventually(async () => assert.strictEqual(await page.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
             const first = await expect(false, 'first paint before any answer');
             assert.strictEqual(first.controlsHeight, 0, 'cold first paint has no empty controls row');
+            if (width === 390) {
+                assert.ok(height - first.buttonBottom >= 48, scheme + ': Go Live clears the bottom 48px on a phone (' + first.buttonBottom + ')');
+                assert.ok(first.buttonUncovered, scheme + ': bottom navigation does not cover Go Live');
+                assert.ok(first.netTapTargets, scheme + ': network links have 44px touch targets before deferred CSS');
+            }
             await page.evaluate('heroFixture.initial(' + JSON.stringify(unavailable) + ')');
             await h.eventually(async () => assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [60000]), { timeout: 6000 });
             await expect(false, 'ai:false arrays are not a batch');
@@ -214,6 +240,8 @@ const read = `(() => {
             const loaded = await expect(true, 'late styles retain a single headline');
             assert.equal(loaded.rotationStyles, 2);
             assert.strictEqual(loaded.height, shown.height, 'late styles do not jump the headline');
+            assert.strictEqual(loaded.buttonTop, shown.buttonTop, 'late styles do not move Go Live');
+            if (width === 390) assert.ok(loaded.buttonUncovered, scheme + ': late navigation leaves Go Live tappable');
             await page.evaluate('heroFixture.tick(3000)');
             const rotated = await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'weekend astronomy clubs with handheld telescopes');
             assert.equal(rotated.height, loaded.height, 'the long phrase fits the reserved headline');
@@ -308,7 +336,7 @@ const read = `(() => {
             const wide = { slogans: { ...future.slogans, audiences: [wideAudience, 'radio clubs'],
                 quips: [wideQuip, 'Quiet harbors'], activities: [wideActivity],
                 updated_at: Date.now() - 1000, next_at: Date.now() + 60000 } };
-            await page.evaluate("heroFixture.holdNext(); loadHeroData();");
+            await page.evaluate("heroFixture.holdNext(); void loadHeroData();");
             await h.eventually(async () => assert.equal(await page.evaluate('heroFixture.ready()'), true), { timeout: 6000 });
             await page.evaluate('heroFixture.initial(' + JSON.stringify(wide) + ')');
             await h.eventually(async () => assert.equal(await page.evaluate("document.getElementById('hero-rotate').textContent"), wideAudience), { timeout: 6000 });
@@ -370,6 +398,14 @@ const read = `(() => {
             await h.eventually(async () => assert.equal(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
             compare(await seededPage.evaluate(chatStats), expected, name + ': only a current success may hydrate the counts');
         }
+        await seededPage.evaluate("heroFixture.holdNext(); void loadHeroData();");
+        await h.eventually(async () => assert.equal(await seededPage.evaluate('heroFixture.ready()'), true), { timeout: 6000 });
+        await seededPage.evaluate('heroFixture.pulse({ weeklyActive: null, chatMessages: null })');
+        await seededPage.evaluate('heroFixture.initial(' + JSON.stringify(cached) + ')');
+        await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
+        compare(await seededPage.evaluate(chatStats), unknown, 'a late hero response cannot undo a newer pulse');
+        await seededPage.evaluate('heroFixture.pulse({ weeklyActive: 0, chatMessages: 103 })');
+        compare(await seededPage.evaluate(chatStats), [['0', null], ['103', null]], 'a subsequent pulse can confirm zero and a positive count');
         await seededPage.close();
         await seededContext.dispose();
         if (regressions.length) throw new AggregateError(regressions, 'Hero countdown/re-entry regressions');

@@ -681,7 +681,7 @@ async function _homeMeta() {
     const clipItems = (await Promise.all(clips.map(async c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: await ownerName(c, c.user_id), meta: _fmtDur(c.duration_seconds || c.duration) }))));
     const pasteItems = pastes.map(x => ({ url: pasteHref(x.slug), name: x.title || 'Paste', by: x.username || 'anon', meta: x.type === 'screenshot' ? 'image' : (x.language || 'text') }));
 
-    const statLine = stats ? `<p>${SITE_NAME} hosts ${stats.streamers || 0} streamers, ${stats.vods || 0} VODs, ${stats.clips || 0} clips, ${stats.pastes || 0} pastes${Number.isFinite(stats.chatMessages) ? ` and ${stats.chatMessages} chat messages` : ''}.</p>` : '';
+    const statLine = stats ? `<p>${SITE_NAME} hosts ${stats.streamers || 0} streamers, ${stats.vods || 0} VODs, ${stats.clips || 0} clips, ${stats.pastes || 0} pastes.</p>` : '';
     const snapshot =
         `<h1>${SITE_NAME} — go live from your browser, no OBS needed</h1>` +
         `<p>${esc(description)}</p>` +
@@ -1377,10 +1377,15 @@ async function middleware(req, res, next) {
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
     const noStore = req.liveIdentity || req.liveLocalProfile;
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
-    const send = async ({ html, ttl, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
+    const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
+    const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
-        // The rendered home is cached internally, but its copy and clock are resolved for each response.
-        if (homeCopy) html = _homeHero(html, await homeCopy, null);
+        // Keep the home shell cached independently of the current copy, clock and Chat counts.
+        if (homeCopy) {
+            const batch = await homeCopy;
+            const stats = homeStats ? { ...homeStats, ...await homeCounts } : null;
+            html = _homeHero(html, batch, stats);
+        }
         const csp = assets.cspReportOnly(html);
         // Rendering (or preparing a cached page) may have crossed the glossary's
         // hard deadline. Zeroing max-age alone still sends the expired body.
@@ -1406,12 +1411,12 @@ async function middleware(req, res, next) {
         }
         const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
-        const html = render(meta, p);
+        const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
         if (!html) return next();
         const at = Date.now();
         const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
         const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-        const entry = { html, at, ttl, cacheExpiresAt, registryExpiresAt };
+        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt };
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
             if (!noStore && ttl > 0) _cacheSet(key, entry);
             return;

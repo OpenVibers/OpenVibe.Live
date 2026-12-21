@@ -414,8 +414,10 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
 let _liveStats = { at: 0, data: null };
 router.get('/stats-live', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=5');
-        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json(_liveStats.data);
+        const freshChat = req.query.chat === 'fresh';
+        res.set('Cache-Control', freshChat ? 'no-store' : 'public, max-age=5');
+        const counts = freshChat ? require('../chat/chat-reads').homeCounts() : null;
+        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json({ ..._liveStats.data, ...await counts });
         const s = { ...await db.getHomeStats() };
         try {
             const vt = require('../streaming/viewer-totals');
@@ -446,7 +448,7 @@ router.get('/stats-live', async (req, res) => {
             },
         };
         _liveStats = { at: Date.now(), data };
-        res.json(data);
+        res.json({ ...data, ...await counts });
     } catch (err) {
         res.status(500).json({ error: 'stats unavailable' });
     }
@@ -487,10 +489,13 @@ function heroPayload() {
 router.get('/hero', async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store');
-        const [hit, slogans] = await Promise.all([heroPayload(), heroSlogans()]);
+        // An older client still expects numeric Chat fields during mixed-version deploys.
+        const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
+        const [hit, slogans, chatCounts] = await Promise.all([heroPayload(), heroSlogans(), counts]);
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
-        res.json({ ...hit.payload, slogans });
+        const stats = { ...hit.payload.stats, ...chatCounts };
+        res.json({ ...hit.payload, stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });

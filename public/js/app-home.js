@@ -56,8 +56,8 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000, onFresh } = {}) {
-    const key = _swrKey(path);
+async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } = {}) {
+    const key = _swrKey(cachePath);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
     if (cached && (cached.v !== _SWR_SCHEMA || typeof cached.at !== 'number' || !cached.d)) cached = null;
@@ -637,19 +637,24 @@ function _startHeroStatsLive() {
         const home = document.getElementById('page-home');
         // Nothing to update, or nobody looking at it: skip the request entirely.
         if (!wrap || !home || !home.classList.contains('active') || document.hidden) return schedule(BASE);
+        const view = _heroSloganView;
+        const request = view ? ++view.statsRequest : 0;
         try {
-            const d = await api('/home/stats-live');
+            const d = await api('/home/stats-live?chat=fresh');
             _heroStatsBackoff = 0;
+            if (!view || !_heroSlogansCurrent(view)) return schedule(BASE);
+            const counts = _withHeroChatCounts(view, request, d);
+
             // Deltas move too — refresh them in place rather than rebuilding the chip.
             const DELTA_FOR = {
-                users: d.recent?.users, anons: d.recent?.anons,
-                chatMessages: d.recent?.messages,
-                streamers: d.recent?.streamers,
-                liveSessions: d.recent?.sessions,
-                hoursWatched: d.recent?.hoursWatched,
+                users: counts.recent?.users, anons: counts.recent?.anons,
+                chatMessages: counts.recent?.messages,
+                streamers: counts.recent?.streamers,
+                liveSessions: counts.recent?.sessions,
+                hoursWatched: counts.recent?.hoursWatched,
             };
             // A seven-day figure's pill is only its comparison with the week before: rebuilt whole when it changes.
-            const WINDOWED = { weeklyActive: [d.weeklyActive, d.prevWeeklyActive] };
+            const WINDOWED = { weeklyActive: [counts.weeklyActive, counts.prevWeeklyActive] };
             for (const [key, [w, pw]] of Object.entries(WINDOWED)) {
                 const html = _heroWindowDeltaHTML(w, pw);
                 if (!html) continue;
@@ -672,7 +677,7 @@ function _startHeroStatsLive() {
                 if (!html) continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
             }
-            for (const [key, value] of Object.entries(d || {})) {
+            for (const [key, value] of Object.entries(counts)) {
                 if (key === 'recent') continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
                     if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
@@ -1011,11 +1016,28 @@ function _markHeroSay(view, batch) {
     void bar.offsetWidth;
     bar.style.animation = `hero-say-bar ${span}ms linear -${done}ms both`;
 }
+function _withHeroChatCounts(view, request, stats) {
+    // The hero fetch and live pulse share one sequence for the active home view.
+    if (!view.chatCounts || request > view.chatCounts.request) {
+        view.chatCounts = {
+            request,
+            values: {
+                weeklyActive: stats.weeklyActive ?? null,
+                prevWeeklyActive: stats.prevWeeklyActive ?? null,
+                chatMessages: stats.chatMessages ?? null,
+                recentMessages: stats.recent?.messages,
+            },
+        };
+    }
+    const { recentMessages, ...counts } = view.chatCounts.values;
+    return { ...stats, ...counts, recent: { ...stats.recent, messages: recentMessages } };
+}
+
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
-    const view = _heroSloganView = { page, timer, updatedAt: 0, loading: true, clock: null, retry: null, overdue: null };
+    const view = _heroSloganView = { page, timer, updatedAt: 0, statsRequest: 0, chatCounts: null, loading: true, clock: null, retry: null, overdue: null };
     _mountHeroCopy(view);
     view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
     view.observedAt = Number(view.copy.authored?.dataset.heroObservedAt) || 0;
@@ -1024,15 +1046,18 @@ async function loadHeroData() {
     startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
     // The cached collage can paint immediately. Stats from an earlier visit must
     // not override this page's confirmed counts or turn unavailable into a number.
+    const request = ++view.statsRequest;
     try {
-        await apiSWR('/home/hero', (data, cached) => {
+        await apiSWR('/home/hero?chat=fresh', (data, cached) => {
             if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments });
         }, {
             ttl: 15 * 60 * 1000,
+            // The cached collage is compatible with earlier responses.
+            cachePath: '/home/hero',
             // Even a byte-identical fresh response confirms the current counts.
             onFresh: (data) => {
                 if (!_heroSlogansCurrent(view)) return;
-                _renderHeroData(data);
+                _renderHeroData(data?.stats ? { ...data, stats: _withHeroChatCounts(view, request, data.stats) } : data);
                 _applyHeroSlogans(view, data?.slogans);
             },
         });

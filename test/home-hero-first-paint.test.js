@@ -6,20 +6,26 @@ const crawl = require('./security-crawl');
 async function run() {
     const temp = crawl.tempEnv('home-hero-first-paint');
     try {
-        const server = await crawl.boot(temp);
+        const keys = crawl.networkKeys(temp);
+        const server = await crawl.boot(temp, keys.env);
         const db = require('../server/db/database');
         await db.setSetting('ai_enabled', 'true');
-        let chatMessages = null;
+        const reads = require('../server/chat/chat-reads');
+        const chat = require('../server/chat/chat-client');
+        let counts = { messages: 103, chatters: 0 };
+        chat.available = () => true;
+        chat.readStats = async () => counts;
         const originalStats = db.getHomeStats;
-        db.getHomeStats = async () => ({ ...await originalStats(), chatMessages, weeklyActive: null });
+        db.getHomeStats = async () => ({ ...await originalStats(), chatMessages: 103, weeklyActive: 0 });
+        const member = { Cookie: 'ov_token=' + keys.sign({ sub: '9021', id: 9021, username: 'fixed-fixture' }) };
         const getHero = async () => {
-            const response = await server.request('GET', '/api/home/hero', { timeoutMs: 15000 });
+            const response = await server.request('GET', '/api/home/hero?chat=fresh', { timeoutMs: 15000 });
             assert.equal(response.status, 200);
             assert.equal(response.headers['cache-control'], 'no-store');
-            return JSON.parse(response.text).slogans;
+            return JSON.parse(response.text);
         };
-        const getHome = async () => {
-            const response = await server.request('GET', '/', { timeoutMs: 15000 });
+        const getHome = async (headers) => {
+            const response = await server.request('GET', '/', { headers, timeoutMs: 15000 });
             assert.equal(response.status, 200);
             const hero = response.text.match(/class="hero-tagline[\s\S]*?aria-label="Site stats"[^]*?(?=<\/div>\s*<\/div>\s*<div class="container">)/);
             assert.ok(hero, 'the home response includes the hero and stats');
@@ -27,14 +33,53 @@ async function run() {
             return hero[0];
         };
 
+        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"([^>]*)>([^<]*)</span>`))?.slice(1);
+        await reads.siteStats();
+        await getHome(); // Fill the HTML cache and confirm the home counts.
+        await getHero(); // Fill the hero cache with the intentionally stale DB snapshot.
+        const warm = await getHome();
+        assert.deepEqual(stat(warm, 'chatMessages'), ['', '103']);
+        assert.deepEqual(stat(warm, 'weeklyActive'), ['', '0']);
+        assert.deepEqual(stat(await getHome(member), 'chatMessages'), ['', '103']);
+        const getPulse = async () => {
+            const response = await server.request('GET', '/api/home/stats-live?chat=fresh', { timeoutMs: 15000 });
+            assert.equal(response.status, 200);
+            return JSON.parse(response.text);
+        };
+        assert.equal((await getPulse()).chatMessages, 103);
+        counts = null;
+        reads._age(reads.CACHE_TTL_MS + 1);
+        assert.equal(reads.siteStatsPeek().messages, 103, 'other callers still get last-good counts');
         const cold = await getHome();
         assert.match(cold, /id="hero-tagline-static">Go live from your browser/);
         assert.match(cold, /id="hero-tagline-generated" hidden/);
         assert.match(cold, /id="hero-quip"[^>]*>No investors/);
         assert.doesNotMatch(cold, /ovsk-bar/);
-        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"([^>]*)>([^<]*)</span>`))?.slice(1);
-        assert.deepEqual(stat(cold, 'chatMessages'), [' aria-label="Unavailable"', '—']);
+        assert.deepEqual(stat(cold, 'chatMessages'), [' aria-label="Unavailable"', '—'], 'cached guest HTML must not replay the old Message total');
         assert.deepEqual(stat(cold, 'weeklyActive'), [' aria-label="Unavailable"', '—']);
+        assert.deepEqual(stat(await getHome(member), 'chatMessages'), [' aria-label="Unavailable"', '—']);
+        for (const stats of [(await getHero()).stats, await getPulse()]) {
+            assert.equal(stats.chatMessages, null);
+            assert.equal(stats.weeklyActive, null);
+        }
+
+        reads._reset();
+        let finishRead;
+        const heldRead = new Promise(resolve => { finishRead = resolve; });
+        chat.readStats = async () => heldRead;
+        assert.equal((await getPulse()).chatMessages, null, 'a stalled Chat read returns as unavailable');
+        finishRead({ messages: 0, chatters: 123 });
+        assert.equal((await getPulse()).chatMessages, 0, 'a later pulse can confirm zero after the read settles');
+        chat.readStats = async () => counts;
+
+        const legacyPulse = await server.request('GET', '/api/home/stats-live');
+        assert.equal(legacyPulse.headers['cache-control'], 'public, max-age=5');
+        assert.equal(JSON.parse(legacyPulse.text).chatMessages, 103);
+        const legacyHero = await server.request('GET', '/api/home/hero');
+        assert.equal(JSON.parse(legacyHero.text).stats.chatMessages, 103);
+
+        const pulse = await server.request('GET', '/api/home/stats-live?chat=fresh');
+        assert.equal(pulse.headers['cache-control'], 'no-store');
 
         const batch = {
             audiences: ['radio & telescope makers'],
@@ -43,7 +88,7 @@ async function run() {
         for (const updated_at of [undefined, String(Date.now()), -1]) {
             await db.setState('home_hero_slogans', JSON.stringify({ ...batch, updated_at }));
             assert.match(await getHome(), /id="hero-tagline-generated" hidden/);
-            assert.equal((await getHero()).state, 'unavailable');
+            assert.equal((await getHero()).slogans.state, 'unavailable');
         }
 
         batch.updated_at = Date.now() - 60_000;
@@ -60,18 +105,29 @@ async function run() {
         const clock = html => html.match(/<b data-clock>([0-9:]+)<\/b>/)?.[1];
         await new Promise(resolve => setTimeout(resolve, 1100));
         assert.notEqual(clock(ready), clock(await getHome()), 'the cached home assembly renders a fresh clock');
-        assert.equal((await getHero()).updated_at, batch.updated_at);
+        assert.equal((await getHero()).slogans.updated_at, batch.updated_at);
 
         await db.setSetting('ai_enabled', 'false');
         const disabled = await getHome();
         assert.match(disabled, /id="hero-quip"[^>]*>No investors/);
         assert.doesNotMatch(disabled, /data-hero-revision|data-clock/);
-        assert.equal((await getHero()).state, 'disabled');
+        assert.equal((await getHero()).slogans.state, 'disabled');
 
-        for (const count of [0, 123]) {
-            chatMessages = count;
-            require('../server/seo/pages')._clearCache();
-            assert.deepEqual(stat(await getHome(), 'chatMessages'), ['', String(count)]);
+        reads._reset();
+        counts = {};
+        await getHome();
+        assert.equal((await getHero()).stats.chatMessages, null, 'missing fields do not establish a zero');
+        reads._reset();
+        counts = { messages: 0, chatters: 123 };
+        await getHome();
+        for (const headers of [undefined, member]) {
+            const recovered = await getHome(headers);
+            assert.deepEqual(stat(recovered, 'chatMessages'), ['', '0']);
+            assert.deepEqual(stat(recovered, 'weeklyActive'), ['', '123']);
+        }
+        for (const stats of [(await getHero()).stats, await getPulse()]) {
+            assert.equal(stats.chatMessages, 0);
+            assert.equal(stats.weeklyActive, 123);
         }
         console.log('home-hero-first-paint: validates dated copy, refreshes the clock and respects withdrawals and unknown Chat counts');
     } finally {

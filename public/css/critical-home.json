@@ -194,6 +194,7 @@
   "#page-home .hero #hero-tagline-generated .hero-activity",
   "#page-home .hero #hero-tagline-generated .hero-rotate",
   "body.ov-nav-overlay > #navbar-mount:empty",
+  ".hero .hero-net :is(a, .hn-here, .hn-more)",
   ".hero .hero-say-slot",
   ".hero .hero-say",
   ".hero .hero-say-ai",

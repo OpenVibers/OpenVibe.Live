@@ -2085,7 +2085,7 @@ body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
 #page-home .hero #hero-tagline-generated {
     display: block; font-size: var(--hero-headline-size); font-weight: 800; line-height: 1.06; letter-spacing: -.025em; color: #f8fafc;
     justify-self: stretch;
-    overflow-wrap: anywhere;
+    min-inline-size: 0; overflow-wrap: anywhere;
     text-shadow: 0 2px 24px rgba(0, 0, 0, .45); text-wrap: balance;
 }
 #page-home .hero #hero-tagline-generated .hero-activity { display: block; }
@@ -2099,9 +2099,10 @@ body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
 .hero .hero-say-slot {
     --hero-quip-size: 15.5px;
     --hero-quip-lines: 5;
+    --hero-quip-controls-space: 60px;
     display: grid;
     align-items: center;
-    min-block-size: calc(var(--hero-quip-lines) * 1.4 * var(--hero-quip-size) + 60px);
+    min-block-size: calc(var(--hero-quip-lines) * 1.4 * var(--hero-quip-size) + var(--hero-quip-controls-space));
     margin: 0 auto 20px;
 }
 .hero .hero-say {
@@ -2147,8 +2148,13 @@ html[data-theme-mode="light"] .hero .hero-say { background: rgba(255, 255, 255, 
 html[data-theme-mode="light"] .hero .hero-say .hero-quip { color: #0f172a; }
 html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer, html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer b { color: #334155; }
 @media (max-width: 420px) {
-    #page-home .hero .hero-content > h1.hero-brand { margin-bottom: 14px; }
-    .hero .hero-say-slot { --hero-quip-size: 15px; --hero-quip-lines: 7; margin-bottom: 18px; }
+    #page-home .hero .hero-content > h1.hero-brand { margin-bottom: 12px; }
+    #page-home .hero .hero-tagline { --hero-headline-size: clamp(20px, 5.6vw, 24px); margin-bottom: 8px; }
+    .hero .hero-net { gap: 3px 5px; margin-top: 6px; }
+    .hero .hero-net :is(a, .hn-here, .hn-more) { min-height: 44px; min-width: 44px; justify-content: center; font-size: 13px; padding-inline: 10px !important; }
+    .hero .hero-net .hn-here { padding-left: 23px !important; }
+    .hero .hero-net .hn-more .hn-faces { display: none; }
+    .hero .hero-say-slot { --hero-quip-size: 15px; --hero-quip-lines: 7; --hero-quip-controls-space: 70px; margin-bottom: 8px; }
     .hero .hero-say { padding: 11px 12px 10px 11px; }
 }
 @media (max-width: 375px) {
