@@ -338,6 +338,8 @@ let server;
         await savePreferences(caseName + ' older client sends robot_id', { robot_id: 32 }, true, false, providerReads);
         await savePreferences(caseName + ' existing picker URL form',
             { robot_input: 'https://robotstreamer.example/robot/32' }, true, true, providerReads);
+        await savePreferences(caseName + ' saved target via legacy slot URL and numeric alias',
+            { robot_input: '/robot/32?view=1', robot_id: 32 }, true, true, providerReads);
     }
     // Release each optional provider stage only after the immediate settings route answers.
     // Any regression that tries the provider for settings-only instead will hit this short assertion timeout.
@@ -387,6 +389,33 @@ let server;
     assert.deepStrictEqual([replacement.status, replacement.json?.integration?.robot_id], [200, '32']);
     assert.deepStrictEqual([targetPageReads, rosterReads], providerReads.map(count => count + 1));
     assert.strictEqual((await db.getRobotStreamerIntegrationBySlot(1, a3)).token, 'opaque-initial');
+
+    // A nonempty malformed input is never equivalent to leaving the saved target alone.
+    const malformedTargets = [
+        { robot_input: 'not-a-robot' }, { robot_input: 'camera 32' },
+        { robot_input: 'https://robotstreamer.example/robot/32x' }, { robot_input: '1000000000000' },
+        { robot_id: 32.5 }, { robot_id: false }, { robot_input: [], robot_id: 32 },
+        { robot_input: 'not-a-robot', robot_id: 32 }, { robot_input: '32', robot_id: 31 },
+    ];
+    mode = 'ready';
+    ownerRobots = [31, 32];
+    for (const targetFields of malformedTargets) {
+        for (const token of ['', 'opaque-updated']) {
+            const before = await db.getRobotStreamerIntegrationBySlot(1, a3);
+            const reads = [targetPageReads, rosterReads];
+            const res = await call('PUT', base, 1, {
+                managed_stream_id: a3, enabled: false, mirror_chat: false, token, ...targetFields,
+            });
+            const label = JSON.stringify(targetFields) + (token ? ' with replacement credentials' : ' with saved credentials');
+            assert.strictEqual(res.status, 400, label);
+            assert.match(res.json.error, /RobotStreamer robot ID or stream URL/, label);
+            assert.deepStrictEqual([targetPageReads, rosterReads], reads, label + ' does not ask the provider');
+            const after = await db.getRobotStreamerIntegrationBySlot(1, a3);
+            assert.deepStrictEqual([after.enabled, after.mirror_chat, ...savedTarget(after)],
+                [before.enabled, before.mirror_chat, ...savedTarget(before)], label + ' leaves all saved settings unchanged');
+        }
+    }
+
 
     server.close();
 

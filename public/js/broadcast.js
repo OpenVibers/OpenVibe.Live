@@ -714,19 +714,58 @@ function setRobotStreamerStatus(message, tone = 'info', targetId = 'bc-rsStatus'
     el.style.color = colors[tone] || colors.info;
 }
 
-function populateRobotStreamerSelect(robots = [], selectedRobotId = '') {
+function populateRobotStreamerSelect(rs, { keepChoice = false } = {}) {
     const select = document.getElementById('bc-rsRobotSelect');
     if (!select) return;
-    const items = Array.isArray(robots) ? robots : [];
-    select.innerHTML = '<option value="">Validate to load your RobotStreamer streams</option>';
-    items.forEach((robot) => {
+    const previous = keepChoice && select.value;
+    const selectedId = String(rs.robotId || '');
+    const items = Array.isArray(rs.availableRobots) ? rs.availableRobots : [];
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = rs.robotListAvailable === false ? 'RobotStreamer list unavailable'
+        : rs.robotListAvailable === true ? (items.length ? 'Select a RobotStreamer stream' : 'No robots returned by RobotStreamer')
+            : 'Validate to load your RobotStreamer streams';
+    select.replaceChildren(placeholder);
+    for (const robot of items) {
         const option = document.createElement('option');
         option.value = robot.robot_id;
-        const viewers = Number(robot.viewers || 0);
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${viewers} viewer${viewers === 1 ? '' : 's'}`;
+        const count = robot.viewers;
+        const viewers = Number.isInteger(count) && count >= 0 ? `${count} viewer${count === 1 ? '' : 's'}` : 'viewer count unknown';
+        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'unknown'} • ${viewers}`;
         select.appendChild(option);
-    });
-    if (selectedRobotId) select.value = String(selectedRobotId);
+    }
+    if (selectedId && !items.some(robot => String(robot.robot_id) === selectedId)) {
+        const saved = document.createElement('option');
+        saved.value = selectedId;
+        saved.textContent = `${rs.streamName || `Robot ${selectedId}`} (saved)`;
+        select.appendChild(saved);
+    }
+    select.value = previous && Array.from(select.options).some(option => option.value === previous) ? previous : selectedId;
+}
+
+let _rsPanelRead = 0, _rsPanelWrite = 0;
+
+function _rsPanelSettings(integration, slot) {
+    return {
+        loaded: true, managedStreamId: slot || null,
+        enabled: !!integration.enabled, mirrorChat: integration.mirror_chat !== false,
+        hasToken: !!integration.has_token, robotId: String(integration.robot_id || ''),
+        ownerId: String(integration.owner_id || ''), ownerName: integration.owner_name || '',
+        streamName: integration.stream_name || '', passthrough: !!integration.passthrough,
+    };
+}
+
+function _rsSamePanelTarget(a, b) {
+    return a.managedStreamId === b.managedStreamId && a.hasToken === b.hasToken
+        && a.ownerId === b.ownerId && a.ownerName === b.ownerName && a.robotId === b.robotId;
+}
+
+function _rsPanelRoster(integration, previous) {
+    return typeof integration.robot_list_available === 'boolean' ? {
+        availableRobots: integration.available_robots || [], robotListAvailable: integration.robot_list_available,
+    } : {
+        availableRobots: previous?.availableRobots || [], robotListAvailable: previous?.robotListAvailable ?? null,
+    };
 }
 
 function syncRobotStreamerUI() {
@@ -737,7 +776,7 @@ function syncRobotStreamerUI() {
     setCheck('bc-rsEnabled', rs.enabled);
     setCheck('bc-rsMirrorChat', rs.mirrorChat);
     setVal('bc-rsRobotInput', rs.robotId);
-    populateRobotStreamerSelect(rs.availableRobots, rs.robotId);
+    populateRobotStreamerSelect(rs);
 
     const tokenEl = document.getElementById('bc-rsToken');
     if (tokenEl) tokenEl.placeholder = rs.hasToken
@@ -780,41 +819,38 @@ function syncRobotStreamerUI() {
 }
 
 async function loadRobotStreamerIntegration() {
+    const request = ++_rsPanelRead;
+    const write = _rsPanelWrite;
+    const managedStreamId = _restreamPanelSlotId();
+    const current = () => _rsPanelRead === request && _rsPanelWrite === write && _restreamPanelSlotId() === managedStreamId;
     const doLoad = async () => {
         try {
-            // The settings here are the RobotStreamer config of the slot this page is on. Without a
-            // slot the server answers only whether it relays the video (passthrough), exists:false.
-            const managedStreamId = _restreamPanelSlotId();
+            // Settings are available without waiting for the optional provider roster.
             const url = managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration';
             const data = await api(managedStreamId ? `${url}&settings_only=1` : url);
-            if (_restreamPanelSlotId() !== managedStreamId) return;
+            if (!current()) return;
             const integration = data.integration || {};
+            const next = _rsPanelSettings(integration, managedStreamId);
+            const previous = broadcastState.robotStreamer;
             const state = broadcastState.robotStreamer = {
-                loaded: true,
-                managedStreamId: managedStreamId || null,
-                enabled: !!integration.enabled,
-                mirrorChat: integration.mirror_chat !== false,
-                hasToken: !!integration.has_token,
-                robotId: integration.robot_id || '',
-                ownerId: integration.owner_id || '',
-                streamName: integration.stream_name || '',
-                ownerName: integration.owner_name || '',
-                availableRobots: integration.available_robots || [],
-                passthrough: !!integration.passthrough,
+                ...next, ..._rsPanelRoster(integration, _rsSamePanelTarget(previous, next) ? previous : null),
             };
-            console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
             syncRobotStreamerUI();
-            if (managedStreamId && integration.has_token) {
-                api(url).then(({ integration: roster }) => {
-                    if (!roster || broadcastState.robotStreamer !== state || _restreamPanelSlotId() !== managedStreamId
-                        || roster.owner_id !== integration.owner_id || roster.owner_name !== integration.owner_name
-                        || roster.robot_id !== integration.robot_id) return;
-                    state.availableRobots = roster.available_robots || [];
-                    populateRobotStreamerSelect(state.availableRobots, state.robotId);
-                }).catch(() => {});
+            if (managedStreamId && state.hasToken) {
+                // A preference-only save updates this same object. A replacement
+                // credential, target, account or slot cannot inherit its roster request.
+                const applyRoster = (roster) => {
+                    if (broadcastState.robotStreamer !== state || _restreamPanelSlotId() !== managedStreamId) return;
+                    if (roster && (!_rsSamePanelTarget(state, _rsPanelSettings(roster, managedStreamId))
+                        || roster.robot_list_available == null)) return;
+                    Object.assign(state, _rsPanelRoster(roster || { robot_list_available: false }));
+                    populateRobotStreamerSelect(state, { keepChoice: true });
+                };
+                api(url).then(({ integration: roster }) => { if (roster) applyRoster(roster); }, () => applyRoster(null));
             }
         } catch (err) {
-            broadcastState.robotStreamer.loaded = true; // Mark loaded even on error so we don't block forever
+            if (!current()) return;
+            broadcastState.robotStreamer.loaded = true;
             setRobotStreamerStatus(err.message || 'Failed to load RobotStreamer settings', 'error');
         }
     };
@@ -829,7 +865,8 @@ function getRobotStreamerFormData() {
         enabled: !!document.getElementById('bc-rsEnabled')?.checked,
         mirror_chat: !!document.getElementById('bc-rsMirrorChat')?.checked,
         token: document.getElementById('bc-rsToken')?.value.trim() || '',
-        robot_input: selectRobot || inputRobot,
+        robot_input: inputRobot && inputRobot !== String(broadcastState.robotStreamer.robotId || '')
+            ? inputRobot : selectRobot || inputRobot,
         managed_stream_id: _restreamPanelSlotId() || null,
     };
 }
@@ -844,24 +881,23 @@ function _rsNeedsSlot(payload) {
 async function validateRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
+    const write = ++_rsPanelWrite;
+    const current = () => write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
     setRobotStreamerStatus('Validating RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
+        if (!current()) return;
         const integration = data.integration || {};
+        const next = _rsPanelSettings(integration, payload.managed_stream_id);
+        const previous = broadcastState.robotStreamer;
         broadcastState.robotStreamer = {
-            ...broadcastState.robotStreamer,
-            loaded: true,
-            hasToken: !!integration.has_token || !!payload.token,
-            robotId: integration.robot_id || payload.robot_input || '',
-            ownerId: integration.owner_id || '',
-            streamName: integration.stream_name || '',
-            ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || [],
+            ...next, enabled: previous.enabled, mirrorChat: previous.mirrorChat, ..._rsPanelRoster(integration),
         };
         syncRobotStreamerUI();
         setRobotStreamerStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`}.`, 'success');
         toast('RobotStreamer settings validated', 'success');
     } catch (err) {
+        if (!current()) return;
         setRobotStreamerStatus(err.message || 'RobotStreamer validation failed', 'error');
         toast(err.message || 'RobotStreamer validation failed', 'error');
     }
@@ -870,22 +906,19 @@ async function validateRobotStreamerIntegration() {
 async function saveRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
+    const write = ++_rsPanelWrite;
+    const current = () => write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
     setRobotStreamerStatus('Saving RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
+        if (!current()) return;
         const integration = data.integration || {};
-        broadcastState.robotStreamer = {
-            ...broadcastState.robotStreamer,
-            loaded: true,
-            enabled: !!integration.enabled,
-            mirrorChat: integration.mirror_chat !== false,
-            hasToken: !!integration.has_token,
-            robotId: integration.robot_id || '',
-            ownerId: integration.owner_id || '',
-            streamName: integration.stream_name || '',
-            ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || broadcastState.robotStreamer.availableRobots || [],
-        };
+        const next = _rsPanelSettings(integration, payload.managed_stream_id);
+        const previous = broadcastState.robotStreamer;
+        const preferencesOnly = !payload.token && integration.robot_list_available == null
+            && _rsSamePanelTarget(previous, next);
+        if (preferencesOnly) Object.assign(previous, next);
+        else broadcastState.robotStreamer = { ...next, ..._rsPanelRoster(integration) };
         const tokenEl = document.getElementById('bc-rsToken');
         if (tokenEl) tokenEl.value = '';
         syncRobotStreamerUI();
@@ -910,6 +943,7 @@ async function saveRobotStreamerIntegration() {
         }
         toast('RobotStreamer settings saved', 'success');
     } catch (err) {
+        if (!current()) return;
         setRobotStreamerStatus(err.message || 'Failed to save RobotStreamer settings', 'error');
         toast(err.message || 'Failed to save RobotStreamer settings', 'error');
     }

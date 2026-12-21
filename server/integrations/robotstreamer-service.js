@@ -264,16 +264,32 @@ class RobotStreamerService {
     }
 
     normalizeRobotInput(input) {
-        const raw = String(input || '').trim();
-        if (!raw) return '';
+        if (typeof input !== 'string' && !Number.isSafeInteger(input)) return '';
+        const raw = String(input).trim();
+        if (/^\d{1,12}$/.test(raw) && Number(raw) > 0) return raw;
+        let pathname = raw.split(/[?#]/, 1)[0];
+        if (/^https?:\/\//i.test(raw)) {
+            try {
+                const url = new URL(raw);
+                if (url.username || url.password) return '';
+                pathname = url.pathname;
+            } catch { return ''; }
+        }
+        // Only the complete /robot/<id> segment is an ID. The URL itself is
+        // never fetched; validateConfiguration still verifies ownership with RS.
+        const route = /^\/?robot\/(\d{1,12})\/?$/i.exec(pathname);
+        return route && Number(route[1]) > 0 ? route[1] : '';
+    }
 
-        const urlMatch = raw.match(/robot\/(\d+)/i);
-        if (urlMatch) return urlMatch[1];
-
-        const idMatch = raw.match(/^(\d{1,12})$/);
-        if (idMatch) return idMatch[1];
-
-        return raw.replace(/[^0-9]/g, '');
+    submittedRobotId(payload) {
+        let target = '';
+        for (const input of [payload.robot_input, payload.robot_id]) {
+            if (input == null || (typeof input === 'string' && !input.trim())) continue;
+            const id = this.normalizeRobotInput(input);
+            if (!id || (target && id !== target)) throw new Error('Enter a valid RobotStreamer robot ID or stream URL.');
+            target = id;
+        }
+        return target;
     }
 
     decodeToken(token) {
@@ -514,6 +530,7 @@ class RobotStreamerService {
     async upsertIntegration(userId, payload = {}, managedStreamId = null) {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
+        const providedRobot = this.submittedRobotId(payload);
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         const updates = {
             enabled: normalizeBoolean(payload.enabled, existing ? !!existing.enabled : false) ? 1 : 0,
@@ -521,7 +538,6 @@ class RobotStreamerService {
         };
 
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
-        const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
         // Broadcaster and older clients echo the saved target when changing only preferences.
         // Do not make those writes wait for the roster; a submitted token or new target still must validate.
         const needsValidation = !!providedToken

@@ -87,7 +87,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
         const token = typeof req.body.token === 'string' && req.body.token.trim()
             ? req.body.token.trim()
             : existing?.token;
-        const robotInput = req.body.robot_input || req.body.robot_id || existing?.robot_id;
+        const robotInput = robotStreamerService.submittedRobotId(req.body) || existing?.robot_id;
         const validated = await robotStreamerService.validateConfiguration({ token, robotInput, existing });
 
         // Cache RS viewer count for this user's active robot
