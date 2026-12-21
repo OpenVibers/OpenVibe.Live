@@ -4877,6 +4877,47 @@ async function openClipTrimEditor(clipId) {
     else show();
 }
 
+/**
+ * Delete a clip the moment its Delete is pressed, with no question (12-20, the owner): the dialog closes, a toast says
+ * "Clip deleted" with Undo, and the clip is deleted on the server 5 s later unless Undo was pressed, or at once when the
+ * page is left (pagehide, keepalive). Returns { undo, flush } for tests.
+ */
+function _clipDeleteSoon(clipId, waitMs = 5000) {
+    let done = false;
+    let timer = null;
+    const el = document.createElement('div');
+    const finish = () => { done = true; clearTimeout(timer); window.removeEventListener('pagehide', onHide); el.remove(); };
+    const send = (keepalive) => {
+        if (done) return;
+        finish();
+        const token = localStorage.getItem('token');
+        return fetch(`/api/clips/${Number(clipId)}`, { method: 'DELETE', keepalive: !!keepalive, headers: token ? { Authorization: `Bearer ${token}` } : {} })
+            .then((r) => { if (!r.ok && !keepalive) toast('Could not delete the clip', 'error'); })
+            .catch(() => { if (!keepalive) toast('Could not delete the clip', 'error'); });
+    };
+    const onHide = () => { send(true); };
+    const undo = () => { if (done) return; finish(); toast('Clip kept', 'success'); };
+    el.className = 'toast info clip-undo-toast';
+    el.setAttribute('role', 'status');
+    const icon = document.createElement('i');
+    icon.className = 'fa-solid fa-trash';
+    const text = document.createElement('span');
+    text.className = 'toast-text';
+    text.textContent = ' Clip deleted';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'clip-undo-btn';
+    btn.textContent = 'Undo';
+    btn.style.cssText = 'margin-left:12px;min-height:36px;padding:0 14px;border-radius:999px;border:1px solid currentColor;background:transparent;color:inherit;font:inherit;font-weight:750;cursor:pointer';
+    btn.addEventListener('click', (e) => { e.stopPropagation(); undo(); });
+    el.append(icon, text, btn);
+    const box = document.getElementById('toast-container');
+    if (box) box.appendChild(el);
+    timer = setTimeout(() => send(false), waitMs);
+    window.addEventListener('pagehide', onHide);
+    return { undo, flush: () => send(false) };
+}
+
 function _buildClipTrimModal(clipId, dur, defaultTitle) {
     const fmt = (s) => {
         s = Math.max(0, s);
@@ -4916,6 +4957,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
         <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
                maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
         <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+            <button id="clip-trim-delete" class="btn" style="margin-right:auto;color:var(--danger,#ef4444)" aria-label="Delete this clip"><i class="fa-solid fa-trash"></i> Delete</button>
             <button id="clip-trim-skip" class="btn" style="opacity:0.7">Skip</button>
             <button id="clip-trim-save" class="btn btn-primary"><i class="fa-solid fa-check"></i> Save Clip</button>
         </div>
@@ -4933,6 +4975,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     const titleInput = modal.querySelector('#clip-trim-title');
     const saveBtn = modal.querySelector('#clip-trim-save');
     const skipBtn = modal.querySelector('#clip-trim-skip');
+    const deleteBtn = modal.querySelector('#clip-trim-delete');
     // A default name (a Clip button's, or "Clip: <stream title>") stays out of the box: empty means the AI names it.
     if (defaultTitle && !/^(clip from stream|untitled clip|clip: .*)$/i.test(defaultTitle.trim())) titleInput.value = defaultTitle;
 
@@ -5001,6 +5044,8 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
 
     saveBtn.onclick = doSave;
     skipBtn.onclick = close;
+    // 12-20 (the owner: "add delete clip button with no warning"): one tap, no question; Undo in the toast for 5 s
+    deleteBtn.onclick = () => { close(); _clipDeleteSoon(clipId); };
     titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }
