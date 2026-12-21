@@ -312,20 +312,27 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
     const retiredParts = new Map();     // forgotten/detached old part id → state (stale snapshots stay rejected)
     const broadcastAliases = new Map(); // String(broadcast/provisional root id) → state
     const activeSlots = new Map();      // managed slot → latest accepted broadcast, even while offline
-    const closedParts = new Map();      // bounded tombstones for parts that ended or were forgotten
+    const closedParts = new Map();      // bounded tombstones for parts that durably ended
     const reads = new Set();           // outstanding read tokens, removed immediately on a global clear
-    const forgottenParts = new Map();  // reset epochs only retained while an older database read can see them
+    // Reset fences (separate from End): forget increments the epoch and fences the affected part, root and slot
+    // so an in-flight read started before the reset cannot revive state (including an unseen part that reveals
+    // an older root in the same slot). A fresh read token at the current epoch passes; adjacent slots are untouched.
+    const forgottenParts = new Map();
     const forgottenRoots = new Map();
+    const forgottenSlots = new Map();
     let resetEpoch = 0;
 
-    function trimReadFences() {
-        const oldest = reads.values().next().value?.epoch ?? resetEpoch;
-        for (const forgotten of [forgottenParts, forgottenRoots]) {
-            for (const [key, epoch] of forgotten) {
-                if (epoch <= oldest) forgotten.delete(key);
-            }
-        }
+    function noteReset(map, key, epoch) {
+        if (key == null) return;
+        map.delete(key);
+        map.set(key, epoch);
+        while (map.size > limit * MILESTONE_MAX_PARTS) map.delete(map.keys().next().value);
     }
+    const fencedAt = (map, key, freshEpoch) => {
+        if (key == null) return false;
+        const epoch = map.get(key);
+        return epoch != null && (freshEpoch == null || epoch > freshEpoch);
+    };
     const limit = Math.max(1, Math.min(2000, Number(maxStreams) || MILESTONE_MAX_STREAMS));
     const quietGap = Math.max(1, Number(silenceMs) || MILESTONE_SILENCE_MS);
     const canonicalKey = (bKey) => `b:${bKey}`;
@@ -537,6 +544,15 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         const persisted = hasOwnField(stream, 'current_capture');
         // Raw DB rows cannot distinguish a reserved Go Live from a real publication.
         if (hasOwnField(stream, 'user_id') && hasOwnField(stream, 'protocol') && !persisted) return null;
+        const bKey = broadcastIdKey(stream);
+        const slotKey = slotOf(stream);
+        const freshEpoch = options != null && (typeof options === 'object' || typeof options === 'function')
+            && typeof options.freshEpoch === 'number' && Number.isFinite(options.freshEpoch) ? options.freshEpoch : null;
+        // Reset fences are separate from End: reject a stale/queued snapshots that predate forget, while a fresh
+        // read token at the reset epoch may observe the part again.
+        if (persisted && (fencedAt(forgottenParts, streamKey, freshEpoch)
+            || fencedAt(forgottenRoots, bKey, freshEpoch)
+            || fencedAt(forgottenSlots, slotKey, freshEpoch))) return null;
         const ended = parseTimestampMs(fieldOf(stream, 'ended_at', 'endedAt')) != null;
         const durableEnd = persisted && ended;
         // A terminal DB row fences even a first live read already in flight. An
@@ -545,9 +561,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         if (unpublishedSnapshot(stream) || persisted && safeGet(stream, 'published') !== true) return null;
         const live = isLive(stream) && !ended;
         if (live && (closedParts.has(streamKey) || persisted && safeGet(stream, 'current_capture') !== true)) return null;
-        const bKey = broadcastIdKey(stream);
         if (persisted && live && bKey == null) return null; // an unresolved mirror predecessor is not a new broadcast
-        const slotKey = slotOf(stream);
         const captureStart = parseTimestampMs(safeGet(stream, 'capture_started_at'));
         if (persisted && live && captureStart == null) return null;
         const started = captureStart ?? startedAtMs(stream);
@@ -671,12 +685,19 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         reads.add(token);
         try {
             const stream = await require('../../db/database').getViewerMilestoneStream(streamId);
-            if (!reads.has(token) || forgottenParts.get(key) > token.epoch
-                || forgottenRoots.get(broadcastIdKey(stream)) > token.epoch) return null;
-            return observe(stream, { at });
+            if (!reads.has(token)) return null;
+            const rowKey = idKey(safeGet(stream, 'id'));
+            const older = (map, k) => {
+                if (k == null) return false;
+                const epoch = map.get(k);
+                return epoch != null && epoch > token.epoch;
+            };
+            if (older(forgottenParts, key) || older(forgottenParts, rowKey)
+                || older(forgottenRoots, broadcastIdKey(stream))
+                || older(forgottenSlots, slotOf(stream))) return null;
+            return observe(stream, { at, freshEpoch: token.epoch });
         } finally {
             reads.delete(token);
-            trimReadFences();
         }
     }
 
@@ -738,22 +759,24 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
             const key = idKey(streamId);
             if (key == null) return;
             const state = streamAliases.get(key) || broadcastAliases.get(key) || null;
-            if (reads.size) {
-                const epoch = ++resetEpoch;
-                forgottenParts.set(key, epoch);
-                if (state?.streamKey === key) {
-                    for (const part of state.parts.keys()) forgottenParts.set(part, epoch);
-                    for (const root of state.broadcastKeys) forgottenRoots.set(root, epoch);
-                }
+            if (!state) {
+                if (reads.size) noteReset(forgottenParts, key, ++resetEpoch);
+                return;
             }
-            if (!state) return;
             if (state.streamKey === key) {
-                if (state.persisted) for (const part of state.parts.keys()) closePart(part);
+                const epoch = ++resetEpoch;
+                const parts = new Set([key, ...state.parts.keys(), ...state.streamAliases]);
+                for (const part of parts) noteReset(forgottenParts, part, epoch);
+                const roots = new Set([...state.broadcastKeys]);
+                if (state.broadcastKey != null) roots.add(state.broadcastKey);
+                for (const root of roots) noteReset(forgottenRoots, root, epoch);
+                if (state.slotKey != null) noteReset(forgottenSlots, state.slotKey, epoch);
                 removeState(state);
                 return;
             }
             // An old/retired part alias only detaches that part; the active broadcast, current part, title,
             // speech clock and broadcast-root alias stay intact.
+            if (reads.size) noteReset(forgottenParts, key, ++resetEpoch);
             if (state.streamAliases.has(key)) detachStreamAlias(state, key);
         },
         clear() {
@@ -766,6 +789,8 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
             reads.clear();
             forgottenParts.clear();
             forgottenRoots.clear();
+            forgottenSlots.clear();
+            resetEpoch = 0;
         },
         size: () => streams.size,
         snapshot(streamId) {

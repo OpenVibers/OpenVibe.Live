@@ -701,5 +701,89 @@ const M = require('../server/ai/viewers/milestones');
         else process.env.TZ = previousTz;
     }
 
+    // Reset fencing versus End: queued/overlapping database reads started before forget cannot revive state
+    // (seen or unseen parts, including an older broadcast root in the same slot), a fresh read token for the
+    // current part is not blocked permanently, and an adjacent slot is independent.
+    const dbmod = require('../server/db/database');
+    const realGetStream = dbmod.getViewerMilestoneStream;
+    try {
+        const persistedRow = (id, { broadcast_id, slot, started, live = 1, title = 'Reset title' }) => ({
+            id, user_id: 8000, managed_stream_id: slot, protocol: 'rtmp',
+            current_capture: true, published: true, is_live: live, title,
+            broadcast_id, capture_started_at: started, started_at: started, created_at: started,
+        });
+        let resetClock = 1_300_000;
+        const rows = new Map();
+        const queuedReads = new Map();
+        const queueRead = (id) => {
+            let resolve;
+            const promise = new Promise((r) => { resolve = r; });
+            if (!queuedReads.has(Number(id))) queuedReads.set(Number(id), []);
+            queuedReads.get(Number(id)).push(promise);
+            return (row) => resolve(row);
+        };
+        dbmod.getViewerMilestoneStream = (id) => {
+            const q = queuedReads.get(Number(id));
+            if (q && q.length) return q.shift();
+            return Promise.resolve(rows.get(Number(id)) || null);
+        };
+        const trackerReset = M.createMilestoneTracker({ now: () => resetClock, silenceMs: 1000 });
+        rows.set(8101, persistedRow(8101, { broadcast_id: 8100, slot: 801, started: new Date(resetClock).toISOString() }));
+        let resetEv = await trackerReset.observeStream(8101);
+        assert.strictEqual(resetEv && resetEv.text, 'stream went live');
+
+        // An unseen successor part in the same slot whose queued read learns an older broadcast root (not known
+        // to the forgotten state) must not revive it.
+        const resolveUnseen = queueRead(8102);
+        const unseen = trackerReset.observeStream(8102, { at: resetClock + 1000 });
+        resetClock += 500;
+        trackerReset.forget(8101);
+        assert.strictEqual(trackerReset.size(), 0, 'forget clears state before queued read resolves');
+        resolveUnseen(persistedRow(8102, { broadcast_id: 8000, slot: 801, started: new Date(resetClock).toISOString(), title: 'Unseen successor' }));
+        assert.strictEqual(await unseen, null, 'queued unseen-part read with an older root cannot revive after forget');
+        assert.strictEqual(trackerReset.size(), 0);
+        assert.strictEqual(trackerReset.snapshot(8102), null);
+
+        // A fresh read of the current part after forget is allowed (not blocked forever by End fencing).
+        resetClock += 1000;
+        const fresh = persistedRow(8101, { broadcast_id: 8100, slot: 801, started: new Date(resetClock).toISOString(), title: 'Fresh after reset' });
+        rows.set(8101, fresh);
+        resetEv = await trackerReset.observeStream(8101);
+        assert.deepStrictEqual([resetEv && resetEv.streamId, resetEv && resetEv.text], [8101, 'stream went live'], 'fresh read after forget emits a fresh Go Live');
+        assert.strictEqual(trackerReset.snapshot(8101).live, true);
+
+        // Overlapping reads: a stale read resolving after a fresh read is dropped and leaves the fresh state intact.
+        const resolveStaleOverlap = queueRead(8101);
+        const staleOverlap = trackerReset.observeStream(8101, { at: resetClock + 100 });
+        resetClock += 500;
+        trackerReset.forget(8101);
+        resetClock += 1000;
+        const fresher = persistedRow(8101, { broadcast_id: 8100, slot: 801, started: new Date(resetClock).toISOString(), title: 'Fresher state' });
+        rows.set(8101, fresher);
+        resetEv = await trackerReset.observeStream(8101);
+        assert.strictEqual(resetEv && resetEv.text, 'stream went live');
+        const beforeStale = trackerReset.snapshot(8101);
+        resolveStaleOverlap(persistedRow(8101, { broadcast_id: 8100, slot: 801, started: new Date(resetClock - 9000).toISOString(), title: 'Stale overlap' }));
+        assert.strictEqual(await staleOverlap, null, 'stale overlapping read cannot revive or overwrite after reset');
+        assert.deepStrictEqual(trackerReset.snapshot(8101), beforeStale);
+
+        // Same-slot queued read is fenced while an adjacent slot's queued read still proceeds independently.
+        const resolveSameSlot = queueRead(8103);
+        const sameSlot = trackerReset.observeStream(8103, { at: resetClock + 200 });
+        const resolveAdjacent = queueRead(8201);
+        const adjacent = trackerReset.observeStream(8201, { at: resetClock + 300 });
+        resetClock += 500;
+        trackerReset.forget(8101);
+        resolveSameSlot(persistedRow(8103, { broadcast_id: 8000, slot: 801, started: new Date(resetClock).toISOString() }));
+        resolveAdjacent(persistedRow(8201, { broadcast_id: 8200, slot: 802, started: new Date(resetClock).toISOString(), title: 'Adjacent slot' }));
+        const [sameEv, adjEv] = await Promise.all([sameSlot, adjacent]);
+        assert.strictEqual(sameEv, null, 'queued same-slot read is fenced by the forgotten part reset');
+        assert.strictEqual(trackerReset.snapshot(8103), null);
+        assert.deepStrictEqual([adjEv && adjEv.streamId, adjEv && adjEv.text], [8201, 'stream went live'], 'adjacent slot queued read is unaffected by another slot reset');
+        assert.strictEqual(trackerReset.snapshot(8201).live, true);
+    } finally {
+        dbmod.getViewerMilestoneStream = realGetStream;
+    }
+
     console.log('ai-viewers-milestones: going live, new title and long-silence-ending events are bounded and quiet otherwise');
 })().catch((e) => { console.error(e); process.exit(1); });
