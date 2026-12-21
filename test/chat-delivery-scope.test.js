@@ -1,0 +1,104 @@
+'use strict';
+// Exercise the actual scoped state, cache, mounted DOM rows and live/history dispatch.
+// This deterministic test does not stand in for layout or real Chromium.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { parseHTML } = require('linkedom');
+
+const source = fs.readFileSync(path.join(__dirname, '../public/js/chat.js'), 'utf8');
+const slice = (a, b) => {
+    const from = source.indexOf(a), to = source.indexOf(b, from + a.length);
+    assert.ok(from >= 0 && to > from, a);
+    return source.slice(from, to);
+};
+const { document } = parseHTML('<html><body><div id="active"></div><div id="other"></div></body></html>');
+const messages = document.querySelector('#active');
+const storage = new Map();
+const scheduled = [];
+const env = vm.createContext({
+    document, messages, URL, window: { location: { origin: 'https://openvibe.live' } },
+    chatStreamId: 9,
+    chatChannelUserId: 7,
+    chatCurrentManagedId: null,
+    chatLiveSlots: [],
+    chatChannel: null,
+    _chatUserScrolledUp: false,
+    _loadingHistory: false,
+    chatSettings: { showAllStreamsInStream: true },
+    getChatEl: () => ({ messages }),
+    renderChatStreamHops: () => {},
+    currentStreamData: { username: 'fixture' },
+    CSS: { escape: String },
+    setTimeout(fn) { scheduled.push(fn); return scheduled.length; },
+    clearTimeout() {},
+    localStorage: {
+        get length() { return storage.size; },
+        key(i) { return [...storage.keys()][i]; },
+        getItem(k) { return storage.get(k) || null; },
+        setItem(k, v) { storage.set(k, v); },
+    },
+});
+const vmCode = [
+    slice('let _chatStaging = null;', 'let _fcwHistoryBuffer'),
+    slice('function _historyPieces(', 'function _swapChatHistory('),
+    slice('function _chatRoomKey(', 'async function _fetchHistoryPayload('),
+    slice("const _CHAT_CACHE_PREFIX", "/** A message's link cards"),
+    slice('function _fadeRemoveMsg(', 'function removeUserMessagesFromDom('),
+    slice('function _handleGlobalFeedMessage(', 'function _buildCrossfeedEl('),
+    slice('function _renderChatHistoryData(', '// Render a single stream/channel history row'),
+    slice('const _CHAT_EV_LIVE_RE', 'function _chatEvCss('),
+    `function paint(m, scope, card = false) {
+         const el = document.createElement('div'); el.className = 'chat-msg' + (card ? ' fixture-card' : '');
+         el.textContent = m.message; _chatMarkRow(el, m, scope); return el;
+     }
+     function _renderHistoryMainMsg(m) { if (_chatKeep(m, _chatActiveScope()) && !_chatRowAlreadyRendered(messages, _chatId(m.id))) messages.appendChild(paint(m,_chatActiveScope())); }
+     function _buildCrossfeedEl(m) { return paint(m,'global'); }
+     function renderChatEventCard(ev, opts) { const { msg, scope }=opts.delivery; if (!_chatRowAlreadyRendered(messages,_chatId(ev.id),scope)) messages.appendChild(paint(msg,scope,true)); }`,
+].join('\n');
+vm.runInContext(vmCode, env);
+const js = (s) => vm.runInContext(s, env);
+const run = (name, ...args) => { env.args = args; return js(`${name}(...args)`); };
+const stamp = (s = 0) => new Date(Date.now() + s * 1000).toISOString();
+const room = (id, message, extra) => ({ id, message, type: 'chat', timestamp: stamp(-3), stream_id: 9, ...extra });
+const feed = (id, message, extra) => ({ id, message, type: 'chat', timestamp: stamp(-3), is_global: 1, ...extra });
+const mirror = (id, message) => feed(id, message, { is_global: 0, stream_id: 8, stream_channel: 'other' });
+const shown = (id) => messages.querySelectorAll(`[data-msg-id="${id}"]:not(.chat-msg-deleted)`).length;
+const cached = () => JSON.parse(storage.get('ovchat:v1:anon:s9'));
+const localPrimary = room(1, 'authoritative');
+const pureGlobal = feed(2, 'purge by time');
+const mirrored = mirror(3, 'unrelated stream');
+const retracted = mirror(4, 'remove from Global feed only');
+run('_renderChatHistoryData', { messages: [localPrimary] }, [pureGlobal, mirrored, retracted]);
+run('_chatCacheWrite', 's9', { kind: 'stream', data: { messages: [localPrimary] }, globalMsgs: [pureGlobal, mirrored, retracted] });
+run('_handleGlobalFeedMessage', { type: 'delete-messages', ids: ['1', 4] });
+run('_handleGlobalFeedMessage', { type: 'purge', from: stamp(-6), to: stamp(-2) });
+assert.deepEqual([1, 2, 3, 4].map(shown), [1, 0, 1, 0]);
+assert.deepEqual(cached().data.messages.map(m => m.id), [1]);
+assert.deepEqual(cached().globalMsgs.map(m => m.id), [3]);
+
+// Real cross-feed dispatch must queue a socket-only card before the history swap.
+js('_chatHydrating = true');
+const notice = feed('5', 'socket-only recording', { timestamp: stamp(0), message_type: 'system', metadata: { kind: 'vod_link', url: 'https://openvibe.live/vod/501', vod_id: 501, title: 'Fixture recording' } });
+run('_handleGlobalFeedMessage', notice);
+run('_handleGlobalFeedMessage', { ...notice, id: 5 });
+assert.equal(js('_chatLiveCrossfeedDuringHydrate.length'), 1);
+assert.equal(shown(5), 1);
+messages.replaceChildren();
+js('_chatHydrating = false');
+js('_chatLiveCrossfeedDuringHydrate.forEach(_handleGlobalFeedMessage)');
+assert.equal(shown(5), 1);
+assert.ok(messages.querySelector('.fixture-card'), 'notice takes the card route, not a plain crossfeed row');
+
+// A clear fences the held history for that source, not new same-room sockets or the other source.
+run('_renderChatHistoryData', { messages: [localPrimary] }, [mirrored]);
+run('_handleGlobalFeedMessage', { type: 'clear' });
+assert.equal(shown(1), 1);
+assert.equal(shown(3), 0);
+const fresh = feed(6, 'fresh after clear', { timestamp: stamp(1) });
+run('_handleGlobalFeedMessage', fresh);
+assert.equal(shown(6), 1);
+const parts = run('_historyPieces', { kind: 'stream', data: { messages: [localPrimary, room(7, 'expired', { auto_delete_at: stamp(-1) })] }, globalMsgs: [pureGlobal, mirrored, fresh] }, 1);
+assert.deepEqual([...parts.flatMap(p => [...p.data.messages, ...p.globalMsgs])].map(m => m.id), [6, 1]);
+console.log('chat delivery scope: Global delete/purge/clear, stale cache, normalized IDs, pending notice and expiry past hydration');

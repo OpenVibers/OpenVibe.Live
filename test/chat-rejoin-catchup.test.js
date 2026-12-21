@@ -44,6 +44,9 @@ function makeContainer() {
         drawnEvents, drawnMessages,
         chatStreamId: 502,
         _chatRejoinGen: 0,
+        _chatActiveScope: () => 'c7',
+        _chatObserveRemoved: () => {},
+        _chatRowAlreadyRendered: (element, id) => !!element.querySelector(`[data-msg-id="${id}"]`),
         getChatEl: () => ({ messages: state.container }),
         CSS: { escape: (v) => String(v) },
         chatSettings: { showTimestamps: false, autoScroll: true },
@@ -121,9 +124,16 @@ function makeContainer() {
             queueFullscreenChatEntry: () => {}, speakTTS: (t) => spoken.push(t), spawnChatParticles: () => {},
             goalArtHTML: () => '',
             _loadingHistory: false,
-            getChatEl: () => ({ messages: { appendChild: (el) => nodes.push(el) } }),
+            getChatEl: () => ({ messages: { appendChild: (el) => nodes.push(el), querySelector: () => null } }),
+            CSS: { escape: String },
         };
-        vm.runInContext(`${fn('addDonationMessage')}\n${fn('addDonationGoalMessage')}\n${fn('_renderHistoryMainMsg')}`, vm.createContext(ctx));
+        const state = src.slice(src.indexOf('const _chatDelivery = new Map();'), src.indexOf('let _fcwHistoryBuffer'));
+        vm.runInContext(`const chatChannelUserId = 7, _chatStaging = null;
+            ${state}
+            ${fn('_parseMsgTime')}
+            ${fn('addDonationMessage')}
+            ${fn('addDonationGoalMessage')}
+            ${fn('_renderHistoryMainMsg')}`, vm.createContext(ctx));
         ctx._loadingHistory = true;
         vm.runInContext("_renderHistoryMainMsg({ id: 21, message_type: 'donation', metadata: { kind: 'donation', username: 'Ana', amount: 5, message: 'for the stream' } })", ctx);
         assert.strictEqual(nodes.at(-1).dataset.msgId, '21', 'catch-up donation row keeps its message id');
