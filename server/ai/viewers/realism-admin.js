@@ -58,7 +58,8 @@ const REPORT_REASONS = new Set([
     'judge_failed',
 ]);
 
-const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 
 function isRecord(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -96,6 +97,74 @@ function normalizeBounds(options) {
         maxTokens: boundedInt(options.maxTokens, DEFAULTS.maxTokens, LIMITS.maxTokens),
         timeoutMs: boundedInt(options.timeoutMs, DEFAULTS.timeoutMs, LIMITS.timeoutMs),
     };
+}
+
+function daysInMonth(year, month) {
+    if (month === 2) {
+        const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+        return leap ? 29 : 28;
+    }
+    return [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+}
+
+/** Accept only a strict ISO date/timestamp string and normalize it to a canonical UTC instant; else null. */
+function normalizeGeneratedAt(value) {
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    if (!text || text.length > MAX_GENERATED_AT_CHARS) return null;
+
+    let year;
+    let month;
+    let day;
+    let hour = 0;
+    let minute = 0;
+    let second = 0;
+    let fraction = '';
+    let zone = 'Z';
+
+    const dateMatch = ISO_DATE_RE.exec(text);
+    if (dateMatch) {
+        year = Number(dateMatch[1]);
+        month = Number(dateMatch[2]);
+        day = Number(dateMatch[3]);
+    } else {
+        const instantMatch = ISO_INSTANT_RE.exec(text);
+        if (!instantMatch) return null;
+        year = Number(instantMatch[1]);
+        month = Number(instantMatch[2]);
+        day = Number(instantMatch[3]);
+        hour = Number(instantMatch[4]);
+        minute = Number(instantMatch[5]);
+        second = Number(instantMatch[6]);
+        fraction = instantMatch[7] || '';
+        zone = instantMatch[8];
+    }
+
+    if (month < 1 || month > 12) return null;
+    if (day < 1 || day > daysInMonth(year, month)) return null;
+    if (hour > 23 || minute > 59 || second > 59) return null;
+
+    let offsetMinutes = 0;
+    if (zone !== 'Z') {
+        const offsetHour = Number(zone.slice(1, 3));
+        const offsetMinute = Number(zone.slice(4, 6));
+        if (offsetHour > 23 || offsetMinute > 59) return null;
+        const sign = zone[0] === '+' ? 1 : -1;
+        offsetMinutes = sign * (offsetHour * 60 + offsetMinute);
+    }
+
+    const millisecond = fraction ? Number(fraction.padEnd(3, '0').slice(0, 3)) : 0;
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    date.setUTCHours(hour, minute, second, millisecond);
+    const epochMs = date.getTime() - offsetMinutes * 60000;
+    if (!Number.isFinite(epochMs)) return null;
+    const canonical = new Date(epochMs);
+    const time = canonical.getTime();
+    if (Number.isNaN(time)) return null;
+    const canonicalYear = canonical.getUTCFullYear();
+    if (canonicalYear < 0 || canonicalYear > 9999) return null;
+    return canonical.toISOString();
 }
 
 function formatGeneratedAt(nowOption) {
@@ -289,25 +358,53 @@ function parseJudgeAnswerObject(raw) {
 
 function resolveAnswers(key, parsed) {
     const answers = Object.create(null);
-    if (!isRecord(parsed)) return answers;
+    if (!isRecord(parsed) || !Array.isArray(key)) return answers;
 
     const readPick = (name) => {
         if (!hasOwn(parsed, name)) return null;
-        const raw = parsed[name];
+        let raw;
+        try {
+            raw = parsed[name];
+        } catch {
+            return null;
+        }
         if (typeof raw !== 'string') return null;
         const pick = raw.trim().toLowerCase();
         return pick === 'a' || pick === 'b' ? pick : null;
     };
 
-    const idSet = new Set(key.map((entry) => entry.id));
-    for (let i = 0; i < key.length; i += 1) {
+    const pairCount = key.length;
+    const consumed = new Set();
+    const assigned = new Array(pairCount).fill(false);
+
+    // The judge sees displayed pair numbers 1..N, so numeric labels always bind to displayed positions and
+    // never to a stored pair id that happens to collide with another pair's position.
+    for (let i = 0; i < pairCount; i += 1) {
         const entry = key[i];
-        let pick = readPick(entry.id);
-        if (!pick) {
-            const numericKey = String(i + 1);
-            if (numericKey !== entry.id && !idSet.has(numericKey)) pick = readPick(numericKey);
+        if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) continue;
+        const positionKey = String(i + 1);
+        const pick = readPick(positionKey);
+        if (!pick) continue;
+        if (hasOwn(answers, entry.id)) continue;
+        answers[entry.id] = pick;
+        consumed.add(positionKey);
+        assigned[i] = true;
+    }
+
+    // Stored-id keys are a fallback for non-position labels (e.g. "p1"); never reuse a consumed position key.
+    for (let i = 0; i < pairCount; i += 1) {
+        if (assigned[i]) continue;
+        const entry = key[i];
+        if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) continue;
+        const id = entry.id;
+        if (consumed.has(id) || hasOwn(answers, id)) continue;
+        if (/^[1-9]\d*$/.test(id)) {
+            const position = Number(id);
+            if (Number.isSafeInteger(position) && position >= 1 && position <= pairCount) continue;
         }
-        if (pick) answers[entry.id] = pick;
+        const pick = readPick(id);
+        if (!pick) continue;
+        answers[id] = pick;
     }
     return answers;
 }
@@ -551,9 +648,7 @@ function sanitizeRealismAdminReport(report) {
         const reason = typeof report.reason === 'string' && REPORT_REASONS.has(report.reason)
             ? report.reason
             : null;
-        const generatedAt = typeof report.generated_at === 'string' && report.generated_at.trim()
-            ? report.generated_at.trim().slice(0, MAX_GENERATED_AT_CHARS)
-            : null;
+        const generatedAt = normalizeGeneratedAt(report.generated_at);
         return {
             ok: true,
             realism: percentValue(report.realism),
@@ -632,14 +727,12 @@ function failureReasonMessage(reason) {
 }
 
 function generatedHtml(generatedAt) {
-    if (typeof generatedAt !== 'string' || !generatedAt) {
+    const canonical = normalizeGeneratedAt(generatedAt);
+    if (!canonical) {
         return '<span class="ov-admin-realism-time">unknown</span>';
     }
-    const safe = escapeHtml(generatedAt);
-    if (ISO_TIMESTAMP_RE.test(generatedAt)) {
-        return `<time datetime="${safe}">${safe}</time>`;
-    }
-    return `<span class="ov-admin-realism-time">${safe}</span>`;
+    const safe = escapeHtml(canonical);
+    return `<time datetime="${safe}">${safe}</time>`;
 }
 
 function renderAvailableCard(report) {

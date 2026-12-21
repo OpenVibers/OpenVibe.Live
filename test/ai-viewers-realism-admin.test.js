@@ -338,16 +338,85 @@ async function main() {
         realism: 0, judge_accuracy: 100, reason: null,
     });
 
-    const outOfOrderIds = await runFixed(async () => ({ 1: 'A' }), {
+    const sequentialIds = await runFixed(async () => '{"1":"A","2":"B"}', {
+        deps: {
+            pairs: [{ id: '1', a: ['a'], b: ['b'] }, { id: '2', a: ['a'], b: ['b'] }],
+            key: [{ id: '1', realSide: 'a' }, { id: '2', realSide: 'b' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(sequentialIds), {
+        ok: true, pairs: 2, judged: 2, fooled: 0, real_correct: 2,
+        realism: 0, judge_accuracy: 100, reason: null,
+    }, 'sequential pair ids and displayed positions agree');
+
+    const reorderedFull = await runFixed(async () => '{"1":"A","2":"B"}', {
         deps: {
             pairs: [{ id: '2', a: ['a'], b: ['b'] }, { id: '1', a: ['a'], b: ['b'] }],
             key: [{ id: '2', realSide: 'a' }, { id: '1', realSide: 'b' }],
         },
     });
-    assert.deepStrictEqual(pickSummary(outOfOrderIds), {
-        ok: true, pairs: 2, judged: 1, fooled: 1, real_correct: 0,
-        realism: 100, judge_accuracy: 0, reason: null,
-    }, 'a numeric alias never steals a key that belongs to another pair id');
+    assert.deepStrictEqual(pickSummary(reorderedFull), {
+        ok: true, pairs: 2, judged: 2, fooled: 0, real_correct: 2,
+        realism: 0, judge_accuracy: 100, reason: null,
+    }, 'displayed pair numbers bind to positions even when stored ids are reordered');
+
+    const outOfOrderPartial = await runFixed(async () => ({ 1: 'A' }), {
+        deps: {
+            pairs: [{ id: '2', a: ['a'], b: ['b'] }, { id: '1', a: ['a'], b: ['b'] }],
+            key: [{ id: '2', realSide: 'a' }, { id: '1', realSide: 'b' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(outOfOrderPartial), {
+        ok: true, pairs: 2, judged: 1, fooled: 0, real_correct: 1,
+        realism: 0, judge_accuracy: 100, reason: null,
+    }, 'a partial numeric reply binds to displayed position 1, not stored id 1 of another pair');
+
+    const reorderedPositionTwo = await runFixed(async () => ({ 2: 'B' }), {
+        deps: {
+            pairs: [{ id: '2', a: ['a'], b: ['b'] }, { id: '1', a: ['a'], b: ['b'] }],
+            key: [{ id: '2', realSide: 'a' }, { id: '1', realSide: 'b' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(reorderedPositionTwo), {
+        ok: true, pairs: 2, judged: 1, fooled: 0, real_correct: 1,
+        realism: 0, judge_accuracy: 100, reason: null,
+    }, 'numeric key "2" means displayed pair 2, not stored id "2" of pair 1');
+
+    const mixedIdPosition = await runFixed(async () => ({ 1: 'A', p3: 'B' }), {
+        deps: {
+            pairs: [
+                { id: '2', a: ['a'], b: ['b'] },
+                { id: '1', a: ['a'], b: ['b'] },
+                { id: 'p3', a: ['a'], b: ['b'] },
+            ],
+            key: [
+                { id: '2', realSide: 'a' },
+                { id: '1', realSide: 'b' },
+                { id: 'p3', realSide: 'a' },
+            ],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(mixedIdPosition), {
+        ok: true, pairs: 3, judged: 2, fooled: 1, real_correct: 1,
+        realism: 50, judge_accuracy: 50, reason: null,
+    }, 'mixed displayed-position and stored-id keys both resolve without dropping valid picks');
+
+    const positionBeatsStoredId = await runFixed(async () => ({ 1: 'A', p1: 'B' }), {
+        deps: {
+            pairs: [{ id: 'p1', a: ['a'], b: ['b'] }, { id: 'p2', a: ['a'], b: ['b'] }],
+            key: [{ id: 'p1', realSide: 'a' }, { id: 'p2', realSide: 'b' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(positionBeatsStoredId), {
+        ok: true, pairs: 2, judged: 1, fooled: 0, real_correct: 1,
+        realism: 0, judge_accuracy: 100, reason: null,
+    }, 'a displayed position key wins over a conflicting stored-id key');
+
+    const ignoredPositionExtras = await runFixed(async () => ({ 0: 'A', 3: 'B', p1: 'A', p2: 'C' }));
+    assert.deepStrictEqual(pickSummary(ignoredPositionExtras), {
+        ok: true, pairs: 2, judged: 1, fooled: 0, real_correct: 1,
+        realism: 0, judge_accuracy: 100, reason: null,
+    }, 'out-of-range numeric keys and malformed values are ignored');
 
     const partial = await runFixed(async () => ({ p1: 'A', unknown: 'B' }));
     assert.deepStrictEqual(pickSummary(partial), {
@@ -949,6 +1018,69 @@ async function main() {
     assert.strictEqual(sampleJson, formatRealismAdminJson(sample));
     assert.deepStrictEqual(JSON.parse(sampleJson), cleanSample);
 
+    // generated_at accepts only strict ISO dates/timestamps and normalizes to a canonical UTC instant.
+    const validGeneratedAt = [
+        ['2026-12-20T21:00:00.000Z', '2026-12-20T21:00:00.000Z'],
+        ['2026-12-20T21:00:00Z', '2026-12-20T21:00:00.000Z'],
+        ['2026-12-20T23:30:00+02:30', '2026-12-20T21:00:00.000Z'],
+        ['2026-12-20', '2026-12-20T00:00:00.000Z'],
+        ['  2026-12-20T21:00:00.123Z  ', '2026-12-20T21:00:00.123Z'],
+    ];
+    for (const [input, expected] of validGeneratedAt) {
+        const reportWithTime = { ...sample, generated_at: input };
+        const cleanWithTime = sanitizeRealismAdminReport(reportWithTime);
+        assert.strictEqual(cleanWithTime.generated_at, expected);
+        const cardWithTime = renderRealismAdminCard(reportWithTime);
+        assert.ok(cardWithTime.includes(`Generated <time datetime="${expected}">${expected}</time>`));
+        assert.ok(!cardWithTime.includes('ov-admin-realism-time">unknown</span>'));
+        const jsonWithTime = formatRealismAdminJson(reportWithTime);
+        assert.strictEqual(JSON.parse(jsonWithTime).generated_at, expected);
+        assert.deepStrictEqual(JSON.parse(jsonWithTime), cleanWithTime);
+    }
+
+    const invalidGeneratedAt = [
+        'not a date',
+        'yesterday at noon',
+        '2026-13-40T99:99:99Z',
+        '2026-02-30T21:00:00Z',
+        '2025-02-29T21:00:00Z',
+        '2026-12-20T21:00:00',
+        '2026-12-20 21:00:00Z',
+        '2026-12-20T21:00:00.000+24:00',
+        '2026-12-20T21:00:00.000Z trailing',
+        '<script>alert(3)</script>&"\'',
+        '<img src=x onerror=alert(4)>',
+        'x'.repeat(65),
+        '',
+        '   ',
+        null,
+        undefined,
+        1700000000000,
+        new Date('2026-12-20T21:00:00.000Z'),
+        {},
+        ['2026-12-20'],
+        { toString: () => '2026-12-20T21:00:00Z' },
+        true,
+    ];
+    for (const value of invalidGeneratedAt) {
+        const reportWithBadTime = { ...sample, generated_at: value };
+        const cleanWithBadTime = sanitizeRealismAdminReport(reportWithBadTime);
+        assert.strictEqual(cleanWithBadTime.generated_at, null, `invalid generated_at ${String(value).slice(0, 24)} becomes null`);
+        const cardWithBadTime = renderRealismAdminCard(reportWithBadTime);
+        assert.ok(cardWithBadTime.includes('Generated <span class="ov-admin-realism-time">unknown</span>'));
+        assert.ok(!cardWithBadTime.includes('<script'));
+        assert.ok(!cardWithBadTime.includes('<img'));
+        if (typeof value === 'string' && value.trim()) {
+            assert.ok(!cardWithBadTime.includes(value.trim()), 'invalid timestamp prose is not echoed in the card');
+        }
+        const jsonWithBadTime = formatRealismAdminJson(reportWithBadTime);
+        assert.strictEqual(JSON.parse(jsonWithBadTime).generated_at, null);
+        assert.deepStrictEqual(JSON.parse(jsonWithBadTime), cleanWithBadTime);
+        if (typeof value === 'string' && value.trim()) {
+            assert.ok(!jsonWithBadTime.includes(JSON.stringify(value.trim()).slice(1, -1)), 'invalid timestamp prose is not echoed in JSON');
+        }
+    }
+
     const zeroJudged = {
         ...sample,
         judged: 0,
@@ -1034,7 +1166,11 @@ async function main() {
         assert.ok(!output.includes('realSide'));
     }
     assert.ok(maliciousCard.includes('not enough judged pairs'));
-    assert.ok(maliciousCard.includes('&lt;script&gt;alert(3)&lt;/script&gt;&amp;&quot;&#39;'));
+    assert.ok(maliciousCard.includes('Generated <span class="ov-admin-realism-time">unknown</span>'));
+    for (const output of [maliciousCard, maliciousHtml, maliciousJson]) {
+        assert.ok(!output.includes('alert(3)'), 'prose generated_at is not echoed');
+        assert.ok(!output.includes('&lt;script&gt;'), 'escaped script text is not echoed either');
+    }
     assert.strictEqual(maliciousClean.ok, true);
     assert.strictEqual(maliciousClean.realism, null);
     assert.strictEqual(maliciousClean.judge_accuracy, null);
@@ -1045,7 +1181,7 @@ async function main() {
     assert.strictEqual(maliciousClean.window_count, null);
     assert.strictEqual(maliciousClean.line_limits, null);
     assert.strictEqual(maliciousClean.reason, null);
-    assert.strictEqual(maliciousClean.generated_at, '<script>alert(3)</script>&"\'');
+    assert.strictEqual(maliciousClean.generated_at, null);
     assert.deepStrictEqual(JSON.parse(maliciousJson), maliciousClean);
 
     console.log('ai-viewers-realism-admin: blind realism admin report is aggregate-only, safe and renderable');
