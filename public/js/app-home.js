@@ -653,13 +653,15 @@ function _startHeroStatsLive() {
                 liveSessions: counts.recent?.sessions,
                 hoursWatched: counts.recent?.hoursWatched,
             };
-            // A seven-day figure's pill is only its comparison with the week before: rebuilt whole when it changes.
-            const WINDOWED = { weeklyActive: [counts.weeklyActive, counts.prevWeeklyActive] };
-            for (const [key, [w, pw]] of Object.entries(WINDOWED)) {
-                const html = _heroWindowDeltaHTML(w, pw);
-                if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
-            }
+            // Keep the same chip and focus in both views. One unknown window hides the comparison
+            // without hiding a verified count; a later complete pair can restore the pill.
+            const comparison = _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+            wrap.querySelectorAll('[data-stat="weeklyActive"]').forEach(chip => {
+                const pill = chip.querySelector('.hero-stat-delta');
+                if (!comparison) pill?.remove();
+                else if (!pill) chip.insertAdjacentHTML('beforeend', comparison);
+                else if (pill.outerHTML !== comparison) pill.outerHTML = comparison;
+            });
             // The two instantaneous readings are re-rendered whole: their pill is a percentage
             // against a moving baseline, not a running total, so patching one number isn't enough.
             const cc = d.concurrency || {};

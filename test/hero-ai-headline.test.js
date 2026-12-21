@@ -126,7 +126,10 @@ const read = `(() => {
     timerText.selectNodeContents(t);
     const cta = document.querySelector('#page-home .hb-stream');
     const btn = cta.getBoundingClientRect();
-    const endOfButton = document.elementFromPoint((btn.left + btn.right) / 2, btn.bottom - 1);
+    const hits = [btn.top + 1, (btn.top + btn.bottom) / 2, btn.bottom - 1].map(y =>
+        document.elementFromPoint((btn.left + btn.right) / 2, y));
+    const bar = document.querySelector('.ovnav-appbar');
+    const barRect = bar?.getBoundingClientRect();
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
     return { viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
         shimmer: getComputedStyle(h, '::after').content,
@@ -142,7 +145,8 @@ const read = `(() => {
         authoredAria: s.getAttribute('aria-hidden'), noLive: !h.closest('[aria-live]') && !h.querySelector('[aria-live]'),
         height: h.getBoundingClientRect().height, fits: h.scrollWidth <= h.clientWidth + 1,
         buttonVisible: btn.top >= 0 && btn.bottom < innerHeight && btn.left >= 0 && btn.right <= innerWidth, buttonBottom: btn.bottom, buttonTop: btn.top, buttonLeft: btn.left,
-        buttonUncovered: cta.contains(endOfButton),
+        buttonUncovered: hits.every(target => cta.contains(target)),
+        appBarTop: barRect?.height > 0 && getComputedStyle(bar).visibility === 'visible' ? barRect.top : null,
         timerHeight: t.getBoundingClientRect().height, timerAria: t.getAttribute('aria-hidden'),
         timerWraps: timerText.getBoundingClientRect().height > parseFloat(getComputedStyle(t).lineHeight),
         timerFits: t.scrollWidth <= t.clientWidth + 1,
@@ -172,8 +176,8 @@ const read = `(() => {
         // Connect to Chromium before LIVE_DRILL installs the server's outbound guards.
         browser = await h.launch({ args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
         const srv = await crawl.boot(tmp);
-        // The four viewport/theme combos are independent pages on one browser (each with its own
-        // context and fixture): run them together instead of one after another.
+        // Each viewport/theme gets a fresh context. Close each before opening the next so this
+        // first-paint check does not measure media and fonts from three concurrent pages.
         const combo = async (width, height, scheme) => {
             const context = await browser.newContext();
             const page = await h.openPage(browser, context, { width, height });
@@ -216,9 +220,20 @@ const read = `(() => {
             const first = await expect(false, 'first paint before any answer');
             assert.strictEqual(first.controlsHeight, 0, 'cold first paint has no empty controls row');
             if (width === 390) {
-                assert.ok(height - first.buttonBottom >= 48, scheme + ': Go Live clears the bottom 48px on a phone (' + first.buttonBottom + ')');
-                assert.ok(first.buttonUncovered, scheme + ': bottom navigation does not cover Go Live');
-                assert.ok(first.netTapTargets, scheme + ': network links have 44px touch targets before deferred CSS');
+                await h.eventually(async () => assert.notEqual((await page.evaluate(read)).appBarTop, null), { timeout: 6000 });
+                const phone = await page.evaluate(read);
+                compare(phone.buttonUncovered && phone.buttonBottom <= phone.appBarTop, true, scheme + ': first-paint Go Live is above the real appbar (' + phone.buttonBottom + ' vs ' + phone.appBarTop + ')');
+                assert.ok(phone.netTapTargets, scheme + ': network links have 44px touch targets before deferred CSS');
+                // Mobile browser chrome can leave a shorter usable viewport than the screen height.
+                // Exercise the real Shared appbar without injecting an overlay or changing the page's CSS.
+                await page.send('Emulation.setDeviceMetricsOverride', { width, height: 780, deviceScaleFactor: 1, mobile: true });
+                await h.eventually(async () => assert.deepStrictEqual((await page.evaluate(read)).viewport, [390, 780]), { timeout: 6000 });
+                const compact = await page.evaluate(read);
+                assert.notEqual(compact.appBarTop, null);
+                compare(compact.buttonVisible && compact.buttonUncovered && compact.buttonBottom <= compact.appBarTop, true,
+                    scheme + ': Go Live clears the actual appbar on a compact first viewport (' + compact.buttonBottom + ' vs ' + compact.appBarTop + ')');
+                await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: true });
+                await h.eventually(async () => assert.deepStrictEqual((await page.evaluate(read)).viewport, [width, height]), { timeout: 6000 });
             }
             await page.evaluate('heroFixture.initial(' + JSON.stringify(unavailable) + ')');
             await h.eventually(async () => assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [60000]), { timeout: 6000 });
@@ -241,7 +256,8 @@ const read = `(() => {
             assert.equal(loaded.rotationStyles, 2);
             assert.strictEqual(loaded.height, shown.height, 'late styles do not jump the headline');
             assert.strictEqual(loaded.buttonTop, shown.buttonTop, 'late styles do not move Go Live');
-            if (width === 390) assert.ok(loaded.buttonUncovered, scheme + ': late navigation leaves Go Live tappable');
+            if (width === 390) assert.ok(loaded.buttonUncovered && loaded.appBarTop !== null && loaded.buttonBottom <= loaded.appBarTop,
+                scheme + ': late styles keep Go Live above the appbar');
             await page.evaluate('heroFixture.tick(3000)');
             const rotated = await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'weekend astronomy clubs with handheld telescopes');
             assert.equal(rotated.height, loaded.height, 'the long phrase fits the reserved headline');
@@ -347,7 +363,9 @@ const read = `(() => {
                     const state = await page.evaluate(read);
                     assert.equal(state.text, wideActivity + ' for ' + wideAudience, timer + ': full localized headline is present');
                     assert.equal(state.quip, wideQuip, timer + ': full localized quip is present');
-                    assert.ok(state.fits && state.buttonVisible, timer + ': copy and Go Live still fit');
+                    assert.ok(state.fits && state.buttonVisible && state.buttonUncovered &&
+                        (width !== 390 || (state.appBarTop !== null && state.buttonBottom <= state.appBarTop)),
+                        timer + ': localized copy fits and Go Live stays tappable');
                     compare([state.buttonTop, state.buttonLeft], [withdrawn.buttonTop, withdrawn.buttonLeft],
                         width + 'px ' + scheme + ': full localized copy, ' + timer + ' countdown, and ' + motion + ' preserve CTA position');
                     compare([state.timerHeight > 0, state.pause], [timer === 'active' || timer === 'brewing', motion === 'full'],
@@ -357,7 +375,9 @@ const read = `(() => {
             await page.close();
             await context.dispose();
         };
-        await Promise.all([[390, 844], [1280, 900]].flatMap(([width, height]) => ['light', 'dark'].map((scheme) => combo(width, height, scheme))));
+        for (const [width, height] of [[390, 844], [1280, 900]]) {
+            for (const scheme of ['light', 'dark']) await combo(width, height, scheme);
+        }
         const db = require('../server/db/database');
         await db.setSetting('ai_enabled', 'true');
         const revision = Date.now();
@@ -406,10 +426,38 @@ const read = `(() => {
         compare(await seededPage.evaluate(chatStats), unknown, 'a late hero response cannot undo a newer pulse');
         await seededPage.evaluate('heroFixture.pulse({ weeklyActive: 0, chatMessages: 103 })');
         compare(await seededPage.evaluate(chatStats), [['0', null], ['103', null]], 'a subsequent pulse can confirm zero and a positive count');
+        await seededPage.evaluate("heroFixture.holdNext(); void loadHeroData();");
+        await h.eventually(async () => assert.equal(await seededPage.evaluate('heroFixture.ready()'), true), { timeout: 6000 });
+        await seededPage.evaluate('heroFixture.initial({ stats: { weeklyActive: 12, prevWeeklyActive: 5, chatMessages: 103 } })');
+        await h.eventually(async () => assert.equal(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
+        await seededPage.evaluate("document.getElementById('hero-stat-more').click(); window.weeklyChip = document.querySelector('#hero-stat-full [data-stat=weeklyActive]'); weeklyChip.focus({ preventScroll: true });");
+        const comparisons = "(() => [...document.querySelectorAll('#hero-stats [data-stat=weeklyActive]')].map(chip => [...chip.querySelectorAll('.hero-stat-delta')].map(p => [p.textContent, p.title])))()";
+        const cases = [
+            [12, 5, '7 days140%', '12 in the last 7 days, against 5 the seven days before'],
+            [15, null, null, null],
+            [null, 5, null, null],
+            [null, null, null, null],
+            [17, 6, '7 days183%', '17 in the last 7 days, against 6 the seven days before'],
+            [0, 6, '7 days100%', '0 in the last 7 days, against 6 the seven days before'],
+            [17, 0, '7 daysnew', '17 in the last 7 days, against 0 the seven days before'],
+            [0, 0, null, null],
+            [12, 5, '7 days140%', '12 in the last 7 days, against 5 the seven days before'],
+            [12, 5, '7 days140%', '12 in the last 7 days, against 5 the seven days before'],
+        ];
+        const pills = (trend, title) => trend === null ? [[], []] : [[[trend, title]], [[trend, title]]];
+        compare(await seededPage.evaluate(comparisons), pills(cases[0][2], cases[0][3]), 'hero response renders both initial comparisons');
+        for (const [current, previous, trend, title] of cases) {
+            await seededPage.evaluate('heroFixture.pulse(' + JSON.stringify({ weeklyActive: current, prevWeeklyActive: previous, chatMessages: 103 }) + ')');
+            compare(await seededPage.evaluate(comparisons), pills(trend, title), 'pulse comparison in both views: ' + current + ' against ' + previous);
+            compare((await seededPage.evaluate(chatStats))[0], current === null ? ['—', 'Unavailable'] : [String(current), null],
+                'pulse keeps verified zero distinct from unavailable: ' + current);
+        }
+        compare(await seededPage.evaluate("weeklyChip === document.querySelector('#hero-stat-full [data-stat=weeklyActive]') && document.activeElement === weeklyChip && !document.getElementById('hero-stat-full').hidden"),
+            true, 'pulses preserve the expanded view, statistic chip, and keyboard focus');
         await seededPage.close();
         await seededContext.dispose();
         if (regressions.length) throw new AggregateError(regressions, 'Hero countdown/re-entry regressions');
-        console.log('hero-ai-headline: 390x844 and 1280x900 in Paper and Vibe, first paint, bounded recovery, motion, accessible pause and hydrated Chat counts');
+        console.log('hero-ai-headline: 390x844/780 and 1280x900 in Paper and Vibe, first paint, bounded recovery, motion, accessible pause and weekly Chat comparisons');
     } finally {
         await browser?.close().catch(() => {});
         tmp.cleanup();

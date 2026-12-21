@@ -16,7 +16,7 @@ async function run() {
         chat.available = () => true;
         chat.readStats = async () => counts;
         const originalStats = db.getHomeStats;
-        db.getHomeStats = async () => ({ ...await originalStats(), chatMessages: 103, weeklyActive: 0 });
+        db.getHomeStats = async () => ({ ...await originalStats(), chatMessages: 103, weeklyActive: 0, prevWeeklyActive: 995 });
         const member = { Cookie: 'ov_token=' + keys.sign({ sub: '9021', id: 9021, username: 'fixed-fixture' }) };
         const getHero = async () => {
             const response = await server.request('GET', '/api/home/hero?chat=fresh', { timeoutMs: 15000 });
@@ -129,7 +129,25 @@ async function run() {
             assert.equal(stats.chatMessages, 0);
             assert.equal(stats.weeklyActive, 123);
         }
-        console.log('home-hero-first-paint: validates dated copy, refreshes the clock and respects withdrawals and unknown Chat counts');
+        // Resolve each window independently, even with the stale DB baseline above. All three
+        // request paths must distinguish a verified zero from an unavailable window.
+        for (const [messages, current, previous] of [
+            [103, 12, 5], [121, 15, null], [121, null, 5], [null, null, null], [0, 17, 6], [0, 0, 0],
+        ]) {
+            reads._reset();
+            chat.readStats = async ({ since, until }) => until != null ? { chatters: previous }
+                : since != null ? { chatters: current } : { messages };
+            const displayed = n => n == null ? [' aria-label="Unavailable"', '—'] : ['', String(n)];
+            for (const headers of [undefined, member, undefined, member]) {
+                const html = await getHome(headers);
+                assert.deepEqual(stat(html, 'chatMessages'), displayed(messages));
+                assert.deepEqual(stat(html, 'weeklyActive'), displayed(current));
+            }
+            for (const stats of [(await getHero()).stats, await getPulse()]) {
+                assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [messages, current, previous]);
+            }
+        }
+        console.log('home-hero-first-paint: dated copy, fresh clock, withdrawals and independently verified Chat windows in HTML, hero and pulse');
     } finally {
         temp.cleanup();
     }
