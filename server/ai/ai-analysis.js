@@ -73,9 +73,10 @@ async function analyzeStreamFrame(image, { includeSceneTags = false } = {}) {
     const result = { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' };
     if (includeSceneTags) {
         // The legacy workflow tags are clipped and sometimes inferred from malformed model output.
-        // They must not double as scene membership; missing/invalid scene_tags are not an empty set.
+        // Only an explicitly validated complete set is scene evidence. Older, malformed or
+        // truncated output is unknown, even if it carries an empty/partial array.
         const raw = o.scene_tags;
-        result.sceneTags = Array.isArray(raw) && raw.every(tag => typeof tag === 'string')
+        result.sceneTags = o.scene_tags_status === 'valid' && Array.isArray(raw) && raw.every(tag => typeof tag === 'string')
             ? require('./viewers/scene-moments').normalizeTags(raw) : null;
     }
     return result;

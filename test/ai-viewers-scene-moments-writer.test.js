@@ -50,7 +50,8 @@ function deferred() {
         ai.transcriptionEnabled = async () => false;
         aiService.imageInput = async () => ({ type: 'image', fixture: true });
         const long = 'texture-'.repeat(10);
-        let output = { description: 'Frame observation', tags: ['legacy'], scene_tags: [long + 'A'] };
+        const full = [long + 'A', 'gear', 'lens', 'monitor', 'panel', 'screen', 'window'];
+        let output = { description: 'Frame observation', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: full };
         aiService.structured = async (workflow) => {
             assert.equal(workflow, 'live.stream.describe_frame');
             runs++;
@@ -66,7 +67,7 @@ function deferred() {
         assert.equal(await job.captureMemoryNow(stream(4411)), true);
         let latest = await db.getLatestLiveStreamMemory(4411, { nowMs: now });
         assert.deepEqual(JSON.parse(latest.tags), ['legacy']);
-        assert.deepEqual(JSON.parse(latest.scene_tags), [long + 'A']);
+        assert.deepEqual(JSON.parse(latest.scene_tags), [...full].sort());
         assert.equal(latest.captured_at, iso(now));
         assert.equal(Number(latest.scene_broadcast_id), 4411);
 
@@ -78,15 +79,27 @@ function deferred() {
         assert.equal(latest.captured_at, null);
 
         // Full, valid empty, rejected malformed, and legacy outputs through the actual adapter, not copied normalization.
-        for (const [metadata, expected] of [[{scene_tags:[]},[]],[{scene_tags:[long+'B']},[long+'B']],
-            [{scene_tags:[{label:'bad'}]},null],[{scene_tags:['  ']},null],[{scene_tags:'[]'},null], [{},null]]) {
+        for (const [metadata, expected] of [
+            [{ scene_tags_status: 'valid', scene_tags: [] }, []],
+            [{ scene_tags_status: 'valid', scene_tags: [long + 'B'] }, [long + 'B']],
+            [{ scene_tags_status: 'valid', scene_tags: [{ label: 'bad' }] }, null],
+            [{ scene_tags_status: 'valid', scene_tags: ['  '] }, null],
+            [{ scene_tags_status: 'valid', scene_tags: '[]' }, null],
+            [{ scene_tags_status: 'valid', scene_tags: null }, null],
+            [{ scene_tags_status: 'missing', scene_tags: [] }, null],
+            [{ scene_tags_status: 'truncated', scene_tags: ['clipped'] }, null],
+            [{ scene_tags_status: 'malformed', scene_tags: null }, null],
+            [{ scene_tags_status: 'future', scene_tags: [] }, null],
+            [{ scene_tags: [] }, null],
+            [{}, null],
+        ]) {
             output = { description: 'Frame observation', tags: ['legacy'], ...metadata };
             const analyzed = await ai.analyzeStreamFrame(photo, { includeSceneTags: true });
             assert.deepEqual(analyzed.sceneTags, expected);
             assert.deepEqual(analyzed.tags, ['legacy']);
         }
         assert.equal(Object.hasOwn(await ai.analyzeStreamFrame(photo), 'sceneTags'), false, 'legacy callers keep their return shape');
-        output = {description:'Frame observation',tags:['legacy'],scene_tags:[]};
+        output = {description:'Frame observation',tags:['legacy'],scene_tags_status:'valid',scene_tags:[]};
 
         // Periodic work queued against an active stream cannot start a capture after it stops.
         const getStreams = db.getLiveStreams;
