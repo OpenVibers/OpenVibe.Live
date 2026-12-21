@@ -380,13 +380,18 @@ function searchMessages({ query = '', userId = null, anonId = null, username = n
     }, () => ({ messages: [], total: 0 }), { strict: true });
 }
 
-/** One message by id (the moderation delete path checks the row it is about). Live, never cached. */
+/**
+ * One message by id (the moderation delete path checks the row it is about). Live, never cached.
+ * Chat's dedicated moderation lookup (chat.moderation.write) returns a non-deleted target even when
+ * filtered, expired or relay-hidden, and `{ message: null }` for a missing/deleted row; ordinary
+ * chat.messages.read no longer exposes protected rows by id.
+ */
 function messageById(id) {
     if (!(Number(id) > 0)) return Promise.resolve(null);
     return load(`m:${id}`, async () => {
-        const out = await client.readMessages({ id: Number(id) });
-        if (!out || !Array.isArray(out.messages)) throw unavailable('message');
-        return out.messages[0] || null;
+        const out = await client.readModerationMessage(Number(id));
+        if (!out || !Object.prototype.hasOwnProperty.call(out, 'message')) throw unavailable('message');
+        return out.message || null;
     }, () => null, { ttl: 0, strict: true });
 }
 

@@ -53,7 +53,7 @@ const network = http.createServer((req, res) => {
 // Chat's internal read API (roadmap T3 J4b): Live reads stats, queues, history and sounds through
 // these. The stub answers from Live's own tables (emulating Chat's copy) so the seeds apply, and
 // `readState.down` fails every read the way a Chat outage does.
-const readState = { down: false, soundAssetDown: false, relayOnly: [], msgById: 0, firstChatCalls: 0, firstChatsCalls: 0, dmBlocked: false, blockStateDown: false };
+const readState = { down: false, soundAssetDown: false, relayOnly: [], msgById: 0, ordinaryIdCalls: 0, moderationMessageCalls: 0, firstChatCalls: 0, firstChatsCalls: 0, dmBlocked: false, blockStateDown: false };
 async function readReply(req, res, raw) {
     const url = String(req.url);
     const path = url.split('?')[0];
@@ -119,7 +119,7 @@ async function readReply(req, res, raw) {
         return ok({ first: !r });
     }
     if (path === '/internal/chat/messages') {
-        if (q.get('id') != null) readState.msgById++;
+        if (q.get('id') != null) readState.ordinaryIdCalls++;
         const filters = ['channel_user_id', 'stream_id', 'user_id', 'anon_id', 'username', 'id'].filter((k) => q.get(k) != null);
         if (filters.length !== 1) { res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'Give exactly one filter' })); return true; }
         const col = filters[0];
@@ -129,6 +129,14 @@ async function readReply(req, res, raw) {
         const rows = await d2.all(`SELECT id, user_id, anon_id, username, message, message_type, is_global, stream_id, channel_user_id, source_platform, timestamp
             FROM chat_messages WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`, [...params, Number(q.get('limit') || 100)]);
         return ok({ messages: rows, max_id: rows.length ? Number(rows[0].id) : null });
+    }
+    if (/^\/internal\/chat\/moderation\/message\/\d+$/.test(path)) {
+        readState.moderationMessageCalls++;
+        readState.msgById++;
+        const mid = Number(path.split('/').pop());
+        const row = await d2.get(`SELECT id, stream_id, channel_user_id, user_id, anon_id, username, message, message_type, source_platform, timestamp,
+            is_deleted FROM chat_messages WHERE id = ? AND is_deleted = 0`, [mid]);
+        return ok({ message: row || null });
     }
     if (path === '/internal/chat/moderation/pending-ip') {
         const rows = await d2.all("SELECT * FROM pending_ip_messages WHERE channel_id = ? AND status = 'pending' ORDER BY id LIMIT ?", [Number(q.get('channel_id')), Number(q.get('limit') || 50)]);
@@ -670,6 +678,15 @@ const waitFor = async (pred, what, ms = 3000) => {
             await assert.rejects(chatReads.messageById(m1), (e) => e.unavailable === true, 'a live read 503s while Chat is down');
             readState.down = false;
             assert.ok(await chatReads.messageById(m1), 'the next live read reaches Chat, not a cooling 503');
+            // The delete precheck uses Chat's dedicated moderation lookup, never ordinary /messages?id=.
+            readState.ordinaryIdCalls = 0;
+            readState.moderationMessageCalls = 0;
+            const lookedUp = await chatReads.messageById(m1);
+            assert.deepStrictEqual([lookedUp.id, lookedUp.stream_id, lookedUp.channel_user_id], [m1, null, streamer]);
+            assert.strictEqual(readState.moderationMessageCalls, 1, 'messageById asks /internal/chat/moderation/message/:id');
+            assert.strictEqual(readState.ordinaryIdCalls, 0, 'ordinary /messages?id= is never used for a protected moderation precheck');
+            assert.strictEqual(await chatReads.messageById(999999), null, 'a missing message is absent, not unavailable');
+            assert.strictEqual(readState.moderationMessageCalls, 2, 'the missing lookup reached Chat too and resolved null');
 
             // (2) A live (ttl 0) read never shares another read's in-flight request.
             readState.msgById = 0;
