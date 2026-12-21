@@ -156,6 +156,13 @@ check('vision fingerprints normalize message fallbacks and track OCR separately 
     assert.ok(ocr.push(1, { source: 'vision', kind: 'ocr', text: 'caption one', ocr: ['SCORE 1-0'] }));
     assert.strictEqual(ocr.push(1, { source: 'vision', kind: 'ocr', text: 'caption two', ocr: ['SCORE 1-0'] }), null, 'same OCR with only a caption change does not repeat');
     assert.ok(ocr.push(1, { source: 'vision', kind: 'ocr', text: 'caption two', ocr: ['SCORE 1-1'] }), 'new OCR text wakes');
+    const interleaved = new MomentGate({ now: () => 5000 });
+    assert.ok(interleaved.push(1, { source: 'vision', text: 'desk caption' }), 'the first scene caption wakes');
+    assert.ok(interleaved.push(1, { source: 'vision', kind: 'ocr', text: 'score board', ocr: ['SCORE 2-1'] }), 'a new OCR observation wakes');
+    assert.strictEqual(interleaved.push(1, { source: 'vision', text: 'desk caption' }), null,
+        'the repeated desk caption stays quiet after an interleaved OCR change');
+    assert.strictEqual(interleaved.push(1, { source: 'vision', kind: 'ocr', text: 'score board caption changed', ocr: ['SCORE 2-1'] }), null,
+        'the repeated OCR stays quiet after the interleaved scene caption');
 });
 
 check('vision OCR and tags are bounded before processing and the fingerprint is bounded; nonfinite maxStreams still evicts', () => {

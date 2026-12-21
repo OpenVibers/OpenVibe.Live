@@ -199,7 +199,7 @@ class MomentGate {
         const limit = Number.isFinite(rawMax) ? Math.floor(rawMax) : MAX_STREAMS;
         this.maxStreams = Math.max(1, Math.min(MAX_STREAMS, limit));
         this.seq = 0;
-        this.streams = new Map();   // streamId → { visionKey, visionAt }
+        this.streams = new Map();   // streamId → { visionSceneKey, visionOcrKey, visionAt }
     }
 
     /** One event from any source; → a scored moment or null. Quiet streams produce null. */
@@ -219,9 +219,14 @@ class MomentGate {
                 // even when its observation is below the threshold.
                 if (prevAt != null && num(ts) != null && ts < prevAt) return null;
                 const vk = visionKey(event, cls.kind);
+                // Scene captions and OCR observations are separate streams of changes (the OCR adapter emits
+                // kind: 'ocr'), so keep both fingerprints across interleaved events. Otherwise desk → OCR → desk
+                // would treat the repeated desk caption as a new scene change.
+                const slot = cls.kind === 'ocr' ? 'visionOcrKey' : 'visionSceneKey';
+                const prevKey = state[slot];
                 if (cls.score < this.threshold) {
                     // A below-threshold vision event still counts as seen so the same description is not re-scored later.
-                    state.visionKey = vk;
+                    state[slot] = vk;
                     if (num(ts) != null) state.visionAt = ts;
                     this.streams.set(key, state);
                     this._trim();
@@ -230,11 +235,11 @@ class MomentGate {
                 // Vision reacts to changes, not repeated polls: an unchanged description is not a new moment unless the
                 // producer explicitly marked this frame as a change (visualChange: true). It still advances the latest
                 // observed capture time so a delayed older frame cannot slip in behind the duplicate.
-                if (event.visualChange !== true && state.visionKey === vk) {
+                if (event.visualChange !== true && prevKey === vk) {
                     if (num(ts) != null) state.visionAt = ts;
                     return null;
                 }
-                state.visionKey = vk;
+                state[slot] = vk;
                 if (num(ts) != null) state.visionAt = ts;
                 this.streams.set(key, state);
                 this._trim();
