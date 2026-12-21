@@ -102,10 +102,15 @@ const getSession = async (sessionId) => await wrap('session read', () => openre(
 /** Per-destination live viewer counts for a slot (12-16, the owner: viewers by destination): OpenRestream's
  *  service-only read over the slot's active destinations. No subject is sent, so the call is Live-as-service,
  *  which that read requires. Throws like the other calls; callers that only decorate a count catch it. */
+// Internal sentinel: an authoritative absence of a linked definition is not an empty
+// payload or missing session from an otherwise configured OpenRestream stream.
+const NO_DESTINATION_DEFINITION = Symbol('no OpenRestream definition');
 const destinationViewers = async (managedStreamId) => {
     const def = await streamForSlot(managedStreamId);
-    if (!def || !def.id) return { live: false, destinations: [] };
-    return await request('GET', `/streams/${encodeURIComponent(def.id)}/destination-viewers`);
+    if (!def) return NO_DESTINATION_DEFINITION;
+    if (typeof def.id !== 'string' || !def.id) return null;
+    const result = await request('GET', `/streams/${encodeURIComponent(def.id)}/destination-viewers`);
+    return result?.stream_id === def.id ? result : null;
 };
 /** Playback descriptor for a session (the SDK caches it 10 s: the FLV proxy asks on every viewer connect). */
 const playback = async (sessionId) => await wrap('playback', () => openre().sessions.playback(sessionId));
@@ -116,4 +121,4 @@ function manageUrl(streamId) {
 
 function _reset() { sdk = null; }
 
-module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, manageUrl, OpenReError, _reset };
+module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, manageUrl, OpenReError, _reset };

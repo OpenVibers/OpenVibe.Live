@@ -60,13 +60,17 @@ async function liveCounts(ls) {
         if (destinations.length) {
             const existingPlatforms = (ext.breakdown || []).map((b) => b.platform);
             const extra = destViewers.placesFromDestinations(destinations, existingPlatforms);
+            const ambiguous = destViewers.ambiguousPlatforms(destinations, existingPlatforms);
+            if (ambiguous.size) externalComplete = false;
             const history = destViewers.placesFromDestinations(result?.historyDestinations ?? destinations, existingPlatforms);
+            const legacyPlatforms = new Set(existingPlatforms.map((p) => String(p).toLowerCase()));
             historyExternal += history.reduce((n, p) => n + (p.count || 0), 0);
             if (extra.length) {
                 ext.breakdown = [...(ext.breakdown || []), ...extra];
                 ext.total = (Number(ext.total) || 0) + extra.reduce((n, p) => n + (p.count || 0), 0);
             }
-            await destViewers.notePeaks(ls.id, result?.peakDestinations ?? [], ls.started_at);
+            await destViewers.notePeaks(ls.id, (result?.peakDestinations ?? [])
+                .filter((d) => !legacyPlatforms.has(String(d.platform).toLowerCase())), ls.started_at);
         }
     } catch { externalComplete = false; /* OpenRestream data was unavailable */ }
     let sockets = 0;

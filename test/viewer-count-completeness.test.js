@@ -370,11 +370,13 @@ async function run() {
 
         destinations = [];
         const destinationViewers = openRestream.destinationsForSlot;
+        const currentSession = async () => ({ session_id: 'fixture-session', managed_stream_id: stream.managed_stream_id, state: 'live' });
+        const response = (destinations) => ({ live: true, session_id: 'fixture-session', destinations });
         const unavailableEvidence = [undefined, 'broken', Date.now() + 60_000, Date.now() - 61_000];
         for (const at of unavailableEvidence) {
             openRestream._reset();
             openRestream.destinationsForSlot = (slot, options) => destinationViewers(slot, {
-                ...options, injected: { destinationViewers: async () => ({ destinations: [{ platform: 'kick', viewers: '3', at }] }) },
+                ...options, injected: { sessionForStream: currentSession, destinationViewers: async () => response([{ platform: 'kick', viewers: '3', at }]) },
             });
             await check('OpenRestream retains the subtotal without certifying timestamp ' + at, 3, false);
         }
@@ -383,9 +385,9 @@ async function run() {
         let reads = 0;
         let upstreamAt = recordedAt + 15_000;
         openRestream.destinationsForSlot = (slot, options) => destinationViewers(slot, {
-            ...options, injected: { destinationViewers: async () => {
+            ...options, injected: { sessionForStream: currentSession, destinationViewers: async () => {
                 reads++;
-                return { destinations: [{ platform: 'kick', viewers: '4', at: upstreamAt }] };
+                return response([{ platform: 'kick', viewers: '4', at: upstreamAt }]);
             } },
         });
         try {
@@ -404,7 +406,7 @@ async function run() {
         } finally { Date.now = realClock; }
         openRestream._reset();
         openRestream.destinationsForSlot = (slot, options) => destinationViewers(slot, {
-            ...options, injected: { destinationViewers: async () => ({ destinations: [{ platform: 'kick', viewers: '0', at: Date.now() }] }) },
+            ...options, injected: { sessionForStream: currentSession, destinationViewers: async () => response([{ platform: 'kick', viewers: '0', at: Date.now() }]) },
         });
         await check('OpenRestream can certify a fresh measured zero', 0, true);
         openRestream.destinationsForSlot = async () => ({ destinations: [], complete: false });

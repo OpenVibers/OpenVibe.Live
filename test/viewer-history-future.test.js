@@ -31,9 +31,11 @@ const peaks = [];
     require('../server/ai/viewers/settings').countAiViewers = async () => false;
     db.recordDestinationPeak = async (...row) => peaks.push(row);
     client.enabled = () => true;
+    await db.run("INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state) VALUES (?, ?, ?, 'live')",
+        ['fixture-session', stream.managed_stream_id, stream.id]);
     client.destinationViewers = async () => {
         if (source instanceof Error) throw source;
-        return source;
+        return { live: true, session_id: 'fixture-session', ...source };
     };
     const read = async (expected) => {
         const box = await totals.forStream(stream);

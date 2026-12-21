@@ -36,7 +36,9 @@ db.clearRestreamDestinationCooldown = async () => {};
 db.recordDestinationPeak = async (...row) => { peaks.push(row); };
 db.getSetting = async () => 'inert-fixture';
 client.enabled = () => countOpenre;
-client.destinationViewers = async () => ({ destinations: openreRows });
+client.destinationViewers = async () => ({ session_id: 'fixture-session', live: true, destinations: openreRows });
+require('../server/openre/mirror').sessionForStream = async (id) => id === stream.id
+    ? { session_id: 'fixture-session', managed_stream_id: stream.managed_stream_id, state: 'live' } : null;
 const deferred = () => { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; };
 function reset() {
     destination = robot = null;
@@ -203,6 +205,55 @@ function robotCount(count) {
         if (order === 'old-first') { now++; await manager._pollViewerCounts(); await check(0, true, 'new zero remains verified'); }
     });
 
+    for (const [firstCount, order] of [[0, 'old-first'], [0, 'new-first'], [7, 'old-first'], [7, 'new-first']]) {
+        await attempt('Twitch real Stop/Start and reconnect ' + firstCount + ' ' + order, async () => {
+            destination = { ...common, ...localOutput, id: 29, platform: 'twitch', channel_url: 'https://twitch.tv/fixture' };
+            const first = await startOutput();
+            const oldStart = now - 100;
+            manager._fetchTwitchViewerCount = async () => provider('old', 27, oldStart);
+            await manager._pollViewerCounts();
+            await check(27, true);
+            await manager._runRestart(first);
+            await manager._pollViewerCounts();
+            await check(27, true, 'ordinary encoder reconnect retains current provider proof');
+
+            const entered = deferred(), pending = deferred();
+            manager._fetchTwitchViewerCount = () => { entered.release(); return pending.promise; };
+            now++;
+            const oldPoll = manager._pollViewerCounts();
+            await entered.promise;
+            manager.stopRestream(stream.id, destination.id);
+            now = (Math.floor(now / 1000) + 15) * 1000 + 500;
+            const replacement = await startOutput();
+            assert.notEqual(replacement, first);
+            const replacementStart = Math.floor(now / 1000) * 1000; // Helix timestamps use whole seconds.
+            await check(0, false, 'a restarted output must not retain the prior total');
+            for (const answer of [provider('old', 27, oldStart), provider('old', 27, now),
+                provider('earlier', 27, oldStart), provider('future', 27, now + 10000),
+                { count: 0, platformLive: false }, null]) {
+                manager._fetchTwitchViewerCount = async () => answer;
+                await manager._pollViewerCounts();
+                await check(0, false, 'old/live-less reply cannot certify the replacement');
+            }
+            const fresh = async () => {
+                now++;
+                manager._fetchTwitchViewerCount = async () => provider('replacement', firstCount, replacementStart);
+                await manager._pollViewerCounts();
+                await check(firstCount, true, 'new broadcast verifies explicit zero or positive');
+            };
+            if (order === 'new-first') await fresh();
+            pending.release(provider('old', 29, oldStart));
+            await oldPoll;
+            await check(order === 'new-first' ? firstCount : 0, order === 'new-first');
+            if (order === 'old-first') await fresh();
+            manager._fetchTwitchViewerCount = async () => provider('old', 29, oldStart);
+            await manager._pollViewerCounts();
+            await check(firstCount, true, 'later polls of old upstream identity cannot displace replacement proof');
+            manager._fetchTwitchViewerCount = async () => ({ count: 0, platformLive: false, measuredLive: false });
+            await manager._pollViewerCounts();
+            await check(0, true, 'a genuine empty Helix array can clear a previously identified replacement');
+        });
+    }
     let tick;
     jobs.every = (_name, _ms, update) => { tick = update; return () => {}; };
     rs._startRsViewerPolling();

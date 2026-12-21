@@ -528,6 +528,11 @@ class RestreamManager extends EventEmitter {
         // An explicit Stop/Start requires a new upstream broadcast, unlike an automatic FFmpeg
         // retry, which keeps this same session. Capture the floor before YouTube's OAuth setup.
         const viewerReplacement = stoppedOutput && { at: Date.now(), previous: stoppedOutput.previous };
+        // Helix timestamps have whole-second precision. With a known prior broadcast ID
+        // the replacement can start in this same clock second without reusing that ID.
+        if (viewerReplacement?.previous?.id && destination.platform === 'twitch') {
+            viewerReplacement.at = Math.floor(viewerReplacement.at / 1000) * 1000;
+        }
         destination = await this._refreshDestFromConnection(destination, streamId);
 
         const destUrl = this._buildDestUrl(destination);
@@ -553,7 +558,7 @@ class RestreamManager extends EventEmitter {
             lastError: null,
             dataTapCleanup: null,
         };
-        this.clearDestinationViewerCount(destination.id, null, { keepSubtotal: true });
+        this.clearDestinationViewerCount(destination.id, null, { keepSubtotal: !(viewerReplacement && destination.platform === 'twitch') });
         this.sessions.set(key, session);
         this.emit('status-change', { streamId, destId: destination.id, status: 'starting' });
 
@@ -1461,7 +1466,7 @@ class RestreamManager extends EventEmitter {
         const session = this.sessions.get(key);
         if (!session) return;
 
-        if (session.destination?.platform === 'kick' || session.destination?.platform === 'youtube') {
+        if (['kick', 'youtube', 'twitch'].includes(session.destination?.platform)) {
             const last = this._viewerCountCache.get(destId)?.provider;
             const previous = last && Number(last.streamId) === Number(streamId)
                 ? { id: last.id, start: last.start } : session.viewerReplacement?.previous;
@@ -1822,6 +1827,18 @@ class RestreamManager extends EventEmitter {
                 } else if (dest.platform === 'twitch') {
                     // Twitch Helix API — returns { count, platformLive }
                     result = await this._fetchTwitchViewerCount(dest.channel_url);
+                    if (session.viewerReplacement) {
+                        const start = timestamp(result?.providerStart);
+                        const existing = this._viewerCountCache.get(destId)?.provider;
+                        // Only the replacement's first identified broadcast may establish proof.
+                        // Helix's ordinary empty response can confirm the channel going offline
+                        // once that broadcast is known, but not offer a zero while it is unbound.
+                        const confirmedOffline = !result?.providerId && result?.measuredLive === false
+                            && existing?.streamId === session.streamId && existing.destination === channelUrl
+                            && this._belongsToReplacement(session.viewerReplacement, { providerId: existing.id }, existing.start);
+                        if (!confirmedOffline && (!this._belongsToReplacement(session.viewerReplacement, result, start)
+                            || start > Date.now() || result?.platformLive !== true || viewerCount(result?.count) == null)) continue;
+                    }
                     if (result != null) {
                         count = result.count;
                         platformLive = result.platformLive;
