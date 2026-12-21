@@ -327,20 +327,29 @@ class RobotStreamerService {
     // a second read inside the window makes no outbound call to robotstreamer.com.
     // Keys carry only a token hash (never the raw token), entries store only the
     // extracted robot list, the map is bounded, concurrent cold reads coalesce
-    // onto one call, and a completion that finishes after an invalidation
-    // (login/validate/save/remove) is discarded instead of resurrecting stale
-    // targets. Only valid successes are cached: a provider error returned as
-    // HTTP 200 (no robots array) throws and is never stored, while a genuine
-    // empty list caches normally.
+    // onto one call. Invalidation (login/validate/save/remove) fences replies
+    // as well as cache writes: one global generation counter (no per-token map
+    // to grow) — a load that finishes after an invalidation refetches instead
+    // of serving the pre-invalidation targets. Only valid successes cache: a
+    // provider failure returned as HTTP 200 (failure marker, whatever robots
+    // it carries) throws and is never stored, while a genuine empty list
+    // caches normally.
     robotsCacheKey(token, robotId) {
         return `${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}::${robotId}`;
     }
 
+    robotsPageFailed(pageData) {
+        if (!pageData || typeof pageData !== 'object') return true;
+        if (pageData.ok === false || pageData.success === false) return true;
+        if (pageData.status === false || pageData.status === 'error' || pageData.status === 'failed') return true;
+        if (pageData.error) return true;
+        return false;
+    }
+
     invalidateRobotsCache(token) {
         if (!token) return;
+        this._robotsGen = (this._robotsGen || 0) + 1; // fences every in-flight reply, not just stores
         const prefix = `${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}::`;
-        const gens = (this._robotsGens ||= new Map());
-        gens.set(prefix, (gens.get(prefix) || 0) + 1); // pre-invalidation completions must not store
         for (const map of [this._robotsCache, this._robotsInflight]) {
             if (!map) continue;
             for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
@@ -349,9 +358,6 @@ class RobotStreamerService {
 
     async cachedRobots(token, robotId, now = Date.now()) {
         const key = this.robotsCacheKey(token, robotId);
-        const prefix = key.slice(0, key.indexOf('::') + 2);
-        const gens = (this._robotsGens ||= new Map());
-        const startGen = gens.get(prefix) || 0;
         const cache = (this._robotsCache ||= new Map());
         const hit = cache.get(key);
         if (hit && now - hit.at < 5 * 60_000) return hit.robots;
@@ -359,14 +365,19 @@ class RobotStreamerService {
         const pending = inflight.get(key);
         if (pending) return pending;
         const p = (async () => {
-            const pageData = await this.robotPageLoad(token, robotId);
-            if (!Array.isArray(pageData?.robots)) throw new Error('RobotStreamer returned an invalid robot list');
-            const robots = this.extractAvailableRobots(pageData);
-            if ((gens.get(prefix) || 0) === startGen) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const gen = this._robotsGen || 0;
+                const pageData = await this.robotPageLoad(token, robotId);
+                if (this.robotsPageFailed(pageData) || !Array.isArray(pageData?.robots)) {
+                    throw new Error('RobotStreamer returned an invalid robot list');
+                }
+                const robots = this.extractAvailableRobots(pageData);
+                if ((this._robotsGen || 0) !== gen) continue; // superseded mid-flight: refetch, never serve stale
                 cache.set(key, { robots, at: now });
                 while (cache.size > 500) cache.delete(cache.keys().next().value);
+                return robots;
             }
-            return robots;
+            throw new Error('RobotStreamer targets changed while loading');
         })().finally(() => { if (inflight.get(key) === p) inflight.delete(key); });
         inflight.set(key, p);
         return p;
@@ -565,6 +576,9 @@ class RobotStreamerService {
         }
 
         const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
+        // Every save supersedes the cached target list for the effective token,
+        // including settings-only saves that never validated upstream.
+        this.invalidateRobotsCache(providedToken || existing?.token || updates.token);
         return {
             row,
             integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),

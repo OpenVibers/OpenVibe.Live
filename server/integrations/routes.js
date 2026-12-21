@@ -137,6 +137,11 @@ router.post('/integration/login', requireAuth, async (req, res) => {
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
+        // Relinking to a (possibly different) account supersedes the former
+        // account's cached target list for this slot.
+        const prior = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        if (prior?.token && prior.token !== login.token) robotStreamerService.invalidateRobotsCache(prior.token);
+
         // Persist the fetched token (write-only) so the user never has to paste it.
         await db.upsertRobotStreamerIntegration(req.user.id, {
             token: login.token,
