@@ -12,16 +12,17 @@ const aiService = require('../ai-service');
 const llm = require('../llm');
 
 /** → { output, usage: { input, output, cached }, model, cost, latencyMs } or null (quiet). */
-async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null }) {
+async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, onDispatch = null, onUnsent = null }) {
+    const unsent = () => { try { if (typeof onUnsent === 'function') onUnsent(); } catch { /* */ } };
     const own = provider ? provider.credentialSubject : null;
-    if (provider && !own) return null;
-    if (!aiService.enabled()) return null;
-    if (!own && !(await llm.isEnabled() && await llm.withinBudget())) return null;
+    if (provider && !own) { unsent(); return null; }
+    if (!aiService.enabled()) { unsent(); return null; }
+    if (!own && !(await llm.isEnabled() && await llm.withinBudget())) { unsent(); return null; }
     // Final admission for stop/Kill fences after the budget preflight awaits: never start a provider request for a
     // worker that stopped while preflight was in flight.
-    if (guard && !await guard()) return null;
+    if (guard && !await guard()) { unsent(); return null; }
     const started = Date.now();
-    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard });
+    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard, onDispatch, onUnsent });
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
     const output = aiService.usable(r);
     if (!output) return null;

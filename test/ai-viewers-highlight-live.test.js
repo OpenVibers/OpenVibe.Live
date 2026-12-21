@@ -188,8 +188,13 @@ function createTickFixture(options = {}) {
     });
     patch(db, 'getSetting', async () => null);
     patch(db, 'closeAllAiViewerThreads', async () => {});
-    patch(db, 'closeStaleAiViewerThreads', async () => {});
-    patch(db, 'closeAiViewerThread', async () => {});
+    state.threadClosures = [];
+    patch(db, 'closeStaleAiViewerThreads', async (channelUserId, idleSec, maxTurns, scope) => {
+        state.threadClosures.push({ kind: 'stale', channelUserId, idleSec, maxTurns, scope });
+    });
+    patch(db, 'closeAiViewerThread', async (id, channelUserId, scope) => {
+        state.threadClosures.push({ kind: 'one', id, channelUserId, scope });
+    });
     patch(db, 'getLatestStreamMemory', async () => null);
     patch(db, 'getOpenAiViewerThreads', async () => []);
     patch(budget, 'status', async (uid) => {
@@ -2807,6 +2812,61 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
     }
     console.log('✓ budget drop after success makes no second call; economy output is capped to 2 lines');
 
+    // ── 19b. Lost/unknown director reply never retries after a budget drop; custom economy still caps at 2;
+    //         thread closure carries current channel/broadcast/start scope ──
+    {
+        {
+            const fx = createTickFixture({ streamId: 9535, workerSettings: { lines_per_tick: 5, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                let calls = 0;
+                fx.state.planHook = async () => {
+                    calls++;
+                    fx.state.budget = { active: true, mode: 'economy', reason: null };
+                    return null; // lost/unknown reply after dispatch: not proof the call was unsent
+                };
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                assert.strictEqual(calls, 1, 'lost director reply after budget drop never triggers a second billable call');
+                assert.strictEqual(fx.state.planCalls.length, 1);
+            } finally { fx.restore(); }
+        }
+        {
+            const fx = createTickFixture({
+                streamId: 9536,
+                state: { budget: { active: true, mode: 'economy', reason: null } },
+                workerSettings: { lines_per_tick: 5, vision_policy: 'off' },
+            });
+            try {
+                const bots = [1, 2, 3, 4, 5].map((i) => ({ id: i, username: `bot${i}`, persona_json: '{}', avatar_color: '#fff' }));
+                const w = fx.addWorker({ bots });
+                fx.state.planHook = async () => ({ plan: { skip: false, notes: 'many', lines: bots.map((b, i) => ({ bot: b.username, text: `CUSTOM_${i}`, target: 'viewer', reply_to: null, thread: null, delay_ms: 0, reason: 'r' })), threads_close: [] }, usage: { input: 1, cached: 0, output: 1 }, cost: 0, model: 'stub' });
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls[0].maxLines, 2, 'economy caps maxLines at 2 even with custom lines_per_tick=5');
+                assert.strictEqual(w.scheduler.queue.length, 2, 'economy accepts at most 2 lines with custom settings');
+            } finally { fx.restore(); }
+        }
+        {
+            const fx = createTickFixture({ streamId: 9537, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                w.lastVolatileHash = 'old';
+                fx.state.planHook = async () => ({ plan: { skip: false, notes: 'close', lines: [], threads_close: ['42'] }, usage: { input: 1, cached: 0, output: 1 }, cost: 0, model: 'stub' });
+                await fx.engine._tick(w);
+                const one = fx.state.threadClosures.find((c) => c.kind === 'one' && c.id === 42);
+                assert.ok(one, 'threads_close calls scoped close');
+                assert.strictEqual(one.channelUserId, w.userId);
+                assert.strictEqual(one.scope.streamId, w.streamId);
+                assert.strictEqual(one.scope.broadcastId, w.stream.broadcast_id);
+                assert.strictEqual(one.scope.startedAt, w.stream.started_at);
+                const stale = fx.state.threadClosures.find((c) => c.kind === 'stale');
+                assert.ok(stale && stale.scope && stale.scope.streamId === w.streamId && stale.scope.startedAt === w.stream.started_at,
+                    'stale thread closure carries the current stream/start scope');
+            } finally { fx.restore(); }
+        }
+    }
+
     // ── 20. Refusals preserve intents admitted while the tick was pending (finding 3) ──
     {
         {
@@ -2825,7 +2885,31 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 const texts = w.intents.map((i) => i.text);
                 assert.ok(texts.includes('ARRIVAL_HIGHLIGHT'), 'director refusal preserves admitted highlight arrival');
                 assert.ok(texts.includes('ARRIVAL_STREAMER'), 'director refusal preserves admitted streamer arrival');
-                assert.ok(w.intents.length <= 6, 'queue stays bounded after restoring presented work');
+                for (let i = 0; i < 5; i++) assert.ok(texts.includes(`OLD_${i}`), `refusal preserves admitted presented intent OLD_${i}`);
+                assert.strictEqual(w.intents.length, 7, 'all admitted work is preserved without dropping refused intents');
+            } finally { fx.restore(); }
+        }
+        // Refusal with all six newer slots filled and five presented intents preserves all admitted work, and a
+        // later arrival is refused instead of dropping them.
+        {
+            const fx = createTickFixture({ streamId: 9538, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                for (let i = 0; i < 5; i++) fx.engine._pushIntent(w, { kind: 'streamer', text: `PRESENTED_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i });
+                fx.state.providerHook = async () => {
+                    for (let i = 0; i < 6; i++) fx.engine._pushIntent(w, { kind: 'mention', text: `ARRIVED_${i}`, bots: [], at: NOW - 20_000 + i });
+                    return null;
+                };
+                fx.state.planHook = async () => null;
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                let texts = w.intents.map((i) => i.text);
+                for (let i = 0; i < 5; i++) assert.ok(texts.includes(`PRESENTED_${i}`), `presented ${i} preserved`);
+                for (let i = 0; i < 6; i++) assert.ok(texts.includes(`ARRIVED_${i}`), `arrival ${i} preserved`);
+                assert.strictEqual(w.intents.length, 11);
+                const admitted = fx.engine._pushIntent(w, { kind: 'streamer', text: 'NEXT', bots: [], at: NOW });
+                assert.strictEqual(admitted, false, 'a full post-refusal queue refuses the next arrival');
+                assert.strictEqual(w.intents.length, 11, 'the next arrival drops no admitted work');
             } finally { fx.restore(); }
         }
         {

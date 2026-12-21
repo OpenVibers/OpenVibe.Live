@@ -358,6 +358,16 @@ class AiViewersEngineV3 {
         try { fresh = await db.getStreamById(w.streamId); } catch { fresh = null; }
         if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
         if (!fresh) return { ok: false, kind: 'stream_read' };
+        // Current publication proof (CURRENT_ANNOUNCE + media/openre publication), not just a live-looking row.
+        try {
+            if (typeof db.getCurrentPublishedBroadcast === 'function') {
+                const proof = await db.getCurrentPublishedBroadcast(w.streamId, fresh);
+                if (!proof) return { ok: false, kind: 'stream_not_public', fresh };
+                fresh = { ...fresh, ...proof };
+            }
+        } catch { return { ok: false, kind: 'stream_not_public', fresh }; }
+        if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+        if (String(fresh.user_id) !== String(w.userId)) return { ok: false, kind: 'broadcast_changed', fresh };
         const freshId = streamIdentity(fresh, w.userId);
         if (fresh.id != null && String(fresh.id) !== String(w.streamId)) return { ok: false, kind: 'broadcast_changed', fresh };
         if (!streamIsLivePublic(fresh, w)) return { ok: false, kind: 'stream_not_public', fresh };
@@ -453,7 +463,7 @@ class AiViewersEngineV3 {
         if (restore.length) {
             const existing = new Set(w.intents);
             const add = restore.filter(i => !existing.has(i));
-            if (add.length) w.intents.unshift(...add);
+            if (add.length) w.intents = [...add, ...w.intents];
         }
         if (res.fresh && streamIdentity(w.stream, w.userId) !== streamIdentity(res.fresh, w.userId)) {
             this._resetBroadcastState(w, res.fresh);
@@ -470,19 +480,17 @@ class AiViewersEngineV3 {
     }
     _restorePresented(w, items) {
         if (!w || !Array.isArray(w.intents) || !Array.isArray(items)) return;
-        const MAX_INTENTS = 6;
         const restore = items.filter(i => !i.soft);
         if (!restore.length) return;
         const restoreSet = new Set(restore);
         const existing = w.intents.filter(i => !restoreSet.has(i));
-        // Arrivals admitted while this pass was pending (for example a highlight or streamer line
-        // arriving during a provider/director wait) keep their slots; restored presented work fills
-        // the remaining places and the queue stays bounded.
+        // Preserve every admitted intent (presented refused work plus arrivals admitted during the
+        // pass); never drop one to enforce the six-slot admission budget. The next tick drains the
+        // queue, and new arrivals are refused while it is above the cap.
         const ordered = existing.slice().sort((a, b) => (a.soft ? 1 : 0) - (b.soft ? 1 : 0) || ((a.at || 0) - (b.at || 0)));
-        const keepExisting = ordered.slice(0, MAX_INTENTS);
-        const slots = Math.max(0, MAX_INTENTS - keepExisting.length);
-        const keepRestore = restore.slice(0, slots);
-        w.intents = [...keepRestore, ...keepExisting];
+        const merged = [...restore, ...ordered];
+        const seen = new Set();
+        w.intents = merged.filter((i) => (seen.has(i) ? false : (seen.add(i), true)));
     }
 
     // ── Lifecycle ─────────────────────────────────────────────
@@ -848,23 +856,30 @@ class AiViewersEngineV3 {
     _pushIntent(w, intent) {
         if (!w || !Array.isArray(w.intents) || !intent || typeof intent !== 'object') return false;
         const MAX_INTENTS = 6;
-        if (isAmbientIntent(intent) && w.intents.length >= MAX_INTENTS) {
+        if (w.intents.length >= MAX_INTENTS) {
             let evict = -1;
-            for (let i = 0; i < w.intents.length; i++) {
-                if (w.intents[i] && w.intents[i].soft) { evict = i; break; }
-            }
-            if (evict === -1) {
+            if (isAmbientIntent(intent)) {
                 for (let i = 0; i < w.intents.length; i++) {
-                    if (isAmbientIntent(w.intents[i])) { evict = i; break; }
+                    if (w.intents[i] && w.intents[i].soft) { evict = i; break; }
+                }
+                if (evict === -1) {
+                    for (let i = 0; i < w.intents.length; i++) {
+                        if (isAmbientIntent(w.intents[i])) { evict = i; break; }
+                    }
+                }
+            } else if (!intent.soft) {
+                // Preserve existing hard intents; displace the newest soft intent for a new hard one.
+                for (let i = w.intents.length - 1; i >= 0; i--) {
+                    if (w.intents[i] && w.intents[i].soft) { evict = i; break; }
                 }
             }
+            // A full queue of critical/hard work refuses the new arrival instead of dropping admitted work.
             if (evict === -1) return false;
             w.intents.splice(evict, 1);
         }
         w.intents.push(intent);
-        // Hard intents first; keep the queue short so a burst can't stack ten replies.
+        // Hard intents first; oldest first within a priority.
         w.intents.sort((a, b) => (a.soft ? 1 : 0) - (b.soft ? 1 : 0) || (a.at || 0) - (b.at || 0));
-        if (w.intents.length > MAX_INTENTS) w.intents = w.intents.slice(0, MAX_INTENTS);
         return w.intents.includes(intent);
     }
 
@@ -1061,7 +1076,8 @@ class AiViewersEngineV3 {
     /** Lines allowed for a final budget mode: economy loses one line (never below 1). */
     _linesAllowed(s, mode) {
         const base = Math.max(1, Number(s && s.lines_per_tick) || 1);
-        return Math.max(1, mode === 'economy' ? base - 1 : base);
+        if (mode === 'economy') return Math.min(2, Math.max(1, base - 1));
+        return base;
     }
     /**
      * Assemble the volatile context using a fresh budget snapshot and confirm that the budget/mode
@@ -1259,6 +1275,10 @@ class AiViewersEngineV3 {
             for (let attempt = 0; attempt < 3 && !directorDone; attempt++) {
                 let guardBlocked = null;
                 let modeChanged = false;
+                let attemptDispatched = false;
+                let attemptUnsent = false;
+                const onDispatch = () => { attemptDispatched = true; };
+                const onUnsent = () => { if (!attemptDispatched) attemptUnsent = true; };
                 const allowed = async () => {
                     const r = await this._dispatchCheck(w, baseline, presented);
                     if (r.ok) {
@@ -1290,6 +1310,7 @@ class AiViewersEngineV3 {
                     res = await director.plan({
                         stableText: stable.text, volatileText, maxLines: linesAllowed,
                         provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
+                        onDispatch, onUnsent,
                     });
                 } catch { res = null; }
                 if (!this._isCurrent(w)) return;
@@ -1304,8 +1325,14 @@ class AiViewersEngineV3 {
                         directorDone = true;
                         break;
                     }
-                    // The guard inside preflight/token auth denied the call because the budget mode or line
-                    // allowance dropped. No provider request was sent; rebuild the prompt/maxLines and retry.
+                    // Retry with a rebuilt prompt only when no provider request was dispatched. A lost or
+                    // unknown reply may already be billable, so never call the provider a second time.
+                    if (!attemptUnsent || attemptDispatched) {
+                        promptMode = w.mode;
+                        linesAllowed = this._linesAllowed(s, w.mode);
+                        directorDone = true;
+                        break;
+                    }
                     const built = await rebuildBudget();
                     if (!this._isCurrent(w)) return;
                     if (built.ok) { res = null; continue; }
@@ -1316,6 +1343,12 @@ class AiViewersEngineV3 {
                     if (!this._isCurrent(w)) return;
                     if (modeChanged && !guardBlocked) {
                         if (res) {
+                            promptMode = w.mode;
+                            linesAllowed = this._linesAllowed(s, w.mode);
+                            directorDone = true;
+                            break;
+                        }
+                        if (!attemptUnsent || attemptDispatched) {
                             promptMode = w.mode;
                             linesAllowed = this._linesAllowed(s, w.mode);
                             directorDone = true;
@@ -1350,8 +1383,9 @@ class AiViewersEngineV3 {
                 text: accepted ? res.plan.lines.slice(0, accepted).map(l => `${l.bot} to ${l.target}${l.reply_to ? '@' + l.reply_to : ''}`).join(', ') : null,
                 tokens_in: res.usage.input, tokens_cached: res.usage.cached, tokens_out: res.usage.output, cost_usd: res.cost, model: res.model,
             });
-            for (const id of res.plan.threads_close || []) { const n = parseInt(id, 10); if (n) { try { await db.closeAiViewerThread(n); } catch { /* */ } } }
-            try { await db.closeStaleAiViewerThreads(w.userId, s.thread_idle_close_sec, s.max_thread_turns); } catch { /* */ }
+            const threadScope = { ...this._threadScope(w), channelUserId: w.userId, check: { channel: w.userId, stream: w.streamId, broadcast: this._threadScope(w).broadcastId, start: this._threadScope(w).startedAt } };
+            for (const id of res.plan.threads_close || []) { const n = parseInt(id, 10); if (n) { try { await db.closeAiViewerThread(n, w.userId, threadScope); } catch { /* */ } } }
+            try { await db.closeStaleAiViewerThreads(w.userId, s.thread_idle_close_sec, s.max_thread_turns, threadScope); } catch { /* */ }
         } finally {
             w.ticking = false;
             if (this._isCurrent(w)) {

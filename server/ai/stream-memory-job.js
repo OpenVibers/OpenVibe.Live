@@ -37,6 +37,30 @@ async function _guardsAllow(guards) {
     }
     return true;
 }
+function _pubMs(v) {
+    if (v == null || v === '') return null;
+    const raw = String(v);
+    const d = new Date(/^\d{4}-\d{2}-\d{2} /.test(raw) ? raw.replace(' ', 'T') + 'Z' : raw);
+    return Number.isFinite(d.getTime()) ? d.getTime() : null;
+}
+/** Current published broadcast proof guard (also bounds a periodic capture to its exact starting part). */
+function _publicationGuard(stream) {
+    return async () => {
+        if (!stream || stream.id == null || stream.user_id == null) return false;
+        try {
+            const current = await db.getCurrentPublishedBroadcast(stream.id, stream);
+            if (!current) return false;
+            if (current.user_id != null && String(current.user_id) !== String(stream.user_id)) return false;
+            if (stream.broadcast_id != null && current.broadcast_id != null
+                && String(current.broadcast_id) !== String(stream.broadcast_id)) return false;
+            if (stream.started_at != null && current.started_at != null) {
+                const a = _pubMs(stream.started_at), b = _pubMs(current.started_at);
+                if (a == null || b == null || a !== b) return false;
+            }
+            return true;
+        } catch { return false; }
+    };
+}
 /**
  * Analyze the current frame NOW through the normal pipeline (frame → vision → memory row →
  * overview rollup). Used by the AI viewers so a "look at the screen" is never a private,
@@ -50,29 +74,33 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
     if (!stream || !stream.id) return false;
     const gated = guard != null || authorize != null;
     const g = typeof guard === 'function' ? guard : (typeof authorize === 'function' ? authorize : (guard != null ? guard : authorize));
-    if (gated && !await _guardAllows(g)) return false;
+    const pubGuard = _publicationGuard(stream);
+    const effective = async () => {
+        if (!await _guardAllows(pubGuard)) return false;
+        if (gated && !await _guardAllows(g)) return false;
+        return true;
+    };
+    if (!await effective()) return false;
     let enabled = false;
     try { enabled = !!(await ai.streamMemoryEnabled()); } catch { enabled = false; }
     if (!enabled) return false;
-    if (gated && !await _guardAllows(g)) return false;
+    if (!await effective()) return false;
     for (;;) {
         const existing = _inflight.get(stream.id);
         if (existing) {
-            if (gated) {
-                if (!await _guardAllows(g)) return false;
-                if (!existing.guards.includes(g)) existing.guards.push(g);
-            }
+            if (!await effective()) return false;
+            if (!existing.guards.includes(effective)) existing.guards.push(effective);
             let ok = false;
             try { ok = await existing.promise; } catch { ok = false; }
             if (!ok) return false;
-            if (gated && !await _guardAllows(g)) { _dropPublishedFile(existing); return false; }
+            if (!await effective()) { _dropPublishedFile(existing); return false; }
             return true;
         }
-        if (gated && !await _guardAllows(g)) return false;
+        if (!await effective()) return false;
         if (_inflight.has(stream.id)) continue;   // another caller created the shared capture while the guard awaited
-        const entry = { guards: gated ? [g] : [], published: null };
+        const entry = { guards: [effective], published: null };
         const entryGuard = async () => await _guardsAllow(entry.guards);
-        const p = _analyzeOne(stream, { allowFfmpeg, reason, guard: gated ? entryGuard : null, onPublished: (file) => { entry.published = file || null; } })
+        const p = _analyzeOne(stream, { allowFfmpeg, reason, guard: entryGuard, onPublished: (file) => { entry.published = file || null; } })
             .then((ran) => ran !== false)
             .catch(() => false)
             .finally(() => { if (_inflight.get(stream.id) === entry) _inflight.delete(stream.id); });
@@ -82,7 +110,7 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
         let ok = false;
         try { ok = await p; } catch { ok = false; }
         if (!ok) { _dropPublishedFile(entry); return false; }
-        if (gated && !await _guardAllows(g)) { _dropPublishedFile(entry); return false; }
+        if (!await effective()) { _dropPublishedFile(entry); return false; }
         return true;
     }
 }
@@ -130,10 +158,11 @@ async function _persistMomentFrame(image, streamId, offset, guard = null) {
         tmpPath = path.join(dir, `.${file}.${process.pid}-${Date.now()}.tmp`);
         fs.writeFileSync(tmpPath, buffer);
         if (!await _guardAllows(guard)) return null;
+        // All guard checks completed before this synchronous publish; there is no await between the
+        // final check and the atomic rename, so no denied capture can briefly expose a public frame.
         fs.renameSync(tmpPath, filePath);
         tmpPath = null;
         published = true;
-        if (!await _guardAllows(guard)) return null;
         keep = true;
         return { url: `/data/ai-moments/${streamId}/${file}`, file: filePath };
     } catch (e) {
@@ -272,12 +301,32 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
             thumbUrl = persistedFrame ? persistedFrame.url : null;
         } catch { thumbUrl = null; }
         if (!await allowed()) return denyFrame();
-        const stored = await db.addStreamMemory({
-            stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
-            description: memDesc, tags: r.tags, thumbnail_url: thumbUrl || _stableThumb(stream.thumbnail_url),
-            transcript_json: heardSegments,
-        });
-        if (!await allowed()) return denyFrame();
+        const staleMemory = new Error('stale memory');
+        let stored = null;
+        try {
+            stored = await db.tx(async () => {
+                if (!await allowed()) throw staleMemory;
+                const out = await db.addStreamMemory({
+                    stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
+                    description: memDesc, tags: r.tags, thumbnail_url: thumbUrl || _stableThumb(stream.thumbnail_url),
+                    transcript_json: heardSegments,
+                    commitGuard: allowed, expectedBroadcast: stream.broadcast_id ?? null, expectedStart: stream.started_at ?? null,
+                });
+                if (!out || !out.changes) return out;
+                if (!await allowed()) throw staleMemory;
+                if (typeof db.lockCurrentPublishedBroadcast === 'function') {
+                    const locked = await db.lockCurrentPublishedBroadcast(stream.id, {
+                        broadcastId: stream.broadcast_id ?? null, startedAt: stream.started_at ?? null, fallback: stream,
+                    });
+                    if (!locked) throw staleMemory;
+                }
+                return out;
+            });
+        } catch (e) {
+            if (e === staleMemory) { denyFrame(); return false; }
+            throw e;
+        }
+        if (!stored?.changes || !await allowed()) return denyFrame();
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
             titleSources.frame(db.getDb(), { streamId: stream.id, rowId: stored.lastInsertRowid,
