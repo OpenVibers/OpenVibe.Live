@@ -1,164 +1,286 @@
 'use strict';
-/**
- * Live#1638 review round 2: the L2 targets measured in real Chrome, not as CSS strings —
- *  - at 390 px with the DVR LIVE button showing, the viewer-count button keeps a >=44 px box
- *    and the fullscreen button stays inside the player bar (time/uptime give way first);
- *  - every button in the real chat tools rows (channel sidebar, offline/pop-out rows and the
- *    classic Broadcast chat row) measures >=44x44 at 390 and 1280, in both themes;
- *  - the search page's short "All" filter pill measures >=44x44.
- * Markup is lifted from the real fragments (channel.html player bar + chat rows,
- * broadcast.html chat row, search.html filter pills); the stylesheets are the real files.
- *
- *   node test/live-polish-targets-chrome.test.js
- */
-const assert = require('assert');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const http = require('http');
+// Exercise Live's real route renderer, full documents, CSS, and client handlers. Only the
+// account/channel/recording transport is synthetic; no camera, player server or provider is needed.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const express = require('express');
 const h = require('openvibe-shared/browser-harness');
+const shared = require('openvibe-shared/files');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
+const { afterPaint, gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('live-polish-targets-chrome: skipped (no Chrome)');
     process.exit(0);
 }
-const root = path.join(__dirname, '..');
-const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
-// The player bar, exactly as shipped (same slice player-controls-fit.test.js uses).
-const channelFrag = read('public/fragments/channel.html');
-const barHtml = channelFrag.slice(channelFrag.indexOf('<div class="video-controls">'), channelFrag.indexOf('<!-- Stream stats overlay'));
-
-// Every <div class="chat-tools-row"> block (indent-matched close) from channel + broadcast.
-function extractRows(html, cls) {
-    const out = [];
-    let from = 0;
-    for (;;) {
-        const i = html.indexOf(`<div class="${cls}"`, from);
-        if (i < 0) break;
-        const lineStart = html.lastIndexOf('\n', i) + 1;
-        const indent = html.slice(lineStart, i).match(/^\s*/)[0];
-        const close = `\n${indent}</div>`;
-        const end = html.indexOf(close, i);
-        assert.ok(end > i, `row block closes (${cls})`);
-        out.push(html.slice(i, end + close.length));
-        from = end + close.length;
+const assets = require('../server/web/assets');
+const { shellHtml } = require('../server/seo/pages');
+const publicDir = assets.PUBLIC_DIR;
+assets.setSharedDir(path.dirname(shared.path('theme-loader.js')));
+const app = express();
+const viewer = { id: 91, username: 'polish_viewer', display_name: 'Local Viewer', role: 'user' };
+const channel = (username) => ({ id: 71, user_id: 71, username, display_name: username === 'polish_live' ? 'Polish Live' : 'Polish Offline' });
+const stream = { id: 404, user_id: 71, username: 'polish_live', title: 'Test broadcast', is_live: 1, protocol: 'rtmp',
+    viewer_count: 17, ai_viewer_count: 3, started_at: new Date(Date.now() - 900000).toISOString() };
+const robot = { robot_id: 'polish-fixture', controls_mode: 'overlay', url: 'https://openvibe.bot/@polish_live/embed' };
+// Small, silent synthetic WebM (a plain gray picture, 64x36); the DVR plays it from this loopback origin.
+const recording = Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAJiEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEjTbuMU6uEHFO7a1OsggJM7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuNy4xMDNXQYxMYXZmNjEuNy4xMDNEiYhAp3AAAAAAABZUrmvIrgEAAAAAAAA/14EBc8WIZFnrHzfkp8ycgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QdzWUA4JCwgUC6gSSagQJVsIRVuYEBElTDZ/tzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYxLjcuMTAzc3PWY8CLY8WIZFnrHzfkp8xnyKFFo4dFTkNPREVSRIeUTGF2YzYxLjE5LjEwMSBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAzLjAwMDAwMDAwMAAfQ7Z1QKPngQCjpoEAAICwAgCdASpAACQAAEcIhYWIhYSIAgIABo5iE2eZjy8A/mgAo5aBAfQA0QEABRCsABgAGFgv9AAIjAAAo5aBA+gA0QEABRCsABgAGFgv9AAIjAAAo5aBBdwA0QEABRCsABgAGFgv9AAIjAAAo5aBB9AA0QEABRCsABgAGFgv9AAIjAAAo5aBCcQA0QEABRCsABgAGFgv9AAIjAAAHFO7a5G7j7OBALeK94EB8YIBo/CBAw==', 'base64');
+app.get('/fixture/recording.webm', (_req, res) => res.type('video/webm').send(recording));
+app.use('/api', (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).json({ error: 'fixture is read-only' });
+    if (req.path === '/auth/me') return res.json({ user: viewer });
+    if (req.path === '/streams/managed') return res.json({ managed_streams: [] });
+    const m = /^\/streams\/channel\/(polish_live|polish_offline)(\/live)?$/.exec(req.path);
+    if (m) {
+        const live = m[1] === 'polish_live';
+        return res.json({ channel: channel(m[1]), streams: live ? [stream] : [],
+            managed_streams: [], ...(live && !m[2] ? { bot_embed: robot } : {}) });
     }
-    return out;
-}
-const rows = [
-    ...extractRows(channelFrag, 'chat-tools-row'),
-    ...extractRows(read('public/fragments/broadcast.html'), 'chat-tools-row'),
-    ...extractRows(channelFrag, 'pc-tools-row'),
-    ...extractRows(read('public/popout-chat.html'), 'chat-tools-row'),
-];
-assert.ok(rows.length >= 3, `chat rows extracted (got ${rows.length})`);
-const searchFrag = read('public/fragments/search.html');
-const lsTypes = extractRows(searchFrag, 'ls-types');
-assert.ok(lsTypes.length === 1, 'search filter row extracted');
-
-const page = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Polish targets</title>'
-    + '<link rel="stylesheet" href="/css/style.css">'
-    + '<link rel="stylesheet" href="/css/features/channel.css">'
-    + '<link rel="stylesheet" href="/css/features/search.css">'
-    // The real channel page context: full-bleed video column, body margin 0, and the
-    // server-drawn eye glyph is 12px inside the viewer badge (the <i> here is empty).
-    + '<style>body{margin:0}#barwrap{width:100%}.viewer-badge i{display:inline-block;width:12px}</style></head><body>'
-    + `<div id="page-channel"><div id="barwrap">${barHtml}</div></div>`
-    + rows.map((r, i) => `<div data-row="${i}"><div class="chat-input-area">${r}</div></div>`).join('')
-    + '<div class="chat-input-area" id="empty-row-wrap"><div class="chat-tools-row"></div></div>'
-    + `<div class="ls-wrap">${lsTypes[0]}</div>`
-    + '</body></html>';
-const files = {
-    '/css/style.css': 'public/css/style.css',
-    '/css/features/channel.css': 'public/css/features/channel.css',
-    '/css/features/search.css': 'public/css/features/search.css',
-};
-const server = http.createServer((req, res) => {
-    const u = req.url.split('?')[0];
-    if (u === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(page); }
-    if (u === '/favicon.ico') { res.writeHead(204); return res.end(); }
-    if (files[u]) {
-        res.writeHead(200, { 'content-type': 'text/css', 'cache-control': 'no-store' });
-        return fs.createReadStream(path.join(root, files[u])).pipe(res);
-    }
-    res.writeHead(404); res.end();
+    if (req.path === '/streams/404') return res.json({ stream, username: stream.username, user_id: stream.user_id });
+    if (req.path.startsWith('/search')) return res.json({ results: [] });
+    return res.status(404).json({ error: 'no fixture for this request' });
 });
-
-const MEASURE = `(() => {
-    const box = (el) => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10, left: r.left, right: r.right }; };
-    const bar = document.querySelector('.video-controls');
-    const badge = bar && bar.querySelector('.viewer-badge');
-    const fsBtn = document.getElementById('btn-fullscreen');
-    const rows = [...document.querySelectorAll('[data-row] .chat-tools-row')].map((row) =>
-        [...row.querySelectorAll(':scope > button')].filter((b) => b.getClientRects().length)
-            .map((b) => ({ cls: b.className, title: b.title || '', ...box(b) })));
-    const pills = [...document.querySelectorAll('.ls-type')].filter((b) => b.getClientRects().length)
-        .map((b) => ({ text: b.textContent.trim(), ...box(b) }));
-    return {
-        bar: bar ? box(bar) : null,
-        badge: badge ? box(badge) : null,
-        badgeVisible: !!(badge && badge.getClientRects().length),
-        fullscreen: fsBtn ? box(fsBtn) : null,
-        rows, pills,
-        emptyRowH: (() => { const el = document.querySelector('#empty-row-wrap .chat-tools-row'); return el ? el.getBoundingClientRect().height : 0; })(),
-        fullRowH: (() => { const el = document.querySelector('[data-row] .chat-tools-row'); return el ? el.getBoundingClientRect().height : 0; })(),
-    };
-})()`;
-
-(async () => {
-    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-    const base = `http://127.0.0.1:${server.address().port}`;
-    const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-polish-targets-')) });
-    try {
-        for (const width of [390, 1280]) {
-            for (const theme of ['dark', 'light']) {
-                const p = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
-                await p.goto(`${base}/`, { maxMs: 8000 });
-                await p.evaluate(theme === 'light'
-                    ? `document.documentElement.dataset.themeMode = 'light'`
-                    : `document.documentElement.removeAttribute('data-theme-mode')`);
-                // The review scenario: rewound, so the DVR LIVE button shows in the bar.
-                await p.evaluate(`(() => { const d = document.getElementById('dvr-live-btn'); if (d) d.style.display = ''; })()`);
-                const m = await p.evaluate(MEASURE);
-                const at = `@${width} ${theme}`;
-                if (m.badgeVisible) {
-                    assert.ok(m.badge.w >= 44 && m.badge.h >= 44, `${at}: viewer button is >=44x44 (got ${m.badge.w}x${m.badge.h})`);
-                }
-                assert.ok(m.fullscreen && m.bar && m.fullscreen.right <= m.bar.right + 1 && m.fullscreen.left >= m.bar.left - 1,
-                    `${at}: fullscreen stays inside the player bar (fs ${JSON.stringify(m.fullscreen)} bar ${JSON.stringify(m.bar)})`);
-                for (const [i, row] of m.rows.entries()) {
-                    for (const b of row) {
-                        assert.ok(b.w >= 44 && b.h >= 44, `${at}: chat row ${i} button "${b.title || b.cls}" is >=44x44 (got ${b.w}x${b.h})`);
-                    }
-                }
-                if (width === 390) {
-                    assert.ok(Math.abs(m.fullRowH - m.emptyRowH) <= 0.5, `${at}: tools row keeps its reserved height with controls (empty ${m.emptyRowH}, full ${m.fullRowH})`);
-                    assert.ok(m.emptyRowH >= 48, `${at}: reserved tools row is 48px incl padding (got ${m.emptyRowH})`);
-                    // Rewound with the bot toggle on the video: every control reachable together.
-                    for (const [viewers, ai] of [['1', 0], ['17', 3]]) {
-                        await p.evaluate(`(() => {
-                            const d = document.getElementById('dvr-live-btn'); if (d) d.style.display = '';
-                            const bot = document.getElementById('ch-bot-mode-inline'); if (bot) bot.hidden = false;
-                            const t = document.getElementById('dvr-time-display'); if (t) { t.hidden = false; t.style.display = ''; t.textContent = '-12:34'; }
-                            const v = document.getElementById('vc-viewers'); if (v) v.textContent = '${viewers}';
-                            const a = document.getElementById('vc-ai'); if (a) { a.hidden = ${ai} === 0; a.textContent = ${ai} > 0 ? '· ${ai} AI' : ''; }
-                        })()`);
-                        const b = await p.evaluate(MEASURE);
-                        const over = b.fullscreen.right - b.bar.right;
-                        assert.ok(over <= 1, `${at}: rewound DVR + bot, ${viewers} viewers${ai ? ` + ${ai} AI` : ''}: fullscreen inside the bar (overflow ${Math.round(over * 10) / 10}px, badge ${b.badgeVisible ? `${b.badge.w}x${b.badge.h}` : 'hidden'})`);
-                    }
-                    await p.evaluate(`(() => { const d = document.getElementById('dvr-live-btn'); if (d) d.style.display = 'none'; })()`);
-                }
-                const all = m.pills.find((x) => x.text === 'All');
-                assert.ok(all && all.w >= 44 && all.h >= 44, `${at}: search All pill is >=44x44 (got ${all && `${all.w}x${all.h}`})`);
-                await p.close();
-                console.log(`live-polish-targets-chrome ${at}: badge ${m.badgeVisible ? `${m.badge.w}x${m.badge.h}` : 'hidden'}, rows ${m.rows.map((r) => r.length).join('+')} buttons, All ${all.w}x${all.h}`);
-            }
-        }
-        console.log('live-polish-targets-chrome: rendered targets >=44px at 390/1280 in both themes; fullscreen stays on the bar');
-    } finally {
-        await browser.close().catch(() => {});
-        server.close();
+app.use('/shared', (req, res, next) => {
+    const file = path.basename(req.path);
+    if (file !== req.path.slice(1) || !shared.isBrowserFile(file)) return next();
+    return res.sendFile(shared.path(file));
+});
+for (const url of Object.keys(require('../server/web/critical-css').SUBSETS)) app.get(url, assets.serveCoreCss);
+for (const prefix of ['/js', '/css', '/fragments']) {
+    app.use(prefix, assets.versionedStatic(prefix), express.static(path.join(publicDir, prefix.slice(1))));
+}
+app.get(['/popout/:user', '/popout/:user/:id'], (_req, res) => res.type('html').send(assets.document('popout-chat.html').html));
+app.get(['/@polish_live', '/@polish_offline', '/broadcast', '/search'], (req, res, next) => {
+    shellHtml(req.path, 200).then((html) => res.type('html').send(html), next);
+});
+app.use(express.static(publicDir, { index: false }));
+const wait = (fn, opts = {}) => h.eventually(fn, { timeout: 8000, every: 60, ...opts });
+const evalPage = (p, fn, ...args) => p.evaluate('(' + fn.toString() + ')(...'+ JSON.stringify(args) + ')');
+const visible = (p, selector) => evalPage(p, (sel) => {
+    const e = document.querySelector(sel);
+    return !!(e && e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
+}, selector);
+function shape(selector) {
+    const e = document.querySelector(selector);
+    if (!e) return { missing: true };
+    const r = e.getBoundingClientRect();
+    const p = [[0.5,0.5], [0.2,0.5], [0.8,0.5], [0.5,0.2], [0.5,0.8]];
+    const hit = p.map(([fx,fy]) => {
+        const x = r.left + r.width*fx, y = r.top + r.height*fy, reached = document.elementFromPoint(x,y);
+        return reached === e || e.contains(reached) ? null : (reached && (reached.id || String(reached.className) || reached.tagName)) || 'outside';
+    });
+    return { w:r.width, h:r.height, left:r.left, right:r.right, top:r.top, bottom:r.bottom,
+        viewport:innerWidth, height:innerHeight, x:r.left+r.width/2, y:r.top+r.height/2,
+        hidden: getComputedStyle(e).visibility !== 'visible' || !e.getClientRects().length,
+        verdict: hit.every(x=>x===null), hit };
+}
+async function target(p, selector, label, { min = 44, scroll = true } = {}) {
+    let measured;
+    await wait(async () => {
+        if (scroll) await evalPage(p, (sel) => document.querySelector(sel)?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }), selector);
+        await p.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+        measured = await evalPage(p, shape, selector);
+        const m = measured;
+        assert.ok(!m.missing && !m.hidden && m.w >= min - .25 && m.h >= min - .25, label + ' target: ' + JSON.stringify(m));
+        assert.ok(m.left >= -.5 && m.right <= m.viewport + .5 && m.top >= -.5 && m.bottom <= m.height + .5 && m.verdict,
+            label + ' must be reachable in the viewport: ' + JSON.stringify(m));
+    }, { timeout: 2300 });
+    return measured;
+}
+async function press(p, m, width) {
+    if (width < 700) {
+        await p.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: m.x, y: m.y }] });
+        await p.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    } else {
+        await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', x: m.x, y: m.y, clickCount: 1 });
+        await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', x: m.x, y: m.y, clickCount: 1 });
     }
-})().catch((err) => { console.error(err); process.exit(1); });
+}
+function currentTheme(id) { return BUILTIN_THEMES.find(t => t.id === id).variables['--bg-primary']; }
+async function theme(p, id, label) {
+    await wait(async () => assert.equal(await p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bg-primary').trim()"), currentTheme(id), label + ' computed theme'));
+}
+async function tools(p, row, minButtons, label, reserve = false) {
+    await wait(async () => assert.ok(await visible(p, row), label + ' active tools row'));
+    const buttons = await evalPage(p, (sel) => [...document.querySelector(sel).children].map((e,i) => ({
+        i, hit: e.tagName === 'BUTTON' && e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible',
+    })).filter(e => e.hit).map(e => e.i+1), row);
+    assert.ok(buttons.length >= minButtons, label + ' actual tools: ' + buttons.length);
+    for (const i of buttons) await target(p, row + ' > :nth-child(' + i + ')', label + ' tool ' + i);
+    if (reserve) {
+        const a = await evalPage(p, (sel) => {
+            const e = document.querySelector(sel), children = [...e.children];
+            const withTools = e.getBoundingClientRect().height;
+            e.replaceChildren();
+            const empty = e.getBoundingClientRect().height;
+            e.replaceChildren(...children);
+            return { withTools, empty };
+        }, row);
+        assert.ok(a.empty >= 48 && Math.abs(a.empty - a.withTools) <= .5, label + ' reserved tools height: ' + JSON.stringify(a));
+    }
+}
+const go = (p, base, route) => gotoReady(p, base + route);
+
+async function live(p, base, width, id) {
+    const at = '/@polish_live ' + width + ' ' + id;
+    await go(p, base, '/@polish_live');
+    await theme(p, id, at);
+    await wait(async () => {
+        assert.ok(await visible(p,'#ch-live-area .video-controls'), at + ' live player mounted');
+        assert.ok(await visible(p,'#ch-bot-mode-btn'), at + ' live payload mounted the real robot switch');
+        assert.equal(await p.evaluate("typeof switchToDVR"), 'function');
+    });
+    for (const [count,ai] of [[1,0],[17,3]]) {
+        await evalPage(p, (n, a) => {
+            // Model the local recorder response, then enter rewind through the production controller.
+            Object.assign(dvrState, { active:true, seekable:true, duration:200, vodId:12, vodFile:'/fixture/recording.webm',
+                isLive:true, streamStartTime:Date.now()-900000 });
+            showDVRControls();
+            switchToDVR(1);
+            updateDVRUI();
+            document.getElementById('vc-viewers').textContent = String(n);
+            const badge = document.getElementById('vc-ai');
+            badge.hidden = !a; badge.textContent = a ? ' · ' + a + ' AI' : '';
+            document.getElementById('video-container').dispatchEvent(new MouseEvent('mousemove',{ bubbles:true }));
+        }, count, ai);
+        await wait(async () => assert.ok(await p.evaluate("document.getElementById('video-element').readyState >= 2"), at + ' local DVR frame available'));
+        // A fixture has no network decoder callback; advance the real player from its startup screen on the real frame.
+        await p.evaluate("_hidePlayerPlaceholder('video')");
+        await p.evaluate("document.querySelector('#video-container').scrollIntoView({block:'center', inline:'nearest', behavior:'instant'})");
+        await afterPaint(p);
+        await wait(async () => {
+            const picture = await evalPage(p, () => {
+                const container = document.querySelector('#video-container'), r = container.getBoundingClientRect();
+                for (const fy of [.25, .5, .75]) for (const fx of [.5, .25, .75]) {
+                    const x = Math.max(1, Math.min(innerWidth - 1, r.left + r.width*fx));
+                    const y = Math.max(1, Math.min(innerHeight - 1, r.top + r.height*fy));
+                    if (container.contains(document.elementFromPoint(x,y))) return { x, y };
+                }
+                return null;
+            });
+            assert.ok(picture, at + ' viewport shows the actual player');
+            await p.send('Input.dispatchMouseEvent', { type:'mouseMoved', ...picture });
+            const painted = await evalPage(p, () => {
+                const container = document.querySelector('#video-container');
+                return { opacity:Number(getComputedStyle(container.querySelector('.video-overlay')).opacity), hovered:container.matches(':hover'),
+                    state:container.className, hit:document.elementFromPoint(innerWidth/2,innerHeight/2)?.id };
+            });
+            assert.ok(painted.opacity > .5, at + ' player controls painted for ' + count + ' viewers: ' + JSON.stringify(painted));
+        });
+        assert.equal(await p.evaluate('dvrState.isLive'), false, at + ' is rewound');
+        await target(p, '#dvr-live-btn', at + ' Jump to live');
+        await target(p, '#viewer-count-badge', at + ' viewer count ' + count);
+        await target(p, '#ch-bot-mode-btn', at + ' robot switch', { min: 40 });
+        const fs = await target(p, '#btn-fullscreen', at + ' fullscreen beside DVR and robot', { min: width < 700 ? 44 : 40 });
+        const enclosing = await p.evaluate("(() => { const x=document.querySelector('#btn-fullscreen').getBoundingClientRect(), y=document.querySelector('.video-controls').getBoundingClientRect(); return x.left>=y.left-.5 && x.right<=y.right+.5 && x.top>=y.top-.5 && x.bottom<=y.bottom+.5; })()");
+        assert.ok(enclosing, at + ' fullscreen must remain within the player’s own toolbar');
+        if (count === 17) {
+            await press(p, fs, width);
+            await wait(async () => assert.ok(await p.evaluate("!!document.fullscreenElement || !!document.querySelector('.video-container.is-viewport-fullscreen')"), at + ' fullscreen control can be pressed'));
+            await p.evaluate("document.fullscreenElement ? document.exitFullscreen() : document.getElementById('btn-fullscreen').click()");
+        }
+    }
+    // Rewound chat is read-only; return to the live composer through the mounted control.
+    await press(p, await target(p, '#dvr-live-btn', at + ' return to live chat'), width);
+    await wait(async () => assert.equal(await p.evaluate('dvrState.isLive'), true, at + ' back at live'));
+    if (width < 700 && await visible(p, '#mobile-chat-toggle')) {
+        const opener = await target(p, '#mobile-chat-toggle', at + ' chat opener', { min: 36 });
+        await press(p, opener, width);
+    }
+    await tools(p, '#chat-sidebar .chat-tools-row', 4, at + ' live chat', true);
+}
+async function offline(p, base, width, id) {
+    const at = '/@polish_offline ' + width + ' ' + id;
+    await go(p, base, '/@polish_offline');
+    await theme(p, id, at);
+    await wait(async () => assert.ok(await visible(p, '#ch-offline-area'), at + ' offline state'));
+    if (width < 700 && await visible(p, '#mobile-chat-toggle')) {
+        const opener = await target(p, '#mobile-chat-toggle', at + ' chat opener', { min: 36 });
+        await press(p, opener, width);
+    }
+    await tools(p, '#offline-global-chat .chat-tools-row', 4, at + ' offline chat', true);
+}
+async function broadcast(p, base, width, id) {
+    const at = '/broadcast ' + width + ' ' + id;
+    await go(p, base, '/broadcast');
+    await theme(p, id, at);
+    await wait(async () => assert.equal(await p.evaluate("typeof showBrowserBroadcast"), 'function', at + ' classic studio loaded'));
+    // Restore the classic live browser panel through its own UI controller without acquiring media.
+    await p.evaluate('showBrowserBroadcast()');
+    if (width < 700) {
+        await p.evaluate('toggleBroadcastMobileChat()');
+        await afterPaint(p, ['#bc-chat-sidebar']);
+    }
+    await tools(p, '#bc-chat-sidebar .chat-tools-row', 3, at + ' classic chat', true);
+}
+async function search(p, base, width, id) {
+    const at = '/search ' + width + ' ' + id;
+    await go(p, base, '/search');
+    await theme(p, id, at);
+    await wait(async () => assert.ok(await visible(p, '#page-search .ls-type'), at + ' mounted search filters'));
+    const selector = '#page-search .ls-type[data-ls-type]';
+    for (const type of ['', 'channel', 'vod', 'clip']) {
+        const m = await target(p, selector + '[data-ls-type="' + type + '"]', at + ' ' + (type || 'All'));
+        await press(p, m, width);
+        await wait(async () => assert.equal(await p.evaluate("document.querySelector("+JSON.stringify(selector + '[aria-pressed="true"]')+")?.dataset.lsType"), type, at + ' selected pill'));
+    }
+}
+async function popout(p, browser, base, width, id) {
+    const at = '/popout/polish_live ' + width + ' ' + id;
+    // A real same-origin opener supplies the site's theme through the production standalone page's own inheritTheme().
+    const { targetInfo: owner } = await p.send('Target.getTargetInfo');
+    if (width >= 700) {
+        await press(p, await target(p, '#chat-sidebar button[title="Pop Out Chat"]', at + ' opener', { min: 30 }), width);
+    } else {
+        // Live deliberately hides the popout opener on narrow channel layouts. Exercise the
+        // same standalone URL directly at that width, retaining its real themed opener.
+        await p.evaluate("window.open("+JSON.stringify(base + '/popout/polish_live/404')+", 'polish-chat', 'popup=yes'); true");
+    }
+    let opened;
+    await wait(async () => {
+        const { targetInfos } = await browser.send('Target.getTargets');
+        opened = targetInfos.find(t => t.openerId === owner.targetId && t.url.includes('/popout/polish_live'));
+        assert.ok(opened, at + ' real chat popout');
+    });
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId: opened.targetId, flatten: true });
+    const send = (m, params = {}) => browser.send(m, params, sessionId);
+    const pp = {
+        send, evaluate: async (expression) => {
+            const e = await send('Runtime.evaluate', { expression, returnByValue:true, awaitPromise:true });
+            if (e.exceptionDetails) throw Error(e.exceptionDetails.exception?.description || e.exceptionDetails.text);
+            return e.result?.value;
+        },
+    };
+    try {
+        await send('Emulation.setDeviceMetricsOverride', { width, height:844, deviceScaleFactor:1, mobile:width<700 });
+        if (width < 700) await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+        await theme(pp, id, at);
+        await tools(pp, '.pc-chat-col .chat-tools-row', 4, at + ' real standalone chat', true);
+    } finally { await browser.send('Target.closeTarget', { targetId: opened.targetId }); }
+}
+(async () => {
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+    const base = 'http://127.0.0.1:' + server.address().port;
+    const browser = await h.launch({ args: [...localChromeArgs, '--disable-popup-blocking'] });
+    try {
+        for (const width of [390,1280]) for (const id of ['paper','vibe']) {
+            const ctx = await browser.newContext(), p = await h.openPage(browser, ctx, { width, height:844 });
+            try {
+                // Keep deterministic, genuine Shared Paper & Vibe; no credentials or location/network grants.
+                await p.send('Network.setCookie', { url:base, name:'ov_theme_id', value:id });
+                await p.send('Page.addScriptToEvaluateOnNewDocument', { source: [
+                    "localStorage.setItem('ov_display', JSON.stringify({seasonal:'off',scheme:'manual',motion:'off'}));",
+                    "localStorage.setItem('token','local-polish-fixture');",
+                ].join('') });
+                await live(p, base, width, id);
+                await popout(p, browser, base, width, id);
+                await offline(p, base, width, id);
+                await broadcast(p, base, width, id);
+                await search(p, base, width, id);
+                console.log('live-polish-targets-chrome ' + width + ' ' + id + ': live/DVR, popout, offline, Broadcast and Search passed');
+            } finally { await p.close(); await ctx.dispose(); }
+        }
+    } finally { await browser.close().catch(() => {}); server.close(); }
+})().catch((e) => { console.error(e); process.exit(1); });
