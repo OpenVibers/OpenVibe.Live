@@ -4859,6 +4859,7 @@ function _buildClipTitleModal(overlay, clipId) {
 // Falls back to the plain title prompt if the clip can't be loaded for preview, or was uploaded
 // from the browser already cut (no source recording to trim from).
 async function openClipTrimEditor(clipId, opts = {}) {
+    if (window.ovClipDeleting && window.ovClipDeleting(clipId)) return;   // its delete is on its way
     const opener = document.activeElement;
     let clip;
     try {
@@ -4926,7 +4927,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, opts = {}) {
         <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
                maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
         <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
-            ${opts.canDelete ? `<button id="clip-trim-delete" class="btn" style="margin-right:auto;min-height:44px;color:var(--danger-text,#b91c1c)" aria-label="Delete this clip"><i class="fa-solid fa-trash"></i> Delete</button>` : ''}
+            ${opts.canDelete ? `<button id="clip-trim-delete" class="btn" style="margin-right:auto;min-height:44px;background:transparent;border:1px solid currentColor;color:var(--danger-text, var(--danger, #ef4444))" aria-label="Delete this clip"><i class="fa-solid fa-trash"></i> Delete</button>` : ''}
             <button id="clip-trim-skip" class="btn" style="opacity:0.7">Skip</button>
             <button id="clip-trim-save" class="btn btn-primary"><i class="fa-solid fa-check"></i> Save Clip</button>
         </div>
@@ -5022,7 +5023,8 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, opts = {}) {
         if (saveBtn.disabled) return;
         deleted = true;
         close();
-        _clipDeleteSoon(clipId, { focusBack: opts.opener });
+        if (opts.opener && opts.opener.isConnected) opts.opener.focus({ preventScroll: true });
+        _clipDeleteSoon(clipId);
     };
     titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
