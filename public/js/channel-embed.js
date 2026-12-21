@@ -77,11 +77,16 @@
         playerRejected = initPlayer(stream) === false;
         state.playing = !playerRejected;
     };
+    // Polls can overlap (a slow answer, a woken tab): only an answer newer than the one shown is applied.
+    let asked = 0, shown = 0;
     const load = async () => {
+        const n = ++asked;
         try {
             const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
+            if (n < shown) return;
+            shown = n;
             const stream = (data.liveStreams || data.streams || []).find((s) => s.is_live) || data.liveStream;
             const channel = data.channel || data;
             state.username = channel.username || user; state.title = stream?.title || '';
@@ -103,6 +108,8 @@
             }
             paint();
         } catch {
+            if (n < shown) return;
+            shown = n;
             if (currentStreamId !== null) { destroyPlayer(); currentStreamId = null; state.playing = false; }
             document.getElementById('offline').textContent = `${user} is offline`; document.getElementById('offline').style.display = 'block'; state.live = false; paint();
         }
