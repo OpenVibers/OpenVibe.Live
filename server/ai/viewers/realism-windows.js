@@ -45,12 +45,8 @@
  *
  * Read-only: builds windows from chat rows and lazily reads fresh channel messages directly from Chat's typed
  * client (no chat-reads cache, so deletions, expiry, filtering and outages never serve stale data). The default
- * reader resolves the channel's current public live stream and AI-derivation consent, reads the human cohort
- * through Chat's consent-scoped viewer-style read (current per-author opt-out, live stream, 60s window; fails
- * closed when unavailable/disabled),
- * and takes only verified bot-producer rows from the stream-scoped ordinary history, so opted-out human text never
- * reaches the window builder or judge and ordinary history is unchanged. No DB writes, no UI, no outbound fetch
- * beyond the injected/default Chat reads. Judging and admin wiring wait on Live#1620 and the engine/admin PRs.
+ * reader requires a current public live stream, AI-derivation permission and a combined Chat snapshot
+ * from a trusted port; existing split endpoints are not used for a live handoff.
  */
 
 const CHAT_READ_LIMIT = 500;
@@ -681,117 +677,55 @@ function positiveId(value) {
     return null;
 }
 
-async function resolveStreamId(channelUserId, opts) {
-    if (opts.streamId !== undefined || opts.stream_id !== undefined) {
-        return positiveId(opts.streamId !== undefined ? opts.streamId : opts.stream_id);
-    }
-    if (typeof opts.resolveStreamId === 'function') {
-        try { return positiveId(await opts.resolveStreamId(channelUserId)); } catch { return null; }
-    }
-    try {
-        const db = require('../../db/database');
-        if (typeof db.getCurrentPublishedStyleBroadcast !== 'function' || typeof db.isAiDerivationEnabledStrict !== 'function') return null;
-        // Consent must be confirmed before and after the broadcast lookup: a missing/errored lookup is denial.
-        if (await db.isAiDerivationEnabledStrict(channelUserId) !== true) return null;
-        const stream = await db.getCurrentPublishedStyleBroadcast(channelUserId);
-        if (!stream || typeof stream !== 'object') return null;
-        if (stream.user_id != null && Number(stream.user_id) !== channelUserId) return null;
-        if (stream.is_live != null && !(stream.is_live === true || Number(stream.is_live) === 1)) return null;
-        if (stream.ended_at != null && String(stream.ended_at).trim() !== '') return null;
-        const visibility = token(stream.visibility || stream.privacy || stream.audience);
-        if (visibility && visibility !== 'public') return null;
-        if (await db.isAiDerivationEnabledStrict(channelUserId) !== true) return null;
-        return positiveId(stream.id);
-    } catch {
-        return null;
-    }
-}
-
 /**
- * Read a channel's newest chat rows freshly and turn them into blind realism windows.
- * The default path resolves the channel's current live stream, reads the human cohort through Chat's
- * consent-scoped viewer-style read (`readViewerStyleMessages({ stream_id, channel_user_id, limit })`; current
- * per-author opt-out, live stream and 60s window are enforced by Chat), then takes ONLY verified bot-producer
- * rows from the stream-scoped ordinary history. Opted-out human text never reaches the builder or judge, and a
- * missing/failed/disabled scoped read fails closed ([]). An injected `readMessages(channelUserId, { limit })`
- * alone keeps the direct full-row test/offline reader. Chat answers newest-first; rows are reversed here.
+ * Offline tests may inject complete rows. A live handoff instead needs both cohorts from one
+ * authoritative Chat snapshot: independently fetched scoped humans and ordinary bot history
+ * cannot prove they were eligible together. There is intentionally no production fallback to
+ * either existing Chat endpoint while the combined contract is unavailable.
  */
 async function readRealismWindows(channelUserId, options = {}) {
-    const numericId = typeof channelUserId === 'number'
-        ? channelUserId
-        : typeof channelUserId === 'string' && channelUserId.trim() !== '' ? Number(channelUserId) : NaN;
-    if (!Number.isFinite(numericId) || !Number.isInteger(numericId) || numericId <= 0) return [];
+    const numericId = positiveId(channelUserId);
+    if (!numericId) return [];
 
     try {
         const bounds = normalizeOptions(options);
         const opts = bounds.opts;
         const limit = Math.min(bounds.maxRows, CHAT_READ_LIMIT);
-        const injectedFullReader = typeof opts.readMessages === 'function' ? opts.readMessages : null;
-        if (opts.readMessages !== undefined && opts.readMessages !== null && !injectedFullReader) return [];
-        const hasScopedInjection = Object.prototype.hasOwnProperty.call(opts, 'readViewerStyleMessages');
-        if (injectedFullReader && !hasScopedInjection) {
-            const rows = await injectedFullReader(channelUserId, { limit });
-            if (!Array.isArray(rows)) return [];
-            return buildRealismWindows(rows, { ...opts, maxRows: bounds.maxRows });
+        const combined = opts.readEligibleCohorts;
+        if (Object.prototype.hasOwnProperty.call(opts, 'readViewerStyleMessages')) return [];
+        if (combined === undefined && typeof opts.readMessages === 'function') {
+            const rows = await opts.readMessages(channelUserId, { limit });
+            return Array.isArray(rows) ? buildRealismWindows(rows, { ...opts, maxRows: bounds.maxRows }) : [];
         }
+        if (typeof combined !== 'function') return [];
 
-        if (hasScopedInjection && typeof opts.readViewerStyleMessages !== 'function') return [];
-        const streamId = await resolveStreamId(numericId, opts);
+        // Only trusted in-process code may supply this port. Do not wire it to either of Chat's
+        // two independent reads, or allow a caller-supplied stream id to replace the DB authority.
+        const db = require('../../db/database');
+        const readCurrent = async () => {
+            const stream = await db.getCurrentPublishedStyleBroadcast(numericId);
+            return positiveId(stream?.user_id) === numericId && stream.visibility === 'public'
+                ? positiveId(stream.id) : null;
+        };
+        const streamId = await readCurrent();
         if (!streamId) return [];
+        if ((opts.streamId !== undefined || opts.stream_id !== undefined)
+            && positiveId(opts.streamId ?? opts.stream_id) !== streamId) return [];
 
-        const chatClient = require('../../chat/chat-client');
-        const readScoped = hasScopedInjection
-            ? opts.readViewerStyleMessages
-            : (typeof chatClient.readViewerStyleMessages === 'function' ? chatClient.readViewerStyleMessages : null);
-        if (typeof readScoped !== 'function') return [];
-        let preflightScoped;
-        try {
-            preflightScoped = await readScoped({ stream_id: streamId, channel_user_id: numericId, limit });
-        } catch {
-            return [];
-        }
-        if (!preflightScoped || preflightScoped.ok === false || !Array.isArray(preflightScoped.messages)) return [];
+        const out = await combined({ stream_id: streamId, channel_user_id: numericId, limit });
+        if (!out || out.ok !== true || positiveId(out.stream_id) !== streamId
+            || positiveId(out.channel_user_id) !== numericId
+            || !Array.isArray(out.humans) || !Array.isArray(out.bots)) return [];
+        if (await readCurrent() !== streamId) return [];
 
-        let genericOut = null;
-        try {
-            if (injectedFullReader) genericOut = await injectedFullReader({ stream_id: streamId, limit, types: ['chat'] });
-            else if (typeof chatClient.readMessages === 'function') genericOut = await chatClient.readMessages({ stream_id: streamId, limit, types: ['chat'] });
-        } catch {
-            genericOut = null;
-        }
-        // Reconfirm consent and the current published broadcast after the later ordinary-history read;
-        // a replacement/stop/revocation here discards both cohorts (including the preflight snapshot).
-        const currentStreamId = await resolveStreamId(numericId, opts);
-        if (currentStreamId !== streamId) return [];
-        // The final consent-scoped human snapshot is the last await: author opt-out, deletion, moderation
-        // filter, relay hide, expiry and stream replacement during the ordinary read are all reflected.
-        let scopedOut;
-        try {
-            scopedOut = await readScoped({ stream_id: streamId, channel_user_id: numericId, limit });
-        } catch {
-            return [];
-        }
-        if (!scopedOut || scopedOut.ok === false || !Array.isArray(scopedOut.messages)) return [];
-        const humanRows = scopedOut.messages.slice().reverse();   // Chat answers newest-first
         const now = resolveNow(opts.now);
-        const humanIds = new Set();
-        for (const row of humanRows) {
-            if (row && typeof row === 'object' && !Array.isArray(row) && hasNumericId(row.id)) humanIds.add(String(Number(row.id)));
-        }
-        const botRows = genericOut && genericOut.ok !== false && Array.isArray(genericOut.messages)
-            ? genericOut.messages
-                .slice()
-                .reverse()
-                .filter((row) => {
-                    if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
-                    if (hasNumericId(row.id) && humanIds.has(String(Number(row.id)))) return false;
-                    const rowStream = normalizeIdentity(row.stream_id != null ? row.stream_id : (row.streamId != null ? row.streamId : (row.broadcast_id != null ? row.broadcast_id : row.broadcastId)));
-                    if (rowStream && rowStream !== String(streamId)) return false;
-                    return classifyRow(row, now) === 'bot';
-                })
-            : [];
-
-        return buildRealismWindows([...humanRows, ...botRows], { ...opts, maxRows: bounds.maxRows });
+        const keep = (rows, side) => rows.slice(0, limit).filter(row => row && typeof row === 'object'
+            && positiveId(row.stream_id) === streamId && positiveId(row.channel_user_id) === numericId
+            && positiveId(row.id) && classifyRow(row, now) === side).reverse();
+        const humans = keep(out.humans, 'real');
+        const humanIds = new Set(humans.map(row => positiveId(row.id)));
+        const bots = keep(out.bots, 'bot').filter(row => !humanIds.has(positiveId(row.id)));
+        return buildRealismWindows([...humans, ...bots], { ...opts, now, maxRows: bounds.maxRows });
     } catch {
         return [];
     }
