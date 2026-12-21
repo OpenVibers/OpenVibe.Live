@@ -5287,6 +5287,11 @@ function _clearStreamError() {
    so reconnects come back audible by themselves; the pill stays as the hint until then. */
 let _soundHeldBack = false;
 
+// Embed choices last for this player window, not the site or account.
+function hasEmbedSoundChoice() {
+    return typeof window !== 'undefined' && typeof window.OVChannelEmbedMuted === 'boolean';
+}
+
 /** Turn on sound the browser held back. Returns whether there was any. */
 function unlockSound() {
     if (!_soundHeldBack || getSavedMuted()) return false;
@@ -5303,7 +5308,8 @@ function unlockSound() {
         // Still refused (no real activation, e.g. a synthetic event): muted again, and the hint comes back.
         video.play().catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
     }
-    if (window.OVChannelEmbedMuted === undefined) { try { localStorage.setItem(PLAYER_MUTED_KEY, '0'); } catch {} }
+    if (hasEmbedSoundChoice()) window.OVChannelEmbedMuted = false;
+    else { try { localStorage.setItem(PLAYER_MUTED_KEY, '0'); } catch {} }
     const slider = document.getElementById('volume-slider');
     if (slider) slider.value = Math.round(vol * 100);
     const volBtn = document.getElementById('btn-volume');
@@ -5316,7 +5322,8 @@ function unlockSound() {
 // decides for itself (a click on the mute button means mute).
 for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
     document.addEventListener(type, (e) => {
-        if (!_soundHeldBack) return;
+        // The embed handles its own clicks; a pointer-up unlock followed by its normal click would toggle again.
+        if (!_soundHeldBack || (type !== 'keydown' && hasEmbedSoundChoice())) return;
         if (type === 'keydown' && (e.key === 'Escape' || e.key === 'Tab' || e.metaKey || e.ctrlKey || e.altKey)) return;
         if (e.target && e.target.closest && e.target.closest('#btn-volume, #volume-slider')) return;
         unlockSound();
@@ -5348,7 +5355,7 @@ function showUnmuteOverlay(video) {
     overlay.setAttribute('aria-label', 'Turn the sound on');
     // The stream stays in view (owner, 2026-10-25): a small pill says the sound waits for a tap, anywhere on the page.
     overlay.innerHTML = '<span class="unmute-pill"><i class="fa-solid fa-volume-xmark"></i> Tap for sound</span>';
-    overlay.addEventListener('click', () => unlockSound());
+    overlay.addEventListener('click', (e) => { e.stopPropagation(); unlockSound(); });
     container.appendChild(overlay);
 }
 
@@ -5381,6 +5388,7 @@ function showMutedHint() {
     hint.addEventListener('click', (e) => {
         e.stopPropagation();
         hint.remove();
+        if (hasEmbedSoundChoice()) window.OVChannelEmbedMuted = false;
         setVolume((getSavedVolume() || 75) / 100, { muted: false });
         const video = document.getElementById('video-element');
         if (video) video.play().catch(() => {});

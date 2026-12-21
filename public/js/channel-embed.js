@@ -65,7 +65,9 @@
         }, 1500);
     });
     box.addEventListener('click', (event) => {
-        if (state.live && !event.target.closest('#gate')) setMuted(!state.muted);
+        if (!state.live || event.target.closest('#gate')) return;
+        if (typeof unlockSound === 'function' && unlockSound()) return;
+        setMuted(!state.muted);
     });
     const start = (stream) => {
         currentStreamId = stream.id;
