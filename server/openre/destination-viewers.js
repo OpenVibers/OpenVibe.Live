@@ -75,15 +75,23 @@ function placesFromDestinations(destinations, existingPlatforms = []) {
 }
 
 const sampleKey = (d, at) => JSON.stringify([d?.platform, d?.channel_ref, at]);
+// Internal projection for the site-wide analytics sampler, not part of the reader's wire shape.
+const withHistory = (result, rows) => Object.defineProperty(result, 'historyDestinations', { value: rows });
 
 function receipt(destinations, from, observedAt, rejectedFuture, excluded) {
     const now = Date.now();
-    const peakDestinations = destinations.filter((d) => {
+    // A future observation may still be displayed as an incomplete subtotal, but neither
+    // an expiry/retry nor the clock catching up makes it valid for durable history.
+    const historyDestinations = destinations.filter((d) => {
+        const at = atMs(d?.at);
+        return at == null || (at <= observedAt && !rejectedFuture.has(sampleKey(d, at)));
+    });
+    const peakDestinations = historyDestinations.filter((d) => {
         const at = atMs(d?.at);
         return viewerCount(d?.viewers) != null && from != null && at != null
-            && at >= from && at <= observedAt && now - at <= CACHE_MS && !rejectedFuture.has(sampleKey(d, at));
+            && at >= from && now - at <= CACHE_MS;
     });
-    return { destinations, peakDestinations, complete: !excluded && peakDestinations.length === destinations.length };
+    return withHistory({ destinations, peakDestinations, complete: !excluded && peakDestinations.length === destinations.length }, historyDestinations);
 }
 
 async function destinationsForSlot(managedStreamId, { streamId = null, startedAt = null, injected = null } = {}) {
@@ -102,9 +110,13 @@ async function destinationsForSlot(managedStreamId, { streamId = null, startedAt
     if (hit && hit.until > t) {
         return receipt(hit.destinations, from, hit.observedAt, hit.rejectedFuture, hit.excluded);
     }
+    const unavailable = () => {
+        const prior = hit && receipt(belongs(hit.destinations), from, hit.observedAt, hit.rejectedFuture, hit.excluded);
+        return withHistory({ destinations: prior?.destinations ?? [], peakDestinations: [], complete: false }, prior?.historyDestinations ?? []);
+    };
     try {
         const r = await client.destinationViewers(managedStreamId);
-        if (!r || !Array.isArray(r.destinations)) return { destinations: hit ? belongs(hit.destinations) : [], peakDestinations: [], complete: false };
+        if (!r || !Array.isArray(r.destinations)) return unavailable();
         const destinations = belongs(r.destinations);
         const excluded = destinations.length !== r.destinations.length;
         const observedAt = Date.now();
@@ -122,7 +134,7 @@ async function destinationsForSlot(managedStreamId, { streamId = null, startedAt
         cache.set(key, { until: t + CACHE_MS, destinations, excluded, observedAt, rejectedFuture });
         return receipt(destinations, from, observedAt, rejectedFuture, excluded);
     } catch {
-        return { destinations: hit ? belongs(hit.destinations) : [], peakDestinations: [], complete: false };
+        return unavailable();
     }
 }
 

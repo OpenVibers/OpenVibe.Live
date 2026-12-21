@@ -24,7 +24,14 @@ const peaks = [];
 db.getRestreamDestinationsForSlot = async () => destination ? [destination] : [];
 db.getRestreamDestinationById = async () => destination;
 db.getRobotStreamerIntegrationForStream = async () => robot;
-db.getStreamById = async () => stream;
+db.getStreamById = async () => ({ ...stream, is_live: 1 });
+db.getPlatformConnection = async () => null;
+// Exercise the real output lifecycle, but never open an outbound encoder/socket.
+manager._startJsmpegRestream = (s) => { s.status = 'live'; s.startedAt = Date.now(); };
+const startOutput = () => manager.startRestream(stream.id, destination, {
+    protocol: 'jsmpeg', streamKey: 'fixture-input', forceIgnoreCooldown: true,
+});
+const localOutput = { server_url: 'rtmp://127.0.0.1:9/app', stream_key: 'fixture-output' };
 db.clearRestreamDestinationCooldown = async () => {};
 db.recordDestinationPeak = async (...row) => { peaks.push(row); };
 db.getSetting = async () => 'inert-fixture';
@@ -41,6 +48,7 @@ function reset() {
     rs._rsViewerCounts.clear();
     manager.sessions.clear();
     manager._viewerCountCache.clear();
+    manager._stoppedViewerOutputs?.clear();
     manager._ytLastPoll.clear();
     manager._ytLiveVideo?.clear();
     manager.getViewerPollingConfig = async () => poll();
@@ -116,6 +124,65 @@ function robotCount(count) {
         emit(0, false, { id: 'named' });
         await check(0, true, 'time-only official update cannot erase the current explicit binding');
     });
+    for (const currentCount of [7, 0]) await attempt('Kick real Stop/Start with first verified count ' + currentCount, async () => {
+        destination = { ...common, ...localOutput, id: 28, platform: 'kick', channel_url: 'https://kick.com/fixture' };
+        const k = { streamId: stream.id, streamStartedAt: stream.started_at, destId: destination.id, channelUrl: destination.channel_url };
+        const emit = (count, live, value) => { now++; relay._noteKickViewerEvent(k, count, live, value); };
+        const first = await startOutput();
+        const old = broadcast('old', now - 50); // already running on the first local start
+        emit('18', true, old);
+        await check(18, true);
+        await manager._runRestart(first);
+        assert.equal(manager.sessions.get(first.key), first);
+        emit('19', true, { id: 'old' });
+        await check(19, true, 'automatic encoder reconnect is still the same upstream broadcast');
+
+        now += 15000;
+        manager.stopRestream(stream.id, destination.id);
+        emit(90, true, old);
+        assert.equal(Number(k.viewerCount), 19, 'a callback while the output is stopped cannot replace the mirror reading');
+        const next = await startOutput();
+        assert.notEqual(next, first);
+        const nextStart = now;
+        const before = [
+            [90, true, old], [90, true, { id: 'old' }], [90, true, { ...old, id: 'previously-unseen' }],
+            [90, true, { id: 'unbound' }], [0, false, {}], [0, false, { id: 'old' }], [0, false, old],
+        ];
+        for (const args of before) {
+            emit(...args);
+            await check(19, false, 'previous or unbound events cannot certify the replacement');
+            assert.equal(Number(k.viewerCount), 19);
+        }
+        manager.getViewerPollingConfig = async () => ({ kick: { serverFetchEnabled: true }, youtube: { serverFetchEnabled: false } });
+        const oldOfficial = provider('old', 99, old.start_time);
+        const officialWithoutBinding = { count: 0, platformLive: false };
+        const officialFuture = provider('future', 99, now + 60_000);
+        const checkOfficial = async (count, complete) => {
+            for (const reading of [oldOfficial, officialWithoutBinding, officialFuture]) {
+                manager._fetchKickViewerCount = async () => reading;
+                await manager._pollViewerCounts();
+                await check(count, complete, 'a delayed, unbound or future official sample is not replacement evidence');
+            }
+        };
+        await checkOfficial(19, false);
+
+        emit(String(currentCount), true, broadcast('current', nextStart));
+        await check(currentCount, true, 'fresh provider observation including zero is evidence');
+        for (const args of before) {
+            emit(...args);
+            await check(currentCount, true, 'previous or unbound events cannot overwrite good evidence');
+            assert.equal(Number(k.viewerCount), currentCount);
+        }
+        await checkOfficial(currentCount, true);
+        emit(0, true, { id: 'current' });
+        await check(0, true, 'a started current provider with a sparse but exact ID can reach zero');
+        emit(0, false, { id: 'current' });
+        await check(0, true, 'a sparse stop for the current bound broadcast can confirm the close');
+        emit(37, true, { id: 'current' });
+        assert.equal(k.platformLive, false, 'delayed current-broadcast event does not reopen a confirmed close');
+        emit(4, true, broadcast('third', now));
+        await check(4, true, 'a genuine subsequent upstream broadcast can bind on this same output');
+    });
     for (const order of ['old-first', 'new-first']) await attempt('Twitch saved-channel edit ' + order, async () => {
         destination = { ...common, id: 25, platform: 'twitch', channel_url: 'https://twitch.tv/fixture-before' };
         session();
@@ -173,31 +240,57 @@ function robotCount(count) {
         });
     }
 
-    await attempt('YouTube rediscovery per destination session', async () => {
-        destination = { ...common, id: 26, platform: 'youtube', channel_url: 'https://youtube.com/@fixture' };
-        session();
+    for (const arrivals of ['simultaneous', 'discover-later']) await attempt('YouTube real Stop/Start ' + arrivals, async () => {
+        destination = { ...common, ...localOutput, id: 26, platform: 'youtube', channel_url: 'https://youtube.com/@fixture' };
         manager.getViewerPollingConfig = async () => poll(true);
         manager._resolveYouTubeChannelId = async () => 'fixture-channel';
-        let current = ['earlier'];
+        let advertised = ['earlier'];
         let searches = 0;
-        manager._searchYouTubeLiveVideoIds = async () => { searches++; return current; };
-        const from = id => ({ ...provider(id, id === 'earlier' ? 22 : 4, start + (id === 'latest' ? 700 : 100)),
-            measuredCount: id === 'earlier' ? '22' : '4' });
-        manager._fetchYouTubeVideoViewers = async (_token, ids) => Array.isArray(ids) ? ids.map(from) : from(ids);
+        const oldAt = now - 50;
+        let newAt;
+        manager._searchYouTubeLiveVideoIds = async () => { searches++; return advertised; };
+        const from = (id) => id === 'latest' ? provider(id, 4, newAt) : provider(id, 22, oldAt);
+        const videoReads = [];
+        manager._fetchYouTubeVideoViewers = async (_token, ids) => {
+            videoReads.push(ids);
+            return Array.isArray(ids) ? ids.map(from) : from(ids);
+        };
+        const first = await startOutput();
         await manager._pollViewerCounts();
         await check(22, true);
+        await manager._runRestart(first);
+        now += 300_001;
         await manager._pollViewerCounts();
-        assert.equal(searches, 1, 'unchanged session does not spend additional discovery');
+        assert.equal(searches, 1, 'automatic reconnect reuses this broadcast and its bounded lookup');
+        await check(22, true);
         manager.stopRestream(stream.id, destination.id);
         now += 15_000;
-        current = ['older-candidate', 'latest'];
-        session();
+        const next = await startOutput();
+        assert.notEqual(next, first);
+        newAt = now + 50;
+        now += 100;
+        if (arrivals === 'simultaneous') advertised = ['earlier', 'latest'];
         await manager._pollViewerCounts();
-        await check(4, true, 'same Live stream with a replaced output finds its current video');
-        assert.equal(searches, 2);
+        assert.equal(searches, 2, 'new output begins discovery once');
+        if (arrivals === 'discover-later') {
+            await check(22, false, 'still-listed old video is only an incomplete display subtotal');
+            advertised = ['earlier', 'latest'];
+            now += 300_001;
+            await manager._pollViewerCounts();
+            await check(22, false, 'cooldown keeps the old subtotal without renewing evidence');
+            assert.equal(searches, 2);
+            now += 300_001;
+            await manager._pollViewerCounts();
+            assert.equal(searches, 3, 'retry may find the actual new video after the bounded cooldown');
+        }
+        await check(4, true);
         assert.equal(manager._viewerCountCache.get(destination.id).measurement.providerId, 'latest');
+        const before = searches;
+        now += 300_001;
         await manager._pollViewerCounts();
-        assert.equal(searches, 2, 'fresh output still observes its own quota backoff');
+        assert.equal(searches, before, 'pinned current video uses the cheaper lookup rather than searching again');
+        assert.equal(videoReads.at(-1), 'latest');
+        await check(4, true);
     });
     await attempt('OpenRestream future subtotal, cache and refetch do not write a peak', async () => {
         countOpenre = true;

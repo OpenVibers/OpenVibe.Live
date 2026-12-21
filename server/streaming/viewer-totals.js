@@ -45,6 +45,7 @@ async function liveCounts(ls) {
     let externalComplete = reading.complete;
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId, ls);
     if (ext && ext.complete === false) externalComplete = false;
+    let historyExternal = Number(ext?.total) || 0;
     // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
     // restream list does not already count join ext.breakdown (never the same platform twice, so no surface
     // double-counts), and every numeric count from inside this broadcast is kept as this stream's peak there.
@@ -57,7 +58,10 @@ async function liveCounts(ls) {
         if (!Array.isArray(result) && result && result.complete === false) externalComplete = false;
         if (destinations.some((d) => viewerCount(d?.viewers) == null)) externalComplete = false;
         if (destinations.length) {
-            const extra = destViewers.placesFromDestinations(destinations, (ext.breakdown || []).map((b) => b.platform));
+            const existingPlatforms = (ext.breakdown || []).map((b) => b.platform);
+            const extra = destViewers.placesFromDestinations(destinations, existingPlatforms);
+            const history = destViewers.placesFromDestinations(result?.historyDestinations ?? destinations, existingPlatforms);
+            historyExternal += history.reduce((n, p) => n + (p.count || 0), 0);
             if (extra.length) {
                 ext.breakdown = [...(ext.breakdown || []), ...extra];
                 ext.total = (Number(ext.total) || 0) + extra.reduce((n, p) => n + (p.count || 0), 0);
@@ -70,7 +74,7 @@ async function liveCounts(ls) {
     const ai = aiViewerCount(ls.id);
     // When no AI viewers are running the setting cannot change the number, so skip the read.
     const aiCounted = ai > 0 ? await aiCountedFor(ls.user_id) : true;
-    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, sockets, ai, aiCounted };
+    return { slotId, rsVc, hasBridge, hasPublish: !!hasPublish, rsActive, ext, externalComplete, historyExternal, sockets, ai, aiCounted };
 }
 
 /** One live stream's counts: display total may exclude opted-out AI; aiIncluded is included AI; sampleTotal is the analytics contract (people + external + all AI). */
@@ -79,13 +83,16 @@ async function detailForStream(ls) {
     let c;
     try { c = await liveCounts(ls); } catch { c = { rsActive: false, rsVc: 0, ext: { total: 0 }, externalComplete: false, sockets: 0, ai: 0 }; }
     const native = Math.max(Number(ls.viewer_count) || 0, Number(c.sockets) || 0);
-    const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
+    const robot = c.rsActive ? Number(c.rsVc) || 0 : 0;
+    const outside = Number(c.ext?.total) || 0;
+    const external = outside + robot;
     const ai = Math.max(0, Number(c.ai) || 0);
     const aiIncluded = c.aiCounted === false ? 0 : ai;
     const complete = c.externalComplete !== false;
     // The AI share stays in `ai` either way; only the viewer number follows the streamer's setting. The
     // five-minute analytics sample keeps its own contract: viewers = people + external + all AI, ai_viewers = all AI.
-    return { native, external, ai, aiIncluded, total: native + external + aiIncluded, sampleTotal: native + external + ai, complete };
+    return { native, external, ai, aiIncluded, total: native + external + aiIncluded,
+        sampleTotal: native + (c.historyExternal ?? outside) + robot + ai, complete };
 }
 
 /** { native, external, ai, total } for one live stream row (needs id, user_id, managed_stream_id, viewer_count). */
