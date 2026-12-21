@@ -284,6 +284,26 @@ console.warn = (...args) => warnings.push(args.join(' '));
     assert.equal(rows.get(nextId).is_live, 1);
     assert.equal(made.length, 4, 'a refused encoder never reaches Media recording');
     close(pending);
+
+    // A publisher returning within the grace after a newer same-slot Go Live reservation exists must bind the
+    // newer eligible part; the old held stream is superseded and keeps its scheduled cleanup (hold) when unused.
+    mediaStatus = async () => ({ vods: [] });
+    const { lastInsertRowid: heldOldId } = await db.createStream({ user_id: 11, protocol: 'rtmp', managed_stream_id: 93, title: 'Old held part' });
+    const firstOnSlot = publish('held-new-res', 11);
+    await ready('held-new-res', firstOnSlot);
+    assert.equal(rtmp.activeStreams.get('held-new-res').streamId, heldOldId);
+    close(firstOnSlot);
+    await until(() => rtmp.resumeGrace.held('held-new-res')?.streamId === heldOldId, 'the old stream was not held for reconnect');
+    const { lastInsertRowid: newerReservation } = await db.createStream({ user_id: 11, protocol: 'rtmp', managed_stream_id: 93, title: 'Newer Go Live reservation', awaitOpenrePublication: true });
+    const returning = publish('held-new-res', 11);
+    let returningRefused = false;
+    returning.session.reject = () => { returningRefused = true; };
+    await ready('held-new-res', returning);
+    assert.equal(returningRefused, false, 'a returning encoder after a newer reservation is not disconnected');
+    assert.equal(rtmp.activeStreams.get('held-new-res').streamId, newerReservation, 'the returning encoder binds the newer eligible reservation');
+    assert.deepEqual(reuses.at(-1), { id: newerReservation, user: 11, slot: 93, resetStart: true });
+    assert.equal(rtmp.resumeGrace.held('held-new-res')?.streamId, heldOldId, 'the superseded held stream keeps its scheduled cleanup');
+    close(returning);
     console.log('rtmp first picture: real parser, recorder readiness and rejected stale setup passed');
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(() => {
     console.warn = warn;

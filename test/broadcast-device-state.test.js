@@ -239,6 +239,30 @@ console.warn = () => {};
     await db.endStream(priorPart, 'streamer');
     await db.endStream(nextWaiting, 'streamer');
 
+    // A fresh studio on a resumed part while its OpenRestream predecessor still awaits terminal proof:
+    // the stream snapshot marks the device baseline pending (no empty-state priming); once proof arrives the
+    // same read-only chain resolves the predecessor's remembered device for the cross-resume switch.
+    const attachBroadcastDevice = require('../server/streaming/routes')._attachBroadcastDevice;
+    const pendingSlot = Number((await db.createManagedStream({ user_id: userId, channel_id: ch.id, slug: `device-pending-${uniq}`, title: 'Pending proof slot', protocol: 'rtmp', streaming_method: 'obs', stream_key: `pndg${uniq}`.padEnd(32, '0') })).lastInsertRowid);
+    await db.run("UPDATE managed_streams SET ingest_authority = 'openre', openre_stream_id = ? WHERE id = ?", [`std_pending_${uniq}`, pendingSlot]);
+    const predecessor = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: pendingSlot, title: 'OpenRe predecessor', protocol: 'rtmp' })).lastInsertRowid);
+    await db.endStream(predecessor, 'ingest_ended');
+    await raw.prepare('UPDATE streams SET broadcast_id = id WHERE id = ?').run(predecessor);
+    await db.setBroadcastDevice(`s:${predecessor}`, 'desktop');
+    const pendingSession = `ses_01J${uniq.toUpperCase().replace(/[^A-Z0-9]/g, 'X').padEnd(22, 'X').slice(0, 22)}`;
+    await raw.prepare(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, updated_at)
+        VALUES (?, ?, ?, 'detached', 2, ov_now(), ov_now())`).run(pendingSession, pendingSlot, predecessor);
+    const resumedPart = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: pendingSlot, title: 'Resumed waiting proof', protocol: 'rtmp' })).lastInsertRowid);
+    assert.strictEqual(await db.resolveStreamBroadcastId(await db.getStreamById(resumedPart), { persist: false }), null, 'the chain cannot resolve before terminal proof');
+    const pendingSnapshot = await attachBroadcastDevice(await db.getStreamById(resumedPart));
+    assert.strictEqual(pendingSnapshot.broadcast_device_pending, true, 'the studio snapshot marks the device baseline pending while proof awaits');
+    assert.strictEqual(pendingSnapshot.broadcast_device, null, 'it never primes from an empty row key while the predecessor is unproved');
+    await raw.prepare("UPDATE openre_sessions SET state = 'ended', ended_at = ov_now(), revision = 3 WHERE session_id = ?").run(pendingSession);
+    const resolvedSnapshot = await attachBroadcastDevice(await db.getStreamById(resumedPart));
+    assert.strictEqual(resolvedSnapshot.broadcast_device_pending, false, 'terminal proof clears the pending baseline');
+    assert.strictEqual(resolvedSnapshot.broadcast_device, 'desktop', 'the resolved database chain yields the predecessor remembered device');
+    await db.endStream(resumedPart, 'streamer');
+
     const routes = require('fs').readFileSync(require('path').join(__dirname, '../server/streaming/routes.js'), 'utf8');
     const database = require('fs').readFileSync(require('path').join(__dirname, '../server/db/database.js'), 'utf8');
     assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.withActiveBroadcastPart\(stream\.id, stream\.user_id/.test(routes), 'the broadcast-device route checks ownership and writes inside the lifecycle-serialized transaction');
@@ -251,6 +275,7 @@ console.warn = () => {};
         && /lockBroadcastLifecycle\(owner\.user_id\)/.test(database.slice(database.indexOf('async function noteStreamMedia'), database.indexOf('async function endStream'))), 'first native media takes the lifecycle lock before publishing or superseding a part');
     assert.ok(/const CURRENT_INGEST = CURRENT_SLOT_PART;/.test(database) && /const CURRENT_ANNOUNCE = `\$\{CURRENT_SLOT_PART\}/.test(database), 'native ingest admits an eligible waiting reservation while announcements still wait for publication');
     assert.ok(/resolveStreamBroadcastId\(stream/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
+    assert.ok(/broadcast_device_pending/.test(routes) && /proof && proof\.awaiting/.test(routes), 'attachBroadcastDevice marks an awaiting OpenRestream predecessor as a pending device baseline');
     console.log('broadcast-device-state: device state is keyed per broadcast (durable chain), never shared across shows on one slot');
     try { await db.close(); } catch { /* */ }
     process.exit(0);

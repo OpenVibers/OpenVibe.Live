@@ -3015,8 +3015,25 @@ async function attachBroadcastDevice(stream) {
     if (!stream) return stream;
     const legacyKey = broadcastEvents.broadcastKey({ id: stream.id });
     let key = null;
-    try { key = await broadcastKeyFor(stream, { persist: false }); } catch { /* read the legacy device without inventing a write key */ }
-    stream.broadcast_device = await db.getBroadcastDevice(key || legacyKey, key ? legacyKey : null).catch(() => null);
+    stream.broadcast_device_pending = false;
+    try {
+        if (stream.broadcast_id != null) {
+            key = broadcastEvents.broadcastKey(stream);
+        } else {
+            const id = await db.resolveStreamBroadcastId(stream, { persist: false });
+            if (id != null) {
+                key = broadcastEvents.broadcastKey({ ...stream, broadcast_id: id }) || legacyKey;
+            } else {
+                // The durable chain is still waiting for an OpenRestream predecessor's terminal proof. Its remembered
+                // device cannot be chosen yet: a deliberate End would make this a fresh show. The studio waits for
+                // the announcement wake, then refreshes this baseline and emits any cross-resume switch.
+                const proof = await db.streamBroadcastProof(stream.id).catch(() => null);
+                if (proof && proof.awaiting) stream.broadcast_device_pending = true;
+            }
+        }
+    } catch { /* read the legacy device without inventing a write key */ }
+    const device = stream.broadcast_device_pending ? null : await db.getBroadcastDevice(key || legacyKey, key ? legacyKey : null).catch(() => null);
+    stream.broadcast_device = device;
     return stream;
 }
 router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
@@ -3224,5 +3241,7 @@ router.get('/rtmp-proxy/:streamId.flv', async (req, res) => {
         if (!res.headersSent) res.status(500).end();
     }
 });
+
+router._attachBroadcastDevice = attachBroadcastDevice;
 
 module.exports = router;

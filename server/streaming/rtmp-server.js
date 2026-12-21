@@ -194,23 +194,40 @@ class RTMPServer extends EventEmitter {
             const existingStreams = await db.getLiveStreamsByUserId(resolvedUser.id);
             const fed = new Set([...this.activeStreams.values()].map((info) => info.streamId));
             // The same key back within the grace: its stream, held for it (a blip, or OBS reconnecting).
-            const held = this.resumeGrace.take(streamKey);
-            const rtmpStream = (held && existingStreams.find(s => s.id === held.streamId))
-                || existingStreams.find(s => s.protocol === 'rtmp' && !fed.has(s.id)
-                    && (!managedStream || s.managed_stream_id === managedStream.id));
-            let streamId;
-            if (rtmpStream) {
-                streamId = rtmpStream.id;
+            // Do not consume the hold before reuse succeeds: a newer Go Live reservation on the slot may own the
+            // encoder now, and a superseded held stream must keep its scheduled cleanup if it is not reused.
+            const held = this.resumeGrace.held(streamKey);
+            const candidates = [];
+            if (held) {
+                const heldRow = existingStreams.find(s => s.id === held.streamId);
+                if (heldRow) candidates.push(heldRow);
+            }
+            for (const s of existingStreams) {
+                if (s.protocol === 'rtmp' && !fed.has(s.id)
+                    && (!managedStream || s.managed_stream_id === managedStream.id)
+                    && !candidates.some(c => c.id === s.id)) candidates.push(s);
+            }
+            let rtmpStream = null, resuming = false, streamId;
+            for (const candidate of candidates) {
+                const isHeld = held && held.streamId === candidate.id;
                 // Carrying on a broadcast (held for this key, or already recorded before a Live restart) keeps its start;
                 // a stream the Go Live page made for this encoder starts now.
-                const resuming = (held && held.streamId === streamId) || await wasFed(streamId);
-                // wasFed can wait on Media. Recheck the original row under the lifecycle lock before
-                // binding this publisher; an intervening End or successor wins over this stale setup.
-                if (!await db.reuseRtmpStreamIfActive(streamId, resolvedUser.id, rtmpStream.managed_stream_id, { resetStart: !resuming })) {
-                    refuse();
-                    return;
+                const candidateResuming = isHeld || await wasFed(candidate.id);
+                // wasFed can wait on Media. Recheck the row under the lifecycle lock before binding this publisher;
+                // an intervening End or successor wins over this stale setup, then the next candidate may own it.
+                if (await db.reuseRtmpStreamIfActive(candidate.id, resolvedUser.id, candidate.managed_stream_id, { resetStart: !candidateResuming })) {
+                    rtmpStream = candidate;
+                    resuming = candidateResuming;
+                    streamId = candidate.id;
+                    if (isHeld) this.resumeGrace.take(streamKey);
+                    break;
                 }
+            }
+            if (rtmpStream) {
                 if (resuming) console.log(`[RTMP] Publisher back on stream ${streamId}: the same broadcast goes on`);
+            } else if (candidates.length) {
+                refuse();
+                return;
             } else {
                 // No pre-created RTMP stream — auto-create one (direct OBS connect without Go Live page)
                 await db.ensureChannel(resolvedUser.id);

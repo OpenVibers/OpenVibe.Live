@@ -54,19 +54,32 @@ process.env.OPENRE_EVENTS_SECRET = 'whsec_mirror_lock_order';
         return Number(streamId);
     }
 
-    // Instrument exported mirror DB calls: every terminal row lock must happen while the owner's lifecycle lock
-    // (withBroadcastLifecycle) is held. Sequential paths start with no lock held, so an inverted order is caught.
+    // Instrument exported mirror DB calls with transaction-specific lifecycle tracking (AsyncLocalStorage): every
+    // terminal session-row lock must happen inside the lifecycle context of its own transaction, even when another
+    // concurrent transaction holds the lock.
+    const { AsyncLocalStorage } = require('node:async_hooks');
+    const lifecycleContext = new AsyncLocalStorage();
     const realWithLifecycle = db.withBroadcastLifecycle;
     const realGet = db.get, realRun = db.run;
-    let lifecycleHeld = 0;
+    let lifecycleSeq = 0;
+    let barrier = null;
     const unlockedRows = [];
     db.withBroadcastLifecycle = (userId, fn) => realWithLifecycle(userId, async () => {
-        lifecycleHeld++;
-        try { return await fn(); } finally { lifecycleHeld--; }
+        const token = `${++lifecycleSeq}:${userId}`;
+        const parent = lifecycleContext.getStore() || [];
+        return await lifecycleContext.run([...parent, token], async () => {
+            if (barrier && !barrier.hit) {
+                barrier.hit = true;
+                barrier.entered();
+                await barrier.release;
+            }
+            return await fn();
+        });
     });
     const check = (sql) => {
         if (/FOR UPDATE/i.test(sql) || /UPDATE openre_sessions SET state = 'detached'/i.test(sql)) {
-            if (!lifecycleHeld) unlockedRows.push(String(sql).replace(/\s+/g, ' ').slice(0, 120));
+            const held = lifecycleContext.getStore();
+            if (!held || !held.length) unlockedRows.push(String(sql).replace(/\s+/g, ' ').slice(0, 120));
         }
     };
     db.get = (sql, params) => { check(sql); return realGet(sql, params); };
@@ -120,12 +133,30 @@ process.env.OPENRE_EVENTS_SECRET = 'whsec_mirror_lock_order';
             return res;
         };
         const res = response();
-        const [, reconciled] = await Promise.all([
-            mirror.webhookHandler({ rawBody: raw, headers }, res),
-            mirror.reconcileOnce(),
-        ]);
-        assert.equal(res.statusCode, 204, 'the signed terminal delivery is acknowledged');
-        assert.ok(reconciled === 0 || reconciled === 1, 'reconciliation either proved the same outcome or deferred to the webhook');
+        let releaseWebhook;
+        let enteredWebhook;
+        const webhookAtLock = new Promise((resolve) => { enteredWebhook = resolve; });
+        barrier = { hit: false, entered: enteredWebhook, release: new Promise((resolve) => { releaseWebhook = resolve; }) };
+        let webhookPromise, reconcilePromise;
+        try {
+            // Freeze the signed terminal delivery after it acquires the lifecycle lock and before it can touch
+            // its session row, then start reconciliation on the same session: it must wait on the lifecycle lock
+            // rather than take the row lock first.
+            webhookPromise = mirror.webhookHandler({ rawBody: raw, headers }, res);
+            await webhookAtLock;
+            reconcilePromise = mirror.reconcileOnce();
+            await new Promise((resolve) => setTimeout(resolve, 60));
+            assert.deepEqual(unlockedRows, [], 'concurrent reconciliation must not take the session row lock before the lifecycle lock');
+            releaseWebhook();
+            const [, reconciled] = await Promise.all([webhookPromise, reconcilePromise]);
+            assert.equal(res.statusCode, 204, 'the signed terminal delivery is acknowledged');
+            assert.equal(reconciled, 0, 'reconciliation sees the signed terminal commit and skips a stale proof');
+        } finally {
+            releaseWebhook?.();
+            if (webhookPromise) await webhookPromise.catch(() => {});
+            if (reconcilePromise) await reconcilePromise.catch(() => {});
+            barrier = null;
+        }
         assert.equal((await db.getStreamById(overlapStream)).is_live, 0, 'the overlapping terminal path ended the stream once');
         assert.equal((await mirror.sessionForStream(overlapStream)).state, 'ended');
         assert.deepEqual(unlockedRows, [], 'overlapping signed and reconciled terminal paths kept lifecycle-first lock order');
