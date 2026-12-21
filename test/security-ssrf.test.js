@@ -366,6 +366,7 @@ async function check(name, fn) {
             'server/auth/test-accounts.js': 'OpenVibe.Network (configured OV_NETWORK_INTERNAL_URL): the fixed /internal/identity/test-subjects path, no URL from a person',
             'server/agent-streams/sharing.js': 'OpenVibe.Network (configured): the sharing system\'s name lookup and person resolution',
             'server/rundown/citations.js': 'OpenVibe.Report public session-report list (OV_REPORT_INTERNAL_URL or OV_REPORT_URL, configured; fixed path, no URL from a person)',
+            'server/ai/viewers/ocr-ephemeral.js': 'Live uses the existing scoped Network service credential and a configured TLS-only Vision origin at the fixed /api/v1/ocr/ephemeral path. No request-controlled host, redirects, POST or ping fallback; a single authenticated socket proves non-retention before receiving a frame.',
             'server/ai/viewer-quota.js': 'OpenVibe.AI (configured OV_AI_INTERNAL_URL): a streamer\'s daily AI-viewer cap',
             'server/ai/byo-credentials.js': 'OpenVibe.AI (configured OV_AI_INTERNAL_URL): a streamer\'s own key stored there',
             'server/monetization/billing-client.js': 'OpenVibe.Billing (configured)',
