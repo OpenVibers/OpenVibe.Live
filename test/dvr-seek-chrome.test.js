@@ -465,6 +465,10 @@ const agree = (s, at, what) => {
             const pt = await pg.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); const x = r.left + ' + f + ' * r.width, y = r.top + r.height / 2; const el = document.elementFromPoint(x, y); return { x, y, hit: el ? (el.id || el.className || el.tagName) : null }; })()');
             // The wrap's padding is part of the hit area (a press at the very end of the bar lands in it).
             assert.match(pt.hit, /^dvr-progress-(wrap|bar|fill|buffer|pending)$/, 'the press is on the bar, not on ' + pt.hit + ' at ' + pt.x + ',' + pt.y);
+            // a mouse comes to the bar first and the controls finish fading in (#1683: a press on hidden or still-fading
+            // controls only shows them)
+            await pg.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+            await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); if (!o || parseFloat(getComputedStyle(o).opacity) > 0.98 || Date.now() - t0 > 3000) return ok(); requestAnimationFrame(w); })(); })', 5000);
             await pg.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 });
             return pt;
         };
@@ -481,6 +485,19 @@ const agree = (s, at, what) => {
         };
         const why = (s) => (s.tl ? '\n' + JSON.stringify(s.tl) : '');
         const note = (name, aimed, s) => seen.push(name + ': aimed ' + aimed.toFixed(2) + ' s, landed ' + s.currentTime.toFixed(2) + ' s');
+
+        // #1683: a press on the bar while the controls are hidden (the mouse just arrived) shows them and seeks nothing
+        {
+            await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 });
+            await p.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); if (!o || parseFloat(getComputedStyle(o).opacity) < 0.02 || Date.now() - t0 > 3000) return ok(); requestAnimationFrame(w); })(); })', 5000);
+            await p.evaluate('window.__hook()');
+            const before = await p.evaluate('window.__seeks()');
+            const pt = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); return { x: r.left + 0.5 * r.width, y: r.top + r.height / 2 }; })()');
+            await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 });
+            await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1 });
+            const after = await p.evaluate('new Promise((ok) => setTimeout(() => ok(window.__seeks()), 400))', 5000);
+            assert.strictEqual(after, before, 'a press on the hidden bar seeks nothing (it only shows the controls)');
+        }
 
         // A measurement from when the playlist had 20 s: the bar shows less than there is. A click at 15% is aimed at
         // the part it does not show; it asks the playlist again and lands inside the recording, where it was aimed.

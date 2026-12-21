@@ -42,8 +42,7 @@ assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate'
             : require('path').join(__dirname, '..', 'public', src);
         bytes += zlib.brotliCompressSync(fs.readFileSync(file)).length;
     }
-    // 12-21: 65 -> 66 KB for the controls wake guard (stream-player.js, #1683: a press on hidden controls only shows them)
-    assert.ok(bytes < 66 * 1024, `embed scripts are ${bytes} bytes brotli (cap 67584)`);
+    assert.ok(bytes < 65 * 1024, `embed scripts are ${bytes} bytes brotli (cap 66560)`);
 }
 
 let onMessage;
