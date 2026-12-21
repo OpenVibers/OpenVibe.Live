@@ -669,6 +669,21 @@ async function loadOpenVibeAppMeta(force = false) {
 }
 
 /* ── Modal ────────────────────────────────────────────────────── */
+/**
+ * An open dialog lives in the browser's top layer (the Popover API), above every z-index, iframe and overlay a page,
+ * an embed or a browser extension can add, so nothing can sit over its buttons (12-20, the owner on the channel page's
+ * Sign Up dialog: "I can click only at a certain edge of the button. Fix for any and all buttons"). The element keeps
+ * its own look (style.css neutralises the browser's popover defaults); a browser without popovers keeps the z-index layer.
+ */
+function ovTopLayer(el, open) {
+    if (!el || typeof el.showPopover !== 'function') return;
+    if (!el.hasAttribute('popover')) el.setAttribute('popover', 'manual');
+    try {
+        const isOpen = el.matches(':popover-open');
+        if (open && !isOpen) el.showPopover();
+        else if (!open && isOpen) el.hidePopover();
+    } catch { /* not in the document yet */ }
+}
 const MONEY_MODALS = new Set(['donate', 'cashout', 'add-reward']);
 function showModal(id) {
     // Vibes, tips and channel rewards live in features.json → money, which most pages never load: fetch it first.
@@ -704,6 +719,7 @@ function showModal(id) {
     // An icon field (the reward editor's) becomes openvibe-shared's icon picker where the page loaded it.
     if (window.OVIconPicker) window.OVIconPicker.enhance(content);
     overlay.classList.add('show');
+    ovTopLayer(overlay, true);
     if (id === 'donate' && typeof _loadDonateGoals === 'function') _loadDonateGoals();
     // Balance-first donate flow + the streamer's direct-PowerChat option.
     if (id === 'donate' && typeof _initDonateModal === 'function') _initDonateModal();
@@ -714,7 +730,7 @@ function showModal(id) {
 // because it loaded later — so the site's modals were closing through the dashboard's version.
 function closeModal() {
     const overlay = document.getElementById('modal-overlay');
-    if (overlay) overlay.classList.remove('show');
+    if (overlay) { overlay.classList.remove('show'); ovTopLayer(overlay, false); }
     // The clone-preset modal toggles style.display rather than the .show class.
     const cloneModal = document.getElementById('clone-preset-config-modal');
     if (cloneModal) cloneModal.style.display = 'none';
