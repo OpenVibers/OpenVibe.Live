@@ -24,7 +24,8 @@ assert.notEqual(start, -1, 'the guard is in stream-player.js');
 const guard = sp.slice(start, sp.indexOf('})();', start) + 5);
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css"><style>body{margin:0;background:#0b0f19}#video-container{position:relative;width:100%;height:360px;background:#000}
-#dvr-progress-wrap{height:40px}#dvr-progress-bar{height:6px;margin:17px 12px;background:#555}</style></head><body>
+#dvr-progress-wrap{height:40px}#dvr-progress-bar{height:6px;margin:17px 12px;background:#555}
+.video-overlay{transition:opacity 2s linear!important}</style></head><body>
 <div class="video-container" id="video-container">
   <div class="video-overlay" id="video-overlay"><div class="dvr-progress-wrap" id="dvr-progress-wrap"><div class="dvr-progress-bar" id="dvr-progress-bar"></div></div>
   <div class="video-controls" style="height:44px"><button id="ctl" type="button" style="width:44px;height:44px">Play</button></div></div>
@@ -48,6 +49,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const base = `http://127.0.0.1:${server.address().port}`;
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-controls-wake-')) });
+    // (the review of #1683, round 3: a clean Chromium started with the pointer over the player, so the controls were
+    // already shown; each start is now made and read, not assumed)
+    const opacity = (p) => p.evaluate("parseFloat(getComputedStyle(document.getElementById('video-overlay')).opacity)");
+    const until = async (p, test, what, ms = 8000) => {
+        const end = Date.now() + ms;
+        for (;;) { const v = await opacity(p); if (test(v)) return v; if (Date.now() > end) throw new Error(`${what}: opacity stayed ${v}`); await wait(50); }
+    };
+    const away = (p) => p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 780 });   // below the player
     try {
         // a phone: taps
         {
@@ -55,28 +64,36 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             await p.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
             await p.goto(base + '/');
             const pt = await p.evaluate("(() => { const r = document.getElementById('dvr-progress-bar').getBoundingClientRect(); return { x: r.left + r.width * 0.3, y: r.top + r.height / 2 }; })()");
-            const tap = async () => {
-                await p.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pt.x, y: pt.y }] });
-                await p.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-            };
-            assert.equal(await p.evaluate("getComputedStyle(document.getElementById('video-overlay')).opacity"), '0', 'the controls start hidden');
+            const touch = (type, at) => p.send('Input.dispatchTouchEvent', { type, touchPoints: at ? [{ x: at.x, y: at.y }] : [] });
+            const tap = async (at = pt) => { await touch('touchStart', at); await touch('touchEnd'); };
+            const hide = async () => { await away(p); await tap({ x: 20, y: 780 }); return until(p, (v) => v < 0.02, 'hidden before the press'); };
+            await hide();
+            assert.ok((await opacity(p)) < 0.02, 'hidden at the moment of the press');
             await tap();
-            await wait(120);
+            await wait(150);
             assert.deepEqual(await p.evaluate('[seeks, drags]'), [0, 0], 'a tap on the hidden bar seeks nothing and starts no drag');
-            await wait(500);
-            assert.equal(await p.evaluate("getComputedStyle(document.getElementById('video-overlay')).opacity"), '1', 'it shows the controls');
+            await until(p, (v) => v > 0.98, 'the tap shows the controls');
             await tap();
             await wait(120);
-            assert.equal(await p.evaluate('seeks'), 1, 'once shown, a tap on the bar seeks');
-            // a tap elsewhere on the page (a phone keeps the last tapped element hovered), then 3.5 s with no touch
-            await p.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 20, y: 700 }] });
-            await p.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-            await wait(4200);
-            assert.equal(await p.evaluate("getComputedStyle(document.getElementById('video-overlay')).opacity"), '0', 'they hide again after 3.5 s without a touch');
+            assert.equal(await p.evaluate('seeks'), 1, 'a fresh tap on the shown bar seeks');
+
+            // a press on the hidden bar that is cancelled: nothing, and the next tap on the shown bar seeks
+            await hide();
+            const was = await p.evaluate('[seeks, drags]');
+            assert.ok((await opacity(p)) < 0.02, 'hidden at the moment of the press');
+            await touch('touchStart', pt);
+            await touch('touchCancel');
+            await wait(150);
+            { const sd = await p.evaluate('[seeks, drags]'); assert.deepEqual(sd, was, 'a cancelled press on the hidden bar does nothing: ' + JSON.stringify(sd)); }
+            await until(p, (v) => v > 0.98, 'the press shows the controls');
             await tap();
             await wait(120);
-            assert.equal(await p.evaluate('seeks'), 1, 'hidden again: the next tap only shows them');
-            // (the review of #1683) only that gesture is dropped: Enter on a control right after it works
+            assert.equal(await p.evaluate('seeks'), 2, 'after a cancel, a fresh tap on the shown bar seeks');
+
+            // only that gesture is dropped: Enter on a control right after a rejected tap works
+            await hide();
+            assert.ok((await opacity(p)) < 0.02, 'hidden at the moment of the press');
+            await tap();
             await p.evaluate("document.getElementById('ctl').focus()");
             await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
             await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
@@ -89,25 +106,29 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             await p.goto(base + '/');
             const pt = await p.evaluate("(() => { const r = document.getElementById('dvr-progress-bar').getBoundingClientRect(); return { x: r.left + r.width * 0.3, y: r.top + r.height / 2 }; })()");
             const click = async () => {
-                await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
-                await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+                await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 });
+                await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1 });
             };
-            // a pointer that lands on the bar and clicks before the fade-in is done
+            await away(p);
+            await until(p, (v) => v < 0.02, 'hidden with the pointer away');
+            // the pointer comes to the bar and presses while the controls are still fading in
             await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
-            await wait(30);
+            await wait(100);
+            const at = await opacity(p);
+            assert.ok(at > 0 && at < 0.98, `still fading in at the moment of the press (opacity ${at})`);
             await click();
             await wait(80);
-            assert.deepEqual(await p.evaluate('[seeks, drags]'), [0, 0], 'a click before the controls finished fading in seeks nothing');
-            // the same pointer, after the controls are fully shown
-            await wait(500);
+            assert.deepEqual(await p.evaluate('[seeks, drags]'), [0, 0], 'a click while the controls fade in seeks nothing');
+            // the same pointer once the controls are whole: a fresh click seeks and a drag can start
+            await until(p, (v) => v > 0.98, 'the controls finish fading in');
             await click();
             await wait(80);
-            assert.equal(await p.evaluate('seeks'), 1, 'shown: the click seeks');
+            assert.equal(await p.evaluate('seeks'), 1, 'shown: a fresh click seeks');
             assert.equal(await p.evaluate('drags'), 1, 'and a drag can start');
         }
-        console.log('controls-wake-chrome: a press on hidden controls only shows them; shown, it seeks (phone and mouse)');
+        console.log('controls-wake-chrome: a press on hidden or fading controls only shows them; cancel, Enter and fresh presses work (phone and mouse)');
     } finally {
         await browser.close();
         server.close();
     }
-})().catch((e) => { console.error(e && e.message ? e.message : e); process.exit(1); });
+})().catch((e) => { console.error(e && e.stack ? e.stack.split('\n').slice(0, 2).join(' | ') : e); process.exit(1); });
