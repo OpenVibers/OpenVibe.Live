@@ -595,7 +595,8 @@ async function getCurrentBroadcastAnnounceStream(streamId) {
 async function getCurrentSceneStream(streamId) {
     return await get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.started_at,
             COALESCE(s.broadcast_id, s.id) AS broadcast_id,
-            COALESCE(c.ai_derivation_enabled, 1) AS ai_derivation_enabled
+            COALESCE(c.ai_derivation_enabled, 1) AS ai_derivation_enabled,
+            COALESCE(c.ai_derivation_generation, 1) AS ai_derivation_generation
         FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id
         WHERE s.id = ? AND ${CURRENT_ANNOUNCE}`, [streamId]);
 }
@@ -796,7 +797,7 @@ function _memoryCapturedAt(value) {
     if (typeof value === 'string' && value.trim()) return value.trim();
     return null;
 }
-async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null, source = null, live = undefined, captured_at, capturedAt, sceneTags = null, broadcastId = null }) {
+async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, description, tags = null, thumbnail_url = null, transcript_json = null, source = null, live = undefined, captured_at, capturedAt, sceneTags = null, broadcastId = null, startedAt = null, consentGeneration = null }) {
     // OR IGNORE against idx_stream_memories_moment_unique: re-analysing a stream must not
     // store a second description of a moment already captured.
     let memorySource = source;
@@ -807,35 +808,50 @@ async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, 
     }
     const hasCaptured = captured_at !== undefined || capturedAt !== undefined;
     const rawCaptured = captured_at !== undefined ? captured_at : capturedAt;
-    const capturedExpr = hasCaptured ? '?' : 'ov_now()';
-    const params = [
-        stream_id, user_id, Math.max(0, Math.round(offset_seconds || 0)), description || '',
-        tags ? (typeof tags === 'string' ? tags : JSON.stringify(tags)) : null, thumbnail_url,
-        (transcript_json && typeof transcript_json !== 'string') ? JSON.stringify(transcript_json) : (transcript_json || null),
-        memorySource,
-    ];
-    if (memorySource === 'live') {
-        const observed = _memoryCapturedAt(rawCaptured);
-        const verifiedTags = Array.isArray(sceneTags) && sceneTags.every(tag => typeof tag === 'string' && tag.trim())
+    const capturedValue = _memoryCapturedAt(rawCaptured);
+    const tagsValue = tags ? (typeof tags === 'string' ? tags : JSON.stringify(tags)) : null;
+    const transcriptValue = (transcript_json && typeof transcript_json !== 'string')
+        ? JSON.stringify(transcript_json) : (transcript_json || null);
+    const offsetValue = Math.max(0, Math.round(offset_seconds || 0));
+    const expectBroadcast = broadcastId == null || String(broadcastId).trim() === '' ? null : broadcastId;
+    const expectStart = startedAt == null || String(startedAt).trim() === '' ? null : String(startedAt).trim();
+    const expectConsent = consentGeneration == null || String(consentGeneration).trim() === ''
+        ? null : consentGeneration;
+    const isLiveSource = memorySource === 'live';
+    // A live capture, and a cached capture guarded by the active scene part, commits only while that
+    // exact part (broadcast + start), observation clock, and consent generation still match. A
+    // stopped, replaced or superseded capture inserts zero rows instead of writing an unverified
+    // memory or feeding downstream work.
+    const guarded = isLiveSource || (memorySource === 'cached'
+        && (expectBroadcast != null || expectStart != null || expectConsent != null));
+    if (guarded) {
+        const verifiedTags = isLiveSource && Array.isArray(sceneTags)
+            && sceneTags.every(tag => typeof tag === 'string' && tag.trim())
             ? JSON.stringify(sceneTags) : null;
-        // Enforce the active part and actual observation clock in the insert. A stopped, superseded or
-        // unverified capture may remain a legacy memory; it cannot become evidence of a fresh scene.
         return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url,
                     transcript_json, source, captured_at, scene_tags, scene_broadcast_id)
-            SELECT ?, ?, ?, ?, ?, ?, ?, CASE WHEN s.id IS NULL THEN 'unverified' ELSE 'live' END, ?,
-                    CASE WHEN s.id IS NOT NULL AND COALESCE(c.ai_derivation_enabled, 1) = 1 THEN ? ELSE NULL END,
-                    COALESCE(s.broadcast_id, s.id)
-                FROM (SELECT 1) AS input
-                LEFT JOIN streams s ON s.id = ? AND ${CURRENT_ANNOUNCE}
-                    AND ov_ts(s.started_at) <= ov_ts(?::text)
-                    AND (?::bigint IS NULL OR COALESCE(s.broadcast_id, s.id) = ?::bigint)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    CASE WHEN ?::boolean AND COALESCE(c.ai_derivation_enabled, 1) = 1 THEN ?::text ELSE NULL END,
+                    CASE WHEN ?::boolean THEN COALESCE(s.broadcast_id, s.id) ELSE NULL END
+                FROM streams s
                 LEFT JOIN channels c ON c.user_id = s.user_id
+                WHERE s.id = ? AND ${CURRENT_ANNOUNCE}
+                    AND (?::bigint IS NULL OR COALESCE(s.broadcast_id, s.id) = ?::bigint)
+                    AND (?::text IS NULL OR ov_ts(s.started_at) = ov_ts(?::text))
+                    AND (?::bigint IS NULL OR COALESCE(c.ai_derivation_generation, 1) = ?::bigint)
+                    AND (?::boolean IS NOT TRUE OR ?::text IS NULL OR ov_ts(s.started_at) <= ov_ts(?::text))
                 ON CONFLICT DO NOTHING RETURNING id`,
-        [...params.slice(0, -1), observed, verifiedTags, stream_id, observed, broadcastId, broadcastId]);
+        [
+            stream_id, user_id, offsetValue, description || '', tagsValue, thumbnail_url, transcriptValue,
+            memorySource, capturedValue, isLiveSource, verifiedTags, isLiveSource, stream_id,
+            expectBroadcast, expectBroadcast, expectStart, expectStart, expectConsent, expectConsent,
+            isLiveSource, capturedValue, capturedValue,
+        ]);
     }
-    if (hasCaptured) params.push(_memoryCapturedAt(rawCaptured));
+    const params = [stream_id, user_id, offsetValue, description || '', tagsValue, thumbnail_url, transcriptValue, memorySource];
+    if (hasCaptured) params.push(capturedValue);
     return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url, transcript_json, source, captured_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${capturedExpr}) ON CONFLICT DO NOTHING RETURNING id`, params);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${hasCaptured ? '?' : 'ov_now()'}) ON CONFLICT DO NOTHING RETURNING id`, params);
 }
 async function getStreamMemories(streamId) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? ORDER BY offset_seconds ASC', [streamId]);

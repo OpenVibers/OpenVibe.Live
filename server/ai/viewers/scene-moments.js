@@ -28,10 +28,11 @@
  * or `optOut()` invalidates older in-flight polls, whose late results are discarded silently (never rewinding or
  * repopulating state or emitting a stale cue). Opt-out/erasure can be signalled by stream fields
  * (`ai_derivation_enabled: 0/false`, etc.), an injectable sync/async `isOptedOut(streamId, stream)` hook (errors fail
- * closed by clearing state), or `optOut(streamId)`/`optIn(streamId)`; while opted out state is cleared, pending polls
- * are discarded and re-enabling starts again from a fresh baseline. Missing ids, offline streams, read failures and
- * malformed rows are quiet and never throw. Per-stream state is bounded to maxStreams (default 200), forgetting the
- * least recently seen stream. No DB writes, outbound requests or UI here.
+ * closed by clearing state), `optOut(streamId)`/`optIn(streamId)`, or an `ai_derivation_generation` change even when no
+ * poll happened while opted out; while opted out state is cleared, pending polls are discarded and re-enabling starts
+ * again from a fresh baseline. Missing ids, offline streams, read failures and malformed rows are quiet and never
+ * throw. Per-stream state is bounded to maxStreams (default 200), forgetting the least recently seen stream. No DB
+ * writes, outbound requests or UI here.
  */
 
 const crypto = require('crypto');
@@ -222,6 +223,31 @@ function broadcastOf(row) {
     return value == null ? null : String(value);
 }
 
+function consentGenerationOf(row) {
+    if (!row || typeof row !== 'object') return null;
+    const raw = hasOwn(row, 'ai_derivation_generation') ? row.ai_derivation_generation
+        : (hasOwn(row, 'consentGeneration') ? row.consentGeneration : null);
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw === 'number') return Number.isFinite(raw) ? String(raw) : null;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    return null;
+}
+
+function sameConsentGeneration(a, b) {
+    if (a === null || b === null) return true;
+    return a === b;
+}
+
+function sameScenePart(a, b) {
+    if (!a || !b || broadcastOf(a) !== broadcastOf(b)) return false;
+    const aStart = a.started_at == null ? null : parseCreatedAt(a.started_at);
+    const bStart = b.started_at == null ? null : parseCreatedAt(b.started_at);
+    if (aStart !== null || bStart !== null) {
+        if (aStart === null || bStart === null || aStart !== bStart) return false;
+    }
+    return true;
+}
+
 function isOlder(memory, previous) {
     if (memory.observedAt !== previous.observedAt) return memory.observedAt < previous.observedAt;
     if (/^\d+$/.test(memory.id) && /^\d+$/.test(previous.id)) return BigInt(memory.id) < BigInt(previous.id);
@@ -313,12 +339,22 @@ function createSceneMomentSource({ readLatest, now, maxStreams, maxAgeMs, maxSta
             const before = await currentConsent(streamId, streamKey, stream);
             if (pendingTokens.get(streamKey) !== token) return null;
             if (!before) { invalidate(streamKey); return null; }
+            const beforeGeneration = consentGenerationOf(before);
+            const prior = streams.get(streamKey) || null;
+            // An opt-out/opt-in generation change invalidates the old baseline even when the channel
+            // is enabled again before the next poll, so re-enabling starts from a fresh baseline.
+            if (prior && beforeGeneration !== null && prior.generation !== null
+                && prior.generation !== beforeGeneration) {
+                streams.delete(streamKey);
+            }
 
             const row = await reader(streamId, readOptions);
             if (pendingTokens.get(streamKey) !== token) return null;
             const current = await currentConsent(streamId, streamKey, stream);
             if (pendingTokens.get(streamKey) !== token) return null;
-            if (!current || broadcastOf(before) !== broadcastOf(current)) {
+            const currentGeneration = consentGenerationOf(current);
+            if (!current || !sameConsentGeneration(beforeGeneration, currentGeneration)
+                || !sameScenePart(before, current)) {
                 invalidate(streamKey);
                 return null;
             }
@@ -334,8 +370,10 @@ function createSceneMomentSource({ readLatest, now, maxStreams, maxAgeMs, maxSta
             if ((broadcast != null && observedBroadcast != null && observedBroadcast !== broadcast)
                 || (startedAt != null && observedAt < startedAt)) return null;
 
-            const prev = streams.get(streamKey) || null;
-            const observation = { ...memory, observedAt, broadcast };
+            let prev = streams.get(streamKey) || null;
+            if (prev && currentGeneration !== null && prev.generation !== null
+                && prev.generation !== currentGeneration) prev = null;
+            const observation = { ...memory, observedAt, broadcast, generation: currentGeneration };
             if (prev && prev.broadcast === broadcast && isOlder(observation, prev)) return null;
             remember(streamKey, observation);
             if (!prev || prev.broadcast !== broadcast || prev.key === memory.key) return null;

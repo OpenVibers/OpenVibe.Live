@@ -28,12 +28,16 @@ function deferred() {
     const iso = ms => new Date(ms).toISOString();
     const actualNow = Date.now;
     const saved = { ...aiService };
+    const actualSummarize = ai.summarizeStreamMemories;
+    const actualInferLabels = db.inferStreamContentLabels;
+    const actualAddMemory = db.addStreamMemory;
     Date.now = () => now;
     try {
         const photo = await sharp({ create: { width: 80, height: 60, channels: 3, background: '#587' } }).jpeg().toBuffer();
         const thumb = path.join(temp, 'fixture.jpg');
         fs.writeFileSync(thumb, photo);
         const queued = [];
+        let titleFrames = 0, labelCalls = 0, pasteCalls = 0, summaryCalls = 0;
         stubModule('../server/utils/limit', () => ({ run: async fn => { queued.push(fn); } }));
         stubModule('../server/ai/stream-vision', { captureFrame: async () => {
             captures++;
@@ -41,13 +45,24 @@ function deferred() {
             return photo;
         } });
         stubModule('../server/media-proxy/live-thumbs', { getStreamThumbnailState: async () => ({ filePath: thumb }) });
-        stubModule('../server/streaming/auto-title-sources', { enabled: () => false });
+        stubModule('../server/streaming/auto-title-sources', {
+            enabled: () => true,
+            frame: () => { titleFrames++; },
+        });
         stubModule('../server/ai/timeline-job', { timelineEnabled: async () => false });
+        stubModule('../server/pastes-client', { createPaste: async () => { pasteCalls++; return null; } });
+        stubModule('../server/ai/moment-registry', {
+            lastOfKind: async () => null,
+            usedReason: async () => null,
+            record: async () => {},
+        });
         llm.isEnabled = async () => true;
         ai.streamMemoryEnabled = async () => true;
         ai.captureIntervalSec = async () => 30;
         ai.withinBudget = async () => true;
         ai.transcriptionEnabled = async () => false;
+        ai.summarizeStreamMemories = async () => { summaryCalls++; return null; };
+        db.inferStreamContentLabels = async () => { labelCalls++; return []; };
         aiService.imageInput = async () => ({ type: 'image', fixture: true });
         const long = 'texture-'.repeat(10);
         const full = [long + 'A', 'gear', 'lens', 'monitor', 'panel', 'screen', 'window'];
@@ -58,12 +73,43 @@ function deferred() {
             if (inferenceGate) { inferenceGate.started.resolve(); await inferenceGate.release.promise; }
             return output;
         };
+
+        let beforeAddHook = null;
+        db.addStreamMemory = async (args) => {
+            if (beforeAddHook && String(args.stream_id) === String(beforeAddHook.id)) {
+                const hook = beforeAddHook;
+                beforeAddHook = null;
+                await hook.run(args);
+            }
+            return await actualAddMemory(args);
+        };
+        async function withBeforeAdd(id, run, fn) {
+            beforeAddHook = { id, run };
+            try { return await fn(); } finally { beforeAddHook = null; }
+        }
+
         const job = require('../server/ai/stream-memory-job');
+        const sceneMoments = require('../server/ai/viewers/scene-moments');
         await db.run("INSERT INTO users (id,username,password_hash) OVERRIDING SYSTEM VALUE VALUES (4410,'scene-writer-fixture','x')");
         await db.run("INSERT INTO channels (user_id, ai_derivation_enabled) VALUES (4410,1)");
-        await db.run("INSERT INTO streams (id,user_id,is_live,started_at) OVERRIDING SYSTEM VALUE SELECT i,4410,1,? FROM generate_series(4411,4419) i", [iso(now - 60000)]);
+        await db.run("INSERT INTO streams (id,user_id,is_live,started_at) OVERRIDING SYSTEM VALUE SELECT i,4410,1,? FROM generate_series(4411,4440) i", [iso(now - 60000)]);
         const stream = id => ({ id, user_id: 4410, is_live: 1 });
         const stop = async id => await db.run('UPDATE streams SET is_live=0, ended_at=? WHERE id=?', [iso(now), id]);
+        const memoryCount = async id => Number((await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?', [id])).n);
+        const memoryNamed = async (id, description) => Number((await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ? AND description = ?', [id, description])).n);
+        const downstream = () => ({ titleFrames, labelCalls, pasteCalls, summaryCalls });
+        async function queueTick(snapshot) {
+            const original = db.getLiveStreams;
+            db.getLiveStreams = async () => [snapshot];
+            queued.length = 0;
+            try { await job.tick(); } finally { db.getLiveStreams = original; }
+            assert.equal(queued.length, 1, 'tick queues exactly one capture');
+            return queued.shift();
+        }
+        const assertNoNewDownstream = (before, message) => {
+            assert.deepEqual(downstream(), before, message);
+        };
+
         assert.equal(await job.captureMemoryNow(stream(4411)), true);
         let latest = await db.getLatestLiveStreamMemory(4411, { nowMs: now });
         assert.deepEqual(JSON.parse(latest.tags), ['legacy']);
@@ -99,18 +145,15 @@ function deferred() {
             assert.deepEqual(analyzed.tags, ['legacy']);
         }
         assert.equal(Object.hasOwn(await ai.analyzeStreamFrame(photo), 'sceneTags'), false, 'legacy callers keep their return shape');
-        output = {description:'Frame observation',tags:['legacy'],scene_tags_status:'valid',scene_tags:[]};
+        output = { description: 'Frame observation', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: [] };
 
         // Periodic work queued against an active stream cannot start a capture after it stops.
-        const getStreams = db.getLiveStreams;
-        db.getLiveStreams = async () => [stream(4412)];
-        try { await job.tick(); } finally { db.getLiveStreams = getStreams; }
-        assert.equal(queued.length, 1);
-        await stop(4412);
         let before = { captures, runs };
-        assert.equal(await queued[0](), false);
-        assert.deepEqual({captures,runs}, before);
-        assert.equal(await db.getLatestStreamMemory(4412), undefined);
+        const stoppedTask = await queueTick(await db.getStreamById(4412));
+        await stop(4412);
+        assert.equal(await stoppedTask(), false);
+        assert.deepEqual({ captures, runs }, before);
+        assert.equal(await memoryCount(4412), 0);
 
         captureGate = { started: deferred(), release: deferred() };
         before = { captures, runs };
@@ -119,39 +162,149 @@ function deferred() {
         await stop(4413);
         captureGate.release.resolve();
         assert.equal(await duringCapture, false);
-        assert.deepEqual({captures,runs}, {captures:before.captures+1,runs:before.runs});
-        assert.equal(await db.getLatestStreamMemory(4413), undefined);
+        assert.deepEqual({ captures, runs }, { captures: before.captures + 1, runs: before.runs });
+        assert.equal(await memoryCount(4413), 0);
         captureGate = null;
 
         for (const [id, change] of [
             [4414, () => stop(4414)],
             [4415, () => db.run('UPDATE streams SET broadcast_id = 4419 WHERE id = 4415')],
+            [4417, () => db.run('UPDATE streams SET started_at = ? WHERE id = 4417', [iso(now - 30000)])],
         ]) {
+            const downBefore = downstream();
             inferenceGate = { started: deferred(), release: deferred() };
             const pending = job.captureMemoryNow(stream(id));
             await inferenceGate.started.promise;
             await change();
             inferenceGate.release.resolve();
             assert.equal(await pending, false);
-            assert.equal(await db.getLatestStreamMemory(id), undefined);
+            assert.equal(await memoryCount(id), 0);
+            assertNoNewDownstream(downBefore, `stale inference ${id} must not invoke downstream`);
             inferenceGate = null;
         }
 
-        // Consent changes cannot turn an old recorded result into fresh scene evidence after re-enable.
-        inferenceGate = {started:deferred(),release:deferred()};
-        const pending = job.captureMemoryNow(stream(4416));
+        // Consent changes during inference discard the old result, write nothing, and call nothing downstream.
+        output = { description: 'Opted out during inference', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['old-tag'], worthy: true, title: 'Old paste' };
+        let downBefore = downstream();
+        inferenceGate = { started: deferred(), release: deferred() };
+        let pending = job.captureMemoryNow(stream(4416));
         await inferenceGate.started.promise;
-        await db.run('UPDATE channels SET ai_derivation_enabled=0 WHERE user_id=4410');
+        await db.updateChannel(4410, { ai_derivation_enabled: 0 });
         inferenceGate.release.resolve();
-        assert.equal(await pending, true);
+        assert.equal(await pending, false);
         inferenceGate = null;
-        assert.equal((await db.getLatestStreamMemory(4416)).scene_tags, null);
-        await db.run('UPDATE channels SET ai_derivation_enabled=1 WHERE user_id=4410');
-        assert.equal(await db.getLatestLiveStreamMemory(4416,{nowMs:now}), undefined);
-        console.log('OK actual scene adapter/writer: full vs legacy/empty/malformed tags, cached observation, queued/stopped/rebound/opt-out');
+        assert.equal(await memoryCount(4416), 0, 'opted-out delayed result writes zero rows');
+        assertNoNewDownstream(downBefore, 'opted-out delayed result must not invoke downstream');
+        await db.updateChannel(4410, { ai_derivation_enabled: 1 });
+        assert.equal(await db.getLatestLiveStreamMemory(4416, { nowMs: now }), undefined);
+
+        // Queued provisional captures are rejected when the row becomes a replacement broadcast/start
+        // while the task waits in the queue.
+        for (const [id, replacement] of [
+            [4420, async () => await db.run('UPDATE streams SET broadcast_id = 4419, started_at = ? WHERE id = 4420', [iso(now - 30000)])],
+            [4421, async () => await db.run('UPDATE streams SET started_at = ? WHERE id = 4421', [iso(now - 30000)])],
+        ]) {
+            const snapshot = await db.getStreamById(id);
+            assert.equal(snapshot.broadcast_id, null, 'queued provisional row starts without an issued broadcast id');
+            const task = await queueTick(snapshot);
+            await replacement();
+            const queuedBefore = { captures, runs };
+            assert.equal(await task(), false);
+            assert.deepEqual({ captures, runs }, queuedBefore, 'replacement broadcast/start must not capture');
+            assert.equal(await memoryCount(id), 0);
+        }
+
+        // Ending the broadcast after the final check but before INSERT yields zero rows and no
+        // titles, labels, summaries or live pastes.
+        output = { description: 'Ended before insert', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['late-tag'], worthy: true, title: 'Late paste' };
+        downBefore = downstream();
+        before = { captures, runs };
+        const endedTask = await withBeforeAdd(4422, async () => { await stop(4422); }, () => job.captureMemoryNow(stream(4422)));
+        assert.equal(await endedTask, false);
+        assert.deepEqual({ captures, runs }, { captures: before.captures + 1, runs: before.runs + 1 });
+        assert.equal(await memoryCount(4422), 0, 'end before INSERT leaves zero rows');
+        assert.equal(await memoryNamed(4422, 'Ended before insert'), 0);
+        assertNoNewDownstream(downBefore, 'end before INSERT must not invoke downstream');
+
+        // A replacement broadcast or replacement start between the final check and INSERT is also
+        // refused atomically by the guarded insert (zero rows, no downstream).
+        for (const [id, replacement] of [
+            [4423, () => db.run('UPDATE streams SET broadcast_id = 4419 WHERE id = 4423')],
+            [4424, () => db.run('UPDATE streams SET started_at = ? WHERE id = 4424', [iso(now - 30000)])],
+        ]) {
+            output = { description: `Replaced before insert ${id}`, tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['late-tag'], worthy: true, title: 'Late paste' };
+            downBefore = downstream();
+            const replacedTask = await withBeforeAdd(id, replacement, () => job.captureMemoryNow(stream(id)));
+            assert.equal(await replacedTask, false);
+            assert.equal(await memoryCount(id), 0, `replacement before INSERT ${id} leaves zero rows`);
+            assertNoNewDownstream(downBefore, `replacement before INSERT ${id} must not invoke downstream`);
+        }
+
+        // Opt-out then opt-in in the tiny window after the final check but before INSERT changes the
+        // consent generation; the guarded insert must discard the old inference result.
+        output = { description: 'Consent changed before insert', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['late-tag'], worthy: true, title: 'Late paste' };
+        downBefore = downstream();
+        const consentRace = await withBeforeAdd(4425, async () => {
+            await db.updateChannel(4410, { ai_derivation_enabled: 0 });
+            await db.updateChannel(4410, { ai_derivation_enabled: 1 });
+        }, () => job.captureMemoryNow(stream(4425)));
+        assert.equal(await consentRace, false);
+        assert.equal(await memoryCount(4425), 0, 'consent generation change before INSERT leaves zero rows');
+        assertNoNewDownstream(downBefore, 'consent generation change before INSERT must not invoke downstream');
+
+        // End-to-end opt-out then opt-in during inference with the real scene-moment producer:
+        // re-enabling baselines again without emitting the delayed pre-opt-out tags/scene.
+        now += 10000;
+        output = { description: 'Consent baseline', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['baseline-tag'] };
+        assert.equal(await job.captureMemoryNow(stream(4426)), true);
+        const consentSource = sceneMoments.createSceneMomentSource({ now: () => now });
+        assert.equal(await consentSource.poll({ id: 4426, is_live: 1 }), null, 'first poll is the baseline');
+        const baselineSnapshot = consentSource.snapshot(4426);
+        assert.equal(baselineSnapshot.description, 'Consent baseline');
+        assert.deepEqual(baselineSnapshot.tags, ['baseline-tag']);
+
+        now += 10000;
+        output = { description: 'Delayed pre-optout scene', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['old-tag'], worthy: true, title: 'Delayed paste' };
+        downBefore = downstream();
+        inferenceGate = { started: deferred(), release: deferred() };
+        pending = job.captureMemoryNow(stream(4426));
+        await inferenceGate.started.promise;
+        const genBefore = Number((await db.getCurrentSceneStream(4426)).ai_derivation_generation);
+        await db.updateChannel(4410, { ai_derivation_enabled: 0 });
+        const genOff = Number((await db.getCurrentSceneStream(4426)).ai_derivation_generation);
+        assert.ok(genOff > genBefore, 'opt-out bumps consent generation');
+        assert.equal(await consentSource.poll({ id: 4426, is_live: 1 }), null, 'opted-out poll clears state');
+        assert.equal(consentSource.snapshot(4426), null);
+        await db.updateChannel(4410, { ai_derivation_enabled: 1 });
+        const genOn = Number((await db.getCurrentSceneStream(4426)).ai_derivation_generation);
+        assert.ok(genOn > genOff, 'opt-in bumps consent generation again');
+        assert.equal(await consentSource.poll({ id: 4426, is_live: 1 }), null, 're-enabled stream starts a fresh baseline');
+        assert.equal(consentSource.snapshot(4426).description, 'Consent baseline');
+        inferenceGate.release.resolve();
+        inferenceGate = null;
+        assert.equal(await pending, false, 'delayed opt-out/opt-in inference is discarded');
+        assert.equal(await memoryCount(4426), 1, 'no stale row is written after opt-out then opt-in');
+        assert.equal(await memoryNamed(4426, 'Delayed pre-optout scene'), 0);
+        assertNoNewDownstream(downBefore, 'delayed opt-out/opt-in inference must not invoke downstream');
+        assert.equal(await consentSource.poll({ id: 4426, is_live: 1 }), null, 'no scene is emitted by the discarded result');
+        assert.deepEqual(consentSource.snapshot(4426), baselineSnapshot, 'baseline is not replaced by old tags');
+
+        now += 10000;
+        output = { description: 'Post-optin scene', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['new-tag'] };
+        assert.equal(await job.captureMemoryNow(stream(4426)), true);
+        assert.equal(await memoryCount(4426), 2);
+        const postConsent = await consentSource.poll({ id: 4426, is_live: 1 });
+        assert.ok(postConsent, 'a post-consent live observation emits normally');
+        assert.equal(postConsent.text, 'Post-optin scene');
+        assert.deepEqual(postConsent.tags, ['new-tag']);
+        assert.equal(postConsent.at, now);
+        console.log('OK actual scene adapter/writer: tags, cached observation, queued/stopped/rebound, consent generation and atomic replacement/end fences');
     } finally {
         Date.now = actualNow;
         Object.assign(aiService, saved);
-        fs.rmSync(temp,{recursive:true,force:true});
+        ai.summarizeStreamMemories = actualSummarize;
+        db.inferStreamContentLabels = actualInferLabels;
+        db.addStreamMemory = actualAddMemory;
+        fs.rmSync(temp, { recursive: true, force: true });
     }
 })().catch(err => { console.error(err); process.exit(1); });

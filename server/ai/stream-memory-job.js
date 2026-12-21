@@ -11,6 +11,7 @@ const db = require('../db/database');
 const ai = require('./ai-analysis');
 const contentLabels = require('../labels');
 const titleSources = require('../streaming/auto-title-sources');
+const sceneMoments = require('./viewers/scene-moments');
 
 let vision = null;
 try { vision = require('./stream-vision'); } catch { /* optional */ }
@@ -77,16 +78,39 @@ function _stableThumb(url) {
     return u;
 }
 
+const _hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+function _sameSceneStart(a, b) {
+    if (!a || !b) return false;
+    if (a.started_at == null || b.started_at == null) return a.started_at == null && b.started_at == null;
+    const aMs = sceneMoments.parseCreatedAt(a.started_at);
+    const bMs = sceneMoments.parseCreatedAt(b.started_at);
+    return aMs !== null && bMs !== null && aMs === bMs;
+}
+function _sameScenePart(a, b) {
+    return !!a && !!b && String(a.broadcast_id) === String(b.broadcast_id) && _sameSceneStart(a, b);
+}
+function _sameSceneConsent(a, b) {
+    if (!a || !b) return false;
+    const norm = value => value == null ? '' : String(value).trim();
+    return norm(a.ai_derivation_enabled) === norm(b.ai_derivation_enabled)
+        && norm(a.ai_derivation_generation) === norm(b.ai_derivation_generation);
+}
+
 async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } = {}) {
-    // A queued task is not proof the broadcast is still active when capture starts.
+    // A queued task is not proof the broadcast is still active when capture starts, nor that a
+    // provisional row was not replaced by a new broadcast/start while it waited in the queue.
     const current = await db.getCurrentSceneStream(stream.id);
-    if (!current || String(current.user_id) !== String(stream.user_id)
-        || (stream.broadcast_id != null && String(current.broadcast_id) !== String(stream.broadcast_id))) return false;
+    if (!current || String(current.user_id) !== String(stream.user_id)) return false;
+    if (_hasOwn(stream, 'broadcast_id')) {
+        const expectedBroadcast = stream.broadcast_id == null ? String(stream.id) : String(stream.broadcast_id);
+        if (String(current.broadcast_id) !== expectedBroadcast) return false;
+    }
+    if (stream.started_at != null && !_sameSceneStart(stream, current)) return false;
     let image = null;
     if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ } }
     const frameObservedAt = image ? Date.now() : null;
     const origin = frameObservedAt != null ? await db.getCurrentSceneStream(stream.id) : current;
-    if (!origin || String(origin.broadcast_id) !== String(current.broadcast_id)) return false;
+    if (!origin || !_sameScenePart(origin, current) || !_sameSceneConsent(origin, current)) return false;
     if (!image) {
         // Fall back to the freshest thumbnail file on disk. These bytes have no verified
         // observation clock and must never trigger an auto-title decision.
@@ -101,7 +125,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     const r = await ai.analyzeStreamFrame(image, { includeSceneTags: true });
     if (!r || !r.description) return false;
 
-    const startedMs = require('./viewers/scene-moments').parseCreatedAt(current.started_at);
+    const startedMs = sceneMoments.parseCreatedAt(current.started_at);
     const at = frameObservedAt ?? Date.now();
     const offset = startedMs == null ? 0 : Math.max(0, Math.round((at - startedMs) / 1000));
     const CHUNK_SEC = 12;
@@ -156,25 +180,33 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     if (!hasSpeech) heardSegments = null;             // don't keep inaudible-only segments either
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
-    // Inference/audio work may finish after a stop. The insert also fences the broadcast
-    // and capture time, including a change between this check and the write.
+    // Inference/audio work may finish after a stop, replacement broadcast or consent transition
+    // (including opt-out followed by opt-in). The insert atomically fences the same active part
+    // and consent generation again, covering a change between this check and the write.
     const final = await db.getCurrentSceneStream(stream.id);
-    if (!final || String(final.broadcast_id) !== String(current.broadcast_id)) return false;
+    if (!final || !_sameScenePart(final, current) || !_sameSceneConsent(final, current)) return false;
+    let stored = null;
     try {
         // Only an actually captured live frame has a verified observation clock (frameObservedAt); the cached
         // thumbnail fallback has none and is stored as non-live 'cached' provenance so viewers ignore it.
         const liveObserved = frameObservedAt != null;
-        const stored = await db.addStreamMemory({
+        stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
             description: memDesc, tags: r.tags, thumbnail_url: await _persistMomentFrame(image, stream.id, offset) || _stableThumb(stream.thumbnail_url),
             transcript_json: heardSegments,
             source: liveObserved ? 'live' : 'cached',
             captured_at: liveObserved ? new Date(frameObservedAt).toISOString() : null,
-            broadcastId: liveObserved ? current.broadcast_id : null,
-            sceneTags: liveObserved && Number(current.ai_derivation_enabled) === 1
-                && Number(origin.ai_derivation_enabled) === 1 && Number(final.ai_derivation_enabled) === 1 ? r.sceneTags : null,
+            broadcastId: current.broadcast_id,
+            startedAt: current.started_at,
+            consentGeneration: current.ai_derivation_generation,
+            sceneTags: liveObserved && Number(current.ai_derivation_enabled) === 1 ? r.sceneTags : null,
         });
-        if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
+    } catch (e) { console.warn('[AI] memory store failed:', e.message); return false; }
+    // A zero-row insert is a stale capture (stopped/replaced part, consent changed before commit)
+    // or a duplicate moment: never feed it to titles, labels, summaries or live pastes.
+    if (!stored?.changes) return false;
+    try {
+        if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
             titleSources.frame(db.getDb(), { streamId: stream.id, rowId: stored.lastInsertRowid,
                 observedAtMs: frameObservedAt, tags: r.tags, description: r.description });
@@ -205,7 +237,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
                 await db.updateStreamAiOverview(stream.id, r.description);
             }
         } catch { /* keep existing overview */ }
-    } catch (e) { console.warn('[AI] memory store failed:', e.message); }
+    } catch (e) { console.warn('[AI] memory downstream failed:', e.message); }
 
     // Live paste: when the vision model flags THIS frame as screenshot-worthy, post it as an image
     // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream

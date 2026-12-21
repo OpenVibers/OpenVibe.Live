@@ -17,6 +17,10 @@ const db = require('../server/db/database');
     assert.ok(sourceCol, 'stream_memories.source exists');
     assert.strictEqual(sourceCol.is_nullable, 'YES');
     assert.strictEqual(sourceCol.column_default, null, 'legacy/unknown rows stay source NULL');
+    const channelCols = await db.all("SELECT column_name, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'channels'");
+    const generationCol = channelCols.find((c) => c.column_name === 'ai_derivation_generation');
+    assert.ok(generationCol, 'channels.ai_derivation_generation exists');
+    assert.strictEqual(generationCol.is_nullable, 'NO');
 
     await db.run("INSERT INTO users (id, username, password_hash) OVERRIDING SYSTEM VALUE VALUES (1, 'scene-db-owner', 'x')");
     await db.run('INSERT INTO streams (id, user_id, is_live, started_at) OVERRIDING SYSTEM VALUE SELECT i, 1, 1, ? FROM generate_series(910,914) i', ['2026-12-20 11:00:00']);
@@ -154,7 +158,11 @@ const db = require('../server/db/database');
         stream_id: 912, user_id: 1, offset_seconds: 32, description: 'stale broadcast', tags: [],
         sceneTags: [], source: 'live', captured_at: iso(clock + 10), broadcastId: 911,
     });
-    assert.strictEqual((await db.getLatestStreamMemory(912)).source, 'unverified');
+    assert.strictEqual((await db.getLatestStreamMemory(912)).description, 'invalid scene tags');
+    assert.strictEqual((await db.getLatestStreamMemory(912)).source, 'live');
+    assert.strictEqual((await db.getLatestStreamMemory(912)).scene_tags, null, 'untrusted scene tags are not stored');
+    assert.strictEqual(Number((await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = 912 AND description = ?', ['stale broadcast'])).n), 0,
+        'a stale broadcast inserts zero rows instead of an unverified row');
     assert.strictEqual((await db.getLatestLiveStreamMemory(912, {nowMs:clock})).description, 'fresh after delete');
 
     await db.run("INSERT INTO channels (user_id, ai_derivation_enabled) VALUES (1, 0)");
@@ -164,10 +172,26 @@ const db = require('../server/db/database');
         stream_id: 912, user_id: 1, offset_seconds: 33, description: 'opted out during capture', tags: [],
         sceneTags: ['private'], source: 'live', captured_at: iso(clock + 20), broadcastId: 912,
     });
+    const optedOutRow = await db.getLatestStreamMemory(912);
+    assert.strictEqual(optedOutRow.description, 'opted out during capture');
+    assert.strictEqual(optedOutRow.source, 'live');
+    assert.strictEqual(optedOutRow.scene_tags, null, 'disabled channel never stores scene tags');
+    const offGen = Number((await db.getCurrentSceneStream(912)).ai_derivation_generation);
     await db.run("UPDATE channels SET ai_derivation_enabled = 1 WHERE user_id = 1");
+    const onGen = Number((await db.getCurrentSceneStream(912)).ai_derivation_generation);
+    assert.ok(onGen > offGen, 'direct opt-in bumps the consent generation through the trigger');
     assert.strictEqual((await db.getLatestLiveStreamMemory(912,{nowMs:clock})).description, 'fresh after delete',
         'opted-out memories never become eligible if the person later opts in');
     assert.strictEqual(await source.poll({ id: 912, is_live: 1 }), null, 'reenabled stream starts from a baseline');
+    await db.updateChannel(1, { ai_derivation_enabled: 1 });
+    assert.strictEqual(Number((await db.getCurrentSceneStream(912)).ai_derivation_generation), onGen,
+        'saving the same consent value does not bump the generation');
+    await db.updateChannel(1, { ai_derivation_enabled: 0 });
+    const updateOffGen = Number((await db.getCurrentSceneStream(912)).ai_derivation_generation);
+    assert.ok(updateOffGen > onGen, 'opt-out through updateChannel bumps the generation');
+    await db.updateChannel(1, { ai_derivation_enabled: 1 });
+    const updateOnGen = Number((await db.getCurrentSceneStream(912)).ai_derivation_generation);
+    assert.ok(updateOnGen > updateOffGen, 'opt-in through updateChannel bumps the generation again');
     await db.run("UPDATE streams SET is_live = 0, ended_at = ? WHERE id = 912", [iso(clock + 25)]);
     assert.strictEqual(await db.getLatestLiveStreamMemory(912, { nowMs: clock }), undefined, 'stopped row refuses in the DB');
     assert.strictEqual(await source.poll({id:912,is_live:1}), null, 'an old caller snapshot is not proof of a live broadcast');
@@ -176,7 +200,9 @@ const db = require('../server/db/database');
         stream_id: 912, user_id: 1, offset_seconds: 34, description: 'completed analysis after end',
         sceneTags: [], source: 'live', captured_at: iso(clock + 21), broadcastId: 912,
     });
-    assert.strictEqual((await db.getLatestStreamMemory(912)).source, 'unverified');
+    assert.strictEqual(Number((await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = 912 AND description = ?', ['completed analysis after end'])).n), 0,
+        'a completed capture after end inserts zero rows');
+    assert.strictEqual((await db.getLatestStreamMemory(912)).description, 'opted out during capture');
 
     await db.run("INSERT INTO managed_streams (id, user_id, slug, stream_key) OVERRIDING SYSTEM VALUE VALUES (9130, 1, 'scene-test-slot', 'scene-test-only')");
     await db.run("UPDATE streams SET managed_stream_id = 9130, broadcast_id = 913 WHERE id IN (913,914)");
@@ -186,10 +212,44 @@ const db = require('../server/db/database');
     assert.strictEqual(Number(continued.broadcast_id), 913, 'the current resumed part retains its original broadcast id');
     await db.addStreamMemory({stream_id:913,user_id:1,offset_seconds:12,description:'late older part',source:'live',
         captured_at:iso(NOW),sceneTags:[],broadcastId:913});
-    assert.strictEqual((await db.getLatestStreamMemory(913)).source, 'unverified');
+    assert.strictEqual(Number((await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = 913 AND description = ?', ['late older part'])).n), 0,
+        'a non-current earlier part inserts zero rows');
     await db.addStreamMemory({stream_id:914,user_id:1,offset_seconds:18,description:'active resumed part',source:'live',
         captured_at:iso(NOW),sceneTags:[],broadcastId:913});
     assert.strictEqual((await db.getLatestLiveStreamMemory(914,{nowMs:NOW})).description, 'active resumed part');
+
+    // The default scene source resets its baseline on a consent generation change even when no poll
+    // happened while the channel was opted out, and a delayed old capture cannot become a cue.
+    const consentSource = S.createSceneMomentSource({ now: () => clock });
+    assert.strictEqual(await consentSource.poll({ id: 914, is_live: 1 }), null, 'consent generation baseline');
+    assert.ok(consentSource.snapshot(914));
+    const genBefore = Number((await db.getCurrentSceneStream(914)).ai_derivation_generation);
+    await db.updateChannel(1, { ai_derivation_enabled: 0 });
+    await db.updateChannel(1, { ai_derivation_enabled: 1 });
+    assert.ok(Number((await db.getCurrentSceneStream(914)).ai_derivation_generation) > genBefore);
+    assert.strictEqual(await consentSource.poll({ id: 914, is_live: 1 }), null,
+        'opt-out then opt-in without an intermediate poll starts a fresh baseline');
+    assert.ok(consentSource.snapshot(914));
+    await db.addStreamMemory({stream_id:914,user_id:1,offset_seconds:19,description:'after consent generation change',tags:['new'],source:'live',
+        sceneTags:['new'],captured_at:iso(NOW+1000),broadcastId:913});
+    const resetEvent = await consentSource.poll({ id: 914, is_live: 1 });
+    assert.ok(resetEvent);
+    assert.strictEqual(resetEvent.text, 'after consent generation change');
+
+    // The live/cached insert guard requires the exact active start and consent generation at commit.
+    const activePart = await db.getCurrentSceneStream(914);
+    const staleStart = await db.addStreamMemory({ stream_id: 914, user_id: 1, offset_seconds: 20, description: 'stale start guard',
+        tags: [], source: 'live', sceneTags: [], captured_at: iso(NOW + 2000), broadcastId: activePart.broadcast_id,
+        startedAt: '2026-12-20 10:00:00', consentGeneration: activePart.ai_derivation_generation });
+    assert.strictEqual(Number(staleStart.changes), 0, 'a mismatched start inserts zero rows');
+    const staleConsent = await db.addStreamMemory({ stream_id: 914, user_id: 1, offset_seconds: 21, description: 'stale consent guard',
+        tags: [], source: 'live', sceneTags: [], captured_at: iso(NOW + 2000), broadcastId: activePart.broadcast_id,
+        startedAt: activePart.started_at, consentGeneration: Number(activePart.ai_derivation_generation) + 1 });
+    assert.strictEqual(Number(staleConsent.changes), 0, 'a mismatched consent generation inserts zero rows');
+    const staleCached = await db.addStreamMemory({ stream_id: 914, user_id: 1, offset_seconds: 22, description: 'stale cached guard',
+        tags: [], source: 'cached', captured_at: null, broadcastId: activePart.broadcast_id,
+        startedAt: '2026-12-20 10:00:00', consentGeneration: activePart.ai_derivation_generation });
+    assert.strictEqual(Number(staleCached.changes), 0, 'a stale guarded cached capture inserts zero rows');
 
     console.log('OK scene-moments DB provenance');
 })().catch((e) => { console.error(e); process.exit(1); });

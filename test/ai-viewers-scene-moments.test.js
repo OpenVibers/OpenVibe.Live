@@ -834,6 +834,35 @@ test('source optOut/optIn hooks clear state, discard pending polls and re-enable
     assert.strictEqual((await p).text, 'Post optIn change');
 });
 
+test('consent generation changes reset the baseline even without an opt-out poll and discard in-flight reads', async () => {
+    let row = live({ id: 1, description: 'Before toggle', tags: ['a'] }, NOW);
+    let stream = { id: 97, is_live: 1, ai_derivation_enabled: 1, ai_derivation_generation: 1 };
+    const source = S.createSceneMomentSource({ readLatest: async () => row, now: () => NOW });
+    assert.strictEqual(await source.poll(stream), null);
+    assert.deepStrictEqual(source.snapshot(97), { id: '1', description: 'Before toggle', tags: ['a'] });
+
+    stream = { ...stream, ai_derivation_generation: 2 };
+    row = live({ id: 2, description: 'After re-enable', tags: ['b'] }, NOW);
+    assert.strictEqual(await source.poll(stream), null, 'generation change starts a fresh baseline');
+    assert.deepStrictEqual(source.snapshot(97), { id: '2', description: 'After re-enable', tags: ['b'] });
+    row = live({ id: 3, description: 'Real next change', tags: ['b'] }, NOW);
+    assert.strictEqual((await source.poll(stream)).text, 'Real next change');
+
+    const { source: inFlightSource, reads } = deferredSource();
+    const mutable = { id: 98, is_live: 1, ai_derivation_enabled: 1, ai_derivation_generation: 1 };
+    const stale = inFlightSource.poll(mutable);
+    await settle();
+    mutable.ai_derivation_generation = 2;
+    reads[0].resolve(live({ id: 4, description: 'Stale read result', tags: ['c'] }, NOW));
+    assert.strictEqual(await stale, null, 'generation change during an in-flight read discards it');
+    assert.strictEqual(inFlightSource.snapshot(98), null);
+    const fresh = inFlightSource.poll(mutable);
+    await settle();
+    reads[1].resolve(live({ id: 5, description: 'Fresh baseline', tags: ['c'] }, NOW));
+    assert.strictEqual(await fresh, null, 'the next poll after a generation change is a baseline');
+    assert.strictEqual(inFlightSource.snapshot(98).description, 'Fresh baseline');
+});
+
 test('state is bounded to maxStreams, forgetting the least recently seen stream; forget/clear/snapshot work', async () => {
     const rows = new Map();
     const source = S.createSceneMomentSource({
