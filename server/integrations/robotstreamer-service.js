@@ -325,14 +325,51 @@ class RobotStreamerService {
 
     // Target lists are cached per token+robot for 5 minutes (plan-restream A2):
     // a second read inside the window makes no outbound call to robotstreamer.com.
-    async cachedRobotPageLoad(token, robotId, now = Date.now()) {
-        const key = `${token}::${robotId}`;
-        const cache = (this._pageLoadCache ||= new Map());
+    // Keys carry only a token hash (never the raw token), entries store only the
+    // extracted robot list, the map is bounded, concurrent cold reads coalesce
+    // onto one call, and a completion that finishes after an invalidation
+    // (login/validate/save/remove) is discarded instead of resurrecting stale
+    // targets. Only valid successes are cached: a provider error returned as
+    // HTTP 200 (no robots array) throws and is never stored, while a genuine
+    // empty list caches normally.
+    robotsCacheKey(token, robotId) {
+        return `${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}::${robotId}`;
+    }
+
+    invalidateRobotsCache(token) {
+        if (!token) return;
+        const prefix = `${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}::`;
+        const gens = (this._robotsGens ||= new Map());
+        gens.set(prefix, (gens.get(prefix) || 0) + 1); // pre-invalidation completions must not store
+        for (const map of [this._robotsCache, this._robotsInflight]) {
+            if (!map) continue;
+            for (const key of [...map.keys()]) if (key.startsWith(prefix)) map.delete(key);
+        }
+    }
+
+    async cachedRobots(token, robotId, now = Date.now()) {
+        const key = this.robotsCacheKey(token, robotId);
+        const prefix = key.slice(0, key.indexOf('::') + 2);
+        const gens = (this._robotsGens ||= new Map());
+        const startGen = gens.get(prefix) || 0;
+        const cache = (this._robotsCache ||= new Map());
         const hit = cache.get(key);
-        if (hit && now - hit.at < 5 * 60_000) return hit.pageData;
-        const pageData = await this.robotPageLoad(token, robotId);
-        cache.set(key, { pageData, at: now });
-        return pageData;
+        if (hit && now - hit.at < 5 * 60_000) return hit.robots;
+        const inflight = (this._robotsInflight ||= new Map());
+        const pending = inflight.get(key);
+        if (pending) return pending;
+        const p = (async () => {
+            const pageData = await this.robotPageLoad(token, robotId);
+            if (!Array.isArray(pageData?.robots)) throw new Error('RobotStreamer returned an invalid robot list');
+            const robots = this.extractAvailableRobots(pageData);
+            if ((gens.get(prefix) || 0) === startGen) {
+                cache.set(key, { robots, at: now });
+                while (cache.size > 500) cache.delete(cache.keys().next().value);
+            }
+            return robots;
+        })().finally(() => { if (inflight.get(key) === p) inflight.delete(key); });
+        inflight.set(key, p);
+        return p;
     }
 
     async robotPageLoad(token, robotId) {
@@ -455,6 +492,8 @@ class RobotStreamerService {
             console.warn('[RobotStreamer] get_user_settings failed:', err.message);
         }
 
+        this.invalidateRobotsCache(token); // a fresh sign-in supersedes any cached target list
+
         return {
             token,
             user_name: resolvedName,
@@ -471,6 +510,7 @@ class RobotStreamerService {
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
+        this.invalidateRobotsCache(resolvedToken); // validation just refreshed upstream truth
         const tokenPayload = this.decodeToken(resolvedToken) || {};
         const endpoints = this.parseEndpoints(pageData);
         const titleData = pageData?.title_data || {};

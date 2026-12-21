@@ -60,8 +60,7 @@ router.get('/integration', requireAuth, async (req, res) => {
         // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
         if (row?.token && row?.robot_id) {
             try {
-                const pageData = await robotStreamerService.cachedRobotPageLoad(row.token, row.robot_id);
-                availableRobots = robotStreamerService.extractAvailableRobots(pageData);
+                availableRobots = await robotStreamerService.cachedRobots(row.token, row.robot_id);
             } catch {
                 // Non-fatal — dropdown just stays empty, user can re-validate
             }
@@ -237,7 +236,9 @@ router.delete('/integration', requireAuth, async (req, res) => {
         for (const stream of await liveStreamsForConfig(req.user.id, slotId)) {
             robotStreamerService.stopForStream(stream.id);
         }
+        const removed = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         await db.deleteRobotStreamerIntegrationForSlot(req.user.id, slotId);
+        if (removed?.token) robotStreamerService.invalidateRobotsCache(removed.token);
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message || 'Failed to remove RobotStreamer settings' });
