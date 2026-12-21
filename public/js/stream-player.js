@@ -5521,3 +5521,28 @@ async function _updateStreamStats() {
     const esc2 = (s) => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     body.innerHTML = rows.map(([k, v]) => `<span class="ssp-k">${esc2(k)}</span><span class="ssp-v">${esc2(v)}</span>`).join('');
 }
+
+// The owner, 12-21: "too easy to accidentally seek … when the controls aren't visible … you can accidentally tap or
+// click in that area and jump around even tho you didn't even see the controls yet; make it wait". A press on the control
+// strip only counts once the strip is fully shown (its fade done); a press while it is hidden or still fading in only
+// shows it, and the click that follows is dropped too. Touch keeps it shown 3.5 s after the last press.
+(function ovControlsWake() {
+    if (typeof document === 'undefined') return;
+    // drop: until when presses are dropped; held: a dropped gesture is still down (its release ends it, plus the click)
+    let drop = 0, held = false, hide = 0;
+    const guard = (e) => {
+        const o = e.target && e.target.closest ? e.target.closest('#video-overlay') : null;
+        const now = performance.now();
+        if (held && /^(pointerup|touchend|mouseup|pointercancel|touchcancel)$/.test(e.type)) { held = false; drop = now + 350; }
+        if (!o) return;
+        if (now > drop && /^(pointerdown|touchstart|mousedown)$/.test(e.type)) {
+            if (!(parseFloat(getComputedStyle(o).opacity) > 0.98)) { drop = Infinity; held = true; }
+            o.style.opacity = '1';
+            clearTimeout(hide);
+            hide = setTimeout(() => { o.style.opacity = ''; }, 3500);
+        }
+        if (now < drop) { e.preventDefault(); e.stopImmediatePropagation(); }
+    };
+    ['pointerdown', 'touchstart', 'mousedown', 'pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel', 'click']
+        .forEach((t) => document.addEventListener(t, guard, { capture: true, passive: false }));
+})();
