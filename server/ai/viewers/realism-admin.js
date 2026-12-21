@@ -60,6 +60,7 @@ const REPORT_REASONS = new Set([
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_INSTANT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+const NUMERIC_ANSWER_KEY_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function isRecord(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -356,6 +357,10 @@ function parseJudgeAnswerObject(raw) {
     return null;
 }
 
+function isNumericAnswerKey(value) {
+    return NUMERIC_ANSWER_KEY_RE.test(value);
+}
+
 function resolveAnswers(key, parsed) {
     const answers = Object.create(null);
     if (!isRecord(parsed) || !Array.isArray(key)) return answers;
@@ -374,37 +379,43 @@ function resolveAnswers(key, parsed) {
     };
 
     const pairCount = key.length;
-    const consumed = new Set();
-    const assigned = new Array(pairCount).fill(false);
+    const entries = new Array(pairCount).fill(null);
+    const collected = new Map();
 
-    // The judge sees displayed pair numbers 1..N, so numeric labels always bind to displayed positions and
-    // never to a stored pair id that happens to collide with another pair's position.
+    const collect = (index, pick) => {
+        if (!pick) return;
+        const current = collected.get(index);
+        if (!current) {
+            collected.set(index, { pick, conflicted: false });
+            return;
+        }
+        if (current.pick !== pick) current.conflicted = true;
+    };
+
     for (let i = 0; i < pairCount; i += 1) {
         const entry = key[i];
         if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) continue;
-        const positionKey = String(i + 1);
-        const pick = readPick(positionKey);
-        if (!pick) continue;
-        if (hasOwn(answers, entry.id)) continue;
-        answers[entry.id] = pick;
-        consumed.add(positionKey);
-        assigned[i] = true;
+        entries[i] = entry;
+
+        // The judge sees displayed pair numbers 1..N, so numeric labels bind only to displayed positions and
+        // never fall back to a stored pair id (including unmatched or out-of-range numbers).
+        const positionPick = readPick(String(i + 1));
+        if (positionPick) collect(i, positionPick);
+
+        // Stored-id keys are a non-numeric fallback only; numeric stored ids are reserved for displayed positions.
+        if (!isNumericAnswerKey(entry.id)) {
+            const idPick = readPick(entry.id);
+            if (idPick) collect(i, idPick);
+        }
     }
 
-    // Stored-id keys are a fallback for non-position labels (e.g. "p1"); never reuse a consumed position key.
     for (let i = 0; i < pairCount; i += 1) {
-        if (assigned[i]) continue;
-        const entry = key[i];
-        if (!isRecord(entry) || typeof entry.id !== 'string' || !entry.id) continue;
-        const id = entry.id;
-        if (consumed.has(id) || hasOwn(answers, id)) continue;
-        if (/^[1-9]\d*$/.test(id)) {
-            const position = Number(id);
-            if (Number.isSafeInteger(position) && position >= 1 && position <= pairCount) continue;
-        }
-        const pick = readPick(id);
-        if (!pick) continue;
-        answers[id] = pick;
+        const entry = entries[i];
+        if (!entry) continue;
+        const state = collected.get(i);
+        if (!state || state.conflicted) continue;
+        if (hasOwn(answers, entry.id)) continue;
+        answers[entry.id] = state.pick;
     }
     return answers;
 }

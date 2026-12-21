@@ -401,16 +401,75 @@ async function main() {
         realism: 50, judge_accuracy: 50, reason: null,
     }, 'mixed displayed-position and stored-id keys both resolve without dropping valid picks');
 
-    const positionBeatsStoredId = await runFixed(async () => ({ 1: 'A', p1: 'B' }), {
+    const unmatchedNumericStoredId = await runFixed(async () => ({ 2: 'B' }), {
+        deps: {
+            pairs: [{ id: '2', a: ['a'], b: ['b'] }],
+            key: [{ id: '2', realSide: 'a' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(unmatchedNumericStoredId), {
+        ok: true, pairs: 1, judged: 0, fooled: 0, real_correct: 0,
+        realism: null, judge_accuracy: null, reason: 'no_judged_pairs',
+    }, 'an unmatched numeric answer never falls back to a stored pair id');
+    assert.ok(renderRealismAdminCard(unmatchedNumericStoredId).includes('not enough judged pairs'));
+    assert.ok(!renderRealismAdminCard(unmatchedNumericStoredId).includes('%'));
+
+    const conflictingPositionAndStoredId = await runFixed(async () => ({ 1: 'A', p1: 'B' }), {
         deps: {
             pairs: [{ id: 'p1', a: ['a'], b: ['b'] }, { id: 'p2', a: ['a'], b: ['b'] }],
             key: [{ id: 'p1', realSide: 'a' }, { id: 'p2', realSide: 'b' }],
         },
     });
-    assert.deepStrictEqual(pickSummary(positionBeatsStoredId), {
+    assert.deepStrictEqual(pickSummary(conflictingPositionAndStoredId), {
+        ok: true, pairs: 2, judged: 0, fooled: 0, real_correct: 0,
+        realism: null, judge_accuracy: null, reason: 'no_judged_pairs',
+    }, 'conflicting displayed-position and stored-id picks for one pair are ignored');
+
+    const agreeingPositionAndStoredId = await runFixed(async () => ({ 2: 'b', p2: 'B' }), {
+        deps: {
+            pairs: [{ id: 'p1', a: ['a'], b: ['b'] }, { id: 'p2', a: ['a'], b: ['b'] }],
+            key: [{ id: 'p1', realSide: 'a' }, { id: 'p2', realSide: 'b' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(agreeingPositionAndStoredId), {
         ok: true, pairs: 2, judged: 1, fooled: 0, real_correct: 1,
         realism: 0, judge_accuracy: 100, reason: null,
-    }, 'a displayed position key wins over a conflicting stored-id key');
+    }, 'agreeing position and stored-id keys bind once when unambiguous');
+
+    for (const storedId of ['0', '02', '-1', '1.0', '1e2']) {
+        const numericStoredId = await runFixed(async () => ({ [storedId]: 'A' }), {
+            deps: {
+                pairs: [{ id: storedId, a: ['a'], b: ['b'] }],
+                key: [{ id: storedId, realSide: 'a' }],
+            },
+        });
+        assert.deepStrictEqual(pickSummary(numericStoredId), {
+            ok: true, pairs: 1, judged: 0, fooled: 0, real_correct: 0,
+            realism: null, judge_accuracy: null, reason: 'no_judged_pairs',
+        }, `numeric answer ${storedId} never falls back to stored id`);
+    }
+
+    const positionalWithNumericStoredId = await runFixed(async () => ({ 1: 'A' }), {
+        deps: {
+            pairs: [{ id: '2', a: ['a'], b: ['b'] }],
+            key: [{ id: '2', realSide: 'a' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(positionalWithNumericStoredId), {
+        ok: true, pairs: 1, judged: 1, fooled: 0, real_correct: 1,
+        realism: 0, judge_accuracy: 100, reason: null,
+    }, 'displayed position 1 still binds when the stored id is numeric');
+
+    const mixedUnmatchedNumericConflict = await runFixed(async () => ({ 2: 'A', p2: 'B' }), {
+        deps: {
+            pairs: [{ id: '2', a: ['a'], b: ['b'] }, { id: 'p2', a: ['a'], b: ['b'] }],
+            key: [{ id: '2', realSide: 'a' }, { id: 'p2', realSide: 'b' }],
+        },
+    });
+    assert.deepStrictEqual(pickSummary(mixedUnmatchedNumericConflict), {
+        ok: true, pairs: 2, judged: 0, fooled: 0, real_correct: 0,
+        realism: null, judge_accuracy: null, reason: 'no_judged_pairs',
+    }, 'numeric key 2 binds displayed pair 2 (not stored id 2), and conflicts with its stored-id key are ignored');
 
     const ignoredPositionExtras = await runFixed(async () => ({ 0: 'A', 3: 'B', p1: 'A', p2: 'C' }));
     assert.deepStrictEqual(pickSummary(ignoredPositionExtras), {
