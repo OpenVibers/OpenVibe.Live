@@ -690,15 +690,17 @@ async function resolveStreamId(channelUserId, opts) {
     }
     try {
         const db = require('../../db/database');
-        if (typeof db.getStreamByUserId !== 'function') return null;
-        const stream = await db.getStreamByUserId(channelUserId);
+        if (typeof db.getCurrentPublishedStyleBroadcast !== 'function' || typeof db.isAiDerivationEnabledStrict !== 'function') return null;
+        // Consent must be confirmed before and after the broadcast lookup: a missing/errored lookup is denial.
+        if (await db.isAiDerivationEnabledStrict(channelUserId) !== true) return null;
+        const stream = await db.getCurrentPublishedStyleBroadcast(channelUserId);
         if (!stream || typeof stream !== 'object') return null;
         if (stream.user_id != null && Number(stream.user_id) !== channelUserId) return null;
         if (stream.is_live != null && !(stream.is_live === true || Number(stream.is_live) === 1)) return null;
         if (stream.ended_at != null && String(stream.ended_at).trim() !== '') return null;
         const visibility = token(stream.visibility || stream.privacy || stream.audience);
         if (visibility && visibility !== 'public') return null;
-        if (typeof db.isAiDerivationEnabled === 'function' && !await db.isAiDerivationEnabled(channelUserId)) return null;
+        if (await db.isAiDerivationEnabledStrict(channelUserId) !== true) return null;
         return positiveId(stream.id);
     } catch {
         return null;
@@ -742,14 +744,13 @@ async function readRealismWindows(channelUserId, options = {}) {
             ? opts.readViewerStyleMessages
             : (typeof chatClient.readViewerStyleMessages === 'function' ? chatClient.readViewerStyleMessages : null);
         if (typeof readScoped !== 'function') return [];
-        let scopedOut;
+        let preflightScoped;
         try {
-            scopedOut = await readScoped({ stream_id: streamId, channel_user_id: numericId, limit });
+            preflightScoped = await readScoped({ stream_id: streamId, channel_user_id: numericId, limit });
         } catch {
             return [];
         }
-        if (!scopedOut || scopedOut.ok === false || !Array.isArray(scopedOut.messages)) return [];
-        const humanRows = scopedOut.messages.slice().reverse();   // Chat answers newest-first
+        if (!preflightScoped || preflightScoped.ok === false || !Array.isArray(preflightScoped.messages)) return [];
 
         let genericOut = null;
         try {
@@ -758,6 +759,20 @@ async function readRealismWindows(channelUserId, options = {}) {
         } catch {
             genericOut = null;
         }
+        // Reconfirm consent and the current published broadcast after the later ordinary-history read;
+        // a replacement/stop/revocation here discards both cohorts (including the preflight snapshot).
+        const currentStreamId = await resolveStreamId(numericId, opts);
+        if (currentStreamId !== streamId) return [];
+        // The final consent-scoped human snapshot is the last await: author opt-out, deletion, moderation
+        // filter, relay hide, expiry and stream replacement during the ordinary read are all reflected.
+        let scopedOut;
+        try {
+            scopedOut = await readScoped({ stream_id: streamId, channel_user_id: numericId, limit });
+        } catch {
+            return [];
+        }
+        if (!scopedOut || scopedOut.ok === false || !Array.isArray(scopedOut.messages)) return [];
+        const humanRows = scopedOut.messages.slice().reverse();   // Chat answers newest-first
         const now = resolveNow(opts.now);
         const humanIds = new Set();
         for (const row of humanRows) {
@@ -770,6 +785,8 @@ async function readRealismWindows(channelUserId, options = {}) {
                 .filter((row) => {
                     if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
                     if (hasNumericId(row.id) && humanIds.has(String(Number(row.id)))) return false;
+                    const rowStream = normalizeIdentity(row.stream_id != null ? row.stream_id : (row.streamId != null ? row.streamId : (row.broadcast_id != null ? row.broadcast_id : row.broadcastId)));
+                    if (rowStream && rowStream !== String(streamId)) return false;
                     return classifyRow(row, now) === 'bot';
                 })
             : [];
