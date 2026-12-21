@@ -19,6 +19,7 @@ const store = process.env.LIVE_TEST_STORE || 'pglite';
 // DB dependency fails the guard instead of silently falling back to another DB.
 // The rest of the suite, explicit --full runs and real PostgreSQL keep the usual preload.
 const standaloneChrome = new Set([
+    'agent-wipe-chrome.test.js',
     'ai-clone-notice-chrome.test.js',
     'restream-issue-panel-chrome.test.js',
     'studio-preview-watch-chrome.test.js',

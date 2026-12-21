@@ -490,7 +490,7 @@ router.get('/:id/state', deskOrOwner, async (req, res) => {
                 wiped_at: row.plays_wiped_at ? service.iso(row.plays_wiped_at) : null,
                 wipe_requested_at: row.plays_wipe_requested_at ? service.iso(row.plays_wipe_requested_at) : null,
                 wipe_request_id: row.plays_wipe_request_id || null,
-                wipe_receipt: row.plays_wipe_receipt || null,
+                ...(req.ticket ? { wipe_receipt: row.plays_wipe_receipt || null } : {}),
             },
             // S4: the lines the desk has not read yet (it polls with the last id it spoke), and the voice it speaks
             // them in. The state contract's v2 shape carries both; Live never mixes the audio, the desk does.
@@ -608,26 +608,21 @@ router.put('/:id/plays', auth.publisher, async (req, res) => {
  */
 router.post('/:id/plays/queue', deskOrOwner, async (req, res) => {
     try {
-        const row = await load(req, res);
-        if (!row) return;
-        let next = await service.update(row, { set: { plays_queue: plays.cleanQueue(req.body || {}) } });
-        // The desk confirms a wipe by echoing the exact one-use receipt it was handed in state.
-        // Only that receipt, while the run is still live chatplays, stamps the completed reset —
-        // and consuming it (receipt cleared) makes a duplicate echo a no-op. A newer wipe press
-        // supersedes the receipt, so an overlapping desk's stale echo confirms nothing either.
-        const receipt = req.body && typeof req.body.wipe_receipt === 'string' ? req.body.wipe_receipt : '';
-        if (receipt && next.plays_wipe_receipt && receipt === next.plays_wipe_receipt
-            && next.state === 'live' && next.mode === 'chatplays') {
-            // The correlation id STAYS: a delayed Dock poll showing its own id with wiped_at
-            // stamped knows its wipe completed; a newer id means supersession. Only the pending
-            // stamp and the consumed receipt clear.
-            next = await service.update(next, {
-                set: {
-                    plays_wiped_at: new Date(), plays_wipe_receipt: null,
-                    plays_wipe_requested_at: null,
-                },
-            });
+        const row = req.agent;
+        const body = req.body || {};
+        const queue = plays.cleanQueue(body);
+        const isWipeReport = ['wipe_receipt', 'wipe_request_id', 'wipe_confirmed_at']
+            .some((key) => Object.hasOwn(body, key) && body[key] != null);
+        let next;
+        if (isWipeReport) {
+            if (!req.ticket) return fail(res, 403, 'desk_wipe_required', 'Only the publishing desk may confirm a wipe');
+            const receipt = typeof body.wipe_receipt === 'string' ? body.wipe_receipt : null;
+            next = await service.confirmWipe(row, { ticketId: req.ticket.id, receipt, id: body.wipe_request_id, queue })
+                || await service.getByManagedStreamId(row.managed_stream_id);
+        } else {
+            next = await service.update(row, { set: { plays_queue: queue } });
         }
+        if (!next) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         res.set('Cache-Control', 'no-store');
         res.json({ plays: plays.playsState(next), top: plays.queueTop(next, 3) });
     } catch (err) {
@@ -737,36 +732,28 @@ router.post('/:id/control', auth.viewer, async (req, res) => {
         } else if (control === 'end') {
             next = await service.end(row, { reason: `ended_by_${role}` });
         } else if (control === 'wipe') {
-            // S6: Wipe stops the run and resets the sandbox — but only a live chatplays run can be
-            // wiped, and the stamp records the REQUEST. wiped_at moves only when the desk confirms
-            // the reset is done (its queue report echoes this instant back).
-            if (row.state !== 'live' || row.mode !== 'chatplays') {
-                return fail(res, 409, 'wipe_not_chatplays', 'Wipe needs a live chatplays stream');
-            }
-            next = await service.update(row, {
-                set: {
-                    plays_wipe_requested_at: new Date(),
-                    plays_wipe_request_id: `wrq_${crypto.randomBytes(6).toString('hex')}`,
-                    plays_wipe_receipt: `wrp_${crypto.randomBytes(9).toString('hex')}`,
-                },
-            });
+            next = await service.requestWipe(row, by);
+            if (!next) return fail(res, 409, 'wipe_not_chatplays', 'Wipe needs a live chatplays stream');
         }
-        await require('../db/database').run(
-            `INSERT INTO agent_stream_controls (managed_stream_id, control, by_handle, by_role, paused, paused_by)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [row.managed_stream_id, control, handle, role, control === 'pause' ? paused : null,
-                control === 'pause' ? (paused ? handle : null) : (Number(next.paused) ? next.paused_by : null)]
-        );
+        if (control !== 'wipe') {
+            await require('../db/database').run(
+                `INSERT INTO agent_stream_controls (managed_stream_id, control, by_handle, by_role, paused, paused_by)
+                 VALUES (?, ?, ?, ?, ?, ?)`,
+                [row.managed_stream_id, control, handle, role, control === 'pause' ? paused : null,
+                    control === 'pause' ? (paused ? handle : null) : (Number(next.paused) ? next.paused_by : null)]
+            );
+        }
         res.set('Cache-Control', 'no-store');
         res.json({
-            control: { control, by, at: new Date().toISOString(), stream: row.public_id, paused_by: Number(next.paused) ? next.paused_by : null },
+            control: { control, by, at: control === 'wipe' ? service.iso(next.plays_wipe_requested_at) : new Date().toISOString(),
+                stream: row.public_id, paused_by: Number(next.paused) ? next.paused_by : null },
             paused: !!Number(next.paused), paused_by: next.paused_by || null,
             curtain: { up: !!Number(next.curtain_up) },
             muted: !!Number(next.voice_muted),
             state: next.state,
             // A wipe press answers with its public correlation id, so the presser can correlate
             // acceptance → confirmation (or supersession) on later polls without the receipt.
-            ...(control === 'wipe' ? { wipe_request_id: next.plays_wipe_request_id || null } : {}),
+            ...(control === 'wipe' ? { wipe_request_id: next.plays_wipe_request_id } : {}),
         });
     } catch (err) {
         console.error('[AgentStream] control failed:', err.message);

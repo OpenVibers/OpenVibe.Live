@@ -44,7 +44,6 @@ function playsState(row) {
         wiped_at: r.plays_wiped_at ? new Date(r.plays_wiped_at).toISOString() : null,
         wipe_requested_at: r.plays_wipe_requested_at ? new Date(r.plays_wipe_requested_at).toISOString() : null,
         wipe_request_id: r.plays_wipe_request_id || null,
-        wipe_receipt: r.plays_wipe_receipt || null,
         queue: { requests, current: queue.current || null, reported_at: queue.reported_at || null },
     };
 }

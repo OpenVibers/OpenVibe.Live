@@ -18,6 +18,7 @@
 const assert = require('assert');
 const http = require('http');
 const express = require('express');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 process.env.NODE_ENV = 'test';
 const quiet = console.log;
@@ -88,16 +89,20 @@ async function check(name, fn) {
         visibility: 'public', copilotReady: true,
     });
 
+    const issueTicket = async () => (await require('../server/agent-streams/tickets').issuePublish(stream.managed_stream_id)).ticket;
+    const phase = new AsyncLocalStorage();
     const app = express();
+    app.use((req, res, next) => phase.run(req.get('x-test-phase'), next));
     app.use(express.json());
     app.use((req, res, next) => { req.user = { 1: ann }[req.get('x-test-user')] || null; next(); });
     app.use('/api/streams/agent', require('../server/agent-streams/routes'));
     const server = await new Promise((ok) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => ok(s)); });
     const base = `http://127.0.0.1:${server.address().port}`;
-    const call = async (method, url, { as = 0, body, token, subject } = {}) => {
+    const call = async (method, url, { as = 0, body, token, subject, stage } = {}) => {
         const headers = { 'Content-Type': 'application/json', 'x-test-user': String(as) };
         if (token) headers.authorization = `Bearer ${token}`;
         if (subject) headers['x-ov-subject'] = subject;
+        if (stage) headers['x-test-phase'] = stage;
         const res = await fetch(`${base}${url}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
         const text = await res.text();
         let data = {}; try { data = text ? JSON.parse(text) : {}; } catch { data = { text }; }
@@ -351,77 +356,266 @@ async function check(name, fn) {
         assert.strictEqual(chatCalls.length, before, 'Live asks nobody to run anything');
     });
 
-    await check('wipe: request first, stamp only when the desk confirms with the one-use receipt; refused unless live chatplays', async () => {
-        await db.getDb().prepare("UPDATE agent_streams SET state = 'live', mode = 'chatplays' WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)").run(stream.public_id);
-        const stranger = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 0, body: { control: 'wipe' } });
-        assert.strictEqual(stranger.status, 403, JSON.stringify(stranger.data));
-        const before = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.strictEqual(before.status, 200, JSON.stringify(before.data));
-        assert.strictEqual(before.data.plays.wiped_at, null, 'no confirmed wipe yet');
-        assert.strictEqual(before.data.plays.wipe_requested_at, null, 'and no wipe requested');
-        assert.strictEqual(before.data.plays.wipe_request_id, null, 'and no wipe correlation id');
-        assert.strictEqual(before.data.plays.wipe_receipt, null, 'and no confirmation receipt outstanding');
-        assert.strictEqual(before.data.paused, false, 'the pinned state carries pause for the desk');
+    const agent = '/api/streams/agent/' + stream.public_id;
+    const press = (stage) => call('POST', agent + '/control', { as: 1, stage, body: { control: 'wipe' } });
+    const state = (auth = {}, suffix = '') => call('GET', agent + '/state' + suffix, auth);
+    const report = (token, body = {}, stage) => call('POST', agent + '/plays/queue', { token, stage, body: { requests: [], current: null, ...body } });
+    const streamSQL = async (set, params = []) => raw.prepare(
+        'UPDATE agent_streams SET ' + set + ' WHERE managed_stream_id = ?'
+    ).run(...params, stream.managed_stream_id);
+    const cleanWipe = () => streamSQL("mode = 'chatplays', state = 'live', plays_wipe_requested_at = NULL, "
+        + "plays_wipe_receipt = NULL, plays_wipe_request_id = NULL, plays_wiped_at = NULL");
+    const noReceipt = (out, receipt) => {
+        assert.ok(!JSON.stringify(out).includes('wipe_receipt'), 'receipt field is not serialized');
+        if (receipt) assert.ok(!JSON.stringify(out).includes(receipt), 'receipt value is not serialized');
+    };
 
-        const r = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
+    await check('wipe: authorized acceptance, desk-only pending receipt, list/detail and both polls preserve the public ID', async () => {
+        await cleanWipe();
+        const token = await issueTicket();
+        assert.strictEqual((await call('POST', agent + '/control', { body: { control: 'wipe' } })).status, 403);
+        const before = await state({ token });
+        assert.strictEqual(before.status, 200);
+        assert.deepStrictEqual(before.data.plays, { wipe_requested_at: null, wipe_request_id: null, wipe_receipt: null, wiped_at: null });
+        const r = await press();
         assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+        const id = r.data.wipe_request_id;
         assert.strictEqual(r.data.control.control, 'wipe');
-        assert.match(r.data.wipe_request_id, /^wrq_[0-9a-f]{12}$/, 'acceptance returns the wipe correlation id');
-        const requested = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.ok(requested.data.plays.wipe_requested_at, 'the desk poll carries the wipe REQUEST');
-        assert.match(requested.data.plays.wipe_request_id, /^wrq_[0-9a-f]{12}$/, 'with its public correlation id');
-        assert.strictEqual(requested.data.plays.wipe_request_id, r.data.wipe_request_id, 'the poll carries the id acceptance returned');
-        assert.match(requested.data.plays.wipe_receipt, /^wrp_[0-9a-f]{18}$/, 'and the one-use receipt that confirms it');
-        assert.strictEqual(requested.data.plays.wiped_at, null, 'a request is not reported as a completed reset');
+        assert.strictEqual(r.data.control.stream, stream.public_id);
+        assert.match(id, /^wrq_[0-9a-f]{12}$/);
+        const d = await state({ token });
+        const receipt = d.data.plays.wipe_receipt;
+        assert.match(receipt, /^wrp_[0-9a-f]{18}$/);
+        assert.strictEqual(d.data.plays.wipe_requested_at, r.data.control.at);
+        assert.strictEqual(d.data.plays.wiped_at, null);
+        for (const suffix of ['', '?after=0']) {
+            const desk = await state({ token }, suffix);
+            const owner = await state({ as: 1 }, suffix);
+            assert.strictEqual(desk.status, 200);
+            assert.strictEqual(owner.status, 200);
+            assert.deepStrictEqual(desk.data.plays, d.data.plays);
+            const { wipe_receipt, ...publicWipe } = desk.data.plays;
+            assert.deepStrictEqual(owner.data.plays, publicWipe);
+            noReceipt(owner.data, receipt);
+        }
+        assert.strictEqual((await state()).status, 401);
+        noReceipt(r.data, receipt);
+        const settings = await call('PUT', agent + '/plays', { as: 1, body: { time_box_minutes: 14 } });
+        assert.strictEqual(settings.status, 200);
+        assert.strictEqual(settings.data.plays.wipe_request_id, id);
+        noReceipt(settings.data, receipt);
+        const list = await call('GET', '/api/streams/agent/mine', { as: 1 });
+        assert.strictEqual(list.status, 200, JSON.stringify(list.data));
+        const item = list.data.streams.find((x) => x.id === stream.public_id);
+        for (const itemView of [item, (await call('GET', agent)).data.stream, (await call('GET', agent, { as: 1 })).data.stream]) {
+            assert.strictEqual(itemView.plays_wipe_request_id, id);
+            assert.strictEqual(itemView.plays_wipe_requested_at, d.data.plays.wipe_requested_at);
+            assert.strictEqual(itemView.plays_wiped_at, null);
+            noReceipt(itemView, receipt);
+        }
+        const ordinary = await call('POST', agent + '/plays/queue', { as: 1, body: { requests: [{ request_id: 'ordinary', text: 'Move left' }] } });
+        assert.strictEqual(ordinary.status, 200);
+        assert.strictEqual(ordinary.data.plays.wipe_request_id, id);
+        assert.strictEqual(ordinary.data.plays.queue.requests[0].request_id, 'ordinary');
+        noReceipt(ordinary.data, receipt);
+        const log = await call('GET', agent + '/controls', { as: 1 });
+        assert.ok(log.data.controls.some((c) => c.control === 'wipe' && c.at === r.data.control.at));
+        noReceipt(log.data, receipt);
+    });
 
-        // List rows correlate the request by id and never carry the receipt itself.
-        const rowNow = await db.getDb().prepare('SELECT * FROM agent_streams WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').get(stream.public_id);
-        const view = service.publicView(rowNow);
-        assert.strictEqual(view.plays_wipe_request_id, requested.data.plays.wipe_request_id, 'list rows carry the correlation id');
-        assert.ok(!('plays_wipe_receipt' in view), 'the confirmation receipt never rides a list row');
+    await check('wipe: receipt-only and ID-bound desk reports complete once; stale, mismatched and legacy reports change neither wipe nor queue', async () => {
+        await cleanWipe();
+        const token = await issueTicket();
+        const first = await press();
+        const firstReceipt = (await state({ token })).data.plays.wipe_receipt;
+        const second = await press();
+        const pending = (await state({ token })).data.plays;
+        const nextId = second.data.wipe_request_id;
+        assert.notStrictEqual(first.data.wipe_request_id, nextId);
+        assert.notStrictEqual(firstReceipt, pending.wipe_receipt);
+        const q = { requests: [{ request_id: 'fresh', text: 'Move left' }] };
+        await report(token, q);
+        for (const b of [
+            { wipe_receipt: firstReceipt, wipe_request_id: first.data.wipe_request_id },
+            { wipe_receipt: pending.wipe_receipt, wipe_request_id: first.data.wipe_request_id },
+            { wipe_confirmed_at: pending.wipe_requested_at },
+        ]) {
+            const refused = await report(token, b);
+            assert.strictEqual(refused.status, 200, JSON.stringify(refused.data));
+            assert.strictEqual(refused.data.plays.queue.requests[0].request_id, 'fresh');
+            assert.strictEqual(refused.data.plays.wipe_request_id, nextId);
+            assert.strictEqual(refused.data.plays.wiped_at, null);
+            noReceipt(refused.data);
+        }
+        const complete = await report(token, { wipe_receipt: pending.wipe_receipt }); // existing desk compatibility
+        assert.strictEqual(complete.status, 200, JSON.stringify(complete.data));
+        assert.strictEqual(complete.data.plays.wipe_request_id, nextId);
+        assert.strictEqual(complete.data.plays.wipe_requested_at, null);
+        assert.ok(complete.data.plays.wiped_at);
+        noReceipt(complete.data);
+        const dup = await report(token, { ...q, wipe_receipt: pending.wipe_receipt, wipe_request_id: nextId });
+        assert.strictEqual(dup.data.plays.wiped_at, complete.data.plays.wiped_at);
+        assert.strictEqual(dup.data.plays.wipe_request_id, nextId);
+        assert.deepStrictEqual(dup.data.plays.queue, complete.data.plays.queue);
+        noReceipt(dup.data);
+        const delayed = await state({ as: 1 }, '?after=0');
+        assert.deepStrictEqual(delayed.data.plays, {
+            wipe_requested_at: null, wipe_request_id: nextId, wiped_at: complete.data.plays.wiped_at
+        });
+        const third = await press();
+        const next = (await state({ token }, '?after=0')).data.plays;
+        assert.strictEqual(next.wiped_at, delayed.data.plays.wiped_at, 'prior completion is retained while a newer wipe is pending');
+        assert.notStrictEqual(next.wipe_request_id, nextId);
+        assert.ok(next.wipe_requested_at);
+        const bound = await report(token, { wipe_receipt: next.wipe_receipt, wipe_request_id: third.data.wipe_request_id });
+        assert.strictEqual(bound.data.plays.wipe_request_id, third.data.wipe_request_id);
+        assert.strictEqual(bound.data.plays.wipe_requested_at, null);
+        assert.strictEqual((await state({ token })).data.plays.wipe_receipt, null);
+    });
 
-        // A stale echo confirms nothing — neither a foreign receipt nor the old timestamp echo.
-        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: 'wrp_000000000000000000' } });
-        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_confirmed_at: requested.data.plays.wipe_requested_at } });
-        const stale = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.strictEqual(stale.data.plays.wiped_at, null, 'a foreign echo confirms nothing');
+    // Hold a request after its first write commits, then let a second press finish. On the old
+    // update+reread path the hold is the SELECT boundary, on the guarded path it is the commit.
+    await check('wipe: two overlapping successful presses return their own accepted IDs', async () => {
+        await cleanWipe();
+        const token = await issueTicket();
+        const realGet = db.get;
+        const realTx = db.tx;
+        let reached, resume, held = false, first;
+        const atBoundary = new Promise((resolve) => { reached = resolve; });
+        const release = new Promise((resolve) => { resume = resolve; });
+        const holdOnce = async () => {
+            if (!held) { held = true; reached(); await release; }
+        };
+        db.get = async (sql, params) => {
+            if (phase.getStore() === 'first-wipe' && /WHERE ms\.id = \?/.test(sql)) await holdOnce();
+            return realGet(sql, params);
+        };
+        db.tx = async (...args) => {
+            const out = await realTx(...args);
+            if (phase.getStore() === 'first-wipe' && out?.plays_wipe_request_id) await holdOnce();
+            return out;
+        };
+        try {
+            first = press('first-wipe');
+            await Promise.race([atBoundary, first.then(() => { throw Error('first press never reached the post-commit barrier'); })]);
+            const firstPending = (await state({ token })).data.plays;
+            const second = await press();
+            const secondPending = (await state({ token })).data.plays;
+            resume();
+            const firstResponse = await first;
+            assert.strictEqual(firstResponse.status, 200);
+            assert.strictEqual(second.status, 200);
+            assert.strictEqual(firstResponse.data.wipe_request_id, firstPending.wipe_request_id);
+            assert.strictEqual(second.data.wipe_request_id, secondPending.wipe_request_id);
+            assert.notStrictEqual(firstResponse.data.wipe_request_id, second.data.wipe_request_id);
+        } finally {
+            resume();
+            db.get = realGet;
+            db.tx = realTx;
+            if (first) await first;
+        }
+    });
 
-        // A newer press supersedes the first receipt: its echo confirms nothing, the live one's does.
-        const again = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
-        assert.strictEqual(again.status, 200, JSON.stringify(again.data));
-        const superseding = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.notStrictEqual(superseding.data.plays.wipe_receipt, requested.data.plays.wipe_receipt, 'the newer press mints a new receipt');
-        assert.notStrictEqual(superseding.data.plays.wipe_request_id, requested.data.plays.wipe_request_id, 'and a new correlation id');
-        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: requested.data.plays.wipe_receipt } });
-        const superseded = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.strictEqual(superseded.data.plays.wiped_at, null, 'a superseded receipt confirms nothing');
+    // Each transition is written by the actual test database at the next statement boundary.
+    // Keep this interleaving deterministic on both Pg stores without racing wall-clock timers.
+    async function beforeWrite(stage, field, change, act) {
+        const get = db.get;
+        const run = db.run;
+        let fired = false;
+        const adjust = (exec) => async (sql, params) => {
+            if (!fired && phase.getStore() === stage && sql.includes('UPDATE agent_streams') && sql.includes(field)) {
+                fired = true;
+                await change();
+            }
+            return exec(sql, params);
+        };
+        db.get = adjust(get);
+        db.run = adjust(run);
+        try {
+            const out = await act();
+            assert.ok(fired, 'reached the write boundary');
+            return out;
+        } finally { db.get = get; db.run = run; }
+    }
 
-        // The desk echoes the exact live receipt: only then does the stamp move, and the request clears.
-        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: superseding.data.plays.wipe_receipt } });
-        const confirmed = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.ok(confirmed.data.plays.wiped_at, 'the desk confirmation stamps the completed reset');
-        assert.strictEqual(confirmed.data.plays.wipe_receipt, null, 'the consumed receipt is gone');
-        assert.strictEqual(confirmed.data.plays.wipe_request_id, superseding.data.plays.wipe_request_id, 'the confirmed correlation id persists for delayed polls');
-        assert.strictEqual(confirmed.data.plays.wipe_requested_at, null, 'no wipe is pending any more');
+    await check('wipe: write-time mode and state checks refuse ordinary crossings after the initial read', async () => {
+        for (const [column, value] of [['mode', 'watch'], ['state', 'ended']]) {
+            await cleanWipe();
+            const refused = await beforeWrite('request-crossing', 'plays_wipe_requested_at =', () => streamSQL(column + ' = ?', [value]),
+                () => press('request-crossing'));
+            assert.strictEqual(refused.status, 409, JSON.stringify(refused.data));
+            assert.strictEqual(refused.data.code, 'wipe_not_chatplays');
+            assert.strictEqual((await state({ as: 1 })).data.plays.wipe_request_id, null);
+        }
+    });
 
-        // A duplicate echo of the consumed receipt is a no-op: the stamp does not move.
-        await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: superseding.data.plays.wipe_receipt } });
-        const dup = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
-        assert.strictEqual(dup.data.plays.wiped_at, confirmed.data.plays.wiped_at, 'a duplicate echo stamps nothing twice');
-        assert.strictEqual(dup.data.plays.wipe_request_id, superseding.data.plays.wipe_request_id, 'a delayed poll still correlates its own completed wipe');
-        const log = await call('GET', `/api/streams/agent/${stream.public_id}/controls`, { as: 1 });
-        assert.ok(log.data.controls.some((c) => c.control === 'wipe'), 'the wipe is in the controls log beside the rest');
+    await check('wipe: a newer request or already-consumed request wins at the confirmation write', async () => {
+        for (const kind of ['superseded', 'duplicate']) {
+            await cleanWipe();
+            const token = await issueTicket();
+            const accepted = await press();
+            const pending = (await state({ token })).data.plays;
+            const q = { requests: [{ request_id: 'keep', text: 'Move right' }], current: null };
+            await report(token, q);
+            const replacement = 'wrq_ffeeaabbcc99';
+            const recorded = new Date('2025-05-18T19:56:17Z');
+            const outcome = await beforeWrite('confirm-crossing', 'plays_wiped_at =', async () => {
+                if (kind === 'superseded') {
+                    await streamSQL("plays_wipe_requested_at = now(), plays_wipe_request_id = ?, plays_wipe_receipt = ?, plays_queue = ?::jsonb",
+                        [replacement, 'wrp_99887766aabbccddee', JSON.stringify(q)]);
+                } else {
+                    await streamSQL("plays_wipe_requested_at = NULL, plays_wipe_receipt = NULL, plays_wiped_at = ?, plays_queue = ?::jsonb",
+                        [recorded, JSON.stringify(q)]);
+                }
+            }, () => report(token, { wipe_receipt: pending.wipe_receipt, wipe_request_id: accepted.data.wipe_request_id }, 'confirm-crossing'));
+            assert.strictEqual(outcome.status, 200, JSON.stringify(outcome.data));
+            assert.strictEqual(outcome.data.plays.queue.requests[0].request_id, 'keep');
+            const current = (await state({ token })).data.plays;
+            if (kind === 'superseded') {
+                assert.strictEqual(current.wipe_request_id, replacement);
+                assert.ok(current.wipe_requested_at);
+                assert.strictEqual(current.wiped_at, null);
+            } else {
+                assert.strictEqual(current.wipe_request_id, accepted.data.wipe_request_id);
+                assert.strictEqual(current.wipe_requested_at, null);
+                assert.strictEqual(current.wiped_at, recorded.toISOString());
+            }
+        }
+    });
 
-        // A stream that is not live chatplays refuses the wipe without dispatch.
-        const watch = await db.getDb().prepare('SELECT * FROM agent_streams WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').get(stream.public_id);
-        await db.getDb().prepare("UPDATE agent_streams SET mode = 'watch' WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)").run(stream.public_id);
-        const refused = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
-        assert.strictEqual(refused.status, 409, JSON.stringify(refused.data));
-        await db.getDb().prepare("UPDATE agent_streams SET mode = 'chatplays' WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)").run(stream.public_id);
-        await db.getDb().prepare('UPDATE agent_streams SET state = ? WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').run('ended', stream.public_id);
-        const endedRefused = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
-        assert.strictEqual(endedRefused.status, 409, 'an ended stream refuses too');
-        await db.getDb().prepare('UPDATE agent_streams SET state = ? WHERE managed_stream_id = (SELECT id FROM managed_streams WHERE public_id = ?)').run(watch.state, stream.public_id);
+    await check('wipe: audit failure rolls back acceptance; leaving chatplays cancels pending without erasing the last completion', async () => {
+        await cleanWipe();
+        const token = await issueTicket();
+        const done = '2025-05-18T19:56:17.000Z';
+        await streamSQL('plays_wiped_at = ?', [new Date(done)]);
+        const run = db.run;
+        db.run = async (sql, params) => {
+            if (phase.getStore() === 'audit-error' && sql.includes('INSERT INTO agent_stream_controls')) {
+                // Let the actual SQL constraint abort the transaction; do not merely mock a refusal.
+                return run(sql, params.map((v) => v === 'owner' ? 'synthetic-invalid-role' : v));
+            }
+            return run(sql, params);
+        };
+        try {
+            const failed = await press('audit-error');
+            assert.strictEqual(failed.status, 500);
+        } finally { db.run = run; }
+        assert.deepStrictEqual((await state({ token })).data.plays, {
+            wipe_requested_at: null, wipe_request_id: null, wipe_receipt: null, wiped_at: done
+        });
+        await press();
+        const pending = (await state({ token })).data.plays;
+        assert.ok(pending.wipe_receipt);
+        await service.update(await service.getByPublicId(stream.public_id), { set: { mode: 'watch' } });
+        await service.update(await service.getByPublicId(stream.public_id), { set: { mode: 'chatplays' } });
+        assert.deepStrictEqual((await state({ token })).data.plays, {
+            wipe_requested_at: null, wipe_request_id: null, wipe_receipt: null, wiped_at: done
+        });
+        await press();
+        await service.update(await service.getByPublicId(stream.public_id), { set: { state: 'ended' } });
+        assert.deepStrictEqual((await state({ as: 1 })).data.plays, {
+            wipe_requested_at: null, wipe_request_id: null, wiped_at: done
+        });
     });
 
     server.close();

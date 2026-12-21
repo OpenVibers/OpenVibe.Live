@@ -270,7 +270,7 @@ that capability by design, and the two known gaps are listed after it.
 | Curtain | Stream page, Dock, desk | The control raises it; the desk may set it (`POST /:id/curtain`) and reads `curtain.up`; viewers see the private screen |
 | Mute | Stream page, Dock | The control mutes the voice; the desk stops speaking within a second of the polled `muted` |
 | End | Stream page, Dock | The control ends the stream and the co-pilot reading; the task may run on off camera |
-| Wipe (S6) | Stream page, Dock | `POST .../control {control:'wipe'}` (live chatplays only, else 409) stamps `plays.wipe_requested_at`; the desk resets and echoes it as `wipe_confirmed_at` in its queue report, and only then does `plays.wiped_at` stamp the completed reset |
+| Wipe (S6) | Stream page, Dock | `POST .../control {control:'wipe'}` (live chatplays only, else 409) returns its own `wipe_request_id` and starts a pending request. A desk with the current publish ticket reads its private one-use `wipe_receipt` through `/state` and echoes it only after the reset in `POST .../plays/queue`. Only that current receipt completes the wipe; owners, lists and queue responses never receive it. |
 | Ticket revoke (kill switch) | Publisher API only | `DELETE /:id/ticket` (the owner's session counts as publisher): revokes every publish ticket and ends the WHIP session at once; no button on any surface |
 | Declare digest-ready | Codes / Actor task service | `POST /:id/copilot {ready:true}` with the publish token; Live refuses copilot mode until then (422) |
 | Read the room digest | Codes / Actor task service | Chat `chat.agent-digest@1`: newest 10 items / 1,500 chars, inside the fixed untrusted frame. The desk does not read it (`lines` in its state poll are the voice lines) |
@@ -282,9 +282,13 @@ Known gaps, recorded so they are not rediscovered as surprises:
 - **Wipe is pressed from the Dock, confirmed by the desk.** The Dock shows Wipe
   only for a live chatplays stream, bound to the stream on screen; Codes refuses
   a changed, ended or non-chatplays target, and Live stamps `wiped_at` only when
-  the desk echoes the request back. The pinned state contract (Contracts
-  `agent-stream-state.v3`) carries `plays` and the pause fields so a validating
-  desk no longer rejects the state whole.
+  the publishing desk echoes the current receipt back. The Dock can confirm
+  its own accepted request when a poll for that same stream has its public
+  `wipe_request_id`, a null `wipe_requested_at` and a non-null `wiped_at`. A different
+  id is not proof of completion, and a second press replaces the pending request.
+  Ending a stream or leaving chatplays drops any still-pending request. The
+  Contracts desk state (`agent-stream-state.v3`) carries the receipt; owner state
+  has only the public wipe fields.
 - **Ticket revoke has no button anywhere.** `DELETE /:id/ticket` is the
   publisher API (the owner's session counts as publisher): it revokes every
   publish ticket and ends the WHIP session at once. The owner-facing kill on

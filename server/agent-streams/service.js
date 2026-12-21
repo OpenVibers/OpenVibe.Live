@@ -299,8 +299,15 @@ async function update(row, { set = {}, event = null }) {
     let outbox;
     let stepOutbox;
     await db.getDb().tx(async () => {
+        // Leaving live chatplays abandons a still-pending request, not a recorded completion.
+        // Apply this to the row at the write, so a return to chatplays cannot dispatch an abandoned wipe.
+        const cancelsWipe = (Object.hasOwn(set, 'state') && set.state !== 'live')
+            || (Object.hasOwn(set, 'mode') && set.mode !== 'chatplays');
         await db.run(
-            `UPDATE agent_streams SET ${names.map((n) => `${n} = ?`).join(', ')}, updated_at = now() WHERE managed_stream_id = ?`,
+            `UPDATE agent_streams SET ${names.map((n) => `${n} = ?`).join(', ')}, updated_at = now()
+              ${cancelsWipe ? `, plays_wipe_request_id = CASE WHEN plays_wipe_requested_at IS NOT NULL THEN NULL ELSE plays_wipe_request_id END,
+                  plays_wipe_requested_at = NULL, plays_wipe_receipt = NULL` : ''}
+              WHERE managed_stream_id = ?`,
             [...names.map((n) => set[n]), row.managed_stream_id]
         );
         if (Object.prototype.hasOwnProperty.call(set, 'visibility') && set.visibility !== 'public') {
@@ -313,6 +320,53 @@ async function update(row, { set = {}, event = null }) {
     });
     if (outbox || stepOutbox) require('../events/stream-events').kick();
     return await getByManagedStreamId(row.managed_stream_id);
+}
+
+/**
+ * Queue exactly this wipe and log the acceptance in one transaction. The returned values come
+ * from this write, never from a reread which could already belong to a superseding request.
+ */
+async function requestWipe(row, by) {
+    const id = 'wrq_' + crypto.randomBytes(6).toString('hex');
+    const receipt = 'wrp_' + crypto.randomBytes(9).toString('hex');
+    return await db.tx(async () => {
+        const accepted = await db.get(
+            `UPDATE agent_streams SET plays_wipe_requested_at = now(),
+                    plays_wipe_request_id = ?, plays_wipe_receipt = ?, updated_at = now()
+              WHERE managed_stream_id = ? AND state = 'live' AND mode = 'chatplays'
+              RETURNING plays_wipe_request_id, plays_wipe_requested_at, paused, paused_by, curtain_up, voice_muted, state`,
+            [id, receipt, row.managed_stream_id]
+        );
+        if (!accepted) return null;
+        await db.run(
+            `INSERT INTO agent_stream_controls (managed_stream_id, control, by_handle, by_role, paused, paused_by, at)
+              VALUES (?, 'wipe', ?, ?, NULL, ?, ?)`,
+            [row.managed_stream_id, by.handle, by.role, Number(accepted.paused) ? accepted.paused_by : null, accepted.plays_wipe_requested_at]
+        );
+        return accepted;
+    });
+}
+
+/**
+ * A report carrying a receipt either applies once to the current pending wipe and queue, or
+ * changes neither. Receipt-only desks still work; desks supplying a public id must match it too.
+ */
+async function confirmWipe(row, { ticketId, receipt, id, queue }) {
+    if (!/^wrp_[0-9a-f]{18}$/.test(receipt || '')
+        || (id !== undefined && (typeof id !== 'string' || !/^wrq_[0-9a-f]{12}$/.test(id)))) return null;
+    return (await db.get(
+        `UPDATE agent_streams SET plays_queue = ?::jsonb, plays_wiped_at = now(),
+                plays_wipe_receipt = NULL, plays_wipe_requested_at = NULL, updated_at = now()
+          WHERE managed_stream_id = ? AND state = 'live' AND mode = 'chatplays'
+            AND plays_wipe_requested_at IS NOT NULL AND plays_wipe_request_id IS NOT NULL
+            AND plays_wipe_receipt = ? ${id === undefined ? '' : 'AND plays_wipe_request_id = ?'}
+            AND EXISTS (SELECT 1 FROM agent_publish_tickets t
+                        WHERE t.id = ? AND t.managed_stream_id = agent_streams.managed_stream_id
+                          AND t.revoked_at IS NULL AND t.expires_at > now())
+          RETURNING plays_time_box_minutes, plays_cap_cents, plays_spent_cents, plays_armed_at,
+                    plays_wiped_at, plays_wipe_requested_at, plays_wipe_request_id, plays_queue`,
+        [JSON.stringify(queue), row.managed_stream_id, receipt, ...(id === undefined ? [] : [id]), ticketId]
+    )) || null;
 }
 
 /** The publish session attached (the WHIP POST asked for a stream): state live, start the work clock. */
@@ -511,6 +565,6 @@ module.exports = {
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
-    create, update, markPublishing, end, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
+    create, update, requestWipe, confirmWipe, markPublishing, end, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
     mayView, syncChatRoom, closeChatRoom,
 };
