@@ -5525,23 +5525,33 @@ async function _updateStreamStats() {
 // The owner, 12-21: "too easy to accidentally seek … when the controls aren't visible … you can accidentally tap or
 // click in that area and jump around even tho you didn't even see the controls yet; make it wait". A press on the control
 // strip only counts once the strip is fully shown (its fade done); a press while it is hidden or still fading in only
-// shows it, and the click that follows is dropped too. Touch keeps it shown 3.5 s after the last press.
+// shows it: that one gesture (its down, its release, the click it makes) does nothing, the next press works at once,
+// and the keyboard always does. Touch keeps it shown 3.5 s after the last press.
 (function ovControlsWake() {
     if (typeof document === 'undefined') return;
-    // drop: until when presses are dropped; held: a dropped gesture is still down (its release ends it, plus the click)
-    let drop = 0, held = false, hide = 0;
+    // held: the rejected gesture, still down; until: its trailing events after it lifts (touchend, mouse compat, its click)
+    let held = null, until = 0, hide = 0;
+    const stop = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
     const guard = (e) => {
-        const o = e.target && e.target.closest ? e.target.closest('#video-overlay') : null;
-        const now = performance.now();
-        if (held && /^(pointerup|touchend|mouseup|pointercancel|touchcancel)$/.test(e.type)) { held = false; drop = now + 350; }
-        if (!o) return;
-        if (now > drop && /^(pointerdown|touchstart|mousedown)$/.test(e.type)) {
-            if (!(parseFloat(getComputedStyle(o).opacity) > 0.98)) { drop = Infinity; held = true; }
+        const t = e.type, now = performance.now();
+        if (t === 'pointerdown') {
+            held = null; until = 0;
+            const o = e.target.closest && e.target.closest('#video-overlay');
+            if (!o) return;
+            if (!(parseFloat(getComputedStyle(o).opacity) > 0.98)) { held = e.pointerId; stop(e); }
             o.style.opacity = '1';
             clearTimeout(hide);
             hide = setTimeout(() => { o.style.opacity = ''; }, 3500);
+            return;
         }
-        if (now < drop) { e.preventDefault(); e.stopImmediatePropagation(); }
+        if (t === 'click' && !e.detail) return;   // the keyboard is never a fading press
+        if (held !== null) {
+            if (/^pointer(up|cancel)$/.test(t) && e.pointerId === held) { held = null; until = t === 'pointerup' ? now + 300 : 0; }
+            stop(e);
+        } else if (now < until) {
+            if (t === 'click') until = 0;
+            stop(e);
+        }
     };
     ['pointerdown', 'touchstart', 'mousedown', 'pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel', 'click']
         .forEach((t) => document.addEventListener(t, guard, { capture: true, passive: false }));

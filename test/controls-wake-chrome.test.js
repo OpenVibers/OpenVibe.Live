@@ -27,10 +27,11 @@ const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 #dvr-progress-wrap{height:40px}#dvr-progress-bar{height:6px;margin:17px 12px;background:#555}</style></head><body>
 <div class="video-container" id="video-container">
   <div class="video-overlay" id="video-overlay"><div class="dvr-progress-wrap" id="dvr-progress-wrap"><div class="dvr-progress-bar" id="dvr-progress-bar"></div></div>
-  <div class="video-controls" style="height:44px"></div></div>
+  <div class="video-controls" style="height:44px"><button id="ctl" type="button" style="width:44px;height:44px">Play</button></div></div>
 </div>
 <script>
-window.seeks = 0; window.drags = 0;
+window.seeks = 0; window.drags = 0; window.plays = 0;
+document.getElementById('ctl').addEventListener('click', () => { window.plays++; });
 const wrap = document.getElementById('dvr-progress-wrap');
 wrap.addEventListener('click', () => { window.seeks++; });
 wrap.addEventListener('mousedown', () => { window.drags++; });
@@ -75,6 +76,12 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             await tap();
             await wait(120);
             assert.equal(await p.evaluate('seeks'), 1, 'hidden again: the next tap only shows them');
+            // (the review of #1683) only that gesture is dropped: Enter on a control right after it works
+            await p.evaluate("document.getElementById('ctl').focus()");
+            await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+            await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+            await wait(60);
+            assert.equal(await p.evaluate('plays'), 1, 'Enter on a control right after a rejected tap works');
         }
         // a desktop: the mouse
         {
