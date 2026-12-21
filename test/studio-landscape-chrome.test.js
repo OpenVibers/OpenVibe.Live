@@ -33,14 +33,19 @@ const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
       <section class="gl-card is-browser">
         <div class="gl-source"><span class="gl-source-k">Go live with</span><div class="gl-seg"><button>Camera</button></div></div>
         <div class="gl-title-row"><label class="gl-title-field"><span>Title</span><input value="Walking around town"></label></div>
-        <div class="gl-chips"><button class="gl-chip">Chat</button></div>
+        <div class="gl-chips"><label class="gl-chip gl-chip--mature"><span class="gl-chip-k">18+</span><span class="gl-chip-v">off</span></label><button class="gl-chip"><span class="gl-chip-k">Chat</span><span class="gl-chip-v">Open</span></button></div>
         <div id="bc-ws-golive-section" class="bc-ws-golive-section is-browser">
           <div id="gl-preview" class="gl-preview is-allowed"><video></video></div>
           <div id="bc-ws-device-wrap">Camera · Microphone</div>
           <div id="gl-go-bar" class="gl-go-bar"><button class="btn">Preview</button><button class="btn bc-ws-golive-btn">Go Live</button></div>
         </div>
       </section>
-      <div class="gl-folds"><details class="gl-fold"><summary>Details</summary></details><details class="gl-fold"><summary>Restreams</summary></details></div>
+      <div class="gl-folds"><details class="gl-fold"><summary>Details</summary><input id="details-field" value="About tonight"></details><details class="gl-fold"><summary>Restreams</summary></details>
+        <details class="gl-fold" open><summary>How you go live</summary><div class="gl-fold-body bc-ws-col--method"><div class="bc-method-picker-sm">
+          <button class="bc-method-card-sm"><strong>Camera</strong><span class="bc-card-sm-hint">Your phone or webcam, straight from the browser</span></button>
+          <button class="bc-method-card-sm"><strong>Screen share</strong><span class="bc-card-sm-hint">A window, a tab or the whole screen</span></button>
+          <button class="bc-method-card-sm"><strong>OBS / encoder</strong><span class="bc-card-sm-hint">RTMP, SRT or WHIP from your own app</span></button>
+          <button class="bc-method-card-sm"><strong>Audio only</strong><span class="bc-card-sm-hint">A microphone, no picture</span></button></div></div></details></div>
     </div></div></div>
   </div></div>
 </div></div></div></section></body></html>`;
@@ -55,7 +60,9 @@ const measure = `(() => {
     const bar = document.getElementById('gl-go-bar');
     return { preview: r('#gl-preview'), title: r('.gl-title-row'), bar: r('#gl-go-bar'), barPos: getComputedStyle(bar).position,
         h1h: document.querySelector('#bc-stream-manager > h1').getBoundingClientRect().height, h1pos: getComputedStyle(document.querySelector('#bc-stream-manager > h1')).position, sub: getComputedStyle(document.getElementById('bc-page-subtitle')).display,
-        setup: r('.glw-open-btn'), vh: innerHeight, docW: document.documentElement.scrollWidth, vw: innerWidth };
+        setup: r('.glw-open-btn'), vh: innerHeight,
+        chips: [...document.querySelectorAll('.gl-chips .gl-chip')].map((c) => c.getBoundingClientRect().height),
+        cardsRight: Math.max(...[...document.querySelectorAll('.bc-method-card-sm')].map((c) => c.getBoundingClientRect().right)), docW: document.documentElement.scrollWidth, vw: innerWidth };
 })()`;
 
 (async () => {
@@ -63,7 +70,7 @@ const measure = `(() => {
     const base = `http://127.0.0.1:${server.address().port}`;
     const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-studio-landscape-')) });
     try {
-        for (const [w, ht, touch] of [[892, 412, true], [1180, 540, true], [892, 412, false]]) {
+        for (const [w, ht, touch] of [[892, 412, true], [667, 375, true], [1180, 540, true], [892, 412, false]]) {
             const p = await h.openPage(browser, await browser.newContext(), { width: w, height: ht });
             await p.send('Emulation.setDeviceMetricsOverride', { width: w, height: ht, deviceScaleFactor: 1, mobile: touch });
             if (touch) await p.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
@@ -72,13 +79,24 @@ const measure = `(() => {
             const tag = `${w}x${ht} ${touch ? 'touch' : 'mouse'}`;
             if (touch) {
                 assert.strictEqual(m.docW, m.vw, `${tag}: no sideways scroll`);
-                assert.ok(m.preview.w >= 400, `${tag}: the preview is large (${Math.round(m.preview.w)} px wide)`);
+                assert.ok(m.preview.w >= m.vw * 0.44, `${tag}: the preview is large, nearly half the screen (${Math.round(m.preview.w)} px wide)`);
                 assert.ok(m.title.l >= m.preview.r, `${tag}: the setup sits beside the preview, not under it`);
                 assert.strictEqual(m.barPos, 'fixed', `${tag}: Go Live is in the bar fixed at the bottom`);
                 assert.ok(m.bar.b <= m.vh + 1 && m.bar.t > m.vh - 90, `${tag}: the bar is at the bottom of the screen`);
                 assert.ok(m.preview.b <= m.bar.t + 1, `${tag}: the whole preview is above the Go Live bar (${Math.round(m.preview.b)} vs ${Math.round(m.bar.t)})`);
                 assert.ok(m.h1pos === 'absolute' && m.sub === 'none', `${tag}: the heading takes no row (only its Streamer setup button, laid over the slot row) and the subtitle is gone`);
                 assert.ok(m.setup && m.setup.w > 0 && m.setup.h >= 44, `${tag}: Streamer setup stays, 44 px tall`);
+                assert.ok(m.chips.every((h) => h >= 44), `${tag}: the 18+ and Chat chips are 44 px (${m.chips})`);
+                assert.ok(m.cardsRight <= m.vw, `${tag}: the method cards stay inside the screen (${Math.round(m.cardsRight)})`);
+                // typing in a field: the bar steps aside so it never covers the field
+                await p.evaluate("document.getElementById('details-field').closest('details').open = true; document.getElementById('details-field').focus()");
+                assert.strictEqual(await p.evaluate("getComputedStyle(document.getElementById('gl-go-bar')).display"), 'none', `${tag}: the Go Live bar steps aside while typing`);
+                await p.evaluate("document.activeElement.blur()");
+                // no preview (App / OBS, Audio): one column, the setup and its encoder cards as they were; the bar stays
+                await p.evaluate("document.getElementById('gl-preview').classList.remove('is-allowed')");
+                const one = await p.evaluate("({ grid: getComputedStyle(document.querySelector('.gl')).display, card: getComputedStyle(document.querySelector('.gl-card')).display, dev: document.getElementById('bc-ws-device-wrap').getBoundingClientRect().width, bar: getComputedStyle(document.getElementById('gl-go-bar')).position, docW: document.documentElement.scrollWidth })");
+                assert.ok(one.card !== 'contents', `${tag}: without a preview the setup keeps its own layout (${JSON.stringify(one)})`);
+                assert.ok(one.dev > 0 && one.bar === 'fixed' && one.docW === m.vw, `${tag}: the encoder setup shows, Go Live stays at the bottom, no sideways scroll`);
             } else {
                 assert.ok(m.h1pos !== 'absolute' && m.h1h >= 20, `${tag}: a short desktop window keeps its heading`);
             }
