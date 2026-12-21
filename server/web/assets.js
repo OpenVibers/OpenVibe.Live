@@ -347,6 +347,13 @@ function renderRoute(html, urlPath) {
     const bootTag = `<script type="application/json" id="ov-route-features">${JSON.stringify(names)}</script>`;
     let out = html.replace(ROUTE_CSS_MARK, cssTags).replace(ROUTE_JS_MARK, `${bootTag}\n${jsTags}`);
     out = firstPaintCss(out, urlPath);
+    if (names.includes('home')) {
+        out = out.replace('<body>', '<body class="ov-nav-overlay">');
+        // The overlay must have its final height when the navigation mounts over the hero.
+        const navStyles = [['navbar.css', ' id="openvibe-navbar-styles"'], ['ov-mark.css', ' id="ov-mark-css"']];
+        out = out.replace('</head>', navStyles.map(([file, id]) =>
+            `<link rel="stylesheet"${id} href="${versioned('/shared/' + file)}">`).join('\n') + '\n</head>');
+    }
     if (lateTags) out = out.replace('</head>', `    ${lateTags}\n</head>`);
     // The route's page markup, inline: a direct visit renders without a second round trip, and
     // crawlers get the same content they did when every page shipped in index.html.
