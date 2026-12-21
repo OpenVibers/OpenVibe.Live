@@ -4859,7 +4859,7 @@ function _buildClipTitleModal(overlay, clipId) {
 // Falls back to the plain title prompt if the clip can't be loaded for preview, or was uploaded
 // from the browser already cut (no source recording to trim from).
 async function openClipTrimEditor(clipId, opts = {}) {
-    if (window.ovClipDeleting && window.ovClipDeleting(clipId)) return;   // its delete is on its way
+    if (window.ovClipDeleting && window.ovClipDeleting(clipId)) return;
     const opener = document.activeElement;
     let clip;
     try {
@@ -4874,14 +4874,12 @@ async function openClipTrimEditor(clipId, opts = {}) {
     }
     const dur = Number(clip.duration_seconds);
 
-    // Delete: only a clip this press made, and only if the server allows
     const canDelete = opts.fresh !== false && clip.can_delete === true;
     const show = () => _buildClipTrimModal(clipId, dur, clip.title || '', { canDelete, opener });
     if (document.fullscreenElement) document.exitFullscreen().then(show).catch(show);
     else show();
 }
 
-// Delete in the trim dialog: clip-delete.js, loaded on first use (features.json)
 function _clipDeleteSoon(clipId, opts) {
     return Promise.resolve().then(() => window.ovClipDelete || window.ov.load('clip-delete'))
         .then(() => window.ovClipDelete(clipId, opts), () => toast('Could not delete the clip', 'error'));
@@ -5018,7 +5016,6 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, opts = {}) {
 
     saveBtn.onclick = doSave;
     skipBtn.onclick = close;
-    // one tap, no question (Undo in the toast); never races a Save on its way
     if (deleteBtn) deleteBtn.onclick = () => {
         if (saveBtn.disabled) return;
         deleted = true;
