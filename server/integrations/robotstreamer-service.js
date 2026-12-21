@@ -8,6 +8,16 @@ const chatReads = require('../chat/chat-reads');
 const delivery = require('../chat/chat-delivery');
 const { authenticateWs } = require('../auth/auth');
 
+const RS_OUTBOUND_WINDOW_MS = 60 * 1000;
+const RS_OUTBOUND_MAX = 30;
+const rsOutboundHits = [];
+function rsOutboundAllowed(now = Date.now()) {
+    while (rsOutboundHits.length && now - rsOutboundHits[0] >= RS_OUTBOUND_WINDOW_MS) rsOutboundHits.shift();
+    if (rsOutboundHits.length >= RS_OUTBOUND_MAX) return false;
+    rsOutboundHits.push(now);
+    return true;
+}
+
 const API_HOST = 'api.robotstreamer.com';
 const API_PORT = 443;
 const RS_ORIGIN = 'https://robotstreamer.com';
@@ -324,6 +334,9 @@ class RobotStreamerService {
     }
 
     async robotPageLoad(token, robotId) {
+        // Global outbound cap (plan-restream-accounts §4): robot_page_load calls across every
+        // person share one bucket, so a busy hour cannot pound robotstreamer.com.
+        if (!rsOutboundAllowed()) throw new Error('RobotStreamer is busy — too many outbound calls, retry shortly');
         const body = JSON.stringify({
             token,
             robot_id: robotId,
@@ -1039,3 +1052,4 @@ class RobotStreamerService {
 }
 
 module.exports = new RobotStreamerService();
+module.exports._rsOutbound = { hits: rsOutboundHits, allowed: rsOutboundAllowed, MAX: RS_OUTBOUND_MAX };
