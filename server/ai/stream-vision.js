@@ -25,14 +25,22 @@ async function resolveStreamKey(stream) {
     try { return (await db.getUserById(stream.user_id))?.stream_key || null; } catch { return null; }
 }
 
-function runFfmpeg(args, killMs) {
+function runFfmpeg(args, killMs, signal) {
     return new Promise((resolve) => {
+        if (signal?.aborted) return resolve(false);
         let ff;
         try { ff = spawn('ffmpeg', args, { stdio: 'ignore' }); }
         catch { return resolve(false); }
-        const killTimer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} }, killMs);
-        ff.on('close', (code) => { clearTimeout(killTimer); resolve(code === 0); });
-        ff.on('error', () => { clearTimeout(killTimer); resolve(false); });
+        const stop = () => { try { ff.kill('SIGKILL'); } catch {} };
+        const killTimer = setTimeout(stop, killMs);
+        const done = (ok) => {
+            clearTimeout(killTimer);
+            signal?.removeEventListener('abort', stop);
+            resolve(ok && !signal?.aborted);
+        };
+        signal?.addEventListener('abort', stop, { once: true });
+        ff.on('close', (code) => done(code === 0));
+        ff.on('error', () => done(false));
     });
 }
 
@@ -52,9 +60,17 @@ function formatFmtp(params) {
         .join(';');
 }
 
-async function captureRtmp(stream) {
+async function mayCapture({ signal, beforeCapture }) {
+    if (signal?.aborted) return false;
+    try { return (!beforeCapture || await beforeCapture() === true) && !signal?.aborted; }
+    catch { return false; }
+}
+
+async function captureRtmp(stream, gate) {
+    // A managed slot without its own RTMP key may not read the owner's unrelated default broadcast.
+    if (gate && stream.managed_stream_id != null && !stream.managed_stream_key) return null;
     const streamKey = await resolveStreamKey(stream);
-    if (!streamKey) return null;
+    if (!streamKey || (gate && !await mayCapture(gate))) return null;
     const out = tmpJpg(stream.id);
     const url = `http://127.0.0.1:${FLV_PORT}/live/${streamKey}.flv`;
     const ok = await runFfmpeg([
@@ -63,13 +79,13 @@ async function captureRtmp(stream) {
         '-i', url,
         '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
         out,
-    ], 15000);
+    ], 15000, gate?.signal);
     const data = ok ? jpgToDataUrl(out) : null;
     try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
     return data;
 }
 
-async function captureWebrtc(stream) {
+async function captureWebrtc(stream, gate) {
     let webrtcSFU;
     try { webrtcSFU = require('../streaming/webrtc-sfu'); } catch { return null; }
     const roomId = `stream-${stream.id}`;
@@ -85,6 +101,7 @@ async function captureWebrtc(stream) {
     catch (e) { console.warn(`[AI-See] stream ${stream.id}: ${e.message}`); return null; }
 
     let consumer;
+    if (gate && !await mayCapture(gate)) return null;
     try {
         consumer = await webrtcSFU.createPlainConsumer(roomId, videoProducer.id, '127.0.0.1', rtpPort, rtcpPort);
     } catch (e) { console.warn(`[AI-See] stream ${stream.id}: plain consumer failed:`, e.message); return null; }
@@ -124,6 +141,7 @@ async function captureWebrtc(stream) {
         try { fs.existsSync(sdpPath) && fs.unlinkSync(sdpPath); } catch {}
     };
 
+    if (gate && !await mayCapture(gate)) { cleanup(); return null; }
     try { fs.writeFileSync(sdpPath, sdpLines.join('\r\n'), 'utf8'); }
     catch { cleanup(); return null; }
 
@@ -138,7 +156,7 @@ async function captureWebrtc(stream) {
         '-i', sdpPath,
         '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
         out,
-    ], 12000);
+    ], 12000, gate?.signal);
 
     cleanup();
     const data = ok ? jpgToDataUrl(out) : null;
@@ -149,15 +167,16 @@ async function captureWebrtc(stream) {
 
 /**
  * Capture one frame from the live stream as a base64 JPEG data URL (or null).
+ * A caller with revocable capture permission can recheck it after transport awaits, before acquiring or sampling pixels.
  */
-async function captureFrame(stream) {
-    if (!stream) return null;
+async function captureFrame(stream, gate = null) {
+    if (!stream || gate?.signal?.aborted) return null;
     const proto = String(stream.protocol || '').toLowerCase();
     try {
-        if (proto === 'rtmp') return await captureRtmp(stream);
-        const viaSfu = await captureWebrtc(stream);
+        if (proto === 'rtmp') return await captureRtmp(stream, gate);
+        const viaSfu = await captureWebrtc(stream, gate);
         if (viaSfu) return viaSfu;
-        return await captureRtmp(stream);
+        return await captureRtmp(stream, gate);
     } catch (err) {
         console.warn(`[AI-See] frame capture failed for stream ${stream.id}:`, err.message);
         return null;

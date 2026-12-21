@@ -1,52 +1,16 @@
 /**
- * AI viewers V4 — on-screen text (OCR) moments (plan-ai-viewers-1219, "on-screen text (OCR) moments").
+ * AI viewers: on-screen OCR cue tracking. Only an eligible broadcast and a trusted
+ * non-retaining reader may supply a frame. Re-read the owner and broadcast facts
+ * before capture, before sending and before exposing a cue, and discard old work on
+ * consent changes, forget or clear. Missing lines need repeated valid evidence.
  *
- * The owner, 12-19: "the entire AI viewer system needs to be completely recoded and made more realistic and not
- * less spammy and more reactiony, and also like use all the AI features and analysis and transcriptions and all
- * the other data together." On-screen text is one of those sources: a score, "YOU DIED", "GAME OVER".
- *
- * A captured live frame is read by OpenVibe.Vision's local OCR (POST /api/v1/ocr, Tesseract, cost 0, no AI call
- * and no image leaving the Vision host). Before a frame is captured or sent, the reader probes Vision's
- * GET /api/v1/ping and requires `{ ok: true, capabilities: { non_retaining_ocr: true } }` (strict boolean true);
- * old Vision without that capability is refused so no frame/OCR request reaches it. Verified support is cached
- * per base URL for a bounded TTL (60 s default, injectable clock/TTL; failures are never cached). The read asks
- * for `retain: false`: no vision_answers row (text, word boxes or image metadata) is stored, and no result event
- * is published. The reader normalises and bounds the lines; malformed 2xx replies, non-string text, invalid
- * confidence types and malformed flags are failures (null), never confirmed blank frames. The per-stream tracker
- * emits one moment event only when NEW readable text appears compared with the last frame for that stream.
- * Unchanged text, partial/missed-line reads (until the same removal persists across `sustainedMisses` consecutive
- * valid reads, default 2, at which point the removal is accepted and a later return is a new moment), confirmed
- * blank frames, low-confidence noise and OCR failures return null. The event carries source 'vision', kind
- * 'ocr', ocr: [new lines] and visualChange: true — the shape moments.js classifies as kind 'ocr'.
- *
- * `sample(stream)` expects an eligible stream snapshot: a non-null `id`; live state (`is_live === true` or
- * `Number(is_live) === 1`) with no `ended_at`; the channel's AI-viewer opt-in (`ai_viewers_enabled === true`, 1 or
- * '1', or `ai_viewers_opted_in === true`, or `channel_ai_enabled === true`); verified
- * public visibility; and the owner's fresh-capture permission (`vision_policy` 'when_addressed' or 'periodic';
- * 'off'/'thumbnail' refuse). Public visibility fails closed: `is_private` must be false/0/'0'/'false', `is_public`
- * true when present, any present `visibility`/`privacy`/`agent_visibility` must be exactly 'public', known
- * provenance `managed_kind: 'normal'` (ordinary streams have no visibility column in Live's schema) or
- * `managed_kind: 'agent'` with public visibility; unknown/missing provenance or visibility is refused. A raw
- * production snapshot without visibility/policy is resolved through the injectable `resolveStream`/`getSettings`
- * hooks (or the default DB/settings lookups) and every failure fails closed. Missing `vision_policy` loads owner
- * settings (legacy `vision_enabled` true maps to the fresh 'when_addressed' policy; old settings.js resolves it);
- * unknown/missing/errored policy refuses. The same current eligibility/policy/public state is revalidated after
- * capture and after OCR through `revalidate`/`isEligibleNow`, `resolveStream`, `getSettings`, or the default
- * loaders; if the owner turns Vision off/thumbnail, opts out, or the stream goes private/unlisted/unknown while a
- * request is pending, the result is discarded without state update or event (and the pending token is cleared).
- * An ineligible stream is refused before any capture or OCR call and before any non-retaining Vision frame is
- * sent. A confirmed blank read clears the stream's remembered lines and recent-seen memory so genuine text
- * returning later is a new moment; failures and low-confidence reads keep the prior state. A partial read keeps
- * the full previous lines snapshot while the miss is transient; sustained misses accept the removal, update the
- * snapshot and clear the removed line from recent-seen memory so a later genuine return emits once. A bounded
- * recent-seen line memory (5 min TTL, 50 keys) suppresses duplicate returns. `forget(streamId)` and `clear()`
- * invalidate pending samples: a pending promise resolves null, writes no state and emits no moment, while a new
- * sample after `forget` runs independently. Wiring the tracker into the engine's moments loop waits on the open
- * engine/moments changes.
+ * No current Vision HTTP endpoint can authorize the exact receiver before Live
+ * would send its body. A server-wide ping may have answered from another release.
+ * The built-in reader therefore sends nothing until that integration has a safe
+ * per-upload contract. An in-process reader can be injected without changing it.
  */
 'use strict';
 
-const OCR_TIMEOUT_MS = 8000;
 const OCR_MAX_LINES = 8;
 const OCR_MAX_CHARS = 240;
 const OCR_MAX_STREAMS = 200;
@@ -54,10 +18,7 @@ const OCR_MAX_IMAGE_DATA = 8 * 1024 * 1024;   // data: URL string cap (the frame
 const OCR_MIN_CONFIDENCE = 25;               // Tesseract mean word confidence 0..100; below this it is noise
 const OCR_RECENT_TTL_MS = 5 * 60 * 1000;      // recently seen line keys per stream expire after 5 minutes
 const OCR_RECENT_MAX_LINES = 50;              // and the recent-seen map per stream stays bounded
-const OCR_CAPABILITY_TTL_MS = 60 * 1000;      // a verified Vision non-retaining capability is cached for 60 s
-const OCR_CAPABILITY_MAX_TTL_MS = 10 * 60 * 1000;
 const OCR_SUSTAINED_MISSES = 2;              // consecutive valid reads missing a line before removal is accepted
-const FRESH_CAPTURE_POLICIES = new Set(['when_addressed', 'periodic']);
 
 function clip(str, n) {
     return String(str == null ? '' : str).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
@@ -92,45 +53,46 @@ function normalizeLines(text, { maxLines = OCR_MAX_LINES, maxChars = OCR_MAX_CHA
     return lines;
 }
 
-/**
- * Vision OCR response → { text, lines, confidence, skipped, blank }. `skipped` marks a low-confidence read to
- * ignore; `blank` marks a confirmed empty read (explicit blank/empty flag or a successful read with no text).
- * Malformed replies (non-object, array, missing/non-string text, invalid ok/blank/empty flags, invalid confidence
- * type or non-finite value) are failures and return null — never a confirmed blank.
- */
+function asRecord(v) {
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+}
+
+function isFalseFlag(v) { return v === false || v === 0 || v === '0' || v === 'false'; }
+function isTrueFlag(v) { return v === true || v === 1 || v === '1' || v === 'true'; }
+function validId(v) { return (typeof v === 'bigint' || typeof v === 'string' || Number.isSafeInteger(v)) && /^[1-9]\d*$/.test(String(v)); }
+
+function confidenceOf(raw) {
+    if (raw == null) return null;
+    const valid = typeof raw === 'number' || (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim()));
+    const n = valid ? Number(raw) : NaN;
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? n : undefined;
+}
+
+/** Only ephemeral, local Vision replies are evidence; a blank must be explicitly confirmed. */
 function parseOcrResponse(body, { minConfidence = OCR_MIN_CONFIDENCE } = {}) {
-    if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+    if (!asRecord(body) || body.id !== null || body.retained !== false) return null;
+    if (body.engine !== 'local' || body.cost_usd !== 0) return null;
     if (body.ok !== undefined && body.ok !== true) return null;
     if (typeof body.text !== 'string') return null;
     if (body.blank !== undefined && typeof body.blank !== 'boolean') return null;
     if (body.empty !== undefined && typeof body.empty !== 'boolean') return null;
-    if (body.answer !== undefined && body.answer !== null && (typeof body.answer !== 'object' || Array.isArray(body.answer))) return null;
-    const rawConf = body.confidence != null ? body.confidence
-        : (body.answer && typeof body.answer === 'object' && !Array.isArray(body.answer) ? body.answer.confidence : undefined);
-    let confidence = null;
-    if (!(rawConf == null || rawConf === '')) {
-        const numericString = typeof rawConf === 'string' && rawConf.trim() !== '';
-        if (typeof rawConf !== 'number' && !numericString) return null;
-        const conf = Number(rawConf);
-        if (!Number.isFinite(conf)) return null;
-        confidence = conf;
-    }
-    const text = clip(body.text, OCR_MAX_CHARS);
-    if (body.blank === true || body.empty === true) {
-        return { text, lines: [], confidence, skipped: false, blank: true };
-    }
+    const answer = asRecord(body.answer);
+    if (!answer || (answer.engine !== undefined && answer.engine !== 'local')) return null;
+    const top = confidenceOf(body.confidence);
+    const nested = confidenceOf(answer.confidence);
+    if (top === undefined || nested === undefined || (top != null && nested != null && top !== nested)) return null;
+    if (answer.words !== undefined && !Array.isArray(answer.words)) return null;
+    const confidence = top ?? nested;
     const hasText = /\S/.test(body.text);
-    if (hasText && confidence != null && confidence < minConfidence) {
-        return { text, lines: [], confidence, skipped: true, blank: false };
-    }
     if (!hasText) {
-        return { text, lines: [], confidence, skipped: false, blank: true };
+        if (body.blank !== true || body.empty !== true || confidence !== 0 || !Array.isArray(answer.words) || answer.words.length) return null;
+        return { text: '', lines: [], confidence, skipped: false, blank: true };
     }
-    return { text, lines: normalizeLines(body.text), confidence, skipped: false, blank: false };
-}
-
-function isFalseFlag(v) {
-    return v === false || v === 0 || v === '0' || v === 'false';
+    if (body.blank === true || body.empty === true) return null;
+    const text = clip(body.text, OCR_MAX_CHARS);
+    const lines = normalizeLines(body.text);
+    const skipped = !lines.length || (confidence != null && confidence < minConfidence);
+    return { text, lines: skipped ? [] : lines, confidence, skipped, blank: false };
 }
 
 /**
@@ -152,7 +114,7 @@ function classifyPublicVisibility(stream) {
         || stream.privacy === 'public' || stream.agent_visibility === 'public';
     if (stream.managed_kind !== undefined) {
         if (stream.managed_kind === 'normal') return 'public';
-        if (stream.managed_kind === 'agent') return explicitPublic ? 'public' : 'unknown';
+        if (stream.managed_kind === 'agent') return stream.agent_visibility === 'public' ? 'public' : 'unknown';
         return 'nonpublic';
     }
     return explicitPublic ? 'public' : 'unknown';
@@ -162,282 +124,101 @@ function isPublicStream(stream) {
     return classifyPublicVisibility(stream) === 'public';
 }
 
-/**
- * Fresh screen capture requires the owner's `vision_policy` to be 'when_addressed' or 'periodic'. 'off' (no
- * screen), 'thumbnail' (cached thumbnail only), unknown/missing/empty/non-string policies and disabled legacy
- * `vision_enabled` refuse; legacy `vision_enabled: true/1/'1'/'true'` is the old fresh 'when_addressed' policy.
- */
-function allowsFreshCapture(stream) {
-    if (!stream || typeof stream !== 'object' || Array.isArray(stream)) return false;
-    if (stream.vision_policy !== undefined) return FRESH_CAPTURE_POLICIES.has(stream.vision_policy);
-    if (stream.vision_enabled !== undefined) {
-        return stream.vision_enabled === true || stream.vision_enabled === 1
-            || stream.vision_enabled === '1' || stream.vision_enabled === 'true';
-    }
-    return false;
+/** Legacy opt-in meant a fresh frame only when the streamer addresses chat. */
+function allowsFreshCapture(stream, { addressed = false } = {}) {
+    if (!asRecord(stream)) return false;
+    const policy = stream.vision_policy !== undefined ? stream.vision_policy
+        : (isTrueFlag(stream.vision_enabled) ? 'when_addressed' : 'off');
+    return policy === 'periodic' || (policy === 'when_addressed' && addressed === true);
+}
+
+function isEligibleStream(stream, request) {
+    if (!asRecord(stream) || !validId(stream.id) || !validId(stream.user_id)) return false;
+    if (!isTrueFlag(stream.is_live) || stream.ended_at || !isTrueFlag(stream.ai_viewers_enabled)) return false;
+    if (stream.global_enabled != null && !isTrueFlag(stream.global_enabled)) return false;
+    if (!isPublicStream(stream) || !allowsFreshCapture(stream, request)) return false;
+    if (stream.curtain_up != null && !isFalseFlag(stream.curtain_up)) return false;
+    if (stream.managed_kind === 'agent' && (stream.agent_state !== 'live' || !isFalseFlag(stream.curtain_up))) return false;
+    if (stream.slots !== undefined && !asRecord(stream.slots)) return false;
+    const slot = stream.managed_stream_id != null && stream.slots
+        ? stream.slots[String(stream.managed_stream_id)] : undefined;
+    if (slot !== undefined && slot !== true) return false;
+    return stream.paused === undefined || stream.paused === false;
+}
+
+/** No URL or server-wide ping is authorization to put a frame on an HTTP connection. */
+function createOnscreenOcr() {
+    return { enabled: () => false, supportsNonRetaining: async () => false, readFrame: async () => null };
+}
+
+function readSettings(raw) {
+    if (raw == null || raw === '') return {};
+    try { return asRecord(typeof raw === 'string' ? JSON.parse(raw) : raw); }
+    catch { return null; }
 }
 
 /**
- * Only a live, public, opted-in stream whose owner permits fresh screen capture may be captured and read. The
- * expected stream snapshot fields are documented in the module comment above. Ineligible streams answer false
- * before any capture or OCR.
+ * Read current source, consent, kill switch and curtain in one database snapshot at every use.
+ * Compare row revisions and privacy events through each in-flight sample so a brief revoke/restore
+ * cannot let an earlier frame through. The outbox's primary key bounds the change search to events
+ * written since this sample began; no outbox or capture writes occur here.
  */
-function isEligibleStream(stream) {
-    if (!stream || typeof stream !== 'object' || Array.isArray(stream)) return false;
-    if (stream.id == null) return false;
-    const live = stream.is_live === true || Number(stream.is_live) === 1;
-    if (!live || stream.ended_at) return false;
-    const optedIn = stream.ai_viewers_enabled === true || stream.ai_viewers_enabled === 1 || stream.ai_viewers_enabled === '1'
-        || stream.ai_viewers_opted_in === true || stream.channel_ai_enabled === true;
-    if (!optedIn) return false;
-    if (!isPublicStream(stream)) return false;
-    if (!allowsFreshCapture(stream)) return false;
-    return true;
+async function loadCurrentStream(stream, { outboxAt = null } = {}) {
+    const db = require('../../db/database');
+    const row = await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.protocol, s.managed_stream_id,
+            CASE WHEN s.managed_stream_id IS NULL THEN 'normal' ELSE ms.kind END AS managed_kind,
+            ms.stream_key AS managed_stream_key, a.visibility AS agent_visibility, a.state AS agent_state, a.curtain_up,
+            cfg.enabled AS ai_viewers_enabled, cfg.vision_enabled, cfg.settings_json, cfg.xmin::text AS consent_version,
+            defaults.value AS default_settings_json, defaults.xmin::text AS defaults_version,
+            master.value AS global_enabled, master.xmin::text AS global_version,
+            (SELECT COALESCE(max(id), 0) FROM event_outbox) AS outbox_at,
+            EXISTS (SELECT 1 FROM event_outbox e
+                WHERE e.id > ? AND a.managed_stream_id IS NOT NULL
+                  AND e.envelope->>'event_type' = 'live.agent_stream.changed'
+                  AND e.envelope->'subject'->>'id' = ms.public_id
+                  AND e.envelope->'payload'->>'kind' IN ('curtain', 'visibility', 'started', 'ended')) AS privacy_changed
+        FROM streams s
+        JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id AND ms.user_id = s.user_id
+        LEFT JOIN agent_streams a ON a.managed_stream_id = ms.id
+        LEFT JOIN channel_ai_config cfg ON cfg.user_id = s.user_id
+        LEFT JOIN site_settings defaults ON defaults.key = 'ai_viewers_default_settings_json'
+        LEFT JOIN site_settings master ON master.key = 'ai_viewers_enabled'
+        WHERE s.id = ?`, [outboxAt, stream.id]);
+    if (!row || !row.managed_kind) return null;
+    const saved = readSettings(row.settings_json);
+    const defaults = readSettings(row.default_settings_json);
+    if (!saved || !defaults) return null;
+    const runtime = saved.runtime ?? defaults.runtime;
+    if (runtime !== undefined && !asRecord(runtime)) return null;
+    return { ...row, agent_visibility: row.managed_kind === 'agent' ? row.agent_visibility : undefined,
+        // Only the owner's saved selection or explicit legacy opt-in permits capture.
+        vision_policy: saved.vision_policy, slots: saved.slots ?? defaults.slots, paused: runtime?.paused };
 }
 
-function visionBase(visionUrl) {
-    const raw = String(visionUrl != null ? visionUrl : (process.env.VISION_URL || process.env.OV_VISION_URL || 'http://127.0.0.1:5130')).replace(/\/+$/, '');
-    try {
-        const u = new URL(raw);
-        if (!/^https?:$/.test(u.protocol) || u.username || u.password) return '';
-        return u.href.replace(/\/+$/, '');
-    } catch { return ''; }
-}
-
-/**
- * OpenVibe.Vision local OCR reader. No Authorization or cookie is sent: /api/v1/ping and /api/v1/ocr allow
- * anonymous local calls, and asking without fallback keeps the image on Vision's host (no model call, no cost).
- * Before any OCR request (and before the tracker captures a frame) it probes GET /api/v1/ping and requires HTTP
- * ok + JSON object { ok: true, capabilities: { non_retaining_ocr: true } } with a strict boolean true; old Vision
- * without that capability gets no OCR request and no frame. Verified support is cached per base URL for a
- * bounded TTL; failures are never cached. The OCR request asks for a non-retaining read (`retain: false`) so
- * periodic sampling stores no OCR text, word boxes or frame metadata in Vision; a confirmed blank local read is
- * either a 201 blank/empty response or the legacy 502 `vision.ocr_failed` "no local OCR text was found", while
- * real failures and malformed 2xx replies answer null.
- */
-function createOnscreenOcr({
-    visionUrl = null, fetchImpl = (...a) => fetch(...a), timeoutMs = OCR_TIMEOUT_MS, minConfidence = OCR_MIN_CONFIDENCE,
-    pingTtlMs = OCR_CAPABILITY_TTL_MS, pingTimeoutMs = null, now = () => Date.now(), log = console,
-} = {}) {
-    const base = visionBase(visionUrl);
-    const enabled = () => Boolean(base);
-    const rawTtl = Number(pingTtlMs);
-    const capabilityTtl = Number.isFinite(rawTtl) ? Math.max(0, Math.min(OCR_CAPABILITY_MAX_TTL_MS, rawTtl)) : OCR_CAPABILITY_TTL_MS;
-    const capabilityUntil = new Map();   // base URL → verified-until timestamp (ms)
-    let pendingProbe = null;
-
-    function boundedTimeout(ms) {
-        return Math.max(250, Math.min(30000, Number(ms) || OCR_TIMEOUT_MS));
-    }
-
-    async function probe() {
-        if (!base) return false;
-        let at = Number(now());
-        if (!Number.isFinite(at)) at = Date.now();
-        const until = capabilityUntil.get(base);
-        if (until != null && at < until) return true;
-        capabilityUntil.delete(base);
-        let res;
-        try {
-            res = await fetchImpl(`${base}/api/v1/ping`, {
-                method: 'GET',
-                headers: { Accept: 'application/json' },
-                signal: AbortSignal.timeout(boundedTimeout(pingTimeoutMs != null ? pingTimeoutMs : timeoutMs)),
-            });
-        } catch {
-            return false;
-        }
-        if (!res || !res.ok) return false;
-        let body = null;
-        try {
-            if (typeof res.json === 'function') body = await res.json();
-        } catch { body = null; }
-        const supported = !!body && typeof body === 'object' && !Array.isArray(body)
-            && body.ok === true
-            && !!body.capabilities && typeof body.capabilities === 'object' && !Array.isArray(body.capabilities)
-            && body.capabilities.non_retaining_ocr === true;
-        if (!supported) return false;
-        if (capabilityTtl > 0) capabilityUntil.set(base, at + capabilityTtl);
-        return true;
-    }
-
-    function supportsNonRetaining() {
-        if (!base) return Promise.resolve(false);
-        if (pendingProbe) return pendingProbe;
-        const p = probe().then((ok) => ok).finally(() => { if (pendingProbe === p) pendingProbe = null; });
-        pendingProbe = p;
-        return p;
-    }
-
-    async function readFrame(image, { lang = null } = {}) {
-        if (!base) return null;
-        if (typeof image !== 'string' || image.length > OCR_MAX_IMAGE_DATA || !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(image)) return null;
-        if (!await supportsNonRetaining()) return null;
-        const body = { image, retain: false };
-        if (typeof lang === 'string' && /^[a-z]{3}(?:\+[a-z]{3}){0,3}$/i.test(lang)) body.lang = lang;
-        let res;
-        try {
-            res = await fetchImpl(`${base}/api/v1/ocr`, {
-                method: 'POST',
-                headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-                signal: AbortSignal.timeout(boundedTimeout(timeoutMs)),
-            });
-        } catch (err) {
-            if (log && typeof log.warn === 'function') log.warn(`[AI-Viewers] on-screen OCR failed: ${String(err && err.message || err).slice(0, 160)}`);
-            return null;
-        }
-        if (!res) return null;
-        if (!res.ok) {
-            if (Number(res.status) === 502) {
-                let errBody = null;
-                try {
-                    if (typeof res.json === 'function') errBody = await res.json();
-                } catch { errBody = null; }
-                if (errBody && typeof errBody === 'object' && errBody.code === 'vision.ocr_failed'
-                    && /no local OCR text was found/i.test(String(errBody.detail || ''))) {
-                    return { text: '', lines: [], confidence: null, skipped: false, blank: true };
-                }
-            }
-            return null;
-        }
-        let json = null;
-        try {
-            if (typeof res.json === 'function') json = await res.json();
-        } catch { json = null; }
-        return parseOcrResponse(json, { minConfidence });
-    }
-    return { enabled, readFrame, base, supportsNonRetaining };
-}
-
-/**
- * Per-stream on-screen text change tracker. `sample(stream)` checks current eligibility (live/opt-in, verified
- * public visibility and the owner's fresh-capture policy via the injectable hooks/default lookups), ensures the
- * Vision reader supports non-retaining OCR before capturing, captures the current frame (injected `captureFrame`,
- * default Live's stream-vision captureFrame), revalidates eligibility before OCR and again after OCR, reads it
- * with OCR and returns a moment event for new readable text or null. State is bounded to `maxStreams` streams and
- * one sample in flight per stream; a per-stream token discards a pending sample after forget/clear or eligibility
- * loss. Missing lines are tracked per stream: a transient miss (fewer than `sustainedMisses` consecutive valid
- * reads) keeps the full previous lines snapshot, while a sustained removal updates the snapshot and clears the
- * line from recent-seen memory so a genuine return emits once.
- */
 function createOnscreenTracker({
-    ocr = null, visionUrl = null, fetchImpl, captureFrame = null, now = () => Date.now(), maxStreams = OCR_MAX_STREAMS,
-    sustainedMisses = OCR_SUSTAINED_MISSES, log = console, timeoutMs, pingTtlMs, pingTimeoutMs,
-    resolveStream = null, getStream = null, loadStream = null,
-    getSettings = null, loadSettings = null,
-    revalidate = null, isEligibleNow = null,
+    ocr = null, captureFrame = null, now = () => Date.now(), maxStreams = OCR_MAX_STREAMS,
+    sustainedMisses = OCR_SUSTAINED_MISSES, resolveStream = loadCurrentStream, revalidate = null,
 } = {}) {
-    const reader = ocr || createOnscreenOcr({ visionUrl, fetchImpl, log, timeoutMs, pingTtlMs, pingTimeoutMs, now });
+    const reader = ocr || createOnscreenOcr();
     const streams = new Map();    // String(streamId) → { key, lines, at, missing: Map(lineKey → consecutive misses) }
-    const inflight = new Map();   // String(streamId) → token (one OCR sample at a time per stream)
-    const recentSeen = new Map(); // String(streamId) → Map(lineKey → last seen at), TTL and size bounded
+    const inflight = new Map();   // String(streamId) → abortable token (one sample at a time per stream)
+    const recentSeen = new Map(); // String(streamId) → bounded last-seen keys
     const limit = Math.max(1, Math.min(1000, Number(maxStreams) || OCR_MAX_STREAMS));
     const rawMisses = Math.trunc(Number(sustainedMisses));
     const missThreshold = Number.isFinite(rawMisses) ? Math.max(1, Math.min(10, rawMisses)) : OCR_SUSTAINED_MISSES;
-    const streamResolver = resolveStream || getStream || loadStream || null;
-    const settingsLoader = getSettings || loadSettings || null;
-    const eligibilityHook = revalidate || isEligibleNow || null;
 
-    function streamUserId(stream) {
-        const v = stream && (stream.user_id != null ? stream.user_id : (stream.owner_id != null ? stream.owner_id : stream.channel_user_id));
-        if (typeof v === 'number' && Number.isFinite(v)) return v;
-        if (typeof v === 'string' && v.trim()) return v;
-        return null;
-    }
-
-    async function defaultStreamLoader(stream) {
+    function enabled() {
         try {
-            const db = require('../../db/database');
-            const row = await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.managed_stream_id,
-                    CASE WHEN s.managed_stream_id IS NULL THEN 'normal' ELSE ms.kind END AS managed_kind,
-                    a.visibility AS agent_visibility
-                FROM streams s
-                LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
-                LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
-                WHERE s.id = ?`, [stream.id]);
-            if (!row) return null;
-            let cfg = null;
-            try { cfg = await db.getChannelAiConfig(row.user_id); } catch { cfg = null; }
-            const fresh = { ...row };
-            if (fresh.agent_visibility == null) delete fresh.agent_visibility;
-            if (cfg) fresh.ai_viewers_enabled = cfg.enabled === true || cfg.enabled === 1 || cfg.enabled === '1';
-            return { ...stream, ...fresh };
-        } catch { return null; }
+            return typeof reader.readFrame === 'function' && typeof reader.supportsNonRetaining === 'function'
+                && (typeof reader.enabled !== 'function' || reader.enabled() === true);
+        } catch { return false; }
     }
 
-    async function resolveFreshStream(stream, phase) {
-        if (streamResolver) {
-            let fresh;
-            try { fresh = await streamResolver(stream, { phase }); } catch { return null; }
-            if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) return null;
-            return { ...stream, ...fresh };
-        }
-        if (classifyPublicVisibility(stream) === 'unknown') return await defaultStreamLoader(stream);
-        return stream;
-    }
-
-    function applyPolicy(target, source) {
-        if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
-        if (source.vision_policy !== undefined) {
-            target.vision_policy = source.vision_policy;
-            delete target.vision_enabled;
-            return true;
-        }
-        if (source.vision_enabled !== undefined) {
-            target.vision_enabled = source.vision_enabled;
-            delete target.vision_policy;
-            return true;
-        }
-        return false;
-    }
-
-    async function checkEligible(stream, phase) {
-        if (!stream || typeof stream !== 'object' || Array.isArray(stream) || stream.id == null) return false;
-        const live = stream.is_live === true || Number(stream.is_live) === 1;
-        if (!live || stream.ended_at) return false;
-        const optedIn = stream.ai_viewers_enabled === true || stream.ai_viewers_enabled === 1 || stream.ai_viewers_enabled === '1'
-            || stream.ai_viewers_opted_in === true || stream.channel_ai_enabled === true;
-        if (!optedIn) return false;
-        if (classifyPublicVisibility(stream) === 'nonpublic') return false;
-        let current = await resolveFreshStream(stream, phase);
-        if (!current) return false;
-        if (eligibilityHook) {
-            let verdict;
-            try { verdict = await eligibilityHook(current, { phase, stream }); } catch { return false; }
-            if (!verdict) return false;
-            if (typeof verdict === 'object' && !Array.isArray(verdict)) {
-                if (verdict.eligible === false || verdict.allowed === false) return false;
-                current = { ...current, ...verdict };
-            }
-        }
-        if (settingsLoader) {
-            let settings;
-            try { settings = await settingsLoader(current, { phase }); } catch { return false; }
-            if (!applyPolicy(current, settings)) return false;
-        } else if (current.vision_policy === undefined && current.vision_enabled === undefined) {
-            const uid = streamUserId(current);
-            if (uid == null) return false;
-            let settings;
-            try {
-                const mod = require('./settings');
-                settings = await mod.getSettings(uid);
-            } catch { return false; }
-            if (!applyPolicy(current, settings)) return false;
-        }
-        return isEligibleStream(current);
-    }
-
-    async function ensureNonRetainingSupport() {
-        if (!reader || typeof reader.supportsNonRetaining !== 'function') return true;
-        try { return (await reader.supportsNonRetaining()) === true; } catch { return false; }
-    }
-
-    async function capture(stream) {
+    async function capture(stream, gate) {
         try {
-            if (captureFrame) return await captureFrame(stream);
-            const cap = require('../stream-vision').captureFrame;
-            return typeof cap === 'function' ? await cap(stream) : null;
+            const fn = captureFrame || require('../stream-vision').captureFrame;
+            return await fn(stream, gate);
         } catch { return null; }
     }
 
@@ -495,34 +276,60 @@ function createOnscreenTracker({
         return { keys, byKey };
     }
 
-    function sample(stream) {
-        if (!stream || typeof stream !== 'object' || Array.isArray(stream) || stream.id == null) return Promise.resolve(null);
-        const id = String(stream.id);
+    function sample(stream, { addressed = false } = {}) {
+        if (!asRecord(stream) || !validId(stream.id) || !enabled()) return Promise.resolve(null);
+        const requestedId = stream.id;
+        const id = String(requestedId);
+        const callerOwner = stream.user_id == null ? null : String(stream.user_id);
         if (inflight.has(id)) return Promise.resolve(null);
-        const token = {};
+        const token = new AbortController();
         inflight.set(id, token);
+        let permissionKey;
+        let outboxAt = null;
+        const owns = () => inflight.get(id) === token && !token.signal.aborted;
+        const authKey = (r) => JSON.stringify([r.user_id, r.managed_stream_id, r.managed_kind,
+            r.vision_policy, r.vision_enabled, r.consent_version, r.defaults_version, r.global_version].map(v => v == null ? null : String(v)));
+        const currentAt = async (phase) => {
+            if (!owns()) return null;
+            let row;
+            try {
+                // An optional in-process guard can refuse, never override the row's ownership or privacy.
+                const allow = !revalidate || (await revalidate({ id, user_id: callerOwner }, { phase, signal: token.signal })) === true;
+                if (allow && owns()) row = await resolveStream({ id }, { phase, outboxAt });
+            } catch { row = null; }
+            if (!owns()) return null;
+            if (!isEligibleStream(row, { addressed }) || String(row.id) !== id || row.privacy_changed
+                || (callerOwner != null && String(row.user_id) !== callerOwner)
+                || (permissionKey && authKey(row) !== permissionKey)) {
+                clearStream(id);
+                return null;
+            }
+            if (!permissionKey) {
+                permissionKey = authKey(row);
+                outboxAt = row.outbox_at ?? null;
+            }
+            return row;
+        };
         const work = (async () => {
             try {
-                if (!await checkEligible(stream, 'initial')) return null;
-                if (inflight.get(id) !== token) return null;
-                if (!await ensureNonRetainingSupport()) return null;
-                if (inflight.get(id) !== token) return null;
-                const image = await capture(stream);
-                if (inflight.get(id) !== token) return null;
-                if (!image) return null;
-                if (!await checkEligible(stream, 'post-capture')) return null;
-                if (inflight.get(id) !== token) return null;
-                let result = null;
-                try { result = await reader.readFrame(image); } catch { result = null; }
-                if (inflight.get(id) !== token) return null;
-                if (!await checkEligible(stream, 'post-ocr')) return null;
-                if (inflight.get(id) !== token) return null;
-                if (!result || result.skipped) return null;   // failure or low-confidence read: keep the last good state
-                if (result.blank === true) {                    // confirmed empty read: reset for a genuine return of text
-                    clearStream(id);
-                    return null;
-                }
-                const lines = Array.isArray(result.lines) ? result.lines : [];
+                if (!await currentAt('initial') || !owns()) return null;
+                let supported = false;
+                try { supported = await reader.supportsNonRetaining({ signal: token.signal }) === true; } catch { /* unavailable */ }
+                const source = await currentAt('before-capture');
+                if (!source || !supported || !owns()) return null;
+                const { user_id, protocol, managed_stream_id, managed_stream_key, managed_kind } = source;
+                const image = await capture({ id: source.id, user_id, protocol, managed_stream_id, managed_stream_key, managed_kind },
+                    { signal: token.signal, beforeCapture: async () => !!await currentAt('capture-source') });
+                if (!await currentAt('before-upload') || !owns() || typeof image !== 'string' || image.length > OCR_MAX_IMAGE_DATA
+                    || !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(image)) return null;
+                // A trusted in-process reader receives the checked bytes. Remote integration remains
+                // disabled until its exact receiver can independently grant a no-retain upload.
+                let raw = null;
+                try { raw = await reader.readFrame(image, { signal: token.signal }); } catch { /* not a valid read */ }
+                if (!owns() || !await currentAt('before-emission') || !owns()) return null;
+                const result = parseOcrResponse(raw);
+                if (!result || result.skipped) return null;
+                const lines = result.lines; // a genuine blank counts as one miss for each previous line
                 const current = collectLines(lines);
                 const currentSet = new Set(current.keys);
                 const key = current.keys.join('\n');
@@ -577,8 +384,8 @@ function createOnscreenTracker({
                 if (!added.length) return null;   // returning previously seen lines after a transient drop is quiet
                 const text = clip(added.join(' '), OCR_MAX_CHARS);
                 if (!text) return null;
-                return { source: 'vision', kind: 'ocr', streamId: stream.id, at, text, ocr: added.map((line) => clip(line, 80)), visualChange: true };
-            } finally {
+                return { source: 'vision', kind: 'ocr', streamId: typeof requestedId === 'bigint' ? id : requestedId, at, text, ocr: added.map((line) => clip(line, 80)), visualChange: true };
+            } catch { return null; } finally {
                 if (inflight.get(id) === token) inflight.delete(id);
             }
         })();
@@ -586,14 +393,16 @@ function createOnscreenTracker({
     }
 
     return {
-        enabled: () => (typeof reader.enabled === 'function' ? !!reader.enabled() : true),
+        enabled,
         sample,
         forget(streamId) {
             const id = String(streamId);
+            inflight.get(id)?.abort();
             inflight.delete(id);
             clearStream(id);
         },
         clear() {
+            for (const token of inflight.values()) token.abort();
             inflight.clear();
             streams.clear();
             recentSeen.clear();
@@ -606,6 +415,5 @@ function createOnscreenTracker({
 module.exports = {
     createOnscreenOcr, createOnscreenTracker, parseOcrResponse, normalizeLines, lineKey, isEligibleStream,
     isPublicStream, allowsFreshCapture, classifyPublicVisibility,
-    OCR_TIMEOUT_MS, OCR_MAX_LINES, OCR_MAX_CHARS, OCR_MAX_STREAMS, OCR_MIN_CONFIDENCE,
-    OCR_CAPABILITY_TTL_MS, OCR_SUSTAINED_MISSES,
+    OCR_MAX_LINES, OCR_MAX_CHARS, OCR_MAX_STREAMS, OCR_MIN_CONFIDENCE, OCR_SUSTAINED_MISSES,
 };
