@@ -2707,6 +2707,11 @@ async function getRobotStreamerIntegrationByUserId(userId) {
     return await get('SELECT * FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id IS NULL', [userId]);
 }
 
+/** Every RobotStreamer row this person saved, across all slots (for remembering accounts between slots). */
+async function listRobotStreamerIntegrationsByUserId(userId) {
+    return await all('SELECT * FROM robotstreamer_integrations WHERE user_id = ? AND token IS NOT NULL AND token <> ? ORDER BY id', [userId, '']);
+}
+
 async function getRobotStreamerIntegrationBySlot(userId, managedStreamId) {
     if (!managedStreamId) return null;
     return await get('SELECT * FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ?', [userId, managedStreamId]);
@@ -4550,7 +4555,7 @@ module.exports = {
     getChannelPointsConfig, setChannelPointsConfig,
     getChannelVodRecordingPolicyByUserId, resolveStreamRecordingMode, resolveStreamVodVisibility, resolveStreamClipVisibility, isStreamClipRecordingEnabled,
     // RobotStreamer integration
-    getRobotStreamerIntegrationByUserId, upsertRobotStreamerIntegration,
+    getRobotStreamerIntegrationByUserId, listRobotStreamerIntegrationsByUserId, upsertRobotStreamerIntegration,
     getRobotStreamerIntegrationBySlot, getRobotStreamerIntegrationForStream,
     deleteRobotStreamerIntegrationForSlot,
     // Restream destinations

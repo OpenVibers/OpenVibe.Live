@@ -67,9 +67,31 @@ router.get('/integration', requireAuth, async (req, res) => {
             }
         }
 
+        // Accounts this person already used on any slot, deduped by token, so a new
+        // slot can reuse one instead of re-logging in. Labels and robot counts only —
+        // never a token. Counts come from the 5-minute page-load cache.
+        let accounts = [];
+        try {
+            const byToken = new Map();
+            for (const r of await db.listRobotStreamerIntegrationsByUserId(req.user.id)) {
+                if (!byToken.has(r.token)) byToken.set(r.token, r);
+            }
+            for (const r of byToken.values()) {
+                let robotCount = null;
+                if (r.robot_id) {
+                    try {
+                        const pd = await robotStreamerService.cachedRobotPageLoad(r.token, r.robot_id);
+                        robotCount = robotStreamerService.extractAvailableRobots(pd).length;
+                    } catch { /* count stays unknown */ }
+                }
+                accounts.push({ owner_name: r.owner_name || '', managed_stream_id: r.managed_stream_id || null, robot_count: robotCount, has_token: true });
+            }
+        } catch { /* the account list is a convenience; the slot config above still answers */ }
+
         res.json({
             integration: robotStreamerService.sanitizeIntegration(row, { available_robots: availableRobots }),
             exists: !!row,
+            accounts,
         });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load RobotStreamer settings' });
@@ -152,6 +174,39 @@ router.post('/integration/login', requireAuth, async (req, res) => {
         });
     } catch (err) {
         res.status(400).json({ error: err.message || 'RobotStreamer login failed' });
+    }
+});
+
+// Reuse a RobotStreamer account already saved on one of this person's slots:
+// copies the token server-side to the target slot (managed_stream_id), so the
+// client never sees it and no re-login is needed. Both slots must be theirs.
+router.post('/integration/reuse', requireAuth, async (req, res) => {
+    try {
+        const slotId = await requireSlotId(req, res);
+        if (slotId === false) return;
+
+        const fromRaw = req.body?.from_managed_stream_id;
+        const fromId = parseInt(fromRaw, 10);
+        if (!Number.isFinite(fromId) || fromId <= 0) {
+            return res.status(400).json({ error: 'from_managed_stream_id is required' });
+        }
+        const fromSlot = await db.getManagedStreamById(fromId);
+        if (!fromSlot || fromSlot.user_id !== req.user.id) {
+            return res.status(403).json({ error: 'Not your stream slot' });
+        }
+        const source = await db.getRobotStreamerIntegrationBySlot(req.user.id, fromId);
+        if (!source?.token) {
+            return res.status(404).json({ error: 'No RobotStreamer account saved on that slot' });
+        }
+        await db.upsertRobotStreamerIntegration(req.user.id, {
+            token: source.token,
+            owner_id: source.owner_id || undefined,
+            owner_name: source.owner_name || undefined,
+        }, slotId);
+        const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        res.json({ success: true, integration: robotStreamerService.sanitizeIntegration(row) });
+    } catch (err) {
+        res.status(500).json({ error: err.message || 'Failed to reuse RobotStreamer account' });
     }
 });
 
