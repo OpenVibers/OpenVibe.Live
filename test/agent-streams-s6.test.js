@@ -366,9 +366,11 @@ async function check(name, fn) {
         const r = await call('POST', `/api/streams/agent/${stream.public_id}/control`, { as: 1, body: { control: 'wipe' } });
         assert.strictEqual(r.status, 200, JSON.stringify(r.data));
         assert.strictEqual(r.data.control.control, 'wipe');
+        assert.match(r.data.wipe_request_id, /^wrq_[0-9a-f]{12}$/, 'acceptance returns the wipe correlation id');
         const requested = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
         assert.ok(requested.data.plays.wipe_requested_at, 'the desk poll carries the wipe REQUEST');
         assert.match(requested.data.plays.wipe_request_id, /^wrq_[0-9a-f]{12}$/, 'with its public correlation id');
+        assert.strictEqual(requested.data.plays.wipe_request_id, r.data.wipe_request_id, 'the poll carries the id acceptance returned');
         assert.match(requested.data.plays.wipe_receipt, /^wrp_[0-9a-f]{18}$/, 'and the one-use receipt that confirms it');
         assert.strictEqual(requested.data.plays.wiped_at, null, 'a request is not reported as a completed reset');
 
@@ -399,13 +401,14 @@ async function check(name, fn) {
         const confirmed = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
         assert.ok(confirmed.data.plays.wiped_at, 'the desk confirmation stamps the completed reset');
         assert.strictEqual(confirmed.data.plays.wipe_receipt, null, 'the consumed receipt is gone');
-        assert.strictEqual(confirmed.data.plays.wipe_request_id, null, 'the confirmed correlation id clears');
+        assert.strictEqual(confirmed.data.plays.wipe_request_id, superseding.data.plays.wipe_request_id, 'the confirmed correlation id persists for delayed polls');
         assert.strictEqual(confirmed.data.plays.wipe_requested_at, null, 'no wipe is pending any more');
 
         // A duplicate echo of the consumed receipt is a no-op: the stamp does not move.
         await call('POST', `/api/streams/agent/${stream.public_id}/plays/queue`, { as: 1, body: { requests: [], current: null, wipe_receipt: superseding.data.plays.wipe_receipt } });
         const dup = await call('GET', `/api/streams/agent/${stream.public_id}/state`, { as: 1 });
         assert.strictEqual(dup.data.plays.wiped_at, confirmed.data.plays.wiped_at, 'a duplicate echo stamps nothing twice');
+        assert.strictEqual(dup.data.plays.wipe_request_id, superseding.data.plays.wipe_request_id, 'a delayed poll still correlates its own completed wipe');
         const log = await call('GET', `/api/streams/agent/${stream.public_id}/controls`, { as: 1 });
         assert.ok(log.data.controls.some((c) => c.control === 'wipe'), 'the wipe is in the controls log beside the rest');
 

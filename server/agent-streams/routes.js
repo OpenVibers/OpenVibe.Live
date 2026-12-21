@@ -483,8 +483,9 @@ router.get('/:id/state', deskOrOwner, async (req, res) => {
             // S6: the wipe request and the confirmed stamp. The desk learns of a wipe here, in the
             // state it polls; it echoes the one-use receipt back when its reset is done, and only
             // then does wiped_at move — a request is never reported as a completed reset. The
-            // request id is the public correlation key (accepted/superseded/confirmed); the receipt
-            // that confirms it stays on this desk-only poll and never rides list rows.
+            // request id is the public correlation key: returned on acceptance, replaced on
+            // supersession, KEPT on confirmation so a delayed poll can tell its own completed
+            // wipe from a superseding one; the receipt that confirms it stays desk-only.
             plays: {
                 wiped_at: row.plays_wiped_at ? service.iso(row.plays_wiped_at) : null,
                 wipe_requested_at: row.plays_wipe_requested_at ? service.iso(row.plays_wipe_requested_at) : null,
@@ -617,10 +618,13 @@ router.post('/:id/plays/queue', deskOrOwner, async (req, res) => {
         const receipt = req.body && typeof req.body.wipe_receipt === 'string' ? req.body.wipe_receipt : '';
         if (receipt && next.plays_wipe_receipt && receipt === next.plays_wipe_receipt
             && next.state === 'live' && next.mode === 'chatplays') {
+            // The correlation id STAYS: a delayed Dock poll showing its own id with wiped_at
+            // stamped knows its wipe completed; a newer id means supersession. Only the pending
+            // stamp and the consumed receipt clear.
             next = await service.update(next, {
                 set: {
                     plays_wiped_at: new Date(), plays_wipe_receipt: null,
-                    plays_wipe_request_id: null, plays_wipe_requested_at: null,
+                    plays_wipe_requested_at: null,
                 },
             });
         }
@@ -760,6 +764,9 @@ router.post('/:id/control', auth.viewer, async (req, res) => {
             curtain: { up: !!Number(next.curtain_up) },
             muted: !!Number(next.voice_muted),
             state: next.state,
+            // A wipe press answers with its public correlation id, so the presser can correlate
+            // acceptance → confirmation (or supersession) on later polls without the receipt.
+            ...(control === 'wipe' ? { wipe_request_id: next.plays_wipe_request_id || null } : {}),
         });
     } catch (err) {
         console.error('[AgentStream] control failed:', err.message);
