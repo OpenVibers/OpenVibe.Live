@@ -23,19 +23,31 @@ const viewer = { id: 91, username: 'polish_viewer', display_name: 'Local Viewer'
 const channel = (username) => ({ id: 71, user_id: 71, username, display_name: username === 'polish_live' ? 'Polish Live' : 'Polish Offline' });
 const stream = { id: 404, user_id: 71, username: 'polish_live', title: 'Test broadcast', is_live: 1, protocol: 'rtmp',
     viewer_count: 17, ai_viewer_count: 3, started_at: new Date(Date.now() - 900000).toISOString() };
-const robot = { robot_id: 'polish-fixture', controls_mode: 'overlay', url: 'https://openvibe.bot/@polish_live/embed' };
+const slot = { id: 72, slug: 'studio-fixture', title: 'Studio fixture', streaming_method: 'browser', protocol: 'webrtc' };
+const robot = (port) => ({ robot_id: 'polish-fixture', controls_mode: 'overlay', url: 'http://localhost:' + port + '/fixture/bot/embed' });
+// The real player clips a Bot iframe to its reported control rectangles. A blocked remote
+// frame can never report those bounds and would cover the entire picture in the fixture.
+app.get('/fixture/bot/embed', (req, res) => {
+    const parent = JSON.stringify('http://127.0.0.1:' + req.socket.localPort);
+    res.type('html').send('<!doctype html><meta charset="utf-8"><button type="button">Inert control</button><script>' +
+        'addEventListener("load", () => window.parent.postMessage({ type:"ov-bot-size", robot_id:"polish-fixture",' +
+        ' mode:"overlay", hit:[{x:4,y:4,w:46,h:36}] }, ' + parent + '));</script>');
+});
 // Small, silent synthetic WebM (a plain gray picture, 64x36); the DVR plays it from this loopback origin.
 const recording = Buffer.from('GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAJiEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEjTbuMU6uEHFO7a1OsggJM7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuNy4xMDNXQYxMYXZmNjEuNy4xMDNEiYhAp3AAAAAAABZUrmvIrgEAAAAAAAA/14EBc8WIZFnrHzfkp8ycgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QdzWUA4JCwgUC6gSSagQJVsIRVuYEBElTDZ/tzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYxLjcuMTAzc3PWY8CLY8WIZFnrHzfkp8xnyKFFo4dFTkNPREVSRIeUTGF2YzYxLjE5LjEwMSBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAzLjAwMDAwMDAwMAAfQ7Z1QKPngQCjpoEAAICwAgCdASpAACQAAEcIhYWIhYSIAgIABo5iE2eZjy8A/mgAo5aBAfQA0QEABRCsABgAGFgv9AAIjAAAo5aBA+gA0QEABRCsABgAGFgv9AAIjAAAo5aBBdwA0QEABRCsABgAGFgv9AAIjAAAo5aBB9AA0QEABRCsABgAGFgv9AAIjAAAo5aBCcQA0QEABRCsABgAGFgv9AAIjAAAHFO7a5G7j7OBALeK94EB8YIBo/CBAw==', 'base64');
 app.get('/fixture/recording.webm', (_req, res) => res.type('video/webm').send(recording));
 app.use('/api', (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return res.status(405).json({ error: 'fixture is read-only' });
     if (req.path === '/auth/me') return res.json({ user: viewer });
-    if (req.path === '/streams/managed') return res.json({ managed_streams: [] });
+    // Use a returning signed-in streamer, so the unrelated first-run wizard doesn't cover classic chat.
+    if (req.path === '/streams/managed') return res.json({ managed_streams: [slot] });
+    if (req.path === '/streams/managed/' + slot.id + '/profile') return res.json({ managed_stream: slot, broadcast_settings: {} });
+    if (req.path === '/streams/managed/' + slot.id + '/history') return res.json({ sessions: [] });
     const m = /^\/streams\/channel\/(polish_live|polish_offline)(\/live)?$/.exec(req.path);
     if (m) {
         const live = m[1] === 'polish_live';
         return res.json({ channel: channel(m[1]), streams: live ? [stream] : [],
-            managed_streams: [], ...(live && !m[2] ? { bot_embed: robot } : {}) });
+            managed_streams: [], ...(live && !m[2] ? { bot_embed: robot(req.socket.localPort) } : {}) });
     }
     if (req.path === '/streams/404') return res.json({ stream, username: stream.username, user_id: stream.user_id });
     if (req.path.startsWith('/search')) return res.json({ results: [] });
@@ -139,35 +151,56 @@ async function live(p, base, width, id) {
             showDVRControls();
             switchToDVR(1);
             updateDVRUI();
-            document.getElementById('vc-viewers').textContent = String(n);
-            const badge = document.getElementById('vc-ai');
-            badge.hidden = !a; badge.textContent = a ? ' · ' + a + ' AI' : '';
-            document.getElementById('video-container').dispatchEvent(new MouseEvent('mousemove',{ bubbles:true }));
+            _setWatchedViewerPlaces({ id: 404, viewer_count: n - a, ai_viewer_count: a });
         }, count, ai);
         await wait(async () => assert.ok(await p.evaluate("document.getElementById('video-element').readyState >= 2"), at + ' local DVR frame available'));
         // A fixture has no network decoder callback; advance the real player from its startup screen on the real frame.
         await p.evaluate("_hidePlayerPlaceholder('video')");
         await p.evaluate("document.querySelector('#video-container').scrollIntoView({block:'center', inline:'nearest', behavior:'instant'})");
         await afterPaint(p);
-        await wait(async () => {
-            const picture = await evalPage(p, () => {
+        // A phone has no hovering mouse. Tap the picture (not a seek or another control)
+        // through CDP, so Chromium runs the same touch and compatibility events as on device.
+        // On desktop, a native pointer hover paints the toolbar instead.
+        const picture = await wait(async () => {
+            const point = await evalPage(p, () => {
                 const container = document.querySelector('#video-container'), r = container.getBoundingClientRect();
-                for (const fy of [.25, .5, .75]) for (const fx of [.5, .25, .75]) {
-                    const x = Math.max(1, Math.min(innerWidth - 1, r.left + r.width*fx));
-                    const y = Math.max(1, Math.min(innerHeight - 1, r.top + r.height*fy));
-                    if (container.contains(document.elementFromPoint(x,y))) return { x, y };
+                const bar = container.querySelector('.video-overlay').getBoundingClientRect();
+                let best = null, distance = 0;
+                // The browser may adjust a finger near a click target. Use a point away from
+                // the toolbar, not just a pixel on the picture side of DOM hit-testing.
+                for (const fy of [.04, .1, .2, .32, .5, .75, .94]) for (const fx of [.5, .25, .75]) {
+                    const x = Math.round(r.left + r.width*fx), y = Math.round(r.top + r.height*fy);
+                    if (x < 1 || x >= innerWidth || y < 1 || y >= innerHeight) continue;
+                    const gap = Math.max(bar.top - y, y - bar.bottom);
+                    if (gap <= distance) continue;
+                    const hit = document.elementFromPoint(x,y);
+                    if (container.contains(hit) && hit.matches('#video-container, #video-element, #video-canvas')) {
+                        best = { x, y }; distance = gap;
+                    }
                 }
-                return null;
+                return best;
             });
-            assert.ok(picture, at + ' viewport shows the actual player');
-            await p.send('Input.dispatchMouseEvent', { type:'mouseMoved', ...picture });
-            const painted = await evalPage(p, () => {
+            assert.ok(point, at + ' viewport shows the actual picture, clear of toolbar and overlays');
+            return point;
+        });
+        const seekSeq = await p.evaluate('dvrState.seekSeq');
+        if (width < 700) {
+            await p.evaluate("window.polishTouchTarget = null; document.addEventListener('pointerdown', e => { if (e.isTrusted && e.pointerType === 'touch') window.polishTouchTarget = e.target.id; }, { capture:true, once:true });");
+            await press(p, picture, width);
+            assert.match(await p.evaluate('window.polishTouchTarget'), /^(video-container|video-element|video-canvas)$/, at + ' trusted tap reached the picture, not a control');
+        } else await p.send('Input.dispatchMouseEvent', { type:'mouseMoved', ...picture });
+        await wait(async () => {
+            const painted = await evalPage(p, ({x,y}) => {
                 const container = document.querySelector('#video-container');
                 return { opacity:Number(getComputedStyle(container.querySelector('.video-overlay')).opacity), hovered:container.matches(':hover'),
-                    state:container.className, hit:document.elementFromPoint(innerWidth/2,innerHeight/2)?.id };
-            });
+                    state:container.className, hit:document.elementFromPoint(x,y)?.id };
+            }, picture);
             assert.ok(painted.opacity > .5, at + ' player controls painted for ' + count + ' viewers: ' + JSON.stringify(painted));
         });
+        assert.equal(await p.evaluate('dvrState.seekSeq'), seekSeq, at + ' revealing controls did not seek');
+        assert.equal(await p.evaluate("document.querySelector('#vc-viewers').textContent"), String(count), at + ' viewer count shown while rewound');
+        assert.equal(await p.evaluate("document.querySelector('#vc-ai').hidden"), ai === 0, at + ' AI count visibility while rewound');
+        if (ai) assert.equal(await p.evaluate("document.querySelector('#vc-ai').textContent"), '· ' + ai + ' AI', at + ' AI count value while rewound');
         assert.equal(await p.evaluate('dvrState.isLive'), false, at + ' is rewound');
         await target(p, '#dvr-live-btn', at + ' Jump to live');
         await target(p, '#viewer-count-badge', at + ' viewer count ' + count);
@@ -203,9 +236,17 @@ async function offline(p, base, width, id) {
 }
 async function broadcast(p, base, width, id) {
     const at = '/broadcast ' + width + ' ' + id;
-    await go(p, base, '/broadcast');
+    const studioPath = '/@' + encodeURIComponent(viewer.username) + '/studio';
+    await gotoReady(p, base + '/broadcast', {
+        canonicalPath: studioPath,
+        mounted: '#page-broadcast #bc-stream-manager .glw-open-btn',
+    });
     await theme(p, id, at);
-    await wait(async () => assert.equal(await p.evaluate("typeof showBrowserBroadcast"), 'function', at + ' classic studio loaded'));
+    await wait(async () => {
+        assert.equal(await p.evaluate("typeof showBrowserBroadcast"), 'function', at + ' classic studio loaded');
+        assert.equal(await p.evaluate('currentUser?.username'), viewer.username, at + ' signed-in studio');
+        assert.equal(await p.evaluate('location.pathname'), studioPath, at + ' canonical address for this account');
+    });
     // Restore the classic live browser panel through its own UI controller without acquiring media.
     await p.evaluate('showBrowserBroadcast()');
     if (width < 700) {
@@ -263,7 +304,7 @@ async function popout(p, browser, base, width, id) {
     const server = app.listen(0, '127.0.0.1');
     await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
     const base = 'http://127.0.0.1:' + server.address().port;
-    const browser = await h.launch({ args: [...localChromeArgs, '--disable-popup-blocking'] });
+    const browser = await h.launch({ args: [...localChromeArgs.map(arg => arg.startsWith('--host-resolver-rules=') ? arg + ', EXCLUDE localhost' : arg), '--disable-popup-blocking'] });
     try {
         for (const width of [390,1280]) for (const id of ['paper','vibe']) {
             const ctx = await browser.newContext(), p = await h.openPage(browser, ctx, { width, height:844 });
