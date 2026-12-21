@@ -267,6 +267,33 @@ function windowStatsPeek(o = {}) {
     return peek(windowKey(b), () => remoteWindowStats(b), () => localWindowStats(b));
 }
 
+/** Give home responses a short chance to confirm each count. Other readers may keep last-good values. */
+async function homeCounts(now = Date.now()) {
+    const week = bucketWindow({ since: now - 7 * DAY_MS });
+    const previous = bucketWindow({ since: now - 14 * DAY_MS, until: now - 7 * DAY_MS });
+    const reads = [
+        ['chatMessages', 'home:site', {}, 'messages'],
+        ['weeklyActive', 'home:' + windowKey(week), { since: week.since }, 'chatters'],
+        ['prevWeeklyActive', 'home:' + windowKey(previous), { since: previous.since, until: previous.until }, 'chatters'],
+    ];
+    if (!remote()) return Object.fromEntries(reads.map(([name]) => [name, null]));
+    let timer;
+    try {
+        const pending = reads.map(([, key, query, field]) => load(key, async () => {
+            const value = (await client.readStats({ kind: 'site', ...query }))?.[field];
+            if (!Number.isSafeInteger(value) || value < 0) throw unavailable(key);
+            return value;
+        }, () => null));
+        await Promise.race([
+            Promise.allSettled(pending),
+            new Promise(resolve => { timer = setTimeout(resolve, 250); }),
+        ]);
+        return Object.fromEntries(reads.map(([name, key]) => [name, fresh(key)?.value ?? null]));
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 /** First-time chatters in [since, until), site-wide (12-16, the owner on Happening Now: first-time chatters):
  *  Chat's first-chats count of people whose earliest first chat in any channel falls in the window. Chat not
  *  answering (or not yet deployed with the read) answers null, never a zero dressed as a count; outside chat
@@ -852,7 +879,7 @@ function _size() { return cache.size; }
 function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); return cacheMax; }
 
 module.exports = {
-    siteStats, siteStatsPeek, topChatters, homeSeries, homeSeriesPeek,
+    siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
     moderationMessageScope, channelMessages, channelMessagesPeek, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
