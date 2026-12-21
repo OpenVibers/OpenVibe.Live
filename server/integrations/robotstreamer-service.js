@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const WebSocket = require('ws');
 
 const db = require('../db/database');
+const { viewerCount, isCurrent, latestMeasurement } = require('../streaming/viewer-measurement');
 const chatReads = require('../chat/chat-reads');
 const delivery = require('../chat/chat-delivery');
 const { authenticateWs } = require('../auth/auth');
@@ -80,10 +81,10 @@ class RobotStreamerService {
     _extractRobotViewers(pageData, robotId) {
         for (const owner of pageData?.robots || []) {
             for (const r of owner?.robots || []) {
-                if (String(r.robot_id) === String(robotId)) return Number(r.viewers || 0);
+                if (String(r.robot_id) === String(robotId)) return r.viewers;
             }
         }
-        return 0;
+        return null;
     }
 
     /**
@@ -96,12 +97,15 @@ class RobotStreamerService {
         // Single-flight: bridges are polled one after another with a 15s timeout each, so three slow
         // ones outlasted the 45s period and runs stacked up.
         this._rsViewerPollTimer = require('../utils/jobs').every('rs-viewer-counts', 45000, async () => {
-            for (const [, bridge] of this.chatBridges) {
+            for (const [streamId, bridge] of this.chatBridges) {
                 if (bridge.stopped || !bridge.token || !bridge.robotId) continue;
                 try {
+                    const sampledAt = Date.now();
                     const pageData = await this.robotPageLoad(bridge.token, bridge.robotId);
                     const viewers = this._extractRobotViewers(pageData, bridge.robotId);
-                    this.setRsViewerCount(bridge.userId, viewers, bridge.managedStreamId || null);
+                    if (this.chatBridges.get(streamId) !== bridge || bridge.stopped) continue;
+                    this.setRsViewerCount(bridge.userId, viewers, bridge.managedStreamId || null,
+                        { streamId, sampledAt, count: viewers });
                 } catch { /* transient — keep the last cached value */ }
             }
         }, { jitterMs: 5000 });
@@ -186,8 +190,19 @@ class RobotStreamerService {
      * Called from the validate endpoint when the broadcaster polls. Keyed per slot so
      * a channel's two RS robots (one per slot) don't share a single count.
      */
-    setRsViewerCount(userId, count, managedStreamId = null) {
-        this._rsViewerCounts.set(`${userId}:${managedStreamId || 0}`, { count: Number(count) || 0, fetchedAt: Date.now() });
+    setRsViewerCount(userId, count, managedStreamId = null, sample) {
+        const key = `${userId}:${managedStreamId || 0}`;
+        const cached = this._rsViewerCounts.get(key);
+        const measurement = latestMeasurement(cached?.measurement, sample);
+        this._rsViewerCounts.set(key, { count: Number(count) || 0, fetchedAt: Date.now(), measurement });
+    }
+
+    hasRsViewerMeasurement(stream) {
+        const cached = this._rsViewerCounts.get(`${stream.user_id}:${stream.managed_stream_id || 0}`);
+        const measurement = cached?.measurement;
+        if (!isCurrent(measurement, stream, 120000)) return false;
+        const count = viewerCount(measurement.count);
+        return count != null && count === cached.count;
     }
 
     /**
@@ -476,6 +491,7 @@ class RobotStreamerService {
                 last_validated_at: new Date().toISOString(),
             },
             availableRobots: this.extractAvailableRobots(pageData),
+            measuredViewers: this._extractRobotViewers(pageData, robotId),
         };
     }
 

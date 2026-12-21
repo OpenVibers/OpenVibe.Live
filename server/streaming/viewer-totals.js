@@ -14,6 +14,8 @@
  * `external` (restream platforms + RobotStreamer). The shown total is native + external + ai; humans stay separate
  * where counts are stored (streams.peak_viewers / viewer_snapshots.viewer_count vs the ai_* columns).
  */
+const { viewerCount } = require('./viewer-measurement');
+
 const aiViewerCount = (streamId) => {
     try {
         const n = Number(require('../ai/viewers/engine').activeViewerCount(streamId));
@@ -39,8 +41,8 @@ async function liveCounts(ls) {
     let hasPublish = robotStreamerService._activePublish?.has(ls.id);
     try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
     const rsActive = !!(hasBridge || hasPublish);
-    let externalComplete = true;
-    const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId);
+    let externalComplete = !rsActive || robotStreamerService.hasRsViewerMeasurement(ls);
+    const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId, ls);
     if (ext && ext.complete === false) externalComplete = false;
     // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
     // restream list does not already count join ext.breakdown (never the same platform twice, so no surface
@@ -52,7 +54,7 @@ async function liveCounts(ls) {
         const result = await destViewers.destinationsForSlot(slotId, { streamId: ls.id, startedAt: ls.started_at });
         const destinations = Array.isArray(result) ? result : (result && Array.isArray(result.destinations) ? result.destinations : []);
         if (!Array.isArray(result) && result && result.complete === false) externalComplete = false;
-        if (destinations.some((d) => !d || d.viewers == null || !Number.isFinite(Number(d.viewers)))) externalComplete = false;
+        if (destinations.some((d) => viewerCount(d?.viewers) == null)) externalComplete = false;
         if (destinations.length) {
             const extra = destViewers.placesFromDestinations(destinations, (ext.breakdown || []).map((b) => b.platform));
             if (extra.length) {

@@ -389,13 +389,14 @@ class ChatRelayService {
      * Immediately push a bridge's viewer count into the restream manager cache.
      * This avoids the 60s polling delay for Kick Pusher real-time events.
      */
-    _pushViewerCountToCache(bridge) {
+    _pushViewerCountToCache(bridge, measuredCount = bridge.viewerCount) {
         try {
             const restreamManager = require('../streaming/restream-manager');
             restreamManager.setViewerCount(
                 bridge.destId,
                 bridge.viewerCount,
-                bridge.platformLive
+                bridge.platformLive,
+                { streamId: bridge.streamId, sampledAt: Date.now(), count: measuredCount, platformLive: bridge.platformLive },
             );
         } catch { /* restream manager not available — non-critical */ }
     }
@@ -708,11 +709,10 @@ class ChatRelayService {
                 case 'App\\Events\\LivestreamUpdated':
                 case 'App\\Events\\StreamerIsLive': {
                     const payload = safeJsonParse(msg.data);
-                    if (payload?.viewer_count != null || payload?.livestream?.viewer_count != null) {
-                        bridge.viewerCount = payload.viewer_count ?? payload.livestream?.viewer_count;
-                    }
+                    const count = payload?.viewer_count ?? payload?.livestream?.viewer_count ?? null;
+                    if (count != null) bridge.viewerCount = count;
                     bridge.platformLive = true;
-                    this._pushViewerCountToCache(bridge);
+                    this._pushViewerCountToCache(bridge, count);
                     break;
                 }
 
