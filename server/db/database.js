@@ -495,6 +495,11 @@ async function noteStreamMedia(streamId, { afterPublication } = {}) {
     if (!Number.isInteger(id) || id <= 0) return false;
     try {
         return await getDb().tx(async () => {
+            const owner = await get('SELECT user_id FROM streams WHERE id = ?', [id]);
+            if (!owner) return false;
+            // First native media publishes a waiting reservation and can supersede an older part. Serialize it with
+            // broadcast device/event transactions, endings and successor creation under the same lifecycle lock.
+            await lockBroadcastLifecycle(owner.user_id);
             // A native rollback can use an unmarked row. If the previous source's End arrived
             // before this payload, its wake skipped this then-empty part. The first payload
             // supplies the other wake, but only for an unannounced successor of a real binding.
@@ -593,9 +598,8 @@ async function isOpenreReservation(streamId) {
 const hasOpenreHistory = slot => `(EXISTS (SELECT 1 FROM managed_streams ms WHERE ms.id = ${slot}
         AND (ms.ingest_authority = 'openre' OR ms.openre_stream_id IS NOT NULL))
     OR EXISTS (SELECT 1 FROM openre_sessions prior WHERE prior.managed_stream_id = ${slot} AND prior.stream_id IS NOT NULL))`;
-const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL) AND
-    (s.managed_stream_id IS NULL OR NOT EXISTS (
+const CURRENT_SLOT_PART = `s.is_live = 1 AND s.ended_at IS NULL
+    AND (s.managed_stream_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
           AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id
           AND (newer.media_seen_at IS NOT NULL OR EXISTS (
@@ -603,6 +607,11 @@ const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
               OR (NOT ${reservedForOpenre('newer')}
                   AND NOT ${hasOpenreHistory('s.managed_stream_id')}
                   AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
+const CURRENT_ANNOUNCE = `${CURRENT_SLOT_PART}
+    AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL)`;
+// Native rollback ingest may reuse a waiting OpenRestream reservation (publication never happens until the first
+// payload), but a newer published part still fences it from the shared slot checks.
+const CURRENT_INGEST = CURRENT_SLOT_PART;
 
 // Style input needs positive media publication and a current, consenting normal channel.
 // Reuse the announcement path's reservation and superseded-slot fence; a native
@@ -829,7 +838,7 @@ async function endOtherLiveStreamsForSlot(managedStreamId, keepStreamId) {
         [keepStreamId, keeper.user_id, managedStreamId]);
         for (const r of rows) await endStream(r.id);
         return rows.map(r => r.id);
-    })) || [];
+    }, { ingest: true })) || [];
 }
 
 // ── AI analysis helpers ──────────────────────────────────────
@@ -1993,12 +2002,12 @@ async function setBroadcastDevice(broadcastKey, device) {
  * Run fn under the user's broadcast lifecycle lock only while this stream is still the active part. State writes and
  * in-memory quota claims happen inside fn, so ending or superseding the part cannot interleave with them.
  */
-async function withActiveBroadcastPart(streamId, userId, fn) {
+async function withActiveBroadcastPart(streamId, userId, fn, { ingest = false } = {}) {
     const id = Number(streamId), uid = Number(userId);
     if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0 || typeof fn !== 'function') return null;
     return await getDb().tx(async () => {
         await lockBroadcastLifecycle(uid);
-        const active = await get(`SELECT s.id FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${CURRENT_ANNOUNCE}`, [id, uid]);
+        const active = await get(`SELECT s.id FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${ingest ? CURRENT_INGEST : CURRENT_ANNOUNCE}`, [id, uid]);
         if (!active) return null;
         return await fn();
     });
@@ -2008,10 +2017,10 @@ async function reuseRtmpStreamIfActive(streamId, userId, managedStreamId, { rese
     return (await withActiveBroadcastPart(streamId, userId, async () => {
         const changed = await run(`UPDATE streams AS s SET started_at = CASE WHEN ? THEN ov_now() ELSE s.started_at END
             WHERE s.id = ? AND s.user_id = ? AND s.protocol = 'rtmp'
-              AND s.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND ${CURRENT_ANNOUNCE}`,
+              AND s.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND ${CURRENT_INGEST}`,
         [resetStart, streamId, userId, managedStreamId ?? null]);
         return changed.changes === 1;
-    })) === true;
+    }, { ingest: true })) === true;
 }
 /** Convenience active-part device write used by callers/tests; same serialization as withActiveBroadcastPart. */
 async function setBroadcastDeviceIfActive(streamId, userId, broadcastKey, device) {

@@ -263,6 +263,30 @@ const openRelayChannel = async (relay, key) => {
         assert.strictEqual(bad.rejected, true);
         assert.strictEqual(first._watching.size, 0, 'a refused publisher is not watched');
         assert.strictEqual(rtmp.activeStreams.has(key), false, 'the departed publisher leaves no live recording slot or heartbeat');
+
+        // Native RTMP rollback after a Go Live OpenRestream reservation: the waiting row has an unpublished
+        // reservation, so the real ingest predicate must admit it; its first picture then publishes it.
+        const u4 = await mk('firstmedia4');
+        const rollbackKey = 'rtmprollback4'.padEnd(32, '0');
+        const rollbackSlot = Number((await db.run(`INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, ingest_authority, openre_stream_id, created_at, updated_at)
+            VALUES (?, ?, 'Rollback slot', 'rtmp', ?, 'openre', ?, ov_now(), ov_now()) RETURNING id`,
+        [u4, 'rtmp-rollback-4', rollbackKey, 'std_rollback4'])).lastInsertRowid);
+        const waitingReservation = Number((await db.createStream({ user_id: u4, managed_stream_id: rollbackSlot,
+            protocol: 'rtmp', title: 'Waiting reservation', awaitOpenrePublication: true })).lastInsertRowid);
+        await db.run("UPDATE managed_streams SET ingest_authority = 'live' WHERE id = ?", [rollbackSlot]);
+        const rollbackPublisher = createPublisher();
+        rollbackPublisher.session.publishStreamPath = `/live/${rollbackKey}`;
+        const rollbackSessionId = rollbackPublisher.session.id;
+        rtmp.nms.sessions.set(rollbackSessionId, rollbackPublisher.session);
+        await rtmp.nms.handlers.prePublish(rollbackSessionId, `/live/${rollbackKey}`, {});
+        assert.strictEqual(rtmp.activeStreams.get(rollbackKey)?.streamId, waitingReservation, 'native RTMP rollback binds the waiting reservation row');
+        rollbackPublisher.send(9, video.config);
+        rollbackPublisher.send(9, video.frame);
+        assert.ok(await waitFor(() => seenAt(waitingReservation)), 'first native picture on the reservation is noted');
+        assert.ok(await db.get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NOT NULL', [waitingReservation]), 'first picture publishes the waiting reservation');
+        await rtmp.nms.handlers.donePublish(rollbackSessionId, `/live/${rollbackKey}`, {});
+        rollbackPublisher.close();
+        rtmp.nms.sessions.delete(rollbackSessionId);
     }
 
     // JSMPEG: the newest stream of the key with proven media, live or not: an encoder that sends its first picture and drops at once is still a stream that had media.

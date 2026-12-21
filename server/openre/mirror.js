@@ -290,10 +290,16 @@ async function announceCurrentSuccessor(streamId) {
     if (next) await announceIfConfirmed(next.id);
 }
 
+/** Every mirror write takes the owner's lifecycle lock before locking the session row, like apply(). */
+async function withSessionLifecycle(streamId, fn) {
+    const owner = streamId ? await db.get('SELECT user_id FROM streams WHERE id = ?', [streamId]) : null;
+    return owner ? db.withBroadcastLifecycle(owner.user_id, fn) : await db.getDb().tx(fn);
+}
+
 async function commitTerminal(r, s) {
     if (!s || s.id !== r.session_id || !terminalState(s.state) ||
         !Number.isSafeInteger(Number(s.revision)) || Number(s.revision) <= Number(r.revision)) return false;
-    const out = await db.getDb().tx(async () => {
+    const out = await withSessionLifecycle(r.stream_id, async () => {
         // The network request can finish after a signed event or a new binding has committed.
         const bound = await db.get(`SELECT session_id FROM openre_sessions WHERE session_id = ?
             AND stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND revision = ? AND state IN ('live', 'detached') FOR UPDATE`,
@@ -328,7 +334,7 @@ async function verifyPredecessor(stream, proof) {
 }
 
 async function parkUnverified(r, endLocal = false) {
-    const ended = await db.getDb().tx(async () => {
+    const ended = await withSessionLifecycle(r.stream_id, async () => {
         const bound = await db.get(`UPDATE openre_sessions SET state = 'detached', updated_at = ov_now()
             WHERE session_id = ? AND stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND revision = ? AND state = 'live'
             RETURNING stream_id`, [r.session_id, r.stream_id, r.revision]);

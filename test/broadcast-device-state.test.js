@@ -170,6 +170,75 @@ console.warn = () => {};
     assert.strictEqual(endedRtmp.is_live, 0);
     assert.ok(endedRtmp.ended_at);
 
+    // Native RTMP rollback can reuse a Go Live waiting row whose OpenRestream reservation never published.
+    // The shared active-part device/event gate still rejects an unpublished reservation, but native ingest admits it.
+    const rollbackSlot = Number((await db.createManagedStream({ user_id: userId, channel_id: ch.id, slug: `device-rollback-${uniq}`, title: 'Rollback slot', protocol: 'rtmp', streaming_method: 'obs', stream_key: `rllb${uniq}`.padEnd(32, '0') })).lastInsertRowid);
+    await db.run("UPDATE managed_streams SET ingest_authority = 'openre', openre_stream_id = ? WHERE id = ?", [`std_${uniq}`, rollbackSlot]);
+    const olderLive = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: rollbackSlot, title: 'Older live duplicate', protocol: 'rtmp' })).lastInsertRowid);
+    const waitingReservation = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: rollbackSlot, title: 'Waiting reservation', protocol: 'rtmp', awaitOpenrePublication: true })).lastInsertRowid);
+    // Roll back to native while preserving the OpenRestream definition id, as the switch does.
+    await db.run("UPDATE managed_streams SET ingest_authority = 'live' WHERE id = ?", [rollbackSlot]);
+    assert.ok(await db.get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NULL', [waitingReservation]), 'the Go Live row is still an unpublished reservation');
+    assert.strictEqual(await db.isActiveBroadcastPart(waitingReservation, userId), false, 'device/event writes wait for publication');
+    await raw.prepare("UPDATE streams SET started_at = '2026-01-02 00:00:00' WHERE id = ?").run(waitingReservation);
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(waitingReservation, userId, rollbackSlot, { resetStart: true }), true, 'native RTMP rollback admits the eligible waiting reservation');
+    assert.notStrictEqual((await db.getStreamById(waitingReservation)).started_at, '2026-01-02 00:00:00', 'the first encoder stamps the waiting reservation start');
+    assert.deepStrictEqual((await db.endOtherLiveStreamsForSlot(rollbackSlot, waitingReservation)).map(Number), [olderLive], 'the rollback keeper can retire older live duplicates');
+    assert.strictEqual((await db.getStreamById(olderLive)).is_live, 0);
+    // A newer published part still fences an older unpublished reservation.
+    const staleReservation = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: rollbackSlot, title: 'Stale reservation', protocol: 'rtmp', awaitOpenrePublication: true })).lastInsertRowid);
+    const newerPublished = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: rollbackSlot, title: 'Newer published', protocol: 'rtmp' })).lastInsertRowid);
+    await db.noteStreamMedia(newerPublished);
+    assert.strictEqual(await db.reuseRtmpStreamIfActive(staleReservation, userId, rollbackSlot), false, 'a newer published part still rejects the stale reservation');
+    await db.endStream(waitingReservation, 'streamer');
+    await db.endStream(newerPublished, 'streamer');
+
+    // First native media on a newer waiting part takes the same lifecycle lock as device/event writes and quota
+    // claims, so a prior part that passed the active check cannot write after first media superseded it.
+    const mediaSlot = Number((await db.createManagedStream({ user_id: userId, channel_id: ch.id, slug: `device-media-${uniq}`, title: 'Media slot', protocol: 'rtmp', streaming_method: 'obs', stream_key: `mdia${uniq}`.padEnd(32, '0') })).lastInsertRowid);
+    const priorPart = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: mediaSlot, title: 'Prior part', protocol: 'rtmp' })).lastInsertRowid);
+    await db.noteStreamMedia(priorPart);
+    const nextWaiting = Number((await db.createStream({ user_id: userId, channel_id: ch.id, managed_stream_id: mediaSlot, title: 'Next waiting', protocol: 'rtmp', awaitOpenrePublication: true })).lastInsertRowid);
+    events._reset();
+    let enteredMediaResolve, releaseMediaResolve;
+    const enteredMedia = new Promise((r) => { enteredMediaResolve = r; });
+    const releaseMedia = new Promise((r) => { releaseMediaResolve = r; });
+    let oldClaimed = null;
+    const activeHold = db.withActiveBroadcastPart(priorPart, userId, async () => {
+        enteredMediaResolve();
+        await releaseMedia;
+        await db.setBroadcastDevice(`s:${priorPart}`, 'phone');
+        oldClaimed = events.allow(`s:${priorPart}`, 'source', 620000);
+        return true;
+    });
+    await enteredMedia;
+    let mediaNoted = false;
+    const notingNext = db.noteStreamMedia(nextWaiting).then((result) => { mediaNoted = true; return result; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(mediaNoted, false, 'first native media waits for the active-part transaction');
+    releaseMediaResolve();
+    assert.strictEqual(await activeHold, true);
+    assert.strictEqual(await notingNext, true);
+    assert.strictEqual(mediaNoted, true);
+    assert.strictEqual(oldClaimed, true, 'the prior transaction wrote its baseline and claimed before first media committed');
+    assert.ok((await db.getStreamById(nextWaiting)).media_seen_at, 'the newer part has first media');
+    assert.ok(await db.get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NOT NULL', [nextWaiting]), 'first media published the waiting reservation');
+    assert.strictEqual(await db.isActiveBroadcastPart(priorPart, userId), false, 'the newer published part supersedes the old one once the lock releases');
+    assert.strictEqual(await db.isActiveBroadcastPart(nextWaiting, userId), true, 'the newer part is now the active owner');
+    events._reset();
+    let lateMediaWrite = false;
+    const lateMedia = await db.withActiveBroadcastPart(priorPart, userId, async () => {
+        lateMediaWrite = true;
+        await db.setBroadcastDevice(`s:${priorPart}`, 'desktop');
+        events.allow(`s:${priorPart}`, 'source', 620000);
+        return true;
+    });
+    assert.strictEqual(lateMedia, null);
+    assert.strictEqual(lateMediaWrite, false, 'a late prior-part device/event callback cannot run after first media');
+    assert.strictEqual(await db.getBroadcastDevice(`s:${priorPart}`), 'phone');
+    await db.endStream(priorPart, 'streamer');
+    await db.endStream(nextWaiting, 'streamer');
+
     const routes = require('fs').readFileSync(require('path').join(__dirname, '../server/streaming/routes.js'), 'utf8');
     const database = require('fs').readFileSync(require('path').join(__dirname, '../server/db/database.js'), 'utf8');
     assert.ok(/router\.post\('\/:id\/broadcast-device'/.test(routes) && /db\.withActiveBroadcastPart\(stream\.id, stream\.user_id/.test(routes), 'the broadcast-device route checks ownership and writes inside the lifecycle-serialized transaction');
@@ -178,6 +247,9 @@ console.warn = () => {};
     assert.ok(/db\.withActiveBroadcastPart\(stream\.id, stream\.user_id/.test(routes) && /broadcastEvents\.allow\(broadcastKey, event\.kind\)/.test(routes), 'event ownership, device write and quota claim run under the active-part transaction');
     assert.ok(!/setBroadcastDeviceIfActive\(|isActiveBroadcastPart\(/.test(routes), 'no separate active-part check or device write remains in the routes');
     assert.ok(/lockBroadcastLifecycle\(user_id\)/.test(database) && /lockBroadcastLifecycle\(owner\.user_id\)/.test(database), 'stream start and end take the same lifecycle lock as active-part writes');
+    assert.ok(/const owner = await get\('SELECT user_id FROM streams WHERE id = \?', \[id\]\);/.test(database.slice(database.indexOf('async function noteStreamMedia'), database.indexOf('async function endStream')))
+        && /lockBroadcastLifecycle\(owner\.user_id\)/.test(database.slice(database.indexOf('async function noteStreamMedia'), database.indexOf('async function endStream'))), 'first native media takes the lifecycle lock before publishing or superseding a part');
+    assert.ok(/const CURRENT_INGEST = CURRENT_SLOT_PART;/.test(database) && /const CURRENT_ANNOUNCE = `\$\{CURRENT_SLOT_PART\}/.test(database), 'native ingest admits an eligible waiting reservation while announcements still wait for publication');
     assert.ok(/resolveStreamBroadcastId\(stream/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
     console.log('broadcast-device-state: device state is keyed per broadcast (durable chain), never shared across shows on one slot');
     try { await db.close(); } catch { /* */ }
