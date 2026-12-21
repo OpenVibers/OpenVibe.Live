@@ -128,8 +128,29 @@ async function get(date) {
     try {
         const raw = await db.getSetting(KEY(date));
         const card = raw ? JSON.parse(raw) : null;
-        return card && card.status === 'ready' && card.version === CARD_VERSION && card.date === date ? card : null;
+        if (!(card && card.status === 'ready' && card.version === CARD_VERSION && card.date === date)) return null;
+        return await withNames(card);
     } catch { return null; }
+}
+
+/**
+ * 12-20 review: a card written before names were carried (or a person renamed since) still said "alexdn": at read time each
+ * highlight gets the name its person set now, and the prose's own handles of those people become their names. No AI call.
+ */
+async function withNames(card) {
+    const hs = Array.isArray(card.highlights) ? card.highlights : [];
+    const handles = hs.map((h) => h && h.username).filter(Boolean);
+    if (!handles.length) return card;
+    let names;
+    try { names = await db.getDisplayNames(handles); } catch { return card; }
+    const out = { ...card, highlights: hs.map((h) => (h && h.username ? { ...h, display_name: names.get(String(h.username).toLowerCase()) || h.display_name || h.username } : h)) };
+    let sum = String(card.summary || '');
+    for (const [handle, name] of names) {
+        if (!name || name.toLowerCase() === handle || handle.length < 3) continue;
+        sum = sum.replace(new RegExp(`(^|[^\\w@])@?${handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w])`, 'gi'), (m0, pre) => pre + name);
+    }
+    out.summary = sum;
+    return out;
 }
 
 async function siteOn() {
@@ -216,7 +237,7 @@ function ssrHtml(card) {
     const rows = (card.highlights || []).map((h) => kit.row({
         href: h.url || takeUrl(h.stream_id, h.take_id),
         title: h.line,
-        sub: [h.username, h.topic].filter(Boolean).join(' · '),
+        sub: [h.display_name || h.username, h.topic].filter(Boolean).join(' · '),
     }));
     return kit.section({
         title: "Today's rundown", icon: 'spark', note: card.written_by === 'live' ? 'From today’s takes.' : 'Written by AI from today’s takes.',

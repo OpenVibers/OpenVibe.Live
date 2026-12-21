@@ -2912,7 +2912,9 @@ function buildChatMessageEl(msg, opts = {}) {
     // Reply / translate actions. No per-message listeners: one delegated handler (bottom of this
     // file) reads what it needs from these expandos, so 500 rows cost 0 listeners, not 1,000.
     if (msg.id && !widget) {
-        el._ovMsg = { id: msg.id, username: msg.username || msg.displayName || 'anon', user_id: msg.user_id, message: (msg.message || msg.text || '').slice(0, 100) };
+        // 12-20 review: the name, platform and role ride along, so Reply (quick or from the menu) names the person as the row does
+        el._ovMsg = { id: msg.id, username: msg.username || msg.displayName || 'anon', display_name: msg.display_name || msg.displayName || null,
+            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: (msg.message || msg.text || '').slice(0, 100) };
         el._ovRaw = rawText;
         const acts = _chatActions(el);
         acts.appendChild(_chatActionBtn('chat-reply-btn', 'fa-reply', 'Reply'));
@@ -6131,7 +6133,8 @@ function _buildCrossfeedEl(msg) {
     const cfNameAttrs = chatNameAttrs(msg);
     el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}"${cfNameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
     if (msg.id && (!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
-        el._ovMsg = { id: msg.id, username: msg.username, user_id: msg.user_id, message: rawText.slice(0, 100) };
+        el._ovMsg = { id: msg.id, username: msg.username, display_name: msg.display_name || msg.displayName || null,
+            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: rawText.slice(0, 100) };
         el._ovRaw = rawText;
         _chatActions(el).appendChild(_chatActionBtn('chat-edit-btn', 'fa-pen', 'Edit your message'));
         _chatActions(el).appendChild(_chatActionBtn('chat-delete-btn', 'fa-trash-can', 'Delete your message'));

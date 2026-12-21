@@ -27,14 +27,27 @@ const { parseHTML } = require('linkedom');
     assert.equal(names.get('plainbob'), 'plainbob');
     assert.equal(names.has('nobody-here'), false);
 
-    // the home AI Moments picks
+    // the home AI Moments picks: named by their owner's account id, never by a stored handle
+    await user(7703, 'renamedcarl', 'Carl Now');      // stored as 'oldcarl', renamed since
+    await user(7704, 'oldcarl', 'Someone Else');      // the old handle now belongs to another person
+    const home = require('../server/home/routes');
+    home._vodOwners.set(14, { owner: 7701, at: Date.now() });   // an older pick: Media says whose recording it is
+    home._vodOwners.set(15, { owner: null, at: Date.now() });   // an older pick whose owner is unknown
     await db.setState('home_hero_moments', JSON.stringify({ moments: [
-        { vodId: 11, title: 'Kitchen Fog Apocalypse', thumbnail: 'https://img.example/a.jpg', username: 'alexdn', offset: 40 },
-        { vodId: 12, title: 'Laptop Tumble', thumbnail: 'https://img.example/b.jpg', username: 'plainbob', offset: 5 },
+        { vodId: 11, title: 'Kitchen Fog Apocalypse', thumbnail: 'https://img.example/a.jpg', username: 'ALEXDN', userId: 7701, offset: 40 },
+        { vodId: 12, title: 'Laptop Tumble', thumbnail: 'https://img.example/b.jpg', username: 'plainbob', userId: 7702, offset: 5 },
+        { vodId: 13, title: 'Old Handle', thumbnail: 'https://img.example/c.jpg', username: 'oldcarl', userId: 7703, offset: 9 },
+        { vodId: 14, title: 'Before ids', thumbnail: 'https://img.example/d.jpg', username: 'alexdn', offset: 1 },
+        { vodId: 15, title: 'No owner', thumbnail: 'https://img.example/e.jpg', username: 'oldcarl', offset: 2 },
     ] }));
-    const moments = await require('../server/home/routes').heroMoments();
-    assert.deepEqual(moments.map((m) => [m.username, m.display_name]), [['alexdn', 'Alex D'], ['plainbob', 'plainbob']],
-        'every AI Moment carries the name the person set');
+    const moments = await home.heroMoments();
+    assert.deepEqual(moments.map((m) => [m.username, m.display_name]), [
+        ['alexdn', 'Alex D'],               // case of the stored handle does not matter
+        ['plainbob', 'plainbob'],           // no name set: the username
+        ['renamedcarl', 'Carl Now'],        // renamed: the credit follows the person, not the old handle's new holder
+        ['alexdn', 'Alex D'],               // an older pick: its owner from its recording
+        [null, null],                       // owner unknown: nobody is credited (never the handle's current holder)
+    ], 'every AI Moment names its owner as they set it');
 
     // The Rundown's day card
     const today = require('../server/rundown/today');
@@ -45,6 +58,16 @@ const { parseHTML } = require('linkedom');
     const input = today.cardInput('2026-12-20', takes);
     assert.deepEqual(input.takes.map((t) => t.streamer), ['Alex D', 'plainbob'], 'the AI is told the names people set');
     const card = today.fallbackCard('2026-12-20', takes, takes.length, Date.now(), 2);
+    // a card stored before names were carried: read back with names, its prose's handles of those people too, no AI call
+    const stale = { status: 'ready', version: today.CARD_VERSION, date: '2026-12-19', written_by: 'ai', headline: 'Bikes and fog',
+        summary: 'alexdn fixed the bike while plainbob cooked; @alexdn said it rides.',
+        highlights: [{ take_id: 1, line: 'it rides', stream_id: 5, username: 'alexdn', topic: 'Bikes', url: '/rundown/e/5#rd-take-1' }] };
+    await db.setSetting(today.KEY('2026-12-19'), JSON.stringify(stale));
+    const back = await today.get('2026-12-19');
+    assert.equal(back.highlights[0].display_name, 'Alex D', 'a stored highlight is named at read time');
+    assert.equal(back.summary, 'Alex D fixed the bike while plainbob cooked; Alex D said it rides.', 'the stored prose names people too');
+    assert.match(today.ssrHtml(back), /Alex D · Bikes/, 'the server-rendered highlight names the person');
+    assert.doesNotMatch(today.ssrHtml(back), /alexdn/, 'no handle left in the server-rendered card');
     assert.ok(card && /Alex D/.test(card.summary) && !/\balexdn\b/.test(card.summary), 'the plain card says "Alex D": ' + (card && card.summary));
     assert.ok(card.highlights.every((h) => h.display_name), 'each highlight carries the name');
     assert.equal(card.highlights.find((h) => h.username === 'alexdn').display_name, 'Alex D');

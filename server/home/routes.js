@@ -152,17 +152,40 @@ async function heroMedia() {
 
 // The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used
 // for the full-bleed hero BACKGROUND that cross-fades through them.
+// The owner of a recording, from OpenVibe.Media (an older AI Moment stored no owner id): cached 30 min, misses included.
+const _vodOwners = new Map();
+async function _vodOwner(vodId) {
+    const id = Number(vodId);
+    if (!Number.isInteger(id) || id <= 0) return null;
+    const hit = _vodOwners.get(id);
+    if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.owner;
+    let owner = null;
+    try {
+        const v = await require('../media-client').getVod(id, { timeoutMs: 3000 });
+        const vod = v && (v.vod || v);
+        owner = vod && vod.user_id != null ? Number(vod.user_id) : null;
+    } catch { owner = null; }
+    _vodOwners.set(id, { owner, at: Date.now() });
+    if (_vodOwners.size > 500) _vodOwners.delete(_vodOwners.keys().next().value);
+    return owner;
+}
+
 async function heroMoments() {
     try {
         const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
         const list = (hm.moments || [])
             .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
             .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
-        // 12-20: the picks are stored with a username only, so the first cards of AI Moments said "alex" and the feed's
-        // cards after them "Alex": every card carries the name the person set
-        const names = await db.getDisplayNames(list.map((m) => m.username));
-        return list.map(m => ({ title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username,
-            display_name: names.get(String(m.username || '').toLowerCase()) || m.username || null }));
+        // 12-20: the picks were stored with a username only, so the first cards of AI Moments said "alex" and the feed's
+        // cards after them "Alex"; and a handle can change hands. Each card names its owner by account id (stored since
+        // 12-20; older picks ask Media whose recording it is), with the name they set now; no owner, no name.
+        const owners = await Promise.all(list.map((m) => (m.userId != null ? Number(m.userId) : _vodOwner(m.vodId))));
+        const people = await db.getPeopleByIds(owners.filter((x) => x != null));
+        return list.map((m, i) => {
+            const who = owners[i] != null ? people.get(owners[i]) : null;
+            return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
+                username: who ? who.username : null, display_name: who ? who.display_name : null };
+        });
     } catch { return []; }
 }
 
@@ -964,6 +987,7 @@ module.exports.FALLBACK_AUDIENCES = FALLBACK_AUDIENCES;
 module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
+module.exports._vodOwners = _vodOwners;   // tests seed it (no Media in a test)
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
 // the first home page load after it used to wait on every upstream call cold (~2.3s measured right

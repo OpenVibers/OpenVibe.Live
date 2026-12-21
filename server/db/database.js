@@ -194,6 +194,16 @@ async function getDisplayNames(usernames) {
     return out;
 }
 
+/** People by account id, in one read: Map(id -> { username, display_name }) (display_name falls back to the username). */
+async function getPeopleByIds(ids) {
+    const list = [...new Set((ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500);
+    const out = new Map();
+    if (!list.length) return out;
+    const rows = await all(`SELECT id, username, display_name FROM users WHERE id IN (${list.map(() => '?').join(',')})`, list).catch(() => []);
+    for (const r of rows) out.set(Number(r.id), { username: r.username, display_name: String(r.display_name || '').trim() || r.username });
+    return out;
+}
+
 async function getUserByStreamKey(key) {
     return await get('SELECT * FROM users WHERE stream_key = ?', [key]);
 }
@@ -4516,6 +4526,7 @@ async function addToDonationGoal(id, amount) {
 module.exports = {
     aiTextFromJson: _aiTextFromJson,
     getDisplayNames,
+    getPeopleByIds,
     // Startup repair that initDb() defers by a few seconds; exported so tests can run it directly.
     adoptOrphanedTimelineRows,
     publicStream,
