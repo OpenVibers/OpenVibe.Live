@@ -370,6 +370,10 @@
         "submitPaste"
       ]
     },
+    "clip-delete": {
+      "_comment": "Delete in Trim & Name Your Clip, loaded on its first press (stream-player.js _clipDeleteSoon), so the player and embeds stay small.",
+      "js": ["/js/clip-delete.js"]
+    },
     "money": {
       "js": [
         "/js/vibes.js",

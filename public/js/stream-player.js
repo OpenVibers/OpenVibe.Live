@@ -4710,7 +4710,7 @@ async function _clientLiveClip() {
 
         // Let the user trim and title the clip (only the final cut is stored)
         if (clipId) {
-            openClipTrimEditor(clipId);
+            openClipTrimEditor(clipId, { fresh: !(data.deduplicated || data.clip?.deduplicated) });
         }
     } catch (err) {
         toast('Failed to create clip: ' + err.message, 'error');
@@ -4760,7 +4760,7 @@ async function _serverLiveClipAttempt(isRetry) {
             _followClipCut(clipId, clip.job_id);
         } else {
             if (!dedup) toast('Clip created! — Trim & title it', 'success');
-            if (clipId) openClipTrimEditor(clipId);
+            if (clipId) openClipTrimEditor(clipId, { fresh: !dedup });
         }
         return 'ok';
     } catch (err) {
@@ -4858,7 +4858,8 @@ function _buildClipTitleModal(overlay, clipId) {
 // Only the final cut is stored (Media cuts the kept part again from the source, same clip id).
 // Falls back to the plain title prompt if the clip can't be loaded for preview, or was uploaded
 // from the browser already cut (no source recording to trim from).
-async function openClipTrimEditor(clipId) {
+async function openClipTrimEditor(clipId, opts = {}) {
+    const opener = document.activeElement;
     let clip;
     try {
         const token = localStorage.getItem('token');
@@ -4872,53 +4873,21 @@ async function openClipTrimEditor(clipId) {
     }
     const dur = Number(clip.duration_seconds);
 
-    const show = () => _buildClipTrimModal(clipId, dur, clip.title || '');
+    // Delete: only a clip this press made, and only if the server allows
+    const canDelete = opts.fresh !== false && clip.can_delete === true;
+    const show = () => _buildClipTrimModal(clipId, dur, clip.title || '', { canDelete, opener });
     if (document.fullscreenElement) document.exitFullscreen().then(show).catch(show);
     else show();
 }
 
-/**
- * Delete a clip the moment its Delete is pressed, with no question (12-20, the owner): the dialog closes, a toast says
- * "Clip deleted" with Undo, and the clip is deleted on the server 5 s later unless Undo was pressed, or at once when the
- * page is left (pagehide, keepalive). Returns { undo, flush } for tests.
- */
-function _clipDeleteSoon(clipId, waitMs = 5000) {
-    let done = false;
-    let timer = null;
-    const el = document.createElement('div');
-    const finish = () => { done = true; clearTimeout(timer); window.removeEventListener('pagehide', onHide); el.remove(); };
-    const send = (keepalive) => {
-        if (done) return;
-        finish();
-        const token = localStorage.getItem('token');
-        return fetch(`/api/clips/${Number(clipId)}`, { method: 'DELETE', keepalive: !!keepalive, headers: token ? { Authorization: `Bearer ${token}` } : {} })
-            .then((r) => { if (!r.ok && !keepalive) toast('Could not delete the clip', 'error'); })
-            .catch(() => { if (!keepalive) toast('Could not delete the clip', 'error'); });
-    };
-    const onHide = () => { send(true); };
-    const undo = () => { if (done) return; finish(); toast('Clip kept', 'success'); };
-    el.className = 'toast info clip-undo-toast';
-    el.setAttribute('role', 'status');
-    const icon = document.createElement('i');
-    icon.className = 'fa-solid fa-trash';
-    const text = document.createElement('span');
-    text.className = 'toast-text';
-    text.textContent = ' Clip deleted';
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'clip-undo-btn';
-    btn.textContent = 'Undo';
-    btn.style.cssText = 'margin-left:12px;min-height:36px;padding:0 14px;border-radius:999px;border:1px solid currentColor;background:transparent;color:inherit;font:inherit;font-weight:750;cursor:pointer';
-    btn.addEventListener('click', (e) => { e.stopPropagation(); undo(); });
-    el.append(icon, text, btn);
-    const box = document.getElementById('toast-container');
-    if (box) box.appendChild(el);
-    timer = setTimeout(() => send(false), waitMs);
-    window.addEventListener('pagehide', onHide);
-    return { undo, flush: () => send(false) };
+// Delete in the trim dialog: clip-delete.js, loaded on first use (features.json)
+function _clipDeleteSoon(clipId, opts) {
+    return Promise.resolve().then(() => window.ovClipDelete || window.ov.load('clip-delete'))
+        .then(() => window.ovClipDelete(clipId, opts), () => toast('Could not delete the clip', 'error'));
 }
+try { if (localStorage.getItem('ov-clip-delete-pending')) setTimeout(() => window.ov?.load('clip-delete').catch(() => {}), 0); } catch { /* */ }
 
-function _buildClipTrimModal(clipId, dur, defaultTitle) {
+function _buildClipTrimModal(clipId, dur, defaultTitle, opts = {}) {
     const fmt = (s) => {
         s = Math.max(0, s);
         const m = Math.floor(s / 60);
@@ -4957,7 +4926,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
         <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
                maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
         <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
-            <button id="clip-trim-delete" class="btn" style="margin-right:auto;color:var(--danger,#ef4444)" aria-label="Delete this clip"><i class="fa-solid fa-trash"></i> Delete</button>
+            ${opts.canDelete ? `<button id="clip-trim-delete" class="btn" style="margin-right:auto;min-height:44px;color:var(--danger-text,#b91c1c)" aria-label="Delete this clip"><i class="fa-solid fa-trash"></i> Delete</button>` : ''}
             <button id="clip-trim-skip" class="btn" style="opacity:0.7">Skip</button>
             <button id="clip-trim-save" class="btn btn-primary"><i class="fa-solid fa-check"></i> Save Clip</button>
         </div>
@@ -4976,6 +4945,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     const saveBtn = modal.querySelector('#clip-trim-save');
     const skipBtn = modal.querySelector('#clip-trim-skip');
     const deleteBtn = modal.querySelector('#clip-trim-delete');
+    let deleted = false;
     // A default name (a Clip button's, or "Clip: <stream title>") stays out of the box: empty means the AI names it.
     if (defaultTitle && !/^(clip from stream|untitled clip|clip: .*)$/i.test(defaultTitle.trim())) titleInput.value = defaultTitle;
 
@@ -5016,7 +4986,9 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
         // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again.
         if (saveBtn.disabled) return;
         const title = titleInput.value.trim();
+        if (deleted) return;
         saveBtn.disabled = true;
+        if (deleteBtn) deleteBtn.disabled = true;
         saveBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Saving...';
         try {
             const token = localStorage.getItem('token');
@@ -5038,14 +5010,20 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
         } catch (err) {
             toast('Failed to save clip: ' + (err.message || 'error'), 'error');
             saveBtn.disabled = false;
+            if (deleteBtn) deleteBtn.disabled = false;
             saveBtn.innerHTML = '<i class="fa-solid fa-check"></i> Save Clip';
         }
     };
 
     saveBtn.onclick = doSave;
     skipBtn.onclick = close;
-    // 12-20 (the owner: "add delete clip button with no warning"): one tap, no question; Undo in the toast for 5 s
-    deleteBtn.onclick = () => { close(); _clipDeleteSoon(clipId); };
+    // one tap, no question (Undo in the toast); never races a Save on its way
+    if (deleteBtn) deleteBtn.onclick = () => {
+        if (saveBtn.disabled) return;
+        deleted = true;
+        close();
+        _clipDeleteSoon(clipId, { focusBack: opts.opener });
+    };
     titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }
