@@ -9,6 +9,7 @@ const http = require('node:http');
 const { createHash } = require('node:crypto');
 const h = require('openvibe-shared/browser-harness');
 const shared = require('openvibe-shared/files');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { localChromeArgs, captureTimer } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
@@ -200,6 +201,32 @@ async function checkCard(page, width) {
             const n = width === 390 ? 3 : 6;
             await wait(page, count(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
             await checkCard(page, width);
+            for (const { id, variables } of BUILTIN_THEMES.filter(theme => theme.id === 'paper' || theme.id === 'vibe')) {
+                const result = await page.evaluate(`(() => {
+                    for (const [name, value] of Object.entries(${JSON.stringify(variables)})) {
+                        document.documentElement.style.setProperty(name, value);
+                    }
+                    const list = document.querySelector('#home-feed-glimpse-list .ovfd-list');
+                    const card = list.querySelector('.ovfd-post');
+                    card.style.maxWidth = '238px';
+                    const chip = card.querySelector('.ov-site-chip.is-badge');
+                    const long = chip.querySelector('.ovsc-long');
+                    const range = document.createRange();
+                    range.selectNodeContents(long);
+                    const label = range.getBoundingClientRect();
+                    const header = card.querySelector('.ovfd-head').getBoundingClientRect();
+                    const targets = [...card.querySelectorAll('.ovfd-acts button')];
+                    const info = { name: getComputedStyle(long).display === 'none' ? '' : long.textContent,
+                        readable: label.width > 0 && label.right <= header.right + 1,
+                        mark: chip.querySelector('.ov-mark').dataset.variant,
+                        minTarget: Math.min(...targets.map(button => button.offsetHeight)) };
+                    card.style.maxWidth = '';
+                    return info;
+                })()`);
+                assert.deepEqual([result.name, result.readable, result.mark], ['OpenVibe.Live', true, 'live'],
+                    width + 'px ' + id + ': narrow cards keep the full site name and mark');
+                assert.ok(result.minTarget >= 44, width + 'px ' + id + ': Feed actions are at least 44px high');
+            }
             assert.deepEqual(page.state.urls.filter(url => url.startsWith(base + feedScript)), [base + feedScript + '?v=' + feedHash], 'one hashed Shared script load');
             console.log('home-feed-glimpse-chrome: ' + width + 'px canonical cards and layout');
             assert.deepEqual(await page.evaluate('window.__feedRequests'), width === 390 ? [''] : ['', 'p2']);
