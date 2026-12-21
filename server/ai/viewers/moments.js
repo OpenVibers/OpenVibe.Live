@@ -149,13 +149,14 @@ function classifyEvent(event) {
     }
     if (source === 'highlight') {
         const kind = explicit && allowedKind('highlight', explicit) ? explicit : 'salient';
-        // Known scales only: salience is the documented 0–100 score, confidence is 0–1, score is 0–100.
+        // Known scales only: the highlight adapter (server/ai/viewers/highlights.js) emits clip-score salience
+        // on the 0–1 scale, confidence is 0–1, and score (when a producer sends it directly) is 0–100.
         // A missing field is no evidence (never a default that wakes the director); an invalid present field is skipped.
         let s = null;
         if (event.salience != null) {
             const v = num(event.salience);
-            if (v == null || v < 0 || v > 100) return null;
-            s = v / 100;
+            if (v == null || v < 0 || v > 1) return null;
+            s = v;
         } else if (event.confidence != null) {
             const v = num(event.confidence);
             if (v == null || v < 0 || v > 1) return null;
@@ -227,8 +228,12 @@ class MomentGate {
                     return null;
                 }
                 // Vision reacts to changes, not repeated polls: an unchanged description is not a new moment unless the
-                // producer explicitly marked this frame as a change (visualChange: true).
-                if (event.visualChange !== true && state.visionKey === vk) return null;
+                // producer explicitly marked this frame as a change (visualChange: true). It still advances the latest
+                // observed capture time so a delayed older frame cannot slip in behind the duplicate.
+                if (event.visualChange !== true && state.visionKey === vk) {
+                    if (num(ts) != null) state.visionAt = ts;
+                    return null;
+                }
                 state.visionKey = vk;
                 if (num(ts) != null) state.visionAt = ts;
                 this.streams.set(key, state);

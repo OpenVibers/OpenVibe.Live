@@ -51,14 +51,22 @@ check('classifyEvent scores each source and rejects bots, empty audio, low confi
     assert.strictEqual(classifyEvent({ source: 'highlight', confidence: 0.8 }).kind, 'salient');
     assert.strictEqual(classifyEvent({ source: 'highlight', salience: 0 })
         .score >= 45, false, 'a zero-salience highlight stays under the threshold');
-    const salienceOne = classifyEvent({ source: 'highlight', kind: 'salient', salience: 1 });
-    const salienceTwo = classifyEvent({ source: 'highlight', kind: 'salient', salience: 2 });
-    assert.deepStrictEqual([salienceOne.score, salienceTwo.score], [40, 41], 'documented 0–100 salience is one monotonic scale');
-    assert.strictEqual(classifyEvent({ source: 'highlight', kind: 'salient', salience: 100 }).score, 70);
+    const salienceLow = classifyEvent({ source: 'highlight', kind: 'salient', salience: 0.01 });
+    const salienceHigher = classifyEvent({ source: 'highlight', kind: 'salient', salience: 0.02 });
+    assert.deepStrictEqual([salienceLow.score, salienceHigher.score], [40, 41], '0–1 salience is one monotonic scale');
+    assert.strictEqual(classifyEvent({ source: 'highlight', kind: 'salient', salience: 1 }).score, 70);
     assert.strictEqual(classifyEvent({ source: 'highlight' }), null, 'missing highlight evidence is skipped, not defaulted');
     assert.strictEqual(classifyEvent({ source: 'highlight', salience: NaN }), null);
+    assert.strictEqual(classifyEvent({ source: 'highlight', salience: 1.01 }), null);
     assert.strictEqual(classifyEvent({ source: 'highlight', salience: 101 }), null);
     assert.strictEqual(classifyEvent({ source: 'highlight', confidence: 1.5 }), null);
+    // The real highlight adapter's 0–1 salience feeds the gate and wakes it for a public-rated clip.
+    const highlightSource = require('../server/ai/viewers/highlights').createHighlightMomentSource({ now: () => 5000 });
+    const highlightEvent = highlightSource.fromRated({ id: 7 }, { verdict: 'public', score: 0.8 }, { at: 1000 });
+    const highlightMoment = createMomentGate({ now: () => 5000 }).push(7, highlightEvent);
+    assert.ok(highlightMoment && highlightMoment.source === 'highlight' && highlightMoment.kind === 'salient',
+        'the highlight adapter output wakes the gate at the default threshold');
+    assert.strictEqual(highlightMoment.salience, highlightMoment.score / 100);
     assert.strictEqual(classifyEvent({ source: 'milestone', text: 'went live' }).kind, 'milestone');
     assert.strictEqual(classifyEvent({ source: 'manual', kind: 'nudge', text: 'preview' }).kind, 'nudge');
     assert.strictEqual(classifyEvent({ source: 'nope', text: 'x' }), null);
@@ -132,6 +140,12 @@ check('vision capture order: newer baseline is not rewound by delayed older fram
     ordered.threshold = 45;
     assert.strictEqual(ordered.push(1, { source: 'vision', text: 'older delayed frame', at: 1000 }), null, 'below-threshold baseline respects capture order');
     assert.strictEqual(ordered.push(1, { source: 'vision', text: 'newer quiet frame', at: 2000 }), null, 'below-threshold newer baseline was not rewound');
+    // An unchanged frame at a newer capture time advances the baseline, so a delayed frame behind it is ignored.
+    const deduped = new MomentGate({ now: () => 5000 });
+    assert.ok(deduped.push(1, { source: 'vision', text: 'desk', at: 100 }));
+    assert.strictEqual(deduped.push(1, { source: 'vision', text: 'desk', at: 300 }), null, 'unchanged newer frame is deduplicated');
+    assert.strictEqual(deduped.push(1, { source: 'vision', text: 'hall', at: 200 }), null, 'delayed frame older than the deduplicated capture is ignored');
+    assert.strictEqual(deduped.push(1, { source: 'vision', text: 'desk', at: 400 }), null, 'the unchanged desk baseline still stays quiet');
 });
 
 check('vision fingerprints normalize message fallbacks and track OCR separately from caption changes', () => {
@@ -157,8 +171,8 @@ check('vision OCR and tags are bounded before processing and the fingerprint is 
     for (const maxStreams of [Infinity, -Infinity, NaN, 1e9, 0]) {
         const bounded = new MomentGate({ maxStreams });
         assert.ok(Number.isFinite(bounded.maxStreams) && bounded.maxStreams >= 1 && bounded.maxStreams <= 500, `maxStreams ${String(maxStreams)} clamps to a finite ceiling`);
-        for (let i = 0; i < 600; i++) bounded.push(i, { source: 'manual', kind: 'nudge' });
-        assert.ok(bounded.streams.size <= bounded.maxStreams, `stream map stays bounded for ${String(maxStreams)}`);
+        for (let i = 0; i < 600; i++) bounded.push(i, { source: 'vision', text: 'quiet room' });
+        assert.strictEqual(bounded.streams.size, bounded.maxStreams, `vision stream map stays bounded for ${String(maxStreams)}`);
     }
 });
 
