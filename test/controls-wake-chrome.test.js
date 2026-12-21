@@ -14,6 +14,7 @@ const http = require('node:http');
 const h = require('openvibe-shared/browser-harness');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
+    if (process.env.OV_REQUIRE_DVR_BROWSER === '1') { console.error('controls-wake-chrome: required Chrome did not run'); process.exit(1); }
     console.log('controls-wake-chrome: skipped (no Chrome)');
     process.exit(0);
 }
@@ -23,7 +24,7 @@ const start = sp.indexOf('(function ovControlsWake()');
 assert.notEqual(start, -1, 'the guard is in stream-player.js');
 const guard = sp.slice(start, sp.indexOf('})();', start) + 5);
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="/style.css"><style>body{margin:0;background:#0b0f19}#video-container{position:relative;width:100%;height:360px;background:#000}
+<link rel="stylesheet" href="/theme-loader.css"><link rel="stylesheet" href="/style.css"><style>body{margin:0;background:#0b0f19}#video-container{position:relative;width:100%;height:360px;background:#000}
 #dvr-progress-wrap{height:40px}#dvr-progress-bar{height:6px;margin:17px 12px;background:#555}
 .video-overlay{transition:opacity 2s linear!important}</style></head><body>
 <div class="video-container" id="video-container">
@@ -40,6 +41,7 @@ wrap.addEventListener('touchstart', () => { window.drags++; }, { passive: true }
 ${guard}
 </script></body></html>`;
 const server = http.createServer((req, res) => {
+    if (req.url === '/theme-loader.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'node_modules/openvibe-shared/theme-loader.css'))); }
     if (req.url.split('?')[0] === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
 });
@@ -125,6 +127,21 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             await wait(80);
             assert.equal(await p.evaluate('seeks'), 1, 'shown: a fresh click seeks');
             assert.equal(await p.evaluate('drags'), 1, 'and a drag can start');
+
+            // Motion Off reveals the controls before the first press reaches the guard.
+            await away(p);
+            await p.evaluate("document.documentElement.dataset.ovMotion = 'off'; window.addEventListener('pointerdown', (e) => { window.offPress = { onBar: wrap.contains(e.target), opacity: +getComputedStyle(document.getElementById('video-overlay')).opacity }; }, { capture: true, once: true });");
+            await until(p, (v) => v < 0.02, 'hidden with Motion Off');
+            await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+            await p.evaluate('new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))');
+            await click();
+            const offPress = await p.evaluate('window.offPress');
+            assert.equal(offPress.onBar, true, 'the real instant press reached the bar');
+            assert.ok(offPress.opacity > 0.98, 'the instant press alone would pass an opacity-only guard');
+            assert.deepEqual(await p.evaluate('[seeks, drags]'), [1, 1], 'new hover with Motion Off only wakes controls');
+            await wait(125);
+            await click();
+            assert.deepEqual(await p.evaluate('[seeks, drags]'), [2, 2], 'fresh visible press still works with Motion Off');
         }
         console.log('controls-wake-chrome: a press on hidden or fading controls only shows them; cancel, Enter and fresh presses work (phone and mouse)');
     } finally {

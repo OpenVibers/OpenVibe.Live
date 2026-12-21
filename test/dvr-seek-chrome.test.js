@@ -44,9 +44,13 @@ const { spawnSync } = require('child_process');
 
 const root = path.join(__dirname, '..');
 const h = require('openvibe-shared/browser-harness');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const T = require(path.join(root, 'public', 'js', 'dvr-time.js'));
 
-const skip = (why) => { console.log('dvr-seek-chrome: skipped (' + why + ')'); process.exit(0); };
+const skip = (why) => {
+    if (process.env.OV_REQUIRE_DVR_BROWSER === '1') { console.error('dvr-seek-chrome: required: ' + why); process.exit(1); }
+    console.log('dvr-seek-chrome: skipped (' + why + ')'); process.exit(0);
+};
 if (process.env.OV_SKIP_BROWSER === '1') skip('OV_SKIP_BROWSER=1');
 if (!h.findChrome()) skip('no Chrome');
 if (spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' }).status !== 0) skip('no ffmpeg');
@@ -158,10 +162,11 @@ const files = {
     '/js/dvr-time.js': 'public/js/dvr-time.js',
     '/js/stream-player.js': 'public/js/stream-player.js',
     '/js/vendor/hls-1.7.4.min.js': 'public/js/vendor/hls-1.7.4.min.js',
+    '/shared/theme-loader.css': 'node_modules/openvibe-shared/theme-loader.css',
     '/shared/player-prefs.js': 'node_modules/openvibe-shared/player-prefs.js',
 };
-const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>DVR seek</title>'
-    + '<link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/channel.css"></head><body>'
+const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>DVR seek</title>'
+    + '<link rel="stylesheet" href="/shared/theme-loader.css"><link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/channel.css"></head><body>'
     + '<section id="page-channel">' + fs.readFileSync(path.join(root, 'public/fragments/channel.html'), 'utf8') + '</section>'
     + '<script src="/js/dvr-time.js"></script><script src="/js/stream-player.js"></script></body></html>';
 const page = http.createServer((req, res) => {
@@ -427,6 +432,86 @@ const agree = (s, at, what) => {
     near(s.fill, (at - s.model.start) / s.model.total * 100, 0.5, what + ': the thumb is where the picture is');
 };
 
+// Record the real target and opacity at dispatch before the document's capture guard.
+const wakeProbe = (cfg) => {
+    const html = document.documentElement;
+    html.dataset.theme = cfg.theme;
+    html.dataset.themeMode = cfg.mode;
+    html.dataset.ovMotion = cfg.motion;
+    for (const [key, value] of Object.entries(cfg.vars)) html.style.setProperty(key, value);
+    const player = document.getElementById('video-container');
+    const overlay = document.getElementById('video-overlay');
+    const wrap = document.getElementById('dvr-progress-wrap');
+    let entered = null;
+    window.__wakePress = null;
+    player.addEventListener('pointerenter', () => { entered = performance.now(); });
+    window.addEventListener('pointerdown', (e) => {
+        window.__wakePress = {
+            onBar: wrap.contains(e.target), opacity: +getComputedStyle(overlay).opacity,
+            sinceEnter: entered == null ? null : performance.now() - entered, type: e.pointerType,
+        };
+    }, true);
+    const bar = document.getElementById('dvr-progress-bar').getBoundingClientRect();
+    let away;
+    for (const [x, y] of [[2, innerHeight - 2], [innerWidth - 2, innerHeight - 2], [2, 2], [innerWidth - 2, 2]]) {
+        const hit = document.elementFromPoint(x, y);
+        if (hit && !player.contains(hit)) { away = { x, y }; break; }
+    }
+    return { away, bar: { x: bar.x, y: bar.y + bar.height / 2, w: bar.width },
+        width: innerWidth, bg: getComputedStyle(html).getPropertyValue('--bg-primary').trim() };
+};
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+async function waitForOpacity(pg, shown) {
+    for (let attempt = 0; attempt < 220; attempt++) {
+        const opacity = await pg.evaluate('Number(getComputedStyle(document.getElementById("video-overlay")).opacity)');
+        if (shown ? opacity > 0.98 : opacity < 0.02) return;
+        await pause(35);
+    }
+    assert.fail(`controls never became ${shown ? 'shown' : 'hidden'}`);
+}
+async function verifyMountedWake(pg, width, themeName, motion) {
+    const theme = BUILTIN_THEMES.find((it) => it.id === themeName);
+    assert.ok(theme, 'the exact Shared palette exists');
+    const start = await pg.evaluate(`(${wakeProbe})(${JSON.stringify({ theme: themeName, mode: theme.mode, vars: theme.variables, motion })})`);
+    assert.strictEqual(start.width, width);
+    assert.strictEqual(start.bg, theme.variables['--bg-primary']);
+    assert.ok(start.away && start.bar.w > 100, 'player has an outside position and an on-screen bar');
+    const point = (f) => ({ x: start.bar.x + Math.round(start.bar.w * f), y: start.bar.y });
+    const mouse = (type, at, extra = {}) => pg.send('Input.dispatchMouseEvent', { type, ...at, ...extra });
+    await mouse('mouseMoved', start.away);
+    await waitForOpacity(pg, false);
+    const snapshot = '({ seeks: window.__seeks(), seq: dvrState.seekSeq, fill: document.getElementById("dvr-progress-fill").style.width })';
+    const before = await pg.evaluate(snapshot);
+    const at = point(0.15);
+    const press = () => mouse('mousePressed', at, { button: 'left', buttons: 1, clickCount: 1 });
+    if (motion === 'off') {
+        await mouse('mouseMoved', at);
+        // The real Shared override is .001ms; give it a paint while the hover is still new.
+        await pg.evaluate('new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))');
+        await press();
+    } else {
+        await Promise.all([mouse('mouseMoved', at), press()]);
+    }
+    const pressed = await pg.evaluate('({ ...window.__wakePress, seeking: dvrState.seeking })');
+    assert.equal(pressed.onBar, true, 'the actual pointerdown hit the DVR');
+    assert.equal(pressed.type, 'mouse');
+    if (motion === 'off') {
+        assert.ok(pressed.opacity > 0.98 && pressed.sinceEnter != null && pressed.sinceEnter < 120, 'Motion Off made the pressed bar immediately visible');
+    } else {
+        assert.ok(pressed.opacity < 0.98, 'initial press arrived before the fade finished');
+    }
+    assert.equal(pressed.seeking, false, 'the waking press cannot set real dvrState.seeking');
+    for (const f of [0.35, 0.55, 0.75]) {
+        await mouse('mouseMoved', point(f), { button: 'left', buttons: 1 });
+        assert.equal(await pg.evaluate('dvrState.seeking'), false, 'the held gesture cannot start DVR seeking');
+    }
+    await mouse('mouseReleased', point(0.75), { button: 'left', buttons: 0, clickCount: 1 });
+    await pause(250);
+    assert.deepEqual(await pg.evaluate(snapshot), before, 'no seek invocation, media seek, or thumb movement through drag and release');
+    await waitForOpacity(pg, true);
+    return { at, mouse, before };
+}
+
 (async () => {
     await new Promise((ok) => media.listen(0, '127.0.0.1', ok));
     await new Promise((ok) => mediaParts.listen(0, '127.0.0.1', ok));
@@ -434,9 +519,33 @@ const agree = (s, at, what) => {
     const cfg = { hls: 'http://127.0.0.1:' + media.address().port + '/v/7074/dvr.m3u8', start: START, live: LIVE, wall: TOTAL };
     const ORIGIN = 'https://media.test:' + mediaParts.address().port;
     const pageUrl = 'http://127.0.0.1:' + page.address().port + '/';
-    const browser = await h.launch({ tmpDir: tmp, args: ['--host-resolver-rules=MAP media.test 127.0.0.1'] });
+    let browser;
     const seen = [];
     try {
+        browser = await h.launch({ tmpDir: tmp, args: ['--host-resolver-rules=MAP media.test 127.0.0.1'] });
+        if (process.env.OV_DVR_WAKE_ONLY === '1') {
+            for (const width of [390, 1280]) for (const theme of ['paper', 'vibe']) for (const motion of ['off', 'full']) {
+                const context = await browser.newContext();
+                try {
+                    const pg = await h.openPage(browser, context, { width, height: 900 });
+                    await pg.goto(pageUrl, { maxMs: 8000 });
+                    await pg.evaluate('window.__read = ' + read.toString());
+                    const s0 = await pg.evaluate('(' + setup.toString() + ')(' + JSON.stringify(cfg) + ')', 30000);
+                    assert.equal(s0.active, true, 'the real recording made DVR active');
+                    const { at, mouse, before } = await verifyMountedWake(pg, width, theme, motion);
+                    await mouse('mouseMoved', at);
+                    await mouse('mousePressed', at, { button: 'left', buttons: 1, clickCount: 1 });
+                    assert.equal(await pg.evaluate('dvrState.seeking'), true, 'a fresh visible press starts real DVR seeking');
+                    await mouse('mouseReleased', at, { button: 'left', buttons: 0, clickCount: 1 });
+                    assert.ok(await pg.evaluate('dvrState.seekSeq') > before.seq, 'the fresh release invoked the DVR seek');
+                    const landed = await pg.evaluate('(' + settle.toString() + ')(' + before.seeks + ')', 30000);
+                    assert.ok(!landed.timedOut, 'the fresh visible press seeks the mounted recording: ' + JSON.stringify(landed));
+                    within(landed.currentTime, 0.15 * TOTAL, 1, 'fresh seek lands where shown');
+                    console.log(`mounted DVR wake: ${width}px ${theme} motion ${motion} passed`);
+                } finally { await context.dispose(); }
+            }
+            return;
+        }
         const context = await browser.newContext();
         const p = await h.openPage(browser, context, { width: 1280, height: 900 });
         await p.goto(pageUrl, { maxMs: 8000 });
@@ -486,42 +595,7 @@ const agree = (s, at, what) => {
         const why = (s) => (s.tl ? '\n' + JSON.stringify(s.tl) : '');
         const note = (name, aimed, s) => seen.push(name + ': aimed ' + aimed.toFixed(2) + ' s, landed ' + s.currentTime.toFixed(2) + ' s');
 
-        // #1683: a press on the bar while the controls are hidden (the mouse just arrived) shows them and seeks nothing. The
-        // review of 878f669c: the test must prove the press reached the bar while hidden, that neither its release nor a drag
-        // seeks, and that the next press, once the controls show, does.
-        {
-            // the mouse leaves the player (a point outside its box), so nothing keeps the controls up
-            const away = await p.evaluate('(() => { const c = document.getElementById("video-container") || document.getElementById("video-overlay").parentElement; const r = c.getBoundingClientRect(); const W = innerWidth, H = innerHeight; if (r.bottom + 10 < H) return { x: Math.max(2, r.left + 4), y: r.bottom + 6 }; if (r.right + 10 < W) return { x: r.right + 6, y: Math.max(2, r.top + 4) }; if (r.top > 10) return { x: Math.max(2, r.left + 4), y: r.top - 6 }; return { x: Math.max(2, r.left - 6), y: Math.max(2, r.top + 4) }; })()');
-            await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: away.x, y: away.y });
-            // hidden and staying hidden for 300 ms (the player shows its controls again on its own events now and then)
-            await p.evaluate('new Promise((ok) => { const t0 = Date.now(); let since = 0; (function w() { const o = document.getElementById("video-overlay"); const v = o ? parseFloat(getComputedStyle(o).opacity) : 0; if (v < 0.1) { since = since || Date.now(); if (Date.now() - since >= 300) return ok(); } else since = 0; if (Date.now() - t0 > 15000) return ok(); setTimeout(w, 30); })(); })', 20000);
-            await p.evaluate('window.__hook()');
-            const before = await p.evaluate('window.__seeks()');
-            const fillBefore = await p.evaluate('document.getElementById("dvr-progress-fill") && document.getElementById("dvr-progress-fill").style.width');
-            // where the press goes and what is there at that moment: the bar itself, under hidden controls
-            const at = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); const x = r.left + 0.5 * r.width, y = r.top + r.height / 2; const el = document.elementFromPoint(x, y); const o = document.getElementById("video-overlay"); return { x, y, hit: el ? (el.id || String(el.className)) : "", op: o ? parseFloat(getComputedStyle(o).opacity) : 1 }; })()');
-            assert.match(at.hit, /^dvr-progress-(wrap|bar|fill|buffer|pending)$/, 'the hidden press is aimed at the bar itself, not at ' + at.hit);
-            assert.ok(at.op < 0.1, 'the controls are hidden when the press goes (opacity ' + at.op + '; shown is above 0.98)');
-            await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', buttons: 1, clickCount: 1 });
-            const pressed = await p.evaluate('({ op: parseFloat(getComputedStyle(document.getElementById("video-overlay")).opacity), seeks: window.__seeks() })');
-            assert.ok(pressed.op < 0.98, 'the press met controls that were not yet shown (opacity ' + pressed.op + ')');
-            // a drag along the bar, then the release: no seek, no drag
-            for (const f of [0.6, 0.7, 0.8]) {
-                const bx = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); return r.left + ' + f + ' * r.width; })()');
-                await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: bx, y: at.y, button: 'left', buttons: 1 });
-            }
-            const dragging = await p.evaluate('(() => { const b = document.getElementById("dvr-progress-wrap") || document.getElementById("dvr-progress-bar"); return !!(b && (b.classList.contains("dragging") || b.classList.contains("is-dragging"))) || !!(window.dvrState && dvrState.dragging); })()');
-            assert.strictEqual(dragging, false, 'the held hidden press drags nothing');
-            const rx = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); return r.left + 0.8 * r.width; })()');
-            await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rx, y: at.y, button: 'left', buttons: 0, clickCount: 1 });
-            const after = await p.evaluate('new Promise((ok) => setTimeout(() => ok({ seeks: window.__seeks(), fill: document.getElementById("dvr-progress-fill") && document.getElementById("dvr-progress-fill").style.width }), 400))', 5000);
-            assert.strictEqual(after.seeks, before, 'a press on the hidden bar seeks nothing, through its drag and release (it only shows the controls)');
-            assert.strictEqual(after.fill, fillBefore, 'and the bar shows no new place');
-            // the rejected press woke the controls; the next press on the bar (the stale-bar click just below, through
-            // down(), which waits for them to show) is a fresh visible seek and must land where it was aimed
-            const woke = await p.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); const v = o ? parseFloat(getComputedStyle(o).opacity) : 1; if (v > 0.98 || Date.now() - t0 > 8000) return ok(v); setTimeout(w, 50); })(); })', 10000);
-            assert.ok(woke > 0.98, 'the rejected press showed the controls (opacity ' + woke + ')');
-        }
+        await verifyMountedWake(p, 1280, 'vibe', 'full');
 
         // A measurement from when the playlist had 20 s: the bar shows less than there is. A click at 15% is aimed at
         // the part it does not show; it asks the playlist again and lands inside the recording, where it was aimed.
@@ -751,7 +825,7 @@ const agree = (s, at, what) => {
         assert.ok(playing.ok, 'and it plays on: ' + JSON.stringify(playing));
         assert.deepStrictEqual(errorsOn(t), [], 'no page errors with a plain VOD');
     } finally {
-        await browser.close();
+        if (browser) await browser.close();
         for (const s of [page, media, mediaParts]) { s.closeAllConnections(); s.close(); }
         fs.rmSync(tmp, { recursive: true, force: true });
     }
