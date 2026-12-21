@@ -256,6 +256,33 @@ class AiViewersEngineV3 {
         if (!highlightGates.configEnabled(cfg)) return false;
         return highlightGates.slotEnabled(cfg, stream || w.stream || {});
     }
+    /**
+     * Guard passed into the shared stream-memory pipeline: rechecks worker ownership, current
+     * broadcast identity, live/public state, pause/kill, consent, config/slot permission and an
+     * active normal/economy budget (tally errors fail closed) at the actual capture/analysis handoff.
+     */
+    _visionGuard(w, baseline) {
+        return async () => {
+            try {
+                if (!this._isCurrent(w)) return false;
+                const base = baseline || streamIdentity(w.stream, w.userId);
+                let check = await this._checkTick(w, base);
+                if (!check.ok) return false;
+                if (!this._isCurrent(w)) return false;
+                const st = await this._budgetStatusSafe(w.userId);
+                if (!st || !highlightGates.budgetAllows(st)) return false;
+                if (!this._isCurrent(w)) return false;
+                let freshSettings = null;
+                try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return false; }
+                if (!freshSettings || typeof freshSettings !== 'object') return false;
+                if (this._pausedNow(w.userId, freshSettings)) return false;
+                if (!this._isCurrent(w)) return false;
+                check = await this._checkTick(w, base);
+                if (!check.ok) return false;
+                return this._isCurrent(w);
+            } catch { return false; }
+        };
+    }
     _dropAmbient(w) {
         if (!w || !Array.isArray(w.intents)) return;
         w.intents = w.intents.filter(i => !isAmbientIntent(i));
@@ -749,11 +776,33 @@ class AiViewersEngineV3 {
         }
         if (Date.now() - w.lastTickAt > 8000) this._scheduleTick(w, 6000);
     }
+    /**
+     * Queue an intent (cap 6, hard before soft, oldest first within a priority). An ambient highlight
+     * arriving on a full queue displaces a lower-priority soft intent, else an older ambient highlight;
+     * it is refused WITHOUT modifying the queue when every slot is a critical streamer/mention/reply
+     * intent. Returns true only when `intent` is present in the queue afterwards.
+     */
     _pushIntent(w, intent) {
+        if (!w || !Array.isArray(w.intents) || !intent || typeof intent !== 'object') return false;
+        const MAX_INTENTS = 6;
+        if (isAmbientIntent(intent) && w.intents.length >= MAX_INTENTS) {
+            let evict = -1;
+            for (let i = 0; i < w.intents.length; i++) {
+                if (w.intents[i] && w.intents[i].soft) { evict = i; break; }
+            }
+            if (evict === -1) {
+                for (let i = 0; i < w.intents.length; i++) {
+                    if (isAmbientIntent(w.intents[i])) { evict = i; break; }
+                }
+            }
+            if (evict === -1) return false;
+            w.intents.splice(evict, 1);
+        }
         w.intents.push(intent);
         // Hard intents first; keep the queue short so a burst can't stack ten replies.
-        w.intents.sort((a, b) => (a.soft ? 1 : 0) - (b.soft ? 1 : 0) || a.at - b.at);
-        if (w.intents.length > 6) w.intents = w.intents.slice(0, 6);
+        w.intents.sort((a, b) => (a.soft ? 1 : 0) - (b.soft ? 1 : 0) || (a.at || 0) - (b.at || 0));
+        if (w.intents.length > MAX_INTENTS) w.intents = w.intents.slice(0, MAX_INTENTS);
+        return w.intents.includes(intent);
     }
 
     /**
@@ -797,13 +846,14 @@ class AiViewersEngineV3 {
             if (!check.ok) return false;
             if (this._quietNow(w.settings)) return false;
             w.stream = check.fresh;
-            w.lastHighlightAt = at;
-            this._pushIntent(w, {
+            const admitted = this._pushIntent(w, {
                 kind: 'highlight',
                 text: `A highlight-worthy moment was detected (salience ${salience.toFixed(3)}). React to the moment.`,
                 bots: [],
                 at: Date.now(),
             });
+            if (!admitted) return false;
+            w.lastHighlightAt = at;
             this._scheduleTick(w, 1000);
             return true;
         } catch { return false; }
@@ -945,6 +995,48 @@ class AiViewersEngineV3 {
     }
     // null = the site's AI; else the streamer's own key in AI, or { none } (quiet) — never the site's AI by accident.
     async _providerFor(w) { return w.cfg.use_shared_key ? null : (await budget.byoProvider(w.cfg) || { none: true }); }
+    /** Lines allowed for a final budget mode: economy loses one line (never below 1). */
+    _linesAllowed(s, mode) {
+        const base = Math.max(1, Number(s && s.lines_per_tick) || 1);
+        return Math.max(1, mode === 'economy' ? base - 1 : base);
+    }
+    /**
+     * Assemble the volatile context using a fresh budget snapshot and confirm that the budget/mode
+     * (and therefore the prompt's mode/line allowance) did not change while context awaited. If it
+     * did, rebuild the tail with the final mode/line allowance before returning it.
+     */
+    async _assembleTailForBudget(w, baseline, presented, s) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            const pre = await this._dispatchCheck(w, baseline, presented);
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            if (!pre.ok) return { ok: false, abort: pre };
+            w.stream = pre.fresh;
+            w.mode = pre.st.mode;
+            const mode = pre.st.mode;
+            const linesAllowed = this._linesAllowed(s, mode);
+            const tail = await context.volatileTail({
+                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
+                botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
+                intents: presented, mode, linesAllowed, botShare: w.scheduler.botShare(),
+                budget: { mode, active: pre.st.active === true, reason: pre.st.reason || null },
+            });
+            if (!await this._stillOwned(w)) return { ok: false, kind: 'stopped' };
+            const check = await this._checkTick(w, baseline);
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            if (!check.ok) return { ok: false, abort: check };
+            w.stream = check.fresh;
+            const post = await this._dispatchCheck(w, baseline, presented);
+            if (!this._isCurrent(w)) return { ok: false, kind: 'stopped' };
+            if (!post.ok) return { ok: false, abort: post };
+            w.stream = post.fresh;
+            w.mode = post.st.mode;
+            const finalLines = this._linesAllowed(s, post.st.mode);
+            if (post.st.mode !== mode || finalLines !== linesAllowed) continue;
+            return { ok: true, tail, dispatch: post, mode, linesAllowed, budget: post.st };
+        }
+        return { ok: false, changed: true };
+    }
 
     async _tick(w) {
         if (!this._isCurrent(w) || w.ticking) return;
@@ -1030,17 +1122,19 @@ class AiViewersEngineV3 {
             if (!this._isCurrent(w)) return;
             if (!check.ok) { await this._handleTickAbort(w, check); return; }
             w.stream = check.fresh;
-            const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
-            const tail = await context.volatileTail({
-                userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
-                botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
-                intents: presented, mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
-            });
-            if (!await this._stillOwned(w)) return;
-            check = await this._checkTick(w, baseline);
+            let assembled = await this._assembleTailForBudget(w, baseline, presented, s);
             if (!this._isCurrent(w)) return;
-            if (!check.ok) { await this._handleTickAbort(w, check); return; }
-            w.stream = check.fresh;
+            if (!assembled.ok) {
+                if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, null);
+                else await this._logSkip(w, 'budget changed during context assembly');
+                return;
+            }
+            let tail = assembled.tail;
+            let linesAllowed = assembled.linesAllowed;
+            let promptMode = assembled.mode;
+            let dispatchPre = assembled.dispatch;
+            w.stream = dispatchPre.fresh;
+            w.mode = dispatchPre.st.mode;
             const awaiting = tail.threads.some(t => t.awaiting);
             const sceneChanged = tail.delta.memoryId && tail.delta.memoryId !== w.lastSeenMemoryId && s.react_to_scene_changes;
             const sound = s.react_to_sounds && tail.delta.latestSound && (Date.now() - w.lastTickAt) < 120000 ? tail.delta.latestSound : null;
@@ -1050,22 +1144,41 @@ class AiViewersEngineV3 {
             w.lastVolatileHash = tail.hash;
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
-            if (sceneChanged && !presented.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
-            if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
+            const addTailNotes = (text) => {
+                let out = text;
+                if (sceneChanged && !presented.length) out += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
+                if (sound) out += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
+                return out;
+            };
+            volatileText = addTailNotes(volatileText);
 
-            const dispatchPre = await this._dispatchCheck(w, baseline, presented);
-            if (!this._isCurrent(w)) return;
-            if (!dispatchPre.ok) { await this._handleDispatchAbort(w, dispatchPre, null); return; }
-            w.stream = dispatchPre.fresh;
-            w.mode = dispatchPre.st.mode;
             this._removeIntents(w, presented);
             let provider = null;
             try { provider = await this._providerFor(w); } catch { this._restorePresented(w, presented); await poster.log(w, { event: 'error', reason: 'provider unavailable' }); return; }
-            const dispatchPost = await this._dispatchCheck(w, baseline, presented);
+            let dispatchPost = await this._dispatchCheck(w, baseline, presented);
             if (!this._isCurrent(w)) return;
             if (!dispatchPost.ok) { await this._handleDispatchAbort(w, dispatchPost, presented); return; }
             w.stream = dispatchPost.fresh;
             w.mode = dispatchPost.st.mode;
+            if (dispatchPost.st.mode !== promptMode || this._linesAllowed(s, dispatchPost.st.mode) !== linesAllowed) {
+                // Budget changed while the provider resolved: rebuild the prompt with the final
+                // mode/line allowance so the director never receives a stale budget.
+                assembled = await this._assembleTailForBudget(w, baseline, presented, s);
+                if (!this._isCurrent(w)) return;
+                if (!assembled.ok) {
+                    if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, presented);
+                    else await this._logSkip(w, 'budget changed before director');
+                    return;
+                }
+                tail = assembled.tail;
+                linesAllowed = assembled.linesAllowed;
+                promptMode = assembled.mode;
+                dispatchPost = assembled.dispatch;
+                w.stream = dispatchPost.fresh;
+                w.mode = dispatchPost.st.mode;
+                volatileText = addTailNotes(tail.text);
+                w.lastVolatileHash = tail.hash;
+            }
             let guardBlocked = null;
             const allowed = async () => {
                 const r = await this._dispatchCheck(w, baseline, presented);
@@ -1074,6 +1187,26 @@ class AiViewersEngineV3 {
                 return false;
             };
             if (!await allowed()) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
+            if (w.mode !== promptMode || this._linesAllowed(s, w.mode) !== linesAllowed) {
+                // Budget mode moved during the final pre-director check: rebuild the prompt so the
+                // director still receives the final mode and line allowance.
+                assembled = await this._assembleTailForBudget(w, baseline, presented, s);
+                if (!this._isCurrent(w)) return;
+                if (!assembled.ok) {
+                    if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, presented);
+                    else await this._logSkip(w, 'budget changed before director');
+                    return;
+                }
+                tail = assembled.tail;
+                linesAllowed = assembled.linesAllowed;
+                promptMode = assembled.mode;
+                dispatchPost = assembled.dispatch;
+                w.stream = dispatchPost.fresh;
+                w.mode = dispatchPost.st.mode;
+                volatileText = addTailNotes(tail.text);
+                w.lastVolatileHash = tail.hash;
+                if (!await allowed()) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
+            }
             let res = null;
             try {
                 res = await director.plan({
@@ -1245,10 +1378,16 @@ class AiViewersEngineV3 {
         const allowFfmpeg = s.vision_policy !== 'thumbnail';
         if (addressed || periodicDue) {
             if (periodicDue) w.lastPeriodicVisionAt = Date.now();
-            const p = await context.wantFreshFrame(w.stream, { maxAgeSec: s.vision_max_age_sec, allowFfmpeg });
+            const guard = this._visionGuard(w, streamIdentity(w.stream, w.userId));
+            const p = await context.wantFreshFrame(w.stream, { maxAgeSec: s.vision_max_age_sec, allowFfmpeg, guard });
             // Addressed: wait up to 12s so the answer can reference the screen; otherwise fire and forget.
-            if (addressed) { const t = new Promise(res => setTimeout(() => res(false), 12000)); const started = await Promise.race([p, t]); if (started) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' }); }
-            else p.then(async ok => { if (ok) await poster.log(w, { event: 'vision', reason: 'periodic frame analyzed' }); }).catch(() => {});
+            if (addressed) {
+                const t = new Promise(res => setTimeout(() => res(false), 12000));
+                const started = await Promise.race([Promise.resolve(p), t]);
+                if (started) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' });
+            } else if (p) {
+                try { await poster.log(w, { event: 'vision', reason: 'periodic frame analyzed' }); } catch { /* */ }
+            }
         }
     }
 

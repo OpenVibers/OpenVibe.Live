@@ -30,7 +30,31 @@ function clip(str, n) { return (str == null ? '' : String(str)).replace(/\s+/g, 
 function clipWords(str, n) { const t = clip(str, n * 8); return t.length > n ? t.slice(0, n).replace(/\s+\S*$/, '') + '…' : t; }
 function mmss(sec) { sec = Math.max(0, Math.round(Number(sec) || 0)); return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`; }
 function ago(ms) { if (ms == null || !Number.isFinite(ms)) return 'unknown'; const s = Math.round(ms / 1000); if (s < 60) return `${s}s ago`; if (s < 3600) return `${Math.round(s / 60)}m ago`; return `${Math.round(s / 3600)}h ago`; }
-function parseTs(v) { if (!v) return null; const t = String(v); const d = new Date(/^\d{4}-\d{2}-\d{2} /.test(t) ? t.replace(' ', 'T') + 'Z' : t); return isNaN(d) ? null : d.getTime(); }
+/**
+ * Parse stored/API timestamps consistently in UTC: SQL ('YYYY-MM-DD HH:MM:SS'), ISO (naive ISO is UTC),
+ * or numeric epoch (seconds or milliseconds). Returns epoch ms or null for anything unparseable.
+ */
+function parseTs(v) {
+    if (v == null || v === '') return null;
+    if (v instanceof Date) return isNaN(v.getTime()) ? null : v.getTime();
+    if (typeof v === 'number') {
+        if (!Number.isFinite(v)) return null;
+        return Math.abs(v) < 1e11 ? Math.round(v * 1000) : v;
+    }
+    const raw = String(v).trim();
+    if (!raw) return null;
+    if (/^\d+(\.\d+)?$/.test(raw)) {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return null;
+        return Math.abs(n) < 1e11 ? Math.round(n * 1000) : n;
+    }
+    let t = raw;
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(t)) t = t.replace(' ', 'T');
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(t)) t += 'Z';
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(t)) t += 'T00:00:00Z';
+    const d = new Date(t);
+    return isNaN(d.getTime()) ? null : d.getTime();
+}
 function hash(s) { return crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, 16); }
 
 // Whisper emits markers on silence/noise; never show them to the model.
@@ -167,34 +191,51 @@ async function seenBlock(stream) {
     return { text: clip(desc, 300), ageMs, memoryId: m.id, tags: Array.isArray(tags) ? tags.slice(0, 6) : [] };
 }
 
+/** Current stream identity for scoping chat/thread rows: stream id plus its durable broadcast lineage. */
+function currentStreamIds(stream) {
+    const ids = new Set();
+    if (!stream || typeof stream !== 'object') return ids;
+    if (stream.id != null && stream.id !== '') ids.add(String(stream.id));
+    if (stream.broadcast_id != null && stream.broadcast_id !== '') ids.add(String(stream.broadcast_id));
+    return ids;
+}
+/** Broadcast/busy-session start (current part) in UTC ms; null when missing/unparseable. */
+function currentStartMs(stream) {
+    if (!stream || typeof stream !== 'object') return null;
+    return parseTs(stream.started_at);
+}
+
 /**
- * Only rows belonging to this broadcast/stream may reach the director prompt. Chat's channel page
- * is channel-wide (and cached), so a message from an earlier or other broadcast can otherwise be
- * read as current chat. Rows carrying a stream_id must match the current stream or its durable
- * broadcast id; rows carrying channel_user_id must match the channel. Rows with no stream_id are
- * legacy/channel-level rows and stay eligible when their channel matches.
+ * Only rows belonging to this broadcast/stream and this session may reach the director prompt.
+ * Chat's channel page is channel-wide (and cached), so a message from an earlier stream, an old
+ * part/broadcast, another channel or before the current part started can otherwise be read as
+ * current chat. Rows with no/unknown stream_id or timestamp fail closed. A row carrying a
+ * channel_user_id must match the channel.
  */
 function chatRowInStream(r, stream) {
-    if (!r || !stream || typeof stream !== 'object') return true;
+    if (!r || typeof r !== 'object' || !stream || typeof stream !== 'object') return false;
     const channelUserId = stream.user_id != null ? stream.user_id : stream.userId;
     if (r.channel_user_id != null && channelUserId != null && String(r.channel_user_id) !== String(channelUserId)) return false;
-    if (r.stream_id != null && r.stream_id !== '') {
-        const ids = new Set();
-        if (stream.id != null) ids.add(String(stream.id));
-        if (stream.broadcast_id != null) ids.add(String(stream.broadcast_id));
-        if (!ids.has(String(r.stream_id))) return false;
-    }
-    return true;
+    if (r.stream_id == null || r.stream_id === '') return false;
+    const ids = currentStreamIds(stream);
+    if (!ids.size || !ids.has(String(r.stream_id))) return false;
+    const started = currentStartMs(stream);
+    if (started == null) return false;
+    const at = parseTs(r.timestamp != null ? r.timestamp : r.created_at);
+    if (at == null) return false;
+    return at >= started;
 }
 
 async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Set(), stream = null } = {}) {
     let rows = [];
     // The last `limit` lines of the channel come from Chat (or Live's own table when Live runs
     // chat); a synchronous peek answers the cached page, else empty, and warms for the next tick.
+    // Scope to the current broadcast/session BEFORE the sinceId/maxId cursor filters, so stale
+    // cached rows can never appear in lines/people or advance the chat cursor.
     try {
-        rows = (await chatReads.channelMessagesPeek(channelUserId, limit) || [])
-            .filter((r) => chatRowInStream(r, stream))
-            .filter((r) => Number(r.id) > (sinceId || 0));
+        const page = await chatReads.channelMessagesPeek(channelUserId, limit) || [];
+        const currentRows = page.filter((r) => chatRowInStream(r, stream));
+        rows = currentRows.filter((r) => Number(r.id) > (sinceId || 0));
     } catch { rows = []; }
     const lines = rows.map(r => {
         const isBot = r.source_platform === 'ai' || botNames.has(String(r.username || '').toLowerCase());
@@ -202,7 +243,8 @@ async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Se
         return { id: r.id, username: r.username, message: clip(r.message, 160), isBot, userId: r.user_id, anonId: r.anon_id, platform: r.source_platform || null, replyTo: r.reply_to_id || null, tag };
     });
     const text = lines.map(l => `${l.username}${l.isBot ? ' (AI viewer)' : ''}: ${l.message}`).join('\n');
-    return { lines, text: text.length > 2500 ? text.slice(-2500) : text, maxId: rows.length ? rows[rows.length - 1].id : sinceId || 0 };
+    const maxId = rows.reduce((max, r) => Math.max(max, Number(r.id) || 0), Number(sinceId) || 0);
+    return { lines, text: text.length > 2500 ? text.slice(-2500) : text, maxId };
 }
 
 // The global chat-AI overview and each chatter's insight are OpenVibe.Chat's (roadmap T3): read through
@@ -241,9 +283,44 @@ async function personBlock(line, channelUserId, settings) {
     return `- ${line.username}${flags.length ? ` [${flags.join(', ')}]` : ''}${insight ? `: ${insight}` : ''}`;
 }
 
-async function threadsBlock(channelUserId, limit) {
+/** Open threads carried into the prompt must belong to this channel, current broadcast/session and start. */
+function threadRowInStream(t, stream, channelUserId = null) {
+    if (!t || typeof t !== 'object' || !stream || typeof stream !== 'object') return false;
+    const channel = channelUserId != null ? channelUserId : (stream.user_id != null ? stream.user_id : stream.userId);
+    if (t.channel_user_id != null && channel != null && String(t.channel_user_id) !== String(channel)) return false;
+    if (t.stream_id == null || t.stream_id === '') return false;
+    const ids = currentStreamIds(stream);
+    if (!ids.size || !ids.has(String(t.stream_id))) return false;
+    const started = currentStartMs(stream);
+    if (started == null) return false;
+    const created = parseTs(t.created_at);
+    const updated = parseTs(t.updated_at);
+    if (created == null && updated == null) return false;
+    if (created != null && created < started) return false;
+    if (updated != null && updated < started) return false;
+    return true;
+}
+
+async function threadsBlock(channelUserId, limit, stream = null) {
     let rows = [];
-    try { rows = await db.getOpenAiViewerThreads(channelUserId, limit || 5) || []; } catch { rows = []; }
+    const lim = limit || 5;
+    try {
+        if (stream) {
+            const scope = {
+                ...stream,
+                streamId: stream.id,
+                broadcastId: stream.broadcast_id,
+                startedAt: stream.started_at,
+            };
+            // Ask for a little more than the final limit so old/pre-start rows cannot crowd
+            // current threads out of the channel-wide page, then strictly scope the result.
+            rows = await db.getOpenAiViewerThreads(channelUserId, Math.max(lim * 6, 50), scope) || [];
+            rows = rows.filter((t) => threadRowInStream(t, stream, channelUserId));
+        } else {
+            rows = await db.getOpenAiViewerThreads(channelUserId, lim) || [];
+        }
+    } catch { rows = []; }
+    rows = rows.slice(0, lim);
     return {
         rows,
         text: rows.map(t => {
@@ -262,12 +339,13 @@ function viewerCountOf(stream) {
  * Assemble the volatile tail.
  * @returns {{ text, hash, changed, chatMaxId, delta, sources }}
  */
-async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null }) {
+async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null, budget = null }) {
     const heard = await heardBlock(stream, settings);
     const seen = await seenBlock(stream);
     const chat = await chatDelta(userId, sinceChatId, { botNames, stream });
     const mood = moodBlock();
-    const threads = await threadsBlock(userId, settings.max_open_threads || 3);
+    const threads = await threadsBlock(userId, settings.max_open_threads || 3, stream);
+    const budgetMode = budget && typeof budget === 'object' && typeof budget.mode === 'string' ? budget.mode : mode;
     const people = [];
     const seenNames = new Set();
     for (const l of chat.lines) {
@@ -289,7 +367,7 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     if (people.length) parts.push(`About the people in that chat:\n${people.join('\n')}`);
     if (threads.text) parts.push(`Open conversations:\n${threads.text}`);
     if (intents.length) parts.push(`Must handle now:\n${intents.map(i => `- ${i.text}`).join('\n')}`);
-    parts.push(`Plan budget: mode ${mode}; up to ${linesAllowed} line(s) this pass${botShare != null ? `; bot-to-bot share so far ${Math.round(botShare * 100)}% (target ≤ ${Math.round((settings.bot_to_bot_ratio || 0) * 100)}%)` : ''}.`);
+    parts.push(`Plan budget: mode ${budgetMode}; up to ${linesAllowed} line(s) this pass${botShare != null ? `; bot-to-bot share so far ${Math.round(botShare * 100)}% (target ≤ ${Math.round((settings.bot_to_bot_ratio || 0) * 100)}%)` : ''}.`);
     const text = parts.join('\n\n');
     const changeKey = hash([heard.text, seen.memoryId, chat.maxId, intents.map(i => i.text).join('|')].join(''));
     return {
@@ -300,21 +378,34 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     };
 }
 
+async function guardAllows(guard) {
+    if (guard == null) return true;
+    if (typeof guard !== 'function') return false;
+    try { return (await guard()) === true; } catch { return false; }
+}
+
 /**
  * Ask the stream-memory pipeline for a fresh frame analysis if the latest one is older
  * than maxAgeSec. The result is stored in stream_memories for everyone (never a private
- * throwaway vision call). Returns true if a capture was started.
+ * throwaway vision call). A guard passed by the caller is rechecked around every await and
+ * forwarded to the shared capture pipeline so revoked/private/budget-blocked work never
+ * captures or calls the vision model. Returns true only if an allowed capture completed.
  */
-async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = {}) {
+async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, guard = null, authorize = null } = {}) {
     if (!stream) return false;
+    const gated = guard != null || authorize != null;
+    const check = typeof guard === 'function' ? guard : (typeof authorize === 'function' ? authorize : (guard != null ? guard : authorize));
+    if (gated && !await guardAllows(check)) return false;
     const seen = await seenBlock(stream);
+    if (gated && !await guardAllows(check)) return false;
     if (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000) return false;
     try {
         const job = require('../stream-memory-job');
         if (typeof job.captureMemoryNow !== 'function') return false;
-        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers' });
-        return true;
+        if (gated && !await guardAllows(check)) return false;
+        const ok = await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard: gated ? check : null });
+        return ok === true;
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, chatDelta, chatRowInStream, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, chatDelta, chatRowInStream, threadsBlock, threadRowInStream, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec, parseTs };

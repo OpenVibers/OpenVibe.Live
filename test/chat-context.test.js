@@ -971,7 +971,7 @@ const waitFor = async (pred, what, ms = 3000) => {
             // The AI context passes `user:<user_id>`, never the username: a row keyed by the numeric id
             // suppresses the welcome flag, where the old `user:<username>` key would have missed it.
             // Its peek is synchronous, so each case warms Chat's answer first.
-            await d2.run("INSERT INTO chat_messages (user_id, username, message, message_type, channel_user_id, timestamp) VALUES (?, 'viewer', 'hi there', 'chat', ?, ?)", [viewer, streamer, sqlNow()]);
+            await d2.run("INSERT INTO chat_messages (stream_id, user_id, username, message, message_type, channel_user_id, timestamp) VALUES (?, ?, 'viewer', 'hi there', 'chat', ?, ?)", [streamId, viewer, streamer, sqlNow()]);
             await chatReads.channelMessages(streamer, 40);
             const context = require('../server/ai/context');
             const ctxStream = await db.getStreamById(streamId);

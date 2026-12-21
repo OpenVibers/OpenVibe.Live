@@ -21,22 +21,70 @@ const SUMMARY_MIN_NEW = 3;              // re-summarize once this many new memor
 const SUMMARY_MAX_AGE_MS = 5 * 60 * 1000; // ...or at least this long since the last rollup
 
 // In-flight capture per stream: the periodic job and on-demand callers (AI viewers asking
-// for a fresh look) share ONE ffmpeg + ONE vision call instead of racing.
-const _inflight = new Map(); // streamId → Promise
+// for a fresh look) share ONE ffmpeg + ONE vision call instead of racing. Each entry keeps
+// the union of guards supplied by callers sharing it, so a superseded/revoked request can
+// still fail closed before the AI analysis step.
+const _inflight = new Map(); // streamId → { promise, guards }
+
+async function _guardAllows(guard) {
+    if (guard == null) return true;
+    if (typeof guard !== 'function') return false;
+    try { return (await guard()) === true; } catch { return false; }
+}
+async function _guardsAllow(guards) {
+    for (const g of guards || []) {
+        if (!await _guardAllows(g)) return false;
+    }
+    return true;
+}
 /**
  * Analyze the current frame NOW through the normal pipeline (frame → vision → memory row →
  * overview rollup). Used by the AI viewers so a "look at the screen" is never a private,
  * throwaway vision call — the result is cached for every consumer.
+ * An optional `guard`/`authorize` callback is rechecked before joining an in-flight capture,
+ * before frame capture, before AI analysis and before persisting the memory; a denied/errored
+ * guard returns false without capturing, calling the model or writing a memory. Callers without
+ * a guard keep the previous behavior.
  */
-async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual' } = {}) {
-    if (!stream || !stream.id) return Promise.resolve(false);
-    if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
-    const existing = _inflight.get(stream.id);
-    if (existing) return existing;
-    const p = _analyzeOne(stream, { allowFfmpeg, reason }).then(() => true).catch(() => false).finally(() => _inflight.delete(stream.id));
-    _inflight.set(stream.id, p);
-    _last.set(stream.id, Date.now());
-    return p;
+async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', guard = null, authorize = null } = {}) {
+    if (!stream || !stream.id) return false;
+    const gated = guard != null || authorize != null;
+    const g = typeof guard === 'function' ? guard : (typeof authorize === 'function' ? authorize : (guard != null ? guard : authorize));
+    if (gated && !await _guardAllows(g)) return false;
+    let enabled = false;
+    try { enabled = !!(await ai.streamMemoryEnabled()); } catch { enabled = false; }
+    if (!enabled) return false;
+    if (gated && !await _guardAllows(g)) return false;
+    for (;;) {
+        const existing = _inflight.get(stream.id);
+        if (existing) {
+            if (gated) {
+                if (!await _guardAllows(g)) return false;
+                if (!existing.guards.includes(g)) existing.guards.push(g);
+            }
+            let ok = false;
+            try { ok = await existing.promise; } catch { ok = false; }
+            if (!ok) return false;
+            if (gated && !await _guardAllows(g)) return false;
+            return true;
+        }
+        if (gated && !await _guardAllows(g)) return false;
+        if (_inflight.has(stream.id)) continue;   // another caller created the shared capture while the guard awaited
+        const entry = { guards: gated ? [g] : [] };
+        const entryGuard = async () => await _guardsAllow(entry.guards);
+        const p = _analyzeOne(stream, { allowFfmpeg, reason, guard: entryGuard })
+            .then((ran) => ran !== false)
+            .catch(() => false)
+            .finally(() => { if (_inflight.get(stream.id) === entry) _inflight.delete(stream.id); });
+        entry.promise = p;
+        _inflight.set(stream.id, entry);
+        _last.set(stream.id, Date.now());
+        let ok = false;
+        try { ok = await p; } catch { ok = false; }
+        if (!ok) return false;
+        if (gated && !await _guardAllows(g)) return false;
+        return true;
+    }
 }
 
 // ── Moment frames ────────────────────────────────────────────
@@ -77,23 +125,38 @@ function _stableThumb(url) {
     return u;
 }
 
-async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } = {}) {
+async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', guard = null } = {}) {
+    const allowed = async () => {
+        if (guard == null) return true;
+        if (typeof guard !== 'function') return false;
+        try { return (await guard()) === true; } catch { return false; }
+    };
+    if (!await allowed()) return false;
     let image = null;
-    if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ } }
+    if (allowFfmpeg) {
+        if (!await allowed()) return false;
+        try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ }
+    }
+    if (!await allowed()) return false;
     const frameObservedAt = image ? Date.now() : null;
     if (!image) {
         // Fall back to the freshest thumbnail file on disk. These bytes have no verified
         // observation clock and must never trigger an auto-title decision.
         try {
             const thumbSvc = require('../media-proxy/live-thumbs');
+            if (!await allowed()) return false;
             const st = thumbSvc.getStreamThumbnailState && await thumbSvc.getStreamThumbnailState(stream.id);
+            if (!await allowed()) return false;
             if (st && st.filePath) image = st.filePath;
         } catch { /* */ }
     }
-    if (!image) return;
+    if (!await allowed()) return false;
+    if (!image) return true;
 
+    if (!await allowed()) return false;
     const r = await ai.analyzeStreamFrame(image);
-    if (!r || !r.description) return;
+    if (!await allowed()) return false;
+    if (!r || !r.description) return true;
 
     const startedMs = stream.started_at ? new Date(String(stream.started_at).replace(' ', 'T') + 'Z').getTime() : Date.now();
     const offset = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
@@ -112,6 +175,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
         // capturing digital silence (-91dB) once continuous capture was switched on.
         // Read the timeline instead: strictly more speech, and free.
         const _timeline = await (async () => { try { return await require('./timeline-job').timelineEnabled(); } catch { return false; } })();
+        if (!await allowed()) return false;
         if (_timeline) {
             try {
                 const from = Math.max(0, offset - await ai.captureIntervalSec());
@@ -123,7 +187,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
             } catch { /* fall through to empty */ }
             console.log(`[AI-Hear] stream ${stream.id}: from timeline transcript=${JSON.stringify((heard || '').slice(0, 100))}`);
         } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled()) {
+            if (!await allowed()) return false;
             const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC) : null;
+            if (!await allowed()) return false;
             if (audio) {
                 const transcribe = require('./transcribe');
                 const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), language: await transcribe.speechLanguage(stream.user_id) });
@@ -136,6 +202,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
             console.log(`[AI-Hear] stream ${stream.id}: transcription disabled (enabled=${ai.transcriptionEnabled && await ai.transcriptionEnabled()})`);
         }
     } catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: transcription error`, e.message); }
+    if (!await allowed()) return false;
     // Only fold in the "heard" part when the transcript is actual speech. Whisper emits
     // non-speech markers on silence/noise (>> continuation, [INAUDIBLE], [BLANK_AUDIO],
     // (music), etc.) — strip those and, if nothing with real words remains, drop the
@@ -150,11 +217,15 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
     try {
+        let thumbUrl = null;
+        try { thumbUrl = await _persistMomentFrame(image, stream.id, offset); } catch { thumbUrl = null; }
+        if (!await allowed()) return false;
         const stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
-            description: memDesc, tags: r.tags, thumbnail_url: await _persistMomentFrame(image, stream.id, offset) || _stableThumb(stream.thumbnail_url),
+            description: memDesc, tags: r.tags, thumbnail_url: thumbUrl || _stableThumb(stream.thumbnail_url),
             transcript_json: heardSegments,
         });
+        if (!await allowed()) return false;
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
             titleSources.frame(db.getDb(), { streamId: stream.id, rowId: stored.lastInsertRowid,
@@ -169,13 +240,16 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
         // summarizer API calls ~2-3x. Between rollups the existing overview is kept
         // (better than overwriting it with a single-frame description).
         try {
+            if (!await allowed()) return false;
             const memories = await db.getStreamMemories(stream.id) || [];
             const now = Date.now();
             const last = _lastSummary.get(stream.id) || { count: 0, at: 0 };
             const grew = (memories.length - last.count) >= SUMMARY_MIN_NEW;
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
             if (memories.length > 1 && (!last.at || grew || stale)) {
+                if (!await allowed()) return false;
                 const summary = await ai.summarizeStreamMemories(memories, stream.id);
+                if (!await allowed()) return false;
                 if (summary && summary.overview) {
                     await db.updateStreamAiOverview(stream.id, summary.overview);
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);
@@ -191,7 +265,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     // Live paste: when the vision model flags THIS frame as screenshot-worthy, post it as an image
     // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream
     // and deduped through the shared moment registry so the paste job / clip job never re-use it.
+    if (!await allowed()) return false;
     try { await _maybeLivePaste(stream, image, r, offset); } catch (e) { console.warn('[AI] live paste:', e.message); }
+    return true;
 }
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;

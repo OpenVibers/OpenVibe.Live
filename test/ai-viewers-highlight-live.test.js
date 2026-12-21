@@ -226,7 +226,11 @@ function createTickFixture(options = {}) {
     patch(context, 'seenBlock', async () => ({
         text: '', ageMs: state.seenAgeMs !== undefined ? state.seenAgeMs : null, memoryId: null, tags: [],
     }));
-    patch(context, 'wantFreshFrame', async (s, opts) => { state.visionCalls.push({ stream: s, opts }); return true; });
+    patch(context, 'wantFreshFrame', async (s, opts) => {
+        state.visionCalls.push({ stream: s, opts });
+        if (typeof state.wantFreshFrameImpl === 'function') return await state.wantFreshFrameImpl(s, opts);
+        return state.wantFreshFrameResult !== undefined ? state.wantFreshFrameResult : true;
+    });
     patch(director, 'plan', async (args) => {
         state.planCalls.push(args);
         if (state.planHook) return await state.planHook(args);
@@ -1393,12 +1397,15 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             const origSub = db.isActiveSubscriber;
             const origFollow = db.isFollowing;
             const rows = [
-                { id: 11, stream_id: 90, channel_user_id: USER_ID, username: 'old', message: 'OLD_BROADCAST_CANARY', source_platform: 'chat' },
-                { id: 12, stream_id: 100, channel_user_id: USER_ID, username: 'part', message: 'SAME_BROADCAST_PART_OK', source_platform: 'chat' },
-                { id: 13, stream_id: 101, channel_user_id: USER_ID, username: 'cur', message: 'CURRENT_CHAT_OK', source_platform: 'chat' },
-                { id: 14, stream_id: 101, channel_user_id: 999, username: 'otherchan', message: 'OTHER_CHANNEL_CANARY', source_platform: 'chat' },
-                { id: 15, stream_id: 888, channel_user_id: USER_ID, username: 'other', message: 'OTHER_STREAM_CANARY', source_platform: 'chat' },
-                { id: 16, stream_id: 100, channel_user_id: 999, username: 'mixchan', message: 'MIXED_CHANNEL_CANARY', source_platform: 'chat' },
+                { id: 11, stream_id: 90, channel_user_id: USER_ID, username: 'old', message: 'OLD_BROADCAST_CANARY', source_platform: 'chat', timestamp: '2026-12-20 10:00:05' },
+                { id: 12, stream_id: 100, channel_user_id: USER_ID, username: 'part', message: 'SAME_BROADCAST_PART_OK', source_platform: 'chat', timestamp: '2026-12-20 10:00:02' },
+                { id: 13, stream_id: 101, channel_user_id: USER_ID, username: 'cur', message: 'CURRENT_CHAT_OK', source_platform: 'chat', timestamp: '2026-12-20T10:00:03Z' },
+                { id: 14, stream_id: 101, channel_user_id: 999, username: 'otherchan', message: 'OTHER_CHANNEL_CANARY', source_platform: 'chat', timestamp: '2026-12-20 10:00:04' },
+                { id: 15, stream_id: 888, channel_user_id: USER_ID, username: 'other', message: 'OTHER_STREAM_CANARY', source_platform: 'chat', timestamp: '2026-12-20 10:00:04' },
+                { id: 16, stream_id: 100, channel_user_id: 999, username: 'mixchan', message: 'MIXED_CHANNEL_CANARY', source_platform: 'chat', timestamp: '2026-12-20 10:00:04' },
+                { id: 17, stream_id: null, channel_user_id: USER_ID, username: 'legacy', message: 'NULL_STREAM_CANARY', source_platform: 'chat', timestamp: '2026-12-20 10:00:05' },
+                { id: 18, stream_id: 101, channel_user_id: USER_ID, username: 'early', message: 'PRE_START_CANARY', source_platform: 'chat', timestamp: '2026-12-20 09:59:59' },
+                { id: 19, stream_id: 100, channel_user_id: USER_ID, username: 'oldpart', message: 'OLD_PART_CANARY', source_platform: 'chat', timestamp: '2026-12-20 09:59:59.999' },
             ];
             chatReads.channelMessagesPeek = () => rows;
             insightClient.peekGlobal = () => null;
@@ -1407,7 +1414,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             db.isActiveSubscriber = async () => false;
             db.isFollowing = async () => false;
             try {
-                const stream = { id: 101, user_id: USER_ID, broadcast_id: 100, started_at: new Date().toISOString() };
+                const stream = { id: 101, user_id: USER_ID, broadcast_id: 100, started_at: '2026-12-20 10:00:00' };
                 const tail = await context.volatileTail({
                     userId: USER_ID, stream,
                     settings: { hear_enabled: false, hear_window_sec: 90, max_open_threads: 0, bot_to_bot_ratio: 0.3 },
@@ -1415,7 +1422,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 });
                 assert.ok(tail.text.includes('CURRENT_CHAT_OK'), 'current broadcast chat is present');
                 assert.ok(tail.text.includes('SAME_BROADCAST_PART_OK'), 'same-broadcast part chat is present');
-                for (const canary of ['OLD_BROADCAST_CANARY', 'OTHER_CHANNEL_CANARY', 'OTHER_STREAM_CANARY', 'MIXED_CHANNEL_CANARY']) {
+                for (const canary of ['OLD_BROADCAST_CANARY', 'OTHER_CHANNEL_CANARY', 'OTHER_STREAM_CANARY', 'MIXED_CHANNEL_CANARY', 'NULL_STREAM_CANARY', 'PRE_START_CANARY', 'OLD_PART_CANARY']) {
                     assert.ok(!tail.text.includes(canary), `foreign chat row excluded: ${canary}`);
                 }
                 assert.deepStrictEqual(tail.chatLines.map((l) => l.id), [12, 13], 'only current broadcast chat lines reach the prompt');
@@ -1423,6 +1430,9 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 const delta = await context.chatDelta(USER_ID, 12, { stream });
                 assert.deepStrictEqual(delta.lines.map((l) => l.id), [13], 'chatDelta since cursor filters foreign cached rows');
                 assert.strictEqual(delta.maxId, 13);
+                const none = await context.chatDelta(USER_ID, 15, { stream });
+                assert.deepStrictEqual(none.lines, [], 'stale cached rows after the cursor never appear');
+                assert.strictEqual(none.maxId, 15, 'stale cached rows never advance the chat cursor');
             } finally {
                 chatReads.channelMessagesPeek = origPeek;
                 insightClient.peekGlobal = origMood;
@@ -1853,6 +1863,599 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         }
     }
     console.log('✓ presented intent snapshot is consumed exactly; highlights arriving during assembly/provider waits stay queued for the next tick');
+
+    // ── 14. Capture/analysis handoff rechecks consent/public broadcast/budget/pause/kill;
+    //        periodic refresh handles non-Promise results without p.then crashing the tick (finding 1) ──
+    {
+        // Periodic branch handles both true and false non-Promise refresh results and logs appropriately.
+        for (const result of [true, false]) {
+            const fx = createTickFixture({
+                streamId: result ? 9501 : 9502,
+                workerSettings: { vision_policy: 'periodic', vision_periodic_sec: 120, vision_max_age_sec: 180, lines_per_tick: 3 },
+            });
+            try {
+                const w = fx.addWorker({ lastPeriodicVisionAt: 0, lastRealInputAt: Date.now() });
+                fx.state.seenAgeMs = null;
+                fx.state.wantFreshFrameResult = result;
+                w.lastVolatileHash = 'old';
+                await assert.doesNotReject(async () => { await fx.engine._tick(w); }, `periodic non-promise ${result} refresh must not crash tick`);
+                assert.strictEqual(fx.state.visionCalls.length, 1, `periodic ${result}: refresh called once`);
+                assert.strictEqual(typeof fx.state.visionCalls[0].opts.guard, 'function', `periodic ${result}: guard passed to wantFreshFrame`);
+                const logged = fx.state.logs.some((l) => l.event === 'vision' && l.reason === 'periodic frame analyzed');
+                assert.strictEqual(logged, result, `periodic ${result}: vision log only when refresh succeeded`);
+                assert.strictEqual(fx.state.planCalls.length, 1, `periodic ${result}: tick still reaches the director`);
+            } finally { fx.restore(); }
+        }
+
+        // Addressed path still waits/logs for a genuine reply and passes a guard.
+        {
+            const fx = createTickFixture({
+                streamId: 9503,
+                workerSettings: { vision_policy: 'when_addressed', vision_max_age_sec: 180, lines_per_tick: 3 },
+            });
+            try {
+                const w = fx.addWorker();
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'streamer asked about the screen', bots: [], at: Date.now(), msgId: 3 });
+                fx.state.seenAgeMs = null;
+                await fx.engine._tick(w);
+                assert.deepStrictEqual(fx.state.maybeVision, [true], 'addressed path still runs for a streamer reply');
+                assert.strictEqual(fx.state.visionCalls.length, 1);
+                assert.strictEqual(typeof fx.state.visionCalls[0].opts.guard, 'function');
+                assert.ok(fx.state.logs.some((l) => l.event === 'vision' && l.reason === 'fresh frame analyzed (shared memory pipeline)'));
+                assert.strictEqual(fx.state.planCalls.length, 1);
+            } finally { fx.restore(); }
+        }
+
+        // The engine guard rechecks every gate at the capture handoff (consent/config/slot/pause/kill/stream/budget).
+        {
+            const fx = createTickFixture({
+                streamId: 9504,
+                stream: { managed_stream_id: 44 },
+                workerSettings: { vision_policy: 'when_addressed', vision_max_age_sec: 180, lines_per_tick: 3 },
+            });
+            try {
+                const w = fx.addWorker();
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'look at this', bots: [], at: Date.now(), msgId: 4 });
+                fx.state.seenAgeMs = null;
+                await fx.engine._tick(w);
+                const guard = fx.state.visionCalls[0] && fx.state.visionCalls[0].opts.guard;
+                assert.strictEqual(typeof guard, 'function');
+                const reset = () => {
+                    fx.state.consent = 'on'; fx.state.config = { enabled: true, settings_json: '{}' };
+                    fx.state.configError = false; fx.state.paused = false; fx.state.killed = false;
+                    fx.state.budget = { active: true, mode: 'normal', reason: null };
+                    fx.state.budgetError = false; fx.state.tallyError = false; fx.state.useRealBudget = false;
+                    fx.state.stream = { ...fx.state.stream, visibility: 'public', is_public: true, is_live: 1, ended_at: null, started_at: '2026-12-20 10:00:00' };
+                };
+                reset();
+                assert.strictEqual(await guard(), true, 'guard allows the current normal public consented state');
+                const deny = async (label, mutate) => {
+                    reset();
+                    mutate();
+                    assert.strictEqual(await guard(), false, `${label} blocks the capture guard`);
+                    reset();
+                    assert.strictEqual(await guard(), true, `${label} restore allows the capture guard`);
+                };
+                await deny('consent off', () => { fx.state.consent = false; });
+                await deny('consent read error', () => { fx.state.consent = 'throw'; });
+                await deny('config disabled', () => { fx.state.config = { enabled: false, settings_json: '{}' }; });
+                await deny('config read error', () => { fx.state.configError = true; });
+                await deny('slot disabled', () => { fx.state.config = { enabled: true, settings_json: JSON.stringify({ slots: { 44: false } }) }; });
+                await deny('persisted pause', () => { fx.state.paused = true; });
+                await deny('kill switch', () => { fx.state.killed = true; });
+                await deny('private stream', () => { fx.state.stream = { ...fx.state.stream, visibility: 'private' }; });
+                await deny('ended stream', () => { fx.state.stream = { ...fx.state.stream, is_live: 0, ended_at: '2026-12-20 11:00:00' }; });
+                await deny('broadcast change', () => { fx.state.stream = { ...fx.state.stream, started_at: '2026-12-20 10:30:00' }; });
+                await deny('budget silent', () => { fx.state.budget = { active: true, mode: 'silent', reason: 'over_daily_cap' }; });
+                await deny('budget replies_only', () => { fx.state.budget = { active: true, mode: 'replies_only', reason: null }; });
+                await deny('budget inactive', () => { fx.state.budget = { active: false, mode: 'normal', reason: 'shared_ai_disabled' }; });
+                await deny('budget read error', () => { fx.state.budgetError = true; });
+                await deny('budget tally error', () => {
+                    fx.state.useRealBudget = true;
+                    fx.state.config = { enabled: true, settings_json: '{}', use_shared_key: 0, daily_budget_cents: 100, byo_in_ai: 1 };
+                    fx.state.tallyError = true;
+                });
+                reset();
+                fx.state.budget = { active: true, mode: 'economy', reason: null };
+                assert.strictEqual(await guard(), true, 'economy budget still allows the guard');
+                reset();
+                fx.state.budget = { active: true, mode: 'normal', reason: 'over_daily_cap' };
+                assert.strictEqual(await guard(), false, 'a cap reason blocks the guard');
+                reset();
+                w.stopped = true;
+                assert.strictEqual(await guard(), false, 'a stopped worker blocks the guard');
+                w.stopped = false;
+            } finally { fx.restore(); }
+        }
+
+        // The shared stream-memory capture/analysis handoff rechecks the guard at each stage.
+        {
+            const oldMomentsPath = process.env.AI_MOMENTS_PATH;
+            process.env.AI_MOMENTS_PATH = `/tmp/opencode/ai-moments-f1-${process.pid}`;
+            const job = require('../server/ai/stream-memory-job');
+            const ai = require('../server/ai/ai-analysis');
+            const vision = require('../server/ai/stream-vision');
+            const dbm = require('../server/db/database');
+            const context = require('../server/ai/context');
+            const restores = [];
+            const patch = (obj, key, value) => {
+                const had = Object.prototype.hasOwnProperty.call(obj, key);
+                const prev = obj[key];
+                obj[key] = value;
+                restores.push(() => { if (had) obj[key] = prev; else delete obj[key]; });
+            };
+            const IMAGE = 'data:image/jpeg;base64,/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAACAAIDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAACA//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AACgP//Z';
+            const counts = { capture: 0, analyze: 0, persist: 0, enabled: 0 };
+            let captureImpl = null;
+            let analyzeImpl = null;
+            patch(ai, 'streamMemoryEnabled', async () => { counts.enabled++; return true; });
+            patch(ai, 'transcriptionEnabled', async () => false);
+            patch(ai, 'captureIntervalSec', async () => 120);
+            patch(ai, 'analyzeStreamFrame', async (image) => {
+                counts.analyze++;
+                if (analyzeImpl) return await analyzeImpl(image);
+                return { description: 'A desk', tags: [] };
+            });
+            patch(ai, 'summarizeStreamMemories', async () => null);
+            patch(vision, 'captureFrame', async (stream) => {
+                counts.capture++;
+                if (captureImpl) return await captureImpl(stream);
+                return IMAGE;
+            });
+            patch(dbm, 'getSetting', async () => null);
+            patch(dbm, 'getLatestStreamMemory', async () => null);
+            patch(dbm, 'addStreamMemory', async () => { counts.persist++; return { changes: 1, lastInsertRowid: 1 }; });
+            patch(dbm, 'inferStreamContentLabels', async () => {});
+            patch(dbm, 'getStreamMemories', async () => []);
+            patch(dbm, 'updateStreamAiOverview', async () => {});
+            patch(dbm, 'setStreamAiCategory', async () => {});
+            patch(dbm, 'getDb', () => ({}));
+            const resetCounts = () => { counts.capture = 0; counts.analyze = 0; counts.persist = 0; counts.enabled = 0; captureImpl = null; analyzeImpl = null; };
+            const mkStream = (id) => ({ id, user_id: USER_ID, is_live: 1, is_nsfw: 0, started_at: '2026-12-20 10:00:00', title: 't', ai_overview: 'existing' });
+            try {
+                let allowed = false;
+                resetCounts();
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7101), { guard: async () => allowed }), false, 'guard false denies before capture');
+                assert.strictEqual(counts.capture, 0);
+                assert.strictEqual(counts.analyze, 0);
+                assert.strictEqual(counts.persist, 0);
+
+                resetCounts();
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7102), { guard: async () => { throw new Error('guard down'); } }), false, 'throwing guard denies before capture');
+                assert.strictEqual(counts.capture, 0);
+                assert.strictEqual(counts.analyze, 0);
+
+                resetCounts();
+                allowed = true;
+                captureImpl = async () => { allowed = false; return IMAGE; };
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7103), { guard: async () => allowed }), false, 'revoked guard after capture skips AI analysis');
+                assert.strictEqual(counts.capture, 1);
+                assert.strictEqual(counts.analyze, 0, 'guard rechecked after frame capture before AI analysis/cost');
+                assert.strictEqual(counts.persist, 0);
+
+                resetCounts();
+                allowed = true;
+                analyzeImpl = async () => { allowed = false; return { description: 'A desk', tags: [] }; };
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7104), { guard: async () => allowed }), false, 'revoked guard after analysis skips persistence');
+                assert.strictEqual(counts.capture, 1);
+                assert.strictEqual(counts.analyze, 1);
+                assert.strictEqual(counts.persist, 0, 'guard rechecked before persisting the memory');
+
+                resetCounts();
+                allowed = true;
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7105), { guard: async () => allowed }), true, 'allowed capture runs normally');
+                assert.deepStrictEqual([counts.capture, counts.analyze, counts.persist], [1, 1, 1]);
+
+                resetCounts();
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7106)), true, 'no-guard caller keeps existing behavior');
+                assert.deepStrictEqual([counts.capture, counts.analyze, counts.persist], [1, 1, 1]);
+
+                // In-flight shared capture rechecks a joining denied guard and does not spawn a second capture.
+                resetCounts();
+                allowed = true;
+                const entered = defer();
+                const release = defer();
+                captureImpl = async () => { entered.resolve(); await release.promise; return IMAGE; };
+                const p1 = job.captureMemoryNow(mkStream(7107), { guard: async () => allowed });
+                await entered.promise;
+                const deniedJoin = await job.captureMemoryNow(mkStream(7107), { guard: () => false });
+                assert.strictEqual(deniedJoin, false, 'in-flight shared capture rechecks a joining guard');
+                assert.strictEqual(counts.capture, 1, 'denied join does not start another capture');
+                release.resolve();
+                assert.strictEqual(await p1, true, 'original allowed in-flight capture completes');
+                assert.deepStrictEqual([counts.capture, counts.analyze, counts.persist], [1, 1, 1]);
+
+                // A guard revoked while the shared capture awaits ffmpeg prevents analysis.
+                resetCounts();
+                allowed = true;
+                const entered2 = defer();
+                const release2 = defer();
+                captureImpl = async () => { entered2.resolve(); await release2.promise; return IMAGE; };
+                const p2 = job.captureMemoryNow(mkStream(7108), { guard: async () => allowed });
+                await entered2.promise;
+                allowed = false;
+                release2.resolve();
+                assert.strictEqual(await p2, false, 'shared capture rechecks its guard before analysis');
+                assert.strictEqual(counts.capture, 1);
+                assert.strictEqual(counts.analyze, 0);
+                assert.strictEqual(counts.persist, 0);
+
+                // context.wantFreshFrame forwards the guard into captureMemoryNow and propagates denial.
+                resetCounts();
+                allowed = false;
+                assert.strictEqual(await context.wantFreshFrame(mkStream(7109), { maxAgeSec: 1, guard: async () => allowed }), false, 'wantFreshFrame denies before capture');
+                assert.strictEqual(counts.capture, 0);
+                assert.strictEqual(counts.enabled, 0, 'denied wantFreshFrame never enters the memory pipeline');
+                allowed = true;
+                assert.strictEqual(await context.wantFreshFrame(mkStream(7109), { maxAgeSec: 1, guard: async () => allowed }), true, 'allowed wantFreshFrame runs the guarded pipeline');
+                assert.deepStrictEqual([counts.capture, counts.analyze, counts.persist], [1, 1, 1]);
+            } finally {
+                for (const fn of restores.reverse()) fn();
+                if (oldMomentsPath === undefined) delete process.env.AI_MOMENTS_PATH;
+                else process.env.AI_MOMENTS_PATH = oldMomentsPath;
+            }
+        }
+    }
+    console.log('✓ capture/analysis rechecks consent, public broadcast, pause/kill and budget at the handoff; periodic refresh handles non-Promise results');
+
+    // ── 15. Broadcast/session scoping for chat and open threads, including UTC timestamps (finding 2) ──
+    {
+        const context = require('../server/ai/context');
+        const chatReads = require('../server/chat/chat-reads');
+        const insightClient = require('../server/chat/insight-client');
+        const db = require('../server/db/database');
+        const stream = { id: 101, user_id: USER_ID, broadcast_id: 100, started_at: '2026-12-20 10:00:00' };
+        const startMs = Date.UTC(2026, 11, 20, 10, 0, 0);
+        // Timestamp parsing/boundary: SQL/ISO (naive = UTC)/offset/numeric epoch ms & seconds.
+        assert.strictEqual(context.parseTs('2026-12-20 10:00:00'), startMs);
+        assert.strictEqual(context.parseTs('2026-12-20T10:00:00'), startMs);
+        assert.strictEqual(context.parseTs('2026-12-20T10:00:00Z'), startMs);
+        assert.strictEqual(context.parseTs('2026-12-20T05:00:00-05:00'), startMs);
+        assert.strictEqual(context.parseTs(startMs), startMs);
+        assert.strictEqual(context.parseTs(Math.floor(startMs / 1000)), startMs);
+        assert.strictEqual(context.parseTs('not a date'), null);
+
+        const baseRow = { channel_user_id: USER_ID, username: 'u', message: 'm', source_platform: 'chat' };
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 1, stream_id: 101, timestamp: '2026-12-20 10:00:00' }, stream), true, 'current SQL boundary included');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 2, stream_id: 100, timestamp: '2026-12-20T10:00:00Z' }, stream), true, 'current broadcast lineage ISO boundary included');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 3, stream_id: 101, timestamp: startMs }, stream), true, 'numeric epoch boundary included');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 4, stream_id: 101, timestamp: startMs - 1 }, stream), false, 'one ms before start excluded');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 5, stream_id: 101, timestamp: '2026-12-20T10:00:00' }, stream), true, 'naive ISO timestamp treated as UTC');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 6, stream_id: 101, timestamp: '2026-12-20T09:59:59' }, stream), false, 'naive ISO pre-start excluded');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 7, stream_id: null, timestamp: '2026-12-20 10:00:01' }, stream), false, 'null stream_id excluded');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 8, stream_id: 90, timestamp: '2026-12-20 10:00:01' }, stream), false, 'old broadcast stream_id excluded');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 9, stream_id: 100, timestamp: '2026-12-20 09:59:59' }, stream), false, 'old broadcast part pre-start row excluded');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 10, channel_user_id: 999, stream_id: 101, timestamp: '2026-12-20 10:00:01' }, stream), false, 'unrelated channel excluded');
+        assert.strictEqual(context.chatRowInStream({ ...baseRow, id: 11, stream_id: 101 }, stream), false, 'missing timestamp fails closed');
+
+        // chatDelta filters current rows before sinceId/maxId; stale high-id rows never appear or move the cursor.
+        const rows = [
+            { ...baseRow, id: 200, stream_id: 101, message: 'CURRENT_AFTER_CURSOR', timestamp: '2026-12-20T10:00:05Z' },
+            { ...baseRow, id: 300, stream_id: 90, message: 'STALE_OLD_BROADCAST', timestamp: '2026-12-20 10:00:06' },
+            { ...baseRow, id: 301, stream_id: 101, message: 'STALE_PRE_START', timestamp: '2026-12-20 09:59:59' },
+            { ...baseRow, id: 302, stream_id: null, message: 'STALE_NULL_STREAM', timestamp: '2026-12-20 10:00:06' },
+        ];
+        const origPeek = chatReads.channelMessagesPeek;
+        const origMood = insightClient.peekGlobal;
+        const origMem = db.getLatestStreamMemory;
+        const origThreads = db.getOpenAiViewerThreads;
+        try {
+            chatReads.channelMessagesPeek = () => rows;
+            insightClient.peekGlobal = () => null;
+            db.getLatestStreamMemory = async () => null;
+            const delta = await context.chatDelta(USER_ID, 199, { stream });
+            assert.deepStrictEqual(delta.lines.map((l) => l.id), [200], 'only current post-start row reaches delta');
+            assert.ok(delta.text.includes('CURRENT_AFTER_CURSOR'));
+            for (const canary of ['STALE_OLD_BROADCAST', 'STALE_PRE_START', 'STALE_NULL_STREAM']) assert.ok(!delta.text.includes(canary));
+            assert.strictEqual(delta.maxId, 200, 'maxId ignores stale higher-id cached rows');
+
+            // Open threads: only current channel/broadcast/session rows at/after start reach the prompt.
+            const threadRows = [
+                { id: 1, channel_user_id: USER_ID, stream_id: 101, kind: 'bot_viewer', participants_json: '["bot1","viewer"]', topic: 'CURRENT_THREAD_TOPIC', turns: 2, created_at: '2026-12-20 10:00:01', updated_at: '2026-12-20 10:00:05' },
+                { id: 2, channel_user_id: USER_ID, stream_id: 90, kind: 'bot_viewer', participants_json: '["bot1","old"]', topic: 'OLD_BROADCAST_THREAD', turns: 1, created_at: '2026-12-20 10:00:02', updated_at: '2026-12-20 10:00:06' },
+                { id: 3, channel_user_id: USER_ID, stream_id: 100, kind: 'bot_viewer', participants_json: '["bot1","part"]', topic: 'OLD_PART_THREAD', turns: 1, created_at: '2026-12-20 09:59:00', updated_at: '2026-12-20 09:59:30' },
+                { id: 4, channel_user_id: USER_ID, stream_id: 101, kind: 'bot_viewer', participants_json: '["bot1","early"]', topic: 'PRE_START_THREAD', turns: 1, created_at: '2026-12-20 09:58:00', updated_at: '2026-12-20 10:00:10' },
+                { id: 5, channel_user_id: 999, stream_id: 101, kind: 'bot_viewer', participants_json: '["bot1","x"]', topic: 'UNRELATED_CHANNEL_THREAD', turns: 1, created_at: '2026-12-20 10:00:02', updated_at: '2026-12-20 10:00:06' },
+                { id: 6, channel_user_id: USER_ID, stream_id: null, kind: 'bot_viewer', participants_json: '["bot1","x"]', topic: 'NULL_STREAM_THREAD', turns: 1, created_at: '2026-12-20 10:00:02', updated_at: '2026-12-20 10:00:06' },
+                { id: 7, channel_user_id: USER_ID, stream_id: 101, kind: 'bot_viewer', participants_json: '["bot1","edge"]', topic: 'UTC_BOUNDARY_THREAD', turns: 1, created_at: '2026-12-20T10:00:00Z', updated_at: '2026-12-20T10:00:00Z' },
+                { id: 8, channel_user_id: USER_ID, stream_id: 101, kind: 'bot_viewer', participants_json: '["bot1","pre"]', topic: 'BEFORE_START_THREAD', turns: 1, created_at: Date.UTC(2026, 11, 20, 9, 59, 59), updated_at: Date.UTC(2026, 11, 20, 9, 59, 59) },
+                { id: 9, channel_user_id: USER_ID, stream_id: 100, kind: 'bot_viewer', participants_json: '["bot1","lineage"]', topic: 'LINEAGE_BOUNDARY_THREAD', turns: 1, created_at: '2026-12-20 10:00:00', updated_at: '2026-12-20 10:00:01' },
+            ];
+            let threadScope = null;
+            db.getOpenAiViewerThreads = async (channelUserId, limit, scope) => { threadScope = scope; return threadRows; };
+            const tail = await context.volatileTail({
+                userId: USER_ID, stream,
+                settings: { hear_enabled: false, hear_window_sec: 90, max_open_threads: 5, bot_to_bot_ratio: 0.3 },
+                sinceChatId: 0, botNames: new Set(), intents: [], mode: 'normal', linesAllowed: 3,
+            });
+            assert.ok(tail.text.includes('CURRENT_THREAD_TOPIC'), 'current open thread reaches prompt');
+            assert.ok(tail.text.includes('UTC_BOUNDARY_THREAD'), 'UTC boundary open thread included');
+            assert.ok(tail.text.includes('LINEAGE_BOUNDARY_THREAD'), 'current-broadcast lineage boundary thread included');
+            for (const canary of ['OLD_BROADCAST_THREAD', 'OLD_PART_THREAD', 'PRE_START_THREAD', 'UNRELATED_CHANNEL_THREAD', 'NULL_STREAM_THREAD', 'BEFORE_START_THREAD']) {
+                assert.ok(!tail.text.includes(canary), `stale/unrelated open thread excluded: ${canary}`);
+            }
+            assert.deepStrictEqual(tail.threads.map((t) => t.id), [1, 7, 9], 'only current-session threads returned');
+            assert.strictEqual(threadScope && String(threadScope.streamId), '101', 'thread helper receives current stream scope');
+            assert.strictEqual(threadScope && String(threadScope.broadcastId), '100', 'thread helper receives broadcast scope');
+            assert.strictEqual(threadScope && threadScope.startedAt, '2026-12-20 10:00:00', 'thread helper receives start scope');
+        } finally {
+            chatReads.channelMessagesPeek = origPeek;
+            insightClient.peekGlobal = origMood;
+            db.getLatestStreamMemory = origMem;
+            db.getOpenAiViewerThreads = origThreads;
+        }
+    }
+    console.log('✓ chat and open threads are scoped to the current broadcast/session and post-start UTC boundary');
+
+    // ── 16. Final budget reaches the prompt and director; normal→economy uses 2 lines (finding 3) ──
+    {
+        const budgetTailFactory = async (args) => ({
+            text: `volatile Plan budget: mode ${args.mode}; up to ${args.linesAllowed} line(s) this pass`,
+            hash: `h:${args.mode}:${args.linesAllowed}:${args.intents.map((i) => i.text).join('|')}`,
+            chatMaxId: 1,
+            delta: { newChat: true, speechLines: 0, memoryId: null, latestSound: null },
+            threads: [], sources: {},
+        });
+        const tailCallsBefore = (fx) => fx.state.tailCalls.length;
+        {
+            const fx = createTickFixture({ streamId: 9510, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                fx.state.budget = { active: true, mode: 'normal', reason: null };
+                fx.state.tailFactory = budgetTailFactory;
+                let flip = true;
+                fx.state.stableHook = async () => {
+                    if (!flip) return;
+                    flip = false;
+                    fx.state.budget = { active: true, mode: 'economy', reason: null };
+                };
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                const lastTail = fx.state.tailCalls[fx.state.tailCalls.length - 1];
+                assert.strictEqual(lastTail.mode, 'economy', 'normal→economy during context builds prompt in economy mode');
+                assert.strictEqual(lastTail.linesAllowed, 2, 'economy line allowance in volatileTail');
+                assert.strictEqual(lastTail.budget && lastTail.budget.mode, 'economy', 'final budget object passed to volatileTail');
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('mode economy'), 'prompt text carries economy mode');
+                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 2 line(s)'), 'prompt text carries 2-line allowance');
+                assert.strictEqual(fx.state.planCalls[0].maxLines, 2, 'director maxLines uses economy allowance (not 3)');
+            } finally { fx.restore(); }
+        }
+        {
+            const fx = createTickFixture({ streamId: 9511, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                fx.state.budget = { active: true, mode: 'normal', reason: null };
+                fx.state.tailFactory = budgetTailFactory;
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                const lastTail = fx.state.tailCalls[fx.state.tailCalls.length - 1];
+                assert.strictEqual(lastTail.mode, 'normal');
+                assert.strictEqual(lastTail.linesAllowed, 3);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('mode normal'));
+                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 3 line(s)'));
+                assert.strictEqual(fx.state.planCalls[0].maxLines, 3, 'normal keeps lines_per_tick');
+            } finally { fx.restore(); }
+        }
+        {
+            // Mode flips during volatileTail itself: the prompt is rebuilt with final mode/allowance.
+            const fx = createTickFixture({ streamId: 9512, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                fx.state.budget = { active: true, mode: 'normal', reason: null };
+                fx.state.tailFactory = budgetTailFactory;
+                let flipped = false;
+                fx.state.tailHook = async () => {
+                    if (flipped) return;
+                    flipped = true;
+                    fx.state.budget = { active: true, mode: 'economy', reason: null };
+                };
+                w.lastVolatileHash = 'old';
+                const before = tailCallsBefore(fx);
+                await fx.engine._tick(w);
+                const tails = fx.state.tailCalls.slice(before);
+                assert.ok(tails.length >= 1);
+                const lastTail = tails[tails.length - 1];
+                assert.strictEqual(lastTail.mode, 'economy', 'mode change during volatileTail rebuilds prompt in economy');
+                assert.strictEqual(lastTail.linesAllowed, 2);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('mode economy'));
+                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 2 line(s)'));
+                assert.strictEqual(fx.state.planCalls[0].maxLines, 2);
+            } finally { fx.restore(); }
+        }
+        {
+            // Mode flips while the provider resolves: prompt/maxLines are reconciled before director.plan.
+            const fx = createTickFixture({ streamId: 9513, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                fx.state.budget = { active: true, mode: 'normal', reason: null };
+                fx.state.tailFactory = budgetTailFactory;
+                fx.state.providerHook = async () => { fx.state.budget = { active: true, mode: 'economy', reason: null }; return null; };
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('mode economy'));
+                assert.ok(fx.state.planCalls[0].volatileText.includes('up to 2 line(s)'));
+                assert.strictEqual(fx.state.planCalls[0].maxLines, 2, 'provider-wait normal→economy uses 2 lines');
+            } finally { fx.restore(); }
+        }
+        {
+            // Budget blocked before prompt assembly or at dispatch aborts with no director call.
+            for (const when of ['stable', 'provider']) {
+                const fx = createTickFixture({
+                    streamId: when === 'stable' ? 9514 : 9515,
+                    workerSettings: { lines_per_tick: 3, vision_policy: 'off' },
+                });
+                try {
+                    const w = fx.addWorker();
+                    fx.state.budget = { active: true, mode: 'normal', reason: null };
+                    fx.state.tailFactory = budgetTailFactory;
+                    assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 20_000)), true);
+                    const block = async () => { fx.state.budget = { active: false, mode: 'silent', reason: 'over_daily_cap' }; };
+                    if (when === 'stable') fx.state.stableHook = block;
+                    else fx.state.providerHook = async () => { await block(); return null; };
+                    await fx.engine._tick(w);
+                    assert.strictEqual(fx.state.planCalls.length, 0, `${when}: budget block aborts before director`);
+                    assert.strictEqual(fx.state.posts.length, 0);
+                    assert.strictEqual(w.intents.length, 0, `${when}: ambient highlight dropped on budget abort`);
+                } finally { fx.restore(); }
+            }
+        }
+        // Real context prompt includes the final budget mode and line allowance.
+        {
+            const context = require('../server/ai/context');
+            const chatReads = require('../server/chat/chat-reads');
+            const insightClient = require('../server/chat/insight-client');
+            const db = require('../server/db/database');
+            const origPeek = chatReads.channelMessagesPeek;
+            const origMood = insightClient.peekGlobal;
+            const origMem = db.getLatestStreamMemory;
+            const origThreads = db.getOpenAiViewerThreads;
+            try {
+                chatReads.channelMessagesPeek = () => [];
+                insightClient.peekGlobal = () => null;
+                db.getLatestStreamMemory = async () => null;
+                db.getOpenAiViewerThreads = async () => [];
+                const stream = { id: 101, user_id: USER_ID, broadcast_id: 100, started_at: '2026-12-20 10:00:00' };
+                const tail = await context.volatileTail({
+                    userId: USER_ID, stream,
+                    settings: { hear_enabled: false, hear_window_sec: 90, max_open_threads: 0, bot_to_bot_ratio: 0.3 },
+                    sinceChatId: 0, botNames: new Set(), intents: [], mode: 'economy', linesAllowed: 2,
+                    budget: { mode: 'economy', active: true, reason: null },
+                });
+                assert.ok(tail.text.includes('Plan budget: mode economy; up to 2 line(s) this pass'), 'real prompt carries final budget mode and line allowance');
+            } finally {
+                chatReads.channelMessagesPeek = origPeek;
+                insightClient.peekGlobal = origMood;
+                db.getLatestStreamMemory = origMem;
+                db.getOpenAiViewerThreads = origThreads;
+            }
+        }
+    }
+    console.log('✓ final budget mode/line allowance reaches the prompt and director; normal→economy uses 2 lines');
+
+    // ── 17. Full intent queue preserves or refuses a highlight without falsely deduping it (finding 4) ──
+    {
+        // Full queue of soft intents: preserve the highlight by evicting the oldest soft intent.
+        {
+            const fx = createTickFixture({ streamId: 9520, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                for (let i = 0; i < 6; i++) {
+                    assert.strictEqual(fx.engine._pushIntent(w, { kind: 'viewer', text: `SOFT_${i}`, bots: [], at: NOW - 100_000 + i, soft: true }), true);
+                }
+                const at = NOW - 20_000;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, at)), true, 'highlight admitted on full soft queue');
+                assert.strictEqual(w.intents.length, 6, 'queue cap preserved');
+                const texts = w.intents.map((i) => i.text);
+                assert.ok(texts.some((t) => /highlight-worthy moment was detected/.test(t)), 'new highlight preserved');
+                assert.strictEqual(texts.filter((t) => t.startsWith('SOFT_')).length, 5, 'one lower-priority soft intent displaced');
+                assert.ok(!texts.includes('SOFT_0'), 'oldest soft intent evicted');
+                assert.strictEqual(w.lastHighlightAt, at, 'admitted highlight records lastHighlightAt');
+                assert.ok(fx.state.schedules.some((s) => s.streamId === w.streamId && s.delayMs >= 250 && s.delayMs <= 1500), 'admitted highlight schedules early tick');
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.ok(fx.state.planCalls[0].volatileText.includes('highlight-worthy moment was detected'), 'admitted highlight reaches next prompt');
+            } finally { fx.restore(); }
+        }
+
+        // Full queue of critical hard intents: refuse without modifying queue or lastHighlightAt, then retry.
+        {
+            const fx = createTickFixture({ streamId: 9521, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                for (let i = 0; i < 6; i++) {
+                    const kind = i % 2 ? 'mention' : 'streamer';
+                    assert.strictEqual(fx.engine._pushIntent(w, { kind, text: `CRITICAL_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i }), true);
+                }
+                const before = w.intents.map((i) => i.text);
+                const at = NOW - 20_000;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, at)), false, 'highlight refused when every slot is critical');
+                assert.deepStrictEqual(w.intents.map((i) => i.text), before, 'refused highlight leaves queue unmodified');
+                assert.strictEqual(w.intents.length, 6);
+                assert.strictEqual(w.lastHighlightAt, null, 'refused highlight does not mark timestamp deduped');
+                assert.strictEqual(fx.state.schedules.length, 0, 'refused highlight schedules nothing');
+                // Free space, then the same timestamp retries successfully.
+                w.intents = w.intents.slice(0, 5);
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, at)), true, 'same timestamp admitted after space frees');
+                assert.strictEqual(w.lastHighlightAt, at, 'retrieved highlight records lastHighlightAt');
+                assert.ok(w.intents.some((i) => i.kind === 'highlight'));
+                assert.strictEqual(fx.state.schedules.length, 1);
+            } finally { fx.restore(); }
+        }
+
+        // Full queue with critical + soft: highlight evicts soft only; all critical intents survive.
+        {
+            const fx = createTickFixture({ streamId: 9522, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                for (let i = 0; i < 5; i++) {
+                    assert.strictEqual(fx.engine._pushIntent(w, { kind: 'streamer', text: `KEEP_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i }), true);
+                }
+                assert.strictEqual(fx.engine._pushIntent(w, { kind: 'viewer', text: 'EVICT_ME_SOFT', bots: [], at: NOW - 99_000, soft: true }), true);
+                const at = NOW - 20_000;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, at)), true);
+                const texts = w.intents.map((i) => i.text);
+                for (let i = 0; i < 5; i++) assert.ok(texts.some((t) => t === `KEEP_${i}`), `critical intent KEEP_${i} preserved`);
+                assert.ok(!texts.includes('EVICT_ME_SOFT'), 'soft intent evicted before critical');
+                assert.ok(texts.some((t) => /highlight-worthy/.test(t)));
+                assert.strictEqual(w.lastHighlightAt, at);
+            } finally { fx.restore(); }
+        }
+
+        // Full queue already holding an older highlight: older ambient is displaced, new highlight admitted.
+        {
+            const fx = createTickFixture({ streamId: 9523, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                for (let i = 0; i < 5; i++) {
+                    assert.strictEqual(fx.engine._pushIntent(w, { kind: 'mention', text: `MENTION_${i}`, bots: [], at: NOW - 100_000 + i }), true);
+                }
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 30_000, 0.7)), true);
+                assert.strictEqual(w.intents.length, 6);
+                const olderText = w.intents.find((i) => i.kind === 'highlight').text;
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 10_000, 0.9)), true);
+                const highlights = w.intents.filter((i) => i.kind === 'highlight');
+                assert.strictEqual(highlights.length, 1, 'one highlight slot kept');
+                assert.ok(/salience 0\.900/.test(highlights[0].text), 'new highlight replaces older ambient highlight');
+                assert.ok(!w.intents.some((i) => i.text === olderText));
+                assert.strictEqual(w.intents.filter((i) => i.kind === 'mention').length, 5, 'critical mentions preserved');
+                assert.strictEqual(w.lastHighlightAt, NOW - 10_000);
+            } finally { fx.restore(); }
+        }
+
+        // Rejected bridge delivery rolls source state back; same timestamp succeeds once space frees.
+        {
+            const fx = createTickFixture({ streamId: 9524, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                for (let i = 0; i < 6; i++) {
+                    assert.strictEqual(fx.engine._pushIntent(w, { kind: 'streamer', text: `BLOCK_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i }), true);
+                }
+                const stream = makeStream({ id: w.streamId, user_id: USER_ID, is_live: 1, ended_at: null, visibility: 'public', is_public: true });
+                const nowMs = NOW;
+                const wire = LiveHighlights.createLiveHighlightWire({
+                    now: () => nowMs,
+                    getConfig: async () => ({ enabled: true, settings_json: '{}' }),
+                    isDerivationEnabled: async () => true,
+                    isKilled: async () => false,
+                    budgetStatus: async () => ({ active: true, mode: 'normal', reason: null }),
+                    hasWorker: async () => true,
+                    deliver: async (sid, moment) => await fx.engine.onHighlightMoment(sid, moment),
+                });
+                const at = nowMs - 20_000;
+                assert.strictEqual(await wire.notify(stream, makeRated(), at), null, 'refused engine delivery returns null');
+                assert.strictEqual(wire.source.snapshot(w.streamId), null, 'refused delivery does not advance source dedupe');
+                assert.strictEqual(w.intents.length, 6);
+                w.intents = w.intents.slice(0, 5);
+                const admitted = await wire.notify(stream, makeRated(), at);
+                assert.ok(admitted, 'same timestamp retries through bridge after space frees');
+                assert.strictEqual(w.lastHighlightAt, at);
+            } finally { fx.restore(); }
+        }
+    }
+    console.log('✓ full intent queue preserves or refuses a highlight without falsely acknowledging/deduping it');
 
     console.log('ai-viewers-highlight-live: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });
