@@ -114,6 +114,17 @@ async function apply(event, data) {
                 const sid = data.stream_id || data.streamId;
                 if (sid) {
                     await db.linkTimelineToVod(sid, vodId);
+                    // The ready event carries the recording's canonical audience: seed the Rundown mirror so a
+                    // recording created private (channel/slot default) is never mistaken for a public one.
+                    const audience = data.audience || data.visibility
+                        || (data.is_public === false || Number(data.is_public) === 0 ? 'private'
+                            : (data.is_public === true || Number(data.is_public) === 1 ? 'public' : null));
+                    if (audience) {
+                        try {
+                            await require('../rundown/visibility').noteVodVisibility(sid, audience,
+                                data.members || data.share_members || null);
+                        } catch { /* best effort */ }
+                    }
                     // An agent stream's card names its VOD once Media has it (the design's vod_id).
                     const slot = await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [sid]);
                     if (slot && slot.managed_stream_id) {

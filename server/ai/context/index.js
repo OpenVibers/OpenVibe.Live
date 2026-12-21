@@ -73,7 +73,7 @@ function sessionBlock(stream) {
     if (stream.ai_overview) parts.push(`What this session has been about so far: ${clip(stream.ai_overview, 500)}`);
     return parts.join('\n');
 }
-function rosterBlock(bots, settings) {
+function rosterBlock(bots, settings, allowedMemories = null) {
     const muted = new Set(((settings.runtime || {}).muted || []).map(x => String(x).toLowerCase()));
     return bots.map(b => {
         let persona = {}, brain = {};
@@ -82,12 +82,44 @@ function rosterBlock(bots, settings) {
         const blurb = (persona.character && persona.character.blurb) || 'a regular viewer';
         const style = (persona.style && persona.style.rules) || 'casual, short';
         const identity = persona.identity || brain.identity || '';
-        const memory = brain.memory || '';
+        const memory = !allowedMemories || allowedMemories.has(b) ? (brain.memory || '') : '';
         const flags = [];
         if (muted.has(String(b.username).toLowerCase())) flags.push('MUTED — never speaks');
         if (persona.tts === false) flags.push('no tts');
         return `- ${b.username}: ${clip(blurb, 160)}. Style: ${clip(style, 100)}.${identity ? ` About them: ${clip(identity, 240)}.` : ''}${memory ? ` Remembers: ${clip(memory, 300)}` : ''}${flags.length ? ` [${flags.join(', ')}]` : ''}`;
     }).join('\n');
+}
+
+/**
+ * Stored memories that cite past-stream sources (brain_json.past_stream_ids, settings_json.past_stream_ids) must
+ * stop contributing as soon as a source is withdrawn (deleted write-up, hidden/out episode, private audience,
+ * opt-out). One small local query per stable prefix with provenance; the fold re-verifies fresh with Media.
+ */
+async function trustedMemories(userId, bots, settings) {
+    const ps = require('../viewers/past-streams');
+    const botIds = new Map();
+    const wanted = new Set();
+    for (const b of bots || []) {
+        let brain = {}; try { brain = JSON.parse(b.brain_json || '{}'); } catch { /* */ }
+        const ids = ps.sourceIds(brain.past_stream_ids);
+        botIds.set(b, ids);
+        for (const id of ids) wanted.add(id);
+    }
+    let channelIds = [];
+    if (settings && settings.channel_memory) {
+        try {
+            const cfg = await db.getChannelAiConfig(userId);
+            const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
+            channelIds = ps.sourceIds(raw.past_stream_ids);
+            for (const id of channelIds) wanted.add(id);
+        } catch { channelIds = []; }
+    }
+    if (!wanted.size) return { allowedBots: null, channelAllowed: true };
+    let eligible = new Set();
+    try { eligible = await ps.eligibleSources(userId, [...wanted], { localOnly: true }); } catch { eligible = new Set(); }
+    const allowedBots = new Set();
+    for (const [b, ids] of botIds) if (!ids.length || ids.every((id) => eligible.has(id))) allowedBots.add(b);
+    return { allowedBots, channelAllowed: !channelIds.length || channelIds.every((id) => eligible.has(id)) };
 }
 function rulesBlock(settings) {
     const parts = [];
@@ -114,11 +146,13 @@ async function runningBitsBlock(userId) {
  * Cached on `cacheHolder.stable` until its inputs' hash changes or maxAgeMs elapses.
  */
 async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null, maxAgeMs = 10 * 60 * 1000 }) {
+    const memories = await trustedMemories(userId, bots, settings);
+    const safeSettings = memories.channelAllowed ? settings : { ...settings, channel_memory: '' };
     const text = [
         await streamerBlock(userId),
         sessionBlock(stream),
-        `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings)}`,
-        rulesBlock(settings),
+        `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings, memories.allowedBots)}`,
+        rulesBlock(safeSettings),
         await runningBitsBlock(userId),
     ].filter(Boolean).join('\n\n');
     const h = hash(text);
