@@ -976,7 +976,7 @@ function _rdTodayCard(today) {
             const li = _rdDayEl('li');
             const link = _rdDayLink(h.url, '', h.line, false);   // a deep link: the browser lands on the take's anchor
             li.append(link);
-            const who = [h.username, h.topic].filter(Boolean).join(' \u00b7 ');
+            const who = [h.display_name || h.username, h.topic].filter(Boolean).join(' \u00b7 ');
             if (who) li.append(_rdDayEl('span', 'rd-meta', ` \u2014 ${who}`));
             list.append(li);
         });

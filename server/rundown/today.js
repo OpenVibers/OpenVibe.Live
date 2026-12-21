@@ -66,7 +66,7 @@ function cardInput(date, items) {
     return {
         date,
         takes: items.map((t) => ({
-            take_id: Number(t.id), streamer: t.channel && t.channel.username ? t.channel.username : 'someone',
+            take_id: Number(t.id), streamer: nameOf(t) || 'someone',
             when: t.time || null, topic: t.topic && t.topic.title ? t.topic.title : null,
             what: t.what || null, take: t.take || null,
         })),
@@ -113,6 +113,7 @@ function enrich(out, items, total) {
             line: h.line,
             stream_id: Number(t.stream_id),
             username: t.channel && t.channel.username ? t.channel.username : null,
+            display_name: nameOf(t),
             topic: t.topic && t.topic.title ? t.topic.title : null,
             url: takeUrl(t.stream_id, h.take_id),
         });
@@ -138,14 +139,18 @@ async function aiOn() {
     try { const llm = require('../ai/llm'); return await llm.isEnabled() && await llm.bulkWithinBudget(); } catch { return false; }
 }
 
+/** The name a streamer set for themselves (12-20, the owner: "doesn't always use my set display name … throughout"): the AI
+ *  card and its fallback wrote "alex talked about …" from the username. */
+function nameOf(t) { return (t && t.channel && (t.channel.display_name || t.channel.username)) || null; }
+
 /** A card from today's takes themselves, used only when the AI answers nothing usable: honest, if plainer. */
 function fallbackCard(date, items, total, now, latest) {
     const sample = sampleTakes(items, 3);
-    const who = [...new Set(items.map((t) => t.channel && t.channel.username).filter(Boolean))].slice(0, 4);
+    const who = [...new Set(items.map((t) => nameOf(t)).filter(Boolean))].slice(0, 4);
     const topics = [...new Set(items.map((t) => t.topic && t.topic.title).filter(Boolean))].slice(0, 3);
     const headline = clamp(topics.length ? topics.slice(0, 2).join(' and ') : `${who.join(', ') || 'Today'} on the Rundown`, 100);
     const sentences = sample.map((t) => {
-        const name = (t.channel && t.channel.username) || 'A streamer';
+        const name = nameOf(t) || 'A streamer';
         const about = t.topic && t.topic.title ? ` talked about ${t.topic.title}` : ' was on';
         const said = t.take || t.what;
         return said ? `${name}${about}: ${said}` : `${name}${about}.`;
@@ -154,7 +159,7 @@ function fallbackCard(date, items, total, now, latest) {
     if (!headline || !summary || explicit.isExplicit(headline, summary, ...sample.map((t) => t.take || t.what || ''))) return null;
     const highlights = sample.map((t) => ({
         take_id: Number(t.id), line: clamp(t.take || t.what, 240), stream_id: Number(t.stream_id),
-        username: (t.channel && t.channel.username) || null, topic: (t.topic && t.topic.title) || null,
+        username: (t.channel && t.channel.username) || null, display_name: nameOf(t), topic: (t.topic && t.topic.title) || null,
         url: takeUrl(t.stream_id, t.id),
     })).filter((h) => h.line);
     return { status: 'ready', version: CARD_VERSION, written_by: 'live', date, headline, summary, highlights, generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length };

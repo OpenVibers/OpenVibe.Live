@@ -155,10 +155,14 @@ async function heroMedia() {
 async function heroMoments() {
     try {
         const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        return (hm.moments || [])
+        const list = (hm.moments || [])
             .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
-            .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''))
-            .map(m => ({ title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username }));
+            .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
+        // 12-20: the picks are stored with a username only, so the first cards of AI Moments said "alex" and the feed's
+        // cards after them "Alex": every card carries the name the person set
+        const names = await db.getDisplayNames(list.map((m) => m.username));
+        return list.map(m => ({ title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username,
+            display_name: names.get(String(m.username || '').toLowerCase()) || m.username || null }));
     } catch { return []; }
 }
 

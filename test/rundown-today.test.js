@@ -93,7 +93,7 @@ const today = require('../server/rundown/today');
     assert.strictEqual(card.take_count, 3);
     assert.strictEqual(card.highlights.length, 1, 'only a real take becomes a highlight');
     assert.deepStrictEqual(card.highlights[0], {
-        take_id: ids[1], line: 'The fridge take that started it all.', stream_id: streamId, username: 'goosely', topic: null, url: `/rundown/e/${streamId}#rd-take-${ids[1]}`,
+        take_id: ids[1], line: 'The fridge take that started it all.', stream_id: streamId, username: 'goosely', display_name: 'goosely', topic: null, url: `/rundown/e/${streamId}#rd-take-${ids[1]}`,
     });
     assert.deepStrictEqual(await today.get(date), card, 'the card is stored and read back');
     assert.strictEqual(await today.get('2026-11-10'), null, 'another day has no card');

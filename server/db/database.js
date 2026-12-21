@@ -180,6 +180,20 @@ async function getUserByUsername(username) {
     return await get('SELECT * FROM users WHERE lower(username) = lower(?)', [username]);
 }
 
+/**
+ * The name each of these people set for themselves, in one read: Map(lowercase username -> display name, else the
+ * username as stored). 12-20 (the owner, home AI Moments showing "alex" on one card and "Alex" on the next: "doesn't always
+ * use my set display name … throughout"): anything that has only a username asks here before it shows a person.
+ */
+async function getDisplayNames(usernames) {
+    const names = [...new Set((usernames || []).map((u) => String(u || '').trim().toLowerCase()).filter(Boolean))].slice(0, 500);
+    const out = new Map();
+    if (!names.length) return out;
+    const rows = await all(`SELECT username, display_name FROM users WHERE lower(username) IN (${names.map(() => '?').join(',')})`, names).catch(() => []);
+    for (const r of rows) out.set(String(r.username).toLowerCase(), String(r.display_name || '').trim() || r.username);
+    return out;
+}
+
 async function getUserByStreamKey(key) {
     return await get('SELECT * FROM users WHERE stream_key = ?', [key]);
 }
@@ -4501,6 +4515,7 @@ async function addToDonationGoal(id, amount) {
 
 module.exports = {
     aiTextFromJson: _aiTextFromJson,
+    getDisplayNames,
     // Startup repair that initDb() defers by a few seconds; exported so tests can run it directly.
     adoptOrphanedTimelineRows,
     publicStream,

@@ -4224,7 +4224,7 @@ function setChatReply(replyData) {
         // actual composer"); clearing it there clears the reply here.
         const ovc = area.querySelector('form.ovc-v2')?.__ovc;
         if (ovc && typeof ovc.reply === 'function') {
-            ovc.reply({ name: replyData.username, text: _spoilFree(replyData.message || ''), data: replyData, onClear: () => { if (_chatReplyTo === replyData) _chatReplyTo = null; } });
+            ovc.reply({ name: chatPersonLabel(replyData), text: _spoilFree(replyData.message || ''), data: replyData, onClear: () => { if (_chatReplyTo === replyData) _chatReplyTo = null; } });
             return;
         }
         let bar = area.querySelector('.chat-reply-bar:not(.chat-edit-bar)');
@@ -4239,7 +4239,7 @@ function setChatReply(replyData) {
                 area.prepend(bar);
             }
         }
-        bar.innerHTML = `<div class="chat-reply-bar-content"><i class="fa-solid fa-reply fa-flip-horizontal"></i> Replying to <strong>${esc(replyData.username)}</strong><span class="chat-reply-bar-snippet">${esc(_spoilFree(replyData.message))}</span></div><button class="chat-reply-bar-close" onclick="clearChatReply()" title="Cancel reply"><i class="fa-solid fa-xmark"></i></button>`;
+        bar.innerHTML = `<div class="chat-reply-bar-content"><i class="fa-solid fa-reply fa-flip-horizontal"></i> Replying to <strong>${esc(chatPersonLabel(replyData))}</strong><span class="chat-reply-bar-snippet">${esc(_spoilFree(replyData.message))}</span></div><button class="chat-reply-bar-close" onclick="clearChatReply()" title="Cancel reply"><i class="fa-solid fa-xmark"></i></button>`;
         bar.style.display = '';
     });
     // Focus the relevant input
@@ -4782,6 +4782,8 @@ function showChatContextMenu(event) {
     if (msgId) {
         menu.dataset.replyMsgId = msgId;
         menu.dataset.replyUsername = username;
+        // 12-20 (the owner: the set display name, throughout): the bar says who you answer as their name, not their handle
+        if (msgEl && msgEl._ovMsg) menu.dataset.replyName = chatPersonLabel(msgEl._ovMsg);
         menu.dataset.replyUserId = userId || '';
         // Extract plain text of the message (everything after the username colon)
         const msgText = msgEl?.textContent?.split(username + ':')?.slice(1)?.join(':')?.trim() || '';
@@ -4978,6 +4980,7 @@ function ctxReply() {
     setChatReply({
         id: parseInt(menu.dataset.replyMsgId),
         username: menu.dataset.replyUsername,
+        display_name: menu.dataset.replyName || undefined,
         user_id: menu.dataset.replyUserId ? parseInt(menu.dataset.replyUserId) : null,
         message: menu.dataset.replyMessage || '',
     });
