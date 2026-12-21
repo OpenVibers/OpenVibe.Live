@@ -109,17 +109,12 @@ const server = http.createServer((req, res) => {
 });
 const pixels = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC';
 const count = (n) => 'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length === ' + n;
-// Reaching the slice is a >= state: the glimpse appends a whole page, then
-// trims back to its slice, and auto-pages until the slice is full — an exact
-// === poll can miss the settled count entirely when the machine is loaded
-// (the :116 flake). Exact counts are still asserted once settled (checkCard).
-const countAtLeast = (n) => 'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length >= ' + n;
 const scroll = (page) => page.evaluate("document.getElementById('home-feed-glimpse').scrollIntoView({block:'start'})");
 async function wait(page, js) {
     try {
         return await h.eventually(async () => {
             assert.ok(await page.evaluate(js), js);
-        }, { timeout: 20000, every: 35 });
+        }, { timeout: 20000, every: 35 });   // 12-20: 5.5 s ran out on loaded CI runners; the counts stay exact
     } catch (error) {
         const state = await page.evaluate(`(() => {
             const box = document.getElementById('home-feed-glimpse-list');
@@ -129,8 +124,11 @@ async function wait(page, js) {
                 images: Array.from(box?.querySelectorAll('img') || [], img => [img.src, img.naturalWidth]),
                 titles: box?.textContent.trim().slice(0, 300) };
         })()`).catch(() => null);
-        error.message += ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')';
-        throw error;
+        // 12-20: the state went into error.message after the stack had been captured, and Node prints the stack, so the CI
+        // log of the :116 flake (#1646, #1652, #1661) never showed it: a new error carries it into the printed line
+        const shown = new Error(error.message + ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')');
+        shown.cause = error;
+        throw shown;
     }
 }
 async function imageFixture(page) {
@@ -200,7 +198,7 @@ async function checkCard(page, width) {
             assert.deepEqual(await page.evaluate('[window.__feedRequests.length, !!window.OpenVibeHome]'), [0, false], 'below the first screen plus 800px, no requests or bundle');
             await scroll(page);
             const n = width === 390 ? 3 : 6;
-            await wait(page, countAtLeast(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
+            await wait(page, count(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
             await checkCard(page, width);
             assert.deepEqual(page.state.urls.filter(url => url.startsWith(base + feedScript)), [base + feedScript + '?v=' + feedHash], 'one hashed Shared script load');
             console.log('home-feed-glimpse-chrome: ' + width + 'px canonical cards and layout');
@@ -216,11 +214,11 @@ async function checkCard(page, width) {
             await wait(page, '!document.querySelector(".ovfd-sheet-wrap")');
             await page.evaluate('enterHome();');
             await scroll(page);
-            await wait(page, countAtLeast(n));
+            await wait(page, count(n));
             assert.equal(await page.evaluate('window.__feedRequests.length'), before, 'same-width revisit reuses its one fresh Shared instance');
             if (width === 390) {
                 await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-                await wait(page, countAtLeast(6));
+                await wait(page, count(6));
                 assert.deepEqual(await page.evaluate('window.__feedRequests'), ['', '', 'p2']);
                 await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 900, deviceScaleFactor: 1, mobile: false });
                 await wait(page, count(3));
@@ -248,7 +246,7 @@ async function checkCard(page, width) {
         await wait(held, 'document.getElementById("home-feed-glimpse").hidden');
         await held.evaluate('leaveHome(); endHold(); enterHome();');
         await scroll(held);
-        await wait(held, countAtLeast(3));
+        await wait(held, count(3));
         assert.equal(await held.evaluate('document.getElementById("home-feed-glimpse-list").textContent.includes("Detached stale result")'), false);
         assert.deepEqual(await held.evaluate('window.__feedRequests'), ['', ''], 'retry after a real failure, not for ordinary revisits');
         await held.close();
