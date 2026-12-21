@@ -97,6 +97,36 @@ const server = http.createServer((req, res) => {
                 return { hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2).id, bg: cs.backgroundColor, border: cs.borderTopWidth };
             })()`);
             assert.deepEqual(nested, { hit: 'buy', bg: 'rgb(17, 34, 51)', border: '0px' }, `${w}: a layer opened over the dialog is on top of it and keeps its look`);
+            // cold: the wallet's stylesheet arrives after the wallet itself (the first Buy Vibes), once as a <style> and once
+            // as a <link> that fires load; it still ends up above the dialog. A layer that was on screen before stays below.
+            const cold = await p.evaluate(`(async () => {
+                const hit = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2).id; };
+                const w1 = document.createElement('div'); w1.className = 'cold-wallet';
+                w1.innerHTML = '<button id="buy-cold" style="width:100%;height:60px">Buy Vibes</button>';
+                document.body.appendChild(w1);
+                await new Promise((r) => setTimeout(r, 120));
+                const st = document.createElement('style');
+                st.textContent = '.cold-wallet{position:fixed;left:30px;right:30px;top:120px;height:120px;z-index:3100;background:#234}';
+                document.head.appendChild(st);
+                await new Promise((r) => setTimeout(r, 400));
+                const a = hit('buy-cold');
+                w1.remove();
+                const w2 = document.createElement('div'); w2.className = 'link-wallet';
+                w2.innerHTML = '<button id="buy-link" style="width:100%;height:60px">Buy Vibes</button>';
+                document.body.appendChild(w2);
+                const ln = document.createElement('link'); ln.rel = 'stylesheet';
+                ln.href = 'data:text/css,' + encodeURIComponent('.link-wallet{position:fixed;left:30px;right:30px;top:140px;height:100px;z-index:3100;background:#345}');
+                await new Promise((r) => { ln.onload = r; ln.onerror = r; document.head.appendChild(ln); });
+                await new Promise((r) => setTimeout(r, 30));
+                const b = hit('buy-link');
+                w2.remove();
+                await new Promise((r) => setTimeout(r, 30));
+                // back to the dialog after the wallet closes: its own button answers again, and the old cover stays below
+                const back = hit('redeem');
+                const cover = document.getElementById('cover');
+                return { a, b, back, coverLifted: cover.hasAttribute('popover') };
+            })()`);
+            assert.deepEqual(cold, { a: 'buy-cold', b: 'buy-link', back: 'redeem', coverLifted: false }, `${w}: a wallet whose CSS arrives late still opens above the dialog, and closing it returns to the dialog`);
             // an error toast while the dialog is open is above it
             const toasted = await p.evaluate(`(async () => {
                 toast('Payment failed: try again', 'error');

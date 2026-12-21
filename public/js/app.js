@@ -709,21 +709,53 @@ function _ovRaiseToasts() {
 // any fixed layer added to the page while a dialog is up) joins the top layer above it, so nothing opens behind it.
 (function ovTopLayerWatch() {
     if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
+    // 12-20 round 3: the first Buy Vibes wallet arrived before its lazy stylesheet, so it was not yet a fixed layer when
+    // it was added and stayed behind Donate. Anything added while a dialog is up is a candidate until the dialog closes:
+    // checked when added, when its class or style changes, when a stylesheet loads, and on short timers. Layers already on
+    // screen when the dialog opened (an embed, a banner) are never lifted over it.
+    let before = new WeakSet();
+    const candidates = new Set();
+    const isLayer = (n) => {
+        if (!n || n.nodeType !== 1 || n.parentNode !== document.body || n.id === 'toast-container' || n.id === 'modal-overlay') return false;
+        if (/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(n.tagName) || typeof n.showPopover !== 'function') return false;
+        const cs = getComputedStyle(n);
+        return cs.position === 'fixed' && parseInt(cs.zIndex, 10) >= 1000 && cs.display !== 'none' && cs.visibility !== 'hidden';
+    };
+    const consider = (n) => {
+        if (!_ovTopOpen() || before.has(n) || (n.hasAttribute && n.hasAttribute('popover') && !n.hasAttribute('data-ov-top'))) return;
+        if (!isLayer(n)) return;
+        if (!n.hasAttribute('popover')) { n.setAttribute('popover', 'manual'); n.setAttribute('data-ov-top', ''); }
+        try { if (!n.matches(':popover-open')) { n.showPopover(); _ovRaiseToasts(); } } catch { /* */ }
+    };
+    const recheck = () => candidates.forEach((n) => (n.isConnected ? consider(n) : candidates.delete(n)));
     const start = () => {
         const modal = document.getElementById('modal-overlay');
-        if (modal) new MutationObserver(() => ovTopLayer(modal, modal.classList.contains('show'))).observe(modal, { attributes: true, attributeFilter: ['class'] });
+        if (modal) new MutationObserver(() => {
+            const open = modal.classList.contains('show');
+            if (open && !(modal.matches && modal.matches(':popover-open'))) {
+                before = new WeakSet([...document.body.children].filter(isLayer));
+            }
+            if (!open) candidates.clear();
+            ovTopLayer(modal, open);
+        }).observe(modal, { attributes: true, attributeFilter: ['class'] });
         new MutationObserver((records) => {
             if (!_ovTopOpen()) return;
-            for (const r of records) for (const n of r.addedNodes) {
-                if (n.nodeType !== 1 || n.id === 'toast-container' || n.hasAttribute('popover') || typeof n.showPopover !== 'function') continue;
-                const cs = getComputedStyle(n);
-                if (cs.position !== 'fixed' || !(parseInt(cs.zIndex, 10) >= 1000)) continue;
-                n.setAttribute('popover', 'manual');
-                n.setAttribute('data-ov-top', '');
-                try { n.showPopover(); } catch { /* */ }
-                _ovRaiseToasts();
+            for (const r of records) {
+                if (r.type === 'childList') {
+                    for (const n of r.addedNodes) {
+                        if (n.nodeType !== 1 || n.parentNode !== document.body) continue;
+                        candidates.add(n);
+                        consider(n);
+                        for (const ms of [60, 250, 800, 2000, 5000]) setTimeout(() => { if (candidates.has(n)) consider(n); }, ms);
+                    }
+                } else if (r.target.parentNode === document.body && !before.has(r.target)) {
+                    candidates.add(r.target);
+                    consider(r.target);
+                }
             }
-        }).observe(document.body, { childList: true });
+        }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        // a stylesheet that arrives later (the wallet's own CSS) can turn a candidate into a layer
+        document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'LINK' && _ovTopOpen()) recheck(); }, true);
     };
     if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
 })();
