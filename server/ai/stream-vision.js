@@ -87,7 +87,7 @@ async function captureRtmp(stream, gate) {
         '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
         out,
     ], 15000, gate?.signal);
-    const data = ok && (!strict || (publication.current() && await mayCapture(gate) && publication.current()))
+    const data = ok && await mayCapture(gate) && (!strict || publication.current())
         ? jpgToDataUrl(out) : null;
     try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
     return data;
@@ -193,7 +193,7 @@ async function captureWebrtc(stream, gate) {
     ], 12000, gate?.signal);
 
     cleanup();
-    const data = ok && (!strict || (publishing() && await mayCapture(gate) && publishing())) ? jpgToDataUrl(out) : null;
+    const data = ok && await mayCapture(gate) && (!strict || publishing()) ? jpgToDataUrl(out) : null;
     try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
     if (!data) console.warn(`[AI-See] stream ${stream.id}: frame capture empty (ffmpeg ok=${ok})`);
     return data;

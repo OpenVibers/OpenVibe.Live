@@ -159,13 +159,24 @@ function _rememberHighlightWake(streamId, atMs) {
 }
 
 // A highlight refused after its clip was cut (for example a full viewer queue or a failed bridge
-// delivery) stays pending only while its 150s detector bucket is fresh. The 12-minute clip spacing
+// delivery) stays pending for as long as the live bridge itself would accept its timestamp (the
+// bridge's 10-minute max age, not just the 150s detector bucket). The 12-minute clip spacing
 // cooldown would otherwise block every later poll before the bridge is retried, letting the moment
 // expire; retry it separately on each poll without recording the wake or consuming source state.
 const _pendingHighlights = new Map();   // String(streamId) → { at, rated: { verdict, score } }
+const PENDING_HIGHLIGHT_MAX_AGE_MS = Number.isFinite(highlightLive.HIGHLIGHT_MAX_AGE_MS)
+    ? highlightLive.HIGHLIGHT_MAX_AGE_MS
+    : 10 * 60 * 1000;
+const PENDING_HIGHLIGHT_MAX_FUTURE_MS = Number.isFinite(highlightLive.HIGHLIGHT_MAX_FUTURE_MS)
+    ? highlightLive.HIGHLIGHT_MAX_FUTURE_MS
+    : 60 * 1000;
+function _highlightPendingFresh(atMs, nowMs = Date.now()) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return false;
+    return atMs >= nowMs - PENDING_HIGHLIGHT_MAX_AGE_MS && atMs <= nowMs + PENDING_HIGHLIGHT_MAX_FUTURE_MS;
+}
 function _rememberPendingHighlight(streamId, atMs, rated) {
     if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return;
-    if (!_highlightBucketFresh(atMs)) return;
+    if (!_highlightPendingFresh(atMs)) return;
     const key = String(streamId);
     _pendingHighlights.delete(key);
     _pendingHighlights.set(key, { at: atMs, rated: { verdict: rated.verdict, score: rated.score } });
@@ -177,7 +188,7 @@ async function _retryPendingHighlight(stream) {
     const key = String(streamId);
     const pending = _pendingHighlights.get(key);
     if (!pending) return;
-    if (!_highlightBucketFresh(pending.at) || _highlightWakeSuppressed(streamId, pending.at)) {
+    if (!_highlightPendingFresh(pending.at) || _highlightWakeSuppressed(streamId, pending.at)) {
         _pendingHighlights.delete(key);
         return;
     }
@@ -288,11 +299,14 @@ async function _checkLiveStream(stream) {
                     if (emitted && highlightAt != null) {
                         _rememberHighlightWake(streamId, highlightAt);
                         _pendingHighlights.delete(String(streamId));
-                    } else if (emitted === null || emitted === false) {
-                        // Refusal: do not remember a wake yet; retry while the detector bucket is fresh.
-                        if (highlightAt != null) _rememberPendingHighlight(streamId, highlightAt, rated);
+                    } else if (!emitted && highlightAt != null) {
+                        // Refusal: do not remember a wake yet; retry while the bridge would still accept the moment.
+                        _rememberPendingHighlight(streamId, highlightAt, rated);
                     }
-                } catch { /* highlight moments never break auto-clip */ }
+                } catch {
+                    /* highlight moments never break auto-clip; a failed delivery is retried */
+                    if (highlightAt != null) _rememberPendingHighlight(streamId, highlightAt, rated);
+                }
             }
         }
     } catch (e) {

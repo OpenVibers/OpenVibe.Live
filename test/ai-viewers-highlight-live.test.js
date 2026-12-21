@@ -1622,6 +1622,45 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             assert.strictEqual(createdClips.length, beforeOpt, 'consent read error fails closed for clips');
             assert.strictEqual(wOpt.intents.length, 0, 'consent read error fails closed for wakes');
             consentMode = 'on';
+
+            // A refused highlight stays pending and retries on later polls past the 150s detector
+            // bucket, while the live bridge still accepts its timestamp (within its 10-minute age).
+            {
+                clipLog = '[]';
+                wireOnWorker(9306);
+                const peakTs = nowSec - 20;
+                setBuckets(peakTs);
+                const notifyCalls = [];
+                let allowNotify = false;
+                const prevNotify = LiveHighlights.notifyLiveHighlight;
+                const prevNow = Date.now;
+                LiveHighlights.notifyLiveHighlight = async (stream, rated, atMs) => {
+                    notifyCalls.push({ streamId: stream.id, atMs, rated });
+                    return allowNotify
+                        ? { source: 'highlight', kind: 'salient', salience: 0.644, streamId: stream.id, at: atMs }
+                        : null;
+                };
+                try {
+                    autoClip._internals.clearPendingHighlight(9306);
+                    await autoClip._internals.checkLiveStream(liveStream(9306));
+                    assert.ok(autoClip._internals.pendingHighlight(9306), 'refused highlight remembered as pending');
+                    assert.strictEqual(notifyCalls.length, 1);
+                    assert.strictEqual(notifyCalls[0].atMs, peakTs * 1000);
+                    // 200s later: past the 150s detector bucket, still inside the bridge's 10-minute window.
+                    Date.now = () => prevNow() + 200 * 1000;
+                    allowNotify = true;
+                    const clipsBefore = createdClips.length;
+                    await autoClip._internals.checkLiveStream(liveStream(9306));
+                    assert.strictEqual(notifyCalls.length, 2, 'pending highlight retried past the detector bucket window');
+                    assert.strictEqual(notifyCalls[1].atMs, peakTs * 1000);
+                    assert.strictEqual(autoClip._internals.pendingHighlight(9306), null, 'successful retry clears pending');
+                    assert.strictEqual(createdClips.length, clipsBefore, 'retry does not cut another clip');
+                } finally {
+                    Date.now = prevNow;
+                    LiveHighlights.notifyLiveHighlight = prevNotify;
+                    autoClip._internals.clearPendingHighlight(9306);
+                }
+            }
         } finally {
             engine.workers = origWorkers;
             engine._killActive = origKill;
@@ -2456,6 +2495,358 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         }
     }
     console.log('✓ full intent queue preserves or refuses a highlight without falsely acknowledging/deduping it');
+
+    // ── 18. Permission checks hold at capture/transcription/AI/paste dispatch and denied thumbnails
+    //        stay private (finding 1) ──
+    {
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const IMAGE = 'data:image/jpeg;base64,/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAACAAIDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAACA//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AACgP//Z';
+        const restoreAll = [];
+        const patch = (obj, key, value) => {
+            const had = Object.prototype.hasOwnProperty.call(obj, key);
+            const prev = obj[key];
+            obj[key] = value;
+            restoreAll.push(() => { if (had) obj[key] = prev; else delete obj[key]; });
+        };
+
+        // 18a. Vision guard fails closed when broadcast/consent/Vision/budget change during its reads.
+        {
+            const fx = createTickFixture({
+                streamId: 9530,
+                stream: { managed_stream_id: 44 },
+                workerSettings: { vision_policy: 'when_addressed', vision_max_age_sec: 180, lines_per_tick: 3 },
+            });
+            try {
+                const w = fx.addWorker();
+                fx.engine._pushIntent(w, { kind: 'streamer', text: 'look now', bots: [], at: Date.now(), msgId: 1 });
+                fx.state.seenAgeMs = null;
+                await fx.engine._tick(w);
+                const guard = fx.state.visionCalls[0] && fx.state.visionCalls[0].opts.guard;
+                assert.strictEqual(typeof guard, 'function');
+                const origConsent = fx.db.getChannelByUserId;
+                let consentCalls = 0;
+                fx.db.getChannelByUserId = async (uid) => {
+                    consentCalls++;
+                    const row = await origConsent(uid);
+                    if (consentCalls === 2) fx.settings.vision_policy = 'off';
+                    return row;
+                };
+                assert.strictEqual(await guard(), false, 'Vision switched off after the budget read blocks the capture handoff');
+                fx.db.getChannelByUserId = origConsent;
+                fx.settings.vision_policy = 'when_addressed';
+                fx.state.consent = 'on';
+                fx.state.budgetCalls = 0;
+                fx.state.budgetImpl = async (uid, call) => {
+                    if (call === 2) fx.state.consent = false;
+                    return { active: true, mode: 'normal', reason: null };
+                };
+                assert.strictEqual(await guard(), false, 'consent revoked during the final budget read blocks the capture handoff');
+                fx.state.consent = 'on';
+                fx.state.budgetImpl = null;
+                fx.settings.vision_policy = 'when_addressed';
+                fx.state.budget = { active: true, mode: 'economy', reason: null };
+                assert.strictEqual(await guard(), true, 'restored economy state allows the capture guard');
+            } finally { fx.restore(); }
+        }
+
+        // 18b. Transcription guard cancels before decoding (after its queue wait).
+        {
+            const transcribe = require('../server/ai/transcribe');
+            const wav = path.join(os.tmpdir(), `ov-guard-transcribe-${process.pid}.wav`);
+            fs.writeFileSync(wav, Buffer.alloc(120, 1));
+            try {
+                const r = await transcribe.transcribeWavDetailed(wav, { guard: async () => false });
+                assert.strictEqual(r.cancelled, true, 'revoked transcription is cancelled');
+                assert.strictEqual(r.text, '', 'no transcript is produced after revocation');
+            } finally { try { fs.unlinkSync(wav); } catch { /* */ } }
+        }
+
+        // 18c. Capture gate, transcription guard, paste guard and private thumbnails in the memory job.
+        {
+            const db = require('../server/db/database');
+            const ai = require('../server/ai/ai-analysis');
+            const vision = require('../server/ai/stream-vision');
+            const transcribe = require('../server/ai/transcribe');
+            const streamAudio = require('../server/ai/stream-audio');
+            const timelineJob = require('../server/ai/timeline-job');
+            const pastesClient = require('../server/pastes-client');
+            const registry = require('../server/ai/moment-registry');
+            const titleSources = require('../server/streaming/auto-title-sources');
+            const job = require('../server/ai/stream-memory-job');
+            const momentsRoot = `/tmp/opencode/ai-moments-f1-${process.pid}`;
+            const counts = { capture: 0, analyze: 0, persist: 0, transcribe: 0, paste: 0, record: 0 };
+            let allowed = true;
+            let transcriptionOn = false;
+            let revokeInCapture = false;
+            let revokeInPaste = false;
+            let captureGate = null;
+            let audioGate = null;
+            let txOpts = null;
+            let pasteOpts = null;
+            let audioFile = null;
+            patch(ai, 'streamMemoryEnabled', async () => true);
+            patch(ai, 'transcriptionEnabled', async () => transcriptionOn);
+            patch(ai, 'captureIntervalSec', async () => 120);
+            patch(ai, 'analyzeStreamFrame', async () => { counts.analyze++; return { description: 'A desk', tags: [] }; });
+            patch(ai, 'summarizeStreamMemories', async () => null);
+            patch(vision, 'captureFrame', async (stream, gate) => {
+                counts.capture++;
+                captureGate = gate;
+                if (revokeInCapture) {
+                    allowed = false;
+                    const ok = gate && typeof gate.beforeCapture === 'function' ? await gate.beforeCapture() : true;
+                    return ok ? IMAGE : null;
+                }
+                return IMAGE;
+            });
+            patch(streamAudio, 'captureAudioChunk', async (stream, seconds, gate) => {
+                audioGate = gate;
+                audioFile = path.join(os.tmpdir(), `ov-guard-audio-${process.pid}-${Date.now()}.wav`);
+                fs.writeFileSync(audioFile, 'audio');
+                return audioFile;
+            });
+            patch(transcribe, 'speechLanguage', async () => 'en');
+            patch(transcribe, 'transcribeWavDetailed', async (audio, opts) => {
+                counts.transcribe++;
+                txOpts = opts;
+                assert.strictEqual(typeof opts.guard, 'function');
+                assert.strictEqual(await opts.guard(), true);
+                allowed = false;
+                return { text: 'hello', segments: [] };
+            });
+            patch(timelineJob, 'timelineEnabled', async () => false);
+            patch(titleSources, 'enabled', () => false);
+            patch(db, 'getSetting', async () => null);
+            patch(db, 'addStreamMemory', async () => { counts.persist++; return { changes: 1, lastInsertRowid: 1 }; });
+            patch(db, 'inferStreamContentLabels', async () => {});
+            patch(db, 'getStreamMemories', async () => []);
+            patch(db, 'updateStreamAiOverview', async () => {});
+            patch(db, 'setStreamAiCategory', async () => {});
+            patch(db, 'getDb', () => ({}));
+            patch(db, 'isAiDerivationEnabled', async () => true);
+            patch(db, 'getUserById', async () => ({ username: 'u' }));
+            patch(pastesClient, 'createPaste', async (fields, opts) => {
+                counts.paste++;
+                pasteOpts = opts;
+                assert.strictEqual(typeof opts.guard, 'function');
+                assert.strictEqual(await opts.guard(), true);
+                if (revokeInPaste) allowed = false;
+                return { slug: 'p' };
+            });
+            patch(registry, 'lastOfKind', async () => null);
+            patch(registry, 'usedReason', async () => null);
+            patch(registry, 'record', async () => { counts.record++; });
+            const mkStream = (id) => ({ id, user_id: USER_ID, is_live: 1, is_nsfw: 0, started_at: '2026-12-20 10:00:00', title: 't', username: 'u', ai_overview: 'existing', thumbnail_url: null });
+            try {
+                // Capture gate is passed and rechecked before sampling; a revocation during capture stops analysis.
+                allowed = true; revokeInCapture = true; transcriptionOn = false;
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7201), { guard: async () => allowed }), false, 'capture revoked at gate fails');
+                assert.strictEqual(typeof captureGate, 'object');
+                assert.strictEqual(typeof captureGate.beforeCapture, 'function');
+                assert.strictEqual(counts.analyze, 0, 'revoked capture never reaches AI analysis');
+                revokeInCapture = false;
+
+                // Transcription gets the gate + guard; a revocation during transcription discards it and
+                // removes the temporary audio chunk without persisting a memory.
+                allowed = true; transcriptionOn = true;
+                counts.capture = 0; counts.analyze = 0; counts.transcribe = 0; counts.persist = 0;
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7202), { guard: async () => allowed }), false, 'revoked transcription fails the capture');
+                assert.strictEqual(typeof txOpts.guard, 'function');
+                assert.strictEqual(typeof audioGate, 'object');
+                assert.strictEqual(typeof audioGate.beforeCapture, 'function');
+                assert.strictEqual(counts.transcribe, 1);
+                assert.strictEqual(counts.persist, 0, 'revoked transcription persists no memory');
+                assert.strictEqual(fs.existsSync(audioFile), false, 'temporary audio removed after denial');
+                transcriptionOn = false;
+
+                // Successful memory run (and its public thumbnail) establishes the guard-call total.
+                try { fs.rmSync(momentsRoot, { recursive: true, force: true }); } catch { /* */ }
+                patch(transcribe, 'transcribeWavDetailed', async () => ({ text: '', segments: [] }));
+                allowed = true;
+                let guardCalls = 0;
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7300), { guard: async () => { guardCalls++; return true; } }), true);
+                assert.ok(guardCalls > 0);
+                const successDir = path.join(momentsRoot, '7300');
+                assert.strictEqual(fs.readdirSync(successDir).filter((n) => !n.startsWith('.')).length, 1, 'allowed capture writes its public thumbnail');
+                const totalGuardCalls = guardCalls;
+                try { fs.rmSync(successDir, { recursive: true, force: true }); } catch { /* */ }
+
+                // Any denial along the pipeline (including during/after the thumbnail write) leaves no public file.
+                for (let allow = 0; allow < totalGuardCalls; allow++) {
+                    let calls = 0;
+                    const sid = 7310 + allow;
+                    const ok = await job.captureMemoryNow(mkStream(sid), { guard: async () => (++calls <= allow) });
+                    assert.strictEqual(ok, false, `denial at guard call ${allow + 1} fails closed`);
+                    const dir = path.join(momentsRoot, String(sid));
+                    const files = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+                    assert.deepStrictEqual(files, [], `denied capture at guard call ${allow + 1} leaves no public/temp file`);
+                    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* */ }
+                }
+
+                // Paste dispatch receives the guard and records nothing when a revocation lands in flight.
+                allowed = true; revokeInPaste = true;
+                counts.paste = 0; counts.record = 0;
+                await job._internals.maybeLivePaste(mkStream(7400), Buffer.alloc(4000, 7),
+                    { worthy: true, title: 'Lights out', description: 'Dark.', tags: ['dark'] }, 120, async () => allowed);
+                assert.strictEqual(counts.paste, 1);
+                assert.strictEqual(typeof pasteOpts.guard, 'function');
+                assert.strictEqual(counts.record, 0, 'revoked paste is not recorded');
+                revokeInPaste = false;
+            } finally {
+                for (const fn of restoreAll.reverse()) fn();
+                try { fs.rmSync(momentsRoot, { recursive: true, force: true }); } catch { /* */ }
+            }
+        }
+
+        // 18d. AI analysis forwards the guard to model dispatch (and rechecks budget/guard at handoff).
+        {
+            const analysis = require('../server/ai/ai-analysis');
+            const aiService = require('../server/ai/ai-service');
+            const llm = require('../server/ai/llm');
+            let allowed = true;
+            let budgetOk = true;
+            let revokeInStructured = false;
+            let revokeBudgetInImage = false;
+            const structuredCalls = [];
+            patch(llm, 'isEnabled', async () => true);
+            patch(llm, 'withinBudget', async () => budgetOk);
+            patch(aiService, 'imageInput', async () => {
+                if (revokeBudgetInImage) budgetOk = false;
+                return { image: 'converted' };
+            });
+            patch(aiService, 'structured', async (workflow, input, opts) => {
+                structuredCalls.push({ workflow, opts });
+                assert.strictEqual(typeof opts.guard, 'function');
+                assert.strictEqual(await opts.guard(), true);
+                if (revokeInStructured) allowed = false;
+                if (workflow === 'live.stream.describe_frame') return { description: 'A desk', tags: ['desk'], worthy: false };
+                return { overview: 'Overview', category: 'desktop', tags: ['desk'] };
+            });
+            const ruled = async () => allowed;
+            try {
+                const frame = await analysis.analyzeStreamFrame('frame', { guard: ruled });
+                assert.ok(frame && frame.description === 'A desk');
+                assert.strictEqual(structuredCalls.length, 1);
+                assert.strictEqual(typeof structuredCalls[0].opts.guard, 'function');
+
+                allowed = true; revokeInStructured = true; structuredCalls.length = 0;
+                assert.strictEqual(await analysis.analyzeStreamFrame('frame', { guard: ruled }), null, 'post-analysis revocation discards the result');
+                revokeInStructured = false;
+
+                allowed = true; budgetOk = true; revokeBudgetInImage = true; structuredCalls.length = 0;
+                assert.strictEqual(await analysis.analyzeStreamFrame('frame', { guard: ruled }), null, 'budget exhausted during image conversion blocks dispatch');
+                assert.strictEqual(structuredCalls.length, 0);
+                revokeBudgetInImage = false;
+
+                allowed = true; budgetOk = true; structuredCalls.length = 0;
+                const sum = await analysis.summarizeStreamMemories([{ description: 'A desk' }], null, { guard: ruled });
+                assert.ok(sum && sum.overview === 'Overview');
+                assert.strictEqual(structuredCalls.length, 1);
+                assert.strictEqual(typeof structuredCalls[0].opts.guard, 'function');
+
+                allowed = true; revokeInStructured = true; structuredCalls.length = 0;
+                assert.strictEqual(await analysis.summarizeStreamMemories([{ description: 'A desk' }], null, { guard: ruled }), null, 'post-summary revocation discards the result');
+                revokeInStructured = false;
+            } finally {
+                for (const fn of restoreAll.reverse()) fn();
+                restoreAll.length = 0;
+            }
+        }
+    }
+    console.log('✓ capture/transcription/AI/paste handoffs recheck permission; denied thumbnails stay private');
+
+    // ── 19. Budget drop after a successful director call never makes a second billable call;
+    //        economy output is capped to its line allowance (finding 2) ──
+    {
+        const makeBots = () => [1, 2, 3].map((i) => ({ id: i, username: `bot${i}`, persona_json: '{}', avatar_color: '#fff' }));
+        const planFor = (bots) => ({
+            plan: {
+                skip: false, notes: 'three lines',
+                lines: bots.map((b, i) => ({ bot: b.username, text: `LINE_${i}`, target: 'viewer', reply_to: null, thread: null, delay_ms: 0, reason: 'r' })),
+                threads_close: [],
+            },
+            usage: { input: 10, cached: 0, output: 10 }, cost: 0.01, model: 'stub',
+        });
+        {
+            const fx = createTickFixture({ streamId: 9531, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const bots = makeBots();
+                const w = fx.addWorker({ bots });
+                let planHookCalls = 0;
+                fx.state.planHook = async () => {
+                    planHookCalls++;
+                    if (planHookCalls === 1) fx.state.budget = { active: true, mode: 'economy', reason: null };
+                    return planFor(bots);
+                };
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1, 'budget drop after success makes no second billable call');
+                assert.strictEqual(fx.state.planCalls[0].maxLines, 3, 'the call started under normal allowance');
+                assert.strictEqual(w.scheduler.queue.length, 2, 'post-success economy drop caps accepted lines to 2');
+            } finally { fx.restore(); }
+        }
+        {
+            const fx = createTickFixture({
+                streamId: 9532,
+                state: { budget: { active: true, mode: 'economy', reason: null } },
+                workerSettings: { lines_per_tick: 3, vision_policy: 'off' },
+            });
+            try {
+                const bots = makeBots();
+                const w = fx.addWorker({ bots });
+                fx.state.planHook = async () => planFor(bots);
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.strictEqual(fx.state.planCalls[0].maxLines, 2, 'economy director maxLines is 2');
+                assert.strictEqual(w.scheduler.queue.length, 2, 'economy plan with 3 lines outputs at most 2');
+            } finally { fx.restore(); }
+        }
+    }
+    console.log('✓ budget drop after success makes no second call; economy output is capped to 2 lines');
+
+    // ── 20. Refusals preserve intents admitted while the tick was pending (finding 3) ──
+    {
+        {
+            const fx = createTickFixture({ streamId: 9533, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                for (let i = 0; i < 5; i++) fx.engine._pushIntent(w, { kind: 'streamer', text: `OLD_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i });
+                fx.state.providerHook = async () => {
+                    fx.engine._pushIntent(w, { kind: 'highlight', text: 'ARRIVAL_HIGHLIGHT', bots: [], at: NOW - 20_000 });
+                    fx.engine._pushIntent(w, { kind: 'streamer', text: 'ARRIVAL_STREAMER', bots: [], at: NOW - 19_000, msgId: 99 });
+                    return null;
+                };
+                fx.state.planHook = async () => null;
+                w.lastVolatileHash = 'old';
+                await fx.engine._tick(w);
+                const texts = w.intents.map((i) => i.text);
+                assert.ok(texts.includes('ARRIVAL_HIGHLIGHT'), 'director refusal preserves admitted highlight arrival');
+                assert.ok(texts.includes('ARRIVAL_STREAMER'), 'director refusal preserves admitted streamer arrival');
+                assert.ok(w.intents.length <= 6, 'queue stays bounded after restoring presented work');
+            } finally { fx.restore(); }
+        }
+        {
+            const fx = createTickFixture({ streamId: 9534, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+            try {
+                const w = fx.addWorker();
+                w.lastVolatileHash = 'old';
+                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 20_000)), true);
+                fx.state.providerHook = async () => {
+                    fx.engine._pushIntent(w, { kind: 'highlight', text: 'ARRIVAL_BUDGET_HIGHLIGHT', bots: [], at: NOW - 10_000 });
+                    fx.state.budget = { active: false, mode: 'silent', reason: 'over_daily_cap' };
+                    return null;
+                };
+                await fx.engine._tick(w);
+                const texts = w.intents.map((i) => i.text);
+                assert.ok(texts.includes('ARRIVAL_BUDGET_HIGHLIGHT'), 'budget refusal preserves a highlight admitted while pending');
+                assert.ok(!texts.some((t) => /highlight-worthy moment was detected/.test(t)), 'budget refusal drops the presented highlight');
+            } finally { fx.restore(); }
+        }
+    }
+    console.log('✓ refusals preserve admitted arrivals while dropping the refused presented ambient work');
 
     console.log('ai-viewers-highlight-live: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

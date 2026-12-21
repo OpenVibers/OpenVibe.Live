@@ -33,7 +33,9 @@ const transcribe = require('../server/ai/transcribe');
     assert.doesNotMatch(src('ai-media-analyze.js'), /language: 'en'/, 'AI\'s media.analyze is not forced to English');
     assert.match(src('ai-analysis.js'), /transcribeOnly\(src, \{ userId: clip\.user_id/, 'clip transcripts know their channel');
     assert.match(src('ai-analysis.js'), /userId: vod\.user_id/, 'VOD transcripts know their channel');
-    assert.match(src('stream-memory-job.js'), /language: await transcribe\.speechLanguage\(stream\.user_id\)/, 'the live memory hears the channel');
+    const streamMemory = src('stream-memory-job.js');
+    assert.match(streamMemory, /speechLanguage\(stream\.user_id\)/, 'the live memory looks up the channel language');
+    assert.match(streamMemory, /transcribeWavDetailed\(audio, \{[^}]*\blanguage\b/, 'the live memory decodes in the channel language');
 
     // Japanese speech is kept whole; whisper's Japanese stock phrases and subtitle credits are noise.
     assert.strictEqual(transcribe._isNoise('今日はマイクラで家を建てます'), false);

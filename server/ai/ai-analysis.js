@@ -80,8 +80,12 @@ async function analyzeStreamFrame(image, { guard = null } = {}) {
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
     if (!await _guardOk(guard)) return null;
     if (!img) return null;
+    // Recheck budget/permission at the actual model handoff: image conversion awaited, and the
+    // service call itself rechecks guard after resolving its token.
+    if (!await bulkKeyReady()) return null;
     if (!await _guardOk(guard)) return null;
-    const o = await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' } });
+    const o = await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' }, guard });
+    if (!await _guardOk(guard)) return null;
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
 }
 
@@ -109,9 +113,13 @@ async function summarizeStreamMemories(memories, streamId = null, { guard = null
         } catch { /* timeline optional */ }
     }
     if (!await _guardOk(guard)) return null;
+    if (!await bulkKeyReady()) return null;
+    if (!await _guardOk(guard)) return null;
     // The same run also classifies the stream: the category is inferred from what is actually on
-    // screen / said, never from the streamer's go-live selector.
-    const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, meter: { kind: 'stream_memory', role: 'legacy' } });
+    // screen / said, never from the streamer's go-live selector. The service rechecks guard at
+    // the actual network handoff (after token resolution, before POST and 401 retry).
+    const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, meter: { kind: 'stream_memory', role: 'legacy' }, guard });
+    if (!await _guardOk(guard)) return null;
     return o && o.overview ? { overview: o.overview, category: normalizeCategory(o.category), tags: Array.isArray(o.tags) ? o.tags.map(String).slice(0, 6) : [] } : null;
 }
 

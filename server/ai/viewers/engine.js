@@ -266,32 +266,60 @@ class AiViewersEngineV3 {
         const allowFfmpeg = typeof opts.allowFfmpeg === 'boolean'
             ? opts.allowFfmpeg
             : !(w && w.settings && w.settings.vision_policy === 'thumbnail');
+        const visionSettingsOk = (freshSettings) => {
+            if (!freshSettings || typeof freshSettings !== 'object') return false;
+            if (this._pausedNow(w.userId, freshSettings)) return false;
+            // Recheck the current Vision mode at the dispatch handoff too: an off switch or a switch
+            // to thumbnail-only capture must stop an in-flight refresh from capturing/calling the model.
+            if (freshSettings.vision_policy === 'off') return false;
+            if (allowFfmpeg && freshSettings.vision_policy === 'thumbnail') return false;
+            return true;
+        };
         return async () => {
             try {
-                if (!this._isCurrent(w)) return false;
-                const base = baseline || streamIdentity(w.stream, w.userId);
-                let check = await this._checkTick(w, base);
-                if (!check.ok) return false;
-                if (!this._isCurrent(w)) return false;
-                const st = await this._budgetStatusSafe(w.userId);
-                if (!st || !highlightGates.budgetAllows(st)) return false;
-                if (!this._isCurrent(w)) return false;
-                let freshSettings = null;
-                try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return false; }
-                if (!freshSettings || typeof freshSettings !== 'object') return false;
-                if (this._pausedNow(w.userId, freshSettings)) return false;
-                // Recheck the current Vision mode at the dispatch handoff too: an off switch or a switch
-                // to thumbnail-only capture must stop an in-flight refresh from capturing/calling the model.
-                if (freshSettings.vision_policy === 'off') return false;
-                if (allowFfmpeg && freshSettings.vision_policy === 'thumbnail') return false;
-                if (!this._isCurrent(w)) return false;
-                check = await this._checkTick(w, base);
-                if (!check.ok) return false;
-                if (!this._isCurrent(w)) return false;
-                // Budget can change again while the fresh settings were read: confirm it at the last gate.
-                const finalBudget = await this._budgetStatusSafe(w.userId);
-                if (!finalBudget || !highlightGates.budgetAllows(finalBudget)) return false;
-                return this._isCurrent(w);
+                const snapshot = async () => {
+                    if (!this._isCurrent(w)) return null;
+                    const base = baseline || streamIdentity(w.stream, w.userId);
+                    let check = await this._checkTick(w, base);
+                    if (!check.ok || !this._isCurrent(w)) return null;
+                    let freshSettings = null;
+                    try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return null; }
+                    if (!this._isCurrent(w) || !visionSettingsOk(freshSettings)) return null;
+                    const st = await this._budgetStatusSafe(w.userId);
+                    if (!this._isCurrent(w) || !st || !highlightGates.budgetAllows(st)) return null;
+                    // Recheck broadcast, consent/permission, Vision and budget after those awaits so every
+                    // gate holds at the actual capture/analysis handoff.
+                    check = await this._checkTick(w, base);
+                    if (!check.ok || !this._isCurrent(w)) return null;
+                    try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return null; }
+                    if (!this._isCurrent(w) || !visionSettingsOk(freshSettings)) return null;
+                    const finalBudget = await this._budgetStatusSafe(w.userId);
+                    if (!this._isCurrent(w) || !finalBudget || !highlightGates.budgetAllows(finalBudget)) return null;
+                    // Final confirmation after the budget read too (a revocation while it was in flight
+                    // must still fail closed at the handoff).
+                    check = await this._checkTick(w, base);
+                    if (!check.ok || !this._isCurrent(w)) return null;
+                    try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return null; }
+                    if (!this._isCurrent(w) || !visionSettingsOk(freshSettings)) return null;
+                    return JSON.stringify([
+                        streamIdentity(check.fresh, w.userId),
+                        String(freshSettings.vision_policy || ''),
+                        this._pausedNow(w.userId, freshSettings) === true,
+                        String(finalBudget.mode || ''),
+                        finalBudget.active === true,
+                        String(finalBudget.reason || ''),
+                    ]);
+                };
+                // Confirm the complete gate twice so a revocation during any read (broadcast, consent,
+                // Vision policy, pause/kill or budget) fails closed before the capture/AI handoff.
+                let prev = null;
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const sig = await snapshot();
+                    if (sig == null) return false;
+                    if (prev != null && sig === prev) return this._isCurrent(w);
+                    prev = sig;
+                }
+                return false;
             } catch { return false; }
         };
     }
@@ -411,10 +439,22 @@ class AiViewersEngineV3 {
     async _handleDispatchAbort(w, res, consumed) {
         if (!res || res.ok || !w) return;
         if (res.kind !== 'budget') { await this._handleTickAbort(w, res); return; }
-        // Non-ambient presented hard intents keep their existing retry semantics (highlight is dropped).
-        const restore = (Array.isArray(consumed) ? consumed : []).filter(i => !i.soft && !isAmbientIntent(i));
-        this._dropAmbient(w);
-        if (restore.length) w.intents.unshift(...restore);
+        // Non-ambient presented hard intents keep their existing retry semantics; only the ambient
+        // intents actually consumed/presented by this aborted pass are dropped, never highlights that
+        // arrived and were admitted while the pass was awaiting.
+        const consumedList = Array.isArray(consumed) ? consumed : null;
+        const restore = (consumedList || []).filter(i => !i.soft && !isAmbientIntent(i));
+        if (consumedList) {
+            const consumedSet = new Set(consumedList);
+            w.intents = w.intents.filter(i => !(isAmbientIntent(i) && consumedSet.has(i)));
+        } else {
+            this._dropAmbient(w);
+        }
+        if (restore.length) {
+            const existing = new Set(w.intents);
+            const add = restore.filter(i => !existing.has(i));
+            if (add.length) w.intents.unshift(...add);
+        }
         if (res.fresh && streamIdentity(w.stream, w.userId) !== streamIdentity(res.fresh, w.userId)) {
             this._resetBroadcastState(w, res.fresh);
             this._clearTickWork(w);
@@ -435,12 +475,14 @@ class AiViewersEngineV3 {
         if (!restore.length) return;
         const restoreSet = new Set(restore);
         const existing = w.intents.filter(i => !restoreSet.has(i));
-        const keepRestore = restore.slice(0, MAX_INTENTS);
-        const slots = Math.max(0, MAX_INTENTS - keepRestore.length);
-        // Restored presented work (including an ambient highlight) stays at the front of the next pass even
-        // if new intents filled the queue while the provider failed, and the queue stays bounded.
+        // Arrivals admitted while this pass was pending (for example a highlight or streamer line
+        // arriving during a provider/director wait) keep their slots; restored presented work fills
+        // the remaining places and the queue stays bounded.
         const ordered = existing.slice().sort((a, b) => (a.soft ? 1 : 0) - (b.soft ? 1 : 0) || ((a.at || 0) - (b.at || 0)));
-        w.intents = [...keepRestore, ...ordered.slice(0, slots)];
+        const keepExisting = ordered.slice(0, MAX_INTENTS);
+        const slots = Math.max(0, MAX_INTENTS - keepExisting.length);
+        const keepRestore = restore.slice(0, slots);
+        w.intents = [...keepRestore, ...keepExisting];
     }
 
     // ── Lifecycle ─────────────────────────────────────────────
@@ -1146,7 +1188,7 @@ class AiViewersEngineV3 {
             let assembled = await this._assembleTailForBudget(w, baseline, presented, s);
             if (!this._isCurrent(w)) return;
             if (!assembled.ok) {
-                if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, null);
+                if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, presented);
                 else await this._logSkip(w, 'budget changed during context assembly');
                 return;
             }
@@ -1253,6 +1295,15 @@ class AiViewersEngineV3 {
                 if (!this._isCurrent(w)) return;
                 if (guardBlocked) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
                 if (modeChanged) {
+                    if (res) {
+                        // The provider already answered (a billable call): never call it again because
+                        // the budget mode/allowance dropped after success. Adopt the final allowance and
+                        // cap the accepted lines to it below.
+                        promptMode = w.mode;
+                        linesAllowed = this._linesAllowed(s, w.mode);
+                        directorDone = true;
+                        break;
+                    }
                     // The guard inside preflight/token auth denied the call because the budget mode or line
                     // allowance dropped. No provider request was sent; rebuild the prompt/maxLines and retry.
                     const built = await rebuildBudget();
@@ -1264,6 +1315,12 @@ class AiViewersEngineV3 {
                 if (!await allowed()) {
                     if (!this._isCurrent(w)) return;
                     if (modeChanged && !guardBlocked) {
+                        if (res) {
+                            promptMode = w.mode;
+                            linesAllowed = this._linesAllowed(s, w.mode);
+                            directorDone = true;
+                            break;
+                        }
                         const built = await rebuildBudget();
                         if (!this._isCurrent(w)) return;
                         if (built.ok) { res = null; continue; }
@@ -1286,7 +1343,7 @@ class AiViewersEngineV3 {
             w.stats.ticks++;
             if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); this._restorePresented(w, presented); return; }
             w.stats.cost += res.cost || 0;
-            const accepted = await this._acceptPlan(w, res.plan, bots, presented);
+            const accepted = await this._acceptPlan(w, res.plan, bots, presented, linesAllowed);
             if (!await this._stillOwned(w)) return;
             await poster.log(w, {
                 event: 'tick', reason: res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`),
@@ -1332,15 +1389,19 @@ class AiViewersEngineV3 {
         return context.threadRowInStream(thread, w && w.stream, uid);
     }
     /** Validate + enqueue a plan. Returns the number of accepted lines. */
-    async _acceptPlan(w, plan, bots, consumed) {
+    async _acceptPlan(w, plan, bots, consumed, maxLines = null) {
         if (!plan || plan.skip || !plan.lines.length) return 0;
         const s = w.settings;
+        const cap = Number.isFinite(Number(maxLines)) && Number(maxLines) > 0
+            ? Math.floor(Number(maxLines))
+            : (w.mode === 'economy' ? this._linesAllowed(s, 'economy') : Infinity);
         const byName = new Map(bots.map(b => [b.username.toLowerCase(), b]));
         const streamerIntent = consumed.find(i => i.kind === 'streamer');
         const out = [];
         let botTargets = 0;
         let lastBot = null;
         for (const raw of plan.lines) {
+            if (out.length >= cap) break;
             const bot = byName.get(String(raw.bot || '').toLowerCase());
             if (!bot) continue;
             if (lastBot === bot.username) continue;
