@@ -220,13 +220,13 @@ async function run() {
         destinations.push(kick, custom);
         session(kick);
         session(custom);
-        const kickBridge = { streamId: stream.id, destId: kick.id, channelUrl: kick.channel_url, platformLive: false, viewerCount: '10' };
+        const kickBridge = { streamId: stream.id, destId: kick.id, channelUrl: kick.channel_url, streamStartedAt: stream.started_at, platformLive: false, viewerCount: '10' };
         relay._pushViewerCountToCache(kickBridge);
         destinations = [twitch, kick];
         await check('an unclassified Kick event cannot attest the saved offline state', 2, false);
         kickBridge.platformLive = true;
         relay._pushViewerCountToCache(kickBridge, '10', true, { id: 'old', start_time: start - 1 });
-        await check('an old Kick broadcast contributes a numeric subtotal without certifying it', 12, false);
+        await check('an old Kick relay broadcast supplies neither a count nor evidence', 2, false);
         relay._pushViewerCountToCache(kickBridge, '10', true, { id: 'current', start_time: start + 1 });
         destinations.push(custom);
         await check('a custom destination with no reading leaves mixed totals incomplete', 12, false);
@@ -267,7 +267,8 @@ async function run() {
             await earlierKickPoll;
             await check('a late official Kick poll cannot rewind a fresher event’s number or evidence', 13, true);
         } finally {
-            Date.now = originalClock;
+            // Keep the clock monotonic when switching back from the provider-arrival fixture.
+            Date.now = () => Math.max(originalClock(), tick + 1);
             restream.getViewerPollingConfig = originalConfig;
         }
         relay._noteKickViewerEvent(kickBridge, '10', true, nextKick);
@@ -276,7 +277,13 @@ async function run() {
         relay.getPlatformLive = () => true;
         relay._pushViewerCountToCache(kickBridge, null);
         await restream._pollViewerCounts();
-        await check('reading a retained Kick bridge value does not renew a missing measurement', 12, false);
+        await check('an unbound event does not replace a current Kick measurement', 12, true);
+        try {
+            const expiry = Date.now() + 180001;
+            Date.now = () => expiry;
+            await restream._pollViewerCounts();
+            await check('reading a retained Kick bridge value does not renew expired evidence', 12, false);
+        } finally { Date.now = originalClock; }
 
         restream.sessions.clear();
         destinations = [youtube];
@@ -353,7 +360,7 @@ async function run() {
         await restream._pollViewerCounts();
         await check('YouTube throttling can retain the number without renewing evidence', 8, false);
         const pollSlot = restream._ytLastPoll.get(youtube.id);
-        assert.ok(pollSlot && typeof pollSlot.generation === 'symbol' && !Object.hasOwn(pollSlot, 'session'));
+        assert.ok(pollSlot && Number.isSafeInteger(pollSlot.generation) && !Object.hasOwn(pollSlot, 'session'));
         restream.stopAllForStream(stream.id);
         assert.equal(restream._ytLastPoll.has(youtube.id), false, 'ordinary stop clears the polling marker');
         await check('ordinary stop retires proof without discarding the still-fresh legacy subtotal', 8, false);

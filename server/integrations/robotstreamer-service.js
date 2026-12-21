@@ -9,6 +9,8 @@ const chatReads = require('../chat/chat-reads');
 const viewerCredentialKey = crypto.randomBytes(32);
 const viewerCredential = (token) => typeof token === 'string' && token
     ? crypto.createHmac('sha256', viewerCredentialKey).update(token).digest('hex') : null;
+const viewerSlot = (userId, slotId) => `${userId}:${slotId || 0}`;
+const sameRobot = (row, token, robotId) => !!row && row.token === token && String(row.robot_id) === String(robotId);
 const delivery = require('../chat/chat-delivery');
 const { authenticateWs } = require('../auth/auth');
 
@@ -74,6 +76,7 @@ class RobotStreamerService {
         this._activePublish = new Map();
         /** @type {Map<string, { count: number, fetchedAt: number }>} `userId:slotId` → cached RS viewer count */
         this._rsViewerCounts = new Map();
+        this._rsViewerReads = new Map();
         this.publishProxy = new WebSocket.Server({ noServer: true, maxPayload: 512 * 1024, perMessageDeflate: false });
         this.publishProxy.on('connection', (ws, req, ctx) => this._handlePublishConnection(ws, req, ctx));
         // A restore drill (LIVE_DRILL) polls nothing: it has no bridges and makes no outbound calls.
@@ -102,14 +105,22 @@ class RobotStreamerService {
         this._rsViewerPollTimer = require('../utils/jobs').every('rs-viewer-counts', 45000, async () => {
             for (const [streamId, bridge] of this.chatBridges) {
                 if (bridge.stopped || !bridge.token || !bridge.robotId) continue;
+                const slot = bridge.managedStreamId || null;
+                const read = this.beginViewerRead(bridge.userId, slot, streamId);
+                const ownsReading = () => read.current() && this.chatBridges.get(streamId) === bridge && !bridge.stopped;
+                const config = () => this.getIntegrationForStream({ id: streamId, user_id: bridge.userId, managed_stream_id: slot });
                 try {
+                    const before = await config();
+                    if (!ownsReading() || !before?.enabled || !sameRobot(before, bridge.token, bridge.robotId)) continue;
                     const sampledAt = Date.now();
                     const pageData = await this.robotPageLoad(bridge.token, bridge.robotId);
+                    const after = await config();
+                    if (!ownsReading() || !after?.enabled || !sameRobot(after, bridge.token, bridge.robotId)) continue;
                     const viewers = this._extractRobotViewers(pageData, bridge.robotId);
-                    if (this.chatBridges.get(streamId) !== bridge || bridge.stopped) continue;
-                    this.setRsViewerCount(bridge.userId, viewers, bridge.managedStreamId || null,
+                    this.setRsViewerCount(bridge.userId, viewers, slot,
                         { streamId, sampledAt, count: viewers, token: bridge.token, robotId: bridge.robotId });
                 } catch { /* transient — keep the last cached value */ }
+                finally { read.close(); }
             }
         }, { jitterMs: 5000 });
     }
@@ -188,6 +199,24 @@ class RobotStreamerService {
         }
     }
 
+    // A saved change invalidates reads already awaiting a provider, even if the same robot
+    // is saved again before an earlier read returns.
+    beginViewerRead(userId, slotId, streamId = null) {
+        const key = viewerSlot(userId, slotId);
+        let pending = this._rsViewerReads.get(key);
+        if (!pending) this._rsViewerReads.set(key, pending = new Set());
+        const read = { streamId };
+        pending.add(read);
+        return {
+            setStream: (id) => { read.streamId = id; },
+            current: () => this._rsViewerReads.get(key) === pending && pending.has(read),
+            close: () => {
+                pending.delete(read);
+                if (!pending.size && this._rsViewerReads.get(key) === pending) this._rsViewerReads.delete(key);
+            },
+        };
+    }
+
     /**
      * Cache a RobotStreamer viewer count for a user's stream slot.
      * Called from the validate endpoint when the broadcaster polls. Keyed per slot so
@@ -206,25 +235,39 @@ class RobotStreamerService {
         this._rsViewerCounts.set(key, { count: Number(count) || 0, fetchedAt: Date.now(), measurement });
     }
 
-    async hasRsViewerMeasurement(stream) {
-        const cached = this._rsViewerCounts.get(`${stream.user_id}:${stream.managed_stream_id || 0}`);
-        const measurement = cached?.measurement;
-        if (!isCurrent(measurement, stream, 120000)) return false;
-        const count = viewerCount(measurement.count);
-        if (count == null || count !== cached.count) return false;
-        if (measurement.robotId == null) return false;
+    async readRsViewerCount(stream) {
+        const key = viewerSlot(stream.user_id, stream.managed_stream_id);
+        const cached = this._rsViewerCounts.get(key);
+        const count = this.getRsViewerCount(stream.user_id, stream.managed_stream_id);
+        if (!cached?.measurement) return { count, complete: false };
         const current = await this.getIntegrationForStream(stream);
-        return !!current?.enabled && !!measurement.credential && viewerCredential(current.token) === measurement.credential
+        const entry = this._rsViewerCounts.get(key);
+        const measurement = entry?.measurement;
+        const matches = !!current?.enabled && !!measurement?.credential && measurement.robotId != null
+            && viewerCredential(current.token) === measurement.credential
             && String(current.robot_id) === String(measurement.robotId);
+        if (!matches || Date.now() - entry.fetchedAt > 120000) return { count: 0, complete: false };
+        // A newer reading may have arrived during the config read. Return its number and proof together.
+        return { count: entry.count, complete: isCurrent(measurement, stream, 120000) && viewerCount(measurement.count) === entry.count };
+    }
+
+    async hasRsViewerMeasurement(stream) {
+        return (await this.readRsViewerCount(stream)).complete;
     }
 
     clearRsViewerCount(userId, managedStreamId) {
-        this._rsViewerCounts.delete(`${userId}:${managedStreamId || 0}`);
+        const key = viewerSlot(userId, managedStreamId);
+        this._rsViewerCounts.delete(key);
+        this._rsViewerReads.delete(key);
     }
 
     clearStreamViewerCount(streamId) {
         for (const [key, entry] of this._rsViewerCounts) {
             if (Number(entry.measurement?.streamId) === Number(streamId)) this._rsViewerCounts.delete(key);
+        }
+        for (const [key, pending] of this._rsViewerReads) {
+            for (const read of pending) if (Number(read.streamId) === Number(streamId)) pending.delete(read);
+            if (!pending.size) this._rsViewerReads.delete(key);
         }
     }
 
@@ -236,7 +279,7 @@ class RobotStreamerService {
         const cached = this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`);
         if (!cached) return 0;
         if (Date.now() - cached.fetchedAt > 120000) {
-            this.clearRsViewerCount(userId, managedStreamId);
+            this._rsViewerCounts.delete(viewerSlot(userId, managedStreamId));
             return 0;
         }
         return cached.count;
@@ -624,7 +667,8 @@ class RobotStreamerService {
         if (integration.mirror_chat === 0) return null;
 
         const existingBridge = this.chatBridges.get(stream.id);
-        if (existingBridge) return existingBridge;
+        if (existingBridge?.token === integration.token && existingBridge.robotId === String(integration.robot_id)) return existingBridge;
+        if (existingBridge) this.stopChatBridge(stream.id);
 
         if (!integration.chat_url) {
             try {
@@ -635,6 +679,7 @@ class RobotStreamerService {
             }
         }
 
+        if (!integration?.enabled || integration.mirror_chat === 0 || !integration.token || !integration.robot_id || !integration.chat_url) return null;
         const bridge = {
             streamId: stream.id,
             userId: stream.user_id,

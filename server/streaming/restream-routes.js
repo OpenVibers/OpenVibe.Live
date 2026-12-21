@@ -357,8 +357,12 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         const updated = await db.updateRestreamDestination(dest.id, updates);
-        if (updates.enabled === 0 || ['channel_url', 'managed_stream_id', 'server_url', 'stream_key']
-            .some((key) => updates[key] !== undefined && updates[key] !== dest[key])) {
+        const changed = (key) => updates[key] !== undefined && updates[key] !== dest[key];
+        const relayRetargeted = changed('channel_url') || changed('managed_stream_id');
+        const relayDisabled = changed('chat_relay') && updates.chat_relay === 0;
+        if (updates.enabled === 0 || relayDisabled || relayRetargeted) chatRelayService.stopForDestination(dest.id);
+        if (updates.enabled === 0 || relayRetargeted || changed('server_url') || changed('stream_key')
+            || (dest.platform === 'kick' && relayDisabled)) {
             restreamManager.clearDestinationViewerCount(dest.id);
         }
 
@@ -382,10 +386,10 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
 
         // If chat_relay or channel_url changed, sync relay bridges for live streams
-        if (updates.chat_relay !== undefined || updates.channel_url !== undefined || updates.enabled !== undefined) {
-            try { chatRelayService.syncForUser(req.user.id); } catch (err) {
+        if (updates.chat_relay !== undefined || relayRetargeted || updates.enabled !== undefined) {
+            chatRelayService.syncForUser(req.user.id).catch((err) => {
                 console.warn('[ChatRelay] Sync after update failed:', err.message);
-            }
+            });
         }
 
         res.json({ destination: sanitizeDest(updated) });

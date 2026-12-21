@@ -76,13 +76,14 @@ function placesFromDestinations(destinations, existingPlatforms = []) {
 
 const sampleKey = (d, at) => JSON.stringify([d?.platform, d?.channel_ref, at]);
 
-function countsComplete(destinations, from, observedAt, rejectedFuture) {
+function receipt(destinations, from, observedAt, rejectedFuture, excluded) {
     const now = Date.now();
-    return destinations.every((d) => {
+    const peakDestinations = destinations.filter((d) => {
         const at = atMs(d?.at);
         return viewerCount(d?.viewers) != null && from != null && at != null
             && at >= from && at <= observedAt && now - at <= CACHE_MS && !rejectedFuture.has(sampleKey(d, at));
     });
+    return { destinations, peakDestinations, complete: !excluded && peakDestinations.length === destinations.length };
 }
 
 async function destinationsForSlot(managedStreamId, { streamId = null, startedAt = null, injected = null } = {}) {
@@ -99,27 +100,29 @@ async function destinationsForSlot(managedStreamId, { streamId = null, startedAt
     const t = Date.now();
     const hit = cache.get(key);
     if (hit && hit.until > t) {
-        return { destinations: hit.destinations, complete: !hit.excluded && countsComplete(hit.destinations, from, hit.observedAt, hit.rejectedFuture) };
+        return receipt(hit.destinations, from, hit.observedAt, hit.rejectedFuture, hit.excluded);
     }
     try {
         const r = await client.destinationViewers(managedStreamId);
-        if (!r || !Array.isArray(r.destinations)) return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
+        if (!r || !Array.isArray(r.destinations)) return { destinations: hit ? belongs(hit.destinations) : [], peakDestinations: [], complete: false };
         const destinations = belongs(r.destinations);
         const excluded = destinations.length !== r.destinations.length;
         const observedAt = Date.now();
-        // Re-fetching the same observation after its impossible clock time passes isn't
-        // a new measurement. Retain rejections only for rows still in this response.
-        const rejectedFuture = new Set();
+        // Retain an impossible timestamp across refetches, not just when it appears in
+        // consecutive responses. Once past the freshness limit it cannot be a peak anyway.
+        const rejectedFuture = new Set((cache.get(key) || hit)?.rejectedFuture);
+        for (const sample of rejectedFuture) {
+            if (JSON.parse(sample)[2] < observedAt - CACHE_MS) rejectedFuture.delete(sample);
+        }
         for (const d of destinations) {
             const at = atMs(d?.at);
-            if (at == null) continue;
-            const sample = sampleKey(d, at);
-            if (at > observedAt || hit?.rejectedFuture.has(sample)) rejectedFuture.add(sample);
+            if (at != null && at > observedAt) rejectedFuture.add(sampleKey(d, at));
         }
+        while (rejectedFuture.size > 64) rejectedFuture.delete(rejectedFuture.values().next().value);
         cache.set(key, { until: t + CACHE_MS, destinations, excluded, observedAt, rejectedFuture });
-        return { destinations, complete: !excluded && countsComplete(destinations, from, observedAt, rejectedFuture) };
+        return receipt(destinations, from, observedAt, rejectedFuture, excluded);
     } catch {
-        return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
+        return { destinations: hit ? belongs(hit.destinations) : [], peakDestinations: [], complete: false };
     }
 }
 
@@ -129,11 +132,11 @@ async function notePeaks(streamId, destinations, startedAt = null) {
     const from = atMs(startedAt);
     const db = require('../db/database');
     for (const d of destinations) {
-        if (d.viewers == null) continue;
-        // Only a sample from inside this broadcast may set its peak (12-17): a stale or carried-over
-        // count — even a big one — must never become the new broadcast's recorded peak.
-        if (from != null) { const a = atMs(d.at); if (a == null || a < from) continue; }
-        await db.recordDestinationPeak(streamId, String(d.platform || '').toLowerCase(), d.viewers).catch(() => {});
+        const count = viewerCount(d.viewers);
+        const at = atMs(d.at);
+        // Only a sample from inside this broadcast may set its peak.
+        if (count == null || (at != null && at > Date.now()) || (from != null && (at == null || at < from))) continue;
+        await db.recordDestinationPeak(streamId, String(d.platform || '').toLowerCase(), count).catch(() => {});
     }
 }
 

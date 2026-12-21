@@ -19,7 +19,6 @@ const path = require('path');
     restream.getExternalViewerCountsForUser = async (userId) => (userId === 1
         ? { total: 4, breakdown: [{ platform: 'twitch', count: 3 }, { platform: 'kick', count: 1 }] }
         : { total: 0, breakdown: [] });
-    rs.getRsViewerCount = (userId) => (userId === 1 ? 2 : 5);
     rs.chatBridges = new Map([[3407, {}]]);          // stream 3407's RobotStreamer bridge is on; stream 9's is not
     rs._activePublish = new Set();
     bs.getViewerCount = (id) => (id === 3407 ? 7 : 0);

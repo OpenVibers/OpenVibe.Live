@@ -140,14 +140,14 @@ class ChatRelayService {
         }
         for (const dest of destinations) {
             if (!dest.enabled || !dest.chat_relay || !dest.channel_url) continue;
-            this.startBridge(stream.id, dest);
+            this.startBridge(stream.id, dest, stream.started_at);
         }
     }
 
     /**
      * Start a single chat relay bridge for a destination.
      */
-    startBridge(streamId, dest) {
+    startBridge(streamId, dest, streamStartedAt) {
         const key = `${streamId}:${dest.id}`;
         if (this.bridges.has(key)) return; // already running
 
@@ -175,6 +175,7 @@ class ChatRelayService {
             key,
             streamId,
             destId: dest.id,
+            streamStartedAt,
             platform: parsed.platform,
             channelName: parsed.channelName,
             chatroomId: parsed.chatroomId || null, // Kick chatroom ID from URL query
@@ -235,6 +236,12 @@ class ChatRelayService {
         }
     }
 
+    stopForDestination(destId) {
+        for (const bridge of this.bridges.values()) {
+            if (bridge.destId === destId) this.stopBridge(bridge.streamId, destId);
+        }
+    }
+
     /**
      * Stop all bridges for a user's streams.
      */
@@ -274,8 +281,8 @@ class ChatRelayService {
             for (const [key, bridge] of this.bridges) {
                 if (bridge.streamId !== stream.id) continue;
                 const dest = destinations.find(d => d.id === bridge.destId);
-                if (!dest || !dest.enabled || !dest.chat_relay || !dest.channel_url) {
-                    console.log(`[ChatRelay] Stopping bridge ${key} — relay disabled or destination removed`);
+                if (!dest || !dest.enabled || !dest.chat_relay || !dest.channel_url || dest.channel_url !== bridge.channelUrl) {
+                    console.log(`[ChatRelay] Stopping bridge ${key} — relay disabled or destination changed`);
                     this._teardown(bridge);
                     this.bridges.delete(key);
                 }
@@ -286,7 +293,7 @@ class ChatRelayService {
                 if (!dest.enabled || !dest.chat_relay || !dest.channel_url) continue;
                 if (!this.hasBridge(stream.id, dest.id)) {
                     console.log(`[ChatRelay] Starting new bridge for dest ${dest.id} (${dest.platform}) on stream ${stream.id}`);
-                    this.startBridge(stream.id, dest);
+                    this.startBridge(stream.id, dest, stream.started_at);
                 }
             }
         }
@@ -316,9 +323,11 @@ class ChatRelayService {
      * @param {number} destId — restream destination ID
      * @returns {number|null}
      */
-    getViewerCount(destId) {
+    getViewerCount(destId, streamId = null, channelUrl = null) {
         for (const [, bridge] of this.bridges) {
-            if (bridge.destId === destId && bridge.viewerCount != null) {
+            if (!bridge.stopped && bridge.destId === destId && bridge.viewerCount != null
+                && (streamId == null || bridge.streamId === streamId)
+                && (channelUrl == null || bridge.channelUrl === channelUrl)) {
                 return bridge.viewerCount;
             }
         }
@@ -328,9 +337,11 @@ class ChatRelayService {
      * Get platform live status for a specific destination via Kick Pusher events.
      * Returns true/false if known, null if unknown.
      */
-    getPlatformLive(destId) {
+    getPlatformLive(destId, streamId = null, channelUrl = null) {
         for (const bridge of this.bridges.values()) {
-            if (bridge.destId === destId && bridge.platformLive != null) {
+            if (!bridge.stopped && bridge.destId === destId && bridge.platformLive != null
+                && (streamId == null || bridge.streamId === streamId)
+                && (channelUrl == null || bridge.channelUrl === channelUrl)) {
                 return bridge.platformLive;
             }
         }
@@ -404,11 +415,13 @@ class ChatRelayService {
                     count: measuredCount,
                     platformLive: measuredLive,
                     providerRequired: true,
+                    broadcastStartedAt: bridge.streamStartedAt,
                     providerId: broadcast?.id || broadcast?.start_time || broadcast?.started_at,
+                    providerIdFromStart: !broadcast?.id,
                     providerStart: broadcast?.start_time || broadcast?.started_at,
                 },
             );
-        } catch { return true; /* restream manager not available — non-critical */ }
+        } catch { return false; /* no cache ownership confirmation */ }
     }
 
     _noteKickViewerEvent(bridge, count, live, broadcast) {
@@ -631,6 +644,11 @@ class ChatRelayService {
     async _connectKick(bridge) {
         if (bridge.stopped) return;
 
+        if (bridge.streamStartedAt == null) {
+            try { bridge.streamStartedAt = (await db.getStreamById(bridge.streamId))?.started_at; } catch { /* relay chat still works */ }
+            if (bridge.stopped) return;
+        }
+
         // Step 1: Resolve chatroom ID (and channel ID for viewer-count) — use pre-parsed from URL, or try API
         let chatroomId = bridge.chatroomId;
         if (!chatroomId) {
@@ -742,9 +760,8 @@ class ChatRelayService {
                     if (msg.channel && msg.channel.startsWith('channel.') && msg.event && !msg.event.startsWith('pusher')) {
                         const payload = safeJsonParse(msg.data);
                         const count = payload?.viewer_count ?? payload?.viewers ?? payload?.livestream?.viewer_count;
-                        if (count != null) {
-                            bridge.viewerCount = count;
-                            this._pushViewerCountToCache(bridge);
+                        if (count != null && bridge.platformLive === true) {
+                            this._noteKickViewerEvent(bridge, count, true, payload?.livestream || payload);
                         }
                         console.log(`[ChatRelay] Kick channel event: ${msg.event} (viewers: ${count ?? 'N/A'}) for ${bridge.channelName}`);
                     }

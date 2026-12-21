@@ -36,12 +36,13 @@ const aiCountedFor = async (userId) => {
 async function liveCounts(ls) {
     const robotStreamerService = require('../integrations/robotstreamer-service');
     const slotId = ls.managed_stream_id || null;
-    const rsVc = robotStreamerService.getRsViewerCount(ls.user_id, slotId);
     const hasBridge = robotStreamerService.chatBridges.has(ls.id);
     let hasPublish = robotStreamerService._activePublish?.has(ls.id);
     try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
     const rsActive = !!(hasBridge || hasPublish);
-    let externalComplete = !rsActive || await robotStreamerService.hasRsViewerMeasurement(ls).catch(() => false);
+    const reading = rsActive ? await robotStreamerService.readRsViewerCount(ls).catch(() => ({ count: 0, complete: false })) : { count: 0, complete: true };
+    const rsVc = reading.count;
+    let externalComplete = reading.complete;
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId, ls);
     if (ext && ext.complete === false) externalComplete = false;
     // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
@@ -61,7 +62,7 @@ async function liveCounts(ls) {
                 ext.breakdown = [...(ext.breakdown || []), ...extra];
                 ext.total = (Number(ext.total) || 0) + extra.reduce((n, p) => n + (p.count || 0), 0);
             }
-            await destViewers.notePeaks(ls.id, destinations, ls.started_at);
+            await destViewers.notePeaks(ls.id, result?.peakDestinations ?? [], ls.started_at);
         }
     } catch { externalComplete = false; /* OpenRestream data was unavailable */ }
     let sockets = 0;
