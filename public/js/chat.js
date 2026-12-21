@@ -1102,6 +1102,7 @@ function setupFullscreenChatOverlay() {
 let _chatStaging = null;
 let _chatHydrating = false;
 let _chatLiveDuringHydrate = [];
+let _chatLiveCrossfeedDuringHydrate = [];
 let _chatHydrateGen = 0;
 let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
@@ -1320,6 +1321,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
 
     _chatHydrating = true;
     _chatLiveDuringHydrate = [];
+    _chatLiveCrossfeedDuringHydrate = [];
     let payload = null;
     try {
         // Emotes first — otherwise parseEmotes falls back to plain text and historical messages show
@@ -1347,10 +1349,13 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         _swapChatHistory(messages, _renderHistoryOffscreen(now, () => _renderHistoryPayload(pieces[0])));
         messages.dataset.room = room;
         _chatCacheWrite(room, payload);
-        // 3. Live messages that raced the fetch.
+        // 3. Live messages that raced the fetch (main timeline and cross-feed).
         const late = _chatLiveDuringHydrate;
         _chatLiveDuringHydrate = [];
         late.forEach((m) => addChatMessage(m));
+        const lateCrossfeed = _chatLiveCrossfeedDuringHydrate;
+        _chatLiveCrossfeedDuringHydrate = [];
+        lateCrossfeed.forEach((m) => _handleGlobalFeedMessage(m));
         // Older rows as the reader scrolls up to them (a sentinel above the oldest row, 400 px ahead), so a visit does
         // not build ~1000 rows a phone then has to lay out on every new message. 11-29: no rows built ahead in idle
         // moments either. That built ~150 more at every load (201 rows, 2,722 of an offline channel's 7,371 nodes, for
@@ -1379,6 +1384,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         });
         older();
     } else {
+        _chatLiveCrossfeedDuringHydrate = [];
         messages.querySelector(':scope > .chat-loading-history')?.remove();
     }
 
@@ -6057,6 +6063,9 @@ function _handleGlobalFeedMessage(msg) {
     // A notice (go-live, saved broadcast, Rundown) is a card here too, and the channel's own copy of it is not repeated
     const ev = _chatEventOf(msg);
     if (ev) { renderChatEventCard(ev, { isGlobal: true }); return; }
+
+    // A live cross-feed row that lands during history hydration is re-added after the swap.
+    if (_chatHydrating && !_loadingHistory && msg.id != null) _chatLiveCrossfeedDuringHydrate.push(msg);
 
     const el = _buildCrossfeedEl(msg);
 
