@@ -522,8 +522,10 @@ class RobotStreamerService {
 
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
         const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
+        // Broadcaster and older clients echo the saved target when changing only preferences.
+        // Do not make those writes wait for the roster; a submitted token or new target still must validate.
         const needsValidation = !!providedToken
-            || !!providedRobot
+            || (!!providedRobot && providedRobot !== existing?.robot_id)
             || (!existing && updates.enabled)
             || (!!updates.enabled && (!existing?.token || !existing?.robot_id));
 

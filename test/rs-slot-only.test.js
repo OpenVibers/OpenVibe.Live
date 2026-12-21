@@ -222,7 +222,7 @@ let server;
     // The visible robot-page owner is a hint; it must not confirm a token by itself.
     const base = '/api/robotstreamer/integration';
     const target = (id, token) => ({ managed_stream_id: a3, robot_input: String(id), ...(token ? { token } : {}) });
-    let rosterReads = 0, holdSettings, holdPage, explicitFailure = false;
+    let rosterReads = 0, targetPageReads = 0, holdSettings, holdPage, explicitFailure = false;
     let ownerRobots = [31, 32], mode = 'ready';
     const deferred = () => {
         let start, release;
@@ -231,6 +231,7 @@ let server;
         return { start, started, waiting, release };
     };
     rs.robotPageLoad = async (_credential, id, { signal } = {}) => {
+        targetPageReads++;
         if (holdPage) {
             assert.ok(signal, 'optional provider work carries a deadline');
             holdPage.start();
@@ -299,6 +300,20 @@ let server;
             res.json.integration.robot_id, res.json.integration.owner_name], [true, true, true, '32', 'robot-owner']);
         assert.ok(!JSON.stringify(res.json).includes('opaque-updated'));
     };
+    const savedTarget = row => [row.token, row.robot_id, row.owner_id, row.owner_name, row.stream_name,
+        row.chat_url, row.control_url, row.rtc_sfu_url, row.last_validated_at];
+    const savePreferences = async (label, targetFields, enabled, mirror_chat, before) => {
+        const saved = await db.getRobotStreamerIntegrationBySlot(1, a3);
+        const result = await call('PUT', base, 1, { managed_stream_id: a3, enabled, mirror_chat, ...targetFields });
+        assert.deepStrictEqual([result.status, result.json?.integration?.enabled, result.json?.integration?.mirror_chat],
+            [200, enabled, mirror_chat], label);
+        assert.deepStrictEqual([targetPageReads, rosterReads], before, label + ': no provider reads');
+        assert.deepStrictEqual(result.json.integration.available_robots, [], label);
+        assert.strictEqual(result.json.integration.robot_list_available, null, label);
+        const current = await db.getRobotStreamerIntegrationBySlot(1, a3);
+        assert.deepStrictEqual([!!current.enabled, !!current.mirror_chat], [enabled, mirror_chat], label);
+        assert.deepStrictEqual(savedTarget(current), savedTarget(saved), label + ': preserves verified target');
+    };
     for (const [caseName, robotIds, isDown, expected] of [
         ['timely', [31, 32], false, [true, ['31', '32']]],
         ['partial', [31], false, [true, ['31']]],
@@ -315,6 +330,14 @@ let server;
         const full = await call('GET', baseGet, 1);
         snapshot(full);
         assert.deepStrictEqual([full.json.integration.robot_list_available, full.json.integration.available_robots.map(robot => robot.robot_id)], expected, caseName);
+        const providerReads = [targetPageReads, rosterReads];
+        await savePreferences(caseName + ' Broadcaster disable', { robot_input: '32', token: '' }, false, true, providerReads);
+        await savePreferences(caseName + ' Broadcaster enable', { robot_input: '32', token: '' }, true, true, providerReads);
+        await savePreferences(caseName + ' Broadcaster mute', { robot_input: '32', token: '' }, true, false, providerReads);
+        await savePreferences(caseName + ' Studio omits unchanged robot', {}, false, false, providerReads);
+        await savePreferences(caseName + ' older client sends robot_id', { robot_id: 32 }, true, false, providerReads);
+        await savePreferences(caseName + ' existing picker URL form',
+            { robot_input: 'https://robotstreamer.example/robot/32' }, true, true, providerReads);
     }
     // Release each optional provider stage only after the immediate settings route answers.
     // Any regression that tries the provider for settings-only instead will hit this short assertion timeout.
@@ -338,10 +361,33 @@ let server;
             const bare = await within(call('GET', baseGet + '&settings_only=1', 1));
             snapshot(bare);
             assert.deepStrictEqual(bare.json.integration.available_robots, []);
+            const providerReads = [targetPageReads, rosterReads];
+            await within(savePreferences('independent of held optional ' + phase,
+                { robot_input: '32', token: '' }, false, false, providerReads));
+            await within(savePreferences('still independent of held optional ' + phase,
+                { robot_id: '32' }, true, true, providerReads));
         } finally { gate.release(); }
         snapshot(await full);
         holdSettings = holdPage = null;
     }
+
+    // Echoing the saved target is not an ownership change. An explicit token, including
+    // one submitted with the same target, still has to prove the selected robot belongs to it.
+    ownerRobots = [32];
+    mode = 'down';
+    const previousTarget = savedTarget(await db.getRobotStreamerIntegrationBySlot(1, a3));
+    let providerReads = [targetPageReads, rosterReads];
+    const refusedReplacement = await call('PUT', base, 1, { ...target(32, 'opaque-initial'), enabled: false });
+    assert.strictEqual(refusedReplacement.status, 400);
+    assert.deepStrictEqual([targetPageReads, rosterReads], providerReads.map(count => count + 1));
+    assert.deepStrictEqual(savedTarget(await db.getRobotStreamerIntegrationBySlot(1, a3)), previousTarget);
+    mode = 'ready';
+    providerReads = [targetPageReads, rosterReads];
+    const replacement = await call('PUT', base, 1, { ...target(32, 'opaque-initial'), enabled: true });
+    assert.deepStrictEqual([replacement.status, replacement.json?.integration?.robot_id], [200, '32']);
+    assert.deepStrictEqual([targetPageReads, rosterReads], providerReads.map(count => count + 1));
+    assert.strictEqual((await db.getRobotStreamerIntegrationBySlot(1, a3)).token, 'opaque-initial');
+
     server.close();
 
     quiet('rs-slot-only: ok');
