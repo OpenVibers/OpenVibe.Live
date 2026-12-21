@@ -907,13 +907,12 @@ function createStyleSource(options = {}) {
         }
 
         if (!reader || revalidateMessages) {
-            // A delayed first response (or injected async policy) can already be stale.
-            // Read Chat's authoritative eligibility again and only use this fresh text.
+            // A delayed first response (or injected async policy) can already be stale. All permission
+            // checks and opt-out lookups above precede this final Chat snapshot, and nothing awaits after
+            // it: Chat's response is the authoritative consent/deletion/filter/relay state at return time.
             let refreshed;
             try { refreshed = extractMessages(await read(broadcast.id, limit, id, true)); }
             catch { refreshed = { ok: false, rows: [] }; }
-            const afterRefresh = await reauthorize(broadcast.id);
-            if (afterRefresh !== 'ok') return finishReauth(afterRefresh);
             if (!refreshed.ok) {
                 cache.delete(key);
                 abandon();

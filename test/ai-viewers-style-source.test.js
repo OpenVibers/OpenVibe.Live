@@ -1468,6 +1468,45 @@ async function main() {
         }
     });
 
+    await check('source: no permission await follows the final Chat snapshot', async () => {
+        const order = [];
+        let consentCalls = 0;
+        let chatRows = threeRows(NOW, ['stale one', 'stale two', 'stale three']);
+        const source = createStyleSource({
+            now: () => NOW,
+            ttlMs: 1000,
+            resolveBroadcast: async () => { order.push('broadcast'); return LIVE; },
+            isAiDerivationEnabled: async () => {
+                consentCalls++;
+                order.push('consent');
+                // The permission check that follows the initial read observes an author opt-out / filter /
+                // relay hide; the final snapshot after it must be the one returned.
+                if (consentCalls === 4) chatRows = threeRows(NOW, ['fresh one', 'fresh two', 'fresh three']);
+                return true;
+            },
+            readMessages: async () => { order.push('initial-read'); return { messages: chatRows }; },
+            revalidateMessages: async () => { order.push('final-read'); return { messages: chatRows }; },
+        });
+        assert.deepStrictEqual(await source.rows(CHANNEL), ['fresh one', 'fresh two', 'fresh three']);
+        assert.strictEqual(order[order.length - 1], 'final-read', 'final Chat snapshot is the last awaited step');
+        assert.strictEqual(order.filter((x) => x === 'final-read').length, 1);
+
+        // If Chat's final snapshot is unavailable/ineligible, no stale earlier text is returned or cached.
+        let finalOk = true;
+        const source2 = createStyleSource({
+            now: () => NOW,
+            ttlMs: 1000,
+            isAiDerivationEnabled: async () => true,
+            resolveBroadcast: async () => LIVE,
+            readMessages: async () => ({ messages: threeRows(NOW, ['keep one', 'keep two', 'keep three']) }),
+            revalidateMessages: async () => (finalOk ? { messages: threeRows(NOW, ['new one', 'new two', 'new three']) } : { messages: [] }),
+        });
+        assert.deepStrictEqual(await source2.rows(CHANNEL), ['new one', 'new two', 'new three']);
+        finalOk = false;
+        assert.deepStrictEqual(await source2.rows(CHANNEL), [], 'empty final snapshot never falls back to the earlier read');
+        assert.ok(!JSON.stringify(source2.debugState()).includes('keep one'));
+    });
+
     await check('source: older pending lookup cannot override newer result or cancel another channel variant', async () => {
         const gate = deferred(), started = deferred();
         let calls = 0;
