@@ -54,16 +54,24 @@ router.get('/integration', requireAuth, async (req, res) => {
         const slotId = await resolveSlotId(req, res);
         if (slotId === false) return;
 
-        const row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
+        const readSlot = () => db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        let row = slotId ? await readSlot() : null;
         let availableRobots = [];
 
-        // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
-        if (row?.token && row?.robot_id) {
-            try {
-                availableRobots = await robotStreamerService.cachedRobots(row.token, row.robot_id);
-            } catch {
-                // Non-fatal — dropdown just stays empty, user can re-validate
+        // The provider wait can overlap a save, login or removal. Re-read the slot
+        // before adopting targets, and never retry a selection the slot has left.
+        for (let attempt = 0; row?.token && row?.robot_id && attempt < 3; attempt++) {
+            const { token, robot_id: robotId } = row;
+            let targets;
+            try { targets = await robotStreamerService.cachedRobots(token, robotId); }
+            catch { /* Provider failure is non-fatal and must not cache an empty result. */ }
+            row = await readSlot();
+            if (row?.token !== token || row?.robot_id !== robotId || targets === null) continue;
+            if (targets !== undefined) {
+                if (!robotStreamerService.isCurrentRobots(token, robotId, targets)) continue;
+                availableRobots = targets;
             }
+            break;
         }
 
         res.json({
@@ -118,17 +126,15 @@ router.post('/integration/login', requireAuth, async (req, res) => {
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
-        // Relinking to a (possibly different) account supersedes the former
-        // account's cached target list for this slot.
         const prior = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-        if (prior?.token && prior.token !== login.token) robotStreamerService.invalidateRobotsCache(prior.token);
-
-        // Persist the fetched token (write-only) so the user never has to paste it.
-        await db.upsertRobotStreamerIntegration(req.user.id, {
+        // Persist the fetched token (write-only), then fence both accounts so a
+        // GET cannot repopulate the former token's list during the write.
+        const linked = await db.upsertRobotStreamerIntegration(req.user.id, {
             token: login.token,
             owner_id: login.user_id || undefined,
             owner_name: login.user_name || undefined,
         }, slotId);
+        for (const token of new Set([prior?.token, linked?.token])) robotStreamerService.invalidateRobotsCache(token);
 
         // If the account has exactly one robot, fully configure + validate it now so
         // the user only has to hit Save (or nothing, if they enable it).

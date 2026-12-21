@@ -19,6 +19,7 @@ const http = require('http');
 const express = require('express');
 
 process.env.NODE_ENV = 'test';
+process.env.LIVE_DRILL = '1'; // no RobotStreamer polling alongside inert fixture requests
 const quiet = console.log;
 console.log = () => {};
 console.warn = () => {};
@@ -91,25 +92,18 @@ const TTL = 5 * 60_000;
     const [c1, c2] = await Promise.all([p1, p2]);
     check('concurrent cold reads coalesce', pageLoadCalls === callsBeforeCoalesce + 1 && c1 === c2 && c1[0].robot_id === 'r5');
 
-    // A pending read superseded by invalidation must not RETURN the old targets:
-    // it refetches and resolves with the fresh list.
+    // Invalidate a pending flight. The cache cannot decide whether its slot still exists,
+    // so it must return a superseded marker and leave the next selection to the mounted GET.
     let release2;
     let loads = 0;
-    pageLoadImpl = () => new Promise((resolve) => {
-        loads++;
-        release2 = () => resolve({ robots: [{ robots: [{ robot_id: loads === 1 ? 'old' : 'new', robot_name: 'R', status: 'offline', viewers: 0 }] }] });
-    });
+    pageLoadImpl = async () => {
+        if (++loads === 1) await new Promise((resolve) => { release2 = resolve; });
+        return { robots: [{ robots: [{ robot_id: 'r1' }] }] };
+    };
     const staleRead = robotStreamerService.cachedRobots('tok-stale', 'r1');
     robotStreamerService.invalidateRobotsCache('tok-stale');
     release2();
-    // Let the fenced loader start its refetch, then release it fresh.
-    for (let i = 0; i < 100 && loads < 2; i++) await new Promise((r) => setImmediate(r));
-    if (loads >= 2) release2();
-    const fenced = await Promise.race([
-        staleRead,
-        new Promise((resolve) => setTimeout(() => resolve([]), 5000)),
-    ]);
-    check('pending read fenced by invalidation returns fresh targets', fenced[0]?.robot_id === 'new' && loads >= 2);
+    check('superseded cache lookup neither returns targets nor refetches', await staleRead === null && loads === 1);
 
     pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }] }] });
 
@@ -126,7 +120,7 @@ const TTL = 5 * 60_000;
 
     // Invalidation state does not grow per token: one generation counter, no map.
     for (let i = 0; i < 600; i++) robotStreamerService.invalidateRobotsCache(`tok-gen-${i}`);
-    check('invalidation state is bounded (no per-token generation map)', robotStreamerService._robotsGens === undefined && typeof robotStreamerService._robotsGen === 'number');
+    check('invalidation state is bounded (no retained generations or completed flights)', robotStreamerService._robotsGens === undefined && robotStreamerService._robotsGen === undefined && robotStreamerService._robotsInflight.size === 0);
 
     // Served: two GETs for one slot make one outbound page load.
     pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
@@ -144,15 +138,24 @@ const TTL = 5 * 60_000;
     app.use('/api/robotstreamer', require('../server/integrations/routes'));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => server.once('listening', r));
-    const get = () => new Promise((resolve, reject) => {
-        const req = http.request({ hostname: '127.0.0.1', port: server.address().port, path: `/api/robotstreamer/integration?managed_stream_id=${slotId}`, method: 'GET', agent: false, headers: { 'x-test-user': '41' } }, (res) => {
-            let text = '';
-            res.on('data', (c) => { text += c; });
-            res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+    const send = (method = 'GET', suffix = '', body = null, slot = slotId) => new Promise((resolve, reject) => {
+        const text = body == null ? null : JSON.stringify(body);
+        const headers = { 'x-test-user': '41' };
+        if (text != null) {
+            headers['content-type'] = 'application/json';
+            headers['content-length'] = Buffer.byteLength(text);
+        }
+        const req = http.request({ hostname: '127.0.0.1', port: server.address().port,
+            path: `/api/robotstreamer/integration${suffix}?managed_stream_id=${slot}`, method, agent: false, headers }, (res) => {
+            let response = '';
+            res.on('data', (c) => { response += c; });
+            res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(response) }));
         });
         req.on('error', reject);
-        req.end();
+        req.setTimeout(5000, () => req.destroy(new Error('fixture request timed out')));
+        req.end(text);
     });
+    const get = () => send();
     const before = pageLoadCalls;
     const g1 = await get();
     const g2 = await get();
@@ -164,7 +167,159 @@ const TTL = 5 * 60_000;
     await robotStreamerService.upsertIntegration(41, { mirror_chat: false }, slotId);
     await robotStreamerService.cachedRobots('tok-served', 'r1');
     check('settings-only save invalidates cached targets', pageLoadCalls === callsBeforeSave + 1);
-    server.close();
+    // The committed request uses the current slot row, even when another slot shares its
+    // account's cache. Serve all reads/writes via the real router and disposable store.
+    const original = 'fixture-old-account', replacement = 'fixture-new-account';
+    const payload = (label, robot = '11') => ({ status: 'ok', title_data: { robot_name: label, owner_name: label },
+        robots: [{ robots: [{ robot_id: robot, robot_name: label, status: 'online', viewers: 2 }] }] });
+    const sharedSlot = Number((await db.createManagedStream({ user_id: 41, channel_id: chan.id, slug: `cache-shared-${runId}`,
+        title: 'cache shared', stream_key: `key-cache-shared-${runId}` })).lastInsertRowid);
+    let requestedAccounts;
+    let loginToken;
+    const load = robotStreamerService.robotPageLoad;
+    robotStreamerService.robotPageLoad = async (token, robot) => {
+        requestedAccounts.push(token);
+        return await load(token, robot);
+    };
+    robotStreamerService._rsApiPost = async (path) => {
+        if (path === '/v1/login') return { status: 'ok', user_id: 7, user_name: loginToken, token: loginToken };
+        if (path === '/v1/get_user_settings') return { robots: [{ robot_id: '11' }, { robot_id: '22' }] };
+        throw new Error('unexpected provider operation');
+    };
+    const reset = async () => {
+        for (const slot of [slotId, sharedSlot]) await db.upsertRobotStreamerIntegration(41, {
+            token: original, robot_id: '11', owner_name: 'before', enabled: 0, mirror_chat: 1,
+        }, slot);
+        for (const token of [original, replacement]) robotStreamerService.invalidateRobotsCache(token);
+        pageLoadImpl = async (token, robot) => payload(token, robot);
+        requestedAccounts = [];
+    };
+    const targets = ({ body }) => body.integration.available_robots.map((robot) => robot.robot_name);
+    const view = (response) => {
+        const { exists, integration } = response.body;
+        return [response.status, exists, integration.robot_id, integration.owner_name, integration.mirror_chat, targets(response)];
+    };
+    const pauseFirstLoad = () => {
+        let started, release;
+        const entered = new Promise((resolve) => { started = resolve; });
+        const hold = new Promise((resolve) => { release = resolve; });
+        pageLoadImpl = async (token, robot) => {
+            if (requestedAccounts.length === 1) {
+                started();
+                return await hold;
+            }
+            return payload(token, robot);
+        };
+        return { entered, release: (body = payload('obsolete targets')) => release(body) };
+    };
+    for (const [name, malformed] of [
+        ['explicit success=false', { success: false, robots: [] }],
+        ['failure with targets', { status: 'failed', robots: payload('old').robots }],
+        ['invalid nested array', { status: 'ok', robots: [{ robots: {} }] }],
+        ['missing robot ID', { status: 'ok', robots: [{ robots: [{ robot_name: 'incomplete' }] }] }],
+        ['nonscalar robot ID', { status: 'ok', robots: [{ robots: [{ robot_id: {} }] }] }],
+    ]) {
+        await reset();
+        pageLoadImpl = async (token, robot) => requestedAccounts.length === 1 ? malformed : payload(token, robot);
+        check(`mounted GET does not cache ${name}`, targets(await get()).length === 0
+            && targets(await get())[0] === original && requestedAccounts.length === 2);
+    }
+    await reset();
+    pageLoadImpl = async () => ({ status: 'ok', robots: [{ robots: [] }] });
+    check('a well-formed empty owner inventory caches', targets(await get()).length === 0
+        && targets(await get()).length === 0 && requestedAccounts.length === 1);
+
+    for (const [name, mutate, expectedToken, expectedRobot] of [
+        ['validate', () => send('POST', '/validate', { robot_input: '11' }), original, '11'],
+        ['settings-only save', () => send('PUT', '', { mirror_chat: false }), original, '11'],
+        ['robot change', () => send('PUT', '', { robot_input: '22' }), original, '22'],
+        ['token replacement', () => send('PUT', '', { token: replacement, robot_input: '22' }), replacement, '22'],
+        ['same-token login', () => { loginToken = original; return send('POST', '/login', { user_name: 'fixture', password: 'fixture-value' }); }, original, '11'],
+        ['new-token login', () => { loginToken = replacement; return send('POST', '/login', { user_name: 'fixture', password: 'fixture-value' }); }, replacement, '11'],
+        ['removal', () => send('DELETE'), null, ''],
+    ]) {
+        await reset();
+        const gate = pauseFirstLoad();
+        const delayed = get();
+        await Promise.race([gate.entered, delayed.then(() => { throw new Error('GET did not wait for its provider'); })]);
+        const mutation = await mutate();
+        const beforeRelease = requestedAccounts.length;
+        // A provider error on an obsolete lookup is superseded just like an obsolete success.
+        gate.release(name === 'validate' ? { ok: false, robots: [] } : undefined);
+        const returned = await delayed;
+        const retried = requestedAccounts.slice(beforeRelease);
+        const next = await get();
+        const expected = expectedToken ? [expectedToken] : [];
+        check(`delayed GET returns current row after ${name}`, mutation.status === 200
+            && returned.status === 200 && next.status === 200 && returned.body.exists === Boolean(expectedToken)
+            && returned.body.integration.robot_id === expectedRobot
+            && JSON.stringify(view(returned)) === JSON.stringify(view(next))
+            && JSON.stringify(targets(returned)) === JSON.stringify(expected)
+            && JSON.stringify(retried) === JSON.stringify(expected)
+            && !Object.hasOwn(returned.body.integration, 'token'));
+    }
+
+    for (const [name, replaceToken] of [
+        ['save', () => send('PUT', '', { token: replacement, robot_input: '22' })],
+        ['login', () => { loginToken = replacement; return send('POST', '/login', { user_name: 'fixture', password: 'fixture-value' }); }],
+    ]) {
+        await reset();
+        await send('GET', '', null, sharedSlot);
+        pageLoadImpl = async (token, robot) => payload(token === original ? 'updated former account' : token, robot);
+        check(`${name} clears the former account for another slot sharing it`, (await replaceToken()).status === 200
+            && targets(await send('GET', '', null, sharedSlot))[0] === 'updated former account');
+    }
+
+    // When the old flight finishes after another slot has warmed the current generation,
+    // it must use that result (not make a third upstream request or overwrite it).
+    await reset();
+    const gate = pauseFirstLoad();
+    const delayed = get();
+    await Promise.race([gate.entered, delayed.then(() => { throw new Error('GET did not wait for its provider'); })]);
+    const changed = await send('PUT', '', { mirror_chat: false });
+    const current = await send('GET', '', null, sharedSlot);
+    gate.release();
+    check('both slots share a current generation after invalidation', changed.status === 200
+        && targets(await delayed)[0] === original && targets(current)[0] === original && requestedAccounts.length === 2);
+    // The same holds if the replacement flight is still in progress. An invalidation
+    // for a different account must not delay or refetch this account's provider load.
+    await reset();
+    let firstRelease, secondRelease, firstEntered, secondEntered;
+    const firstStarted = new Promise((resolve) => { firstEntered = resolve; });
+    const secondStarted = new Promise((resolve) => { secondEntered = resolve; });
+    pageLoadImpl = (token, robot) => {
+        if (requestedAccounts.length === 1) return new Promise((resolve) => {
+            firstRelease = () => resolve(payload('obsolete targets')); firstEntered();
+        });
+        if (requestedAccounts.length === 2) return new Promise((resolve) => {
+            secondRelease = () => resolve(payload(token, robot)); secondEntered();
+        });
+        return Promise.resolve(payload('unexpected extra load'));
+    };
+    const cachedRobots = robotStreamerService.cachedRobots;
+    let joinCurrent;
+    const joined = new Promise((resolve) => { joinCurrent = resolve; });
+    let reads = 0;
+    robotStreamerService.cachedRobots = function (...args) {
+        if (++reads === 3) joinCurrent(true);
+        return cachedRobots.apply(this, args);
+    };
+    const pendingOld = get();
+    await Promise.race([firstStarted, pendingOld.then(() => { throw new Error('first GET did not pause'); })]);
+    const saved = await send('PUT', '', { mirror_chat: false });
+    const pendingNew = send('GET', '', null, sharedSlot);
+    await Promise.race([secondStarted, pendingNew.then(() => { throw new Error('second GET did not pause'); })]);
+    robotStreamerService.invalidateRobotsCache(replacement);
+    firstRelease();
+    const didJoin = await Promise.race([joined, pendingOld.then(() => false)]);
+    secondRelease();
+    const [latestOld, latestNew] = await Promise.all([pendingOld, pendingNew]);
+    robotStreamerService.cachedRobots = cachedRobots;
+    check('delayed and overlapping GETs join one current flight; another account cannot supersede it',
+        didJoin && saved.status === 200 && targets(latestOld)[0] === original && targets(latestNew)[0] === original
+        && requestedAccounts.length === 2);
+
+    await new Promise((resolve) => server.close(resolve));
 
     const failed = results.filter(([, ok]) => !ok);
     quiet(failed.length ? `\n${failed.length} failed` : '\nall passed');
