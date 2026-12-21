@@ -162,7 +162,7 @@ async function heroMoments() {
     } catch { return []; }
 }
 
-const { publicOk, cleanActivities } = require('../ai/hero-copy');
+const { publicOk } = require('../ai/hero-copy');
 const homeCopy = require('../../public/js/home-hero-copy');
 
 async function heroSlogans() {
@@ -175,12 +175,8 @@ async function heroSlogans() {
         const value = await db.getState('home_hero_slogans');
         const stored = typeof value === 'string' ? JSON.parse(value) : value;
         const updated_at = stored?.updated_at;
-        // Recheck saved activities before the shared first-paint/hydration parser. Keep their
-        // order so a given audience phrase selects the same activity before and after hydration.
-        const batch = homeCopy.parse({
-            ...stored, activities: cleanActivities(stored?.activities), ai: true,
-            updated_at, next_at: updated_at + SLOGAN_INTERVAL_MS,
-        }, publicOk);
+        // The same activity contract runs at storage, on the API and when the browser hydrates.
+        const batch = homeCopy.parse({ ...stored, ai: true, updated_at, next_at: updated_at + SLOGAN_INTERVAL_MS }, publicOk);
         if (!batch || (batch.audiences.length < 4 && batch.quips.length < 4)) return fallback('unavailable');
         const { activities, ...copy } = batch;
         return {

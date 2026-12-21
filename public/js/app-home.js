@@ -158,7 +158,10 @@ function _setHeroAudience(copy, phrase) {
     copy.audience.node.textContent = phrase;
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
-    if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    if (act) {
+        act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+        act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+    }
     copy.authored.classList.toggle('is-standby', !!phrase);
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');

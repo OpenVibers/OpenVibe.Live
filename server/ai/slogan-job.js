@@ -4,7 +4,7 @@
  *
  * Each run fuses every AI data source we have — the global chat-AI overview + running memory +
  * timeline, per-USER chat analysis for the most active chatters (running jokes, personalities),
- * recent streamer AI overviews, recent VOD AI overviews and public Rundown topic titles, plus active usernames. It asks
+ * recent streamer AI overviews, recent VOD AI overviews and sourced public Rundown take titles, plus active usernames. It asks
  * the shared LLM for rotating audience words, slogans and activity phrases that reference the real vibe,
  * people, and memes of the site. Stored as a fresh daily batch in site_settings, with a static
  * fallback only for the cold-start / AI-off case.
@@ -89,15 +89,6 @@ async function tick() {
             }
         } catch { /* */ }
 
-        // Ground the prompt in public Rundown topics too. Keep the same input keys so
-        // this job can still reach an older AI during a rolling deploy or rollback.
-        try {
-            const topics = await require('../rundown/read').trending(4);
-            const titles = topics.slice(0, 4).map(t => typeof t?.title === 'string'
-                ? t.title.replace(/\s+/g, ' ').trim().slice(0, 65) : '').filter(Boolean);
-            if (titles.length) global = [global.slice(0, 1480), 'Public Rundown topics: ' + titles.join(' · ')].filter(Boolean).join('\n');
-        } catch { /* Public topic context is optional. */ }
-
         // ── Active chatters (ids) → per-USER chat analysis (running jokes / personalities) ──
         // Chat's top-chatters stat (site-wide, the same 14-day window), then Live drops banned
         // accounts from its own user table before asking Chat for each one's insight.
@@ -138,6 +129,13 @@ async function tick() {
                 .map(async v => ({ name: String(v.title || '').slice(0, 60), text: String((db.getVodAiState && (await db.getVodAiState(v.id))?.ai_overview_short) || v.ai_overview_short || '').replace(/\s+/g, ' ').slice(0, 140) }))))
                 .filter(v => v.text.trim().length > 1);
         } catch { /* */ }
+
+        // Recheck authority last, after the other inputs, so retracting a take while those
+        // reads are in flight never sends its title. Keep the existing AI input shape.
+        try {
+            const titles = await require('../rundown/read').sloganTakeTitles();
+            if (titles.length) global = [global.slice(0, 1480), 'Public Rundown takes: ' + titles.join(' · ')].filter(Boolean).join('\n');
+        } catch { /* Public take context is optional. */ }
 
         const parsed = await aiService.structured('live.hero.slogans', {
             global: String(global || '').slice(0, 4000), users, streamers, vods,

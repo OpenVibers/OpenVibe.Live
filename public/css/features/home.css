@@ -2089,6 +2089,9 @@ body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
     text-shadow: 0 2px 24px rgba(0, 0, 0, .45); text-wrap: balance;
 }
 #page-home .hero #hero-tagline-generated .hero-activity { display: block; }
+/* A longer activity can now use the same 60-character budget as first paint.
+   Keep the full wording without pushing Go live down on narrow screens. */
+#page-home .hero #hero-tagline-generated .hero-activity[data-compact] { font-size: .68em; }
 #page-home .hero #hero-tagline-generated .hero-rotate {
     display: inline; font-weight: 800;
     background: linear-gradient(90deg, #5eead4, #38bdf8 45%, #a78bfa); -webkit-background-clip: text; background-clip: text;
