@@ -534,7 +534,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
      * Broadcast ids link reconnects/new parts to one state (root ids learned late reconcile in place) so a resumed
      * broadcast does not emit `stream went live` twice.
      */
-    function observe(stream, options) {
+    function observeSnapshot(stream, options, requestedKey = null) {
         if (!stream || typeof stream !== 'object') return null;
         const streamKey = idKey(safeGet(stream, 'id'));
         if (streamKey == null) return null;
@@ -548,13 +548,15 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         const slotKey = slotOf(stream);
         const freshEpoch = options != null && (typeof options === 'object' || typeof options === 'function')
             && typeof options.freshEpoch === 'number' && Number.isFinite(options.freshEpoch) ? options.freshEpoch : null;
-        // Reset fences are separate from End: reject a stale/queued snapshots that predate forget, while a fresh
-        // read token at the reset epoch may observe the part again.
-        if (persisted && (fencedAt(forgottenParts, streamKey, freshEpoch)
-            || fencedAt(forgottenRoots, bKey, freshEpoch)
-            || fencedAt(forgottenSlots, slotKey, freshEpoch))) return null;
         const ended = parseTimestampMs(fieldOf(stream, 'ended_at', 'endedAt')) != null;
         const durableEnd = persisted && ended;
+        // Forget discards stale observations, not terminal facts from the database. Run those through the
+        // same part and slot ordering below, without restoring the forgotten display data.
+        const crossedReset = fencedAt(forgottenParts, requestedKey, freshEpoch)
+            || (persisted && (fencedAt(forgottenParts, streamKey, freshEpoch)
+                || fencedAt(forgottenRoots, bKey, freshEpoch)
+                || fencedAt(forgottenSlots, slotKey, freshEpoch)));
+        if (crossedReset && (!durableEnd || requestedKey == null)) return null;
         // A terminal DB row fences even a first live read already in flight. An
         // unpublished/cancelled row gets only this part fence, never a slot state.
         if (durableEnd) closePart(streamKey);
@@ -611,7 +613,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         const wasLive = !!state.live;
         const prevStreamKey = state.streamKey;
         const isNewPart = prevStreamKey != null && prevStreamKey !== streamKey;
-        const fullTitle = fullTitleOf(safeGet(stream, 'title'));
+        const fullTitle = crossedReset ? '' : fullTitleOf(safeGet(stream, 'title'));
         const hasTitle = fullTitle !== '';
         const incomingTitleKey = hasTitle ? titleKey(fullTitle) : '';
         const sameTitle = !!(state.fullTitle && hasTitle && state.fullTitleKey === incomingTitleKey);
@@ -686,16 +688,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
         try {
             const stream = await require('../../db/database').getViewerMilestoneStream(streamId);
             if (!reads.has(token)) return null;
-            const rowKey = idKey(safeGet(stream, 'id'));
-            const older = (map, k) => {
-                if (k == null) return false;
-                const epoch = map.get(k);
-                return epoch != null && epoch > token.epoch;
-            };
-            if (older(forgottenParts, key) || older(forgottenParts, rowKey)
-                || older(forgottenRoots, broadcastIdKey(stream))
-                || older(forgottenSlots, slotOf(stream))) return null;
-            return observe(stream, { at, freshEpoch: token.epoch });
+            return observeSnapshot(stream, { at, freshEpoch: token.epoch }, key);
         } finally {
             reads.delete(token);
         }
@@ -752,7 +745,7 @@ function createMilestoneTracker({ now = () => Date.now(), maxStreams = MILESTONE
     }
 
     return {
-        observe,
+        observe: (stream, options) => observeSnapshot(stream, options),
         observeStream,
         speech,
         forget(streamId) {

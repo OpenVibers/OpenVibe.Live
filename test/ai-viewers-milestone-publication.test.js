@@ -193,6 +193,98 @@ function holdReads() {
                 live(await m.observeStream(7185, { at: at(186) }), 7185);
             } finally { read.restore(); }
         });
+
+        { // Forget preserves only terminal proof from queued End reads.
+            const real = db.getViewerMilestoneStream;
+            const deferred = () => {
+                let release;
+                const wait = new Promise(resolve => { release = resolve; });
+                return { wait, release };
+            };
+            const adjacentSlot = 7229;
+            await db.run(`INSERT INTO managed_streams (id,user_id,slug,stream_key,ingest_authority)
+                OVERRIDING SYSTEM VALUE VALUES (?,?,'race-adjacent','fixture-race-adjacent','live')`, [adjacentSlot, user]);
+            for (const kind of ['current', 'reconnected successor', 'new broadcast', 'cancelled successor']) {
+                for (const endFirst of [true, false]) {
+                    const label = kind + (endFirst ? ', End delivered first' : ', live delivered first');
+                    await run('queued End after Forget: ' + label, async () => {
+                        const index = ['current', 'reconnected successor', 'new broadcast', 'cancelled successor'].indexOf(kind) * 2 + Number(!endFirst);
+                        const part = 7310 + index * 3, slot = 7220 + index, successor = part + 1;
+                        const endPart = kind === 'current' ? part : successor;
+                        const proof = deferred(), captured = deferred(), releaseLive = deferred();
+                        const m = tracker();
+                        try {
+                            await db.run(`INSERT INTO managed_streams (id,user_id,slug,stream_key,ingest_authority)
+                                OVERRIDING SYSTEM VALUE VALUES (?,?,?,?,'live')`, [slot, user, 'race-' + slot, 'fixture-race-' + slot]);
+                            const oldRow = await row(part, slot, 300);
+                            const adjacent = await row(part + 2, adjacentSlot, 300 + index);
+                            live(await m.observeStream(part, { at: at(301) }), part);
+                            live(await m.observeStream(adjacent.id, { at: at(301) }), adjacent.id);
+                            const otherState = m.snapshot(adjacent.id);
+
+                            // Start the End read before Forget, but hold its query while a fresh-token poll captures
+                            // the still-live database projection after Forget. Control only response ordering.
+                            db.getViewerMilestoneStream = async id => {
+                                assert.equal(id, endPart);
+                                await proof.wait;
+                                return real(id);
+                            };
+                            const end = m.observeStream(endPart, { at: at(302) });
+                            m.forget(part);
+                            assert.equal(m.snapshot(part), null, label);
+                            db.getViewerMilestoneStream = async id => {
+                                const snapshot = real(id);
+                                captured.release(snapshot);
+                                await releaseLive.wait;
+                                return snapshot;
+                            };
+                            const refreshing = m.observeStream(part, { at: at(304) });
+                            assert.deepEqual(await captured.wait, oldRow, label);
+                            db.getViewerMilestoneStream = real;
+                            if (kind === 'reconnected successor' || kind === 'new broadcast') {
+                                await stop(part, 305, real);
+                            }
+                            if (endPart !== part) {
+                                await row(endPart, slot, 306, { media: kind !== 'cancelled successor',
+                                    root: kind === 'reconnected successor' ? part : endPart });
+                            }
+                            await db.run('UPDATE streams SET title = ? WHERE id = ?', ['Old End payload', endPart]);
+                            const ended = await stop(endPart, 309, real);
+                            assert.equal(ended.published, kind !== 'cancelled successor', label);
+                            assert.equal(ended.ended_at, iso(309), label);
+
+                            if (endFirst) {
+                                proof.release();
+                                assert.equal(await end, null, label);
+                            }
+                            releaseLive.release();
+                            const refreshEvent = await refreshing;
+                            if (kind === 'cancelled successor' || !endFirst) live(refreshEvent, part);
+                            else assert.equal(refreshEvent, null, label + ': old live read must stay fenced');
+                            if (!endFirst) {
+                                proof.release();
+                                assert.equal(await end, null, label);
+                            }
+                            assert.equal(m.snapshot(part)?.live ?? false, kind === 'cancelled successor', label);
+                            assert.notEqual(m.snapshot(endPart)?.title, 'Old End payload', label + ': Forget discards the old payload');
+                            assert.deepEqual(m.snapshot(adjacent.id), otherState, label + ': adjacent slot unchanged');
+
+                            // A real newer publication is still allowed and then an old part's End cannot close it.
+                            if (kind === 'cancelled successor') await stop(part, 311, real);
+                            const newer = await row(7400 + index, slot, 313);
+                            live(await m.observeStream(newer.id, { at: at(314) }), newer.id);
+                            assert.equal(await m.observeStream(endPart, { at: at(315) }), null, label);
+                            assert.equal(m.snapshot(newer.id).live, true, label);
+                        } finally {
+                            db.getViewerMilestoneStream = real;
+                            proof.release();
+                            releaseLive.release();
+                        }
+                    });
+                }
+            }
+        }
+
         await run('clear and forget invalidate outstanding reads without touching other slots', async () => {
             const read = holdReads();
             try {
