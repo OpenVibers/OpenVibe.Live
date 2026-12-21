@@ -7,6 +7,20 @@ const robotStreamerService = require('./robotstreamer-service');
 const router = express.Router();
 
 /**
+ * Strict slot id: a positive safe integer, as a number or a decimal string.
+ * Fractions and trailing junk ('3.9', '3abc') are rejected, never truncated
+ * into somebody else's slot (Network#1572 (1)).
+ */
+function parseSlotId(raw) {
+    if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+    if (typeof raw !== 'string') return null;
+    const t = raw.trim();
+    if (!/^\d+$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/**
  * Resolve + authorize an optional managed_stream_id (stream slot) parameter.
  * Returns: null (no slot requested), a positive integer slot id, or false
  * (invalid/unauthorized — response already sent).
@@ -14,8 +28,8 @@ const router = express.Router();
 async function resolveSlotId(req, res) {
     const raw = req.query.managed_stream_id ?? req.body?.managed_stream_id;
     if (raw === undefined || raw === null || raw === '') return null;
-    const id = parseInt(raw, 10);
-    if (!Number.isFinite(id) || id <= 0) {
+    const id = parseSlotId(raw);
+    if (!id) {
         res.status(400).json({ error: 'Invalid managed_stream_id' });
         return false;
     }
@@ -54,13 +68,22 @@ router.get('/integration', requireAuth, async (req, res) => {
         const slotId = await resolveSlotId(req, res);
         if (slotId === false) return;
 
-        const row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
+        let row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
         let availableRobots = [];
 
-        // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
+        // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload.
+        // Bound to the current slot (Network#1572 (2)): if reuse/relink/remove
+        // rebound the slot while targets loaded, answer for the CURRENT row.
         if (row?.token && row?.robot_id) {
             try {
                 availableRobots = await robotStreamerService.cachedRobots(row.token, row.robot_id);
+                const again = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+                if (again && ((again.token || '') !== row.token || String(again.robot_id || '') !== String(row.robot_id))) {
+                    row = again;
+                    availableRobots = (again.token && again.robot_id)
+                        ? await robotStreamerService.cachedRobots(again.token, again.robot_id)
+                        : [];
+                }
             } catch {
                 // Non-fatal — dropdown just stays empty, user can re-validate
             }
@@ -186,10 +209,12 @@ router.post('/integration/reuse', requireAuth, async (req, res) => {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
-        const fromRaw = req.body?.from_managed_stream_id;
-        const fromId = parseInt(fromRaw, 10);
-        if (!Number.isFinite(fromId) || fromId <= 0) {
+        const fromId = parseSlotId(req.body?.from_managed_stream_id);
+        if (!fromId) {
             return res.status(400).json({ error: 'from_managed_stream_id is required' });
+        }
+        if (fromId === slotId) {
+            return res.status(400).json({ error: 'Choose a different slot to reuse from' });
         }
         const fromSlot = await db.getManagedStreamById(fromId);
         if (!fromSlot || fromSlot.user_id !== req.user.id) {
@@ -200,30 +225,49 @@ router.post('/integration/reuse', requireAuth, async (req, res) => {
             return res.status(404).json({ error: 'No RobotStreamer account saved on that slot' });
         }
         const targetRow = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        const wasEnabled = !!targetRow?.enabled;
+        // Failure-safe cutover (Network#1572 (3)): resolve the target slot's
+        // live streams BEFORE any write — a lookup failure aborts with the
+        // account untouched instead of stranding the old stream on the old
+        // robot after a 500.
+        const streamsToStop = wasEnabled ? await liveStreamsForConfig(req.user.id, slotId) : [];
         // The reused token replaces the slot's binding: deactivate it and clear
         // the old robot/endpoints/validation until the replacement validates,
-        // so an enabled slot never streams under the old account's robot.
-        const wasEnabled = !!targetRow?.enabled;
-        await db.upsertRobotStreamerIntegration(req.user.id, {
-            token: source.token,
-            owner_id: source.owner_id || undefined,
-            owner_name: source.owner_name || undefined,
-            enabled: 0,
-            robot_id: '',
-            chat_url: '',
-            control_url: '',
-            rtc_sfu_url: '',
-            stream_name: '',
-            last_validated_at: null,
-        }, slotId);
-        if (wasEnabled) {
-            for (const stream of await liveStreamsForConfig(req.user.id, slotId)) {
-                robotStreamerService.stopForStream(stream.id);
+        // so an enabled slot never streams under the old account's robot. The
+        // source is re-read and locked inside the transaction, so a source
+        // superseded mid-request is never copied; absent owner metadata is
+        // cleared ('', not undefined) rather than retaining the old account's.
+        await db.tx(async () => {
+            const fromSlotNow = await db.getManagedStreamById(fromId);
+            if (!fromSlotNow || fromSlotNow.user_id !== req.user.id) {
+                throw Object.assign(new Error('Not your stream slot'), { status: 403 });
             }
+            const src = await db.getDb().prepare('SELECT token, owner_id, owner_name FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ? FOR UPDATE')
+                .get(req.user.id, fromId);
+            if (!src?.token) {
+                throw Object.assign(new Error('No RobotStreamer account saved on that slot'), { status: 404 });
+            }
+            await db.upsertRobotStreamerIntegration(req.user.id, {
+                token: src.token,
+                owner_id: src.owner_id || '',
+                owner_name: src.owner_name || '',
+                enabled: 0,
+                robot_id: '',
+                chat_url: '',
+                control_url: '',
+                rtc_sfu_url: '',
+                stream_name: '',
+                last_validated_at: null,
+            }, slotId);
+        });
+        if (targetRow?.token) robotStreamerService.invalidateRobotsCache(targetRow.token);
+        for (const stream of streamsToStop) {
+            robotStreamerService.stopForStream(stream.id);
         }
         const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         res.json({ success: true, integration: robotStreamerService.sanitizeIntegration(row) });
     } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message });
         console.warn('[RS] Reuse failed:', err.message);
         res.status(500).json({ error: 'Failed to reuse RobotStreamer account' });
     }

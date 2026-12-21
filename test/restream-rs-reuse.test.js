@@ -3,7 +3,9 @@
  * GET lists the accounts this person already used on any slot (label + robot
  * count, never a token), and POST /integration/reuse copies a saved token to
  * another of the person's own slots server-side. Another person's slot is
- * refused; a slot with no saved account is 404.
+ * refused; a slot with no saved account is 404. Self-selection and fractional
+ * ids are refused; the cutover is failure-safe (stream lookup before write);
+ * late refresh/save/read stay bound to the current slot across reuse.
  *
  *   node test/restream-rs-reuse.test.js
  */
@@ -118,6 +120,83 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
     check('reuse from a slot with no account is 404', empty.status === 404);
     const rowB2 = await db.getRobotStreamerIntegrationBySlot(51, slotB);
     check('refusals left the target row untouched', rowB2?.token === 'tok-shared');
+
+    // Self-selection and fractional ids are refused, never truncated.
+    const selfReuse = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotB, from_managed_stream_id: slotB });
+    check('reuse from the target slot itself is refused', selfReuse.status === 400);
+    const fracFrom = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotB, from_managed_stream_id: `${slotA}.9` });
+    check('fractional source slot id is refused', fracFrom.status === 400);
+    const fracGet = await call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotA}.9`);
+    check('fractional slot id on GET is refused', fracGet.status === 400);
+
+    // A source without owner metadata clears the target's old owner (no retention).
+    const slotNoOwner = await slot('reuse-noowner', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-noowner', robot_id: 'r1' }, slotNoOwner);
+    const reuseNoOwner = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotH, from_managed_stream_id: slotNoOwner });
+    const rowH = await db.getRobotStreamerIntegrationBySlot(51, slotH);
+    check('absent source owner clears target owner metadata', reuseNoOwner.status === 200 && rowH?.token === 'tok-noowner' && !rowH.owner_id && !rowH.owner_name);
+
+    // Failure-safe cutover: a stream-lookup failure aborts BEFORE any write.
+    const slotCut = await slot('reuse-cutover', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-cut', robot_id: 'r1', owner_id: '5', owner_name: 'cut', enabled: 1 }, slotCut);
+    const realLiveStreams = db.getLiveStreamsByUserId;
+    db.getLiveStreamsByUserId = async () => { throw new Error('streams table unavailable'); };
+    const cutBoom = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotCut, from_managed_stream_id: slotA });
+    db.getLiveStreamsByUserId = realLiveStreams;
+    const rowCut = await db.getRobotStreamerIntegrationBySlot(51, slotCut);
+    check('stream lookup failure leaves the account untouched', cutBoom.status === 500 && rowCut?.token === 'tok-cut' && rowCut.enabled === 1);
+
+    // A provider failure returned as HTTP 200 neither validates nor enables.
+    const realPageLoad = robotStreamerService.robotPageLoad;
+    robotStreamerService.robotPageLoad = async () => ({ ok: false, error: 'login required', robots: [] });
+    let validateThrew = false;
+    try { await robotStreamerService.validateConfiguration({ token: 'tok-x', robotInput: 'r1' }); } catch { validateThrew = true; }
+    check('failure-as-200 does not validate', validateThrew);
+
+    // A late refresh must not resurrect/re-enable the old robot over a mid-flight reuse.
+    const slotR = await slot('reuse-refresh', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-r', robot_id: 'r1', owner_id: '7', owner_name: 'owner', enabled: 1 }, slotR);
+    let releaseRefresh = null;
+    robotStreamerService.robotPageLoad = () => new Promise((resolve) => {
+        releaseRefresh = () => resolve({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 0 }] }], title_data: { owner_id: '7', robot_name: 'One', owner_name: 'owner' }, chat_service: { host: 'chat.example', port: 443 } });
+    });
+    const refreshing = robotStreamerService.refreshIntegration(51, slotR);
+    for (let i = 0; i < 200 && !releaseRefresh; i++) await new Promise((r) => setTimeout(r, 5));
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-new', robot_id: '', enabled: 0 }, slotR); // reuse lands mid-refresh
+    releaseRefresh();
+    await refreshing;
+    const rowR = await db.getRobotStreamerIntegrationBySlot(51, slotR);
+    check('late refresh wrote nothing over the new binding', rowR?.token === 'tok-new' && rowR.enabled === 0 && rowR.robot_id === '');
+
+    // A late save likewise refuses instead of overwriting the new binding.
+    let releaseSave = null;
+    robotStreamerService.robotPageLoad = () => new Promise((resolve) => {
+        releaseSave = () => resolve({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 0 }] }], title_data: { owner_id: '7', robot_name: 'One', owner_name: 'owner' }, chat_service: { host: 'chat.example', port: 443 } });
+    });
+    const saving = robotStreamerService.upsertIntegration(51, { token: 'tok-late', robot_input: 'r1', enabled: true }, slotR);
+    for (let i = 0; i < 200 && !releaseSave; i++) await new Promise((r) => setTimeout(r, 5));
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-newer', robot_id: '', enabled: 0 }, slotR);
+    releaseSave();
+    let saveCode = null;
+    try { await saving; } catch (err) { saveCode = err.code; }
+    const rowR2 = await db.getRobotStreamerIntegrationBySlot(51, slotR);
+    check('late save refused, new binding intact', saveCode === 'RS_SLOT_CHANGED' && rowR2?.token === 'tok-newer' && rowR2.enabled === 0);
+
+    // A delayed GET answers for the CURRENT row, not the superseded token.
+    const slotGet = await slot('reuse-getbind', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-getbind', robot_id: 'rg', owner_id: '7', owner_name: 'owner' }, slotGet);
+    let releaseGet = null;
+    robotStreamerService.robotPageLoad = async (token) => {
+        if (token === 'tok-getbind') return new Promise((resolve) => { releaseGet = () => resolve({ robots: [{ robots: [{ robot_id: 'oldbot', robot_name: 'Old', status: 'online', viewers: 0 }] }] }); });
+        return { robots: [{ robots: [{ robot_id: 'newbot', robot_name: 'New', status: 'online', viewers: 0 }] }] };
+    };
+    const getInflight = call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotGet}`);
+    for (let i = 0; i < 200 && !releaseGet; i++) await new Promise((r) => setTimeout(r, 5));
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-getnew', robot_id: 'r9', owner_id: '7', owner_name: 'owner' }, slotGet);
+    releaseGet();
+    const getBound = await getInflight;
+    check('delayed GET answers for the current binding', (getBound.body?.integration?.available_robots || [])[0]?.robot_id === 'newbot');
+    robotStreamerService.robotPageLoad = realPageLoad;
 
     server.close();
     const failed = results.filter(([, ok]) => !ok);

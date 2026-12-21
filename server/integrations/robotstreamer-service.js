@@ -528,6 +528,9 @@ class RobotStreamerService {
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
+        // A provider failure returned as HTTP 200 (even carrying robots:[])
+        // must not validate or enable anything (Network#1572 (4)).
+        if (this.robotsPageFailed(pageData)) throw new Error('RobotStreamer returned an invalid robot list');
         this.invalidateRobotsCache(resolvedToken); // validation just refreshed upstream truth
         const tokenPayload = this.decodeToken(resolvedToken) || {};
         const endpoints = this.parseEndpoints(pageData);
@@ -575,7 +578,7 @@ class RobotStreamerService {
             availableRobots = validated.availableRobots;
         }
 
-        const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
+        const row = await this.writeBoundToSlot(userId, slotId, existing, updates);
         // Every save supersedes the cached target list for the effective token,
         // including settings-only saves that never validated upstream.
         this.invalidateRobotsCache(providedToken || existing?.token || updates.token);
@@ -585,17 +588,42 @@ class RobotStreamerService {
         };
     }
 
+    // Bind a write to the slot as read: inside one transaction, re-read the
+    // row under lock and refuse when token/robot changed underneath us (a
+    // reuse/relink/remove landed while upstream work was in flight), so a
+    // late refresh or save can never resurrect or re-enable the old robot
+    // over the current binding (Network#1572 (2)).
+    async writeBoundToSlot(userId, slotId, expected, fields) {
+        return db.tx(async () => {
+            if (expected) {
+                const cur = await db.getDb().prepare('SELECT token, robot_id FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ? FOR UPDATE')
+                    .get(userId, slotId);
+                if (!cur || (cur.token || '') !== (expected.token || '') || String(cur.robot_id || '') !== String(expected.robot_id || '')) {
+                    const err = new Error('RobotStreamer slot changed while saving — please retry');
+                    err.code = 'RS_SLOT_CHANGED';
+                    throw err;
+                }
+            }
+            return db.upsertRobotStreamerIntegration(userId, fields, slotId);
+        });
+    }
+
     async refreshIntegration(userId, managedStreamId = null) {
         const slotId = managedStreamId || null;
         if (!slotId) return null;   // per slot only: there is no account-level row to refresh
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         if (!existing?.token || !existing?.robot_id) return existing;
         const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
-        return await db.upsertRobotStreamerIntegration(userId, {
-            ...validated.fields,
-            enabled: existing.enabled,
-            mirror_chat: existing.mirror_chat,
-        }, slotId);
+        try {
+            return await this.writeBoundToSlot(userId, slotId, existing, {
+                ...validated.fields,
+                enabled: existing.enabled,
+                mirror_chat: existing.mirror_chat,
+            });
+        } catch (err) {
+            if (err.code !== 'RS_SLOT_CHANGED') throw err;
+            return db.getRobotStreamerIntegrationBySlot(userId, slotId); // rebound mid-refresh: serve the current row, write nothing
+        }
     }
 
     /**
@@ -661,6 +689,17 @@ class RobotStreamerService {
                 return null;
             }
         }
+
+        // Bind start to the current slot (Network#1572 (2)): if reuse/relink/
+        // removal rebound or disabled the slot while the refresh above was in
+        // flight, do not bridge (or keep relaying) the old robot.
+        const current = await this.getIntegrationForStream(stream);
+        if (!current?.enabled || !current.token || !current.robot_id
+            || current.token !== integration.token || String(current.robot_id) !== String(integration.robot_id)) {
+            try { require('./rs-passthrough-relay').stop(stream.id); } catch { /* relay not started */ }
+            return null;
+        }
+        integration = current;
 
         const bridge = {
             streamId: stream.id,
