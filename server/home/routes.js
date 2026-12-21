@@ -19,6 +19,7 @@ const { videoUrl } = require('../web/video-url');
 const { render: renderDigest, selectTopics } = require('./digest');
 const rundownRead = require('../rundown/read');
 const featuredChat = require('./featured-chat');
+const { currentHeroFrame, isHeroFrameUrl } = require('../ai/moment-frames');
 
 const router = express.Router();
 const SLOGAN_INTERVAL_MS = 6 * 60 * 60 * 1000; // must match slogan-job INTERVAL_MS
@@ -109,7 +110,7 @@ function _pasteThumb(p) {
 }
 
 // Assemble the floating-collage media pool from every content type.
-async function heroMedia() {
+async function heroMedia(momentBatch) {
     const items = [];
     try {
         for (const s of require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).slice(0, 8)) {
@@ -132,34 +133,40 @@ async function heroMedia() {
             });
         }
     } catch { /* */ }
-    // AI "crazy moments" — daily-rotated standout frames from the AI memory data, deep-linking
-    // to the exact VOD timestamp (populated by ai-moments-job).
-    try {
-        const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        for (const m of (hm.moments || [])) {
-            if (!m || !m.vodId) continue;
-            items.push({
-                kind: 'moment', title: m.title || 'AI Moment', thumbnail: _loadableShot(m.thumbnail, m.pasteSlug),
-                href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username,
-            });
-        }
-    } catch { /* */ }
+    // Cache the shuffle, never the moment's eligibility.
+    const moments = await momentBatch;
+    items.push(...moments.map(m => ({ ...momentCard(m), kind: 'moment' })));
     // The front page keeps its titles clean (owner, 2026-10-31: profanity is fine everywhere but the home page); an item
     // with a sweary title is simply not in the collage. Then shuffle for variety per request.
     const { frontPageOk } = require('./front-page-text');
     return _shuffle(items.filter((it) => frontPageOk(it.title))).slice(0, 28);
 }
 
-// The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used
-// for the full-bleed hero BACKGROUND that cross-fades through them.
-async function heroMoments() {
+async function readHeroMoments() {
     try {
         const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
+        const { frontPageOk } = require('./front-page-text');
         return (hm.moments || [])
-            .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
-            .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''))
-            .map(m => ({ title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username }));
+            .filter(m => m?.vodId && frontPageOk(m.title || ''))
+            .map(m => ({ ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) }))
+            .filter(m => m.thumbnail);
     } catch { return []; }
+}
+
+function momentCard(m) {
+    return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username };
+}
+
+// Verify the selected local JPEG at each handoff, even with a warm shell or pulse.
+// Legacy guarded or external image URLs keep their existing handling.
+async function heroMoments() {
+    const moments = await readHeroMoments();
+    const cards = await Promise.all(moments.map(async m => {
+        if (isHeroFrameUrl(m.thumbnail)
+            && !await currentHeroFrame({ db, media }, m.thumbnail, m.vodId, { timeoutMs: 750 })) return null;
+        return momentCard(m);
+    }));
+    return cards.filter(Boolean);
 }
 
 const { publicOk } = require('../ai/hero-copy');
@@ -457,14 +464,16 @@ router.get('/stats-live', async (req, res) => {
 async function buildHero(timing) {
     const t0 = Date.now();
     // The stats and the media pool do not depend on each other either.
-    const [stats, mediaItems] = await Promise.all([
+    const momentBatch = readHeroMoments();
+    const [stats, mediaItems, moments] = await Promise.all([
         heroStats(timing),
-        (async () => { const a = Date.now(); const v = await heroMedia(); if (timing) timing.media_pool = Date.now() - a; return v; })(),
+        (async () => { const a = Date.now(); const v = await heroMedia(momentBatch); if (timing) timing.media_pool = Date.now() - a; return v; })(),
+        momentBatch.then(rows => rows.map(momentCard)),
     ]);
     let a = Date.now();
     // 24h viewer trend for the hero sparkline (sampled every 5 min by the sampler).
     try { stats.viewerTrend = await db.getViewerTrend(24, 48); } catch { stats.viewerTrend = []; }
-    const payload = { stats, media: mediaItems, moments: await heroMoments() };
+    const payload = { stats, media: mediaItems, moments };
     if (timing) { timing.local = Date.now() - a; timing.total = Date.now() - t0; }
     return payload;
 }

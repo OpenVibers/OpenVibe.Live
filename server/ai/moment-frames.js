@@ -17,9 +17,9 @@ function numericId(value) {
     return Number.isSafeInteger(n) && n > 0 ? n : null;
 }
 
-async function currentPublicVod(media, id) {
+async function currentPublicVod(media, id, timeoutMs = 4000) {
     try {
-        const vod = await media.getVod(id, { signal: AbortSignal.timeout(4000), headers: { 'Cache-Control': 'no-cache' } });
+        const vod = await media.getVod(id, { signal: AbortSignal.timeout(timeoutMs), headers: { 'Cache-Control': 'no-cache' } });
         if (!vod || Number(vod.id) !== id || [1, '1', true].includes(vod.is_recording) || vod.status === 'recording') return null;
         return (vod.visibility != null ? vod.visibility === 'public' : [1, '1', true].includes(vod.is_public)) ? vod : null;
     } catch { return null; }
@@ -40,6 +40,27 @@ async function currentHero(db, url, vodId) {
     return Array.isArray(data.moments) && data.moments.some(m => m?.thumbnail === url && Number(m.vodId) === vodId);
 }
 
+// Shared by first paint, collage, pulse and the actual JPEG route. Never cache this
+// result with the Home shell: file availability, consent and publication can change.
+async function currentHeroFrame({ db, media }, url, vodId, { read = false, timeoutMs } = {}) {
+    const id = numericId(vodId);
+    if (!id || !isHeroFrameUrl(url) || !url.startsWith(prefix + 'hero/' + id + '-')) return null;
+    try {
+        if (!await currentHero(db, url, id)) return null;
+        const vod = await currentPublicVod(media, id, timeoutMs);
+        if (!vod || !await db.isAiDerivationEnabledStrict(vod.user_id)) return null;
+        const file = await fs.promises.open(path.join(frameRoot(), 'hero', path.basename(url)), 'r');
+        let result;
+        try {
+            const info = await file.stat();
+            if (!info.isFile() || !info.size) return null;
+            result = read ? await file.readFile() : true;
+        } finally { await file.close(); }
+        if ((read && !result.length) || !await currentHero(db, url, id)) return null;
+        return result;
+    } catch { return null; }
+}
+
 function createRoutes({ db, media }) {
     const router = express.Router();
     // No general static mount. Even a prepared JPEG with a known name is invisible
@@ -52,12 +73,12 @@ function createRoutes({ db, media }) {
         try {
             const id = numericId(group === 'hero' ? file.split('-')[0] : group);
             if (!id || (group === 'hero' && !file.includes('-'))) return missing();
-            const bytes = await fs.promises.readFile(path.join(frameRoot(), group, file));
             if (group === 'hero') {
-                if (!await currentHero(db, url, id)) return missing();
-                const vod = await currentPublicVod(media, id);
-                if (!vod || !await db.isAiDerivationEnabledStrict(vod.user_id) || !await currentHero(db, url, id)) return missing();
-            } else if (!await db.canReadStreamMemoryFrame(id, url)) return missing();
+                const bytes = await currentHeroFrame({ db, media }, url, id, { read: true });
+                return bytes ? res.type('image/jpeg').send(bytes) : missing();
+            }
+            const bytes = await fs.promises.readFile(path.join(frameRoot(), group, file));
+            if (!await db.canReadStreamMemoryFrame(id, url)) return missing();
             return res.type('image/jpeg').send(bytes);
         } catch { return missing(); }
     });
@@ -65,4 +86,4 @@ function createRoutes({ db, media }) {
     return router;
 }
 
-module.exports = { createRoutes, currentPublicVod, storeHeroFrame, isHeroFrameUrl };
+module.exports = { createRoutes, currentPublicVod, storeHeroFrame, isHeroFrameUrl, currentHeroFrame };

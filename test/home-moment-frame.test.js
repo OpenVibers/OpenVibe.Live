@@ -35,13 +35,14 @@ async function main() {
     const vod = {id:17, stream_id:1, user_id:5, username:'fixture', title:'Catch the flying ball',
         duration_seconds:200, playback_url:'/v/clip.mp4', visibility:'public', status:'ready'};
     let present = true, allowed = true, extract = true, retireDuringExtraction = false, writes = 0;
+    let secondVod = null;
     media.listVods = async () => ({vods:[vod]});
-    media.getVod = async () => present ? {...vod} : null;
+    media.getVod = async id => Number(id) === vod.id ? (present ? {...vod} : null) : secondVod;
     media.publicUrl = uri => 'http://127.0.0.1:9' + uri;
     media.vodPlaybackUrl = () => 'http://127.0.0.1:9/v/fallback.mp4';
     db.getState = async k => state.get(k);
     db.setState = async (k, v) => { state.set(k,v); };
-    db.isAiDerivationEnabled = db.isAiDerivationEnabledStrict = async id => allowed && id === vod.user_id;
+    db.isAiDerivationEnabled = db.isAiDerivationEnabledStrict = async id => (allowed && id === vod.user_id) || (secondVod !== null && id === secondVod.user_id);
     db.get = async sql => sql.includes('COUNT') ? {c:1} : stream;
     db.getVodAiState = async () => ({ai_overview_short:'A performer catches a flying ball just in time.'});
     db.getStreamMemories = async () => [{offset_seconds:42, description:'Catching the flying ball with both hands'}];
@@ -138,9 +139,11 @@ async function main() {
     extract = true;
     retireDuringExtraction = true;
     await run();
-    assert.equal((await home.heroMoments())[0].thumbnail,first.thumbnail,'retired read cannot replace the previous frame');
+    assert.equal(JSON.parse(state.get('home_hero_moments')).moments[0].thumbnail, first.thumbnail, 'retired read cannot replace the committed pointer');
+    assert.deepEqual(await home.heroMoments(), [], 'the kept pointer is not displayed while its VOD is withdrawn');
     retireDuringExtraction = false;
     present = true;
+    assert.equal((await home.heroMoments())[0]?.thumbnail, first.thumbnail, 'the committed frame returns when its VOD is public');
     await run();
     const [replacement] = await home.heroMoments();
     assert.notEqual(replacement.thumbnail,first.thumbnail);
@@ -155,6 +158,72 @@ async function main() {
     assert.equal(pulse1.headers.get('cache-control'), 'no-store');
     assert.equal((await pulse1.json()).moments[0]?.thumbnail, replacement.thumbnail);
     assert.equal(builds, initialBuilds, 'the warm Home pages keep the cached non-moment shell');
+    // Every selection surface follows the actual JPEG independently of a warm non-moment cache.
+    const check = async (label, expected, missing) => {
+        const page = await request('/');
+        const hero = await request('/api/home/hero');
+        const pulse = await request('/api/home/pulse');
+        assert.deepEqual([page.status, hero.status, pulse.status], [200, 200, 200], label);
+        const body = await page.text();
+        const cards = await hero.json();
+        const activity = await pulse.json();
+        for (const url of missing) {
+            assert.ok(!body.includes(url), label + ': no preload or first-paint layer for the unavailable image');
+            assert.ok(!cards.moments.some(m => m.thumbnail === url), label + ': no hero image');
+            assert.ok(!cards.media.some(m => m.thumbnail === url), label + ': no collage card');
+            assert.ok(!activity.moments.some(m => m.thumbnail === url), label + ': no pulse card');
+            assert.equal((await request(url)).status, 404, label + ': the matching origin image is unavailable');
+        }
+        if (expected) {
+            assert.ok(body.includes(expected), label + ': remaining frame paints first');
+            assert.equal(cards.moments[0]?.thumbnail, expected, label + ': remaining hero image');
+            assert.ok(cards.media.some(m => m.thumbnail === expected), label + ': remaining collage card');
+            assert.equal(activity.moments[0]?.thumbnail, expected, label + ': remaining pulse card');
+            assert.deepEqual(Buffer.from(await (await request(expected)).arrayBuffer()), bytes);
+        } else {
+            assert.doesNotMatch(body, /rel="preload" as="image"/, label + ': default background requires no preload');
+            assert.deepEqual(cards.moments, [], label);
+            assert.ok(cards.media.every(m => m.kind !== 'moment'), label);
+            assert.deepEqual(activity.moments, [], label);
+        }
+        assert.ok(cards.media.some(m => m.kind === 'vod'), label + ': ordinary collage media is unchanged');
+    };
+    const goodBatch = state.get('home_hero_moments');
+    const photoFile = path.join(spool, replacement.thumbnail.slice('/data/ai-moments/'.length));
+    const clock = Date.now;
+    let timeShift = 0;
+    const cold = () => { timeShift += 11 * 60_000; seo._clearCache(); };
+    Date.now = () => clock() + timeShift;
+    try {
+        await check('warm available', replacement.thumbnail, []);
+        for (const [label, unavailable, restore] of [
+            ['owner opts out', () => { allowed = false; }, () => { allowed = true; }],
+            ['VOD withdrawn', () => { present = false; }, () => { present = true; }],
+            ['JPEG file goes missing', () => fs.unlinkSync(photoFile), () => fs.writeFileSync(photoFile, bytes)],
+        ]) {
+            unavailable();
+            try {
+                const previousBuilds = builds;
+                await check('warm: ' + label, null, [replacement.thumbnail]);
+                assert.equal(builds, previousBuilds, label + ': warm stats are still cached');
+                cold();
+                await check('cold: ' + label, null, [replacement.thumbnail]);
+                assert.ok(builds > previousBuilds, label + ': cold renderer rebuilt stats');
+            } finally { restore(); }
+            await check('warm restored: ' + label, replacement.thumbnail, []);
+        }
+        secondVod = {...vod, id:18, user_id:6};
+        const second = require('../server/ai/moment-frames').storeHeroFrame(secondVod.id, photoFile);
+        const batch = JSON.parse(goodBatch);
+        batch.moments.push({...batch.moments[0], vodId:secondVod.id, thumbnail:second});
+        state.set('home_hero_moments', JSON.stringify(batch));
+        allowed = false;
+        await check('warm: a healthy sibling survives instead of the retired first frame', second, [replacement.thumbnail]);
+        cold();
+        await check('cold: a healthy sibling survives instead of the retired first frame', second, [replacement.thumbnail]);
+    } finally {
+        Date.now = clock;
+    }
     assert.deepEqual(unexpected, [], 'no external request, even if a renderer catches it');
     console.log('✓ Home serves only the exact current selected JPEG; missing/withdrawn and repeat picks preserve the accepted frame and no Paste');
 }

@@ -813,17 +813,25 @@ function _heroCollagePositions(n) {
 // through the day's ~5 frames. Prefers the AI "moment" frames; falls back to any thumbnail.
 let _heroBgTimer = null;
 let _heroBgActive = 0;
+let _heroBgVersion = 0;
+let _heroBgFromApi = null;
 function renderHeroBackground(media, moments) {
     const wrap = document.getElementById('hero-bg');
     if (!wrap) return;
     const layers = wrap.querySelectorAll('.hero-bg-layer');
     if (layers.length < 2) return;
+    const version = ++_heroBgVersion;
+    _heroBgFromApi = wrap;
     let frames = (moments || []).filter(m => m && m.thumbnail).map(m => m.thumbnail);
     if (!frames.length) frames = (media || []).filter(m => m && m.kind === 'moment' && m.thumbnail).map(m => m.thumbnail);
     if (!frames.length) frames = (media || []).filter(m => m && m.thumbnail && m.kind !== 'paste').map(m => m.thumbnail);
     frames = [...new Set(frames)];
     if (_heroBgTimer) { clearInterval(_heroBgTimer); _heroBgTimer = null; }
-    if (!frames.length) { wrap.style.display = 'none'; return; }
+    if (!frames.length) {
+        wrap.style.display = 'none';
+        for (const layer of layers) { layer.style.backgroundImage = ''; layer.classList.remove('active'); }
+        return;
+    }
     wrap.style.display = '';
     _heroBgActive = 0;
     // Unless the server painted this frame (seo/pages.js): set it and restart the Ken Burns drift.
@@ -832,6 +840,7 @@ function renderHeroBackground(media, moments) {
         layers[0].classList.remove('active'); void layers[0].offsetWidth; layers[0].classList.add('active');
     } else layers[0].classList.add('active');
     layers[1].classList.remove('active');
+    layers[1].style.backgroundImage = '';
     if (frames.length < 2 || (window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off') && frames.length < 2)) return;
     let idx = 0;
     _heroBgTimer = setInterval(() => {
@@ -841,6 +850,7 @@ function renderHeroBackground(media, moments) {
         const el = layers[next];
         const pre = new Image();
         pre.onload = () => {
+            if (version !== _heroBgVersion) return;
             // The veil is part of the frame's own background rather than a filter or an overlay element: either of those
             // becomes a second full-hero layer on top of an animating one. Its colour is the theme's (--hero-veil, style.css).
             el.style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[idx]}")`;
@@ -854,9 +864,10 @@ function renderHeroBackground(media, moments) {
 
 function renderHeroCollage(media) {
     const wrap = document.getElementById('hero-collage');
-    if (!wrap || !Array.isArray(media) || !media.length) return;
+    if (!wrap || !Array.isArray(media)) return;
     if (_heroCollageTimer) { clearInterval(_heroCollageTimer); _heroCollageTimer = null; }
     wrap.innerHTML = '';
+    if (!media.length) return;
     const reduce = window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off');
     const w = window.innerWidth || 1200;
     const count = Math.min(media.length, w < 640 ? 5 : w < 1024 ? 8 : 12);
@@ -1039,6 +1050,11 @@ async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
+    // Preserve a new document's verified first paint, not an old SPA visit's frame.
+    if (_heroBgFromApi && document.getElementById('hero-bg') === _heroBgFromApi) {
+        renderHeroBackground([], []);
+        _heroBackgroundKey = '';
+    }
     const view = _heroSloganView = { page, timer, updatedAt: 0, statsRequest: 0, chatCounts: null, loading: true, clock: null, retry: null, overdue: null };
     _mountHeroCopy(view);
     view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
@@ -1046,12 +1062,12 @@ async function loadHeroData() {
     view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
     startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
-    // The cached collage can paint immediately. Stats from an earlier visit must
-    // not override this page's confirmed counts or turn unavailable into a number.
+    // Ordinary cached tiles can paint immediately. Saved AI frames can have been
+    // withdrawn; preserve the server first paint until a fresh response arrives.
     const request = ++view.statsRequest;
     try {
         await apiSWR('/home/hero?chat=fresh', (data, cached) => {
-            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments });
+            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media }, true);
         }, {
             ttl: 15 * 60 * 1000,
             // The cached collage is compatible with earlier responses.
@@ -1075,13 +1091,21 @@ async function loadHeroData() {
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
-function _renderHeroData(data) {
+let _heroBackgroundKey = '';
+function _renderHeroData(data, cached = false) {
     if (data && data.stats) renderHeroStats(data.stats);
-    if (data && data.media) {
-        let key = '';
-        try { key = JSON.stringify([data.media, data.moments || null]); } catch { key = String(Date.now()); }
-        const drawn = document.querySelector('#hero-collage > *');   // a rebuilt page has an empty collage: draw it
-        if (key !== _heroMediaKey || !drawn) { _heroMediaKey = key; renderHeroBackground(data.media, data.moments); renderHeroCollage(data.media); }
+    if (data && Array.isArray(data.media)) {
+        const media = cached ? data.media.filter(m => m && m.kind !== 'moment') : data.media;
+        const key = JSON.stringify(media);
+        const drawn = document.querySelector('#hero-collage > *');
+        if (key !== _heroMediaKey || !drawn) { _heroMediaKey = key; renderHeroCollage(media); }
+        if (!cached) {
+            const key = JSON.stringify([media, data.moments || null]);
+            if (key !== _heroBackgroundKey || !drawn) {
+                _heroBackgroundKey = key;
+                renderHeroBackground(media, data.moments);
+            }
+        }
     }
 }
 
@@ -1837,7 +1861,11 @@ function loadHomeFeedGlimpse() {
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
 async function loadHomePulse() {
-    try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
+    try {
+        await apiSWR('/home/pulse', (p, cached) => {
+            if (cached) _renderHomePulse({ ...p, moments: [] });
+        }, { ttl: 10 * 60 * 1000, onFresh: _renderHomePulse });
+    } catch { /* cached activity stays, but not cached picks */ }
 }
 function _renderHomePulse(p) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
@@ -2067,8 +2095,8 @@ function _renderHomePulse(p) {
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
         const ms = (p.moments || []).filter(m => m.thumbnail);
-        // The pulse is drawn twice (kept copy, then fresh): the same picks keep the row, and the cards it has loaded since.
-        const picks = ms.map((m) => m.href).join('|');
+        // The selected image can change without changing the destination or timestamp.
+        const picks = JSON.stringify(ms.map((m) => [m.href, m.thumbnail]));
         if (momentsRow.dataset.picks !== picks || !momentsRow.childElementCount) {
             momentsRow.dataset.picks = picks;
             momentsRow.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
