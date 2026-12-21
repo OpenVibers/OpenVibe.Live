@@ -638,14 +638,35 @@ async function pendingBroadcastResumeIds(limit = 50, now = new Date().toISOStrin
     return (rows || []).map((r) => Number(r.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
+// Milestones describe actual capture, not the site's earlier Go Live notification. A
+// native row needs a first payload; a mirror can instead have authenticated source proof.
+const milestonePublished = (stream, reservation, mirror) => `(CASE
+    WHEN ${reservation}.stream_id IS NOT NULL THEN ${reservation}.published_at IS NOT NULL
+    WHEN ${mirror}.session_id IS NOT NULL THEN (${stream}.media_seen_at IS NOT NULL
+        OR ${mirror}.state = 'live' OR ${mirror}.confirmed_at IS NOT NULL)
+    ELSE ${stream}.media_seen_at IS NOT NULL END)`;
+const milestoneMirror = (stream) => `LATERAL (
+    SELECT session_id, state, started_at, confirmed_at FROM openre_sessions WHERE stream_id = ${stream}.id
+    ORDER BY updated_at DESC, session_id DESC LIMIT 1
+)`;
+// Preserve issued ancestry unless its stored root is a known, unpublished start. The
+// site's earlier notification can otherwise pin a cancelled Go Live as the root forever.
+const milestoneRoot = (stream) => `CASE WHEN NOT EXISTS (
+    SELECT 1 FROM streams root
+    LEFT JOIN stream_openre_reservations rr ON rr.stream_id = root.id
+    LEFT JOIN ${milestoneMirror('root')} rm ON true
+    WHERE root.id = ${stream}.broadcast_id AND root.id <> ${stream}.id
+      AND NOT ${milestonePublished('root', 'rr', 'rm')}
+) THEN ${stream}.broadcast_id END`;
 const BROADCAST_MAX_HOPS = 64;
 // Each hop (regardless of ingest engine) uses the same first-after-stop rule and
 // strictly descends the stream ID. A cap isn't evidence of a new broadcast.
 // OpenRestream occurrence clocks, not receipt order or RTMP preallocation,
 // decide which proved window to join. An unproved overlapping local stop may
 // still be its predecessor: never issue an irreversible ID while it is unknown.
-const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
-    SELECT s.id, s.user_id, s.managed_stream_id, s.created_at, s.started_at, s.ended_at, s.broadcast_id, m.started_at AS openre_started_at,
+const broadcastPath = (followIssuedStart = false, milestones = false) => `WITH RECURSIVE path AS (
+    SELECT s.id, s.user_id, s.managed_stream_id, s.created_at, s.started_at, s.ended_at,
+           ${milestones ? milestoneRoot('s') : 's.broadcast_id'} AS broadcast_id, m.started_at AS openre_started_at,
            m.session_id IS NOT NULL AS openre_bound, r.published_at,
            ${hasOpenreHistory('s.managed_stream_id')} AS openre_history,
            NULL::text COLLATE "C" AS openre_session_id, NULL::text COLLATE "C" AS openre_state, NULL::bigint AS openre_revision, 0 AS depth
@@ -659,12 +680,12 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
     SELECT prior.*, c.depth + 1
       FROM path c
       CROSS JOIN LATERAL (
-        SELECT p.id, p.user_id, p.managed_stream_id, p.created_at, p.started_at, edge.ended_at, p.broadcast_id,
-               o.started_at AS openre_started_at, o.session_id IS NOT NULL AS openre_bound, r.published_at, c.openre_history, o.session_id AS openre_session_id,
+        SELECT p.id, p.user_id, p.managed_stream_id, p.created_at, p.started_at, edge.ended_at,
+               ${milestones ? milestoneRoot('p') : 'p.broadcast_id'} AS broadcast_id, o.started_at AS openre_started_at, o.session_id IS NOT NULL AS openre_bound, r.published_at, c.openre_history, o.session_id AS openre_session_id,
                o.state AS openre_state, o.revision AS openre_revision
           FROM streams p
           LEFT JOIN LATERAL (
-            SELECT session_id, state, revision, started_at, ended_at FROM openre_sessions WHERE stream_id = p.id
+            SELECT session_id, state, revision, started_at, ended_at, confirmed_at FROM openre_sessions WHERE stream_id = p.id
             ORDER BY updated_at DESC, session_id DESC LIMIT 1
           ) o ON true
           LEFT JOIN stream_openre_reservations r ON r.stream_id = p.id
@@ -694,12 +715,12 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
             AND COALESCE(p.deliberate_end, 0) <> 1
             AND p.managed_stream_id IS NOT DISTINCT FROM c.managed_stream_id
             -- Even after the slot rolls back, a reserved row without publication cannot be a root.
-            AND ((NOT c.openre_bound AND NOT c.openre_history AND r.stream_id IS NULL)
-                 OR p.media_seen_at IS NOT NULL OR o.session_id IS NOT NULL)
+            AND ${milestones ? milestonePublished('p', 'r', 'o') : `((NOT c.openre_bound AND NOT c.openre_history AND r.stream_id IS NULL)
+                 OR p.media_seen_at IS NOT NULL OR o.session_id IS NOT NULL)`}
             AND NOT EXISTS (
                 SELECT 1 FROM streams b
                 LEFT JOIN LATERAL (
-                    SELECT session_id, started_at FROM openre_sessions WHERE stream_id = b.id
+                    SELECT session_id, state, started_at, confirmed_at FROM openre_sessions WHERE stream_id = b.id
                     ORDER BY updated_at DESC, session_id DESC LIMIT 1
                 ) m ON true
                 LEFT JOIN stream_openre_reservations mid_r ON mid_r.stream_id = b.id
@@ -712,8 +733,8 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
                   AND b.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
                   -- A historically reserved row is not a publication even across rollback.
                   -- Keep native-only fencing for rows not reserved for OpenRestream.
-                  AND ((NOT c.openre_bound AND NOT c.openre_history AND o.session_id IS NULL AND mid_r.stream_id IS NULL)
-                       OR b.media_seen_at IS NOT NULL OR m.session_id IS NOT NULL)
+                  AND ${milestones ? milestonePublished('b', 'mid_r', 'm') : `((NOT c.openre_bound AND NOT c.openre_history AND o.session_id IS NULL AND mid_r.stream_id IS NULL)
+                       OR b.media_seen_at IS NOT NULL OR m.session_id IS NOT NULL)`}
                   AND ov_ts(mid.started_at) >= (CASE WHEN edge.awaiting THEN clock.predecessor_start ELSE clock.ended_at END)
                   AND ov_ts(mid.started_at) <= clock.successor_start)
           -- Source ISO and native SQL text sort differently within a UTC day.
@@ -728,26 +749,26 @@ const broadcastPath = (followIssuedStart = false) => `WITH RECURSIVE path AS (
 // list and detail readers, so only this projection joins publication and source occurrence time.
 // Derive identity from the same ancestry as announcements without claiming or writing that identity.
 async function getViewerMilestoneStream(streamId) {
-    return await get(`${broadcastPath()}
+    return await get(`${broadcastPath(false, true)}
         SELECT s.id, s.title, s.user_id, s.managed_stream_id, s.is_live, s.started_at, s.created_at, s.ended_at,
-               COALESCE(s.broadcast_id, CASE
+               COALESCE(c.broadcast_id, CASE
                    WHEN (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
                         AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)
                    THEN COALESCE(oldest.broadcast_id, oldest.id) END) AS broadcast_id,
                CASE WHEN m.session_id IS NOT NULL THEN COALESCE(m.started_at, r.published_at, s.started_at)
-                    ELSE COALESCE(s.media_seen_at, s.started_at) END AS capture_started_at,
-               CASE WHEN r.stream_id IS NOT NULL THEN r.published_at IS NOT NULL
-                    WHEN m.session_id IS NOT NULL
-                        THEN s.media_seen_at IS NOT NULL OR m.state = 'live' OR m.confirmed_at IS NOT NULL
-                    WHEN ${hasOpenreHistory('s.managed_stream_id')} THEN s.media_seen_at IS NOT NULL
-                    ELSE true END AS published,
-               (${CURRENT_ANNOUNCE}) AS current_capture
+                    ELSE s.media_seen_at END AS capture_started_at,
+               ${milestonePublished('s', 'r', 'm')} AS published,
+               (s.is_live = 1 AND s.ended_at IS NULL AND ${milestonePublished('s', 'r', 'm')}
+                AND (s.managed_stream_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM streams newer
+                    LEFT JOIN stream_openre_reservations nr ON nr.stream_id = newer.id
+                    LEFT JOIN ${milestoneMirror('newer')} nm ON true
+                    WHERE newer.user_id = s.user_id AND newer.managed_stream_id = s.managed_stream_id
+                      AND newer.id > s.id AND ${milestonePublished('newer', 'nr', 'nm')}
+               ))) AS current_capture
           FROM path c JOIN streams s ON s.id = c.id CROSS JOIN oldest
           LEFT JOIN stream_openre_reservations r ON r.stream_id = s.id
-          LEFT JOIN LATERAL (
-              SELECT session_id, state, started_at, confirmed_at FROM openre_sessions WHERE stream_id = s.id
-              ORDER BY updated_at DESC, session_id DESC LIMIT 1
-          ) m ON true
+          LEFT JOIN ${milestoneMirror('s')} m ON true
          WHERE c.depth = 0`, [streamId]);
 }
 
