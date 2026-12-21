@@ -46,14 +46,16 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual' 
 // pixel (a white box). Keep a small JPEG of the analysed frame per moment instead,
 // under data/ai-moments/<streamId>/<offset>.jpg (served at /data/ai-moments/…, ~15 KB).
 const MOMENTS_DIR = require('../paths').dir('AI_MOMENTS_PATH', 'ai-moments');
-async function _persistMomentFrame(image, streamId, offset) {
+/** Encode the frame privately first; it is published into the public moments directory only after a valid commit. */
+async function _prepareMomentFrame(image, streamId, offset) {
     if (!image) return null;
+    let tempPath = null;
     try {
-        const fs = require('fs'), path = require('path');
+        const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
         const sharp = require('sharp');
-        const dir = path.join(MOMENTS_DIR, String(streamId));
-        fs.mkdirSync(dir, { recursive: true });
         const file = `${Math.max(0, Math.round(offset))}.jpg`;
+        const dir = path.join(MOMENTS_DIR, String(streamId));
+        tempPath = path.join(os.tmpdir(), `ov-live-frame-${process.pid}-${crypto.randomBytes(6).toString('hex')}.jpg`);
         // captureFrame may hand back a Buffer, a file path, or a data: URI (the AI viewers'
         // "look now" path). A data URI is not a filename — decode it instead of open()ing it.
         let input;
@@ -63,12 +65,40 @@ async function _persistMomentFrame(image, streamId, offset) {
             if (!m) return null;
             input = Buffer.from(m[1], 'base64');
         } else input = fs.readFileSync(image);
-        await sharp(input).resize({ width: 320, withoutEnlargement: true }).jpeg({ quality: 72 }).toFile(path.join(dir, file));
-        return `/data/ai-moments/${streamId}/${file}`;
+        await sharp(input).resize({ width: 320, withoutEnlargement: true }).jpeg({ quality: 72 }).toFile(tempPath);
+        return { tempPath, dir, file, url: `/data/ai-moments/${streamId}/${file}` };
     } catch (e) {
+        if (tempPath) { try { require('fs').unlinkSync(tempPath); } catch { /* */ } }
         console.warn('[AI-See] moment frame not saved:', e.message);
         return null;
     }
+}
+function _discardMomentFrame(frame) {
+    if (!frame || !frame.tempPath) return;
+    try { require('fs').unlinkSync(frame.tempPath); } catch { /* already moved or gone */ }
+}
+/** Publish the prepared frame only if the exact active part/consent is still current at this handoff. */
+async function _publishMomentFrame(frame, stream, expected) {
+    if (!frame || !expected) { _discardMomentFrame(frame); return false; }
+    let published = false;
+    try {
+        published = await db.tx(async () => {
+            const locked = await db.lockCurrentSceneStream(stream.id);
+            if (!locked) return false;
+            if (String(locked.user_id) !== String(stream.user_id)) return false;
+            if (!_sameScenePart(locked, expected) || !_sameSceneConsent(locked, expected)) return false;
+            if (Number(locked.ai_derivation_enabled) !== 1) return false;
+            const fs = require('fs'), path = require('path');
+            fs.mkdirSync(frame.dir, { recursive: true });
+            fs.renameSync(frame.tempPath, path.join(frame.dir, frame.file));
+            return true;
+        });
+    } catch (e) {
+        console.warn('[AI-See] moment frame not published:', e.message);
+        published = false;
+    }
+    if (!published) _discardMomentFrame(frame);
+    return published;
 }
 // A live thumbnail URL (/api/thumbnails/stream-…) is never worth storing — it will be gone
 // by the time anyone looks; Media-hosted VOD thumbnails are stable and fine.
@@ -182,9 +212,11 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
 
     // Inference/audio work may finish after a stop, replacement broadcast or consent transition
     // (including opt-out followed by opt-in). The insert atomically fences the same active part
-    // and consent generation again, covering a change between this check and the write.
+    // and consent generation again, covering a change between this check and the write; the
+    // frame is staged privately and published only after that commit, under a current-part check.
     const final = await db.getCurrentSceneStream(stream.id);
     if (!final || !_sameScenePart(final, current) || !_sameSceneConsent(final, current)) return false;
+    const frame = await _prepareMomentFrame(image, stream.id, offset);
     let stored = null;
     try {
         // Only an actually captured live frame has a verified observation clock (frameObservedAt); the cached
@@ -192,7 +224,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
         const liveObserved = frameObservedAt != null;
         stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
-            description: memDesc, tags: r.tags, thumbnail_url: await _persistMomentFrame(image, stream.id, offset) || _stableThumb(stream.thumbnail_url),
+            description: memDesc, tags: r.tags, thumbnail_url: frame ? frame.url : _stableThumb(stream.thumbnail_url),
             transcript_json: heardSegments,
             source: liveObserved ? 'live' : 'cached',
             captured_at: liveObserved ? new Date(frameObservedAt).toISOString() : null,
@@ -201,10 +233,16 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
             consentGeneration: current.ai_derivation_generation,
             sceneTags: liveObserved && Number(current.ai_derivation_enabled) === 1 ? r.sceneTags : null,
         });
-    } catch (e) { console.warn('[AI] memory store failed:', e.message); return false; }
+    } catch (e) { _discardMomentFrame(frame); console.warn('[AI] memory store failed:', e.message); return false; }
     // A zero-row insert is a stale capture (stopped/replaced part, consent changed before commit)
-    // or a duplicate moment: never feed it to titles, labels, summaries or live pastes.
-    if (!stored?.changes) return false;
+    // or a duplicate moment: never publish its frame or feed it to titles, labels, summaries or live pastes.
+    if (!stored?.changes) { _discardMomentFrame(frame); return false; }
+    if (frame) {
+        const published = await _publishMomentFrame(frame, stream, final);
+        if (!published) {
+            try { await db.setStreamMemoryThumbnail(stored.lastInsertRowid, _stableThumb(stream.thumbnail_url)); } catch { /* keep row */ }
+        }
+    }
     try {
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
@@ -242,14 +280,29 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     // Live paste: when the vision model flags THIS frame as screenshot-worthy, post it as an image
     // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream
     // and deduped through the shared moment registry so the paste job / clip job never re-use it.
-    try { await _maybeLivePaste(stream, image, r, offset); } catch (e) { console.warn('[AI] live paste:', e.message); }
+    try { await _maybeLivePaste(stream, image, r, offset, final); } catch (e) { console.warn('[AI] live paste:', e.message); }
     return true;
 }
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;
-async function _maybeLivePaste(stream, image, r, offset) {
+async function _sceneStillEligible(stream, expected) {
+    if (!stream || !expected || stream.id == null) return false;
+    try {
+        const current = await db.getCurrentSceneStream(stream.id);
+        if (!current) return false;
+        if (String(current.user_id) !== String(stream.user_id)) return false;
+        if (!_sameScenePart(current, expected) || !_sameSceneConsent(current, expected)) return false;
+        return Number(current.ai_derivation_enabled) === 1;
+    } catch { return false; }
+}
+async function _maybeLivePaste(stream, image, r, offset, expected = null) {
     if (!r || !r.worthy || !r.title || !image) return;
     try { if (String(await db.getSetting('ai_live_pastes_enabled') ?? 'true') === 'false') return; } catch { /* default on */ }
+    // The exact active part/consent captured for this memory, never a stale worker snapshot.
+    if (!expected) {
+        try { expected = await db.getCurrentSceneStream(stream.id); } catch { expected = null; }
+    }
+    if (!expected || Number(expected.ai_derivation_enabled) !== 1) return;
     // A channel that turned AI Moments off (channels.ai_derivation_enabled) gets no "caught live" pastes.
     try { if (!await db.isAiDerivationEnabled(stream.user_id)) return; } catch { /* default on */ }
     const registry = require('./moment-registry');
@@ -258,6 +311,7 @@ async function _maybeLivePaste(stream, image, r, offset) {
     const why = await registry.usedReason({ stream_id: stream.id, offset, desc: r.description, title: r.title });
     if (why) return;
     const moments = require('./ai-moments-job');
+    const pastesClient = require('../pastes-client');
     if (typeof image === 'string' && !image.startsWith('data:') && moments.frameTooDark && await moments.frameTooDark(image)) return;
     let buffer = null;
     try { buffer = Buffer.isBuffer(image) ? image : (typeof image === 'string' && image.startsWith('data:') ? Buffer.from(image.split(',')[1] || '', 'base64') : require('fs').readFileSync(image)); } catch { return; }
@@ -267,8 +321,11 @@ async function _maybeLivePaste(stream, image, r, offset) {
     const desc = r.description;
     const title = moments.publicTitle ? moments.publicTitle(r.title, { title: stream.title, username }, offset, desc) : r.title.slice(0, 80);
     let base = 'https://openvibe.live'; try { const c = require('../config'); base = String(c.baseUrl || c.publicUrl || base).replace(/\/$/, ''); } catch { /* */ }
+    // Fence paste publication at the handoff after every lookup: a stop, replacement broadcast/start
+    // or consent change (including opt-out) that happened while a lookup waited cancels the paste.
+    if (!await _sceneStillEligible(stream, expected)) return;
     // AI output is never filed under a person (roadmap 33): origin 'ai', the stream rides along as its source.
-    const paste = await require('../pastes-client').createPaste({
+    const paste = await pastesClient.createPaste({
         slug: moments.makeSlug ? moments.makeSlug() : undefined, user_id: stream.user_id,
         title, content: `${desc}\n\n🔴 Caught live on @${username}'s stream — ${base}/@${encodeURIComponent(username)}`, language: 'text', visibility: 'public',
         stream_id: stream.id, metadata: JSON.stringify({ ai_moment: true, live: true, stream_id: stream.id, offset, username, vod_link: null }),

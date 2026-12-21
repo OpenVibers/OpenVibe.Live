@@ -33,7 +33,11 @@ function deferred() {
     const actualAddMemory = db.addStreamMemory;
     Date.now = () => now;
     try {
-        const photo = await sharp({ create: { width: 80, height: 60, channels: 3, background: '#587' } }).jpeg().toBuffer();
+        // Large enough (>2000 bytes) to pass the live-paste buffer check and reach the paste publication path.
+        const rawPhoto = Buffer.alloc(240 * 180 * 3);
+        for (let i = 0; i < rawPhoto.length; i++) rawPhoto[i] = (i * 131 + (i >> 3) * 17 + (i % 251)) & 255;
+        const photo = await sharp(rawPhoto, { raw: { width: 240, height: 180, channels: 3 } }).jpeg({ quality: 90 }).toBuffer();
+        assert.ok(photo.length > 2000, 'fixture frame is large enough to reach the paste path');
         const thumb = path.join(temp, 'fixture.jpg');
         fs.writeFileSync(thumb, photo);
         const queued = [];
@@ -224,6 +228,8 @@ function deferred() {
         assert.deepEqual({ captures, runs }, { captures: before.captures + 1, runs: before.runs + 1 });
         assert.equal(await memoryCount(4422), 0, 'end before INSERT leaves zero rows');
         assert.equal(await memoryNamed(4422, 'Ended before insert'), 0);
+        assert.ok(!fs.existsSync(path.join(temp, '4422')) || fs.readdirSync(path.join(temp, '4422')).length === 0,
+            'a rejected INSERT leaves no publicly served frame');
         assertNoNewDownstream(downBefore, 'end before INSERT must not invoke downstream');
 
         // A replacement broadcast or replacement start between the final check and INSERT is also
@@ -298,6 +304,45 @@ function deferred() {
         assert.equal(postConsent.text, 'Post-optin scene');
         assert.deepEqual(postConsent.tags, ['new-tag']);
         assert.equal(postConsent.at, now);
+        // A valid committed memory still cannot publish its live paste after End, broadcast replacement or
+        // opt-out while a paste lookup waits.
+        const registry = require('../server/ai/moment-registry');
+        const origLast = registry.lastOfKind;
+        const origUsed = registry.usedReason;
+        try {
+            for (const [id, change, label] of [
+                [4427, async () => { await stop(4427); }, 'End'],
+                [4428, async () => { await db.updateChannel(4410, { ai_derivation_enabled: 0 }); }, 'opt-out'],
+                [4429, async () => { await db.run('UPDATE streams SET broadcast_id = 4419 WHERE id = 4429'); }, 'broadcast replacement'],
+            ]) {
+                now += 10000;
+                await db.updateChannel(4410, { ai_derivation_enabled: 1 });
+                output = { description: `Paste lookup ${label} fence`, tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['gate-tag'], worthy: true, title: 'Gated paste' };
+                const gate = { started: deferred(), release: deferred(), armed: true };
+                registry.lastOfKind = async (kind, opts) => {
+                    if (gate.armed && opts && Number(opts.stream_id) === id) {
+                        gate.armed = false;
+                        gate.started.resolve();
+                        await gate.release.promise;
+                    }
+                    return null;
+                };
+                registry.usedReason = async () => null;
+                const beforePaste = pasteCalls;
+                const pendingPaste = job.captureMemoryNow(stream(id));
+                await gate.started.promise;
+                await change();
+                gate.release.resolve();
+                assert.equal(await pendingPaste, true, `${label}: the memory row itself committed before the change`);
+                assert.equal(pasteCalls, beforePaste, `${label}: a change while a paste lookup waits cancels the paste`);
+                assert.equal(await memoryNamed(id, `Paste lookup ${label} fence`), 1, `${label}: the committed memory remains`);
+            }
+        } finally {
+            registry.lastOfKind = origLast;
+            registry.usedReason = origUsed;
+            await db.updateChannel(4410, { ai_derivation_enabled: 1 });
+        }
+
         console.log('OK actual scene adapter/writer: tags, cached observation, queued/stopped/rebound, consent generation and atomic replacement/end fences');
     } finally {
         Date.now = actualNow;
