@@ -4,12 +4,13 @@
  * before capture, before sending and before exposing a cue, and discard old work on
  * consent changes, forget or clear. Missing lines need repeated valid evidence.
  *
- * No current Vision HTTP endpoint can authorize the exact receiver before Live
- * would send its body. A server-wide ping may have answered from another release.
- * The built-in reader therefore sends nothing until that integration has a safe
- * per-upload contract. An in-process reader can be injected without changing it.
+ * Vision's authenticated ephemeral OCR socket opens before capture. Only its own
+ * nonce-bound ready frame can authorize that one connection to receive an image;
+ * ordinary Vision HTTP responses or another socket's result cannot authorize it.
  */
 'use strict';
+
+const { createOnscreenOcr } = require('./ocr-ephemeral');
 
 const OCR_MAX_LINES = 8;
 const OCR_MAX_CHARS = 240;
@@ -146,11 +147,6 @@ function isEligibleStream(stream, request) {
     return stream.paused === undefined || stream.paused === false;
 }
 
-/** No URL or server-wide ping is authorization to put a frame on an HTTP connection. */
-function createOnscreenOcr() {
-    return { enabled: () => false, supportsNonRetaining: async () => false, readFrame: async () => null };
-}
-
 function readSettings(raw) {
     if (raw == null || raw === '') return {};
     try { return asRecord(typeof raw === 'string' ? JSON.parse(raw) : raw); }
@@ -197,10 +193,10 @@ async function loadCurrentStream(stream, { outboxAt = null } = {}) {
 }
 
 function createOnscreenTracker({
-    ocr = null, captureFrame = null, now = () => Date.now(), maxStreams = OCR_MAX_STREAMS,
+    ocr = null, visionUrl = null, captureFrame = null, now = () => Date.now(), maxStreams = OCR_MAX_STREAMS,
     sustainedMisses = OCR_SUSTAINED_MISSES, resolveStream = loadCurrentStream, revalidate = null,
 } = {}) {
-    const reader = ocr || createOnscreenOcr();
+    const reader = ocr || createOnscreenOcr({ visionUrl });
     const streams = new Map();    // String(streamId) → { key, lines, at, missing: Map(lineKey → consecutive misses) }
     const inflight = new Map();   // String(streamId) → abortable token (one sample at a time per stream)
     const recentSeen = new Map(); // String(streamId) → bounded last-seen keys
@@ -210,7 +206,7 @@ function createOnscreenTracker({
 
     function enabled() {
         try {
-            return typeof reader.readFrame === 'function' && typeof reader.supportsNonRetaining === 'function'
+            return typeof reader.open === 'function'
                 && (typeof reader.enabled !== 'function' || reader.enabled() === true);
         } catch { return false; }
     }
@@ -287,7 +283,7 @@ function createOnscreenTracker({
         let permissionKey;
         let outboxAt = null;
         const owns = () => inflight.get(id) === token && !token.signal.aborted;
-        const authKey = (r) => JSON.stringify([r.user_id, r.managed_stream_id, r.managed_kind,
+        const authKey = (r) => JSON.stringify([r.user_id, r.protocol, r.managed_stream_id, r.managed_kind, r.managed_stream_key,
             r.vision_policy, r.vision_enabled, r.consent_version, r.defaults_version, r.global_version].map(v => v == null ? null : String(v)));
         const currentAt = async (phase) => {
             if (!owns()) return null;
@@ -311,21 +307,27 @@ function createOnscreenTracker({
             return row;
         };
         const work = (async () => {
+            let session = null;
             try {
                 if (!await currentAt('initial') || !owns()) return null;
-                let supported = false;
-                try { supported = await reader.supportsNonRetaining({ signal: token.signal }) === true; } catch { /* unavailable */ }
+                try { session = await reader.open({ signal: token.signal }); } catch { /* Vision unavailable */ }
+                // Revalidate even if the socket refused us: a simultaneous revocation clears any old cue.
                 const source = await currentAt('before-capture');
-                if (!source || !supported || !owns()) return null;
+                if (!source || !session || !owns() || session.signal?.aborted) return null;
                 const { user_id, protocol, managed_stream_id, managed_stream_key, managed_kind } = source;
                 const image = await capture({ id: source.id, user_id, protocol, managed_stream_id, managed_stream_key, managed_kind },
-                    { signal: token.signal, beforeCapture: async () => !!await currentAt('capture-source') });
-                if (!await currentAt('before-upload') || !owns() || typeof image !== 'string' || image.length > OCR_MAX_IMAGE_DATA
-                    || !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(image)) return null;
-                // A trusted in-process reader receives the checked bytes. Remote integration remains
-                // disabled until its exact receiver can independently grant a no-retain upload.
+                    { signal: session.signal || token.signal, beforeCapture: async () => !session.signal?.aborted && !!await currentAt('capture-source') });
+                if (!owns() || typeof image !== 'string' || image.length > OCR_MAX_IMAGE_DATA
+                    || !/^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/=]+$/i.test(image)) {
+                    await currentAt('before-upload');
+                    return null;
+                }
                 let raw = null;
-                try { raw = await reader.readFrame(image, { signal: token.signal }); } catch { /* not a valid read */ }
+                try {
+                    raw = await session.sendFrame(image, {
+                        stillEligible: async (signal) => !signal?.aborted && !!await currentAt('before-upload') && owns(),
+                    });
+                } catch { /* not a valid read */ }
                 if (!owns() || !await currentAt('before-emission') || !owns()) return null;
                 const result = parseOcrResponse(raw);
                 if (!result || result.skipped) return null;
@@ -386,6 +388,7 @@ function createOnscreenTracker({
                 if (!text) return null;
                 return { source: 'vision', kind: 'ocr', streamId: typeof requestedId === 'bigint' ? id : requestedId, at, text, ocr: added.map((line) => clip(line, 80)), visualChange: true };
             } catch { return null; } finally {
+                try { session?.close(); } catch { /* never strand the captured stream slot */ }
                 if (inflight.get(id) === token) inflight.delete(id);
             }
         })();

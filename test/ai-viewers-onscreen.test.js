@@ -21,7 +21,17 @@ const deferred = () => {
 const quiet = (t, id = 71) => t.sample({ id, user_id: 81 });
 
 function reader(readFrame = async () => raw(), supportsNonRetaining = async () => true) {
-    return { readFrame, supportsNonRetaining };
+    return { async open(gate) {
+        if (!await supportsNonRetaining(gate)) return null;
+        return {
+            signal: gate.signal,
+            close() {},
+            async sendFrame(image, { stillEligible }) {
+                if (!await stillEligible(gate.signal)) return null;
+                return readFrame(image, gate);
+            },
+        };
+    } };
 }
 
 function parseMatrix() {
@@ -74,10 +84,9 @@ async function mixedBackendsStayClosed() {
             const probe = await fetch(visionUrl + '/api/v1/ping').then((res) => res.json());
             assert.equal(probe.capabilities.non_retaining_ocr, modern, 'loopback has both legacy and mixed receiver behavior');
             let captures = 0;
-            const transport = O.createOnscreenOcr({ visionUrl });
+            const transport = O.createOnscreenOcr({ visionUrl, authHeaders: async () => ({ Authorization: 'Bearer fixture-live' }) });
             assert.equal(transport.enabled(), false);
-            assert.equal(await transport.supportsNonRetaining(), false);
-            assert.equal(await transport.readFrame(frame), null);
+            assert.equal(await transport.open(), null);
             const tracker = O.createOnscreenTracker({ visionUrl, resolveStream: async () => row(),
                 captureFrame: async () => { captures++; return frame; } });
             assert.equal(await quiet(tracker), null);
@@ -140,7 +149,8 @@ async function pendingMatrix() {
         ['curtain raised', { curtain_up: 1 }], ['visibility private', { agent_visibility: 'private' }],
         ['unlisted', { agent_visibility: 'unlisted' }], ['owner revoked', { ai_viewers_enabled: 0 }],
         ['ended', { is_live: 0 }], ['permission changed and restored', { consent_version: '2' }],
-        ['curtain changed and restored', { privacy_changed: true }], ['unreadable settings', null],
+        ['curtain changed and restored', { privacy_changed: true }], ['source key changed', { managed_stream_key: 'different-synthetic-key' }],
+        ['protocol changed', { protocol: 'webrtc' }], ['unreadable settings', null],
         ['forget', null], ['clear', null],
     ];
     for (const stage of ['capability', 'capture', 'read']) {
@@ -331,5 +341,5 @@ async function databaseAuthority() {
     await lineMatrix();
     await actualCaptureGate();
     await databaseAuthority();
-    console.log('ai-viewers-onscreen: local result, fresh consent in four phases, durable curtain, and zero unbound HTTP upload');
+    console.log('ai-viewers-onscreen: local result, fresh consent and source fences, durable curtain, and zero unbound HTTP upload');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
