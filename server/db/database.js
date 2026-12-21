@@ -589,6 +589,7 @@ const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
 // Reuse the announcement path's reservation and superseded-slot fence; a native
 // row is not published until media arrived, even if it was already marked is_live.
 async function getCurrentPublishedStyleBroadcast(userId) {
+    if (!Number.isSafeInteger(userId) || userId <= 0) return null;
     return await get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, 'public' AS visibility
         FROM streams s
         JOIN users u ON u.id = s.user_id AND u.is_banned = 0 AND u.deleted_at IS NULL
@@ -598,8 +599,9 @@ async function getCurrentPublishedStyleBroadcast(userId) {
           AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'))
           AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
           AND (s.media_seen_at IS NOT NULL OR EXISTS (
-              SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))
-        ORDER BY s.started_at DESC, s.id DESC LIMIT 1`, [userId]);
+              SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'
+                AND o.managed_stream_id IS NOT DISTINCT FROM s.managed_stream_id))
+        ORDER BY s.started_at DESC NULLS LAST, s.id DESC LIMIT 1`, [userId]);
 }
 
 async function getCurrentBroadcastAnnounceStream(streamId) {
@@ -2587,11 +2589,8 @@ async function isAiDerivationEnabled(userId) {
     } catch { return true; }
 }
 /**
- * Strict fail-closed consent for reads that need explicit permission to derive from a channel's
- * chat (AI viewer style source): only a positive user id whose channel row explicitly has
- * ai_derivation_enabled = 1/true is allowed. Missing row, missing/null/wrong-shape column, a
- * disabled value or any lookup error answers false. `lookup` is injectable for tests; production
- * calls use the database `get` helper.
+ * Strict consent check: only a positive user id whose channel row explicitly has ai_derivation_enabled = 1/true
+ * is allowed. Missing row, missing/null/wrong-shape column, a disabled value or any lookup error answers false.
  */
 async function isAiDerivationEnabledStrict(userId, lookup) {
     const raw = typeof userId === 'number' ? userId : (typeof userId === 'string' && /^\d+$/.test(userId.trim()) ? Number(userId.trim()) : NaN);
