@@ -2058,10 +2058,11 @@ html[data-ov-motion=off] .hero .hero-primary .hb.hb-stream .hb-ico::before,html[
 }
 /* An empty mount has no navbar height to offset yet. */
 body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
-/* The authored copy and the generated headline share a slot from first paint. */
+/* Reserve space for the full localized headline before any slogan arrives. At
+   narrower widths full-width glyphs can wrap more often than English words. */
 #page-home .hero .hero-tagline {
-    --hero-headline-size: clamp(30px, 5.2vw, 46px);
-    --hero-headline-lines: 4;
+    --hero-headline-size: clamp(26px, 5.2vw, 46px);
+    --hero-headline-lines: 6;
     min-block-size: calc(var(--hero-headline-lines) * 1.06 * var(--hero-headline-size));
     display: grid;
     align-content: center;
@@ -2069,7 +2070,9 @@ body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
     inline-size: 100%;
     max-width: 1000px;
 }
-@media (max-width: 350px) { #page-home .hero .hero-tagline { --hero-headline-lines: 5; } }
+@media (max-width: 640px) { #page-home .hero .hero-tagline { --hero-headline-lines: 8; } }
+@media (max-width: 375px) { #page-home .hero .hero-tagline { --hero-headline-lines: 9; } }
+@media (max-width: 350px) { #page-home .hero .hero-tagline { --hero-headline-lines: 10; } }
 #page-home .hero #hero-tagline-generated[hidden] { display: none; }
 #page-home .hero #hero-tagline-generated {
     display: block; font-size: var(--hero-headline-size); font-weight: 800; line-height: 1.06; letter-spacing: -.025em; color: #f8fafc;
@@ -2083,13 +2086,14 @@ body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
     background: linear-gradient(90deg, #5eead4, #38bdf8 45%, #a78bfa); -webkit-background-clip: text; background-clip: text;
     -webkit-text-fill-color: transparent; color: transparent; text-shadow: none; filter: drop-shadow(0 2px 14px rgba(56, 189, 248, .28));
 }
-/* The card stays content-sized while Go live keeps its place through copy and countdown changes. */
+/* Keep the card content-sized inside a slot that fits wide copy and the
+   controls together. Removing Pause or the timer must not move Go Live. */
 .hero .hero-say-slot {
     --hero-quip-size: 15.5px;
-    --hero-quip-lines: 3;
+    --hero-quip-lines: 5;
     display: grid;
     align-items: center;
-    min-block-size: calc(var(--hero-quip-lines) * 1.4 * var(--hero-quip-size) + 70px);
+    min-block-size: calc(var(--hero-quip-lines) * 1.4 * var(--hero-quip-size) + 60px);
     margin: 0 auto 20px;
 }
 .hero .hero-say {
@@ -2136,8 +2140,11 @@ html[data-theme-mode="light"] .hero .hero-say .hero-quip { color: #0f172a; }
 html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer, html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer b { color: #334155; }
 @media (max-width: 420px) {
     #page-home .hero .hero-content > h1.hero-brand { margin-bottom: 14px; }
-    .hero .hero-say-slot { --hero-quip-size: 15px; --hero-quip-lines: 4; margin-bottom: 18px; }
+    .hero .hero-say-slot { --hero-quip-size: 15px; --hero-quip-lines: 7; margin-bottom: 18px; }
     .hero .hero-say { padding: 11px 12px 10px 11px; }
+}
+@media (max-width: 375px) {
+    .hero .hero-say-slot { --hero-quip-lines: 8; }
 }
 /* light: the chips' names darken toward ink and their glass turns white; the Pause bars turn ink on the white card */
 html[data-theme-mode="light"] .hero .hero-net a:not(.hn-more), html[data-theme-mode="light"] .hero .hero-net b:not(.hn-here) {

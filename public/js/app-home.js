@@ -1022,16 +1022,29 @@ async function loadHeroData() {
     view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
     startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
-    // Cached stats/collage still paint immediately; never treat ordinary SWR bytes as a confirmed batch.
+    // The cached collage can paint immediately. Stats from an earlier visit must
+    // not override this page's confirmed counts or turn unavailable into a number.
     try {
-        await apiSWR('/home/hero', (data) => { if (_heroSlogansCurrent(view)) _renderHeroData(data); }, {
+        await apiSWR('/home/hero', (data, cached) => {
+            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments });
+        }, {
             ttl: 15 * 60 * 1000,
-            onFresh: (data) => _applyHeroSlogans(view, data?.slogans),
+            // Even a byte-identical fresh response confirms the current counts.
+            onFresh: (data) => {
+                if (!_heroSlogansCurrent(view)) return;
+                _renderHeroData(data);
+                _applyHeroSlogans(view, data?.slogans);
+            },
         });
     } catch { /* authored copy or a previously accepted batch stands */ }
-    finally { view.loading = false; }
+    finally {
+        view.loading = false;
+        // Recover the SSR counts through the live stats endpoint, even when the
+        // initial hero request failed and no cached stats were rendered.
+        if (_heroSlogansCurrent(view) && page.querySelector('#hero-stats .hero-stat-num')) _startHeroStatsLive();
+    }
 }
-// The hero is drawn from last visit's copy, then again when the fresh one lands (apiSWR). The collage places its cards
+// The collage can be drawn from last visit's data, then again when the fresh one lands (apiSWR). The collage places its cards
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';

@@ -33,6 +33,14 @@ const future = { slogans: { ...overdueWithQuips.slogans,
     updated_at: now - 60 * 1000, next_at: now + 60 * 60 * 1000 } };
 const stale = { slogans: { ...ready.slogans, audiences: ['obsolete synthetic audience'], updated_at: ready.slogans.updated_at - 1 } };
 const invalid = { slogans: { ...ready.slogans, audiences: [{ bad: true }, '  '], updated_at: ready.slogans.updated_at + 1 } };
+const localized = '古いラジオの修理や手作りの望遠鏡で夜空を観ながら仲間と週末の小さな発見を分かち合う人たち';
+const wideAudience = (localized + localized).slice(0, 60);
+const wideQuip = (localized + '。').repeat(4).slice(0, 120);
+const wideActivity = localized.replaceAll('。', '').slice(0, 31);
+const chatStats = `(() => ['weeklyActive', 'chatMessages'].map(key => {
+    const number = document.querySelector('#hero-stats .hero-stat-strip [data-stat="' + key + '"] .hero-stat-num');
+    return [number.querySelector('.ovnum-sr')?.textContent ?? number.textContent, number.getAttribute('aria-label')];
+}))()`;
 
 function installFixture(scheme) {
     if (location.origin !== 'null') {
@@ -50,7 +58,9 @@ function installFixture(scheme) {
         const respond = data => {
             observedAt = Math.max(Date.now(), observedAt + 1);
             const payload = data?.slogans ? { ...data, slogans: { ...data.slogans, observed_at: observedAt } } : data;
-            return new Response(JSON.stringify(payload), { headers: { 'Content-Type': 'application/json' } });
+            return new Response(JSON.stringify(payload), {
+                status: data?.fixtureOutage === true ? 503 : 200, headers: { 'Content-Type': 'application/json' },
+            });
         };
         if (!hold) return Promise.resolve(respond(next));
         hold = false;
@@ -292,6 +302,30 @@ const read = `(() => {
             const withdrawn = await expect(false, 'a disabled response restores authored copy');
             assert.match(withdrawn.quip, /^No investors/);
             assert.deepEqual([withdrawn.timerHeight, withdrawn.pause, withdrawn.buttonTop], [0, false, noTimer.buttonTop]);
+
+            // A legitimate localized batch can use the full public limit. Measure it as a
+            // real transition from authored copy, with all countdown and Pause states.
+            const wide = { slogans: { ...future.slogans, audiences: [wideAudience, 'radio clubs'],
+                quips: [wideQuip, 'Quiet harbors'], activities: [wideActivity],
+                updated_at: Date.now() - 1000, next_at: Date.now() + 60000 } };
+            await page.evaluate("heroFixture.holdNext(); loadHeroData();");
+            await h.eventually(async () => assert.equal(await page.evaluate('heroFixture.ready()'), true), { timeout: 6000 });
+            await page.evaluate('heroFixture.initial(' + JSON.stringify(wide) + ')');
+            await h.eventually(async () => assert.equal(await page.evaluate("document.getElementById('hero-rotate').textContent"), wideAudience), { timeout: 6000 });
+            for (const [timer, nextAt] of [['active', Date.now() + 60000], ['brewing', Date.now() - 1000], ['hidden', Date.now() - 11 * 60 * 1000], ['absent', null]]) {
+                await page.evaluate('startSloganCountdown(_heroSloganView, ' + JSON.stringify(nextAt) + ')');
+                for (const motion of ['full', 'off']) {
+                    await mode(motion);
+                    const state = await page.evaluate(read);
+                    assert.equal(state.text, wideActivity + ' for ' + wideAudience, timer + ': full localized headline is present');
+                    assert.equal(state.quip, wideQuip, timer + ': full localized quip is present');
+                    assert.ok(state.fits && state.buttonVisible, timer + ': copy and Go Live still fit');
+                    compare([state.buttonTop, state.buttonLeft], [withdrawn.buttonTop, withdrawn.buttonLeft],
+                        width + 'px ' + scheme + ': full localized copy, ' + timer + ' countdown, and ' + motion + ' preserve CTA position');
+                    compare([state.timerHeight > 0, state.pause], [timer === 'active' || timer === 'brewing', motion === 'full'],
+                        width + 'px ' + scheme + ': countdown and Pause visibility remain independent');
+                }
+            }
             await page.close();
             await context.dispose();
         };
@@ -308,16 +342,34 @@ const read = `(() => {
         await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
         const seededAudience = await seededPage.evaluate("document.getElementById('hero-rotate').textContent");
         assert.ok(audiences.includes(seededAudience), 'first paint shows the server revision');
-        const chatStats = `(() => ['weeklyActive', 'chatMessages'].map(key => {
-            const number = document.querySelector('#hero-stats .hero-stat-strip [data-stat="' + key + '"] .hero-stat-num');
-            return [number.querySelector('.ovnum-sr')?.textContent ?? number.textContent, number.getAttribute('aria-label'), number.getAttribute('data-n')];
-        }))()`;
         await seededPage.evaluate('heroFixture.initial(' + JSON.stringify({ ...ready, stats: { weeklyActive: null, chatMessages: 0 } }) + ')');
         await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
         assert.deepEqual(await seededPage.evaluate("[document.getElementById('hero-rotate').textContent, _heroSloganView.updatedAt]"), [seededAudience, revision]);
-        assert.deepEqual(await seededPage.evaluate(chatStats), [['—', 'Unavailable', null], ['0', null, '0']]);
-        await seededPage.evaluate('_renderHeroData({stats: { weeklyActive: 12, chatMessages: null }})');
-        assert.deepEqual(await seededPage.evaluate(chatStats), [['12', null, '12'], ['—', 'Unavailable', null]]);
+        assert.deepEqual(await seededPage.evaluate(chatStats), [['—', 'Unavailable'], ['0', null]]);
+        const unknown = [['—', 'Unavailable'], ['—', 'Unavailable']];
+        const cached = { stats: { weeklyActive: 0, chatMessages: 103 } };
+        const different = { stats: { weeklyActive: 12, chatMessages: null } };
+        // Check the mounted renderer before the network reply and after a 503,
+        // an identical confirmation, a changed confirmation and old/no cache.
+        const cacheCases = [
+            ['cache hit plus outage', cached, 60000, { fixtureOutage: true }, unknown],
+            ['cache hit plus identical success', cached, 60000, cached, [['0', null], ['103', null]]],
+            ['cache hit plus changed success', cached, 60000, different, [['12', null], ['—', 'Unavailable']]],
+            ['expired cache plus success', cached, 16 * 60000, cached, [['0', null], ['103', null]]],
+            ['no cache plus outage', null, 0, { fixtureOutage: true }, unknown],
+            ['no cache plus success', null, 0, different, [['12', null], ['—', 'Unavailable']]],
+        ];
+        for (const [name, saved, age, reply, expected] of cacheCases) {
+            await seededPage.evaluate(saved
+                ? "localStorage.setItem(_swrKey('/home/hero'), JSON.stringify({ v: _SWR_SCHEMA, at: Date.now() - " + age + ", d: " + JSON.stringify(saved) + " }))"
+                : "localStorage.removeItem(_swrKey('/home/hero'))");
+            await seededPage.goto(srv.base + '/', { maxMs: 15000 });
+            await h.eventually(async () => assert.equal(await seededPage.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
+            compare(await seededPage.evaluate(chatStats), unknown, name + ': first-paint unavailable counts survive until a verified reply');
+            await seededPage.evaluate('heroFixture.initial(' + JSON.stringify(reply) + ')');
+            await h.eventually(async () => assert.equal(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
+            compare(await seededPage.evaluate(chatStats), expected, name + ': only a current success may hydrate the counts');
+        }
         await seededPage.close();
         await seededContext.dispose();
         if (regressions.length) throw new AggregateError(regressions, 'Hero countdown/re-entry regressions');
