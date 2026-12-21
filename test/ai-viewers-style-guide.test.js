@@ -32,34 +32,43 @@ assert.deepStrictEqual(styleGuidance({ samples: 10, length: { median_words: 5, m
 assert.deepStrictEqual(styleGuidance({ samples: 10, length: { median_words: -1, mix: { short: 0.2, medium: 0.6, long: 0.2 } }, emote_rate: 0.1 }),
     ['Emotes: about 10% of lines carry a colon emote.'], 'negative median is ignored');
 
-// aggregate(): real chat only, bounded, in styleGuidance's shape (fails without aggregate).
+// aggregate(): trusted, stream-scoped Chat wire only; three stable identities
+// must occur inside the bounded retained sample, not just anywhere in the reply.
 const { aggregate } = require('../server/ai/viewers/style-guide');
-assert.deepStrictEqual(aggregate(null).samples, 0);
-assert.deepStrictEqual(aggregate([{ message: 'hi', isBot: true }, { message: 'bot line here now', is_ai: 1 }]).samples, 0, 'bot lines never calibrate');
-const agg = aggregate([
-    { username: 'ana', message: 'lol' },
-    { username: 'bo', message: 'what is that?' },
-    { username: 'cy', message: 'big play right there :PogChamp:' },
-    { username: 'di', message: 'a much longer line with quite a few words in it yes indeed' },
-    { username: 'botty', message: 'ignored bot', isBot: true },
-]);
-assert.equal(aggregate([{ username: 'ana', message: 'one viewer only' }]).samples, 0, 'one viewer is no style');
-assert.equal(aggregate([
-    { username: 'ana', message: 'hi' }, { username: 'bo', message: 'yo' }, { username: 'host', message: 'broadcaster words here' },
-], { broadcaster: 'host' }).samples, 0, 'broadcaster excluded: only two viewers remain');
-assert.equal(aggregate([
-    { username: 'ana', message: 'hi' }, { username: 'bo', message: 'yo' }, { username: 'cy', message: 'hey' },
-    { username: 'di', message: 'donated', type: 'donation' }, { username: 'ed', message: 'gone', moderated: true },
-    { username: 'fy', message: 'no', optedOut: true }, { username: 'gy', message: 'old', streamId: 9 },
-], { streamId: 7 }).samples, 3, 'donation/moderated/opted-out/other-stream rows excluded');
+const now = Date.parse('2026-01-02T03:04:05Z');
+const opts = { broadcasterId: 7, streamId: 56, now };
+function row(id, user_id, message = 'hi', over = {}) {
+    return { id, user_id, anon_id: null, username: `display${id}`, message, message_type: 'chat',
+        is_global: 0, stream_id: 56, channel_user_id: 7, source_platform: null,
+        is_deleted: 0, is_filtered: 0, timestamp: '2026-01-02 03:03:58', metadata: null,
+        auto_delete_at: null, ...over };
+}
+const fixed = [row(1, 101, 'lol'), row(2, 102, 'what is that?')];
+const reject = [
+    { message_type: 'donation' }, { message_type: 'system' }, { message_type: null },
+    { source_platform: 'ai' }, { source_platform: 'vibe-voice' }, { source_platform: 'clone' },
+    { metadata: { opted_out: true } }, { metadata: { is_streamer: true } },
+    { is_deleted: 1 }, { is_filtered: 1 }, { auto_delete_at: new Date(now).toISOString() },
+    { auto_delete_at: 'unknown' }, { timestamp: '2026-01-02 03:03:04' }, { timestamp: '2026-01-02 03:04:06' },
+    { user_id: 7 }, { user_id: null }, { user_id: 0 },
+    { user_id: null, source_platform: 'twitch', username: 'mutableAlias' },
+    { stream_id: undefined }, { stream_id: 57 }, { channel_user_id: 9 }, { is_global: 1 },
+];
+for (const over of reject) assert.equal(aggregate([...fixed, row(3, 103, 'disallowed', over)], opts).samples, 0, JSON.stringify(over));
+assert.equal(aggregate([...fixed, row(3, 101, 'another alias')], opts).samples, 0);
+assert.equal(aggregate([...fixed, row(2, 103, 'duplicate identifier')], opts).samples, 0);
+assert.equal(aggregate([...fixed, row(3, null, 'known guest', { anon_id: 'guest-session' })], opts).samples, 3);
+const agg = aggregate([...fixed, row(3, 103, 'big play right there :PogChamp:'),
+    row(4, 104, 'a much longer line with quite a few words in it yes indeed')], opts);
 assert.equal(agg.samples, 4);
 assert.equal(agg.length.median_words, 4);
-assert.ok(Math.abs(agg.question_rate - 0.25) < 1e-9 && Math.abs(agg.emote_rate - 0.25) < 1e-9);
 assert.deepStrictEqual(styleGuidance(agg), [
     'Length: aim for about 4 words per line (50% short, 25% medium, 25% long).',
     'Emotes: about 25% of lines carry a colon emote.',
     'Questions: about 25% of lines end with a question.',
 ]);
-assert.equal(aggregate(Array.from({ length: 2500 }, (_, i) => ({ username: 'v' + (i % 50), message: 'x ' + i }))).samples, 2000, 'samples capped');
-
-console.log('ai-viewer-style-guide: channel style aggregates become bounded director calibration lines');
+const many = Array.from({ length: 2000 }, (_, i) => row(i + 2, 101 + (i % 2), 'same two people'));
+assert.equal(aggregate([row(1, 103), ...many], opts).samples, 0, 'viewer outside the capped sample cannot qualify it');
+assert.equal(aggregate([...many, row(2002, 103), row(1, 104)].reverse(), opts).samples, 2000, 'newest retained identities count, not response ordering');
+assert.equal(aggregate([...fixed, row(3, 103, 'ordinary'), row(4, 104, 'eligible', { auto_delete_at: '2026-01-02 03:04:30' })], opts).samples, 4);
+console.log('ai-viewer-style-guide: bounded scoped aggregates; exact visibility, identities and expiration');

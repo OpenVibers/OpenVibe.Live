@@ -1,0 +1,246 @@
+'use strict';
+
+// Real Live director, plan runner, service POST and publication DB; fake loopback
+// Chat, credentials and model transport. No viewer text enters a real provider.
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const uid = 4001, sid = 4401, slot = 4501;
+const title = 'style fixture';
+const heading = 'Channel style (from real chat):';
+let chatRows, chatStatus, gateChat, beforeBudget, beforeHeaders, mutateFirstPost;
+let aiHeaders = 0;
+const posts = [], chatQueries = [];
+const db = require('../server/db/database');
+
+function row(id, userId, over = {}) {
+    return { id, user_id: userId, anon_id: null, username: `alias${id}`,
+        message: 'ordinary calibration text?', message_type: 'chat', source_platform: null,
+        channel_user_id: uid, stream_id: sid, metadata: null, is_global: 0, is_deleted: 0, is_filtered: 0,
+        auto_delete_at: null, timestamp: new Date().toISOString(), ...over };
+}
+function eligible() { return [row(3, 203), row(2, 202), row(1, 201)]; }
+const asJson = (res, status, body) => {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+};
+const mock = http.createServer(async (req, res) => {
+    try {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        if (req.method === 'GET' && url.pathname === '/internal/chat/viewer-style/messages') {
+            chatQueries.push(Object.fromEntries(url.searchParams));
+            if (gateChat) await gateChat();
+            return asJson(res, chatStatus, { messages: chatRows, max_id: chatRows?.[0]?.id ?? null });
+        }
+        assert.equal(req.method, 'POST');
+        assert.equal(url.pathname, '/api/v1/runs');
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        const body = JSON.parse(raw);
+        assert.equal(body.workflow, 'live.viewers.plan');
+        posts.push(body.input.volatile);
+        if (mutateFirstPost && posts.length === 1) {
+            await mutateFirstPost();
+            return asJson(res, 401, { code: 'token.expired' });
+        }
+        return asJson(res, 200, { run: { status: 'succeeded', output: { skip: true, lines: [] }, usage: { cost_usd: 0 } } });
+    } catch (err) {
+        asJson(res, 500, { error: err.message });
+    }
+});
+
+(async () => {
+    await db.initDb();
+    await db.run("INSERT INTO users (id, username, password_hash) OVERRIDING SYSTEM VALUE VALUES (?, 'fixture-style-owner', 'x')", [uid]);
+    const channel = await db.get('INSERT INTO channels (user_id, ai_derivation_enabled) VALUES (?, 1) RETURNING id', [uid]);
+    await db.run("INSERT INTO managed_streams (id, user_id, channel_id, kind, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'normal', 'fixture-style-slot')", [slot, uid, channel.id]);
+    async function addStream(id) {
+        await db.run(`INSERT INTO streams (id,user_id,channel_id,managed_stream_id,title,protocol,is_live,started_at,media_seen_at,broadcast_id)
+            OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, ?, 'rtmp', 1, ov_now(), ov_now(), ?)`, [id, uid, channel.id, slot, title, id]);
+    }
+    await addStream(sid);
+    await new Promise((done) => mock.listen(0, '127.0.0.1', done));
+    process.env.OV_CHAT_INTERNAL_URL = process.env.OV_AI_INTERNAL_URL = `http://127.0.0.1:${mock.address().port}`;
+    process.env.AI_SERVICE = 'remote';
+    try {
+        const principal = require('../server/net/network-principal');
+        principal.configured = () => true;
+        principal.serviceHeaders = async (audience) => {
+            if (audience === 'openvibe.ai') {
+                aiHeaders += 1;
+                if (beforeHeaders) await beforeHeaders();
+            }
+            return {};
+        };
+        principal.invalidate = () => {};
+        const svc = require('../server/ai/ai-service');
+        const llm = require('../server/ai/llm');
+        llm.isEnabled = async () => true;
+        llm.withinBudget = async () => beforeBudget ? await beforeBudget() : true;
+        svc.setRecorder(null);
+        const engine = require('../server/ai/viewers/engine');
+        const budget = require('../server/ai/viewers/budget');
+        const settings = require('../server/ai/viewers/settings');
+        const context = require('../server/ai/context');
+        const poster = require('../server/ai/viewers/poster');
+        budget.status = async () => ({ mode: 'normal', active: true });
+        settings.isQuietNow = () => false;
+        poster.log = async () => {};
+        engine._maybeVision = async () => {};
+        engine._killActive = async () => false;
+        engine._pausedFor = async () => false;
+        const schedules = [];
+        engine._scheduleTick = (_, delay) => schedules.push(delay);
+        context.stablePrefix = async () => ({ text: 'stable viewer rules' });
+        context.volatileTail = async ({ intents }) => {
+            const text = 'ordinary context ' + intents.map(i => i.text).join('\n');
+            return { text, hash: text, delta: { newChat: true }, threads: [], chatMaxId: 80, sources: {},
+                // This general cached page is not an authorized source of style.
+                chatLines: [row(14, 21), row(13, 22), row(12, 23)] };
+        };
+        const worker = { streamId: sid, userId: uid, cfg: { use_shared_key: true }, settings: { lines_per_tick: 1, runtime: { muted: [] } },
+            stream: await db.getStreamById(sid), bots: [{ username: 'fixturebot' }], intents: [],
+            lastChatId: 0, stats: { ticks: 0, cost: 0, skips: 0 }, scheduler: { botShare: () => 0, pending: () => 0 } };
+        engine.workers.set(sid, worker);
+        const tick = () => engine._tick(worker);
+        const preview = () => engine.preview(uid);
+        const reset = async () => {
+            posts.length = chatQueries.length = schedules.length = 0;
+            chatRows = eligible();
+            chatStatus = 200;
+            gateChat = beforeBudget = beforeHeaders = mutateFirstPost = null;
+            worker.lastVolatileHash = null;
+            worker.intents = [];
+            engine.channelControl.delete(uid);
+            await db.run("DELETE FROM site_settings WHERE key = 'ai_viewers_enabled'");
+            await db.run('UPDATE channels SET ai_derivation_enabled = 1 WHERE user_id = ?', [uid]);
+            await db.run('UPDATE streams SET is_live = 1, ended_at = NULL, media_seen_at = ov_now(), broadcast_id = id WHERE id = ?', [sid]);
+            await db.run('DELETE FROM streams WHERE id = ?', [sid + 1]);
+            await db.run('DELETE FROM agent_streams WHERE managed_stream_id = ?', [slot]);
+            await db.run("UPDATE managed_streams SET kind = 'normal' WHERE id = ?", [slot]);
+            await db.run('DELETE FROM stream_openre_reservations WHERE stream_id = ?', [sid]);
+            await db.run('DELETE FROM openre_sessions WHERE stream_id = ?', [sid]);
+        };
+        const noStyle = () => { assert.equal(posts.length, 1); assert.ok(!posts[0].includes(heading)); };
+        const stop = () => db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?', [sid]);
+        const optOut = () => db.run('UPDATE channels SET ai_derivation_enabled = 0 WHERE user_id = ?', [uid]);
+        const supersede = () => addStream(sid + 1);
+
+        await reset();
+        const previewOut = await preview();
+        await tick();
+        assert.equal(posts.length, 2);
+        assert.equal(chatQueries.length, 2, 'both entry points fetch fresh scoped eligibility');
+        assert.deepEqual(chatQueries[0], { stream_id: String(sid), channel_user_id: String(uid), limit: '500' });
+        assert.deepEqual(chatQueries[0], chatQueries[1]);
+        assert.match(posts[0], /Channel style \(from real chat\)/);
+        assert.equal(posts[0], posts[1], 'paid Preview and same-sample tick use the same style, independent of the conversation cursor');
+        assert.ok(previewOut.volatile_preview.includes(heading));
+        assert.ok(!posts.some(text => text.includes('ordinary calibration text?')), 'no raw calibration text leaves this host');
+
+        // Paid Preview before a worker is registered still picks the identical
+        // authorized broadcast, not a stale different channel or cached sample.
+        await reset();
+        engine.workers.delete(sid);
+        const roster = require('../server/ai/viewers/roster');
+        roster.ensureRoster = async () => worker.bots;
+        settings.getSettings = async () => worker.settings;
+        db.getChannelAiConfig = async () => worker.cfg;
+        const chatReads = require('../server/chat/chat-reads');
+        chatReads.channelMaxId = chatReads.channelMaxIdPeek = async () => 0;
+        const cold = await preview();
+        engine.workers.set(sid, worker);
+        await tick();
+        assert.equal(posts[0], posts[1]);
+        assert.ok(cold.volatile_preview.includes(heading));
+
+        for (const enter of [preview, tick]) {
+            await reset();
+            chatRows = [row(8, 208, { message_type: 'donation' }), row(7, 207, { is_filtered: 1 }),
+                row(6, 206, { source_platform: 'ai' }), row(5, uid), row(4, 204, { stream_id: sid + 1 }), ...eligible().slice(1)];
+            await enter(); noStyle();
+            await reset(); chatStatus = 503;
+            await enter(); noStyle();
+            await reset();
+            await db.run('UPDATE streams SET media_seen_at = NULL WHERE id = ?', [sid]);
+            await enter(); noStyle(); assert.equal(chatQueries.length, 0, 'unpublished is not an eligible media source');
+            await reset();
+            await db.run('INSERT INTO stream_openre_reservations(stream_id) VALUES (?)', [sid]);
+            await enter();
+            assert.equal(posts.length + chatQueries.length, 0, 'an unconfirmed mirror reservation is never a current broadcast');
+            await reset();
+            await db.run('UPDATE streams SET media_seen_at = NULL WHERE id = ?', [sid]);
+            await db.run('INSERT INTO stream_openre_reservations(stream_id, published_at) VALUES (?, ov_now())', [sid]);
+            await db.run("INSERT INTO openre_sessions(session_id, managed_stream_id, stream_id, state) VALUES ('fixture-live', ?, ?, 'live')", [slot, sid]);
+            await enter();
+            assert.ok(posts[0]?.includes(heading), 'exact confirmed mirror qualifies rather than requiring native media');
+            for (const [visibility, curtain] of [['private', 0], ['unlisted', 0], ['public', 1]]) {
+                await reset();
+                beforeHeaders = async () => {
+                    await db.run("UPDATE managed_streams SET kind = 'agent' WHERE id = ?", [slot]);
+                    await db.run("INSERT INTO agent_streams(managed_stream_id, task, visibility, curtain_up) VALUES (?, '{}'::jsonb, ?, ?)", [slot, visibility, curtain]);
+                };
+                await enter();
+                assert.equal(posts.length + chatQueries.length, 0, `header await: no dispatch for ${visibility} curtain=${curtain}`);
+            }
+            for (const hook of ['budget', 'headers', 'Chat']) {
+                for (const [change, oldStream] of [[optOut, true], [stop, false], [supersede, false]]) {
+                    await reset();
+                    const perform = async () => { await change(); return true; };
+                    if (hook === 'budget') beforeBudget = perform;
+                    if (hook === 'headers') beforeHeaders = perform;
+                    if (hook === 'Chat') gateChat = perform;
+                    await enter();
+                    if (oldStream) noStyle();
+                    else assert.equal(posts.length, 0, `${hook}: no plan leaves after the old broadcast ends or is replaced`);
+                }
+            }
+            await reset(); mutateFirstPost = async () => { chatRows = chatRows.slice(0, 2); };
+            await enter();
+            assert.equal(posts.length, 2, 'real 401 retry followed the ordinary service path');
+            assert.ok(posts[0].includes(heading) && !posts[1].includes(heading), 'retry revalidates the per-person eligible snapshot');
+            assert.equal(chatQueries.length, 2);
+            await reset(); const headersBefore = aiHeaders; beforeBudget = async () => false;
+            await enter();
+            assert.equal(posts.length + chatQueries.length + aiHeaders - headersBefore, 0, 'denied budget never calls Chat or AI');
+        }
+
+        await reset();
+        gateChat = async () => {
+            await db.run("INSERT INTO site_settings(key,value,type) VALUES ('ai_viewers_enabled','false','boolean')");
+        };
+        await preview();
+        assert.equal(posts.length, 0, 'the final publication snapshot also fences a newly enabled global Kill');
+        await reset();
+        const original = db.getCurrentViewerDirectorStream;
+        let reads = 0;
+        db.getCurrentViewerDirectorStream = async (...args) => {
+            const result = await original(...args);
+            if (++reads === 2) engine._control(uid).paused = true;
+            return result;
+        };
+        try { await tick(); assert.equal(posts.length, 0, 'Pause arriving during the final DB read still wins'); }
+        finally { db.getCurrentViewerDirectorStream = original; }
+
+        await reset();
+        let unlock, arrived;
+        const blocked = new Promise(resolve => { unlock = resolve; });
+        const reading = new Promise(resolve => { arrived = resolve; });
+        gateChat = async () => { arrived(); await blocked; };
+        const pending = tick();
+        try {
+            await Promise.race([reading, pending.then(() => assert.fail('tick reached no scoped Chat read'))]);
+            engine.onChatEvent(sid, { username: 'ordinaryviewer', userId: 777, message: '@fixturebot are you still there?' });
+        } finally { gateChat = null; unlock(); }
+        await pending;
+        assert.equal(posts.length, 1);
+        assert.ok(!posts[0].includes('are you still there?'), 'the prior prompt is a fixed snapshot');
+        assert.equal(worker.intents.length, 1, 'ordinary mention during the style await survives');
+        assert.ok(schedules.includes(2500), 'unoffered hard intents pull the next pass earlier');
+        await tick();
+        assert.match(posts[1], /are you still there\?/);
+        assert.equal(worker.intents.length, 0, 'only the tick that included the mention consumes it');
+        console.log('viewer style wire: paid Preview/live parity, scope, publication/consent/budget/headers/Chat/retry and ordinary mentions');
+    } finally {
+        await new Promise(resolve => mock.close(resolve));
+    }
+})().catch(err => { console.error(err); process.exitCode = 1; });

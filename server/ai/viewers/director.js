@@ -18,10 +18,15 @@ const clip = (t, n) => String(t == null ? '' : t).slice(0, n);
  * Returns { plan, usage, model, cost, latencyMs } or null (quiet).
  * @param {object} args { stableText, volatileText, maxLines, provider (null = site AI, { credentialSubject } = own key), ownerUserId, temperature }
  */
-async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null }) {
-    const r = await viewerRun('live.viewers.plan', {
+async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, prepareVolatile = null }) {
+    const input = {
         stable: clip(stableText, 40000), volatile: clip(volatileText, 60000), max_lines: Math.max(1, Math.min(12, Math.round(maxLines) || 3)), temperature,
-    }, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard });
+    };
+    const prepareInput = prepareVolatile && (async () => {
+        const text = await prepareVolatile();
+        return text == null ? null : { ...input, volatile: clip(text, 60000) };
+    });
+    const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, prepareInput });
     if (!r) return null;
     const p = r.output || {};
     const lines = Array.isArray(p.lines) ? p.lines.filter(l => l && typeof l === 'object' && typeof l.text === 'string' && l.bot) : [];

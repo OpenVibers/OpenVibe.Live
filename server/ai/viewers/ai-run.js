@@ -12,7 +12,7 @@ const aiService = require('../ai-service');
 const llm = require('../llm');
 
 /** → { output, usage: { input, output, cached }, model, cost, latencyMs } or null (quiet). */
-async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null }) {
+async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, prepareInput = null }) {
     const own = provider ? provider.credentialSubject : null;
     if (provider && !own) return null;
     if (!aiService.enabled()) return null;
@@ -21,7 +21,7 @@ async function viewerRun(workflow, input, { provider = null, ownerUserId = null,
     // worker that stopped while preflight was in flight.
     if (guard && !await guard()) return null;
     const started = Date.now();
-    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard });
+    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard, prepareInput });
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
     const output = aiService.usable(r);
     if (!output) return null;

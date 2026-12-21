@@ -11,6 +11,8 @@
 'use strict';
 const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
+const chatClient = require('../../chat/chat-client');
+const styleGuide = require('./style-guide');
 const settingsMod = require('./settings');
 const roster = require('./roster');
 const budget = require('./budget');
@@ -171,6 +173,12 @@ class AiViewersEngineV3 {
         } catch { /* settings unreadable: fall through to the cached state */ }
         return !!(w.paused || (w.settings && w.settings.runtime && w.settings.runtime.paused));
     }
+    /** The in-process Stop/Pause fence, including a command still waiting to persist. */
+    _maySendFor(w) {
+        if (!this._isCurrent(w)) return false;
+        const paused = this.channelControl.get(Number(w.userId))?.paused;
+        return paused !== true && (!w.paused || paused === false);
+    }
     /** A stop/Kill/Pause fence for one worker, rechecked after awaits before any AI request or write. */
     _aiGuard(w) {
         return async () => {
@@ -179,11 +187,7 @@ class AiViewersEngineV3 {
             // still block, and a synchronous Pause landed during the Kill read wins after it returns.
             if (await this._pausedFor(w)) return false;
             if (await this._killActive()) return false;
-            if (!this._isCurrent(w)) return false;
-            const ctrl = this.channelControl.get(Number(w.userId));
-            if (ctrl && ctrl.paused === true) return false;
-            if (w.paused && !(ctrl && ctrl.paused === false)) return false;
-            return this._isCurrent(w);
+            return this._maySendFor(w);
         };
     }
 
@@ -688,6 +692,7 @@ class AiViewersEngineV3 {
     async _tick(w) {
         if (!this._isCurrent(w) || w.ticking) return;
         w.ticking = true;
+        let offered = [];
         const s = w.settings;
         try {
             const killedAtStart = await this._killActive();
@@ -720,10 +725,11 @@ class AiViewersEngineV3 {
             const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots, settings: s, cacheHolder: w });
             if (!await this._stillOwned(w)) return;
             const linesAllowed = Math.max(1, Math.min(s.lines_per_tick, st.mode === 'economy' ? s.lines_per_tick - 1 : s.lines_per_tick));
+            offered = w.intents.slice(0, 5);
             const tail = await context.volatileTail({
                 userId: w.userId, stream: w.stream, settings: s, sinceChatId: w.lastChatId,
                 botNames: new Set(w.bots.map(b => b.username.toLowerCase())),
-                intents: w.intents.slice(0, 5), mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
+                intents: offered, mode: st.mode, linesAllowed, botShare: w.scheduler.botShare(),
             });
             if (!await this._stillOwned(w)) return;
             const awaiting = tail.threads.some(t => t.awaiting);
@@ -736,12 +742,8 @@ class AiViewersEngineV3 {
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
             if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
-            // Channel style calibration (plan-ai-viewers §6): aggregates over eligible real chat,
-            // rechecked against the fresh broadcast before dispatch (same rules as preview).
-            volatileText += await this._styleBlock(w, tail);
             if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
 
-            const consumed = w.intents.splice(0, w.intents.length);
             if (!await this._stillOwned(w)) return;
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
@@ -750,14 +752,17 @@ class AiViewersEngineV3 {
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
+                prepareVolatile: () => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), allowed),
             });
             if (!await this._stillOwned(w) || !await allowed()) return;
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
-            if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); w.intents.unshift(...consumed.filter(i => !i.soft)); return; }
+            // Only acknowledge intentions that were actually rendered, not new ones that arrived in an await.
+            w.intents = w.intents.filter(i => !offered.includes(i) || (!res && !i.soft));
+            if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); return; }
             w.stats.cost += res.cost || 0;
-            const accepted = await this._acceptPlan(w, res.plan, bots, consumed);
+            const accepted = await this._acceptPlan(w, res.plan, bots, offered);
             if (!await this._stillOwned(w)) return;
             await poster.log(w, {
                 event: 'tick', reason: res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`),
@@ -770,7 +775,8 @@ class AiViewersEngineV3 {
             w.ticking = false;
             if (this._isCurrent(w)) {
                 if (await this._killActive()) await this._stopOwn(w, { fold: false });
-                else if (this._isCurrent(w)) this._scheduleTick(w, this._cadenceMs(w));
+                else if (this._isCurrent(w)) this._scheduleTick(w,
+                    w.intents.some(i => !i.soft && !offered.includes(i)) ? 2500 : this._cadenceMs(w));
             }
         }
     }
@@ -958,24 +964,25 @@ class AiViewersEngineV3 {
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
 
-    /**
-     * Style calibration block for a tail, or '' — one rule for the live tick and Paid Preview:
-     * the broadcast is re-read fresh (must still be live and unended) and only eligible rows
-     * calibrate (>=3 distinct viewers; broadcaster, bots, opted-out, moderated, expired,
-     * donation/system and other-stream rows excluded by style-guide.aggregate).
-     */
-    async _styleBlock(w, tail) {
+    /** Resolve real style at the final plan POST, after provider/budget/auth awaits. No raw chat escapes. */
+    async _prepareDirectorText(w, text, live, guard = null) {
+        const streamId = Number(w.streamId), broadcasterId = Number(w.userId);
         try {
-            const fresh = await db.getStreamById(w.streamId);
-            if (!fresh || !(fresh.is_live === true || Number(fresh.is_live) === 1) || fresh.ended_at) return '';
-            const guide = require('./style-guide');
-            const lines = guide.styleGuidance(guide.aggregate(tail.chatLines, {
-                broadcaster: fresh.username || (w.stream && w.stream.username) || '',
-                broadcasterId: w.userId,
-                streamId: w.streamId,
-            }));
-            return lines.length ? '\n\nChannel style (from real chat):\n' + lines.join('\n') : '';
-        } catch { return ''; }
+            if (!live()) return null;
+            const before = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
+            if (!live() || !before || Number(before.id) !== streamId) return null;
+            if (before.style_allowed !== true) return text;
+            let response;
+            try { response = await chatClient.readViewerStyleMessages({ stream_id: streamId, channel_user_id: broadcasterId, limit: 500 }); }
+            catch { response = null; }
+            if (!live() || (guard && !await guard())) return null;
+            const current = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
+            if (!live() || !current || Number(current.id) !== streamId || current.started_at !== before.started_at
+                || current.broadcast_id !== before.broadcast_id) return null;
+            if (current.style_allowed !== true) return text;
+            const lines = styleGuide.styleGuidance(styleGuide.aggregate(response?.messages, { streamId, broadcasterId }));
+            return lines.length ? text + '\n\nChannel style (from real chat):\n' + lines.join('\n') : text;
+        } catch { return null; } // no billable plan for a broadcast we cannot confirm still exists
     }
 
     /** Dry run: assemble the real context and ask the director what it would do (nothing posted). */
@@ -996,8 +1003,17 @@ class AiViewersEngineV3 {
         const s = w.settings;
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
         const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const volatileText = tail.text + await this._styleBlock(w, tail);
-        const res = await director.plan({ stableText: stable.text, volatileText, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
+        let volatileText = tail.text;
+        const live = () => temp ? ((this.workerForUser(userId)?.streamId ?? w.streamId) === w.streamId) : this._isCurrent(w);
+        const res = await director.plan({
+            stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w),
+            ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
+            guard: live, prepareVolatile: async () => {
+                const prepared = await this._prepareDirectorText(w, tail.text, live);
+                volatileText = prepared ?? tail.text;
+                return prepared;
+            },
+        });
         return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: volatileText.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
     }
 
