@@ -1103,8 +1103,51 @@ let _chatStaging = null;
 let _chatHydrating = false;
 let _chatLiveDuringHydrate = [];
 let _chatLiveCrossfeedDuringHydrate = [];
+let _chatHydrateDroppedIds = new Set();
+let _chatHydratePurgeRanges = [];
 let _chatHydrateGen = 0;
-let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
+let _chatRejoinGen = 0;
+
+function _chatRememberDropped(id) {
+    if (id == null) return;
+    const key = String(id);
+    _chatHydrateDroppedIds.delete(key);
+    _chatHydrateDroppedIds.add(key);
+    if (_chatHydrateDroppedIds.size > 2000) _chatHydrateDroppedIds.delete(_chatHydrateDroppedIds.values().next().value);
+}
+function _chatQueuePending(queue, msg) {
+    if (!msg) return;
+    if (msg.id != null) {
+        const id = String(msg.id);
+        if (_chatHydrateDroppedIds.has(id) || _chatMessageGone(msg) || _chatInPurgeRanges(msg)) return;
+        if (queue.some((m) => m && m.id != null && String(m.id) === id)) return;
+    }
+    queue.push(msg);
+}
+function _chatDropPendingQueues(match) {
+    _chatLiveDuringHydrate = _chatLiveDuringHydrate.filter((m) => !match(m));
+    _chatLiveCrossfeedDuringHydrate = _chatLiveCrossfeedDuringHydrate.filter((m) => !match(m));
+}
+function _chatMsgTimeMs(msg) {
+    if (!msg || msg.timestamp == null) return NaN;
+    const d = _parseMsgTime(msg.timestamp);
+    return d && Number.isFinite(d.getTime()) ? d.getTime() : NaN;
+}
+function _chatInPurgeRanges(msg) {
+    const t = _chatMsgTimeMs(msg);
+    if (!Number.isFinite(t)) return false;
+    return _chatHydratePurgeRanges.some((r) => t >= r.from && t <= r.to);
+}
+function _chatMessageGone(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    if (msg.is_deleted === true || msg.is_deleted === 1 || msg.deleted === true || msg.removed === true || msg.is_removed === true
+        || msg.is_filtered === true || msg.is_filtered === 1 || msg.expired === true) return true;
+    const until = msg.auto_delete_at || msg.expires_at || msg.expire_at || null;
+    if (!until) return false;
+    const raw = String(until);
+    const d = new Date(/^\d{4}-\d{2}-\d{2} /.test(raw) ? raw.replace(' ', 'T') + 'Z' : raw);
+    return Number.isFinite(d.getTime()) && d.getTime() <= Date.now();
+}   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
 let _fcwHistoryBuffer = null;
 function _renderHistoryOffscreen(chatEl, fill, widget = true) {
@@ -1322,6 +1365,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
     _chatHydrating = true;
     _chatLiveDuringHydrate = [];
     _chatLiveCrossfeedDuringHydrate = [];
+    _chatHydratePurgeRanges = [];
     let payload = null;
     try {
         // Emotes first — otherwise parseEmotes falls back to plain text and historical messages show
@@ -1349,13 +1393,25 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         _swapChatHistory(messages, _renderHistoryOffscreen(now, () => _renderHistoryPayload(pieces[0])));
         messages.dataset.room = room;
         _chatCacheWrite(room, payload);
-        // 3. Live messages that raced the fetch (main timeline and cross-feed).
+        // 3. Live messages that raced the fetch (main timeline and cross-feed), merged by stable id with the
+        // swapped history and each other; deletion/expiry/removal notices issued during the fetch win.
         const late = _chatLiveDuringHydrate;
         _chatLiveDuringHydrate = [];
-        late.forEach((m) => addChatMessage(m));
         const lateCrossfeed = _chatLiveCrossfeedDuringHydrate;
         _chatLiveCrossfeedDuringHydrate = [];
-        lateCrossfeed.forEach((m) => _handleGlobalFeedMessage(m));
+        const presentIds = new Set([...messages.querySelectorAll('.chat-msg[data-msg-id]')].map((el) => el.dataset.msgId));
+        const replayable = (m) => {
+            if (!m) return false;
+            if (_chatMessageGone(m) || _chatInPurgeRanges(m)) return false;
+            if (m.id != null) {
+                const id = String(m.id);
+                if (_chatHydrateDroppedIds.has(id) || presentIds.has(id)) return false;
+                presentIds.add(id);
+            }
+            return true;
+        };
+        late.forEach((m) => { if (replayable(m)) addChatMessage(m); });
+        lateCrossfeed.forEach((m) => { if (replayable(m)) _handleGlobalFeedMessage(m); });
         // Older rows as the reader scrolls up to them (a sentinel above the oldest row, 400 px ahead), so a visit does
         // not build ~1000 rows a phone then has to lay out on every new message. 11-29: no rows built ahead in idle
         // moments either. That built ~150 more at every load (201 rows, 2,722 of an offline channel's 7,371 nodes, for
@@ -2410,6 +2466,7 @@ function handleChatMessage(msg) {
         case 'clear': {
             const { messages: clearTarget } = getChatEl();
             if (clearTarget) clearTarget.innerHTML = '';
+            _chatDropPendingQueues(() => true);
             try { localStorage.removeItem(_chatCacheKey(_chatRoomKey(chatStreamId))); } catch { /* */ }
             if (_chatCacheLive.entry) _chatCacheLive.entry.data.messages = [];
             addSystemMessage('Chat was cleared by a moderator');
@@ -2422,16 +2479,8 @@ function handleChatMessage(msg) {
             break;
         }
         case 'purge': {
-            // Time-range purge — remove messages within the range from DOM
-            const from = msg.from ? new Date(msg.from).getTime() : 0;
-            const to = msg.to ? new Date(msg.to).getTime() : Infinity;
-            document.querySelectorAll('.chat-msg[data-timestamp]').forEach(el => {
-                const ts = new Date(el.dataset.timestamp).getTime();
-                if (ts >= from && ts <= to) {
-                    el.classList.add('chat-msg-deleted');
-                    setTimeout(() => el.remove(), 300);
-                }
-            });
+            // Time-range purge — remove messages within the range from DOM and pending replay queues
+            _chatApplyPurgeRange(msg);
             addSystemMessage(`Messages purged by ${msg.by || 'a moderator'}`);
             break;
         }
@@ -2967,18 +3016,20 @@ function addChatMessage(msg) {
     const chatEl = getChatEl();
     const container = chatEl.messages;
 
-    // A live message that lands while history is being fetched is remembered, so the history swap
-    // cannot drop it (see hydrateActiveChatHistory).
-    if (_chatHydrating && !_loadingHistory && msg && msg.id != null) _chatLiveDuringHydrate.push(msg);
-
-    // De-dupe double-delivered messages (a message can arrive via both the stream room and
-    // a cross-slot/global forward). Scoped to what's actually IN this container: we only skip
-    // a message whose id is already rendered here. This can never hide a message that isn't
-    // already visible, and it resets on its own when the container is cleared (room switch /
-    // history reload) — unlike a session-wide "seen" set, which wrongly suppressed messages
-    // across rooms and blanked global chat.
-    if (msg && msg.id != null && container &&
-        container.querySelector(`[data-msg-id="${CSS.escape(String(msg.id))}"]`)) return;
+    if (msg && msg.id != null) {
+        const mid = String(msg.id);
+        if (_chatHydrateDroppedIds.has(mid) || _chatMessageGone(msg) || _chatInPurgeRanges(msg)) return;
+        // A live message that lands while history is being fetched is remembered once by stable id, so the
+        // history swap cannot drop it or replay socket duplicates (see hydrateActiveChatHistory).
+        if (_chatHydrating && !_loadingHistory) _chatQueuePending(_chatLiveDuringHydrate, msg);
+        // De-dupe double-delivered messages (a message can arrive via both the stream room and
+        // a cross-slot/global forward). Scoped to what's actually IN this container: we only skip
+        // a message whose id is already rendered here. This can never hide a message that isn't
+        // already visible, and it resets on its own when the container is cleared (room switch /
+        // history reload) — unlike a session-wide "seen" set, which wrongly suppressed messages
+        // across rooms and blanked global chat.
+        if (container && container.querySelector(`[data-msg-id="${CSS.escape(mid)}"]`)) return;
+    }
 
     // Voice Call mode filter: skip messages not tagged with our voice channel
     const isVoiceMsg = !!msg.voiceChannelId;
@@ -4513,15 +4564,19 @@ function _renderChatHistoryData(data, globalMsgs = []) {
 
     // Merge in global / cross-feed history when the viewer has it enabled — mirrors the
     // live global-feed filter so reloading/going-offline keeps global messages visible.
-    const mainIds = new Set(msgs.map(m => m.id).filter(v => v != null));
+    const mainIds = new Set(msgs.map(m => m && m.id != null ? String(m.id) : null).filter(v => v != null));
     const curChan = (data.channel || '').toString().trim().toLowerCase();
     const cross = [];
+    const seenCross = new Set();
     for (const g of (globalMsgs || [])) {
         if (!g) continue;
-        if (g.id != null && mainIds.has(g.id)) continue;                                   // already in main history
+        const gid = g.id != null ? String(g.id) : null;
+        if (gid != null && (mainIds.has(gid) || seenCross.has(gid))) continue;             // already in main or repeated history
+        if (gid != null && (_chatHydrateDroppedIds.has(gid) || _chatMessageGone(g) || _chatInPurgeRanges(g))) continue;
         const hasStreamChannel = !!g.stream_channel;
         if (!chatSettings.showAllStreamsInStream && hasStreamChannel) continue;            // pure-global only when "all streams" off
         if (hasStreamChannel && curChan && String(g.stream_channel).trim().toLowerCase() === curChan) continue; // our own channel (already in main)
+        if (gid != null) seenCross.add(gid);
         cross.push(g);
     }
 
@@ -5119,16 +5174,46 @@ function _fadeRemoveMsg(el) {
     el.classList.add('chat-msg-deleted');
     setTimeout(() => el.remove(), 300);
 }
+function _chatApplyPurgeRange(msg) {
+    const from = msg && msg.from ? new Date(msg.from).getTime() : 0;
+    const to = msg && msg.to ? new Date(msg.to).getTime() : Infinity;
+    const lo = Number.isFinite(from) ? from : 0;
+    const hi = Number.isFinite(to) ? to : Infinity;
+    _chatHydratePurgeRanges.push({ from: lo, to: hi });
+    if (_chatHydratePurgeRanges.length > 32) _chatHydratePurgeRanges.shift();
+    _chatDropPendingQueues((m) => {
+        const ts = _chatMsgTimeMs(m);
+        if (!Number.isFinite(ts) || ts < lo || ts > hi) return false;
+        if (m && m.id != null) _chatRememberDropped(m.id);
+        return true;
+    });
+    document.querySelectorAll('.chat-msg[data-timestamp]').forEach(el => {
+        const ts = new Date(el.dataset.timestamp).getTime();
+        if (ts >= lo && ts <= hi) {
+            el.classList.add('chat-msg-deleted');
+            setTimeout(() => el.remove(), 300);
+        }
+    });
+}
 function removeMessagesFromDom(ids) {
     if (!ids || !ids.length) return;
     _chatCacheForget(ids);
     const idSet = new Set(ids.map(String));
+    idSet.forEach((id) => _chatRememberDropped(id));
+    _chatDropPendingQueues((m) => m && m.id != null && idSet.has(String(m.id)));
     document.querySelectorAll('.chat-msg[data-msg-id]').forEach(el => {
         if (idSet.has(el.dataset.msgId)) _fadeRemoveMsg(el);
     });
 }
 function removeUserMessagesFromDom({ username = null, userId = null } = {}) {
     if (!username && !userId) return;
+    const matches = (m) => m && ((username && String(m.username || '') === username)
+        || (userId && Number(m.user_id) === Number(userId)));
+    _chatDropPendingQueues((m) => {
+        if (!matches(m)) return false;
+        if (m && m.id != null) _chatRememberDropped(m.id);
+        return true;
+    });
     document.querySelectorAll('.chat-msg').forEach(el => {
         const nameEl = el.querySelector('[data-username]');
         if (!nameEl) return;
@@ -6019,6 +6104,9 @@ function _closeGlobalFeed() {
 }
 
 function _handleGlobalFeedMessage(msg) {
+    // Deletion/expiry/removal notices from the cross-feed socket clear rendered rows and the replay queue too.
+    if (msg && msg.type === 'delete-messages') { removeMessagesFromDom(msg.ids); return; }
+    if (msg && msg.type === 'purge') { _chatApplyPurgeRange(msg); return; }
     // Only process chat messages — ignore system, auth, user-count, etc.
     if (msg.type !== 'chat') return;
 
@@ -6064,8 +6152,15 @@ function _handleGlobalFeedMessage(msg) {
     const ev = _chatEventOf(msg);
     if (ev) { renderChatEventCard(ev, { isGlobal: true }); return; }
 
-    // A live cross-feed row that lands during history hydration is re-added after the swap.
-    if (_chatHydrating && !_loadingHistory && msg.id != null) _chatLiveCrossfeedDuringHydrate.push(msg);
+    if (msg.id != null) {
+        const mid = String(msg.id);
+        if (_chatHydrateDroppedIds.has(mid) || _chatMessageGone(msg) || _chatInPurgeRanges(msg)) return;
+        // A live cross-feed row that lands during history hydration is re-added once after the swap; queue it even
+        // when the old room's container still shows the id, because the swap replaces that container.
+        if (_chatHydrating && !_loadingHistory) _chatQueuePending(_chatLiveCrossfeedDuringHydrate, msg);
+        // Stable-id de-dupe across fetched history, socket repeats and room changes.
+        if (container.querySelector(`[data-msg-id="${CSS.escape(mid)}"]`)) return;
+    }
 
     const el = _buildCrossfeedEl(msg);
 

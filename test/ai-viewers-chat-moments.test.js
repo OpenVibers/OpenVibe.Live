@@ -963,6 +963,35 @@ const assertClean = (fake, label) => assert.deepStrictEqual(fake.errors, [], `${
     ]).includes('MASKED-SECRET'));
     assertClean(adjMaskFake, 'adjacent masked streams');
 
+    // Legacy post-LIMIT masking behind a dense mask wall: the bounded scan cursor advances one scanned range per
+    // request (persisting across polls) instead of alternating with empty fast-forward pages; a visible row behind
+    // 1,500 masked ids is delivered within two polls (well under 30 requests over three polls).
+    const wallFake = createChatFake();
+    wallFake.set(88, [
+        chatRow(1, { stream_id: 88, username: 'base', message: 'WALL-BASE', timestamp: '2026-12-20 11:00:01' }),
+    ]);
+    const wallSource = C.createChatMomentSource({ readMessages: wallFake.read, now: () => startedAt + 800000 });
+    const stream88 = { id: 88, is_live: true };
+    assert.deepStrictEqual(await wallSource.poll(stream88, { nowMs: startedAt + 800000 }), []);
+    assert.deepStrictEqual(wallSource.snapshot(88), { cursor: 1, primed: true });
+    const wallRows = [];
+    for (let id = 2; id <= 1502; id++) {
+        wallRows.push(chatRow(id, { stream_id: 88, username: 'masked-wall', source_platform: 'twitch',
+            message: id === 1502 ? 'BEHIND-MASK-WALL' : `MASKED-WALL-${id}`, timestamp: '2026-12-20 12:00:00' }));
+    }
+    wallFake.add(88, ...wallRows);
+    wallFake.hide(88, ...Array.from({ length: 1500 }, (_, i) => i + 2));
+    wallFake.calls.length = 0;
+    let wallEvents = [];
+    for (let poll = 0; poll < 3; poll++) {
+        wallEvents = wallEvents.concat(await wallSource.poll(stream88, { nowMs: startedAt + 810000 + poll }));
+    }
+    assert.deepStrictEqual(wallEvents.map((e) => e.text), ['BEHIND-MASK-WALL'], 'visible chat behind a dense mask wall is not stranded');
+    assert.ok(wallFake.calls.length <= 30, `dense masked scan stays bounded (${wallFake.calls.length} requests)`);
+    assert.deepStrictEqual(wallSource.snapshot(88), { cursor: 1502, primed: true });
+    assert.ok(!JSON.stringify(wallEvents).includes('MASKED-WALL'));
+    assertClean(wallFake, 'dense masked wall');
+
     // Default reader lazily uses chat-client.readMessages (the raw Chat page contract), never the channel-wide
     // chat-reads.channelMessages window.
     const chatClient = require('../server/chat/chat-client');

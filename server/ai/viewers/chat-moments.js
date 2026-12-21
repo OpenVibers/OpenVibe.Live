@@ -139,6 +139,7 @@ function createChatMomentSource({ readMessages = null, now = () => Date.now(), l
             const events = [];
             let cursor = state.cursor;
             let needsRange = cursor === 0 || !!state.needsRange;
+            let scanOnly = !!state.scanOnly;
 
             const applyRows = (messages, windowEnd) => {
                 const rows = [];
@@ -174,19 +175,26 @@ function createChatMomentSource({ readMessages = null, now = () => Date.now(), l
                 const response = pageOf(out);
                 if (!response) return [];
                 const progressed = applyRows(response.messages, needsRange ? rangeEnd : Number.MAX_SAFE_INTEGER);
-                if (needsRange || (!progressed && response.maxId <= rangeEnd)) {
-                    // Advance only over a complete range. max_id just keeps the cursor from outrunning a quiet
-                    // stream; it never authorizes skipping a range larger than this query scanned.
+                if (needsRange) {
+                    // Advance only over the exact id range this query scanned. max_id never authorizes skipping
+                    // unscanned ids. Try one fast-forward page after an empty range (a sparse global-id gap lands
+                    // there), but once a fast-forward page is fully masked by the legacy post-LIMIT filter, stay in
+                    // the bounded range scan (one scanned range per request, persisted across polls) so dense mask
+                    // walls advance at full speed instead of alternating with empty fast-forward pages.
                     cursor = Math.max(cursor, Math.min(rangeEnd, response.maxId));
-                    needsRange = false;
-                    if (!progressed && response.maxId <= cursor) break;
-                } else {
-                    // A full masked page provides no usable id. If the budget is exhausted, the next poll
-                    // starts with the bounded range rather than making the same stalled request indefinitely.
-                    needsRange = !progressed;
+                    if (!progressed && response.maxId <= cursor) { needsRange = false; scanOnly = false; break; }
+                    if (progressed) { needsRange = false; scanOnly = false; } else { needsRange = scanOnly; }
+                } else if (!progressed) {
+                    if (response.maxId <= rangeEnd) {
+                        cursor = Math.max(cursor, Math.min(rangeEnd, response.maxId));
+                        break;
+                    }
+                    // A fully masked fast-forward page: switch to the sticky bounded-range scan.
+                    needsRange = true;
+                    scanOnly = true;
                 }
             }
-            remember(key, { cursor, primed: true, needsRange });
+            remember(key, { cursor, primed: true, needsRange, scanOnly });
             return events;
         } catch { return []; }
     }
