@@ -328,6 +328,16 @@ async function api(path, opts = {}) {
     return data;
 }
 
+/** A temporarily unreadable RobotStreamer roster is not a disconnected account. */
+function savedRsSettingsOnRosterError(err) {
+    const problem = err?.data;
+    if ((err?.status === 429 || err?.status === 503) && problem?.integration
+        && (problem.code === 'robotstreamer.capacity' || problem.code === 'robotstreamer.roster_unavailable')) {
+        return { ...problem, integration: { ...problem.integration, roster_retry: err.message } };
+    }
+    throw err;
+}
+
 /** The access token's expiry (ms since 1970) from its payload, or 0 when it cannot be read. */
 function _tokenExpiry(token) {
     try {

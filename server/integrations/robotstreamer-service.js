@@ -10,7 +10,21 @@ const { authenticateWs } = require('../auth/auth');
 
 const RS_OUTBOUND_WINDOW_MS = 60 * 1000;
 const RS_OUTBOUND_MAX = 30;
+const RS_ROSTER_TTL_MS = 60000;
+const RS_ROSTER_MAX = 128;
+const RS_CAPACITY_CODE = 'robotstreamer.capacity';
 const rsOutboundHits = [];
+function rsCapacityError(now) {
+    const err = new Error('RobotStreamer is busy — too many outbound calls. Try again shortly.');
+    err.code = RS_CAPACITY_CODE;
+    err.retryAfter = Math.max(1, Math.ceil((rsOutboundHits[0] + RS_OUTBOUND_WINDOW_MS - now) / 1000));
+    return err;
+}
+function knownViewerCount(value) {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return null;
+    const count = Number(value);
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
 function rsOutboundAllowed(now = Date.now()) {
     while (rsOutboundHits.length && now - rsOutboundHits[0] >= RS_OUTBOUND_WINDOW_MS) rsOutboundHits.shift();
     if (rsOutboundHits.length >= RS_OUTBOUND_MAX) return false;
@@ -80,6 +94,10 @@ class RobotStreamerService {
         this._activePublish = new Map();
         /** @type {Map<string, { count: number, fetchedAt: number }>} `userId:slotId` → cached RS viewer count */
         this._rsViewerCounts = new Map();
+        this._nextRsViewerBridge = null;
+        this._lastRsViewerBridge = null;
+        this._rsRoster = new Map();
+        this._rsRosterPending = new Map();
         this.publishProxy = new WebSocket.Server({ noServer: true, maxPayload: 512 * 1024, perMessageDeflate: false });
         this.publishProxy.on('connection', (ws, req, ctx) => this._handlePublishConnection(ws, req, ctx));
         // A restore drill (LIVE_DRILL) polls nothing: it has no bridges and makes no outbound calls.
@@ -88,12 +106,13 @@ class RobotStreamerService {
 
     /** Extract a robot's live viewer count from a robot_page_load response. */
     _extractRobotViewers(pageData, robotId) {
-        for (const owner of pageData?.robots || []) {
-            for (const r of owner?.robots || []) {
-                if (String(r.robot_id) === String(robotId)) return Number(r.viewers || 0);
+        if (pageData && Object.hasOwn(pageData, 'status') && pageData.status !== true && pageData.status !== 'ok') return null;
+        for (const owner of Array.isArray(pageData?.robots) ? pageData.robots : []) {
+            for (const r of Array.isArray(owner?.robots) ? owner.robots : []) {
+                if (r && String(r.robot_id) === String(robotId)) return knownViewerCount(r.viewers);
             }
         }
-        return 0;
+        return null;
     }
 
     /**
@@ -105,16 +124,34 @@ class RobotStreamerService {
         if (this._rsViewerPollTimer) return;
         // Single-flight: bridges are polled one after another with a 15s timeout each, so three slow
         // ones outlasted the 45s period and runs stacked up.
-        this._rsViewerPollTimer = require('../utils/jobs').every('rs-viewer-counts', 45000, async () => {
-            for (const [, bridge] of this.chatBridges) {
-                if (bridge.stopped || !bridge.token || !bridge.robotId) continue;
-                try {
-                    const pageData = await this.robotPageLoad(bridge.token, bridge.robotId);
-                    const viewers = this._extractRobotViewers(pageData, bridge.robotId);
-                    this.setRsViewerCount(bridge.userId, viewers, bridge.managedStreamId || null);
-                } catch { /* transient — keep the last cached value */ }
+        this._rsViewerPollTimer = require('../utils/jobs').every('rs-viewer-counts', 45000,
+            () => this._pollRsViewers(), { jitterMs: 5000 });
+    }
+
+    async _pollRsViewers() {
+        const bridges = [...this.chatBridges.entries()].filter(([, b]) => !b.stopped && b.token && b.robotId);
+        if (!bridges.length) { this._nextRsViewerBridge = this._lastRsViewerBridge = null; return; }
+        const next = bridges.findIndex(([id]) => id === this._nextRsViewerBridge);
+        const last = bridges.findIndex(([id]) => id === this._lastRsViewerBridge);
+        const start = next >= 0 ? next : (last + 1) % bridges.length;
+        for (let n = 0; n < bridges.length; n++) {
+            const i = (start + n) % bridges.length;
+            const [id, bridge] = bridges[i];
+            this._nextRsViewerBridge = bridges[(i + 1) % bridges.length][0];
+            if (bridge.stopped || this.chatBridges.get(id) !== bridge) continue;
+            try {
+                const pageData = await this.robotPageLoad(bridge.token, bridge.robotId);
+                this._lastRsViewerBridge = id;
+                if (!bridge.stopped && this.chatBridges.get(id) === bridge) {
+                    this.setRsViewerCount(bridge.userId, this._extractRobotViewers(pageData, bridge.robotId), bridge.managedStreamId || null);
+                }
+            } catch (err) {
+                // Resume at the first bridge that didn't get an outbound attempt, even across several full ticks.
+                if (err.code === RS_CAPACITY_CODE) { this._nextRsViewerBridge = id; return; }
+                this._lastRsViewerBridge = id;
+                // A failed attempt uses capacity but does not erase a still-fresh verified sample.
             }
-        }, { jitterMs: 5000 });
+        }
     }
 
     /**
@@ -197,16 +234,16 @@ class RobotStreamerService {
      * a channel's two RS robots (one per slot) don't share a single count.
      */
     setRsViewerCount(userId, count, managedStreamId = null) {
-        this._rsViewerCounts.set(`${userId}:${managedStreamId || 0}`, { count: Number(count) || 0, fetchedAt: Date.now() });
+        const key = `${userId}:${managedStreamId || 0}`;
+        const known = knownViewerCount(count);
+        if (known === null) this._rsViewerCounts.delete(key);
+        else this._rsViewerCounts.set(key, { count: known, fetchedAt: Date.now() });
     }
 
-    /**
-     * Get cached RS viewer count for a user's stream slot.
-     * Returns count if fresh (<120s), otherwise 0.
-     */
+    /** A checked zero is a count; a slot with no current reading is unknown. */
     getRsViewerCount(userId, managedStreamId = null) {
         const cached = this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`);
-        if (!cached || Date.now() - cached.fetchedAt > 120000) return 0;
+        if (!cached || Date.now() - cached.fetchedAt > 120000) return null;
         return cached.count;
     }
 
@@ -246,7 +283,7 @@ class RobotStreamerService {
             stream_name: row.stream_name || '',
             owner_name: row.owner_name || '',
             last_validated_at: row.last_validated_at || null,
-            available_robots: extras.available_robots || [],
+            available_robots: Object.hasOwn(extras, 'available_robots') ? extras.available_robots : [],
             passthrough: this._passthroughEnabledFor(row),
         };
     }
@@ -310,7 +347,7 @@ class RobotStreamerService {
                     robot_id: robotId,
                     robot_name: robot.robot_name || `Robot ${robotId}`,
                     status: robot.status || 'offline',
-                    viewers: Number(robot.viewers || 0),
+                    viewers: knownViewerCount(robot.viewers),
                 });
             }
         }
@@ -333,10 +370,35 @@ class RobotStreamerService {
         return endpoints;
     }
 
-    async robotPageLoad(token, robotId) {
+    /** Only successfully decoded provider rosters are cached; an actual empty roster is a valid result. */
+    async availableRobots(token, robotId) {
+        const key = `${crypto.createHash('sha256').update(token).digest('hex')}:${robotId}`;
+        const previous = this._rsRoster.get(key);
+        if (previous && previous.until > Date.now()) return previous.robots;
+        this._rsRoster.delete(key);
+        const pending = this._rsRosterPending.get(key);
+        if (pending) return pending;
+        const next = (async () => {
+            const page = await this.robotPageLoad(token, robotId);
+            if (!Array.isArray(page?.robots) || (Object.hasOwn(page, 'status') && page.status !== true && page.status !== 'ok')
+                || page.robots.some(owner => !Array.isArray(owner?.robots)
+                    || owner.robots.some(robot => !/^[1-9]\d{0,11}$/.test(String(robot?.robot_id ?? ''))))) {
+                throw new Error('RobotStreamer robot list is temporarily unavailable');
+            }
+            const robots = this.extractAvailableRobots(page);
+            this._rsRoster.set(key, { robots, until: Date.now() + RS_ROSTER_TTL_MS });
+            if (this._rsRoster.size > RS_ROSTER_MAX) this._rsRoster.delete(this._rsRoster.keys().next().value);
+            return robots;
+        })().finally(() => this._rsRosterPending.delete(key));
+        this._rsRosterPending.set(key, next);
+        return next;
+    }
+
+    async robotPageLoad(token, robotId, { userAgent } = {}) {
         // Global outbound cap (plan-restream-accounts §4): robot_page_load calls across every
         // person share one bucket, so a busy hour cannot pound robotstreamer.com.
-        if (!rsOutboundAllowed()) throw new Error('RobotStreamer is busy — too many outbound calls, retry shortly');
+        const now = Date.now();
+        if (!rsOutboundAllowed(now)) throw rsCapacityError(now);
         const body = JSON.stringify({
             token,
             robot_id: robotId,
@@ -354,6 +416,7 @@ class RobotStreamerService {
                     'Content-Length': Buffer.byteLength(body),
                     'Origin': RS_ORIGIN,
                     'Referer': `${RS_ORIGIN}/`,
+                    ...(userAgent ? { 'User-Agent': userAgent } : {}),
                 },
                 timeout: 15000,
             }, (res) => {
@@ -439,7 +502,10 @@ class RobotStreamerService {
         const robots = [];
         try {
             const settings = await this._rsApiPost('/v1/get_user_settings', { user_name: resolvedName, token });
-            streamKey = String(settings?.stream_key || '');
+            if (!Array.isArray(settings?.robots) || (Object.hasOwn(settings, 'status') && settings.status !== true && settings.status !== 'ok')) {
+                throw new Error('RobotStreamer account roster is unavailable');
+            }
+            streamKey = String(settings.stream_key || '');
             for (const raw of (settings?.robots || [])) {
                 const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
                 if (!robot || robot.robot_id === undefined || robot.robot_id === null) continue;
@@ -452,8 +518,10 @@ class RobotStreamerService {
                 });
             }
         } catch (err) {
-            // Non-fatal: the token is still valid even if the settings lookup hiccups.
-            console.warn('[RobotStreamer] get_user_settings failed:', err.message);
+            // Without the new account's roster we can't choose its robot or safely replace the old binding.
+            const retry = new Error('RobotStreamer account settings are unavailable. Try again shortly.');
+            retry.code = 'robotstreamer.roster_unavailable';
+            throw retry;
         }
 
         return {
@@ -472,6 +540,9 @@ class RobotStreamerService {
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
+        if (!pageData || (Object.hasOwn(pageData, 'status') && pageData.status !== true && pageData.status !== 'ok')) {
+            throw new Error('RobotStreamer could not verify this binding');
+        }
         const tokenPayload = this.decodeToken(resolvedToken) || {};
         const endpoints = this.parseEndpoints(pageData);
         const titleData = pageData?.title_data || {};
@@ -503,12 +574,13 @@ class RobotStreamerService {
 
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
         const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
-        const needsValidation = !!providedToken
-            || !!providedRobot
-            || (!existing && updates.enabled)
-            || (!!updates.enabled && (!existing?.token || !existing?.robot_id));
+        const bindingChanged = Boolean((providedToken && providedToken !== existing?.token)
+            || (providedRobot && providedRobot !== String(existing?.robot_id || '')));
+        const needsValidation = bindingChanged || Boolean(updates.enabled && (!existing?.token || !existing?.robot_id));
+        const changed = !existing || needsValidation
+            || updates.enabled !== Number(!!existing.enabled) || updates.mirror_chat !== Number(existing.mirror_chat !== 0);
 
-        let availableRobots = [];
+        let availableRobots = null;
         if (needsValidation) {
             const validated = await this.validateConfiguration({
                 token: providedToken || existing?.token,
@@ -518,9 +590,10 @@ class RobotStreamerService {
             availableRobots = validated.availableRobots;
         }
 
-        const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
+        const row = changed ? await db.upsertRobotStreamerIntegration(userId, updates, slotId) : existing;
+        if (bindingChanged || (existing?.enabled && !row?.enabled)) this.setRsViewerCount(userId, null, slotId);
         return {
-            row,
+            row, changed, bindingChanged,
             integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
         };
     }
@@ -570,37 +643,49 @@ class RobotStreamerService {
             return null;
         }
 
+        const existingBridge = this.chatBridges.get(stream.id);
+        const videoSource = stream.protocol !== 'rtmp' && stream.protocol !== 'jsmpeg';
+        const relay = videoSource && this._passthroughEnabledFor(integration) ? require('./rs-passthrough-relay') : null;
+        const needsVideoAddress = relay && !relay.status(stream.id)?.active && !integration.rtc_sfu_url;
+        let startChat = integration.mirror_chat !== 0 && !existingBridge;
+        if ((startChat && !integration.chat_url) || needsVideoAddress) {
+            try {
+                const refreshed = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null);
+                if (!refreshed?.enabled || !refreshed.token || !refreshed.robot_id) return null;
+                integration = refreshed;
+                startChat = !existingBridge && integration.mirror_chat !== 0 && Boolean(integration.chat_url);
+            } catch (err) {
+                // Shared start callers must see the same refusal. Don't start video and then report chat ready.
+                if (err.code === RS_CAPACITY_CODE) throw err;
+                console.warn(`[RS] Failed refreshing integration for stream ${stream.id}:`, err.message);
+                if (!integration.chat_url) startChat = false;
+            }
+        }
+
         // RAW passthrough relay (zero re-encode) is the ONLY restream path now: the server
         // forwards the source's already-encoded RTP straight to RobotStreamer, replacing both
         // the browser's second encode and the old ffmpeg transcode publisher.
-        if (stream.protocol === 'rtmp' || stream.protocol === 'jsmpeg') {
+        if (!videoSource) {
             // No SFU producers to forward: the relay would sit waiting for a video producer,
             // time out and restart in a loop. Chat mirroring below still applies.
             console.log(`[RS] Video passthrough skipped for stream ${stream.id}: ${stream.protocol} ingest has no SFU producer (browser/WHIP sources only)`);
-        } else if (this._passthroughEnabledFor(integration)) {
-            try {
-                require('./rs-passthrough-relay').start(stream, integration);
-                console.log(`[RS] Raw passthrough relay started for stream ${stream.id} (robot ${integration.robot_id})`);
-            } catch (err) {
-                console.warn(`[RS] Passthrough relay start failed for stream ${stream.id}:`, err.message);
+        } else if (relay) {
+            if (integration.rtc_sfu_url || relay.status(stream.id)?.active) {
+                try {
+                    if (await relay.start(stream, integration)) {
+                        console.log(`[RS] Raw passthrough relay started for stream ${stream.id} (robot ${integration.robot_id})`);
+                    }
+                } catch (err) {
+                    console.warn(`[RS] Passthrough relay start failed for stream ${stream.id}:`, err.message);
+                }
             }
         } else {
             console.warn(`[RS] Passthrough relay unavailable — RobotStreamer video restream disabled for stream ${stream.id} (chat mirror still active). Install werift or unset RS_PASSTHROUGH=0.`);
         }
 
         if (integration.mirror_chat === 0) return null;
-
-        const existingBridge = this.chatBridges.get(stream.id);
         if (existingBridge) return existingBridge;
-
-        if (!integration.chat_url) {
-            try {
-                integration = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null);
-            } catch (err) {
-                console.warn(`[RS] Failed refreshing integration for stream ${stream.id}:`, err.message);
-                return null;
-            }
-        }
+        if (!startChat) return null;
 
         const bridge = {
             streamId: stream.id,
@@ -760,6 +845,7 @@ class RobotStreamerService {
         if (bridge) {
             bridge.disconnect();
             this.chatBridges.delete(streamId);
+            this.setRsViewerCount(bridge.userId, null, bridge.managedStreamId || null);
         }
     }
 
@@ -771,8 +857,7 @@ class RobotStreamerService {
     stopForUserLiveStreams(userId) {
         for (const [streamId, bridge] of this.chatBridges) {
             if (bridge.userId === userId) {
-                bridge.disconnect();
-                this.chatBridges.delete(streamId);
+                this.stopChatBridge(streamId);
             }
         }
     }
@@ -801,7 +886,7 @@ class RobotStreamerService {
         // also publish (double producer). The client already skips it (see canUse gate), but
         // reject here too so a stale client can't collide with the relay. Ensure the relay runs.
         if (this._passthroughEnabledFor(integration)) {
-            try { require('./rs-passthrough-relay').start(stream, integration); } catch { /* */ }
+            this.startForStream(stream).catch((err) => console.warn('[RS] Could not start passthrough:', err.message));
             console.log(`[RS] Rejecting browser publish for stream ${stream.id} — server passthrough owns robot ${integration.robot_id}`);
             socket.destroy();
             return true;
@@ -1053,3 +1138,4 @@ class RobotStreamerService {
 
 module.exports = new RobotStreamerService();
 module.exports._rsOutbound = { hits: rsOutboundHits, allowed: rsOutboundAllowed, MAX: RS_OUTBOUND_MAX };
+module.exports.RS_CAPACITY_CODE = RS_CAPACITY_CODE;

@@ -4345,7 +4345,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
     try {
         const [data, rsData, places] = await Promise.all([
             api(`/restream/destinations?managed_stream_id=${managedStreamId}`),
-            api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`).catch(() => null),
+            api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`).catch(savedRsSettingsOnRosterError).catch(() => null),
             api('/restream/places').catch(() => null),
             _wsLoadOAuthStatus(),
         ]);
@@ -4392,8 +4392,9 @@ function _wsRenderSlotRsCard() {
         </div>
         <div class="bc-ws-restream-card-info">
             <span class="muted" style="font-size:0.78rem">RobotStreamer WebSocket · Robot ${esc(rs.robot_id || '?')}${rs.owner_name ? ` · ${esc(rs.owner_name)}` : ''}</span>
-            <span class="muted" style="font-size:0.78rem">${rs.has_token ? 'Token saved for this slot' : 'No token — will inherit account default'}</span>
+            <span class="muted" style="font-size:0.78rem">${rs.has_token ? 'Token saved for this slot' : 'No token saved for this slot'}</span>
         </div>
+        ${rs.roster_retry ? `<div class="muted" role="status">${esc(rs.roster_retry)}</div>` : ''}
     </div>`;
 }
 
@@ -4523,8 +4524,9 @@ function _wsPopulateSlotRsRobotSelect(robots = [], selectedRobotId = '') {
     (Array.isArray(robots) ? robots : []).forEach((robot) => {
         const option = document.createElement('option');
         option.value = robot.robot_id;
-        const viewers = Number(robot.viewers || 0);
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${viewers} viewer${viewers === 1 ? '' : 's'}`;
+        const viewers = robot.viewers;
+        const watching = viewers == null ? 'viewer count unavailable' : `${viewers} viewer${viewers === 1 ? '' : 's'}`;
+        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${watching}`;
         select.appendChild(option);
     });
     if (selectedRobotId) select.value = String(selectedRobotId);

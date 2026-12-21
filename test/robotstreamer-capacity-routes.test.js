@@ -1,0 +1,266 @@
+'use strict';
+// Real integration router and disposable Live DB; the provider, relay, chat and wall clock are inert.
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const https = require('node:https');
+const express = require('express');
+process.env.NODE_ENV = 'test';
+process.env.LIVE_DRILL = '1';   // Poll batches are invoked deterministically below, not by a real timer.
+
+const db = require('../server/db/database');
+const auth = require('../server/auth/auth');
+auth.requireAuth = (req, res, next) => {
+    if (req.headers['x-fixture-user'] !== '1') return res.status(401).json({ error: 'Fixture sign-in required' });
+    req.user = { id: 1 };
+    next();
+};
+function stub(name, exports) {
+    const id = require.resolve(name);
+    require.cache[id] = { id, filename: id, loaded: true, exports };
+}
+const actualRelay = require('../server/integrations/rs-passthrough-relay');
+let relayStarts = 0;
+const fakeRelay = { available: () => true, start: () => { relayStarts++; }, stop() {}, status: () => ({ state: 'connecting' }) };
+stub('../server/integrations/rs-passthrough-relay', fakeRelay);
+stub('../server/streaming/restream-manager', { getExternalViewerCountsForUser: async () => ({ total: 4, breakdown: [], complete: true }) });
+stub('../server/openre/destination-viewers', { destinationsForSlot: async () => [] });
+stub('../server/streaming/broadcast-server', { getViewerCount: () => 2 });
+stub('../server/ai/viewers/engine', { activeViewerCount: () => 0 });
+class FixtureSocket extends EventEmitter { close() {} }
+FixtureSocket.Server = EventEmitter;
+stub('ws', FixtureSocket);
+const reads = [], logins = [];
+let nextLogin = { token: 'new-fixture-token', robots: ['77'] };
+let mode = 'normal';
+let rejectPage = null;
+const pageOf = (robotId, count) => ({
+    robots: [{ robots: [{ robot_id: robotId, robot_name: `Fixture robot ${robotId}`, viewers: count }] }],
+    chat_service: { host: 'chat.example.invalid', port: 443 },
+    rtc_sfu: { host: 'video.example.invalid', port: 443 },
+    title_data: { owner_id: 'fixture', robot_name: `Fixture robot ${robotId}` },
+});
+https.request = (options, respond) => {
+    assert.equal(options.hostname, 'api.robotstreamer.com', 'the fixture can only stand in for RobotStreamer');
+    const req = new EventEmitter();
+    let body;
+    req.write = (data) => { body = JSON.parse(data); };
+    req.destroy = (err) => req.emit('error', err);
+    req.end = () => queueMicrotask(() => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        let answer;
+        switch (options.path) {
+        case '/v1/robot_page_load': {
+            reads.push([body.token, String(body.robot_id)]);
+            if (String(body.robot_id) === rejectPage) { res.statusCode = 502; answer = {}; break; }
+            if (mode === 'empty') { answer = { robots: [] }; break; }
+            if (mode === 'provider-error') { answer = { status: false, robots: [] }; break; }
+            const viewer = String(body.robot_id) === '131' ? 9 : String(body.robot_id) === '100' ? 0 : '2';
+            answer = pageOf(body.robot_id, viewer);
+            break;
+        }
+        case '/v1/login':
+            logins.push(options.path);
+            answer = { status: 'ok', token: nextLogin.token, user_name: 'fixture-user', user_id: 7 };
+            break;
+        case '/v1/get_user_settings':
+            logins.push(options.path);
+            answer = nextLogin.robots === null
+                ? { status: false, robots: [] }
+                : { robots: nextLogin.robots.map(robot_id => ({ robot_id })) };
+            break;
+        default: throw new Error('unexpected fixture endpoint ' + options.path);
+        }
+        respond(res);
+        res.emit('data', JSON.stringify(answer));
+        res.emit('end');
+    });
+    return req;
+};
+
+const rs = require('../server/integrations/robotstreamer-service');
+const totals = require('../server/streaming/viewer-totals');
+const { viewerPlaces } = require('../server/streaming/viewer-places');
+const originalNow = Date.now;
+let now = 1_750_000_000_000;
+const fakeStreams = new Map();
+let server;
+function newWindow() { now += 60001; reads.length = 0; }
+async function fill() {
+    for (let i = rs._rsOutbound.hits.length; i < rs._rsOutbound.MAX; i++) await rs.robotPageLoad('quota-fixture', String(2000 + i));
+}
+async function call(method, path, body) {
+    const res = await fetch('http://127.0.0.1:' + server.address().port + '/api/robotstreamer' + path, {
+        method, headers: { 'content-type': 'application/json', 'x-fixture-user': '1' },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: res.status, retry: res.headers.get('retry-after'), body: await res.json() };
+}
+const unavailable = (r, after) => {
+    assert.equal(r.status, 429, JSON.stringify(r.body));
+    assert.equal(r.body.code, 'robotstreamer.capacity');
+    assert.equal(r.retry, String(after));
+    assert.equal(r.body.retry_after_seconds, after);
+};
+
+(async () => {
+    await db.initDb();
+    const raw = db.getDb();
+    await raw.prepare("INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (1,'fixture','Fixture','fixture@example.invalid','x','streamer')").run();
+    const slot = async (slug) => Number((await raw.prepare('INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (1, ?, ?, ?) RETURNING id').run(slug, slug, 'fixture-' + slug)).lastInsertRowid);
+    const primary = await slot('primary'), cold = await slot('cold'), off = await slot('off'), start = await slot('live');
+    const put = (id, fields) => db.upsertRobotStreamerIntegration(1, fields, id);
+    const snapshot = (id) => db.getRobotStreamerIntegrationBySlot(1, id);
+    await put(primary, { token: 'old-fixture-token', robot_id: '42', enabled: 1, mirror_chat: 1, owner_name: 'Old fixture', chat_url: 'wss://chat.example.invalid/', rtc_sfu_url: 'wss://video.example.invalid/' });
+    await put(cold, { token: 'cold-token', robot_id: '43', enabled: 1, mirror_chat: 1 });
+    await put(off, { token: 'off-token', enabled: 0, mirror_chat: 0 });
+    await put(start, { token: 'start-token', robot_id: '44', enabled: 1, mirror_chat: 1 });
+    for (const [id, managed_stream_id] of [[90, off], [91, start], [92, primary]]) {
+        fakeStreams.set(id, { id, managed_stream_id, user_id: 1, protocol: 'webrtc', is_live: true });
+    }
+    db.getStreamById = async (id) => fakeStreams.get(id);
+    db.getLiveStreamsByUserId = async (id) => [...fakeStreams.values()].filter((stream) => stream.user_id === id);
+    const app = express();
+    app.use(express.json());
+    app.use('/api/robotstreamer', require('../server/integrations/routes'));
+    server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+
+    Date.now = () => now;
+    rs._rsOutbound.hits.length = 0;
+    const saved = await snapshot(primary);
+    const int = (slotId) => `/integration?managed_stream_id=${slotId}`;
+    const at = (slotId, fields = {}) => ({ managed_stream_id: slotId, ...fields });
+    const warm = await call('GET', int(primary));
+    assert.equal(warm.status, 200);
+    assert.equal(warm.body.integration.available_robots[0].robot_id, '42');
+    assert.equal(reads.length, 1);
+    await fill();
+    assert.equal(reads.length, 30);
+    const cacheHit = await call('GET', int(primary));
+    assert.equal(cacheHit.status, 200);
+    assert.equal(cacheHit.body.integration.available_robots?.[0]?.robot_id, '42', 'a fresh cached roster stays usable at capacity');
+    unavailable(await call('POST', '/integration/validate', at(primary, { robot_input: '42' })), 60);
+    const coldGet = await call('GET', int(cold));
+    unavailable(coldGet, 60);
+    assert.equal(coldGet.body.integration.robot_id, '43');
+    assert.equal(coldGet.body.integration.available_robots, null, 'busy is not a confirmed empty roster');
+    assert(!Object.hasOwn(coldGet.body.integration, 'token'));
+
+    unavailable(await call('PUT', '/integration', at(primary, { robot_input: '77', token: 'new-fixture-token' })), 60);
+    assert.deepStrictEqual(await snapshot(primary), saved);
+    unavailable(await call('POST', '/integration/login', at(primary, { user_name: 'fixture', password: 'fixture-only' })), 60);
+    assert.deepStrictEqual(await snapshot(primary), saved, 'a refused one-robot relink cannot replace the token, robot, endpoints or settings');
+    assert.equal(logins.length, 2);
+
+    const noop = await call('PUT', '/integration', at(primary, { robot_input: '42', token: 'old-fixture-token', enabled: 1, mirror_chat: 1 }));
+    assert.equal(noop.status, 200);
+    assert.deepStrictEqual(await snapshot(primary), saved, 'an unchanged save does not rewrite the row');
+    assert.equal((await call('PUT', '/integration', at(cold, { robot_input: '43', mirror_chat: false }))).status, 200);
+    assert.equal((await snapshot(cold)).mirror_chat, 0);
+    assert.equal((await call('PUT', '/integration', at(off, { enabled: false }))).status, 200);
+    assert.equal((await call('POST', '/restream/start', { stream_id: 90 })).status, 400, 'disabled Start is rejected locally');
+    unavailable(await call('POST', '/restream/start', { stream_id: 91 }), 60);
+    assert.equal(rs.chatBridges.has(91), false);
+    fakeStreams.set(93, { id: 93, managed_stream_id: cold, user_id: 1, protocol: 'webrtc', is_live: true });
+    unavailable(await call('POST', '/restream/start', { stream_id: 93 }), 60);
+    assert.equal(relayStarts, 0, 'neither chat+video nor video-only Start launches without its required address');
+    const relaySession = { streamId: 800, token: 'relay-fixture', robotId: '87', rtcSfuUrl: 'wss://cached.example.invalid/' };
+    {
+        // The restored relay instance uses the real service's budget, not the test's UI-facing relay double.
+        assert.equal(await actualRelay._rtcSfuUrl(relaySession), 'wss://cached.example.invalid/');
+        relaySession.rtcSfuUrl = null;
+        await assert.rejects(actualRelay._rtcSfuUrl(relaySession), (err) => err.code === 'robotstreamer.capacity' && err.retryAfter === 60);
+        actualRelay._sourceLiveOverride = async () => true;
+        Object.assign(relaySession, { stopped: false, restarts: 0 });
+        await actualRelay._scheduleRestart(relaySession, 'fixture capacity', 60000);
+        try {
+            assert.equal(relaySession.nextRestartAt, now + 60000);
+            assert.equal(relaySession.restarts, 0, 'only a real restart attempt counts, not a capacity wait');
+        } finally { clearTimeout(relaySession.restartTimer); }
+    }
+    assert.equal((await call('POST', '/restream/start', { stream_id: 92 })).status, 200, 'a saved chat endpoint can start at capacity');
+    assert.equal((await call('POST', '/restream/start', { stream_id: 92 })).status, 200, 'a repeated Start uses the existing bridge');
+    assert.equal(reads.length, 30, 'refusals, cached reads, disabled Start and unchanged settings spent no outbound attempts');
+    now += 44000;
+    unavailable(await call('GET', int(start)), 16);
+
+    newWindow();
+    assert.equal((await call('POST', '/restream/start', { stream_id: 91 })).status, 200, 'fresh capacity starts chat');
+    assert.equal(rs.chatBridges.has(91), true);
+    assert.equal((await call('POST', '/restream/start', { stream_id: 93 })).status, 200, 'video-only retries its address after capacity recovers');
+    assert.equal(rs.chatBridges.has(93), false, 'disabled chat stays disabled when video starts');
+    assert.equal(await actualRelay._rtcSfuUrl(relaySession), 'wss://video.example.invalid:443/');
+    const countBeforeCachedRelay = reads.length;
+    assert.equal(await actualRelay._rtcSfuUrl(relaySession), 'wss://video.example.invalid:443/');
+    assert.equal(reads.length, countBeforeCachedRelay, 'the relay’s own verified address is reusable without calling the provider');
+    const relink = await call('POST', '/integration/login', at(primary, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(relink.status, 200, JSON.stringify(relink.body));
+    const linked = await snapshot(primary);
+    assert.equal(linked.token, 'new-fixture-token');
+    assert.equal(linked.robot_id, '77');
+    assert(!Object.hasOwn(relink.body.integration, 'token'));
+    if (rs._startingStreams.has(92)) await rs._startingStreams.get(92);
+    assert.equal(rs.chatBridges.get(92)?.robotId, '77', 'successful relink switches the active bridge to the new binding');
+    nextLogin = { token: 'pending-fixture', robots: null };
+    const failedRoster = await call('POST', '/integration/login', at(primary, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(failedRoster.status, 503);
+    assert.deepStrictEqual(await snapshot(primary), linked);
+    nextLogin = { token: 'pending-fixture', robots: ['70', '71'] };
+    const pending = await call('POST', '/integration/login', at(primary, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(pending.status, 200);
+    assert.equal(pending.body.robot_count, 2);
+    assert.equal((await snapshot(primary)).robot_id, null, 'an unselected account cannot inherit a different account’s robot');
+    assert.equal((await snapshot(primary)).enabled, 0);
+    console.log('RobotStreamer routes: 429/retry, binding preservation and recovery, cached and no-op paths passed');
+
+    newWindow();
+    mode = 'provider-error';
+    const invalidRoster = await call('GET', int(start));
+    assert.equal(invalidRoster.status, 503);
+    assert.equal(invalidRoster.body.integration.available_robots, null);
+    mode = 'empty';
+    const empty = await call('GET', int(start));
+    assert.equal(empty.status, 200);
+    assert.deepStrictEqual(empty.body.integration.available_robots, []);
+    assert.deepStrictEqual((await call('GET', int(start))).body.integration.available_robots, []);
+    assert.equal(reads.length, 2, 'bad roster was not cached; explicitly empty successful roster was');
+    mode = 'normal';
+
+    newWindow();
+    rs.chatBridges.clear();
+    for (let i = 100; i <= 131; ++i) rs.chatBridges.set(i, {
+        userId: i, robotId: String(i), token: 'poll-fixture-' + i, managedStreamId: i, stopped: false,
+    });
+    rejectPage = '101';
+    await rs._pollRsViewers();
+    assert.equal(reads.length, 30, 'one real batch cannot exceed the global outbound ceiling');
+    assert.equal(rs.getRsViewerCount(100, 100), 0);
+    assert.equal(rs.getRsViewerCount(101, 101), null);
+    const stream31 = { id: 131, user_id: 131, managed_stream_id: 131, viewer_count: 1 };
+    assert.equal(rs.getRsViewerCount(131, 131), null);
+    const partial = await totals.forStream(stream31);
+    assert.deepStrictEqual(partial, { native: 2, external: 4, ai: 0, total: 6, complete: false });
+    assert.equal(viewerPlaces({ rs: { viewer_count: null } }).places[1].count, null);
+    assert.equal(viewerPlaces({ rs: { viewer_count: 0 } }).places[1].count, 0);
+    now += 45000;
+    await rs._pollRsViewers();
+    assert.equal(reads.length, 30, 'a full follow-up tick is not a request and does not skip the next bridge');
+    rs.chatBridges.delete(130);
+    newWindow();
+    await rs._pollRsViewers();
+    assert.equal(reads.length, 30);
+    assert.deepStrictEqual(reads[0], ['poll-fixture-131', '131'], 'removing the next bridge must not starve its successor');
+    assert.equal(rs.getRsViewerCount(131, 131), 9);
+    assert.deepStrictEqual(await totals.forStream(stream31), { native: 2, external: 13, ai: 0, total: 15, complete: true });
+    now += 120001;
+    assert.equal(rs.getRsViewerCount(131, 131), null);
+    assert.equal((await totals.forStream(stream31)).complete, false);
+    assert.equal(rs._extractRobotViewers(pageOf('different', 9), '131'), null);
+    assert.equal(rs._extractRobotViewers(pageOf('131', undefined), '131'), null);
+    assert.equal(rs._extractRobotViewers(pageOf('131', 0), '131'), 0);
+    console.log('RobotStreamer polling: fair rotation, failed/removed bridges, real zero, stale/unknown counts and known subtotal passed');
+})().catch(err => { console.error(err); process.exitCode = 1; }).finally(async () => {
+    Date.now = originalNow;
+    if (server) await new Promise(resolve => server.close(resolve));
+    await globalThis.__ovLiveTestDbClose?.();
+});

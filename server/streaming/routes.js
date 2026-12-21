@@ -456,7 +456,7 @@ async function channelPage(req, res) {
         const restreamManager = require('./restream-manager');
         const rsInfo = {};
         for (const ls of liveStreams) {
-            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, sockets, ai, aiCounted } = await liveCounts(ls);
+            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, externalComplete, sockets, ai, aiCounted } = await liveCounts(ls);
             if (rsActive) {
                 const integration = await db.getRobotStreamerIntegrationForStream(ls.user_id, slotId);
                 rsInfo[ls.id] = {
@@ -473,7 +473,8 @@ async function channelPage(req, res) {
             // merged inside viewer-totals liveCounts) + RS totals attached to this stream.
             ls.rs_viewers = rsActive ? rsVc : 0;
             ls.platform_viewers = ext.breakdown;
-            ls.external_viewer_count = ext.total + ls.rs_viewers;
+            ls.external_viewer_count = ext.total + (ls.rs_viewers ?? 0);
+            ls.viewer_count_complete = externalComplete;
             ls.ai_viewer_count = Math.max(0, Number(ai) || 0);
             ls.ai_counted = aiCounted !== false;
             // Where it is watched, OpenVibe first (viewer-places.js): the player's count and the broadcaster's add these
@@ -1479,6 +1480,7 @@ router.get('/mine', requireAuth, async (req, res) => {
                     countAi: s.ai_counted,
                 });
                 s.total_viewer_count = s.viewer_places.total;
+                s.viewer_count_complete = c.externalComplete;
                 s.viewer_counts = { native: Math.max(s.viewer_count || 0, c.sockets), external: (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? (Number(c.rsVc) || 0) : 0), ai: s.ai_viewer_count, total: s.total_viewer_count };
                 const fresh = await db.getDestinationPeaks([s.id]);
                 if (fresh[s.id]) s.destination_peaks = fresh[s.id];

@@ -20,9 +20,9 @@ async function fetchSlotRsIntegration(managedStreamId, { force = false } = {}) {
     const cached = _rsSlotIntegrationCache.get(managedStreamId);
     if (!force && cached && Date.now() - cached.fetchedAt < 60000) return cached.integration;
     try {
-        const data = await api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`);
+        const data = await api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`).catch(savedRsSettingsOnRosterError);
         const integration = data.exists ? data.integration : null;
-        _rsSlotIntegrationCache.set(managedStreamId, { fetchedAt: Date.now(), integration });
+        if (!integration?.roster_retry) _rsSlotIntegrationCache.set(managedStreamId, { fetchedAt: Date.now(), integration });
         return integration;
     } catch {
         return cached?.integration ?? null;
@@ -722,8 +722,9 @@ function populateRobotStreamerSelect(robots = [], selectedRobotId = '') {
     items.forEach((robot) => {
         const option = document.createElement('option');
         option.value = robot.robot_id;
-        const viewers = Number(robot.viewers || 0);
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${viewers} viewer${viewers === 1 ? '' : 's'}`;
+        const viewers = robot.viewers;
+        const watching = viewers == null ? 'viewer count unavailable' : `${viewers} viewer${viewers === 1 ? '' : 's'}`;
+        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${watching}`;
         select.appendChild(option);
     });
     if (selectedRobotId) select.value = String(selectedRobotId);
@@ -749,7 +750,7 @@ function syncRobotStreamerUI() {
         : rs.ownerName || rs.streamName
             ? `Configured for ${rs.streamName || `Robot ${rs.robotId}`} as ${rs.ownerName || rs.ownerId || 'unknown owner'}.`
             : 'RobotStreamer restreaming works with browser WebRTC broadcasting. Paste your RobotStreamer token, validate a robot, then go live.';
-    setRobotStreamerStatus(summary, rs.hasToken ? 'success' : 'info', 'bc-rsStatus');
+    setRobotStreamerStatus(rs.rosterRetry || summary, rs.rosterRetry ? 'warning' : rs.hasToken ? 'success' : 'info', 'bc-rsStatus');
 
     // Update live status based on current state
     const liveStatusEl = document.getElementById('bc-rsLiveStatus');
@@ -785,7 +786,7 @@ async function loadRobotStreamerIntegration() {
             // The settings here are the RobotStreamer config of the slot this page is on. Without a
             // slot the server answers only whether it relays the video (passthrough), exists:false.
             const managedStreamId = _restreamPanelSlotId();
-            const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration');
+            const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration').catch(savedRsSettingsOnRosterError);
             const integration = data.integration || {};
             broadcastState.robotStreamer = {
                 loaded: true,
@@ -798,6 +799,7 @@ async function loadRobotStreamerIntegration() {
                 streamName: integration.stream_name || '',
                 ownerName: integration.owner_name || '',
                 availableRobots: integration.available_robots || [],
+                rosterRetry: integration.roster_retry || '',
                 passthrough: !!integration.passthrough,
             };
             console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
@@ -846,6 +848,7 @@ async function validateRobotStreamerIntegration() {
             streamName: integration.stream_name || '',
             ownerName: integration.owner_name || '',
             availableRobots: integration.available_robots || [],
+            rosterRetry: '',
         };
         syncRobotStreamerUI();
         setRobotStreamerStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`}.`, 'success');
