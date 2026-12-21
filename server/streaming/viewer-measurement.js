@@ -5,11 +5,16 @@ function viewerCount(value) {
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
+function timestamp(value) {
+    if (value == null || (typeof value !== 'string' && typeof value !== 'number' && !(value instanceof Date))) return NaN;
+    const start = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(value)
+        ? `${value.replace(' ', 'T')}Z` : value;
+    return new Date(start).getTime();
+}
+
 function isCurrent(measurement, stream, maxAge) {
     if (!measurement || Number(measurement.streamId) !== Number(stream.id)) return false;
-    const start = typeof stream.started_at === 'string' && /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(stream.started_at)
-        ? `${stream.started_at.replace(' ', 'T')}Z` : stream.started_at;
-    const startedAt = start == null ? NaN : new Date(start).getTime();
+    const startedAt = timestamp(stream.started_at);
     const now = Date.now();
     return measurement.sampledAt >= startedAt && measurement.sampledAt <= now
         && now - measurement.sampledAt <= maxAge;
@@ -22,4 +27,4 @@ function latestMeasurement(previous, next) {
     return previous;
 }
 
-module.exports = { viewerCount, isCurrent, latestMeasurement };
+module.exports = { timestamp, viewerCount, isCurrent, latestMeasurement };

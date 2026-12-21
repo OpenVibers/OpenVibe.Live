@@ -32,7 +32,10 @@ async function run() {
     db.getLiveStreamsByUserId = db.getLiveStreams;
     db.getChannelsByUserIds = async () => ({});
     db.getManagedStreamById = async () => ({ user_id: 7 });
-    db.getRobotStreamerIntegrationBySlot = async () => ({ enabled: 1, robot_id: '14', token: 'saved-fixture' });
+    let robotConfig = { enabled: 1, robot_id: '14', token: 'saved-fixture' };
+    db.getRobotStreamerIntegrationBySlot = async () => robotConfig;
+    db.getRobotStreamerIntegrationForStream = async () => robotConfig;
+    db.getStreamById = async (id) => Number(id) === stream.id ? stream : previous;
     db.getRestreamDestinationsForSlot = async () => destinations;
     db.getRestreamDestinationById = async (id) => destinations.find(d => d.id === id);
     db.clearRestreamDestinationCooldown = async () => {};
@@ -54,10 +57,10 @@ async function run() {
             [external, external + 3, complete], label);
     };
     const rsSample = (raw, options = {}) => rs.setRsViewerCount(7, raw, 9, {
-        streamId: stream.id, sampledAt: Date.now(), count: raw, ...options,
+        streamId: stream.id, sampledAt: Date.now(), count: raw, token: 'saved-fixture', robotId: '14', ...options,
     });
     const destSample = (dest, count, platformLive, options = {}) => restream.setViewerCount(dest.id, count, platformLive, {
-        streamId: stream.id, sampledAt: Date.now(), count, platformLive, ...options,
+        streamId: stream.id, sampledAt: Date.now(), count, platformLive, providerId: 'current', providerStart: start + 1, ...options,
     });
     const session = (dest, broadcast = stream, status = 'live') => {
         const key = `${broadcast.id}:${dest.id}`;
@@ -109,6 +112,16 @@ async function run() {
         robots = [{ robots: [{ robot_id: '14', viewers: 0 }] }];
         await validateRobot(7, 9, 200);
         await check('validate attests a measured zero for the saved robot', 0, true);
+        let releaseRobot;
+        let signalRobot;
+        const waitingForRobot = new Promise(resolve => { signalRobot = resolve; });
+        rs.robotPageLoad = () => new Promise(resolve => { releaseRobot = resolve; signalRobot(); });
+        const oldValidation = validateRobot(7, 9, 200);
+        await waitingForRobot;
+        robotConfig = { ...robotConfig, robot_id: '15' };
+        releaseRobot({ robots: [{ robots: [{ robot_id: '14', viewers: 0 }] }] });
+        await oldValidation;
+        await check('late validation cannot verify the replacement robot', 0, false);
         rs.chatBridges.clear();
 
         destinations = [twitch];
@@ -123,10 +136,13 @@ async function run() {
         await restream._pollViewerCounts();
         await check('current confirmed offline is complete', 0, true);
         current.status = 'live';
-        restream._fetchTwitchViewerCount = async () => ({ count: 0, platformLive: true });
+        restream._fetchTwitchViewerCount = async () => ({ count: 7, platformLive: true, providerId: 'old', providerStart: start - 1 });
+        await restream._pollViewerCounts();
+        await check('first Twitch poll returning an old provider broadcast is incomplete', 7, false);
+        restream._fetchTwitchViewerCount = async () => ({ count: 0, platformLive: true, providerId: 'current', providerStart: start + 1 });
         await restream._pollViewerCounts();
         await check('current measured zero is complete', 0, true);
-        restream._fetchTwitchViewerCount = async () => ({ count: 9, platformLive: true });
+        restream._fetchTwitchViewerCount = async () => ({ count: 9, platformLive: true, providerId: 'current', providerStart: start + 1 });
         await restream._pollViewerCounts();
         await check('current measured positive count is complete', 9, true);
         restream._fetchTwitchViewerCount = async () => ({ count: null, platformLive: true });
@@ -151,19 +167,26 @@ async function run() {
         restream.sessions.delete(original.key);
         session(twitch);
         destSample(twitch, 2, true);
-        resolveRequest({ count: 99, platformLive: true });
+        resolveRequest({ count: 99, platformLive: true, providerId: 'old', providerStart: start - 1 });
         await pending;
         await check('in-flight old Twitch result cannot overwrite the new broadcast', 2, true);
 
         destinations.push(kick, custom);
         session(kick);
         session(custom);
-        const kickBridge = { streamId: stream.id, destId: kick.id, platformLive: true, viewerCount: 10 };
+        const kickBridge = { streamId: stream.id, destId: kick.id, platformLive: false, viewerCount: '10' };
         relay._pushViewerCountToCache(kickBridge);
+        destinations = [twitch, kick];
+        await check('an unclassified Kick event cannot attest the saved offline state', 2, false);
+        kickBridge.platformLive = true;
+        relay._pushViewerCountToCache(kickBridge, '10', true, { id: 'old', start_time: start - 1 });
+        await check('an old Kick broadcast contributes a numeric subtotal without certifying it', 12, false);
+        relay._pushViewerCountToCache(kickBridge, '10', true, { id: 'current', start_time: start + 1 });
+        destinations.push(custom);
         await check('a custom destination with no reading leaves mixed totals incomplete', 12, false);
         destinations = [twitch, kick];
         await check('all active destinations have a current measurement', 12, true);
-        restream._fetchTwitchViewerCount = async () => ({ count: 2, platformLive: true });
+        restream._fetchTwitchViewerCount = async () => ({ count: 2, platformLive: true, providerId: 'current', providerStart: start + 1 });
         relay.getViewerCount = () => 10;
         relay.getPlatformLive = () => true;
         relay._pushViewerCountToCache(kickBridge, null);
@@ -173,6 +196,20 @@ async function run() {
         restream.sessions.clear();
         destinations = [youtube];
         session(youtube);
+        const fetchYouTube = restream._fetchYouTubeViewerCount.bind(restream);
+        db.getSetting = async () => 'fixture';
+        restream._resolveYouTubeChannelId = async () => 'fixture-channel';
+        let videoId = 'old-video';
+        restream._searchYouTubeLiveVideoId = async () => videoId;
+        restream._fetchYouTubeVideoViewers = async (_, id) => ({
+            count: 8, platformLive: true, providerId: id, providerStart: id === 'old-video' ? start - 1 : start + 1,
+        });
+        await fetchYouTube(youtube.channel_url, previous.id, start - 1000);
+        let reading = await fetchYouTube(youtube.channel_url, stream.id, start);
+        assert.equal(reading.providerId, 'old-video');
+        videoId = 'new-video';
+        reading = await fetchYouTube(youtube.channel_url, stream.id, start);
+        assert.equal(reading.providerId, 'new-video', 'the old video cannot block new discovery after restart');
         restream._fetchYouTubeViewerCount = async () => ({ count: 0, platformLive: true, measuredCount: null });
         await restream._pollViewerCounts();
         await check('a YouTube display zero without concurrentViewers is incomplete', 0, false);
@@ -182,6 +219,20 @@ async function run() {
         await check('YouTube throttling can retain the number without renewing evidence', 8, false);
 
         destinations = [];
+        const destinationViewers = openRestream.destinationsForSlot;
+        const unavailableEvidence = [undefined, 'broken', Date.now() + 60_000, Date.now() - 61_000];
+        for (const at of unavailableEvidence) {
+            openRestream._reset();
+            openRestream.destinationsForSlot = (slot, options) => destinationViewers(slot, {
+                ...options, injected: { destinationViewers: async () => ({ destinations: [{ platform: 'kick', viewers: '3', at }] }) },
+            });
+            await check('OpenRestream retains the subtotal without certifying timestamp ' + at, 3, false);
+        }
+        openRestream._reset();
+        openRestream.destinationsForSlot = (slot, options) => destinationViewers(slot, {
+            ...options, injected: { destinationViewers: async () => ({ destinations: [{ platform: 'kick', viewers: '0', at: Date.now() }] }) },
+        });
+        await check('OpenRestream can certify a fresh measured zero', 0, true);
         openRestream.destinationsForSlot = async () => ({ destinations: [], complete: false });
         await check('unavailable OpenRestream makes the subtotal incomplete', 0, false);
         openRestream.destinationsForSlot = async () => ({ destinations: [{ platform: 'kick', viewers: ' ' }], complete: true });

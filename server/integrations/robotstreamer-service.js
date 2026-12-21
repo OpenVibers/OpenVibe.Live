@@ -105,7 +105,7 @@ class RobotStreamerService {
                     const viewers = this._extractRobotViewers(pageData, bridge.robotId);
                     if (this.chatBridges.get(streamId) !== bridge || bridge.stopped) continue;
                     this.setRsViewerCount(bridge.userId, viewers, bridge.managedStreamId || null,
-                        { streamId, sampledAt, count: viewers });
+                        { streamId, sampledAt, count: viewers, token: bridge.token, robotId: bridge.robotId });
                 } catch { /* transient — keep the last cached value */ }
             }
         }, { jitterMs: 5000 });
@@ -197,12 +197,16 @@ class RobotStreamerService {
         this._rsViewerCounts.set(key, { count: Number(count) || 0, fetchedAt: Date.now(), measurement });
     }
 
-    hasRsViewerMeasurement(stream) {
+    async hasRsViewerMeasurement(stream) {
         const cached = this._rsViewerCounts.get(`${stream.user_id}:${stream.managed_stream_id || 0}`);
         const measurement = cached?.measurement;
         if (!isCurrent(measurement, stream, 120000)) return false;
         const count = viewerCount(measurement.count);
-        return count != null && count === cached.count;
+        if (count == null || count !== cached.count) return false;
+        if (measurement.robotId == null) return false;
+        const current = await this.getIntegrationForStream(stream);
+        return !!current?.enabled && current.token === measurement.token
+            && String(current.robot_id) === String(measurement.robotId);
     }
 
     /**

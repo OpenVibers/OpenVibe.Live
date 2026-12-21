@@ -25,7 +25,11 @@ const path = require('path');
     bs.getViewerCount = (id) => (id === 3407 ? 7 : 0);
 
     const vt = require('../server/streaming/viewer-totals');
-    const a = { id: 3407, user_id: 1, managed_stream_id: 11, viewer_count: 6 };
+    const a = { id: 3407, user_id: 1, managed_stream_id: 11, viewer_count: 6, started_at: new Date(Date.now() - 1000) };
+    rs.getIntegrationForStream = async () => ({ enabled: true, token: 'fixture', robot_id: '1' });
+    rs.setRsViewerCount(1, 2, 11, {
+        streamId: a.id, sampledAt: Date.now(), count: 2, token: 'fixture', robotId: '1',
+    });
     const b = { id: 9, user_id: 2, managed_stream_id: 12, viewer_count: 3 };
     assert.deepStrictEqual(await vt.forStream(a), { native: 7, external: 6, ai: 0, total: 13, complete: true },
         'OpenVibe: the larger of 6 stored and 7 players; Twitch 3 + Kick 1 + RobotStreamer 2');

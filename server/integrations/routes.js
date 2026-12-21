@@ -94,11 +94,13 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
             : null;
         const validated = await robotStreamerService.validateConfiguration({ token, robotInput });
 
-        // Cache RS viewer count for this user's active robot.
+        const current = stream && await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        const sameConfig = current?.enabled && current.token === token && String(current.robot_id) === String(robotId);
+        const stillLive = sameConfig && (await liveStreamsForConfig(req.user.id, slotId)).some(s => s.id === stream.id);
         const activeRobot = validated.availableRobots.find(r => String(r.robot_id) === String(robotId));
-        if (activeRobot) {
-            robotStreamerService.setRsViewerCount(req.user.id, activeRobot.viewers, slotId, stream && {
-                streamId: stream.id, sampledAt, count: validated.measuredViewers,
+        if (activeRobot && (!stream || stillLive)) {
+            robotStreamerService.setRsViewerCount(req.user.id, activeRobot.viewers, slotId, stillLive && {
+                streamId: stream.id, sampledAt, count: validated.measuredViewers, token, robotId,
             });
         }
 

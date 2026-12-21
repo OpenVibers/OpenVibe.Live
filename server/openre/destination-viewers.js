@@ -12,6 +12,7 @@
  */
 'use strict';
 
+const { viewerCount } = require('../streaming/viewer-measurement');
 const { placeUrl } = require('../streaming/viewer-places');
 
 const CACHE_MS = 60_000;
@@ -73,8 +74,13 @@ function placesFromDestinations(destinations, existingPlatforms = []) {
     return out;
 }
 
-function countsComplete(destinations) {
-    return (destinations || []).every((d) => d && d.viewers != null && Number.isFinite(Number(d.viewers)));
+function countsComplete(destinations, from) {
+    const now = Date.now();
+    return destinations.every((d) => {
+        const at = atMs(d?.at);
+        return viewerCount(d?.viewers) != null && from != null && at != null
+            && at >= from && at <= now && now - at <= CACHE_MS;
+    });
 }
 
 async function destinationsForSlot(managedStreamId, { streamId = null, startedAt = null, injected = null } = {}) {
@@ -90,14 +96,16 @@ async function destinationsForSlot(managedStreamId, { streamId = null, startedAt
     const belongs = (list) => (from == null ? list : list.filter((d) => { const a = atMs(d && d.at); return a == null || a >= from; }));
     const t = Date.now();
     const hit = cache.get(key);
-    if (hit && hit.until > t) return { destinations: hit.destinations, complete: hit.complete };
+    if (hit && hit.until > t) {
+        return { destinations: hit.destinations, complete: !hit.excluded && countsComplete(hit.destinations, from) };
+    }
     try {
         const r = await client.destinationViewers(managedStreamId);
         if (!r || !Array.isArray(r.destinations)) return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
         const destinations = belongs(r.destinations);
-        const complete = countsComplete(destinations) && destinations.length === r.destinations.length;
-        cache.set(key, { until: t + CACHE_MS, destinations, complete });
-        return { destinations, complete };
+        const excluded = destinations.length !== r.destinations.length;
+        cache.set(key, { until: t + CACHE_MS, destinations, excluded });
+        return { destinations, complete: !excluded && countsComplete(destinations, from) };
     } catch {
         return { destinations: hit ? belongs(hit.destinations) : [], complete: false };
     }

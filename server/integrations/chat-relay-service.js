@@ -389,14 +389,23 @@ class ChatRelayService {
      * Immediately push a bridge's viewer count into the restream manager cache.
      * This avoids the 60s polling delay for Kick Pusher real-time events.
      */
-    _pushViewerCountToCache(bridge, measuredCount = bridge.viewerCount) {
+    _pushViewerCountToCache(bridge, measuredCount, measuredLive, broadcast) {
+        if (bridge.stopped) return;
         try {
             const restreamManager = require('../streaming/restream-manager');
             restreamManager.setViewerCount(
                 bridge.destId,
                 bridge.viewerCount,
                 bridge.platformLive,
-                { streamId: bridge.streamId, sampledAt: Date.now(), count: measuredCount, platformLive: bridge.platformLive },
+                {
+                    streamId: bridge.streamId,
+                    sampledAt: Date.now(),
+                    count: measuredCount,
+                    platformLive: measuredLive,
+                    providerRequired: true,
+                    providerId: broadcast?.id || broadcast?.start_time || broadcast?.started_at,
+                    providerStart: broadcast?.start_time || broadcast?.started_at,
+                },
             );
         } catch { /* restream manager not available — non-critical */ }
     }
@@ -712,14 +721,15 @@ class ChatRelayService {
                     const count = payload?.viewer_count ?? payload?.livestream?.viewer_count ?? null;
                     if (count != null) bridge.viewerCount = count;
                     bridge.platformLive = true;
-                    this._pushViewerCountToCache(bridge, count);
+                    this._pushViewerCountToCache(bridge, count, true, payload?.livestream || payload);
                     break;
                 }
 
                 case 'App\\Events\\StopStreamBroadcast': {
                     bridge.platformLive = false;
                     bridge.viewerCount = 0;
-                    this._pushViewerCountToCache(bridge);
+                    const payload = safeJsonParse(msg.data);
+                    this._pushViewerCountToCache(bridge, 0, false, payload?.livestream || payload);
                     break;
                 }
 

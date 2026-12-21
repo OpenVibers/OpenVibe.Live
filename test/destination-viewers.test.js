@@ -37,26 +37,27 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
     dv._reset();
     let calls = 0;
     let down = false;
+    const observedAt = Date.now();
     const fakeClient = {
         enabled: () => true,
         destinationViewers: async () => {
             calls++;
             if (down) throw new Error('openre down');
-            return { live: true, destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }] };
+            return { live: true, destinations: [{ platform: 'twitch', viewers: 3, at: observedAt }] };
         },
     };
-    assert.deepStrictEqual(await dv.destinationsForSlot(77, { injected: fakeClient }), { destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }], complete: true });
-    await dv.destinationsForSlot(77, { injected: fakeClient });
+    assert.deepStrictEqual(await dv.destinationsForSlot(77, { startedAt: observedAt - 1000, injected: fakeClient }), { destinations: [{ platform: 'twitch', viewers: 3, at: observedAt }], complete: true });
+    await dv.destinationsForSlot(77, { startedAt: observedAt - 1000, injected: fakeClient });
     assert.strictEqual(calls, 1, 'the second read within the minute is cached');
     down = true;
     // After the cache expires, an outage keeps the last known sample but marks it incomplete.
     const realNow = Date.now;
     Date.now = () => realNow() + dv.CACHE_MS + 1;
-    assert.deepStrictEqual(await dv.destinationsForSlot(77, { injected: fakeClient }),
-        { destinations: [{ platform: 'twitch', viewers: 3, at: 'x' }], complete: false }, 'an outage keeps the known sample but marks it incomplete');
+    assert.deepStrictEqual(await dv.destinationsForSlot(77, { startedAt: observedAt - 1000, injected: fakeClient }),
+        { destinations: [{ platform: 'twitch', viewers: 3, at: observedAt }], complete: false }, 'an outage keeps the known sample but marks it incomplete');
     Date.now = realNow;
     dv._reset();
-    assert.deepStrictEqual(await dv.destinationsForSlot(78, { injected: fakeClient }), { destinations: [], complete: false }, 'down with nothing cached answers no destinations, never counts, and is incomplete');
+    assert.deepStrictEqual(await dv.destinationsForSlot(78, { startedAt: observedAt - 1000, injected: fakeClient }), { destinations: [], complete: false }, 'down with nothing cached answers no destinations, never counts, and is incomplete');
 
     // ── Inside the one count (#1439): forStream includes the OpenRestream platforms, each once ──
     const dvPath = require.resolve('../server/openre/destination-viewers');
@@ -94,7 +95,7 @@ const { viewerPlaces } = require('../server/streaming/viewer-places');
     // broadcast's 42 can never become its peak; an outage answers the new broadcast nothing, never the old count ──
     {
         dv._reset();
-        const t0 = new Date('2026-12-17T04:00:00.000Z');
+        const t0 = new Date(Date.now() - 100_000);
         const at = (ms) => new Date(t0.getTime() + ms).toISOString();
         let n = 0; let outage = false;
         const seq = {

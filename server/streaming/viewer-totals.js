@@ -41,7 +41,7 @@ async function liveCounts(ls) {
     let hasPublish = robotStreamerService._activePublish?.has(ls.id);
     try { hasPublish = hasPublish || require('../integrations/rs-passthrough-relay').status(ls.id)?.state === 'live'; } catch { /* ignore */ }
     const rsActive = !!(hasBridge || hasPublish);
-    let externalComplete = !rsActive || robotStreamerService.hasRsViewerMeasurement(ls);
+    let externalComplete = !rsActive || await robotStreamerService.hasRsViewerMeasurement(ls).catch(() => false);
     const ext = await require('./restream-manager').getExternalViewerCountsForUser(ls.user_id, slotId, ls);
     if (ext && ext.complete === false) externalComplete = false;
     // OpenRestream destinations of this slot (12-16, the owner: viewers by destination): platforms the legacy
