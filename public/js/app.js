@@ -490,6 +490,7 @@ function toast(msg, type = 'info') {
     span.textContent = ` ${text}`;
     el.appendChild(span);
     c.appendChild(el);
+    if (typeof _ovRaiseToasts === 'function') _ovRaiseToasts();
 
     let removed = false;
     const dismiss = () => {
@@ -683,7 +684,49 @@ function ovTopLayer(el, open) {
         if (open && !isOpen) el.showPopover();
         else if (!open && isOpen) el.hidePopover();
     } catch { /* not in the document yet */ }
+    _ovRaiseToasts();
 }
+
+/** Is a dialog in the top layer now? */
+function _ovTopOpen() {
+    try { return !!document.querySelector('#modal-overlay:popover-open, [data-ov-top]:popover-open:not(#toast-container)'); } catch { return false; }
+}
+
+/** Toasts (a payment's error, a saved note) stay above an open dialog: their box joins the top layer after it. */
+function _ovRaiseToasts() {
+    const t = document.getElementById('toast-container');
+    if (!t || typeof t.showPopover !== 'function') return;
+    try {
+        if (!_ovTopOpen()) { if (t.matches(':popover-open')) t.hidePopover(); return; }
+        if (!t.hasAttribute('popover')) { t.setAttribute('popover', 'manual'); t.setAttribute('data-ov-top', ''); }
+        if (t.matches(':popover-open')) t.hidePopover();
+        t.showPopover();   // shown again = on top of what opened since
+    } catch { /* no top layer */ }
+}
+
+// 12-20 review of #1674: every way a dialog opens takes it into the top layer (Subscribe, Redeem, API Token and Chat tools
+// add .show to #modal-overlay themselves), and what opens over a dialog (the Buy Vibes wallet, the reward icon picker,
+// any fixed layer added to the page while a dialog is up) joins the top layer above it, so nothing opens behind it.
+(function ovTopLayerWatch() {
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
+    const start = () => {
+        const modal = document.getElementById('modal-overlay');
+        if (modal) new MutationObserver(() => ovTopLayer(modal, modal.classList.contains('show'))).observe(modal, { attributes: true, attributeFilter: ['class'] });
+        new MutationObserver((records) => {
+            if (!_ovTopOpen()) return;
+            for (const r of records) for (const n of r.addedNodes) {
+                if (n.nodeType !== 1 || n.id === 'toast-container' || n.hasAttribute('popover') || typeof n.showPopover !== 'function') continue;
+                const cs = getComputedStyle(n);
+                if (cs.position !== 'fixed' || !(parseInt(cs.zIndex, 10) >= 1000)) continue;
+                n.setAttribute('popover', 'manual');
+                n.setAttribute('data-ov-top', '');
+                try { n.showPopover(); } catch { /* */ }
+                _ovRaiseToasts();
+            }
+        }).observe(document.body, { childList: true });
+    };
+    if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
+})();
 const MONEY_MODALS = new Set(['donate', 'cashout', 'add-reward']);
 function showModal(id) {
     // Vibes, tips and channel rewards live in features.json → money, which most pages never load: fetch it first.

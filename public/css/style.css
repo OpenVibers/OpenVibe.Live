@@ -4051,6 +4051,12 @@ textarea.form-input { resize: vertical; min-height: 60px; }
 }
 .modal-overlay[popover]:popover-open.show { display: flex; }
 .modal-overlay[popover]::backdrop { background: transparent; }
+/* A layer that opened over a dialog (app.js puts it in the top layer after the dialog) keeps its own look: these resets
+   have no weight, so each layer's own rules win; they only take the browser's popover box away */
+:where([data-ov-top][popover]) { inset: auto; width: auto; height: auto; max-width: none; max-height: none; margin: 0; padding: 0;
+    border: 0; background: transparent; color: inherit; overflow: visible; }
+:where([data-ov-top][popover])::backdrop { background: transparent; }
+:where(#toast-container[popover]) { inset: auto; top: 76px; right: 14px; }
 /* A dialog taller than the window (zoomed in, a short window) must not be centred off both edges: these overlays
    scroll, the dialog stays centred while it fits (safe center; browsers without it keep plain center), and scrolling
    stops at the overlay instead of moving the page behind it (owner, 2026-10-20). `body :is()` outranks each

@@ -26,12 +26,15 @@ const pick = (name) => {
 };
 const money = app.match(/const MONEY_MODALS = [^\n]+\n/);
 assert.ok(money, 'MONEY_MODALS');
-const code = [money[0], pick('ovTopLayer'), pick('showModal'), pick('closeModal')].join('\n');
+const watch = app.slice(app.indexOf('(function ovTopLayerWatch()'), app.indexOf('})();', app.indexOf('(function ovTopLayerWatch()')) + 5);
+assert.ok(watch.startsWith('(function ovTopLayerWatch()'), 'the watcher is in app.js');
+const code = [money[0], pick('ovTopLayer'), pick('_ovTopOpen'), pick('_ovRaiseToasts'), pick('toast'), pick('showModal'), pick('closeModal'), watch].join('\n');
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css"><style>body{margin:0;background:#0b0f19;color:#e6edf7;font:14px system-ui}
 #cover{position:fixed;inset:0;z-index:2147483647;cursor:text}</style></head><body>
 <main style="height:1400px"><p>A channel page</p></main>
 <div id="modal-overlay" class="modal-overlay"><div class="modal"><div id="modal-content"></div></div></div>
+<div id="toast-container" class="toast-container"></div>
 <div id="cover">an embed or an extension's layer, over everything</div>
 <script>
 var streamKeyModal = () => '', addGoalModal = () => '', createManagedStreamModal = () => '', openvibeBucksDonateModal = () => '',
@@ -72,6 +75,38 @@ const server = http.createServer((req, res) => {
             const closed = await p.evaluate(`(() => { closeModal(); const o = document.getElementById('modal-overlay');
                 return { display: getComputedStyle(o).display, top: o.matches(':popover-open'), cover: document.elementFromPoint(innerWidth / 2, innerHeight / 2).id }; })()`);
             assert.deepEqual(closed, { display: 'none', top: false, cover: 'cover' }, `${w}: closed, the page is as it was`);
+            // a direct opener (Subscribe, Redeem, API Token, Chat tools add .show themselves): the watcher takes it up too
+            const direct = await p.evaluate(`(async () => {
+                const o = document.getElementById('modal-overlay');
+                document.getElementById('modal-content').innerHTML = '<button class="btn" id="redeem">Redeem</button>';
+                o.classList.add('show');
+                await new Promise((r) => setTimeout(r, 30));
+                const b = document.getElementById('redeem').getBoundingClientRect();
+                return { top: o.matches(':popover-open'), hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2).id };
+            })()`);
+            assert.deepEqual(direct, { top: true, hit: 'redeem' }, `${w}: a dialog opened directly is on top too`);
+            // what opens over the dialog (the Buy Vibes wallet, the icon picker: a fixed layer added to the page) is above it
+            const nested = await p.evaluate(`(async () => {
+                const sheet = document.createElement('div');
+                sheet.id = 'wallet'; sheet.style.cssText = 'position:fixed;left:20px;right:20px;bottom:20px;height:180px;z-index:3000;background:#123';
+                sheet.innerHTML = '<button id="buy" style="width:100%;height:60px">Buy Vibes</button>';
+                document.body.appendChild(sheet);
+                await new Promise((r) => setTimeout(r, 30));
+                const b = document.getElementById('buy').getBoundingClientRect();
+                const cs = getComputedStyle(sheet);
+                return { hit: document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2).id, bg: cs.backgroundColor, border: cs.borderTopWidth };
+            })()`);
+            assert.deepEqual(nested, { hit: 'buy', bg: 'rgb(17, 34, 51)', border: '0px' }, `${w}: a layer opened over the dialog is on top of it and keeps its look`);
+            // an error toast while the dialog is open is above it
+            const toasted = await p.evaluate(`(async () => {
+                toast('Payment failed: try again', 'error');
+                await new Promise((r) => setTimeout(r, 30));
+                const t = document.querySelector('#toast-container .toast');
+                const r = t.getBoundingClientRect();
+                return { above: t.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)) };
+            })()`);
+            assert.deepEqual(toasted, { above: true }, `${w}: an error toast shows above the open dialog`);
+            await p.evaluate("document.getElementById('wallet').remove(); closeModal()");
             // opened again (a second dialog in the same visit)
             assert.ok(await p.evaluate(`(() => { showModal('login'); return document.getElementById('modal-overlay').matches(':popover-open'); })()`), `${w}: it opens again`);
             await p.close();
