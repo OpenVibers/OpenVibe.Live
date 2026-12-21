@@ -481,11 +481,8 @@ function _ensurePlayerLoaderStructure(placeholder) {
     return placeholder._playerLoaderEls;
 }
 
-// The network's one loading look (Shared 4.21 loading.js; the owner, 2026-10-28, of the old card: "old and outdated…
-// consider the latest frames of the stream… no borders and wasted space and padding… minimalistic… a better animation").
-// It covers the player edge to edge: the stream's own thumbnail blurred behind, the phase in a word with one line under
-// it, a thin line that fills step by step; help (Try again, Copy details) only when it is slow or fails. Live's phases,
-// timers and diagnostics are unchanged; without loading.js the card above is still drawn.
+// The network's one loading look (Shared 4.21 loading.js; the owner, 10-28: "minimalistic… a better animation"): edge
+// to edge over the blurred thumbnail; help only when slow or failed. Without loading.js the card above is drawn.
 function _renderSharedLoader(placeholder, state, progress, briefCopy, showExpanded) {
     let l = placeholder._ovLoader;
     if (!l || !placeholder.contains(l.element)) {
@@ -1157,12 +1154,8 @@ function _applyLoaderThumb(stream) {
     } catch { /* */ }
 }
 
-// Views (Task 14, 12-16): the live player comes from openvibe-shared's OpenVibeViews (4.457.0). The shared
-// navbar loads ov-views.js by itself for any page with a [data-ov-view] element, so the player's own element
-// carries the stream's data-ov-view ref; the hook waits for window.OpenVibeViews to arrive (and does nothing
-// before the pin has it). One <video> plays many streams in a page lifetime: a small facade records the listeners
-// player() adds and removes them on stop, so a new stream never counts against the stream before it. Live streams
-// never send of_seconds (live: true).
+// Views (Task 14, 12-16): Shared's OpenVibeViews (4.457.0), loaded by the navbar for any [data-ov-view] element.
+// One <video> plays many streams: a facade drops the listeners on stop, so a new stream never counts for the old one.
 let _ovViewsPlayer = null;
 let _ovViewsRetry = 0;
 let _ovViewsPending = null;
@@ -1633,14 +1626,8 @@ async function initWebRTC(stream) {
             }, delay);
         };
 
-        // A player that comes back to the front, or a network that comes back, recovers by itself
-        // (the owner's rule, 2026-10-31): never a reload, never "refresh the page".
-        //
-        // When the signaling socket is gone we cannot do anything here — the socket's own close
-        // handler reconnects it. When it is open but the media transport died (a phone that moved
-        // from Wi-Fi to cellular, a laptop that woke up), we watch again and the server hands us
-        // a fresh transport. When the transport still looks fine, the monitor's poll decides
-        // whether the picture is actually moving; a frozen picture is the ladder's business.
+        // Back to the front or back online: recover by itself, never a reload (the owner, 10-31). A gone socket
+        // reconnects in its close handler; a dead transport re-watches; a frozen picture is the ladder's business.
         const _resumeIfNeeded = (why) => {
             if (!player || _myGen !== _playerGen || _viewerIntentionalClose) return;
             // A phone's browser pauses the video while the page is behind another app (and sometimes when a sheet or the
@@ -4781,7 +4768,7 @@ function _followClipCut(clipId, jobId) { window.OVClipJobs.follow(clipId, jobId,
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {
-    onReady: () => toast('Clip trimmed & saved!', 'success'),
+    onReady: (c) => { if (!_cdHas(c && c.id)) toast('Clip trimmed & saved!', 'success'); },
     onFailed: (msg) => toast('The trimmed clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => _clipCutHandlers.onRetry(job),
 };
@@ -4859,7 +4846,7 @@ function _buildClipTitleModal(overlay, clipId) {
 // Falls back to the plain title prompt if the clip can't be loaded for preview, or was uploaded
 // from the browser already cut (no source recording to trim from).
 async function openClipTrimEditor(clipId, opts = {}) {
-    if (window.ovClipDeleting && window.ovClipDeleting(clipId)) return;
+    if (_cdHas(clipId, true)) { _clipDeleteSoon(clipId, document.activeElement); return; }
     const opener = document.activeElement;
     let clip;
     try {
@@ -4880,11 +4867,14 @@ async function openClipTrimEditor(clipId, opts = {}) {
     else show();
 }
 
-function _clipDeleteSoon(clipId, opts) {
+const _cdR = () => { try { return JSON.parse(localStorage.getItem('ov-clip-delete-v2')) || []; } catch { return []; } };
+const _cdHas = (id, open) => _cdR().some((r) => r.id == id && r.acct === window.currentUser?.id && (!open || r.state == 'waiting' || r.state == 'sent'));
+const _cdMark = (id) => { const a = window.currentUser?.id; try { return !!a && !localStorage.setItem('ov-clip-delete-v2', JSON.stringify(_cdR().filter((r) => r.id != id || r.acct !== a).concat({ id: +id, acct: a, state: 'waiting', until: Date.now() + 5e3 }))); } catch { return false; } };
+function _clipDeleteSoon(clipId, opener) {
     return Promise.resolve().then(() => window.ovClipDelete || window.ov.load('clip-delete'))
-        .then(() => window.ovClipDelete(clipId, opts), () => toast('Could not delete the clip', 'error'));
+        .then(() => window.ovClipDelete(clipId, opener), () => toast('Could not delete the clip', 'error'));
 }
-try { if (localStorage.getItem('ov-clip-delete-pending')) setTimeout(() => window.ov?.load('clip-delete').catch(() => {}), 0); } catch { /* */ }
+try { if (_cdR().length) setTimeout(() => window.ov?.load('clip-delete').catch(() => {}), 0); } catch { /* */ }
 
 function _buildClipTrimModal(clipId, dur, defaultTitle, opts = {}) {
     const fmt = (s) => {
@@ -4985,7 +4975,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, opts = {}) {
         // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again.
         if (saveBtn.disabled) return;
         const title = titleInput.value.trim();
-        if (deleted) return;
+        if (deleted || _cdHas(clipId, true)) return;
         saveBtn.disabled = true;
         if (deleteBtn) deleteBtn.disabled = true;
         saveBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Saving...';
@@ -5018,10 +5008,11 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, opts = {}) {
     skipBtn.onclick = close;
     if (deleteBtn) deleteBtn.onclick = () => {
         if (saveBtn.disabled) return;
+        if (!_cdMark(clipId)) { toast('Could not delete the clip', 'error'); return; }
         deleted = true;
         close();
         if (opts.opener && opts.opener.isConnected) opts.opener.focus({ preventScroll: true });
-        _clipDeleteSoon(clipId);
+        _clipDeleteSoon(clipId, opts.opener);
     };
     titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
