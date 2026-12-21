@@ -74,6 +74,11 @@ const chat = http.createServer((req, res) => {
             const rows = chatState.relayHidden.filter((r) => r.channel_id === channelId || r.channel_id == null);
             return res.end(JSON.stringify({ ok: true, relay_users: rows }));
         }
+        if (/^\/internal\/chat\/moderation\/message\/\d+$/.test(String(req.url))) {
+            const id = Number(String(req.url).split('/').pop());
+            const row = chatState.messages.get(id) || null;
+            return res.end(JSON.stringify({ ok: true, message: row && !row.is_deleted ? row : null }));
+        }
         const m = req.url.match(/^\/internal\/chat\/(messages|events|moderation|invalidate|presence)(?:\?|$)/);
         if (!m) { res.statusCode = 404; return res.end('{}'); }
         const family = m[1];
