@@ -22,7 +22,10 @@ function deferred() {
 
 (async () => {
     await db.initDb();
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'live-scene-writer-'));
+    const temp = fs.mkdtempSync(path.join(process.env.LIVE_SCENE_FIXTURE_OUTPUT_ROOT || os.tmpdir(), 'live-scene-writer-'));
+    if (process.env.LIVE_SCENE_FIXTURE_OUTPUT_ROOT) {
+        assert.notEqual(fs.statSync(temp).dev, fs.statSync(os.tmpdir()).dev, 'fixture uses a different destination filesystem');
+    }
     process.env.AI_MOMENTS_PATH = temp;
     let now = Date.UTC(2026, 11, 20, 12), captures = 0, runs = 0, captureGate, inferenceGate;
     const iso = ms => new Date(ms).toISOString();
@@ -33,7 +36,7 @@ function deferred() {
     const actualAddMemory = db.addStreamMemory;
     Date.now = () => now;
     try {
-        // Large enough (>2000 bytes) to pass the live-paste buffer check and reach the paste publication path.
+        // A real, synthetic JPEG large enough to qualify for the former automatic Paste path.
         const rawPhoto = Buffer.alloc(240 * 180 * 3);
         for (let i = 0; i < rawPhoto.length; i++) rawPhoto[i] = (i * 131 + (i >> 3) * 17 + (i % 251)) & 255;
         const photo = await sharp(rawPhoto, { raw: { width: 240, height: 180, channels: 3 } }).jpeg({ quality: 90 }).toBuffer();
@@ -55,11 +58,6 @@ function deferred() {
         });
         stubModule('../server/ai/timeline-job', { timelineEnabled: async () => false });
         stubModule('../server/pastes-client', { createPaste: async () => { pasteCalls++; return null; } });
-        stubModule('../server/ai/moment-registry', {
-            lastOfKind: async () => null,
-            usedReason: async () => null,
-            record: async () => {},
-        });
         llm.isEnabled = async () => true;
         ai.streamMemoryEnabled = async () => true;
         ai.captureIntervalSec = async () => 30;
@@ -78,14 +76,22 @@ function deferred() {
             return output;
         };
 
-        let beforeAddHook = null;
+        const framePath = url => path.join(temp, url.slice('/data/ai-moments/'.length));
+        const folders = id => fs.existsSync(path.join(temp, String(id))) ? fs.readdirSync(path.join(temp, String(id))) : [];
+        let beforeAddHook = null, afterAddHook = null;
         db.addStreamMemory = async (args) => {
             if (beforeAddHook && String(args.stream_id) === String(beforeAddHook.id)) {
                 const hook = beforeAddHook;
                 beforeAddHook = null;
                 await hook.run(args);
             }
-            return await actualAddMemory(args);
+            const saved = await actualAddMemory(args);
+            if (afterAddHook && String(args.stream_id) === String(afterAddHook.id)) {
+                const hook = afterAddHook;
+                afterAddHook = null;
+                await hook.run(saved);
+            }
+            return saved;
         };
         async function withBeforeAdd(id, run, fn) {
             beforeAddHook = { id, run };
@@ -120,6 +126,14 @@ function deferred() {
         assert.deepEqual(JSON.parse(latest.scene_tags), [...full].sort());
         assert.equal(latest.captured_at, iso(now));
         assert.equal(Number(latest.scene_broadcast_id), 4411);
+        assert.ok(latest.thumbnail_url?.startsWith('/data/ai-moments/4411/'));
+        assert.equal((await sharp(framePath(latest.thumbnail_url)).metadata()).format, 'jpeg');
+        assert.deepEqual(folders(4411), [path.basename(latest.thumbnail_url)], 'commit leaves only its completed JPEG');
+        const firstFrame = latest.thumbnail_url;
+        const firstBytes = fs.readFileSync(framePath(firstFrame));
+        assert.equal(await job.captureMemoryNow(stream(4411)), false, 'same moment cannot publish a duplicate frame');
+        assert.deepEqual(folders(4411), [path.basename(firstFrame)], 'duplicate cleanup removes only its private staging');
+        assert.deepEqual(fs.readFileSync(framePath(firstFrame)), firstBytes, 'stale cleanup preserves the valid JPEG');
 
         now += 1500;
         assert.equal(await job.captureMemoryNow(stream(4411), { allowFfmpeg: false }), true);
@@ -223,7 +237,15 @@ function deferred() {
         output = { description: 'Ended before insert', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['late-tag'], worthy: true, title: 'Late paste' };
         downBefore = downstream();
         before = { captures, runs };
-        const endedTask = await withBeforeAdd(4422, async () => { await stop(4422); }, () => job.captureMemoryNow(stream(4422)));
+        const endedTask = await withBeforeAdd(4422, async args => {
+            assert.ok(!fs.existsSync(framePath(args.thumbnail_url)), 'nothing appears at the public name before commit');
+            const pending = folders(4422);
+            assert.equal(pending.length, 1);
+            assert.match(pending[0], /^\.frame-/);
+            assert.equal(fs.statSync(path.join(temp, '4422', pending[0])).mode & 0o777, 0o700);
+            assert.ok(fs.existsSync(path.join(temp, '4422', pending[0], 'frame.jpg')));
+            await stop(4422);
+        }, () => job.captureMemoryNow(stream(4422)));
         assert.equal(await endedTask, false);
         assert.deepEqual({ captures, runs }, { captures: before.captures + 1, runs: before.runs + 1 });
         assert.equal(await memoryCount(4422), 0, 'end before INSERT leaves zero rows');
@@ -304,43 +326,66 @@ function deferred() {
         assert.equal(postConsent.text, 'Post-optin scene');
         assert.deepEqual(postConsent.tags, ['new-tag']);
         assert.equal(postConsent.at, now);
-        // A valid committed memory still cannot publish its live paste after End, broadcast replacement or
-        // opt-out while a paste lookup waits.
-        const registry = require('../server/ai/moment-registry');
-        const origLast = registry.lastOfKind;
-        const origUsed = registry.usedReason;
-        try {
-            for (const [id, change, label] of [
-                [4427, async () => { await stop(4427); }, 'End'],
-                [4428, async () => { await db.updateChannel(4410, { ai_derivation_enabled: 0 }); }, 'opt-out'],
-                [4429, async () => { await db.run('UPDATE streams SET broadcast_id = 4419 WHERE id = 4429'); }, 'broadcast replacement'],
-            ]) {
-                now += 10000;
-                await db.updateChannel(4410, { ai_derivation_enabled: 1 });
-                output = { description: `Paste lookup ${label} fence`, tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['gate-tag'], worthy: true, title: 'Gated paste' };
-                const gate = { started: deferred(), release: deferred(), armed: true };
-                registry.lastOfKind = async (kind, opts) => {
-                    if (gate.armed && opts && Number(opts.stream_id) === id) {
-                        gate.armed = false;
-                        gate.started.resolve();
-                        await gate.release.promise;
-                    }
-                    return null;
-                };
-                registry.usedReason = async () => null;
-                const beforePaste = pasteCalls;
-                const pendingPaste = job.captureMemoryNow(stream(id));
-                await gate.started.promise;
-                await change();
-                gate.release.resolve();
-                assert.equal(await pendingPaste, true, `${label}: the memory row itself committed before the change`);
-                assert.equal(pasteCalls, beforePaste, `${label}: a change while a paste lookup waits cancels the paste`);
-                assert.equal(await memoryNamed(id, `Paste lookup ${label} fence`), 1, `${label}: the committed memory remains`);
-            }
-        } finally {
-            registry.lastOfKind = origLast;
-            registry.usedReason = origUsed;
+        // A memory valid at its own commit is kept, but later loss of eligibility still
+        // prevents the resulting JPEG from becoming public.
+        const slot = await db.get("INSERT INTO managed_streams (user_id, slug, stream_key) VALUES (4410, 'frame-handoff-slot', 'inert-frame-handoff') RETURNING id");
+        await db.run('UPDATE streams SET managed_stream_id = ? WHERE id = ?', [slot.id, 4434]);
+        const successor = (await db.createStream({ user_id: 4410, managed_stream_id: slot.id, protocol: 'rtmp', awaitOpenrePublication: true })).lastInsertRowid;
+        for (const [id, change] of [
+            [4430, () => stop(4430)],
+            [4431, () => db.updateChannel(4410, { ai_derivation_enabled: 0 })],
+            [4432, async () => { await db.updateChannel(4410, { ai_derivation_enabled: 0 }); await db.updateChannel(4410, { ai_derivation_enabled: 1 }); }],
+            [4433, () => db.run('UPDATE streams SET broadcast_id = 4419 WHERE id = 4433')],
+            [4434, () => db.noteStreamMedia(successor)],
+            [4435, () => db.run('UPDATE streams SET started_at = ? WHERE id = 4435', [iso(now - 30000)])],
+        ]) {
+            now += 10000;
             await db.updateChannel(4410, { ai_derivation_enabled: 1 });
+            afterAddHook = { id, run: async saved => { assert.equal(Number(saved.changes), 1); await change(); } };
+            assert.equal(await job.captureMemoryNow(stream(id)), true);
+            assert.equal(await memoryCount(id), 1, 'a legitimately earlier memory remains');
+            assert.equal((await db.getLatestStreamMemory(id)).thumbnail_url, null);
+            assert.deepEqual(folders(id), [], 'loss after commit still prevents any public frame');
+            assert.equal(pasteCalls, 0);
+        }
+
+        // The lock transaction has no DB writes. A lost acknowledgement after the
+        // atomic rename cannot invalidate a JPEG at the already-committed memory URL.
+        now += 10000;
+        const frameTx = db.tx;
+        afterAddHook = { id: 4436, run: async () => {
+            db.tx = async fn => {
+                await frameTx(fn);
+                throw new Error('fixture: frame handoff acknowledgement unavailable');
+            };
+        } };
+        try {
+            assert.equal(await job.captureMemoryNow(stream(4436)), true);
+        } finally { db.tx = frameTx; }
+        const arrived = await db.getLatestStreamMemory(4436);
+        assert.ok(arrived.thumbnail_url);
+        assert.equal((await sharp(framePath(arrived.thumbnail_url)).metadata()).format, 'jpeg');
+        assert.deepEqual(folders(4436), [path.basename(arrived.thumbnail_url)]);
+
+        // A worthy frame can still commit, but the former feature flag cannot resurrect
+        // the unsafe automatic Paste send or retry under either consent state.
+        await db.setSetting('ai_live_pastes_enabled', 'true');
+        for (const [id, enabled] of [[4427, 1], [4428, 0], [4429, 1]]) {
+            now += 10000;
+            await db.updateChannel(4410, { ai_derivation_enabled: enabled });
+            const description = 'Worthy frame ' + id;
+            output = { description, tags: ['legacy'], scene_tags_status: 'valid', scene_tags: [], worthy: true, title: 'Worthy moment' };
+            assert.equal(await job.captureMemoryNow(stream(id)), true);
+            assert.equal(await memoryNamed(id, description), 1);
+            assert.equal(pasteCalls, 0, 'no automatic send or retry even with the old setting enabled');
+            const memory = await db.getLatestStreamMemory(id);
+            if (enabled) {
+                assert.equal((await sharp(framePath(memory.thumbnail_url)).metadata()).format, 'jpeg');
+            } else {
+                assert.equal(memory.thumbnail_url, null);
+                assert.equal(memory.scene_tags, null);
+                assert.deepEqual(folders(id), [], 'refused publication empties only its own private staging');
+            }
         }
 
         console.log('OK actual scene adapter/writer: tags, cached observation, queued/stopped/rebound, consent generation and atomic replacement/end fences');
