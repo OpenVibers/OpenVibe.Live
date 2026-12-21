@@ -150,19 +150,16 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
-const HERO_AUTHORED_QUIP = 'No investors. No suits. Just vibes.';
 let _heroCopyPaused = false;
 
 function _setHeroAudience(copy, phrase) {
     if (!copy.audience.node || !copy.generated || !copy.authored) return;
-    // The authored span still reserves the first-paint height. The matching grid/visibility
-    // rules are in style.core.css as well as in the late full stylesheet.
+    // Both versions occupy the same slot from the first paint.
     copy.audience.node.textContent = phrase;
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
     if (act && acts && acts.length && phrase) act.textContent = acts[Math.abs([...phrase].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)) % acts.length];
     copy.authored.classList.toggle('is-standby', !!phrase);
-    copy.authored.closest('.hero-tagline')?.classList.add('is-ready');
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
     copy.generated.hidden = !phrase;
@@ -235,10 +232,6 @@ function _mountHeroCopy(view) {
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
     window.addEventListener('ov:display', copy.sync);
-    // 12-19 (the owner: "hide and async … place a loader animation and effects instead of showing" the authored line
-    // first): the headline waits behind a shimmer for the AI line; after 4.5 s the authored line shows instead.
-    const line = copy.authored?.closest('.hero-tagline');
-    if (line && !line.classList.contains('is-ready')) setTimeout(() => line.classList.add('is-ready'), 4500);
 }
 
 
@@ -354,11 +347,8 @@ function _heroCountUp(el, target) {
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
     catch (err) {
-        // A throw in here used to leave the hero showing a skeleton forever, with nothing in the
-        // console anyone would notice. Surface it and clear the placeholder instead.
+        // Keep the server-rendered stats if the enhancement fails.
         console.error('[hero] stat board failed to render', err);
-        const w = document.getElementById('hero-stats');
-        if (w) w.innerHTML = '';
     }
 }
 function _renderHeroStats(stats) {
@@ -506,7 +496,7 @@ function _renderHeroStats(stats) {
         const aiNow = Number(r.ai) || 0;
         const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
         const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
-        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">0</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
+        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">${_heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
     // The full board is four groups and two dozen chips. Shown by default it pushed every live
     // stream on the site below the fold, and because it only arrives once the stats request lands
@@ -616,7 +606,6 @@ function _renderHeroStats(stats) {
     wrap.querySelectorAll('.hero-stat-strip .hero-stat-num').forEach(el => {
         el.setAttribute('data-counted', '1');
         if (window.OVNum) OVNum.mount(el, parseInt(el.dataset.n, 10) || 0);
-        else _heroCountUp(el, parseInt(el.dataset.n, 10) || 0);
     });
     _startHeroStatsLive();
     if (open) full.querySelectorAll('.hero-stat-num').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
@@ -942,9 +931,6 @@ function _stopHeroSlogans(view) {
     window.removeEventListener('ov:display', copy.sync);
     copy.button?.removeEventListener('click', copy.toggle);
     if (copy.button) copy.button.hidden = true;
-    copy.audience.show('');
-    if (copy.quip.node) copy.quip.show(HERO_AUTHORED_QUIP);
-    _showSloganTimer(view.timer, false);
 }
 function _applyHeroSlogans(view, batch) {
     if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
@@ -973,7 +959,7 @@ function _applyHeroSlogans(view, batch) {
 function _markHeroSay(view, batch) {
     const say = view.page.querySelector('#hero-say');
     if (!say) return;
-    say.classList.add('is-ai');
+    say.classList.toggle('is-ai', !!(view.copy.quip.values.length || view.copy.quip.next?.length));
     const bar = say.querySelector('.hero-say-bar');
     if (!bar) return;
     const span = batch.next_at - batch.updated_at, done = Math.min(Math.max(Date.now() - batch.updated_at, 0), span);
@@ -989,7 +975,7 @@ async function loadHeroData() {
     const view = _heroSloganView = { page, timer, updatedAt: 0, loading: true, clock: null, retry: null, overdue: null };
     _mountHeroCopy(view);
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
-    startSloganCountdown(view, null);
+    startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
     // Cached stats/collage still paint immediately; never treat ordinary SWR bytes as a confirmed batch.
     try {
         await apiSWR('/home/hero', (data) => { if (_heroSlogansCurrent(view)) _renderHeroData(data); }, {
@@ -1015,7 +1001,7 @@ function _renderHeroData(data) {
 
 // Playful countdown and one bounded recovery loop for the current home view.
 const SLOGAN_OVERDUE_HIDE_MS = 10 * 60 * 1000;
-// Keep the first-paint slot the same size without announcing or drawing stale timer copy.
+// Hide stale timer copy and reclaim the space until there is a new countdown.
 function _showSloganTimer(el, visible) {
     if (!el) return;
     if (visible) {

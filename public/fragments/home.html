@@ -5,14 +5,13 @@
     <div class="hero-scrim" aria-hidden="true"></div>
     <div class="hero-content">
         <h1 class="hero-brand"><span class="ov-mark hero-mark" aria-hidden="true"></span> <span class="hb-name">OpenVibe.Live</span></h1>
-        <!-- Authored first paint; the optional audience takes its place only after a usable live batch.
+        <!-- The server can fill the headline from the public batch before scripts run.
              No aria-live: rotation must not repeatedly interrupt screen-reader users. -->
-        <p class="hero-tagline">
+        <p class="hero-tagline is-ready">
             <span id="hero-tagline-static">Go live from your browser, watch streams and catch up on recordings from independent creators.</span>
             <span id="hero-tagline-generated" hidden><span class="hero-activity" id="hero-activity">Live streaming</span> for <span class="hero-rotate" id="hero-rotate"></span></span>
         </p>
-        <!-- 12-19: the quip, its countdown and Pause share one card that reads like a line from the AI; the thin bar is the
-             time until the next batch. It holds its size from the first paint, so the buttons below do not move. -->
+        <!-- The quip, countdown and Pause share a card. The thin bar tracks time until the next batch. -->
         <div class="hero-say" id="hero-say">
             <span class="hero-say-ai" aria-hidden="true">AI</span>
             <p class="hero-quip visible" id="hero-quip">No investors. No suits. Just vibes.</p>
@@ -62,7 +61,7 @@
         <!-- Newest shipped commit — built in the open, receipts included. Sits under the
              philosophy row so the proof is next to the promise. -->
         <a class="hero-latest" id="hero-latest" data-ov-shipped="latest" data-service="live" href="/updates" onclick="return handleLinkClick(event, '/updates')"></a>
-        <div class="hero-stats" id="hero-stats" aria-label="Site stats"><div class="ovsk ovsk-panel" aria-hidden="true"><div class="ovsk-bar" style="height:14px;width:45%"></div><div class="ovsk-bar" style="height:10px;width:92%"></div><div class="ovsk-bar" style="height:10px;width:68%"></div></div></div>
+        <div class="hero-stats" id="hero-stats" aria-label="Site stats"></div>
     </div>
 </div>
 

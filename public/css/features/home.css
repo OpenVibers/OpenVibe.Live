@@ -2036,15 +2036,6 @@ html[data-ov-motion=off] .hero .hero-primary .hb.hb-stream .hb-ico::before,html[
 .hero .hero-stat{border-radius:16px!important;border-width:1px;border-style:solid}
 .hero .hero-stat-group{background:none!important;border:0!important;padding:0!important;box-shadow:none!important;backdrop-filter:none!important}
 
-/* the AI headline waits behind a shimmer (html.ov-js is set before first paint; without scripts the line just shows) */
-html.ov-js .hero-tagline:not(.is-ready){position:relative}
-html.ov-js .hero-tagline:not(.is-ready) #hero-tagline-static{visibility:hidden}
-html.ov-js .hero-tagline:not(.is-ready)::after{content:"";position:absolute;left:50%;top:50%;width:min(86%,520px);height:1.25em;transform:translate(-50%,-50%);border-radius:12px;background:linear-gradient(90deg,rgba(255,255,255,.05) 0%,rgba(94,234,212,.22) 45%,rgba(167,139,250,.2) 55%,rgba(255,255,255,.05) 100%);background-size:220% 100%;animation:ht-shimmer 1.4s ease-in-out infinite}
-.hero-tagline.is-ready #hero-tagline-generated:not([hidden]){animation:ht-in .45s cubic-bezier(.2,.8,.2,1)}
-@keyframes ht-shimmer{0%{background-position:120% 0}100%{background-position:-120% 0}}
-@keyframes ht-in{from{opacity:0;transform:translateY(6px);filter:blur(4px)}to{opacity:1;transform:none;filter:none}}
-html[data-ov-motion=off] .hero-tagline::after{animation:none!important}
-html[data-ov-motion=off] .hero-tagline #hero-tagline-generated{animation:none!important}
 .hero .hero-stat-group>h3{padding-left:6px}
 
 /* ── Home hero top, 12-19 b (the owner's phone shot of the old hero: "You never finish improving", circling the name,
@@ -2065,10 +2056,24 @@ html[data-ov-motion=off] .hero-tagline #hero-tagline-generated{animation:none!im
     -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: transparent;
     animation: heroShimmer 9s linear infinite;
 }
-#page-home .hero .hero-tagline { margin: 0 auto 18px; max-width: 1000px; }
+/* An empty mount has no navbar height to offset yet. */
+body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
+/* The authored copy and the generated headline share a slot from first paint. */
+#page-home .hero .hero-tagline {
+    --hero-headline-size: clamp(30px, 5.2vw, 56px);
+    --hero-headline-lines: 3;
+    min-block-size: calc(var(--hero-headline-lines) * 1.06 * var(--hero-headline-size));
+    display: grid;
+    align-content: center;
+    margin: 0 auto 18px;
+    max-width: 1000px;
+}
+@media (max-width: 520px) { #page-home .hero .hero-tagline { --hero-headline-lines: 4; } }
+@media (max-width: 350px) { #page-home .hero .hero-tagline { --hero-headline-lines: 5; } }
 #page-home .hero #hero-tagline-generated[hidden] { display: none; }
 #page-home .hero #hero-tagline-generated {
-    display: block; font-size: clamp(34px, 5.2vw, 56px); font-weight: 800; line-height: 1.06; letter-spacing: -.025em; color: #f8fafc;
+    display: block; font-size: var(--hero-headline-size); font-weight: 800; line-height: 1.06; letter-spacing: -.025em; color: #f8fafc;
+    overflow-wrap: anywhere;
     text-shadow: 0 2px 24px rgba(0, 0, 0, .45); text-wrap: balance;
 }
 #page-home .hero #hero-tagline-generated .hero-activity { display: block; }
@@ -2077,10 +2082,6 @@ html[data-ov-motion=off] .hero-tagline #hero-tagline-generated{animation:none!im
     background: linear-gradient(90deg, #5eead4, #38bdf8 45%, #a78bfa); -webkit-background-clip: text; background-clip: text;
     -webkit-text-fill-color: transparent; color: transparent; text-shadow: none; filter: drop-shadow(0 2px 14px rgba(56, 189, 248, .28));
 }
-/* the AI line's height does not jump as the audiences rotate: three lines on a phone, two on wider screens */
-#page-home .hero .hero-tagline.is-ready:has(#hero-tagline-generated:not([hidden])) { min-block-size: calc(3 * 1.06 * clamp(34px, 5.2vw, 56px)); display: grid; align-content: center; }
-@media (min-width: 700px) { #page-home .hero .hero-tagline.is-ready:has(#hero-tagline-generated:not([hidden])) { min-block-size: calc(2 * 1.06 * clamp(34px, 5.2vw, 56px)); } }
-
 .hero .hero-say {
     position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 6px 11px; align-items: start;
     width: min(100%, 520px); margin: 0 auto 20px; padding: 12px 14px 11px 12px; text-align: left; overflow: hidden;
@@ -2096,11 +2097,15 @@ html[data-ov-motion=off] .hero-tagline #hero-tagline-generated{animation:none!im
 .hero .hero-say:not(.is-ai) { grid-template-columns: minmax(0, 1fr); }
 .hero .hero-say:not(.is-ai) .hero-say-ai { display: none; }
 .hero .hero-say .hero-quip {
-    display: block; height: auto; min-block-size: 2.8em; margin: 0; max-width: none; text-align: left; place-items: initial;
+    display: block; height: auto; margin: 0; max-width: none; text-align: left; place-items: initial;
     font-size: 15.5px; font-style: normal; font-weight: 500; line-height: 1.4; color: #e8eefc; text-shadow: none;
 }
-.hero .hero-say .hero-copy-controls { justify-content: space-between; margin: 0; min-height: 26px; gap: 10px; }
-.hero .hero-say .hero-slogan-timer { font-size: 12px; color: rgba(203, 213, 225, .66); }
+.hero .hero-say .hero-copy-controls { justify-content: space-between; margin: 0; min-height: 0; gap: 10px; }
+.hero .hero-say .hero-copy-controls:has(.hero-slogan-timer[aria-hidden="true"]):has(.hero-copy-pause[hidden]) { display: none; }
+html[data-ov-motion="off"] .hero .hero-say .hero-copy-controls:has(.hero-slogan-timer[aria-hidden="true"]),
+html[data-ov-motion="off"] .hero .hero-say .hero-copy-pause,
+.hero .hero-say .hero-slogan-timer[aria-hidden="true"] { display: none; }
+.hero .hero-say .hero-slogan-timer { min-block-size: 0; font-size: 12px; color: rgba(203, 213, 225, .66); }
 .hero .hero-say .hero-slogan-timer b { font-size: 12px; color: rgba(226, 232, 240, .9); }
 .hero .hero-say .hero-slogan-timer i { color: #fb923c; }
 .hero-say-bar {

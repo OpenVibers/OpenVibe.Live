@@ -8,9 +8,9 @@ const h = require('openvibe-shared/browser-harness');
 const crawl = require('./security-crawl');
 
 const authored = 'Go live from your browser, watch streams and catch up on recordings from independent creators.';
-const authoredQuip = 'No investors. No suits. Just vibes.';
 const fullStyles = ['/css/style.css', '/css/features/home.css'];
 const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/home.html'), 'utf8');
+assert.doesNotMatch(fragment.match(/<div class="hero-stats"[^>]*>[^]*?<\/div>/)[0], /ovsk-bar/, 'the hero never ships stat skeletons');
 assert.ok(fragment.includes('id="hero-tagline-static">' + authored));
 assert.match(fragment, /id="hero-tagline-generated" hidden><span class="hero-activity" id="hero-activity">Live streaming<\/span> for /);
 // 12-18: the OpenVibe row sits under the headline (the owner: "expand beyond Live"), and the AI headline stays above it
@@ -25,7 +25,7 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
 }
 const now = Date.now();
 const unavailable = { slogans: { ai: false, audiences: ['Never show this authored candidate'], next_at: null, updated_at: null } };
-const ready = { slogans: { ai: true, audiences: ['copper radio makers', 'night garden painters', 'wooden boat builders', 'river map readers'], quips: [],
+const ready = { slogans: { ai: true, audiences: ['copper radio makers', 'weekend astronomy clubs with handheld telescopes', 'wooden boat builders', 'river map readers'], quips: [],
     updated_at: now - 24 * 60 * 60 * 1000, next_at: now - 11 * 60 * 1000 } };
 const overdueWithQuips = { slogans: { ...ready.slogans, quips: ['Synthetic garden quip one', 'Synthetic garden quip two'] } };
 const future = { slogans: { ...overdueWithQuips.slogans, updated_at: now - 60 * 1000, next_at: now + 60 * 60 * 1000 } };
@@ -97,7 +97,9 @@ const read = `(() => {
     const btn = document.querySelector('#page-home .hb-stream').getBoundingClientRect();
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
     return { viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
-        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g), loading: !h.classList.contains('is-ready'),
+        shimmer: getComputedStyle(h, '::after').content,
+        controlsHeight: t.parentElement.getBoundingClientRect().height,
+        text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
         net: n ? [...n.children].map(e => e.textContent.trim()) : [], netHrefs: n ? [...n.querySelectorAll('a')].map(a => a.href) : [],
         netFits: n ? n.scrollWidth <= n.clientWidth + 1 && n.getBoundingClientRect().right <= innerWidth : false,
         netHere: n ? (n.querySelector('[aria-current="page"]') || {}).textContent : null,
@@ -154,10 +156,9 @@ const read = `(() => {
                 assert.strictEqual(found.scheme, scheme, label + ': actual theme');
                 assert.strictEqual(found.background, scheme === 'light' ? '#f2f8fb' : '#08111b', label + ': theme CSS tokens');
                 assert.strictEqual(found.h1, 1, label + ': one headline');
-                // 12-19 (the owner: "hide and async … a loader animation instead of showing"): before any answer the line waits behind a
-                // shimmer, neither text shown; an answer that is not AI shows the authored line
-                assert.strictEqual(found.text, generated ? 'Live streaming for ' + audience : (found.loading ? '' : authored), label);
-                assert.strictEqual(found.fallback, !generated && !found.loading, label);
+                assert.strictEqual(found.text, generated ? 'Live streaming for ' + audience : authored, label);
+                assert.strictEqual(found.fallback, !generated, label);
+                assert.strictEqual(found.shimmer, 'none', label + ': no headline shimmer');
                 assert.strictEqual(found.generated, generated, label);
                 assert.strictEqual(found.authoredAria, generated ? 'true' : null, label);
                 assert.deepStrictEqual(found.net, NET, label + ': the OpenVibe row');
@@ -167,13 +168,14 @@ const read = `(() => {
                 assert.ok(found.noLive && found.fits && found.buttonVisible, label + ': no live announcements, clipping or hidden Go live button');
                 const ax = await page.send('Accessibility.getFullAXTree');
                 const words = ax.nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name?.value).join(' ');
-                assert.strictEqual(words.includes(authored), !generated && !found.loading, label + ': canonical label in accessibility tree');
+                assert.strictEqual(words.includes(authored), !generated, label + ': canonical label in accessibility tree');
                 assert.strictEqual(words.includes(audience), generated, label + ': generated label in accessibility tree');
                 return found;
             };
             await page.goto(srv.base + '/', { maxMs: 15000 });
             await h.eventually(async () => assert.strictEqual(await page.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
             const first = await expect(false, 'first paint before any answer');
+            assert.strictEqual(first.controlsHeight, 0, 'cold first paint has no empty controls row');
             await page.evaluate('heroFixture.initial(' + JSON.stringify(unavailable) + ')');
             await h.eventually(async () => assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [60000]), { timeout: 6000 });
             await expect(false, 'ai:false arrays are not a batch');
@@ -188,7 +190,6 @@ const read = `(() => {
             await expect(true, 'an older successful result retains last good');
             assert.deepStrictEqual(await page.evaluate('heroFixture.delays()'), [300000]);
             assert.strictEqual(shown.rotationStyles, 0, 'the first AI phrase arrived before either full stylesheet');
-            assert.strictEqual(shown.buttonTop, first.buttonTop, 'first paint reserves the real CTA position as well as text height');
             assert.ifError(blockError);
             await page.send('Fetch.disable');
             await page.evaluate("Promise.all(" + JSON.stringify(fullStyles) + ".map(url => new Promise((resolve, reject) => { const link = document.createElement('link'); link.rel='stylesheet'; link.href=url; link.onload=resolve; link.onerror=reject; document.head.append(link); })))");
@@ -196,10 +197,12 @@ const read = `(() => {
             assert.equal(loaded.rotationStyles, 2);
             assert.strictEqual(loaded.height, shown.height, 'late styles do not jump the headline');
             await page.evaluate('heroFixture.tick(3000)');
-            await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'night garden painters');
+            const rotated = await expect(true, 'a confirmed audience actually rotates, without a blank frame', 'weekend astronomy clubs with handheld telescopes');
+            assert.equal(rotated.height, loaded.height, 'the long phrase fits the reserved headline');
+            assert.equal(rotated.buttonTop, loaded.buttonTop, 'rotating the headline preserves the CTA top');
             const mode = motion => page.evaluate('OpenVibeThemeLoader.display.set({motion:' + JSON.stringify(motion) + '}, {local:true, noRepaint:true})');
             await mode('off');
-            const off = await expect(true, 'Motion Off during rotation keeps the displayed AI copy', 'night garden painters');
+            const off = await expect(true, 'Motion Off during rotation keeps the displayed AI copy', 'weekend astronomy clubs with handheld telescopes');
             assert.deepEqual([off.motion, off.pause, await page.evaluate('heroFixture.intervals()')], ['off', false, []]);
             await mode('reduced');
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [6000], 'Calm rotates at half pace');
@@ -236,32 +239,34 @@ const read = `(() => {
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');
             await h.eventually(async () => assert.ok(await page.evaluate("document.querySelector('#hero-slogan-timer b[data-clock]') !== null")), { timeout: 6000 });
             const withTimer = await expect(true, 'future-dated batch shows the countdown');
-            if (width === 390) {
-                assert.ok(withTimer.timerWraps && withTimer.timerFits, 'the constrained countdown wraps without clipping');
-                compare([withTimer.buttonTop, withTimer.buttonLeft], [noTimer.buttonTop, noTimer.buttonLeft],
-                    width + 'px: even a wrapped countdown preserves first-paint CTA position');
-            }
-            compare({ top: withTimer.buttonTop, left: withTimer.buttonLeft, height: withTimer.timerHeight },
-                { top: beforeTimer.buttonTop, left: beforeTimer.buttonLeft, height: beforeTimer.timerHeight },
-                width + 'px: countdown preserves CTA position and timer slot height');
-            compare([noTimer.timerHeight, beforeTimer.timerHeight], [withTimer.timerHeight, withTimer.timerHeight],
-                width + 'px: missing and overdue countdowns reserve the same height as the populated timer');
+            assert.ok(withTimer.timerFits && withTimer.timerHeight > 0, 'the countdown fits at its content height');
+            if (width === 390) assert.ok(withTimer.timerWraps, 'the constrained countdown wraps');
+            compare([withTimer.buttonLeft, beforeTimer.buttonLeft], [noTimer.buttonLeft, noTimer.buttonLeft],
+                width + 'px: countdown preserves CTA alignment');
+            compare([noTimer.timerHeight, beforeTimer.timerHeight], [0, 0],
+                width + 'px: missing and overdue countdowns use no height');
             compare([noTimer.timerAria, beforeTimer.timerAria, withTimer.timerAria], ['true', 'true', null],
                 width + 'px: placeholder is hidden from AT');
             console.log(`hero-ai-headline: ${width}px ${scheme} CTA top ${beforeTimer.buttonTop} → ${withTimer.buttonTop}; timer slot ${beforeTimer.timerHeight} → ${withTimer.timerHeight}`);
 
             // Leave during a real quip animation, then come back to the retained home page.
-            await page.evaluate("heroFixture.tick(5000); window.keptHome = document.getElementById('page-home'); navigate('/content');");
+            const keptQuip = await page.evaluate(`(() => {
+                heroFixture.tick(5000);
+                const quip = document.getElementById('hero-quip').textContent;
+                window.keptHome = document.getElementById('page-home');
+                navigate('/content');
+                return quip;
+            })()`);
             await h.eventually(async () => assert.strictEqual(await page.evaluate("location.pathname === '/content' && !window.keptHome.classList.contains('active')"), true), { timeout: 6000 });
             await page.evaluate("heroFixture.holdNext(); navigate('/');");
             await h.eventually(async () => assert.strictEqual(await page.evaluate("window.keptHome === document.getElementById('page-home') && heroFixture.ready()"), true), { timeout: 12000 });
-            const back = await expect(false, 'SPA re-entry waits for fresh AI copy');
-            compare([back.quip, back.quipVisible], [authoredQuip, true], width + 'px: mid-fade teardown restores the authored quip');
+            const back = await expect(true, 'SPA re-entry retains the displayed copy while refreshing');
+            compare([back.quip, back.quipVisible], [keptQuip, true], width + 'px: mid-fade teardown retains the displayed quip');
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [], 'old context has no clocks');
             await page.evaluate('heroFixture.initial(' + JSON.stringify(unavailable) + ');');
             await h.eventually(async () => assert.strictEqual(await page.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
-            const noBatch = await expect(false, 'SPA re-entry without an AI batch stays authored');
-            compare([noBatch.quip, noBatch.quipVisible], [authoredQuip, true], width + 'px: the old fade cannot overwrite or hide authored copy');
+            const noBatch = await expect(true, 'SPA re-entry keeps the last batch through an unavailable result');
+            compare([noBatch.quip, noBatch.quipVisible], [keptQuip, true], width + 'px: the old fade cannot overwrite or hide the quip');
             await page.close();
             await context.dispose();
         };

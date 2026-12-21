@@ -669,9 +669,11 @@ async function _homeMeta() {
     if (homeStats) { try { homeStats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ } }
     const track = { partial: false };
     const settle = async (promise) => { const r = await _within(promise, LIST_WAIT_MS); if (r === _TIMED_OUT) { track.partial = true; return null; } return r; };
-    let [vods, clips, pastes, stats] = await Promise.all([
+    const hero = require('../home/routes');
+    let [vods, clips, pastes, stats, heroCopy] = await Promise.all([
         settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12)),
         homeStats ? settle(require('../media-proxy/lookups').withArchiveStats(homeStats)) : null,
+        settle(hero.heroSlogans()),
     ]);
     vods = vods || []; clips = clips || []; pastes = pastes || [];
     const ownerName = async (row, id) => row.display_name || row.username || _nameOf(await _channelOwner(id));
@@ -734,8 +736,8 @@ async function _homeMeta() {
     // The hero's first AI-moment frame is the page's largest paint; named here, it is fetched with the HTML and
     // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
     let heroImage = null;
-    try { const first = (await require('../home/routes').heroMoments())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
-    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
+    try { const first = (await hero.heroMoments())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
+    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, heroCopy, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
@@ -1105,11 +1107,56 @@ function _prerender(html, snapshot) {
 function _summary(meta) {
     return seo.pageSummary({ title: meta.title, summary: meta.description, url: abs(meta.ogUrlPath || meta.canonicalPath || '/') }).html;
 }
+
+function _homeHero(html, batch, stats) {
+    if (batch?.ai) {
+        const audience = batch.audiences[0];
+        const quip = batch.quips[0];
+        if (audience) {
+            html = html.replace('id="hero-tagline-static"', 'id="hero-tagline-static" class="is-standby" aria-hidden="true"')
+                .replace('id="hero-tagline-generated" hidden', 'id="hero-tagline-generated"')
+                .replace('<span class="hero-rotate" id="hero-rotate"></span>', () =>
+                    `<span class="hero-rotate" id="hero-rotate">${esc(audience)}</span>`);
+        }
+        if (quip) {
+            html = html.replace('class="hero-say" id="hero-say"', 'class="hero-say is-ai" id="hero-say"')
+                .replace(/(<p class="hero-quip visible" id="hero-quip">)[^<]*/, (_, open) => open + esc(quip));
+        }
+        if (batch.audiences.length > 1 || batch.quips.length > 1) {
+            html = html.replace('aria-label="Pause hero text" aria-pressed="false" hidden',
+                'aria-label="Pause hero text" aria-pressed="false"');
+        }
+        const remaining = batch.next_at - Date.now();
+        if (remaining > 0) {
+            const s = Math.floor(remaining / 1000);
+            const clock = [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60].map(n => String(n).padStart(2, '0')).join(':');
+            html = html.replace('<div class="hero-slogan-timer" id="hero-slogan-timer" aria-hidden="true"></div>',
+                `<div class="hero-slogan-timer" id="hero-slogan-timer" data-next-at="${batch.next_at}"><i class="fa-solid fa-fire" aria-hidden="true"></i> new memes in <b data-clock>${clock}</b></div>`);
+        }
+    }
+    if (stats) {
+        const groups = [
+            ['Right now', [['liveNow', 'Live', 'circle-dot'], ['viewersNow', 'Watching', 'eye'], ['weeklyActive', 'Chatted', 'fire']]],
+            ['People', [['anons', 'Visitors', 'user-plus'], ['users', 'Accounts', 'user-group'], ['streamers', 'Streamers', 'satellite-dish']]],
+            ['All time', [['liveSessions', 'Streams', 'tower-broadcast'], ['chatMessages', 'Messages', 'comments'], ['hoursWatched', 'Watch hrs', 'couch']]],
+        ];
+        const strip = groups.map(([title, fields]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${fields.map(([key, label, icon]) => {
+            const num = Math.max(0, Math.round(Number(stats[key]) || 0));
+            const formatted = num >= 1000000 ? (num / 1000000).toFixed(num >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M'
+                : num >= 100000 ? Math.round(num / 1000) + 'k' : num.toLocaleString('en-US');
+            return `<div class="hero-stat"><i class="fa-solid fa-${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num">${formatted}</span><span class="hero-stat-label">${label}</span></div></div>`;
+        }).join('')}</div></section>`).join('');
+        html = html.replace('<div class="hero-stats" id="hero-stats" aria-label="Site stats"></div>',
+            `<div class="hero-stats" id="hero-stats" aria-label="Site stats"><div class="hero-stat-strip">${strip}</div></div>`);
+    }
+    return html;
+}
+
 function render(meta, urlPath) {
     let html = _base();
     if (!html) return null;
     html = assets.renderRoute(html, urlPath || meta.canonicalPath || '/');
-    if (typeof meta.liveNow === 'number') html = _liveGrid(html, meta.liveNow);
+    if (typeof meta.liveNow === 'number') html = _homeHero(_liveGrid(html, meta.liveNow), meta.heroCopy, meta.homeStats);
     if (meta.rundownBody) {
         // The fragment's loading state is the shared spinner (an ov-mark since the 2026-11 loading look); replace the
         // one inside #page-rundown only, since the shell holds the same spinner for other pages.

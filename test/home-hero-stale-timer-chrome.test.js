@@ -59,11 +59,11 @@ const SEED = `(async () => {
         }, { timeout: 20000 });
         const before = await p.evaluate(`(() => {
             const t = document.getElementById('hero-slogan-timer');
-            return { hidden: t.getAttribute('aria-hidden') === 'true', visibility: getComputedStyle(t).visibility, height: t.getBoundingClientRect().height, text: t.textContent, quip: document.getElementById('hero-quip').textContent };
+            return { hidden: t.getAttribute('aria-hidden') === 'true', display: getComputedStyle(t).display, height: t.getBoundingClientRect().height, text: t.textContent, quip: document.getElementById('hero-quip').textContent };
         })()`);
         assert.strictEqual(before.hidden, true);
-        assert.strictEqual(before.visibility, 'hidden', 'the inactive timer is not drawn');
-        assert.ok(before.height > 0, 'the silent timer slot still holds its layout');
+        assert.strictEqual(before.display, 'none', 'the inactive timer is not drawn');
+        assert.equal(before.height, 0, 'an inactive countdown leaves no empty space');
         assert.strictEqual(before.text, '', 'no stale copy or placeholder sits in the hidden timer');
         // The old slogans keep rotating while the timer is hidden (quips rotate every 5 s).
         assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'the real 5 s quip rotation was scheduled');
