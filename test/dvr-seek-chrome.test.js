@@ -486,17 +486,41 @@ const agree = (s, at, what) => {
         const why = (s) => (s.tl ? '\n' + JSON.stringify(s.tl) : '');
         const note = (name, aimed, s) => seen.push(name + ': aimed ' + aimed.toFixed(2) + ' s, landed ' + s.currentTime.toFixed(2) + ' s');
 
-        // #1683: a press on the bar while the controls are hidden (the mouse just arrived) shows them and seeks nothing
+        // #1683: a press on the bar while the controls are hidden (the mouse just arrived) shows them and seeks nothing. The
+        // review of 878f669c: the test must prove the press reached the bar while hidden, that neither its release nor a drag
+        // seeks, and that the next press, once the controls show, does.
         {
-            await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 2 });
-            await p.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); if (!o || parseFloat(getComputedStyle(o).opacity) < 0.02 || Date.now() - t0 > 3000) return ok(); requestAnimationFrame(w); })(); })', 5000);
+            // the mouse leaves the player (a point outside its box), so nothing keeps the controls up
+            const away = await p.evaluate('(() => { const c = document.getElementById("video-container") || document.getElementById("video-overlay").parentElement; const r = c.getBoundingClientRect(); const W = innerWidth, H = innerHeight; if (r.bottom + 10 < H) return { x: Math.max(2, r.left + 4), y: r.bottom + 6 }; if (r.right + 10 < W) return { x: r.right + 6, y: Math.max(2, r.top + 4) }; if (r.top > 10) return { x: Math.max(2, r.left + 4), y: r.top - 6 }; return { x: Math.max(2, r.left - 6), y: Math.max(2, r.top + 4) }; })()');
+            await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: away.x, y: away.y });
+            // hidden and staying hidden for 300 ms (the player shows its controls again on its own events now and then)
+            await p.evaluate('new Promise((ok) => { const t0 = Date.now(); let since = 0; (function w() { const o = document.getElementById("video-overlay"); const v = o ? parseFloat(getComputedStyle(o).opacity) : 0; if (v < 0.1) { since = since || Date.now(); if (Date.now() - since >= 300) return ok(); } else since = 0; if (Date.now() - t0 > 15000) return ok(); setTimeout(w, 30); })(); })', 20000);
             await p.evaluate('window.__hook()');
             const before = await p.evaluate('window.__seeks()');
-            const pt = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); return { x: r.left + 0.5 * r.width, y: r.top + r.height / 2 }; })()');
-            await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 });
-            await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1 });
-            const after = await p.evaluate('new Promise((ok) => setTimeout(() => ok(window.__seeks()), 400))', 5000);
-            assert.strictEqual(after, before, 'a press on the hidden bar seeks nothing (it only shows the controls)');
+            const fillBefore = await p.evaluate('document.getElementById("dvr-progress-fill") && document.getElementById("dvr-progress-fill").style.width');
+            // where the press goes and what is there at that moment: the bar itself, under hidden controls
+            const at = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); const x = r.left + 0.5 * r.width, y = r.top + r.height / 2; const el = document.elementFromPoint(x, y); const o = document.getElementById("video-overlay"); return { x, y, hit: el ? (el.id || String(el.className)) : "", op: o ? parseFloat(getComputedStyle(o).opacity) : 1 }; })()');
+            assert.match(at.hit, /^dvr-progress-(wrap|bar|fill|buffer|pending)$/, 'the hidden press is aimed at the bar itself, not at ' + at.hit);
+            assert.ok(at.op < 0.1, 'the controls are hidden when the press goes (opacity ' + at.op + '; shown is above 0.98)');
+            await p.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', buttons: 1, clickCount: 1 });
+            const pressed = await p.evaluate('({ op: parseFloat(getComputedStyle(document.getElementById("video-overlay")).opacity), seeks: window.__seeks() })');
+            assert.ok(pressed.op < 0.98, 'the press met controls that were not yet shown (opacity ' + pressed.op + ')');
+            // a drag along the bar, then the release: no seek, no drag
+            for (const f of [0.6, 0.7, 0.8]) {
+                const bx = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); return r.left + ' + f + ' * r.width; })()');
+                await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: bx, y: at.y, button: 'left', buttons: 1 });
+            }
+            const dragging = await p.evaluate('(() => { const b = document.getElementById("dvr-progress-wrap") || document.getElementById("dvr-progress-bar"); return !!(b && (b.classList.contains("dragging") || b.classList.contains("is-dragging"))) || !!(window.dvrState && dvrState.dragging); })()');
+            assert.strictEqual(dragging, false, 'the held hidden press drags nothing');
+            const rx = await p.evaluate('(() => { const r = document.getElementById("dvr-progress-bar").getBoundingClientRect(); return r.left + 0.8 * r.width; })()');
+            await p.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rx, y: at.y, button: 'left', buttons: 0, clickCount: 1 });
+            const after = await p.evaluate('new Promise((ok) => setTimeout(() => ok({ seeks: window.__seeks(), fill: document.getElementById("dvr-progress-fill") && document.getElementById("dvr-progress-fill").style.width }), 400))', 5000);
+            assert.strictEqual(after.seeks, before, 'a press on the hidden bar seeks nothing, through its drag and release (it only shows the controls)');
+            assert.strictEqual(after.fill, fillBefore, 'and the bar shows no new place');
+            // the rejected press woke the controls; the next press on the bar (the stale-bar click just below, through
+            // down(), which waits for them to show) is a fresh visible seek and must land where it was aimed
+            const woke = await p.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const o = document.getElementById("video-overlay"); const v = o ? parseFloat(getComputedStyle(o).opacity) : 1; if (v > 0.98 || Date.now() - t0 > 8000) return ok(v); setTimeout(w, 50); })(); })', 10000);
+            assert.ok(woke > 0.98, 'the rejected press showed the controls (opacity ' + woke + ')');
         }
 
         // A measurement from when the playlist had 20 s: the bar shows less than there is. A click at 15% is aimed at
