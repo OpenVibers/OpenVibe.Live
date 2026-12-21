@@ -202,20 +202,20 @@ function hits(text, needles) {
         for (const [who, headers] of Object.entries({ anonymous: {}, admin: people.admin })) {
             for (const r of srv.routes.filter((x) => x.methods.some((m) => ['post', 'put', 'patch', 'delete'].includes(m))).slice(0, 400)) {
                 const method = r.methods.find((m) => ['post', 'put', 'patch', 'delete'].includes(m)).toUpperCase();
-                for (const p of crawl.expand(r.path, values).slice(0, 1)) writeJobs.push({ who, headers, method, p });
+                for (const p of crawl.expand(r.path, values).slice(0, 1)) writeJobs.push({ who, headers, method, p, route: r.path });
             }
         }
         writeMatrix = writeJobs.length;
         await Promise.all(Array.from({ length: 12 }, async () => {
             while (writeJobs.length) {
-                const { who, headers, method, p } = writeJobs.shift();
+                const { who, headers, method, p, route } = writeJobs.shift();
                 writeAsked++;
                 let res;
                 try {
                     res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
                 } catch (e) { res = { status: 0, text: '', headers: {} }; writeMissed.push((who ? 'admin' : 'anonymous') + ' ' + method + ' ' + p); }
                 if (res.status) writeAnswered++;
-                else writeHung.push(method + ' ' + p);
+                else writeHung.push({ method, path: p, route });
                 for (const l of crawl.leaks(res, allNeedles)) writes.push(`${who}: ${method} ${p} → ${res.status} carries ${l.label} in its ${l.where}`);
             }
         }));
@@ -235,7 +235,12 @@ function hits(text, needles) {
         // service, an OAuth call), so they never answer here - and a route that never answers has
         // no body to read, so there is nothing of it to leak either.
         assert.strictEqual(writeAnswered + writeHung.length, writeAsked, `every write request was asked and every answer was read (${writeAnswered} answered, ${writeHung.length} without an answer, of ${writeAsked})`);
-        if (writeHung.length) process.stdout.write(`  ${writeHung.length} of ${writeAsked} writes got no answer (they wait for a host this drill cannot reach): ${[...new Set(writeHung)].join(", ")}\n`);
+        // A write that got no answer must be one of the routes that wait for a host this drill
+        // cannot reach, and those are named in the crawl module. A new or regressed route that
+        // hangs is a defect, and it fails here instead of passing as an answer.
+        const unexpected = writeHung.filter((w) => !crawl.isRemoteDependent(w.route));
+        assert.deepStrictEqual(unexpected.map((w) => w.method + ' ' + w.route), [], `no write hung on a route that does not wait for a host this drill cannot reach: ${unexpected.map((w) => w.method + ' ' + w.route).join(", ")}`);
+        if (writeHung.length) process.stdout.write(`  ${writeHung.length} of ${writeAsked} writes got no answer (they wait for a host this drill cannot reach): ${[...new Set(writeHung.map((w) => w.method + ' ' + w.route))].join(", ")}\n`);
         assert.deepStrictEqual(writeMissed, [], `every write request reached the app and its answer could be read: ${writeMissed.join(", ")}`);
         process.stdout.write(`  ${writeAsked} write requests: every write route and path, as anonymous and as the admin\n`);
         assert.deepStrictEqual(writes, []);

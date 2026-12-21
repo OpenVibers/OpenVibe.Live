@@ -8,7 +8,8 @@
  *   node --import ./test/helpers/pg-preload.mjs test/security-crawl-count.test.js
  */
 const assert = require('assert');
-const { crawlAll } = require('./security-crawl');
+const http = require('http');
+const { crawlAll, makeRequest, isRemoteDependent } = require('./security-crawl');
 
 (async () => {
     const dead = { request: async () => { throw new Error('the socket died before the answer'); } };
@@ -32,5 +33,24 @@ const { crawlAll } = require('./security-crawl');
     assert.equal(live.heldOpen, 1, 'the route that holds the connection open on purpose is coverage');
     assert.deepStrictEqual(live.hung, [], 'and it is not a hang');
 
-    console.log('security-crawl-count: 6 checks passed');
+    // A write that hangs must be one of the routes that wait for a host this drill cannot reach,
+    // and those are named: a new or regressed route that hangs is a defect, not a known case.
+    assert.equal(isRemoteDependent('/api/admin/moderators'), true, 'the route that waits for a host is named');
+    assert.equal(isRemoteDependent('/api/nope'), false, 'a route that answers is not named');
+
+    // A route that sends a body and then hangs must not be able to hide what it sent: the leak
+    // check reads what arrived, so the crawl keeps it.
+    const half = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.write('WHAT IT SENT');
+    });
+    await new Promise((resolve) => half.listen(0, '127.0.0.1', resolve));
+    const ask = makeRequest('http://127.0.0.1:' + half.address().port, new http.Agent());
+    const stopped = await ask('GET', '/hang', { timeoutMs: 500 });
+    assert.equal(stopped.timedOut, true, 'the route never ended its answer');
+    assert.ok(String(stopped.text).includes('WHAT IT SENT'), 'the body that arrived is kept, so the leak check sees it');
+    if (half.closeAllConnections) half.closeAllConnections();
+    await new Promise((resolve) => half.close(resolve));
+
+    console.log('security-crawl-count: 9 checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });
