@@ -71,19 +71,16 @@ router.get('/integration', requireAuth, async (req, res) => {
         // never a token. Counts come from the 5-minute page-load cache.
         let accounts = [];
         try {
+            // Only reusable sources: a token saved on a slot. Legacy account-level
+            // rows (null slot) cannot be a reuse source and must not hide a slotted
+            // row behind them. Counts come only from the cache — never fetch here.
             const byToken = new Map();
             for (const r of await db.listRobotStreamerIntegrationsByUserId(req.user.id)) {
-                if (!byToken.has(r.token)) byToken.set(r.token, r);
+                if (r.managed_stream_id && !byToken.has(r.token)) byToken.set(r.token, r);
             }
             for (const r of byToken.values()) {
-                let robotCount = null;
-                if (r.robot_id) {
-                    try {
-                        const pd = await robotStreamerService.cachedRobotPageLoad(r.token, r.robot_id);
-                        robotCount = robotStreamerService.extractAvailableRobots(pd).length;
-                    } catch { /* count stays unknown */ }
-                }
-                accounts.push({ owner_name: r.owner_name || '', managed_stream_id: r.managed_stream_id || null, robot_count: robotCount, has_token: true });
+                const cached = r.robot_id ? robotStreamerService.cachedRobotsIfFresh(r.token, r.robot_id) : null;
+                accounts.push({ owner_name: r.owner_name || '', managed_stream_id: r.managed_stream_id, robot_count: cached ? cached.length : null, has_token: true });
             }
         } catch { /* the account list is a convenience; the slot config above still answers */ }
 
@@ -197,15 +194,33 @@ router.post('/integration/reuse', requireAuth, async (req, res) => {
         if (!source?.token) {
             return res.status(404).json({ error: 'No RobotStreamer account saved on that slot' });
         }
+        const targetRow = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        // The reused token replaces the slot's binding: deactivate it and clear
+        // the old robot/endpoints/validation until the replacement validates,
+        // so an enabled slot never streams under the old account's robot.
+        const wasEnabled = !!targetRow?.enabled;
         await db.upsertRobotStreamerIntegration(req.user.id, {
             token: source.token,
             owner_id: source.owner_id || undefined,
             owner_name: source.owner_name || undefined,
+            enabled: 0,
+            robot_id: '',
+            chat_url: '',
+            control_url: '',
+            rtc_sfu_url: '',
+            stream_name: '',
+            last_validated_at: null,
         }, slotId);
+        if (wasEnabled) {
+            for (const stream of await liveStreamsForConfig(req.user.id, slotId)) {
+                robotStreamerService.stopForStream(stream.id);
+            }
+        }
         const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         res.json({ success: true, integration: robotStreamerService.sanitizeIntegration(row) });
     } catch (err) {
-        res.status(500).json({ error: err.message || 'Failed to reuse RobotStreamer account' });
+        console.warn('[RS] Reuse failed:', err.message);
+        res.status(500).json({ error: 'Failed to reuse RobotStreamer account' });
     }
 });
 

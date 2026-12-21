@@ -372,6 +372,13 @@ class RobotStreamerService {
         return p;
     }
 
+    // The cached robot list for token+robot WITHOUT fetching: null when absent
+    // or stale. For counts on paths that must not block on the network.
+    cachedRobotsIfFresh(token, robotId, now = Date.now()) {
+        const hit = this._robotsCache?.get(this.robotsCacheKey(token, robotId));
+        return hit && now - hit.at < 5 * 60_000 ? hit.robots : null;
+    }
+
     async robotPageLoad(token, robotId) {
         const body = JSON.stringify({
             token,

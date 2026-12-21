@@ -29,7 +29,8 @@ auth.requireAuth = async (req, res, next) => ((await signIn(req)) ? next() : res
 auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
 
 const robotStreamerService = require('../server/integrations/robotstreamer-service');
-robotStreamerService.robotPageLoad = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 1 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
+const pageLoadTokens = [];
+robotStreamerService.robotPageLoad = async (token) => { pageLoadTokens.push(token); return { robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 1 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] }; };
 
 const results = [];
 const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'âœ“' : 'âœ—'} ${name}`); };
@@ -50,6 +51,12 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
     const slotOther = await slot('reuse-other', 52, chan52.id);
     await db.upsertRobotStreamerIntegration(51, { token: 'tok-shared', robot_id: 'r1', owner_id: '7', owner_name: 'owner' }, slotA);
     await db.upsertRobotStreamerIntegration(52, { token: 'tok-theirs', robot_id: 'r9', owner_id: '9', owner_name: 'theirs' }, slotOther);
+    const slotG = await slot('reuse-enabled', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-old', robot_id: 'old-r', owner_id: '3', owner_name: 'old', enabled: 1, chat_url: 'wss://old.example/chat', control_url: 'wss://old.example/echo', stream_name: 'Old name' }, slotG);
+    const slotH = await slot('reuse-h', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-h', robot_id: 'rX', owner_id: '8', owner_name: 'hortense' }, slotH);
+    // A legacy account-level row (null slot) carrying the shared token must not hide the slotted source.
+    await raw.prepare(`INSERT INTO robotstreamer_integrations (user_id, token, robot_id, owner_name) VALUES (51, 'tok-shared', 'r1', 'legacy-name') ON CONFLICT DO NOTHING`).run();
 
     const app = express();
     app.use(express.json());
@@ -70,11 +77,16 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
         req.end(data);
     });
 
-    // GET lists the saved account once, labelled, with its robot count and no token.
-    const g1 = await call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotB}`);
+    // GET on the source slot lists reusable accounts only: the slotted row wins
+    // over the legacy null-slot row for the same token, the legacy-only token is
+    // absent, counts come from cache without fetching other accounts, no token.
+    const g1 = await call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotA}`);
     const accounts = g1.body?.accounts || [];
-    check('GET lists the used account', accounts.length === 1 && accounts[0].owner_name === 'owner' && accounts[0].robot_count === 2);
-    check('GET never serves the token', !g1.text.includes('tok-shared'));
+    const byName = Object.fromEntries(accounts.map((a) => [a.owner_name, a]));
+    check('GET lists reusable accounts only (slotted wins over legacy)', !!byName.owner?.managed_stream_id && !!byName.hortense?.managed_stream_id && !byName['legacy-name'] && accounts.every((a) => a.managed_stream_id));
+    check('selected slot count comes from its own fetch', byName.owner?.robot_count === 2);
+    check('unrelated account count stays off the critical path', byName.hortense?.robot_count === null && !pageLoadTokens.includes('tok-h'));
+    check('GET never serves the token', !g1.text.includes('tok-shared') && !g1.text.includes('tok-h'));
 
     // Reuse copies the token to the target slot server-side.
     const reuse = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotB, from_managed_stream_id: slotA });
@@ -85,7 +97,19 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
 
     // Two slots on one token still list one account.
     const g2 = await call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotB}`);
-    check('accounts dedupe by token', (g2.body?.accounts || []).length === 1);
+    check('accounts dedupe by token', (g2.body?.accounts || []).filter((a) => a.owner_name === 'owner').length === 1);
+
+    // Reuse onto an ENABLED slot deactivates the old binding until it revalidates.
+    const reuseEnabled = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotG, from_managed_stream_id: slotA });
+    const rowG = await db.getRobotStreamerIntegrationBySlot(51, slotG);
+    check('reuse onto enabled slot deactivates and clears stale binding', reuseEnabled.status === 200 && rowG?.token === 'tok-shared' && rowG.enabled === 0 && rowG.robot_id === '' && rowG.chat_url === '' && rowG.stream_name === '');
+
+    // Database failures surface as a generic error, never diagnostics.
+    const realUpsert = db.upsertRobotStreamerIntegration;
+    db.upsertRobotStreamerIntegration = async () => { throw new Error('relation "robotstreamer_integrations" does not exist'); };
+    const boom = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotB, from_managed_stream_id: slotA });
+    db.upsertRobotStreamerIntegration = realUpsert;
+    check('reuse failure is generic (no DB diagnostics)', boom.status === 500 && !boom.text.includes('does not exist') && boom.body?.error === 'Failed to reuse RobotStreamer account');
 
     // Refusals: another person's slot, and a slot with nothing saved.
     const theirs = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotB, from_managed_stream_id: slotOther });
