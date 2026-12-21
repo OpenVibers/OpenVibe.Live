@@ -423,24 +423,43 @@ class RobotStreamerService {
         const resolvedName = login.user_name || name;
 
         let streamKey = '';
+        let robotListAvailable = false;
         const robots = [];
         try {
             const settings = await this._rsApiPost('/v1/get_user_settings', { user_name: resolvedName, token });
             streamKey = String(settings?.stream_key || '');
-            for (const raw of (settings?.robots || [])) {
+            robotListAvailable = Array.isArray(settings?.robots);
+            for (const raw of robotListAvailable ? settings.robots.slice(0, 100) : []) {
                 const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
-                if (!robot || robot.robot_id === undefined || robot.robot_id === null) continue;
-                robots.push({
-                    robot_id: String(robot.robot_id),
-                    robot_name: robot.robot_name || `Robot ${robot.robot_id}`,
-                    video_type: robot.video_type || '',
-                    status: 'offline',
-                    viewers: 0,
-                });
+                const robotId = String(robot?.robot_id ?? '').trim();
+                if (!/^\d+$/.test(robotId)) continue;
+                robots.push({ robot_id: robotId, robot_name: robot.robot_name || `Robot ${robotId}`,
+                    video_type: robot.video_type || '', status: 'unknown', viewers: null });
             }
         } catch (err) {
-            // Non-fatal: the token is still valid even if the settings lookup hiccups.
+            // The token is still valid if the account's settings could not be read.
             console.warn('[RobotStreamer] get_user_settings failed:', err.message);
+        }
+
+        // The account settings list contains configuration, while the robot page's directory has live state.
+        // One lookup covers the whole list. Only the signed-in account's known robot IDs leave this method.
+        if (robots.length) {
+            try {
+                const page = await this.robotPageLoad(token, robots[0].robot_id);
+                const byId = new Map(robots.map(robot => [robot.robot_id, robot]));
+                for (const owner of Array.isArray(page?.robots) ? page.robots.slice(0, 1000) : []) {
+                    for (const listed of Array.isArray(owner?.robots) ? owner.robots.slice(0, 100) : []) {
+                        const robot = byId.get(String(listed?.robot_id ?? ''));
+                        if (!robot) continue;
+                        const status = String(listed.status || '').toLowerCase();
+                        if (status !== 'online' && status !== 'offline') continue;
+                        robot.status = status;
+                        if (Number.isSafeInteger(listed.viewers) && listed.viewers >= 0) robot.viewers = listed.viewers;
+                    }
+                }
+            } catch (err) {
+                console.warn('[RobotStreamer] robot availability lookup failed:', err.message);
+            }
         }
 
         return {
@@ -448,6 +467,7 @@ class RobotStreamerService {
             user_name: resolvedName,
             user_id: login.user_id != null ? String(login.user_id) : '',
             stream_key: streamKey,
+            robot_list_available: robotListAvailable,
             robots,
         };
     }

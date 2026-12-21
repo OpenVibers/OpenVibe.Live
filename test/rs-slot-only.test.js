@@ -122,6 +122,54 @@ let server;
     assert.strictEqual((await accountRow(1)).robot_id, '777', 'and leaves the account-level row alone');
     r = await call('PUT', '/api/robotstreamer/integration', 1, { enabled: true, robot_input: '1', managed_stream_id: b1 });
     assert.strictEqual(r.status, 403, 'another user\'s slot is refused');
+    // Exercise the actual login service and mounted route. Only RobotStreamer's replies are stubbed.
+    const loginPath = '/api/robotstreamer/integration/login';
+    const loginBody = { user_name: 'robot-owner', password: 'fixture-password', managed_stream_id: a2 };
+    let settings = [JSON.stringify({ robot_id: 31 }), { robot_id: 32 }, { robot_id: 33 }];
+    let pageReads = 0;
+    let directoryUnavailable = false;
+    rs._rsApiPost = async (path) => {
+        if (path === '/v1/login') return { status: 'ok', token: 'fixture-token', user_name: 'robot-owner' };
+        if (path === '/v1/get_user_settings') {
+            if (settings === null) throw new Error('settings unavailable');
+            return { robots: settings, stream_key: 'fixture-stream-key' };
+        }
+        throw new Error('Unexpected RobotStreamer route');
+    };
+    rs.robotPageLoad = async () => {
+        pageReads++;
+        if (directoryUnavailable) throw new Error('directory unavailable');
+        return { robots: [{ robots: [
+            { robot_id: 31, status: 'offline', viewers: 0 },
+            { robot_id: 32, status: 'online', viewers: 8 },
+            { robot_id: 99, status: 'online', viewers: 10 },
+        ] }] };
+    };
+    assert.strictEqual((await call('POST', loginPath, 0, loginBody)).status, 401);
+    assert.strictEqual((await call('POST', loginPath, 2, loginBody)).status, 403);
+    assert.strictEqual((await call('POST', loginPath, 1, { ...loginBody, password: '' })).status, 400);
+    r = await call('POST', loginPath, 1, loginBody);
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual(r.json.available_robots.map(({ robot_id, status, viewers }) => [robot_id, status, viewers]),
+        [['31', 'offline', 0], ['32', 'online', 8], ['33', 'unknown', null]]);
+    assert.strictEqual(pageReads, 1, 'one directory lookup for the entire account');
+    assert.strictEqual(r.json.integration.robot_id, '777', 'login retains the slot target missing from this list');
+    assert.ok(!/fixture-(token|password|stream-key)/.test(JSON.stringify(r.json)));
+    settings = [{ robot_id: 32 }];
+    directoryUnavailable = true;
+    r = await call('POST', loginPath, 1, loginBody);
+    assert.strictEqual(r.json.available_robots[0].status, 'unknown');
+    assert.strictEqual(r.json.integration.robot_id, '777', 'a partial list of one cannot reassign an existing slot');
+    assert.strictEqual((await db.getRobotStreamerIntegrationBySlot(1, a2)).robot_id, '777');
+    r = await call('PUT', '/api/robotstreamer/integration', 1, { managed_stream_id: a2, mirror_chat: false });
+    assert.strictEqual(r.json.integration.robot_id, '777', 'saving preferences retains the unlisted robot');
+    assert.strictEqual(r.json.integration.mirror_chat, false);
+    settings = [];
+    r = await call('POST', loginPath, 1, loginBody);
+    assert.deepStrictEqual([r.json.robot_list_available, r.json.available_robots], [true, []]);
+    settings = null;
+    r = await call('POST', loginPath, 1, loginBody);
+    assert.deepStrictEqual([r.json.robot_list_available, r.json.available_robots], [false, []]);
     server.close();
 
     quiet('rs-slot-only: ok');

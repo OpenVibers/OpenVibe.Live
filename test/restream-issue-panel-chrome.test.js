@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const h = require('openvibe-shared/browser-harness');
+const shared = path.dirname(require.resolve('openvibe-shared/package.json'));
+const { BUILTIN_THEMES } = require(path.join(shared, 'builtin-themes.js'));
 const { captureTimer, gotoReady } = require('./helpers/chrome-ready');
 const issues = require('../server/streaming/restream-issues');
 
@@ -34,7 +36,7 @@ const connection = issues.forStatus(issues.issue('ingest_unreachable', 'custom')
 const robots = [
     { robot_id: 31, robot_name: 'Workshop', status: 'offline' },
     { robot_id: 32, robot_name: 'Garden', status: 'online' },
-    { robot_id: 33, robot_name: 'Desk', status: 'online' },
+    { robot_id: 33, robot_name: 'Desk', status: 'unknown' },
 ];
 const testHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/broadcast.css"></head><body>
@@ -48,6 +50,8 @@ let currentSlot = 2;
 const calls = [], notices = [], actions = [];
 const robots = ${JSON.stringify(robots)};
 let rejectRobotSave = true;
+let rejectRobotLogin = true;
+let savedRobot = null;
 let polls = 0;
 const retryAt = Date.now() + 45000;
 document.addEventListener('ov-restream-issue-action', (e) => actions.push(e.detail));
@@ -70,11 +74,14 @@ async function api(url, opts) {
             { destId: 24, status: 'failed', issue: relinkIssue }
         ] } };
     }
-    if (url === '/robotstreamer/integration/login') return { user_name: 'my-robots', available_robots: robots,
-        integration: { has_token: true, robot_id: null, available_robots: robots } };
+    if (url === '/robotstreamer/integration/login') {
+        if (rejectRobotLogin) { rejectRobotLogin = false; throw new Error('RobotStreamer sign-in failed'); }
+        return { user_name: 'my-robots', available_robots: robots,
+            integration: { has_token: true, robot_id: savedRobot, available_robots: robots } };
+    }
     if (url === '/robotstreamer/integration' && opts?.method === 'PUT') {
         if (rejectRobotSave) { rejectRobotSave = false; throw new Error('RobotStreamer is temporarily busy'); }
-        return { integration: { has_token: true, robot_id: opts.body.robot_input, enabled: 1, available_robots: robots } };
+        return { integration: { has_token: true, robot_id: opts.body.robot_input || savedRobot, enabled: 1, available_robots: robots } };
     }
     if (url === '/restream/destinations/22' && opts?.method === 'PUT') return { destination: { ...dest, ...opts.body } };
     if (url === '/restream/destinations/23/start' && opts?.method === 'POST') return { ok: true };
@@ -94,8 +101,13 @@ const server = http.createServer((req, res) => {
         res.writeHead(200, { 'content-type': req.url.endsWith('css') ? 'text/css' : 'application/javascript' });
         return res.end(read(paths[req.url]));
     }
-    if (req.url !== '/') { res.writeHead(404); return res.end(); }
-    res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' }); res.end(testHtml);
+    const url = new URL(req.url, 'http://localhost');
+    const theme = BUILTIN_THEMES.find(item => item.id === url.searchParams.get('ov-try'));
+    if (url.pathname !== '/' || !theme) { res.writeHead(404); return res.end(); }
+    const vars = Object.entries(theme.variables).map(([key, value]) => `${key}:${value}`).join(';');
+    const html = testHtml.replace('<html>', `<html data-theme="${theme.id}" data-theme-mode="${theme.mode}">`)
+        .replace('</head>', `<style>:root{${vars}}</style></head>`);
+    res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' }).end(html);
 });
 const sink = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
 sink.on('connect', (_req, socket) => socket.destroy());
@@ -104,11 +116,11 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
     await Promise.all([listen(server), listen(sink)]);
     const browser = await h.launch({ args: ['--proxy-server=http://127.0.0.1:' + sink.address().port] });
     try {
-        for (const width of [390, 1280]) {
+        for (const [width, theme] of [[390, 'paper'], [390, 'vibe'], [1280, 'paper'], [1280, 'vibe']]) {
             const ctx = await browser.newContext();
             const p = await h.openPage(browser, ctx, { width, height: width === 390 ? 580 : 900 });
             await captureTimer(p, { kind: 'interval', name: 'pollRestreamStatus', period: 5000 });
-            await gotoReady(p, 'http://127.0.0.1:' + server.address().port + '/');
+            await gotoReady(p, 'http://127.0.0.1:' + server.address().port + '/?ov-try=' + theme);
             const edit = '#bc-restream-control [data-dest="22"] [data-ovri="edit"]';
             const retry = '#bc-restream-control [data-dest="23"] [data-ovri="retry"]';
             const relink = '#bc-restream-control [data-dest="24"] [data-ovri="relink"]';
@@ -173,20 +185,51 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await p.evaluate("document.querySelector('[data-restream-platform=robotstreamer]').click()");
             assert.ok(await p.evaluate("!document.querySelector('#ws-rs-robotstreamer-fields').textContent.includes('Validate')"));
             assert.ok(await p.evaluate("document.getElementById('ws-rs-rs-token').closest('details').open === false"));
-            await p.evaluate(`document.getElementById('ws-rs-rs-username').value = 'my-robots';
+            const selected = "document.querySelector('[name=ws-rs-rs-robot]:checked')?.value";
+            const submitLogin = () => p.evaluate(`(() => {
+                document.getElementById('ws-rs-rs-sign-in').open = true;
+                document.getElementById('ws-rs-rs-username').value = 'my-robots';
                 document.getElementById('ws-rs-rs-password').value = 'test-password';
-                document.getElementById('ws-rs-rs-login').click();`);
-            await h.eventually(async () => assert.equal(await p.evaluate("document.querySelectorAll('[name=ws-rs-rs-robot]').length"), 3));
-            assert.equal(await p.evaluate("document.querySelector('[name=ws-rs-rs-robot]:checked').value"), '32', 'first online robot is selected');
+                const login = document.getElementById('ws-rs-rs-login');
+                login.focus(); login.click();
+            })()`);
+            const active = () => p.evaluate('document.activeElement.id');
+            const escape = () => p.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            const openRobot = () => p.evaluate(`_wsShowRestreamForm(); document.querySelector('[data-restream-platform=robotstreamer]').click()`);
+            const status = () => p.evaluate("document.getElementById('ws-rs-rs-status').textContent");
+
+            await submitLogin();
+            await h.eventually(async () => assert.equal(await status(), 'RobotStreamer sign-in failed'));
+            assert.equal(await active(), 'ws-rs-rs-login', 'failed sign-in returns focus to its retry button');
+            await escape();
+            assert.equal(await p.evaluate("!!document.getElementById('ws-rs-save')"), false, 'Escape still dismisses after login failure');
+            await openRobot();
+            await submitLogin();
+            await h.eventually(async () => assert.equal(await p.evaluate(selected), '32', 'first online robot is selected'));
+            assert.deepEqual(await p.evaluate("Array.from(document.querySelectorAll('.bc-restream-robot-card small'), node => node.textContent)"),
+                ['Offline', 'Online', 'Status unknown']);
             assert.equal(await p.evaluate("document.getElementById('ws-rs-rs-password').value"), '');
-            await p.evaluate(`document.querySelector('[name=ws-rs-rs-robot][value="33"]').click(); window.noticesAtSave = notices.length;
-                document.getElementById('ws-rs-save').click();`);
-            await h.eventually(async () => assert.equal(await p.evaluate("document.getElementById('ws-rs-rs-status').textContent"), 'RobotStreamer is temporarily busy'));
+            await escape();
+
+            await p.evaluate("savedRobot = '99'");
+            await openRobot();
+            await submitLogin();
+            await h.eventually(async () => assert.equal(await p.evaluate(selected), '99', 'partial list keeps the saved robot selected'));
+            await p.evaluate(`window.noticesAtSave = notices.length;
+                const save = document.getElementById('ws-rs-save'); save.focus(); save.click();`);
+            await h.eventually(async () => assert.equal(await status(), 'RobotStreamer is temporarily busy'));
+            assert.equal(await active(), 'ws-rs-save', 'failed Save returns focus to its retry button');
             assert.equal(await p.evaluate('notices.length - noticesAtSave'), 0, 'the inline save error has no duplicate toast');
-            await p.evaluate("document.getElementById('ws-rs-save').click()");
+            await escape();
+            assert.equal(await p.evaluate("!!document.getElementById('ws-rs-save')"), false, 'Escape still dismisses after Save failure');
+            await openRobot();
+            await submitLogin();
+            await h.eventually(async () => assert.equal(await p.evaluate(selected), '99'));
+            await p.evaluate(`document.querySelector('[name=ws-rs-rs-robot][value="33"]').click();
+                document.getElementById('ws-rs-save').click();`);
             await h.eventually(async () => assert.ok(await p.evaluate("!document.getElementById('ws-rs-save')")));
             const robotSaves = await p.evaluate("calls.filter(x => x.url === '/robotstreamer/integration')");
-            assert.deepEqual(robotSaves.map(x => [x.body.managed_stream_id, x.body.robot_input, x.body.token || '']), [[1, '33', ''], [1, '33', '']]);
+            assert.deepEqual(robotSaves.map(x => [x.body.managed_stream_id, x.body.robot_input, x.body.token || '']), [[1, undefined, ''], [1, '33', '']]);
             assert.equal(await p.evaluate("calls.some(x => x.url.includes('/validate'))"), false);
             assert.deepEqual(p.state.errors.filter((e) => e.source === 'exception'), []);
             await p.close();

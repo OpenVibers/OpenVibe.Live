@@ -120,7 +120,7 @@ router.post('/integration/login', requireAuth, async (req, res) => {
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
         // Persist the fetched token (write-only) so the user never has to paste it.
-        await db.upsertRobotStreamerIntegration(req.user.id, {
+        const saved = await db.upsertRobotStreamerIntegration(req.user.id, {
             token: login.token,
             owner_id: login.user_id || undefined,
             owner_name: login.user_name || undefined,
@@ -129,7 +129,7 @@ router.post('/integration/login', requireAuth, async (req, res) => {
         // If the account has exactly one robot, fully configure + validate it now so
         // the user only has to hit Save (or nothing, if they enable it).
         let integration = null;
-        if (login.robots.length === 1) {
+        if (!saved?.robot_id && login.robots.length === 1) {
             try {
                 const result = await robotStreamerService.upsertIntegration(
                     req.user.id, { robot_input: login.robots[0].robot_id }, slotId);
@@ -139,14 +139,14 @@ router.post('/integration/login', requireAuth, async (req, res) => {
             }
         }
         if (!integration) {
-            const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-            integration = robotStreamerService.sanitizeIntegration(row, { available_robots: login.robots });
+            integration = robotStreamerService.sanitizeIntegration(saved, { available_robots: login.robots });
         }
 
         res.json({
             success: true,
             user_name: login.user_name,
             robot_count: login.robots.length,
+            robot_list_available: login.robot_list_available,
             available_robots: login.robots,
             integration,
         });

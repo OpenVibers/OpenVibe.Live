@@ -4516,12 +4516,14 @@ function _wsApplySlotRsToLiveStreams(managedStreamId, integration) {
     if (typeof updateRsRestreamSlotUI === 'function') updateRsRestreamSlotUI();
 }
 
-function _wsPopulateSlotRsRobotCards(robots = [], selectedRobotId = '') {
+function _wsPopulateSlotRsRobotCards(robots = [], integration = null) {
     const list = document.getElementById('ws-rs-rs-robot-list');
     const candidates = Array.isArray(robots) ? robots.filter(robot => robot?.robot_id) : [];
-    const isOnline = (robot) => String(robot.status).toLowerCase() === 'online';
-    const selected = candidates.find(robot => String(robot.robot_id) === String(selectedRobotId))
-        || candidates.find(isOnline) || candidates[0];
+    const status = (robot) => String(robot.status).toLowerCase();
+    const savedId = integration?.robot_id;
+    const saved = savedId && candidates.find(robot => String(robot.robot_id) === String(savedId));
+    if (savedId && !saved) candidates.unshift({ robot_id: savedId, robot_name: integration.stream_name });
+    const selected = saved || (savedId ? candidates[0] : candidates.find(robot => status(robot) === 'online') || candidates[0]);
     list.replaceChildren();
     list.closest('fieldset').hidden = !selected;
     const visible = candidates.slice(0, 100);
@@ -4537,8 +4539,9 @@ function _wsPopulateSlotRsRobotCards(robots = [], selectedRobotId = '') {
         const name = document.createElement('span');
         name.textContent = robot.robot_name || `Robot ${robot.robot_id}`;
         const state = document.createElement('small');
-        state.textContent = isOnline(robot) ? 'Online' : 'Offline';
-        state.className = isOnline(robot) ? 'bc-restream-robot-online' : 'muted';
+        const availability = status(robot);
+        state.textContent = availability === 'online' ? 'Online' : availability === 'offline' ? 'Offline' : 'Status unknown';
+        state.className = availability === 'online' ? 'bc-restream-robot-online' : 'muted';
         card.append(input, name, state);
         list.append(card);
     }
@@ -4548,7 +4551,6 @@ function _wsPopulateSlotRsRobotCards(robots = [], selectedRobotId = '') {
         hint.textContent = 'Use Advanced to enter the ID of a robot outside this list.';
         list.append(hint);
     }
-    return Boolean(selected);
 }
 
 function _wsSetSlotRsStatus(message, tone = 'info') {
@@ -4593,18 +4595,17 @@ async function _wsRsLogin(button, slot) {
         if (_wsState.selectedId !== slot) return;
         const integration = data.integration || {};
         const robots = data.available_robots || integration.available_robots || [];
-        _wsSlotRsIntegration = {
-            ...integration,
-            robot_id: robots.some(robot => String(robot.robot_id) === String(integration.robot_id)) ? integration.robot_id : '',
-            available_robots: robots,
-        };
+        _wsSlotRsIntegration = { ...integration, available_robots: robots };
         if (!isCurrent()) return;
         const token = document.getElementById('ws-rs-rs-token');
         token.value = '';
         token.placeholder = 'Token saved for this slot';
         document.getElementById('ws-rs-rs-robot-input').value = '';
-        user.closest('details').open = false;
-        if (_wsPopulateSlotRsRobotCards(robots)) {
+        _wsPopulateSlotRsRobotCards(robots, integration);
+        if (data.robot_list_available === false) {
+            _wsSetSlotRsStatus('Signed in. RobotStreamer could not load the robot list. Try signing in again.', 'error');
+        } else if (robots.length) {
+            user.closest('details').open = false;
             _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
         } else {
             _wsSetSlotRsStatus('No robots found. Create one on RobotStreamer, then sign in again.', 'error');
@@ -4836,6 +4837,12 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     const platformField = field('ws-rs-platform');
     const login = field('ws-rs-rs-login');
     const save = field('ws-rs-save');
+    const cancel = field('ws-rs-cancel');
+    const holdFocus = (button) => {
+        const moved = document.activeElement === button;
+        if (moved) cancel.focus({ preventScroll: true });
+        return () => moved && document.activeElement === cancel;
+    };
     let saving = false;
     const syncSave = () => {
         let ready;
@@ -4869,14 +4876,16 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     }));
     login.addEventListener('click', async () => {
         if (saving || _wsState.selectedId !== slot) return;
+        const restoreFocus = holdFocus(login);
         const pending = _wsRsLogin(login, slot);
         syncSave();
         await pending;
         if (overlay.isConnected) {
-            if (field('ws-rs-rs-sign-in').open === false) {
-                overlay.querySelector('[name="ws-rs-rs-robot"]:checked')?.focus();
-            }
             syncSave();
+            if (restoreFocus()) {
+                const target = field('ws-rs-rs-sign-in').open ? login : overlay.querySelector('[name="ws-rs-rs-robot"]:checked');
+                target?.focus({ preventScroll: true });
+            }
         }
     });
     overlay.addEventListener('input', syncSave);
@@ -4884,7 +4893,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         if (event.target.name === 'ws-rs-rs-robot') field('ws-rs-rs-robot-input').value = '';
         syncSave();
     });
-    field('ws-rs-cancel').onclick = close;
+    cancel.onclick = close;
     overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
     overlay.addEventListener('keydown', event => {
         if (event.key === 'Escape') {
@@ -4917,9 +4926,11 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         const platform = platformField.value;
         // RobotStreamer is a per-slot integration.
         if (_wsRestreamPlatforms[platform]?.isRobotStreamer) {
-            const data = await api('/robotstreamer/integration', {
-                method: 'PUT', body: _wsGetSlotRsFormData(slot),
-            });
+            const body = _wsGetSlotRsFormData(slot);
+            if (!body.token && body.robot_input === String(_wsSlotRsIntegration?.robot_id || '')) {
+                delete body.robot_input;
+            }
+            const data = await api('/robotstreamer/integration', { method: 'PUT', body });
             if (_wsState.selectedId === slot) {
                 _wsSlotRsIntegration = data.integration || null;
                 _wsApplySlotRsToLiveStreams(slot, _wsSlotRsIntegration);
@@ -4978,6 +4989,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     };
     save.onclick = async () => {
         if (saving || _wsState.selectedId !== slot) return;
+        const restoreFocus = holdFocus(save);
         saving = true;
         syncSave();
         _wsSetSlotRsStatus('Saving…');
@@ -4987,7 +4999,10 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             if (overlay.isConnected) _wsSetSlotRsStatus(err?.message || 'Failed to save', 'error');
         } finally {
             saving = false;
-            if (overlay.isConnected) syncSave();
+            if (overlay.isConnected) {
+                syncSave();
+                if (restoreFocus() && !save.disabled) save.focus({ preventScroll: true });
+            }
         }
     };
     field(recovery ? 'ws-rs-name' : 'ws-rs-title').focus({ preventScroll: true });
@@ -5266,7 +5281,7 @@ function _wsRestreamPlatformChanged() {
         }
         if (enabledEl && rs) enabledEl.checked = !!rs.enabled;
         if (mirrorEl && rs) mirrorEl.checked = rs.mirror_chat !== false;
-        _wsPopulateSlotRsRobotCards(rs?.available_robots, rs?.robot_id);
+        _wsPopulateSlotRsRobotCards(rs?.available_robots, rs);
         if (rs?.robot_id) _wsSetSlotRsStatus(`Saved for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.`);
     } else {
         if (plat && urlInput && !urlInput.value) {
