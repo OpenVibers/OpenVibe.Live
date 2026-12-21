@@ -1,8 +1,13 @@
 /**
  * RobotStreamer target lists are cached per token+robot for 5 minutes
- * (plan-restream A2): a second read inside the window makes no outbound call
- * to robotstreamer.com, the entry refetches after the window, and different
- * tokens never share an entry. The served GET uses the cache.
+ * (plan-restream A2), hardened per review:
+ * - only valid successes cache (a provider error returned as HTTP 200 with no
+ *   robots array is not cached; a genuine empty list is);
+ * - login/validate/save/remove invalidate, concurrent cold reads coalesce to
+ *   one call, and a completion finishing after invalidation is discarded;
+ * - keys are token hashes (never raw tokens), entries store only the
+ *   extracted robot list, and the map is bounded.
+ * The served GET uses the cache.
  *
  *   node test/restream-rs-cache.test.js
  */
@@ -29,8 +34,8 @@ auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
 
 const robotStreamerService = require('../server/integrations/robotstreamer-service');
 let pageLoadCalls = 0;
-const fakePage = { robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] };
-robotStreamerService.robotPageLoad = async () => { pageLoadCalls++; return fakePage; };
+let pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
+robotStreamerService.robotPageLoad = async (...args) => { pageLoadCalls++; return pageLoadImpl(...args); };
 
 const results = [];
 const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? '✓' : '✗'} ${name}`); };
@@ -40,15 +45,65 @@ const TTL = 5 * 60_000;
 (async () => {
     // Unit: the cache seam itself.
     const t0 = Date.now();
-    const a = await robotStreamerService.cachedRobotPageLoad('tok-unit', 'r1', t0);
-    const b = await robotStreamerService.cachedRobotPageLoad('tok-unit', 'r1', t0 + TTL - 1);
-    check('second read inside 5 min is cached', pageLoadCalls === 1 && b === a);
-    await robotStreamerService.cachedRobotPageLoad('tok-unit', 'r1', t0 + TTL);
+    const a = await robotStreamerService.cachedRobots('tok-unit', 'r1', t0);
+    const b = await robotStreamerService.cachedRobots('tok-unit', 'r1', t0 + TTL - 1);
+    check('second read inside 5 min is cached', pageLoadCalls === 1 && b === a && a.length === 2);
+    await robotStreamerService.cachedRobots('tok-unit', 'r1', t0 + TTL);
     check('read after 5 min refetches', pageLoadCalls === 2);
-    await robotStreamerService.cachedRobotPageLoad('tok-other', 'r1', t0 + TTL);
+    await robotStreamerService.cachedRobots('tok-other', 'r1', t0 + TTL);
     check('a different token does not share the entry', pageLoadCalls === 3);
+    check('cache keys carry no raw token', [...robotStreamerService._robotsCache.keys()].every((k) => !k.includes('tok-unit') && !k.includes('tok-other')));
+
+    // Provider error as HTTP 200 (no robots array): not cached, recovery visible.
+    pageLoadImpl = async () => ({ error: 'upstream hiccup' });
+    let threw = false;
+    try { await robotStreamerService.cachedRobots('tok-err', 'r1'); } catch { threw = true; }
+    check('invalid provider response throws', threw);
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r9', robot_name: 'Nine', status: 'online', viewers: 1 }] }] });
+    const recovered = await robotStreamerService.cachedRobots('tok-err', 'r1');
+    check('recovery is visible immediately (error was not cached)', recovered.length === 1 && recovered[0].robot_id === 'r9');
+
+    // A genuine empty list caches normally.
+    pageLoadImpl = async () => ({ robots: [] });
+    const empty1 = await robotStreamerService.cachedRobots('tok-empty', 'r1');
+    const callsAfterEmpty = pageLoadCalls;
+    const empty2 = await robotStreamerService.cachedRobots('tok-empty', 'r1');
+    check('genuine empty list is cached', empty1.length === 0 && empty2 === empty1 && pageLoadCalls === callsAfterEmpty);
+
+    // Concurrent cold reads coalesce to one outbound call.
+    let release;
+    pageLoadImpl = () => new Promise((resolve) => { release = () => resolve({ robots: [{ robots: [{ robot_id: 'r5', robot_name: 'Five', status: 'online', viewers: 0 }] }] }); });
+    const callsBeforeCoalesce = pageLoadCalls;
+    const p1 = robotStreamerService.cachedRobots('tok-conc', 'r1');
+    const p2 = robotStreamerService.cachedRobots('tok-conc', 'r1');
+    release();
+    const [c1, c2] = await Promise.all([p1, p2]);
+    check('concurrent cold reads coalesce', pageLoadCalls === callsBeforeCoalesce + 1 && c1 === c2 && c1[0].robot_id === 'r5');
+
+    // A completion finishing after invalidation is discarded, not stored.
+    let release2;
+    pageLoadImpl = () => new Promise((resolve) => { release2 = () => resolve({ robots: [{ robots: [{ robot_id: 'old', robot_name: 'Stale', status: 'offline', viewers: 0 }] }] }); });
+    const staleRead = robotStreamerService.cachedRobots('tok-stale', 'r1');
+    robotStreamerService.invalidateRobotsCache('tok-stale');
+    release2();
+    await staleRead;
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'new', robot_name: 'Fresh', status: 'online', viewers: 2 }] }] });
+    const fresh = await robotStreamerService.cachedRobots('tok-stale', 'r1');
+    check('stale completion discarded after invalidation', fresh[0].robot_id === 'new');
+
+    // Explicit invalidation forces a refetch.
+    const callsBeforeInvalidate = pageLoadCalls;
+    robotStreamerService.invalidateRobotsCache('tok-unit');
+    await robotStreamerService.cachedRobots('tok-unit', 'r1');
+    check('invalidation forces refetch', pageLoadCalls === callsBeforeInvalidate + 1);
+
+    // The cache is bounded.
+    pageLoadImpl = async () => ({ robots: [] });
+    for (let i = 0; i < 510; i++) await robotStreamerService.cachedRobots(`tok-bound-${i}`, 'r1');
+    check('cache is bounded', robotStreamerService._robotsCache.size <= 500);
 
     // Served: two GETs for one slot make one outbound page load.
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
     await db.initDb();
     const raw = db.getDb();
     const runId = Date.now();
