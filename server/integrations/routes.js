@@ -54,15 +54,23 @@ router.get('/integration', requireAuth, async (req, res) => {
         const slotId = await resolveSlotId(req, res);
         if (slotId === false) return;
 
-        const row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
-        const robots = row?.token ? await robotStreamerService.getAccountRobots(row.token, {
-            user_name: row.owner_name || robotStreamerService.decodeToken(row.token)?.user_name,
-        }) : null;
+        let row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
+        let extras;
+        if (row?.token && req.query.settings_only !== '1') {
+            // Keep the previous combined response for older clients. Its optional provider
+            // work has one deadline, not up to two sequential 15 second waits.
+            const robots = await robotStreamerService.getAccountRobots(row.token, {
+                user_name: row.owner_name, robotId: row.robot_id, signal: AbortSignal.timeout(12000),
+            }).catch(() => null);
+            const current = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+            if (current?.token === row.token && current.robot_id === row.robot_id && current.owner_name === row.owner_name) {
+                extras = { available_robots: robots?.robots || [], robot_list_available: robots?.robot_list_available ?? false };
+            }
+            row = current;
+        }
 
-        res.json({
-            integration: robotStreamerService.sanitizeIntegration(row, {
-                available_robots: robots?.robots, robot_list_available: robots?.robot_list_available,
-            }),
+        res.set('Cache-Control', 'no-store').json({
+            integration: robotStreamerService.sanitizeIntegration(row, extras),
             exists: !!row,
         });
     } catch (err) {

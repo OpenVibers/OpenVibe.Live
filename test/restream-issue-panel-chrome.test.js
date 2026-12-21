@@ -23,7 +23,7 @@ const panel = section(read('js/broadcast.js'), 'const MARK_BUSY_16', '/* ── 
 const workspace = read('js/broadcast-workspace.js');
 const editor = section(workspace, 'const _wsRestreamPlatforms', '// ── Per-platform OAuth')
     + section(workspace, 'function _wsRenderRestreamConnect', '/** Open the OAuth popup')
-    + section(workspace, 'function _wsRestreamPlatformChanged()', 'function _wsCopyOverlayUrl()');
+    + section(workspace, 'function _wsShowSlotRsRosterStatus(', 'function _wsCopyOverlayUrl()');
 const original = { id: 22, managed_stream_id: 2, platform: 'custom', name: 'Go Live destination', enabled: 1,
     server_url: 'rtmps://ingest.example.test/live', stream_key: '****1234', has_key: true };
 const different = { ...original, id: 11, managed_stream_id: 1, name: 'Studio destination' };
@@ -52,6 +52,9 @@ const robots = ${JSON.stringify(robots)};
 let rejectRobotSave = true;
 let rejectRobotLogin = true;
 let savedRobot = null;
+let rosterFixture, waitingRoster;
+const persisted = { has_token: true, owner_id: '10', owner_name: 'persisted', robot_id: '90', stream_name: 'Saved robot',
+    enabled: true, mirror_chat: true, robot_list_available: null, available_robots: [] };
 let polls = 0;
 const retryAt = Date.now() + 45000;
 document.addEventListener('ov-restream-issue-action', (e) => actions.push(e.detail));
@@ -74,10 +77,17 @@ async function api(url, opts) {
             { destId: 24, status: 'failed', issue: relinkIssue }
         ] } };
     }
+    if (url === '/robotstreamer/integration?managed_stream_id=1&settings_only=1') return { exists: true, integration: { ...persisted } };
+    if (url === '/robotstreamer/integration?managed_stream_id=1') {
+        const reply = rosterFixture;
+        if (reply?.hold) await new Promise(resolve => { waitingRoster = resolve; });
+        if (!reply || reply.down) throw new Error('optional roster unavailable');
+        return { exists: true, integration: { ...persisted, robot_list_available: true, available_robots: reply.robots } };
+    }
     if (url === '/robotstreamer/integration/login') {
         if (rejectRobotLogin) { rejectRobotLogin = false; throw new Error('RobotStreamer sign-in failed'); }
-        return { user_name: 'my-robots', available_robots: robots,
-            integration: { has_token: true, robot_id: savedRobot, available_robots: robots } };
+        return { user_name: 'my-robots', available_robots: robots, robot_list_available: true,
+            integration: { has_token: true, robot_id: savedRobot, available_robots: robots, robot_list_available: true } };
     }
     if (url === '/robotstreamer/integration' && opts?.method === 'PUT') {
         if (rejectRobotSave) { rejectRobotSave = false; throw new Error('RobotStreamer is temporarily busy'); }
@@ -251,6 +261,36 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             const robotSaves = await p.evaluate("calls.filter(x => x.url === '/robotstreamer/integration')");
             assert.deepEqual(robotSaves.map(x => [x.body.managed_stream_id, x.body.robot_input, x.body.token || '']), [[1, undefined, ''], [1, '33', 'pasted-fixture']]);
             assert.equal(await p.evaluate("calls.some(x => x.url.includes('/validate'))"), false);
+            // Return the saved card immediately, then enrich the same sheet without
+            // losing the saved selection, keyboard focus, or in-progress preferences.
+            await p.evaluate("rosterFixture = { hold: true, robots: robots.slice(0, 2) }; void _wsLoadRestreamDests(1)");
+            await h.eventually(async () => assert.ok(await p.evaluate("document.querySelector('[data-restreamid=rs]')?.textContent.includes('Saved robot')")));
+            assert.ok(await p.evaluate("calls.some(x => x.url.endsWith('&settings_only=1'))"), 'Studio requests settings without waiting for the roster');
+            await p.evaluate(q(robotEdit) + '.click()');
+            await h.eventually(async () => assert.ok(await p.evaluate("typeof waitingRoster === 'function'")));
+            assert.equal(await p.evaluate(selected), '90', 'saved target is editable before the optional read replies');
+            assert.equal(await status(), 'Saved for Saved robot on this slot.');
+            assert.equal(await p.evaluate("document.getElementById('ws-rs-save').disabled"), false);
+            await p.evaluate(`document.getElementById('ws-rs-rs-mirror-chat').click();
+                document.querySelector('[name=ws-rs-rs-robot]:checked').focus(); waitingRoster();`);
+            const rosterIds = () => p.evaluate("Array.from(document.querySelectorAll('[name=ws-rs-rs-robot]'), r => r.value)");
+            await h.eventually(async () => assert.deepEqual(await rosterIds(), ['90', '31', '32']));
+            assert.equal(await p.evaluate(selected), '90');
+            assert.equal(await p.evaluate("document.activeElement.value"), '90', 'late roster preserves the selected card focus');
+            assert.equal(await p.evaluate("document.getElementById('ws-rs-rs-mirror-chat').checked"), false, 'late roster leaves a changed preference alone');
+            await escape();
+
+            for (const fixture of [{ robots: [] }, { down: true }]) {
+                await p.evaluate(`rosterFixture = ${JSON.stringify(fixture)}; _wsLoadRestreamDests(1)`);
+                await p.evaluate(q(robotEdit) + '.click()');
+                await h.eventually(async () => assert.equal(await p.evaluate('_wsSlotRsIntegration.robot_list_available'), !fixture.down));
+                assert.equal(await p.evaluate(selected), '90', 'empty and unavailable rosters retain the saved target');
+                assert.deepEqual(await rosterIds(), ['90']);
+                assert.ok((await status()).startsWith('Saved for Saved robot on this slot.'));
+                if (fixture.down) assert.match(await status(), /could not load the robot list/);
+                await escape();
+            }
+            assert.equal(await p.evaluate("document.documentElement.scrollWidth"), width);
             assert.deepEqual(p.state.errors.filter((e) => e.source === 'exception'), []);
             await p.close();
             await ctx.dispose();

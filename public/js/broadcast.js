@@ -20,7 +20,7 @@ async function fetchSlotRsIntegration(managedStreamId, { force = false } = {}) {
     const cached = _rsSlotIntegrationCache.get(managedStreamId);
     if (!force && cached && Date.now() - cached.fetchedAt < 60000) return cached.integration;
     try {
-        const data = await api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`);
+        const data = await api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}&settings_only=1`);
         const integration = data.exists ? data.integration : null;
         _rsSlotIntegrationCache.set(managedStreamId, { fetchedAt: Date.now(), integration });
         return integration;
@@ -785,9 +785,11 @@ async function loadRobotStreamerIntegration() {
             // The settings here are the RobotStreamer config of the slot this page is on. Without a
             // slot the server answers only whether it relays the video (passthrough), exists:false.
             const managedStreamId = _restreamPanelSlotId();
-            const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration');
+            const url = managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration';
+            const data = await api(managedStreamId ? `${url}&settings_only=1` : url);
+            if (_restreamPanelSlotId() !== managedStreamId) return;
             const integration = data.integration || {};
-            broadcastState.robotStreamer = {
+            const state = broadcastState.robotStreamer = {
                 loaded: true,
                 managedStreamId: managedStreamId || null,
                 enabled: !!integration.enabled,
@@ -802,6 +804,15 @@ async function loadRobotStreamerIntegration() {
             };
             console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
             syncRobotStreamerUI();
+            if (managedStreamId && integration.has_token) {
+                api(url).then(({ integration: roster }) => {
+                    if (!roster || broadcastState.robotStreamer !== state || _restreamPanelSlotId() !== managedStreamId
+                        || roster.owner_id !== integration.owner_id || roster.owner_name !== integration.owner_name
+                        || roster.robot_id !== integration.robot_id) return;
+                    state.availableRobots = roster.available_robots || [];
+                    populateRobotStreamerSelect(state.availableRobots, state.robotId);
+                }).catch(() => {});
+            }
         } catch (err) {
             broadcastState.robotStreamer.loaded = true; // Mark loaded even on error so we don't block forever
             setRobotStreamerStatus(err.message || 'Failed to load RobotStreamer settings', 'error');

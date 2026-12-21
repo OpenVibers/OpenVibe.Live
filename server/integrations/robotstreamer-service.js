@@ -219,7 +219,6 @@ class RobotStreamerService {
                 // Whether the server relays the video (a property of this server, not of a row):
                 // the broadcast page needs it even before a slot has a RobotStreamer row.
                 passthrough: this._passthroughEnabledFor(null),
-                ...extras,
             };
         }
 
@@ -305,7 +304,7 @@ class RobotStreamerService {
         return endpoints;
     }
 
-    async robotPageLoad(token, robotId) {
+    async robotPageLoad(token, robotId, { signal } = {}) {
         const body = JSON.stringify({
             token,
             robot_id: robotId,
@@ -318,6 +317,7 @@ class RobotStreamerService {
                 port: API_PORT,
                 path: '/v1/robot_page_load',
                 method: 'POST',
+                signal,
                 headers: {
                     'Content-Type': 'application/json',
                     'Content-Length': Buffer.byteLength(body),
@@ -354,7 +354,7 @@ class RobotStreamerService {
      * the token inside the JSON body (no Authorization header), so this is reused by
      * login/get_user_settings the same way robotPageLoad works.
      */
-    async _rsApiPost(apiPath, payload) {
+    async _rsApiPost(apiPath, payload, { signal } = {}) {
         const body = JSON.stringify(payload);
         return new Promise((resolve, reject) => {
             const req = https.request({
@@ -362,6 +362,7 @@ class RobotStreamerService {
                 port: API_PORT,
                 path: apiPath,
                 method: 'POST',
+                signal,
                 headers: {
                     'Content-Type': 'application/json',
                     'Content-Length': Buffer.byteLength(body),
@@ -408,30 +409,44 @@ class RobotStreamerService {
         return { token, ...account, ...await this.getAccountRobots(token, account) };
     }
 
-    async getAccountRobots(token, account = this.decodeToken(token) || {}, pageData) {
+    async getAccountRobots(token, { user_name, robotId, pageData, signal } = {}) {
         let settings;
-        if (account.user_name) {
-            try {
-                settings = await this._rsApiPost('/v1/get_user_settings', { user_name: account.user_name, token });
-            } catch (err) {
-                console.warn('[RobotStreamer] get_user_settings failed:', err.message);
+        try {
+            // The visible robot owner is only the username hint for the authenticated settings
+            // request. It does not show that a pasted token belongs to that account.
+            if (!user_name && robotId) pageData ??= await this.robotPageLoad(token, robotId, { signal });
+            const userName = String(user_name || pageData?.title_data?.owner_name || '').trim();
+            if (userName) {
+                settings = await this._rsApiPost('/v1/get_user_settings', { user_name: userName, token }, { signal });
             }
+        } catch (err) {
+            console.warn('[RobotStreamer] get_user_settings failed:', err.message);
         }
-        const robotListAvailable = Array.isArray(settings?.robots);
+        const rawRobots = settings && (settings.status == null || settings.status === 'ok' || settings.status === true)
+            && (!settings.error || (Array.isArray(settings.error) && !settings.error.length))
+            && Array.isArray(settings.robots) ? settings.robots : null;
         const robots = new Map();
-        for (const raw of robotListAvailable ? settings.robots.slice(0, 100) : []) {
+        let targetRobot;
+        for (let i = 0; i < (rawRobots?.length || 0); i++) {
+            // The picker is capped; manual entry can still select any verified account robot.
+            if (i >= 100 && (!robotId || targetRobot)) break;
+            const raw = rawRobots[i];
             const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
             const id = String(robot?.robot_id ?? '').trim();
-            if (!/^\d+$/.test(id)) continue;
-            robots.set(id, { robot_id: id, robot_name: robot.robot_name || `Robot ${id}`,
-                video_type: robot.video_type || '', status: 'unknown', viewers: null });
+            if (!/^\d+$/.test(id) || (i >= 100 && id !== robotId)) continue;
+            const candidate = { robot_id: id, robot_name: robot.robot_name || `Robot ${id}`,
+                video_type: robot.video_type || '', status: 'unknown', viewers: null };
+            if (id === robotId) targetRobot = candidate;
+            if (i < 100) robots.set(id, candidate);
         }
-        if (robots.size) {
+        if (robots.size || targetRobot) {
             try {
-                const page = pageData ?? await this.robotPageLoad(token, robots.keys().next().value);
+                const firstRobotId = robots.keys().next().value || targetRobot?.robot_id;
+                const page = pageData ?? await this.robotPageLoad(token, firstRobotId, { signal });
                 for (const owner of Array.isArray(page?.robots) ? page.robots.slice(0, 1000) : []) {
                     for (const listed of Array.isArray(owner?.robots) ? owner.robots.slice(0, 100) : []) {
-                        const robot = robots.get(String(listed?.robot_id ?? ''));
+                        const id = String(listed?.robot_id ?? '');
+                        const robot = robots.get(id) || (id === robotId ? targetRobot : null);
                         if (!robot) continue;
                         const status = String(listed.status || '').toLowerCase();
                         if (status !== 'online' && status !== 'offline') continue;
@@ -443,7 +458,11 @@ class RobotStreamerService {
                 console.warn('[RobotStreamer] robot availability lookup failed:', err.message);
             }
         }
-        return { robot_list_available: robotListAvailable, robots: [...robots.values()] };
+        return {
+            robot_list_available: !!rawRobots && (rawRobots.length === 0 || robots.size > 0 || !!targetRobot),
+            robots: [...robots.values()],
+            targetRobot,
+        };
     }
 
     isSameAccount(row, account) {
@@ -459,38 +478,35 @@ class RobotStreamerService {
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
-        const savedToken = existing?.token === resolvedToken;
-        const claims = this.decodeToken(resolvedToken) || {};
-        const account = login || {
-            user_id: claims.user_id || (savedToken ? existing.owner_id : ''),
-            user_name: claims.user_name || (savedToken ? existing.owner_name : ''),
-        };
-        const listing = login || await this.getAccountRobots(resolvedToken, account, pageData);
-        const endpoints = this.parseEndpoints(pageData);
         const titleData = pageData?.title_data || {};
-        const listed = listing.robots.find(robot => robot.robot_id === robotId);
-        const savedRobot = savedToken && String(existing.robot_id) === robotId &&
-            this.isSameAccount(titleData, account);
-        const ownedRobot = listing.robot_list_available && this.isSameAccount(titleData, account);
-        if (!listed && !savedRobot && !ownedRobot) {
+        const savedToken = existing?.token === resolvedToken;
+        // A signed-in account comes from the provider's verified login. For a pasted
+        // cookie (opaque or JWT), only its authenticated settings can prove membership.
+        const userName = login?.user_name || titleData.owner_name || (savedToken ? existing.owner_name : '');
+        const listing = login || await this.getAccountRobots(resolvedToken, { user_name: userName, robotId, pageData });
+        const listed = listing.targetRobot || listing.robots.find(robot => robot.robot_id === robotId);
+        const fitsLogin = !login || (!titleData.owner_id && !titleData.owner_name) || this.isSameAccount(titleData, login);
+        const goodPage = pageData && (pageData.status == null || pageData.status === 'ok' || pageData.status === true);
+        if (!goodPage || !fitsLogin || !listing.robot_list_available || !listed) {
             throw new Error(listing.robot_list_available
                 ? 'Choose a robot that belongs to this RobotStreamer account'
                 : 'RobotStreamer could not verify the account’s robot list. Try again.');
         }
 
+        const endpoints = this.parseEndpoints(pageData);
         return {
             fields: {
                 token: resolvedToken,
                 robot_id: robotId,
-                owner_id: String(account.user_id || titleData.owner_id || '').trim(),
+                owner_id: String(login?.user_id || titleData.owner_id || '').trim(),
                 stream_name: titleData.robot_name || listed?.robot_name || '',
-                owner_name: account.user_name || titleData.owner_name || '',
+                owner_name: userName || '',
                 chat_url: endpoints.chat_url || '',
                 control_url: endpoints.control_url || '',
                 rtc_sfu_url: endpoints.rtc_sfu_url || '',
                 last_validated_at: new Date().toISOString(),
             },
-            availableRobots: listing.robots,
+            availableRobots: listing.robots.includes(listed) ? listing.robots : [...listing.robots.slice(0, 99), listed],
             robotListAvailable: listing.robot_list_available,
         };
     }

@@ -71,6 +71,7 @@ let server;
 
     // ── Routes ───────────────────────────────────────────────────────────────────────
     const validateConfiguration = rs.validateConfiguration;
+    rs.robotPageLoad = async () => { throw new Error('Synthetic initial roster unavailable'); };
     rs.validateConfiguration = async ({ token, robotInput }) => {
         if (!token) throw new Error('RobotStreamer token is required');
         return { fields: { token, robot_id: String(robotInput), stream_name: `Robot ${robotInput}`, last_validated_at: new Date().toISOString() }, availableRobots: [{ robot_id: String(robotInput), viewers: 3 }] };
@@ -79,10 +80,11 @@ let server;
     const app = express();
     app.use(express.json());
     app.use('/api/robotstreamer', require('../server/integrations/routes'));
-    server = http.createServer(app).listen(0);
+    server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const call = (method, p, user, body) => new Promise((resolve, reject) => {
         const data = body ? JSON.stringify(body) : null;
-        const req = http.request({ port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', 'x-test-user': String(user) } }, (res) => {
+        const req = http.request({ hostname: '127.0.0.1', port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', 'x-test-user': String(user) } }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* */ } resolve({ status: res.statusCode, json }); });
@@ -96,10 +98,16 @@ let server;
     assert.strictEqual(r.status, 200);
     assert.strictEqual(r.json.exists, false, 'GET without a slot does not return the account-level row');
     assert.strictEqual(r.json.integration.robot_id, '', 'the account-level robot is not shown as if it applied');
+    assert.deepStrictEqual(r.json.integration.available_robots, [], 'N−1 reads an array without a slot');
     assert.ok('passthrough' in r.json.integration, 'GET without a slot still says whether the server relays the video');
     r = await call('GET', `/api/robotstreamer/integration?managed_stream_id=${a2}`, 1);
     assert.strictEqual(r.json.exists, true);
     assert.strictEqual(r.json.integration.robot_id, '777');
+
+    for (const id of [a1, a3]) {
+        r = await call('GET', `/api/robotstreamer/integration?managed_stream_id=${id}`, 1);
+        assert.deepStrictEqual([r.json.exists, r.json.integration.available_robots], [false, []], 'N−1 reads an array on an unconfigured owned slot');
+    }
 
     for (const [method, p, body] of [
         ['POST', '/api/robotstreamer/integration/validate', { robot_input: '777' }],
@@ -209,6 +217,131 @@ let server;
     const foreignRobot = await call('PUT', '/api/robotstreamer/integration', 1,
         { managed_stream_id: a2, robot_input: '777' });
     assert.strictEqual(foreignRobot.status, 400, 'the new account cannot save the former target');
+
+    // Only the provider doubles know whether a submitted opaque credential owns a robot.
+    // The visible robot-page owner is a hint; it must not confirm a token by itself.
+    const base = '/api/robotstreamer/integration';
+    const target = (id, token) => ({ managed_stream_id: a3, robot_input: String(id), ...(token ? { token } : {}) });
+    let rosterReads = 0, holdSettings, holdPage, explicitFailure = false;
+    let ownerRobots = [31, 32], mode = 'ready';
+    const deferred = () => {
+        let start, release;
+        const started = new Promise(resolve => { start = resolve; });
+        const waiting = new Promise(resolve => { release = resolve; });
+        return { start, started, waiting, release };
+    };
+    rs.robotPageLoad = async (_credential, id, { signal } = {}) => {
+        if (holdPage) {
+            assert.ok(signal, 'optional provider work carries a deadline');
+            holdPage.start();
+            await holdPage.waiting;
+        }
+        const sameAccount = id !== '71';
+        return {
+            status: 'ok', title_data: { owner_id: sameAccount ? '42' : '71', owner_name: sameAccount ? 'robot-owner' : 'other-owner',
+                robot_name: `Robot ${id}` },
+            control_service: { host: 'test.invalid', port: 443 },
+            robots: [{ robots: [{ robot_id: 31, status: 'online', viewers: 4 }] }],
+        };
+    };
+    rs._rsApiPost = async (path, args, { signal } = {}) => {
+        assert.strictEqual(path, '/v1/get_user_settings');
+        rosterReads++;
+        if (holdSettings) {
+            assert.ok(signal, 'both provider reads share the GET deadline');
+            holdSettings.start();
+            await holdSettings.waiting;
+        }
+        if (mode === 'down') throw new Error('synthetic roster unavailable');
+        const valid = args.user_name === 'robot-owner' && ['opaque-initial', 'opaque-updated'].includes(args.token);
+        const robots = valid ? ownerRobots.map(id => ({ robot_id: id })) : [];
+        return { status: !valid || explicitFailure ? 'failed' : 'ok', robots };
+    };
+    for (const [id, now] of [[71, 'ready'], [31, 'down']]) {
+        mode = now;
+        const refused = await call('PUT', base, 1, target(id, 'opaque-initial'));
+        assert.strictEqual(refused.status, 400, 'new configuration needs confirmed ownership before it can be saved');
+        assert.ok(!await db.getRobotStreamerIntegrationBySlot(1, a3), 'refused Save does not create a row');
+    }
+    mode = 'ready';
+    let verdict = await call('POST', base + '/validate', 1, target(31, 'opaque-initial'));
+    assert.strictEqual(verdict.status, 200, 'new opaque cookie validates by token-verified provider membership');
+    assert.ok(!await db.getRobotStreamerIntegrationBySlot(1, a3), 'Validate is not Save');
+    verdict = await call('PUT', base, 1, { ...target(31, 'opaque-initial'), enabled: true });
+    assert.deepStrictEqual([verdict.status, verdict.json.integration.robot_id, verdict.json.integration.owner_name], [200, '31', 'robot-owner']);
+    assert.ok(!JSON.stringify(verdict.json).includes('opaque-initial'));
+    for (const credential of [undefined, 'opaque-updated']) {
+        for (const [id, currentMode, hasError] of [[71, 'ready', false], [32, 'down', false], [32, 'ready', true]]) {
+            mode = currentMode;
+            explicitFailure = hasError;
+            for (const [method, path] of [['POST', base + '/validate'], ['PUT', base]]) {
+                verdict = await call(method, path, 1, target(id, credential));
+                assert.strictEqual(verdict.status, 400, `${method} requires provider evidence, not a visible robot page`);
+                const saved = await db.getRobotStreamerIntegrationBySlot(1, a3);
+                assert.deepStrictEqual([saved.robot_id, saved.token], ['31', 'opaque-initial']);
+            }
+        }
+        mode = 'ready';
+        explicitFailure = false;
+        verdict = await call(credential ? 'PUT' : 'POST', credential ? base : base + '/validate', 1, target(32, credential));
+        assert.strictEqual(verdict.status, 200, 'saved or changed legitimate opaque credential can select another owned robot');
+        assert.strictEqual(verdict.json.integration.robot_id, '32');
+    }
+    ownerRobots = Array.from({ length: 101 }, (_, i) => 1000 + i);
+    verdict = await call('POST', base + '/validate', 1, target(1100));
+    assert.strictEqual(verdict.status, 200, 'Advanced selection works beyond the visible 100 verified account robots');
+    assert.ok(verdict.json.integration.available_robots.some(row => row.robot_id === '1100'));
+
+    const baseGet = `${base}?managed_stream_id=${a3}`;
+    const snapshot = (res) => {
+        assert.strictEqual(res.status, 200);
+        assert.deepStrictEqual([res.json.exists, res.json.integration.enabled, res.json.integration.has_token,
+            res.json.integration.robot_id, res.json.integration.owner_name], [true, true, true, '32', 'robot-owner']);
+        assert.ok(!JSON.stringify(res.json).includes('opaque-updated'));
+    };
+    for (const [caseName, robotIds, isDown, expected] of [
+        ['timely', [31, 32], false, [true, ['31', '32']]],
+        ['partial', [31], false, [true, ['31']]],
+        ['empty', [], false, [true, []]],
+        ['unavailable', [], true, [false, []]],
+    ]) {
+        ownerRobots = robotIds;
+        mode = isDown ? 'down' : 'ready';
+        const before = rosterReads;
+        const bare = await call('GET', baseGet + '&settings_only=1', 1);
+        snapshot(bare);
+        assert.deepStrictEqual([bare.json.integration.robot_list_available, bare.json.integration.available_robots], [null, []], caseName);
+        assert.strictEqual(rosterReads, before, 'saved settings do not call the provider');
+        const full = await call('GET', baseGet, 1);
+        snapshot(full);
+        assert.deepStrictEqual([full.json.integration.robot_list_available, full.json.integration.available_robots.map(robot => robot.robot_id)], expected, caseName);
+    }
+    // Release each optional provider stage only after the immediate settings route answers.
+    // Any regression that tries the provider for settings-only instead will hit this short assertion timeout.
+    const within = async (request) => {
+        let timer;
+        try {
+            return await Promise.race([request, new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('saved settings waited for optional roster')), 1000);
+            })]);
+        } finally { clearTimeout(timer); }
+    };
+    mode = 'ready';
+    ownerRobots = [31];
+    for (const phase of ['settings', 'availability']) {
+        const gate = deferred();
+        if (phase === 'settings') holdSettings = gate;
+        else holdPage = gate;
+        const full = call('GET', baseGet, 1);
+        await within(gate.started);
+        try {
+            const bare = await within(call('GET', baseGet + '&settings_only=1', 1));
+            snapshot(bare);
+            assert.deepStrictEqual(bare.json.integration.available_robots, []);
+        } finally { gate.release(); }
+        snapshot(await full);
+        holdSettings = holdPage = null;
+    }
     server.close();
 
     quiet('rs-slot-only: ok');
