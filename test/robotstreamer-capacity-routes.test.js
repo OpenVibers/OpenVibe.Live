@@ -19,14 +19,14 @@ function stub(name, exports) {
     require.cache[id] = { id, filename: id, loaded: true, exports };
 }
 const actualRelay = require('../server/integrations/rs-passthrough-relay');
-let relayStarts = 0;
+let relayStarts = 0, relayPhase = 'starting';
 const relayHistory = [], relays = new Map();
 const fakeRelay = {
     available: () => true,
     start(stream, row) {
         relayStarts++;
         relayHistory.push([stream.id, String(row.robot_id)]);
-        relays.set(stream.id, { active: true, state: 'starting', robot_id: String(row.robot_id) });
+        relays.set(stream.id, { active: relayPhase !== 'failed', state: relayPhase, robot_id: String(row.robot_id) });
         return true;
     },
     stop(id) { relays.delete(id); },
@@ -43,12 +43,12 @@ stub('ws', FixtureSocket);
 const reads = [], logins = [];
 let nextLogin = { token: 'new-fixture-token', robots: ['77'] };
 let mode = 'normal';
-let rejectPage = null, holdPage = null;
-const holdNextPage = (token) => {
+let rejectPage = null, holdProvider = null;
+const holdNext = (path, token) => {
     let enter, release;
     const entered = new Promise(r => { enter = r; });
     const waiting = new Promise(r => { release = r; });
-    holdPage = { token, enter, waiting };
+    holdProvider = { path, token, enter, waiting };
     let deadline;
     return {
         entered: Promise.race([entered, new Promise((_, reject) => {
@@ -57,6 +57,7 @@ const holdNextPage = (token) => {
         release,
     };
 };
+const holdNextPage = token => holdNext('/v1/robot_page_load', token);
 const pageOf = (robotId, count) => ({
     robots: [{ robots: [{ robot_id: robotId, robot_name: `Fixture robot ${robotId}`, viewers: count }] }],
     chat_service: { host: 'chat.example.invalid', port: 443 },
@@ -76,17 +77,14 @@ https.request = (options, respond) => {
         switch (options.path) {
         case '/v1/robot_page_load': {
             reads.push([body.token, String(body.robot_id)]);
-            if (holdPage?.token === body.token) {
-                const hold = holdPage;
-                holdPage = null;
-                hold.enter();
-                await hold.waiting;
-            }
             if (String(body.robot_id) === rejectPage) { res.statusCode = 502; answer = {}; break; }
             if (mode === 'empty') { answer = { robots: [] }; break; }
             if (mode === 'provider-error') { answer = { status: false, robots: [] }; break; }
             const viewer = String(body.robot_id) === '131' ? 9 : String(body.robot_id) === '100' ? 0 : String(body.robot_id) === '333' ? undefined : '2';
             answer = pageOf(body.robot_id, viewer);
+            if (mode === 'missing') delete answer.robots;
+            if (mode === 'malformed') answer.robots = [{ robots: [{ viewers: 2 }] }];
+            if (mode === 'positive') answer.robots[0].robots[0].viewers = 6;
             break;
         }
         case '/v1/login':
@@ -100,6 +98,12 @@ https.request = (options, respond) => {
                 : { robots: nextLogin.robots.map(robot_id => ({ robot_id })) };
             break;
         default: throw new Error('unexpected fixture endpoint ' + options.path);
+        }
+        if (holdProvider?.path === options.path && (holdProvider.token === undefined || holdProvider.token === body.token)) {
+            const hold = holdProvider;
+            holdProvider = null;
+            hold.enter();
+            await hold.waiting;
         }
         respond(res);
         res.emit('data', JSON.stringify(answer));
@@ -312,6 +316,105 @@ const unavailable = (r, after) => {
     assert.equal((await call('POST', '/restream/start', { stream_id: 96 })).status, 200);
     assert.equal(fakeRelay.status(96)?.robot_id, '53');
     console.log('RobotStreamer login, start/save/delete ordering, video-only refusal and recovery passed');
+
+    // Every delayed response is built before being held at the inert provider boundary.
+    // Separate slots never supersede each other. Server state, not reply order, wins.
+    const intentSlot = await slot('settings-intent'), adjacent = await slot('settings-adjacent');
+    await put(intentSlot, { token: 'read-initial', robot_id: '131', enabled: 1, mirror_chat: 0 });
+    await put(adjacent, { token: 'adjacent-slot', robot_id: '81', enabled: 1, mirror_chat: 0 });
+    const loginBody = { user_name: 'fixture', password: 'fixture-only' };
+    const confirmCurrentCount = async (changed) => {
+        const reply = await changed;
+        assert.equal(reply.status, 200, JSON.stringify(reply.body));
+        assert.equal((await call('POST', '/integration/validate', at(intentSlot))).status, 200);
+        return reply;
+    };
+    const superseded = async (path, token, begin, newer) => {
+        const hold = holdNext(path, token);
+        const pending = begin();
+        await hold.entered;
+        try { assert.equal((await newer()).status, 200); }
+        finally { hold.release(); }
+        const stale = await pending;
+        assert.equal(stale.status, 409, JSON.stringify(stale.body));
+        assert.equal(stale.body.code, 'robotstreamer.settings_changed');
+        assert.equal(stale.body.integration, undefined);
+    };
+    newWindow();
+    nextLogin = { token: 'old-login', robots: ['77'] };
+    await superseded('/v1/login', undefined,
+        () => call('POST', '/integration/login', at(intentSlot, loginBody)),
+        () => confirmCurrentCount(call('PUT', '/integration', at(intentSlot, { token: 'new-save', robot_input: '100' }))));
+    assert.equal((await snapshot(intentSlot)).token, 'new-save', 'late Login does not replace Save');
+    assert.equal(rs.getRsViewerCount(1, intentSlot), 0, 'verified zero remains after a stale Login');
+    nextLogin = { token: 'new-login', robots: ['131'] };
+    await superseded('/v1/robot_page_load', 'old-save',
+        () => call('PUT', '/integration', at(intentSlot, { token: 'old-save', robot_input: '51' })),
+        () => confirmCurrentCount(call('POST', '/integration/login', at(intentSlot, loginBody))));
+    assert.equal((await snapshot(intentSlot)).token, 'new-login', 'late Save does not replace Login');
+    assert.equal(rs.getRsViewerCount(1, intentSlot), 9);
+    await superseded('/v1/robot_page_load', 'new-login',
+        () => call('GET', int(intentSlot)),
+        () => call('PUT', '/integration', at(intentSlot, { token: 'replace-get', robot_input: '100' })));
+    await superseded('/v1/robot_page_load', 'replace-get',
+        () => call('POST', '/integration/validate', at(intentSlot)),
+        () => confirmCurrentCount(call('PUT', '/integration', at(intentSlot, { token: 'replace-validate', robot_input: '131' }))));
+    assert.equal(rs.getRsViewerCount(1, intentSlot), 9, 'late zero cannot overwrite the new binding');
+    const held = holdNextPage('replace-validate');
+    const earlier = call('POST', '/integration/validate', at(intentSlot));
+    await held.entered;
+    try {
+        mode = 'positive';
+        assert.equal((await call('POST', '/integration/validate', at(intentSlot))).status, 200);
+    } finally { held.release(); mode = 'normal'; }
+    assert.equal((await earlier).status, 409, 'an older Validate for the same binding cannot overwrite a fresher sample');
+    assert.equal(rs.getRsViewerCount(1, intentSlot), 6);
+    for (const roster of ['missing', 'malformed', 'provider-error', 'empty']) {
+        mode = roster;
+        const result = await call('POST', '/integration/validate', at(intentSlot));
+        if (roster === 'provider-error') assert.equal(result.status, 400);
+        else {
+            assert.equal(result.status, 200);
+            assert.deepEqual(result.body.integration.available_robots, roster === 'empty' ? [] : null);
+        }
+        assert.equal(rs.getRsViewerCount(1, intentSlot), 6, roster + ' did not provide a fresh count');
+    }
+    mode = 'normal';
+    const independent = holdNextPage('replace-validate');
+    const read = call('GET', int(intentSlot));
+    await independent.entered;
+    try { assert.equal((await call('DELETE', int(adjacent))).status, 200); }
+    finally { independent.release(); }
+    assert.equal((await read).status, 200, 'another slot does not cancel an in-flight read');
+    nextLogin = { token: 'after-delete', robots: ['77'] };
+    await superseded('/v1/login', undefined,
+        () => call('POST', '/integration/login', at(intentSlot, loginBody)),
+        () => call('DELETE', int(intentSlot)));
+    assert.ok(!(await snapshot(intentSlot)));
+    assert.equal(rs.getRsViewerCount(1, intentSlot), null);
+    nextLogin = { token: 'after-delete', robots: ['77'] };
+    assert.equal((await call('POST', '/integration/login', at(intentSlot, loginBody))).status, 200);
+    assert.equal((await snapshot(intentSlot)).token, 'after-delete', 'genuine new Login after Delete is allowed');
+
+    newWindow();
+    const originalStart = rs.startForStream;
+    try {
+        rs.startForStream = async stream => {
+            const row = await rs.getIntegrationForStream(stream);
+            fakeRelay.start(stream, row);
+            return row.mirror_chat ? {} : null;
+        };
+        for (const [streamId, slotId] of [[91, start], [96, videoOnly]]) {
+            assert.equal((await snapshot(slotId)).mirror_chat, streamId === 91 ? 1 : 0);
+            for (relayPhase of ['starting', 'restarting', 'live', 'failed']) {
+                const reply = await call('POST', '/restream/start', { stream_id: streamId });
+                assert.equal(reply.status, relayPhase === 'failed' ? 503 : 200, JSON.stringify(reply.body));
+                assert.equal(reply.body.status?.state, relayPhase === 'failed' ? undefined : relayPhase);
+            }
+        }
+    } finally { relayPhase = 'starting'; rs.startForStream = originalStart; }
+    console.log('RobotStreamer real router: stale Login/Save/Delete/GET/Validate, binding count, roster distinction, and both relay phase matrices passed');
+
 
     newWindow();
     mode = 'provider-error';

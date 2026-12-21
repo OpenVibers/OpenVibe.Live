@@ -573,14 +573,14 @@ class RobotStreamerService {
                 rtc_sfu_url: endpoints.rtc_sfu_url || '',
                 last_validated_at: new Date().toISOString(),
             },
-            availableRobots: this.extractAvailableRobots(pageData),
+            availableRobots: rosterReadable(pageData) ? this.extractAvailableRobots(pageData) : null,
         };
     }
 
-    async upsertIntegration(userId, payload = {}, managedStreamId = null) {
+    async upsertIntegration(userId, payload = {}, managedStreamId = null, { run = work => work(), check = () => {}, sync = () => {} } = {}) {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
-        const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
+        const existing = await run(() => db.getRobotStreamerIntegrationBySlot(userId, slotId));
         const updates = {
             enabled: normalizeBoolean(payload.enabled, existing ? !!existing.enabled : false) ? 1 : 0,
             mirror_chat: normalizeBoolean(payload.mirror_chat, existing ? existing.mirror_chat !== 0 : true) ? 1 : 0,
@@ -604,12 +604,18 @@ class RobotStreamerService {
             availableRobots = validated.availableRobots;
         }
 
-        const row = changed ? await db.upsertRobotStreamerIntegration(userId, updates, slotId) : existing;
-        if (bindingChanged || (existing?.enabled && !row?.enabled)) this.setRsViewerCount(userId, null, slotId);
-        return {
-            row, changed, bindingChanged,
-            integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
-        };
+        return run(async () => {
+            const current = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
+            check();
+            if ((existing || current) && !sameSavedBinding(existing, current)) {
+                throw Object.assign(new Error('RobotStreamer settings changed. Reload this slot and try again.'), { code: 'robotstreamer.settings_changed' });
+            }
+            const row = changed ? await db.upsertRobotStreamerIntegration(userId, updates, slotId) : current;
+            if (bindingChanged || (current?.enabled && !row?.enabled)) this.setRsViewerCount(userId, null, slotId);
+            const result = { row, changed, bindingChanged, integration: this.sanitizeIntegration(row, { available_robots: availableRobots }) };
+            await sync(result);
+            return result;
+        });
     }
 
     async refreshIntegration(userId, managedStreamId = null, snapshot = null) {

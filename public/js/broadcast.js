@@ -14,18 +14,37 @@
 // RobotStreamer is per slot only: a slot without its own config does not
 // restream to RobotStreamer (there is no account-level fallback).
 const _rsSlotIntegrationCache = new Map(); // managed_stream_id → { fetchedAt, integration|null }
+const _rsSlotIntents = new Map();
+
+function rsSlotIntent(slotId, writing = false) {
+    const key = Number(slotId || 0);
+    let intent = _rsSlotIntents.get(key);
+    if (writing) {
+        intent = { pending: true };
+        _rsSlotIntents.set(key, intent);
+        _rsSlotIntegrationCache.delete(key);
+    }
+    const startedDuringWrite = !writing && intent?.pending;
+    const current = () => !startedDuringWrite && _rsSlotIntents.get(key) === intent;
+    current.finish = () => { if (writing && current()) intent.pending = false; };
+    return current;
+}
 
 async function fetchSlotRsIntegration(managedStreamId, { force = false } = {}) {
     if (!managedStreamId) return null;
-    const cached = _rsSlotIntegrationCache.get(managedStreamId);
+    const key = Number(managedStreamId);
+    const current = rsSlotIntent(key);
+    if (!current()) return null;
+    const cached = _rsSlotIntegrationCache.get(key);
     if (!force && cached && Date.now() - cached.fetchedAt < 60000) return cached.integration;
     try {
-        const data = await api(`/robotstreamer/integration?managed_stream_id=${managedStreamId}`).catch(savedRsSettingsOnRosterError);
+        const data = await api(`/robotstreamer/integration?managed_stream_id=${key}`).catch(savedRsSettingsOnRosterError);
+        if (!current()) return _rsSlotIntegrationCache.get(key)?.integration ?? null;
         const integration = data.exists ? data.integration : null;
-        if (!integration?.roster_retry) _rsSlotIntegrationCache.set(managedStreamId, { fetchedAt: Date.now(), integration });
+        if (!integration?.roster_retry) _rsSlotIntegrationCache.set(key, { fetchedAt: Date.now(), integration });
         return integration;
     } catch {
-        return cached?.integration ?? null;
+        return _rsSlotIntegrationCache.get(key)?.integration ?? null;
     }
 }
 
@@ -154,24 +173,62 @@ function stopRsRestream() {
         // The video actually leaves from the server: tell it to close the robot session, or
         // RobotStreamer keeps showing the robot live with a black picture.
         if (rsServerPassthrough()) {
+            const version = ++_rsServerActionVersion;
             api('/robotstreamer/restream/stop', { method: 'POST', body: { stream_id: slot } })
-                .then(() => { _lastRsServerStatuses[slot] = null; setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus'); updateRestreamControlPanel(); })
-                .catch(err => toast(err?.message || 'Could not stop the RobotStreamer restream', 'error'));
+                .then(() => {
+                    if (version !== _rsServerActionVersion) return;
+                    ++_rsServerActionVersion; // Discard polls taken before Stop settled.
+                    _lastRsServerStatuses[slot] = null;
+                    setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus');
+                    updateRestreamControlPanel();
+                }).catch(err => {
+                    if (version !== _rsServerActionVersion) return;
+                    ++_rsServerActionVersion;
+                    toast(err?.message || 'Could not stop the RobotStreamer restream', 'error');
+                });
         }
     }
     setRsRestreamSlot(null);
     updateRsRestreamSlotUI();
 }
 
-/** Ask the server to (re)start the passthrough for a stream and refresh the panel with its answer. */
+let _rsServerActionVersion = 0;
+let _rsServerPollVersion = 0;
+
+function showRsServerState(streamId, state, waiting = false, error = '') {
+    const selected = getRsRestreamSlotStreamId() || broadcastState.activeStreamId;
+    if (selected && Number(selected) !== Number(streamId)) return;
+    const target = 'bc-rsLiveStatus';
+    if (error || state?.state === 'failed') {
+        setRobotStreamerStatus(error || 'RobotStreamer restream failed. Try again.', 'error', target);
+    } else if (state?.state === 'live') {
+        setRobotStreamerStatus('Restreaming to RobotStreamer via server (raw passthrough, no re-encode).', 'success', target);
+    } else if (state?.state === 'restarting') {
+        setRobotStreamerStatus('RobotStreamer restream is reconnecting…', 'info', target);
+    } else if (state?.state === 'starting' || waiting) {
+        setRobotStreamerStatus('RobotStreamer restream is starting…', 'info', target);
+    }
+}
+
+/** Ask the server to (re)start passthrough; accepted is not necessarily live. */
 async function startRsServerRestream(streamId) {
+    const version = ++_rsServerActionVersion;
+    const binding = rsSlotIntent(getStreamState(streamId)?.streamData?.managed_stream_id);
+    const current = () => binding() && version === _rsServerActionVersion;
+    if (!current()) return;
+    showRsServerState(streamId, null, true);
     try {
         const data = await api('/robotstreamer/restream/start', { method: 'POST', body: { stream_id: streamId } });
+        if (!current()) return;
+        ++_rsServerActionVersion; // A pending poll may have sampled before the Start reply.
         if (data?.status) _lastRsServerStatuses[streamId] = data.status;
-        setRobotStreamerStatus('Restreaming to RobotStreamer via server (raw passthrough, no re-encode).', 'success', 'bc-rsLiveStatus');
+        showRsServerState(streamId, data?.status, true);
     } catch (err) {
-        setRobotStreamerStatus(err?.message || 'Could not start the RobotStreamer restream', 'error', 'bc-rsLiveStatus');
-        toast(err?.message || 'Could not start the RobotStreamer restream', 'error');
+        if (!current()) return;
+        ++_rsServerActionVersion;
+        const message = err?.message || 'Could not start the RobotStreamer restream';
+        showRsServerState(streamId, null, false, message);
+        toast(message, 'error');
     }
     updateRestreamControlPanel();
     updateRsRestreamSlotUI();
@@ -301,7 +358,9 @@ function updateRsRestreamSlotUI() {
 async function maybeStartRsRestream(streamId) {
     const ss = getStreamState(streamId);
     const msId = ss?.streamData?.managed_stream_id || null;
+    const current = rsSlotIntent(msId);
     const slotRs = await fetchSlotRsIntegration(msId);
+    if (!current() || ss?.streamData?.managed_stream_id !== msId) return;
     // No slot, or a slot without its own RobotStreamer config: nothing to restream.
     if (!slotRs) return;
     // This slot has its own RS config — it restreams independently of other slots.
@@ -780,13 +839,20 @@ function syncRobotStreamerUI() {
     updateRsRestreamSlotUI();
 }
 
+let _rsPanelLoad = 0, _rsPanelValidate = 0;
+
 async function loadRobotStreamerIntegration() {
+    const request = ++_rsPanelLoad;
+    const managedStreamId = _restreamPanelSlotId();
+    const intent = rsSlotIntent(managedStreamId);
+    const current = () => intent() && request === _rsPanelLoad && _restreamPanelSlotId() === managedStreamId;
     const doLoad = async () => {
+        if (!current()) return;
         try {
             // The settings here are the RobotStreamer config of the slot this page is on. Without a
             // slot the server answers only whether it relays the video (passthrough), exists:false.
-            const managedStreamId = _restreamPanelSlotId();
             const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration').catch(savedRsSettingsOnRosterError);
+            if (!current()) return;
             const integration = data.integration || {};
             broadcastState.robotStreamer = {
                 loaded: true,
@@ -798,13 +864,15 @@ async function loadRobotStreamerIntegration() {
                 ownerId: integration.owner_id || '',
                 streamName: integration.stream_name || '',
                 ownerName: integration.owner_name || '',
-                availableRobots: integration.available_robots || [],
+                availableRobots: integration.available_robots ?? (broadcastState.robotStreamer?.managedStreamId === managedStreamId
+                    && broadcastState.robotStreamer.robotId === integration.robot_id ? broadcastState.robotStreamer.availableRobots : []),
                 rosterRetry: integration.roster_retry || '',
                 passthrough: !!integration.passthrough,
             };
             console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
             syncRobotStreamerUI();
         } catch (err) {
+            if (!current()) return;
             broadcastState.robotStreamer.loaded = true; // Mark loaded even on error so we don't block forever
             setRobotStreamerStatus(err.message || 'Failed to load RobotStreamer settings', 'error');
         }
@@ -835,9 +903,14 @@ function _rsNeedsSlot(payload) {
 async function validateRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
+    const request = ++_rsPanelValidate;
+    const intent = rsSlotIntent(payload.managed_stream_id);
+    const current = () => intent() && request === _rsPanelValidate && _restreamPanelSlotId() === payload.managed_stream_id;
+    if (!current()) return;
     setRobotStreamerStatus('Validating RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
+        if (!current()) return;
         const integration = data.integration || {};
         broadcastState.robotStreamer = {
             ...broadcastState.robotStreamer,
@@ -847,13 +920,16 @@ async function validateRobotStreamerIntegration() {
             ownerId: integration.owner_id || '',
             streamName: integration.stream_name || '',
             ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || [],
-            rosterRetry: '',
+            managedStreamId: payload.managed_stream_id,
+            availableRobots: integration.available_robots ?? (broadcastState.robotStreamer.managedStreamId === payload.managed_stream_id
+                && broadcastState.robotStreamer.robotId === integration.robot_id ? broadcastState.robotStreamer.availableRobots : []),
+            rosterRetry: integration.available_robots == null ? 'Robot list unavailable. Try again shortly.' : '',
         };
         syncRobotStreamerUI();
         setRobotStreamerStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`}.`, 'success');
         toast('RobotStreamer settings validated', 'success');
     } catch (err) {
+        if (!current()) return;
         setRobotStreamerStatus(err.message || 'RobotStreamer validation failed', 'error');
         toast(err.message || 'RobotStreamer validation failed', 'error');
     }
@@ -862,49 +938,59 @@ async function validateRobotStreamerIntegration() {
 async function saveRobotStreamerIntegration() {
     const payload = getRobotStreamerFormData();
     if (_rsNeedsSlot(payload)) return;
+    const intent = rsSlotIntent(payload.managed_stream_id, true);
+    const panelCurrent = () => _restreamPanelSlotId() === payload.managed_stream_id;
     setRobotStreamerStatus('Saving RobotStreamer settings…', 'info');
     try {
         const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
+        if (!intent()) return;
         const integration = data.integration || {};
-        broadcastState.robotStreamer = {
-            ...broadcastState.robotStreamer,
-            loaded: true,
-            enabled: !!integration.enabled,
-            mirrorChat: integration.mirror_chat !== false,
-            hasToken: !!integration.has_token,
-            robotId: integration.robot_id || '',
-            ownerId: integration.owner_id || '',
-            streamName: integration.stream_name || '',
-            ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || broadcastState.robotStreamer.availableRobots || [],
-        };
-        const tokenEl = document.getElementById('bc-rsToken');
-        if (tokenEl) tokenEl.value = '';
-        syncRobotStreamerUI();
-        setRobotStreamerStatus('RobotStreamer settings saved.', 'success');
-        // The saved config is this slot's: refresh its cache and restart only its streams.
-        _rsSlotIntegrationCache.delete(payload.managed_stream_id);
+        _rsSlotIntegrationCache.set(Number(payload.managed_stream_id), { fetchedAt: Date.now(), integration });
+        if (panelCurrent()) {
+            broadcastState.robotStreamer = {
+                ...broadcastState.robotStreamer,
+                loaded: true,
+                enabled: !!integration.enabled,
+                mirrorChat: integration.mirror_chat !== false,
+                hasToken: !!integration.has_token,
+                robotId: integration.robot_id || '',
+                ownerId: integration.owner_id || '',
+                streamName: integration.stream_name || '',
+                ownerName: integration.owner_name || '',
+                managedStreamId: payload.managed_stream_id,
+                availableRobots: integration.available_robots ?? (!data.binding_changed
+                    && broadcastState.robotStreamer.managedStreamId === payload.managed_stream_id
+                    && broadcastState.robotStreamer.robotId === integration.robot_id ? broadcastState.robotStreamer.availableRobots : []),
+            };
+            const tokenEl = document.getElementById('bc-rsToken');
+            if (tokenEl) tokenEl.value = '';
+            syncRobotStreamerUI();
+            setRobotStreamerStatus('RobotStreamer settings saved.', 'success');
+        }
+        // Never restart a different slot or resurrect an earlier browser publish.
+        intent.finish();
         const restreamTargets = [...broadcastState.streams.entries()]
             .filter(([, state]) => state?.localStream && state.streamData?.managed_stream_id === payload.managed_stream_id)
             .map(([streamId]) => streamId);
         for (const streamId of restreamTargets) {
             const ss = getStreamState(streamId);
-            if (ss) ss._rsSlotIntegration = null;
+            if (ss) ss._rsSlotIntegration = integration;
         }
-        for (const streamId of restreamTargets) {
-            if (broadcastState.robotStreamer.enabled && isRsRestreamAssigned(streamId)) {
+        for (const streamId of data.changed === false ? [] : restreamTargets) {
+            if (integration.enabled && isRsRestreamAssigned(streamId)) {
                 stopRobotStreamerRestream(streamId, { quiet: true })
                     .catch(() => {})
-                    .finally(() => startRobotStreamerRestream(streamId).catch(() => {}));
+                    .finally(() => { if (intent() && getStreamState(streamId)?.streamData?.managed_stream_id === payload.managed_stream_id) startRobotStreamerRestream(streamId).catch(() => {}); });
             } else {
                 stopRobotStreamerRestream(streamId).catch(() => {});
             }
         }
-        toast('RobotStreamer settings saved', 'success');
+        if (panelCurrent()) toast('RobotStreamer settings saved', 'success');
     } catch (err) {
+        if (!intent() || !panelCurrent()) return;
         setRobotStreamerStatus(err.message || 'Failed to save RobotStreamer settings', 'error');
         toast(err.message || 'Failed to save RobotStreamer settings', 'error');
-    }
+    } finally { intent.finish(); }
 }
 
 /* ── Broadcast Chat Helper ───────────────────────────────────── */
@@ -4368,10 +4454,16 @@ let _lastRestreamStatuses = {};
 /** streamId → server-side RobotStreamer passthrough status (null when no relay session). */
 let _lastRsServerStatuses = {};
 async function pollRestreamStatus() {
+    const request = ++_rsServerPollVersion, action = _rsServerActionVersion;
     try {
         const data = await api('/restream/status');
+        if (request !== _rsServerPollVersion) return;
         _lastRestreamStatuses = data.statuses || {};
-        _lastRsServerStatuses = data.robotstreamer || {};
+        if (action === _rsServerActionVersion) {
+            _lastRsServerStatuses = data.robotstreamer || {};
+            const streamId = getRsRestreamSlotStreamId() || broadcastState.activeStreamId;
+            if (rsServerPassthrough() && streamId) showRsServerState(streamId, _lastRsServerStatuses[streamId]);
+        }
         updateRestreamControlPanel();
         updateRsRestreamSlotUI();
     } catch {
@@ -4386,7 +4478,8 @@ function rsServerPassthrough() {
 
 /** Server passthrough status for the RS slot's stream (or the active stream). */
 function rsServerStatusFor(streamId) {
-    const id = streamId || getRsRestreamSlotStreamId() || broadcastState.activeStreamId;
+    if (streamId) return _lastRsServerStatuses[streamId] || null;
+    const id = getRsRestreamSlotStreamId() || broadcastState.activeStreamId;
     if (id && _lastRsServerStatuses[id]) return _lastRsServerStatuses[id];
     // The server auto-starts the passthrough on go-live (OBS/WHIP sources never assign a
     // browser-side slot), so fall back to whichever of the user's live streams has a session.
@@ -4737,8 +4830,11 @@ async function startRobotStreamerRestream(streamId) {
     await ensureRobotStreamerLoaded();
 
     // Only the stream's own slot config counts: no slot config, no RobotStreamer.
-    const slotRs = ss._rsSlotIntegration
-        || await fetchSlotRsIntegration(ss.streamData?.managed_stream_id || null);
+    const slotId = ss.streamData?.managed_stream_id || null;
+    const current = rsSlotIntent(slotId);
+    if (!current()) return null;
+    const slotRs = ss._rsSlotIntegration || await fetchSlotRsIntegration(slotId);
+    if (!current() || ss.streamData?.managed_stream_id !== slotId) return null;
     if (slotRs) ss._rsSlotIntegration = slotRs;
 
     if (!slotRs) {
@@ -4757,7 +4853,7 @@ async function startRobotStreamerRestream(streamId) {
     // (double) encode. Skip the client publish entirely.
     if (slotRs.passthrough || broadcastState.robotStreamer?.passthrough) {
         console.log('[RS Restream] Server passthrough active — skipping browser publish for stream', streamId);
-        setRobotStreamerStatus('Restreaming to RobotStreamer via server (raw passthrough, no re-encode).', 'success', 'bc-rsLiveStatus');
+        showRsServerState(streamId, _lastRsServerStatuses[streamId], true);
         return null;
     }
 

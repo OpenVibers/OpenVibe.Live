@@ -4,12 +4,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const ws = fs.readFileSync(require('node:path').join(__dirname, '../public/js/broadcast-workspace.js'), 'utf8');
+const bc = fs.readFileSync(require('node:path').join(__dirname, '../public/js/broadcast.js'), 'utf8');
 function cut(a, b) {
     const first = ws.indexOf(a), last = ws.indexOf(b, first + 1);
     assert.ok(first >= 0 && last > first, a);
     return ws.slice(first, last);
 }
-const source = cut('let _wsSlotRsIntegration =', 'async function _wsLoadRestreamDests')
+const source = bc.slice(bc.indexOf('const _rsSlotIntegrationCache'), bc.indexOf('function rsSlotIntegrationUsable'))
+    + cut('let _wsSlotRsIntegration =', 'async function _wsLoadRestreamDests')
     + cut('function _wsApplySlotRsToLiveStreams', 'function _wsCanRelinkRestreamDest')
     + 'async function saveFixture(overlay) { const plat = {isRobotStreamer:true};'
     + cut('        // RobotStreamer — saved as a per-slot integration', '        const body = {')
@@ -31,7 +33,7 @@ function make() {
     const stream = { streamData: { managed_stream_id: 41 }, localStream: {}, _rsSlotIntegration: null };
     const context = vm.createContext({
         _wsState: { selectedId: 41 }, _wsRenderRestreamList() {}, updateRsRestreamSlotUI() {},
-        _rsSlotIntegrationCache: new Map(), broadcastState: { streams: new Map([[91, stream]]) },
+        broadcastState: { streams: new Map([[91, stream]]) },
         rsSlotIntegrationUsable: row => row?.enabled && row?.has_token && !!row?.robot_id,
         stopRobotStreamerRestream: (id) => { stops.push(id); return holdStop ? holdStop() : Promise.resolve(); },
         startRobotStreamerRestream: (id) => { starts.push([id, stream._rsSlotIntegration.robot_id]); return Promise.resolve(); },
@@ -109,5 +111,56 @@ const login = (row, robots, changed = true) => ({ integration: row, available_ro
         t.eval('_wsApplySlotRsToLiveStreams(41, {enabled:true,has_token:true,robot_id:"11"}, {changed:false})');
         await flush(); assert.equal(t.stops.length, before);
     }
+    {
+        const t = make();
+        t.seed(valid('9'));
+        let release;
+        t.responses.set('/robotstreamer/integration/login', () => new Promise(ok => { release = ok; }));
+        const older = t.eval('_wsRsLogin()');
+        t.fields.get(t.id('robot-input')).value = '22';
+        t.responses.set('/robotstreamer/integration', () => ({ integration: valid('22'), changed: true, binding_changed: true }));
+        await t.eval('saveFixture(overlay)');
+        release(login(valid('9'), list('9')));
+        await older;
+        assert.equal(t.stream._rsSlotIntegration.robot_id, '22', 'late Login must not replace the newer Save');
+    }
     console.log('RobotStreamer Studio: stored Login token, relink selection, late Validate, and browser restart fencing passed');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+
+// The browser uses the real relay phase from the Start reply, with either chat preference.
+(async () => {
+    const from = bc.indexOf('let _rsServerActionVersion');
+    const to = bc.indexOf('/** Start or retry RS restream', from);
+    assert.ok(from >= 0 && to > from);
+    for (const mirror_chat of [false, true]) {
+        let status; const notices = [];
+        const context = vm.createContext({
+            broadcastState: { activeStreamId: 91 }, getRsRestreamSlotStreamId: () => 91,
+            getStreamState: () => ({ streamData: { managed_stream_id: 41 } }),
+            rsSlotIntent: () => () => true, _lastRsServerStatuses: {},
+            updateRestreamControlPanel() {}, updateRsRestreamSlotUI() {},
+            setRobotStreamerStatus: (text, tone) => notices.push({ text, tone }),
+            api: async () => {
+                if (status === 'failed') throw new Error('RobotStreamer relay could not start');
+                return { status: { state: status, mirror_chat } };
+            }, toast() {},
+        });
+        vm.runInContext(bc.slice(from, to), context);
+        for (const [phase, tone, message] of [
+            ['starting', 'info', /starting/], ['restarting', 'info', /reconnecting/],
+            ['live', 'success', /Restreaming/], ['failed', 'error', /could not start/],
+        ]) {
+            status = phase;
+            notices.length = 0;
+            await vm.runInContext('startRsServerRestream(91)', context);
+            assert.match(notices[0].text, /starting/);
+            assert.equal(notices.at(-1).tone, tone, phase);
+            assert.match(notices.at(-1).text, message);
+            assert.equal(notices.some(n => n.tone === 'success'), phase === 'live');
+        }
+        const before = notices.length;
+        vm.runInContext("showRsServerState(92, { state: 'live' })", context);
+        assert.equal(notices.length, before, 'a different slot does not update the selected notice');
+    }
+    console.log('Broadcaster: truthful pending, reconnecting, live and refused Start in both modes');
 })().catch(err => { console.error(err); process.exitCode = 1; });
