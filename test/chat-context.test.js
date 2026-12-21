@@ -671,7 +671,9 @@ const waitFor = async (pred, what, ms = 3000) => {
             const writes = () => ingressCalls.filter(({ family }) => family === 'moderation').length;
             const initialWriteCount = writes();
             for (const id of [filtered, expired, outsider]) assert.deepStrictEqual((await client.readMessages({ id })).messages, []);
-            assert.strictEqual((await remove(outsider)).status, 403, 'out-of-scope selection is refused before write');
+            const denied = await remove(outsider);
+            assert.deepStrictEqual([denied.status, denied.body], [404, { error: 'Message not found' }],
+                'out-of-scope selection is refused before write');
             assert.strictEqual(await gone(outsider), 0);
             for (const code of [401, 403, 404, 503]) {
                 readState.scopeStatus = code;
@@ -685,7 +687,8 @@ const waitFor = async (pred, what, ms = 3000) => {
                 assert.strictEqual(await gone(filtered), 0);
             }
             readState.scopeReply = null;
-            assert.strictEqual((await remove(999999990)).status, 404);
+            const missing = await remove(999999990);
+            assert.deepStrictEqual([missing.status, missing.body], [404, { error: 'Message not found' }]);
             assert.strictEqual((await remove(filtered + 'a')).status, 400);
             assert.strictEqual(writes(), initialWriteCount);
             for (const id of [filtered, expired]) {
@@ -705,6 +708,11 @@ const waitFor = async (pred, what, ms = 3000) => {
             // (4)(6) The console routes: a text-only search says 501 and usernames match exactly; a
             // Chat outage answers 503 from every queue route, never an empty page or a 404.
             const adminToken = jwt.sign({ sub: String(admin), username: 'admin2', role: 'admin' }, keys.privateKey, { algorithm: 'RS256', issuer: ISS, expiresIn: 300 });
+            const globalId = await scoped(null, null, 1, null);
+            const staffDeletion = await call('POST', '/api/mod/delete-message', { token: adminToken, body: { message_id: globalId } });
+            assert.deepStrictEqual([staffDeletion.status, staffDeletion.body.ids], [200, [globalId]],
+                'site staff can still delete a stored global message');
+            assert.strictEqual(await gone(globalId), 1);
             const modGet = (path) => call('GET', `/api/mod${path}`, { token: adminToken });
             const textOnly = await modGet('/chat/search?q=hello');
             assert.strictEqual(textOnly.status, 501);

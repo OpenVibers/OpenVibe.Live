@@ -407,13 +407,14 @@ router.get('/chat/user/:userId', permissions.requireGlobalMod, async (req, res) 
 
 // ── Delete a single chat message ─────────────────────────────
 router.post('/delete-message', async (req, res) => {
+    const notFound = () => res.status(404).json({ error: 'Message not found' });
     try {
         const rawId = req.body?.message_id;
         const id = typeof rawId === 'number' || (typeof rawId === 'string' && /^[0-9]+$/.test(rawId)) ? Number(rawId) : NaN;
         if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: 'A valid message_id is required' });
 
         const scope = await chatReads.moderationMessageScope(id);
-        if (!scope) return res.status(404).json({ error: 'Message not found' });
+        if (!scope) return notFound();
 
         // Authorize using Chat's stored stream/channel, never a request-supplied scope.
         const isGlobal = permissions.isGlobalModOrAbove(req.user);
@@ -424,13 +425,14 @@ router.post('/delete-message', async (req, res) => {
                 const ownerChannel = await db.getChannelByUserId(scope.channel_user_id);
                 allowed = !!(ownerChannel && await permissions.canModerateChannel(req.user, ownerChannel.id));
             }
-            if (!allowed) return res.status(403).json({ error: 'You cannot moderate this stream' });
+            // Rows outside the caller's moderation scope are not visible through this route.
+            if (!allowed) return notFound();
         }
 
         // Chat deletes the row and broadcasts the delete to every surface it reached.
         const deleted = await delivery.moderate('delete-message', { id, deleted_by: req.user.id }, { key: `delete:${id}` });
         if (!Array.isArray(deleted?.ids)) return res.status(503).json({ error: 'Chat did not confirm the deletion' });
-        if (!deleted.ids.includes(id)) return res.status(404).json({ error: 'Message not found' });
+        if (!deleted.ids.includes(id)) return notFound();
 
         // Chat can attribute the audit from its soft-deleted row; Live never asks for the author.
         await delivery.logModeration({
