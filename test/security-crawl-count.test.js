@@ -23,5 +23,14 @@ const { crawlAll } = require('./security-crawl');
     assert.equal(answered.answered, 1, 'the request that got an answer is coverage');
     assert.deepStrictEqual(answered.missed, [], 'none of them is missed');
 
-    console.log('security-crawl-count: 2 checks passed');
+    // A request that hangs is coverage only when the route holds the connection open on purpose.
+    const hanging = { request: async () => ({ status: 0, text: '', headers: {}, timedOut: true }) };
+    const hung = await crawlAll(hanging, ['/api/thing'], { anonymous: {} }, () => ({}));
+    assert.equal(hung.heldOpen, 0, 'a hang on a route that answers is not coverage');
+    assert.equal(hung.hung.length, 1, 'it is listed as hung');
+    const live = await crawlAll(hanging, ['/api/live-events'], { anonymous: {} }, () => ({}));
+    assert.equal(live.heldOpen, 1, 'the route that holds the connection open on purpose is coverage');
+    assert.deepStrictEqual(live.hung, [], 'and it is not a hang');
+
+    console.log('security-crawl-count: 6 checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

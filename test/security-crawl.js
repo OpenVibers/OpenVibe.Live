@@ -221,11 +221,33 @@ function getPaths(srv, values, { query = '', extra = [] } = {}) {
 const GET_CONCURRENCY = 12;
 
 /**
+ * The routes that hold the connection open on purpose: the event streams. A request to one of them
+ * never ends, so the crawl counts it apart from the routes that answer. A request to any other
+ * route that hangs is a bug in the app, not coverage, and the suite says so: without this list a
+ * route that stopped answering could pass the crawl as if it had held the connection open.
+ */
+const LONG_LIVED = [/^\/api\/live-events(\?|$)/];
+
+/**
+ * How long the crawl waits for an answer. It waits longer than the longest wait inside this app
+ * (five seconds, for a service this app calls), because a route that waits for that service still
+ * answers - it must not be mistaken for a route that never answers.
+ */
+const GET_TIMEOUT = 6000;
+
+/** Does this path belong to a route that holds the connection open on purpose? */
+function isLongLived(path) {
+    return LONG_LIVED.some((re) => re.test(String(path)));
+}
+
+/**
  * GET every path as every person, a few requests at a time. `needlesFor(who)` names the values that
  * person must never see. Resolves { found: ['who: GET path → status carries label in its where'],
- * answered, timedOut: [paths], statuses: { '2xx': n, ... } }.
+ * answered, heldOpen (requests to a route that holds the connection open on purpose), hung (requests
+ * that hung on any other route, and are a bug rather than coverage), timedOut: [paths],
+ * statuses: { '2xx': n, ... } }.
  */
-async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONCURRENCY, timeoutMs = 3000 } = {}) {
+async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONCURRENCY, timeoutMs = GET_TIMEOUT } = {}) {
     const found = [];
     const timedOut = new Set();
     const statuses = {};
@@ -235,6 +257,7 @@ async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONC
     const jobs = [];
     let asked = 0;
     let heldOpen = 0;
+    const hung = [];
     const missed = [];
     for (const [who, headers] of Object.entries(people)) {
         const needles = needlesFor(who);
@@ -249,13 +272,17 @@ async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONC
                 r = await srv.request('GET', p, { headers, timeoutMs });
             } catch (e) { r = { status: 0, text: '', headers: {} }; missed.push(who + ' GET ' + p); }
             if (r.status) answered++;
-            if (r.timedOut) { timedOut.add(p); heldOpen++; }
+            if (r.timedOut) {
+                timedOut.add(p);
+                if (isLongLived(p)) heldOpen++;
+                else hung.push(who + ' GET ' + p);
+            }
             const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
             statuses[cls] = (statuses[cls] || 0) + 1;
             for (const l of leaks(r, needles)) found.push(`${who}: GET ${p} → ${r.status} carries ${l.label} in its ${l.where}`);
         }
     }));
-    return { found, answered, asked, heldOpen, missed, timedOut: [...timedOut], statuses };
+    return { found, answered, asked, heldOpen, hung, missed, timedOut: [...timedOut], statuses };
 }
 
-module.exports = { GET_CONCURRENCY, REPO, ISSUER, tempEnv, seed, networkKeys, boot, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };
+module.exports = { GET_CONCURRENCY, GET_TIMEOUT, LONG_LIVED, isLongLived, REPO, ISSUER, tempEnv, seed, networkKeys, boot, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };

@@ -180,7 +180,7 @@ function hits(text, needles) {
     let writeAsked = 0;
     let writeAnswered = 0;
     const writeMissed = [];
-    const writeHeld = [];
+    const writeHung = [];
     let writeMatrix = 0;
     try {
         result = await crawl.crawlAll(srv, paths, people, (who) => (who === 'site owner' ? envNeedles : allNeedles));
@@ -188,9 +188,13 @@ function hits(text, needles) {
         // got a response that could be read.
         const matrix = paths.length * Object.keys(people).length;
         assert.strictEqual(result.asked, matrix, `every path was asked as every person (${result.asked} of ${matrix})`);
+        console.log(`  (answers: ${JSON.stringify(result.statuses)}; held open past the timeout: ${result.timedOut.join(', ') || 'none'}; hung: ${[...new Set(result.hung)].join(', ') || 'none'})`);
         // Two routes hold the connection open on purpose (the live event stream), so a request to them
         // never ends: they are counted apart, and every other request must have got an answer.
-        assert.strictEqual(result.answered + result.heldOpen, matrix, `every request got a response or is one of the routes that hold the connection open (${result.answered} answered, ${result.heldOpen} held open, of ${matrix})`);
+        // A request that hung on any other route is a bug in the app, not a route that holds the
+        // connection open: it must not pass the crawl as if it had answered.
+        assert.deepStrictEqual(result.hung, [], `no request hung on a route that does not hold the connection open on purpose: ${[...new Set(result.hung)].join(", ")}`);
+        assert.strictEqual(result.answered + result.heldOpen + result.hung.length, matrix, `every request got a response, held the connection open on purpose, or hung (${result.answered} answered, ${result.heldOpen} held open, ${result.hung.length} hung, of ${matrix})`);
         assert.deepStrictEqual(result.missed, [], `every request reached the app: ${result.missed.join(", ")}`);
         // Error paths of writes: a drill refuses them all, and the refusal (like a body-parser error)
         // must not echo anything.
@@ -210,12 +214,12 @@ function hits(text, needles) {
                 try {
                     res = await srv.request(method, p, { headers: { ...headers, 'Content-Type': 'application/json' }, body: '{"broken": ', timeoutMs: 3000 });
                 } catch (e) { res = { status: 0, text: '', headers: {} }; writeMissed.push((who ? 'admin' : 'anonymous') + ' ' + method + ' ' + p); }
-                if (res.status) writeAnswered++; else writeHeld.push(method + ' ' + p);
+                if (res.status) writeAnswered++;
+                else writeHung.push(method + ' ' + p);
                 for (const l of crawl.leaks(res, allNeedles)) writes.push(`${who}: ${method} ${p} → ${res.status} carries ${l.label} in its ${l.where}`);
             }
         }));
     } finally { logs.stop(); }
-    console.log(`  (answers: ${JSON.stringify(result.statuses)}; held open past the timeout: ${result.timedOut.join(', ') || 'none'})`);
 
     await check('the crawl reached the server (most requests answered)', () => {
         process.stdout.write(`  ${paths.length * Object.keys(people).length} requests: ${paths.length} paths as ${Object.keys(people).length} people\n`);
@@ -226,7 +230,12 @@ function hits(text, needles) {
     });
     await check('refused writes with broken bodies echo no secret', () => {
         assert.strictEqual(writeAsked, writeMatrix, `every write route and path was asked as every identity (${writeAsked} of ${writeMatrix})`);
-        assert.strictEqual(writeAnswered + writeHeld.length, writeAsked, `every write request got a response or is one of the routes that hold the connection open (${writeAnswered} answered, ${writeHeld.length} held open, of ${writeAsked}): ${[...new Set(writeHeld)].join(", ")}`);
+        // A write that got no answer is not an answer: it is not counted as one, and it is named
+        // here. These are the routes that wait for a host this drill cannot reach (an outside
+        // service, an OAuth call), so they never answer here - and a route that never answers has
+        // no body to read, so there is nothing of it to leak either.
+        assert.strictEqual(writeAnswered + writeHung.length, writeAsked, `every write request was asked and every answer was read (${writeAnswered} answered, ${writeHung.length} without an answer, of ${writeAsked})`);
+        if (writeHung.length) process.stdout.write(`  ${writeHung.length} of ${writeAsked} writes got no answer (they wait for a host this drill cannot reach): ${[...new Set(writeHung)].join(", ")}\n`);
         assert.deepStrictEqual(writeMissed, [], `every write request reached the app and its answer could be read: ${writeMissed.join(", ")}`);
         process.stdout.write(`  ${writeAsked} write requests: every write route and path, as anonymous and as the admin\n`);
         assert.deepStrictEqual(writes, []);
