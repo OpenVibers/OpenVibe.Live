@@ -584,7 +584,7 @@ function _wsRenderPanel() {
                     <div id="bc-ws-restream-list" class="bc-ws-restream-list">
                         <div class="bc-ws-loading">Loading your destinations…</div>
                     </div>
-                    <button class="btn btn-small btn-outline" style="margin-top:8px" onclick="_wsAddRestreamDest()">
+                    <button id="ws-add-restream-destination" class="btn btn-small btn-outline" style="margin-top:8px" onclick="_wsAddRestreamDest()">
                         <i class="fa-solid fa-plus"></i> Add Destination
                     </button>
                 </div>
@@ -4567,14 +4567,14 @@ function _wsGetSlotRsFormData(slot) {
     const selectedRobot = document.querySelector('[name="ws-rs-rs-robot"]:checked')?.value;
     return {
         token,
-        robot_input: manualRobot || (token ? '' : selectedRobot || _wsSlotRsIntegration?.robot_id || ''),
+        robot_input: manualRobot || selectedRobot || _wsSlotRsIntegration?.robot_id || '',
         enabled: field('ws-rs-rs-enabled').checked,
         mirror_chat: field('ws-rs-rs-mirror-chat').checked,
         managed_stream_id: slot,
     };
 }
 
-async function _wsRsLogin(button, slot) {
+async function _wsRsLogin(button, slot, signal) {
     const user = document.getElementById('ws-rs-rs-username');
     const password = document.getElementById('ws-rs-rs-password');
     const user_name = user.value.trim();
@@ -4589,14 +4589,14 @@ async function _wsRsLogin(button, slot) {
     try {
         const data = await api('/robotstreamer/integration/login', {
             method: 'POST',
+            signal,
             body: { user_name, password: password.value, managed_stream_id: slot },
         });
         password.value = '';
-        if (_wsState.selectedId !== slot) return;
+        if (!isCurrent()) return;
         const integration = data.integration || {};
         const robots = data.available_robots || integration.available_robots || [];
-        _wsSlotRsIntegration = { ...integration, available_robots: robots };
-        if (!isCurrent()) return;
+        _wsSlotRsIntegration = { ...integration, available_robots: robots, robot_list_available: data.robot_list_available };
         const token = document.getElementById('ws-rs-rs-token');
         token.value = '';
         token.placeholder = 'Token saved for this slot';
@@ -4661,6 +4661,22 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     if (document.getElementById('ws-rs-platform')) return false;
     const slot = _wsState.selectedId;
     const trigger = document.activeElement;
+    const liveDest = trigger?.closest('[data-dest]')?.dataset.dest;
+    const liveAction = trigger?.dataset.ovri;
+    const studioDest = trigger?.closest('[data-restreamid]')?.dataset.restreamid;
+    const openerId = trigger?.id;
+    const restoreTrigger = () => {
+        let target = trigger?.isConnected && trigger !== document.body ? trigger : null;
+        if (!target && liveDest && liveAction) {
+            target = document.querySelector(`#bc-restream-control [data-dest="${CSS.escape(liveDest)}"] [data-ovri="${CSS.escape(liveAction)}"]`);
+        }
+        if (!target && studioDest) {
+            target = document.querySelector(`#bc-ws-restream-list [data-restreamid="${CSS.escape(studioDest)}"] button[title="Edit"]`);
+        }
+        if (!target && openerId) target = document.getElementById(openerId);
+        if (!target && !recovery) target = document.getElementById('ws-add-restream-destination');
+        target?.focus({ preventScroll: true });
+    };
     const isRsEdit = !!existing?.__rs;
     if (isRsEdit) existing = null; // RS config comes from _wsSlotRsIntegration, not a destination row
     _wsRestreamEditDestId = existing ? existing.id : null;
@@ -4844,6 +4860,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         return () => moved && document.activeElement === cancel;
     };
     let saving = false;
+    const loginController = new AbortController();
     const syncSave = () => {
         let ready;
         if (_wsRestreamPlatforms[platformField.value]?.isRobotStreamer) {
@@ -4856,8 +4873,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         save.disabled = saving || _wsState.selectedId !== slot || !ready;
     };
     const close = () => {
+        loginController.abort();
         overlay.remove();
-        trigger?.focus({ preventScroll: true });
+        restoreTrigger();
     };
     const tiles = overlay.querySelectorAll('[data-restream-platform]');
     tiles.forEach(tile => tile.addEventListener('click', () => {
@@ -4877,7 +4895,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     login.addEventListener('click', async () => {
         if (saving || _wsState.selectedId !== slot) return;
         const restoreFocus = holdFocus(login);
-        const pending = _wsRsLogin(login, slot);
+        const pending = _wsRsLogin(login, slot, loginController.signal);
         syncSave();
         await pending;
         if (overlay.isConnected) {
@@ -4932,7 +4950,12 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             }
             const data = await api('/robotstreamer/integration', { method: 'PUT', body });
             if (_wsState.selectedId === slot) {
-                _wsSlotRsIntegration = data.integration || null;
+                const integration = data.integration;
+                if (integration && integration.robot_list_available === null && _wsSlotRsIntegration) {
+                    integration.available_robots = _wsSlotRsIntegration.available_robots;
+                    integration.robot_list_available = _wsSlotRsIntegration.robot_list_available;
+                }
+                _wsSlotRsIntegration = integration || null;
                 _wsApplySlotRsToLiveStreams(slot, _wsSlotRsIntegration);
                 _wsRenderRestreamList();
             }
@@ -4980,12 +5003,16 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             }
             _wsRenderRestreamList();
         }
-        if (overlay.isConnected) close();
+        if (!recovery && overlay.isConnected) close();
         toast(isEdit ? 'Destination updated' : 'Destination added', 'success');
         if (recovery && typeof loadRestreamDestinations === 'function') {
-            await loadRestreamDestinations();
-            if (typeof pollRestreamStatus === 'function') await pollRestreamStatus();
-        }
+            try {
+                await loadRestreamDestinations();
+                if (typeof pollRestreamStatus === 'function') await pollRestreamStatus();
+            } finally {
+                if (overlay.isConnected) close();
+            }
+        } else if (overlay.isConnected) close();
     };
     save.onclick = async () => {
         if (saving || _wsState.selectedId !== slot) return;
@@ -5282,7 +5309,13 @@ function _wsRestreamPlatformChanged() {
         if (enabledEl && rs) enabledEl.checked = !!rs.enabled;
         if (mirrorEl && rs) mirrorEl.checked = rs.mirror_chat !== false;
         _wsPopulateSlotRsRobotCards(rs?.available_robots, rs);
-        if (rs?.robot_id) _wsSetSlotRsStatus(`Saved for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.`);
+        if (rs?.robot_list_available === false) {
+            _wsSetSlotRsStatus('RobotStreamer could not load the robot list. Try signing in again.', 'error');
+        } else if (rs?.robot_id) {
+            _wsSetSlotRsStatus(`Saved for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.`);
+        } else if (rs?.robot_list_available === true && !rs.available_robots?.length) {
+            _wsSetSlotRsStatus('No robots found. Create one on RobotStreamer, then sign in again.', 'error');
+        }
     } else {
         if (plat && urlInput && !urlInput.value) {
             urlInput.value = plat.defaultUrl || '';

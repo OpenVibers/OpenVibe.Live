@@ -70,6 +70,7 @@ let server;
     await assert.rejects(rs.upsertIntegration(1, { enabled: 1 }, null), /stream slot/);
 
     // ── Routes ───────────────────────────────────────────────────────────────────────
+    const validateConfiguration = rs.validateConfiguration;
     rs.validateConfiguration = async ({ token, robotInput }) => {
         if (!token) throw new Error('RobotStreamer token is required');
         return { fields: { token, robot_id: String(robotInput), stream_name: `Robot ${robotInput}`, last_validated_at: new Date().toISOString() }, availableRobots: [{ robot_id: String(robotInput), viewers: 3 }] };
@@ -125,11 +126,24 @@ let server;
     // Exercise the actual login service and mounted route. Only RobotStreamer's replies are stubbed.
     const loginPath = '/api/robotstreamer/integration/login';
     const loginBody = { user_name: 'robot-owner', password: 'fixture-password', managed_stream_id: a2 };
+    rs.validateConfiguration = validateConfiguration;
+    await db.upsertRobotStreamerIntegration(1, { owner_id: '42', owner_name: 'robot-owner' }, a2);
     let settings = [JSON.stringify({ robot_id: 31 }), { robot_id: 32 }, { robot_id: 33 }];
     let pageReads = 0;
     let directoryUnavailable = false;
-    rs._rsApiPost = async (path) => {
-        if (path === '/v1/login') return { status: 'ok', token: 'fixture-token', user_name: 'robot-owner' };
+    let heldLogin;
+    let loginStarted;
+    rs._rsApiPost = async (path, input) => {
+        if (path === '/v1/login') {
+            if (input.user_name === 'old-account') {
+                return new Promise(resolve => {
+                    heldLogin = () => resolve({ status: 'ok', token: 'old-fixture', user_name: 'old-account', user_id: 98 });
+                    loginStarted();
+                });
+            }
+            const owner = input.user_name === 'robot-owner';
+            return { status: 'ok', token: owner ? 'fixture-token' : 'second-fixture', user_name: input.user_name, user_id: owner ? 42 : 84 };
+        }
         if (path === '/v1/get_user_settings') {
             if (settings === null) throw new Error('settings unavailable');
             return { robots: settings, stream_key: 'fixture-stream-key' };
@@ -139,7 +153,7 @@ let server;
     rs.robotPageLoad = async () => {
         pageReads++;
         if (directoryUnavailable) throw new Error('directory unavailable');
-        return { robots: [{ robots: [
+        return { title_data: { owner_id: '42', owner_name: 'robot-owner' }, robots: [{ robots: [
             { robot_id: 31, status: 'offline', viewers: 0 },
             { robot_id: 32, status: 'online', viewers: 8 },
             { robot_id: 99, status: 'online', viewers: 10 },
@@ -155,6 +169,13 @@ let server;
     assert.strictEqual(pageReads, 1, 'one directory lookup for the entire account');
     assert.strictEqual(r.json.integration.robot_id, '777', 'login retains the slot target missing from this list');
     assert.ok(!/fixture-(token|password|stream-key)/.test(JSON.stringify(r.json)));
+    const getPath = `/api/robotstreamer/integration?managed_stream_id=${a2}`;
+    const reopened = await call('GET', getPath, 1);
+    assert.deepStrictEqual(reopened.json.integration.available_robots, r.json.available_robots, 'reopen and sign-in share only the account robots');
+    const validated = await call('POST', '/api/robotstreamer/integration/validate', 1,
+        { managed_stream_id: a2, robot_input: '32' });
+    assert.strictEqual(validated.status, 200);
+    assert.deepStrictEqual(validated.json.integration.available_robots, r.json.available_robots);
     settings = [{ robot_id: 32 }];
     directoryUnavailable = true;
     r = await call('POST', loginPath, 1, loginBody);
@@ -170,6 +191,24 @@ let server;
     settings = null;
     r = await call('POST', loginPath, 1, loginBody);
     assert.deepStrictEqual([r.json.robot_list_available, r.json.available_robots], [false, []]);
+    const offlineList = await call('GET', getPath, 1);
+    assert.strictEqual(offlineList.json.integration.robot_list_available, false);
+    assert.strictEqual(offlineList.json.integration.robot_id, '777');
+
+    const previousStarted = new Promise(resolve => { loginStarted = resolve; });
+    const previous = call('POST', loginPath, 1, { ...loginBody, user_name: 'old-account' });
+    await previousStarted;
+    settings = [{ robot_id: 82 }, { robot_id: 83 }];
+    const relink = await call('POST', loginPath, 1, { ...loginBody, user_name: 'new-account' });
+    assert.deepStrictEqual(
+        [relink.json.integration.owner_id, relink.json.integration.robot_id, relink.json.integration.chat_url],
+        ['84', '', ''], 'relink clears the former account’s robot and endpoints');
+    heldLogin();
+    assert.strictEqual((await previous).status, 409, 'a delayed sign-in cannot overwrite a newer one');
+    assert.strictEqual((await db.getRobotStreamerIntegrationBySlot(1, a2)).owner_id, '84');
+    const foreignRobot = await call('PUT', '/api/robotstreamer/integration', 1,
+        { managed_stream_id: a2, robot_input: '777' });
+    assert.strictEqual(foreignRobot.status, 400, 'the new account cannot save the former target');
     server.close();
 
     quiet('rs-slot-only: ok');

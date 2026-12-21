@@ -84,6 +84,7 @@ async function api(url, opts) {
         return { integration: { has_token: true, robot_id: opts.body.robot_input || savedRobot, enabled: 1, available_robots: robots } };
     }
     if (url === '/restream/destinations/22' && opts?.method === 'PUT') return { destination: { ...dest, ...opts.body } };
+    if (url === '/restream/destinations/11' && opts?.method === 'PUT') return { destination: { ...studio, ...opts.body, id: 11 } };
     if (url === '/restream/destinations/23/start' && opts?.method === 'POST') return { ok: true };
     if (url === '/restream/destinations/12/start' && opts?.method === 'POST') throw new Error();
     throw new Error('Unexpected fixture request');
@@ -142,11 +143,12 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
 
             await p.evaluate('currentSlot = 3; ' + q(edit) + '.click()');
             assert.deepEqual(await p.evaluate('[actions.at(-1).handled, !!document.getElementById("ws-rs-name"), notices.at(-1)[1]]'), [false, false, 'error']);
-            await p.evaluate('currentSlot = 2; ' + q(edit) + '.click()');
+            await p.evaluate('currentSlot = 2; ' + q(edit) + '.focus(); ' + q(edit) + '.click()');
             assert.deepEqual(await p.evaluate(`[actions.at(-1).handled, document.getElementById('ws-rs-name').value,
                 document.getElementById('ws-rs-stream-key').value, !!document.getElementById('ws-rs-connect')]`), [true, 'Go Live destination', '', false]);
             await p.evaluate("document.getElementById('ws-rs-name').value = 'Edited Go Live destination';document.getElementById('ws-rs-save').click()");
             await h.eventually(async () => assert.ok(await p.evaluate("!document.getElementById('ws-rs-name')")));
+            assert.ok(await p.evaluate(q(edit) + ' === document.activeElement'), 'Go Live returns focus after refreshing its actions');
             const saved = await p.evaluate("calls.find(x => x.method === 'PUT')");
             assert.equal(saved.url, '/restream/destinations/22');
             assert.equal(saved.body.name, 'Edited Go Live destination');
@@ -163,6 +165,17 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await h.eventually(async () => assert.deepEqual(await p.evaluate('notices.at(-1)'),
                 ['Could not start the restream. Try again or check the destination settings.', 'error']));
             assert.ok(await p.evaluate("!calls.some(x => x.url.includes('oauth'))"));
+            const studioEdit = '#bc-ws-restream-list [data-restreamid="11"] button[title="Edit"]';
+            for (const serverUrl of ['rtmp://relay.example/live', 'srt://relay.example:9000']) {
+                await p.evaluate(`(() => {
+                    ${q(studioEdit)}.focus(); ${q(studioEdit)}.click();
+                    const url = document.getElementById('ws-rs-server-url');
+                    url.value = '${serverUrl}';
+                    url.dispatchEvent(new Event('input', { bubbles: true }));
+                    document.getElementById('ws-rs-save').click();
+                })()`);
+                await h.eventually(async () => assert.ok(await p.evaluate(q(studioEdit) + ' === document.activeElement')));
+            }
             await p.evaluate('_wsShowRestreamForm()');
             assert.ok(await p.evaluate("!!document.querySelector('.bc-restream-sheet-body')"),
                 'the restream sheet has its own scrolling body and keeps the header and Save outside it');
@@ -225,11 +238,18 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await openRobot();
             await submitLogin();
             await h.eventually(async () => assert.equal(await p.evaluate(selected), '99'));
-            await p.evaluate(`document.querySelector('[name=ws-rs-rs-robot][value="33"]').click();
+            await escape();
+            const robotEdit = '#bc-ws-restream-list [data-restreamid="rs"] button[title="Edit"]';
+            await p.evaluate(`_wsRenderRestreamList(); ${q(robotEdit)}.focus(); ${q(robotEdit)}.click();
+                document.querySelector('[name=ws-rs-rs-robot][value="33"]').click();
+                const token = document.getElementById('ws-rs-rs-token');
+                token.value = 'pasted-fixture';
+                token.dispatchEvent(new Event('input', { bubbles: true }));
                 document.getElementById('ws-rs-save').click();`);
             await h.eventually(async () => assert.ok(await p.evaluate("!document.getElementById('ws-rs-save')")));
+            assert.ok(await p.evaluate(q(robotEdit) + ' === document.activeElement'), 'RobotStreamer restores focus to the replacement card opener');
             const robotSaves = await p.evaluate("calls.filter(x => x.url === '/robotstreamer/integration')");
-            assert.deepEqual(robotSaves.map(x => [x.body.managed_stream_id, x.body.robot_input, x.body.token || '']), [[1, undefined, ''], [1, '33', '']]);
+            assert.deepEqual(robotSaves.map(x => [x.body.managed_stream_id, x.body.robot_input, x.body.token || '']), [[1, undefined, ''], [1, '33', 'pasted-fixture']]);
             assert.equal(await p.evaluate("calls.some(x => x.url.includes('/validate'))"), false);
             assert.deepEqual(p.state.errors.filter((e) => e.source === 'exception'), []);
             await p.close();

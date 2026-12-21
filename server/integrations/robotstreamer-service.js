@@ -237,6 +237,7 @@ class RobotStreamerService {
             owner_name: row.owner_name || '',
             last_validated_at: row.last_validated_at || null,
             available_robots: extras.available_robots || [],
+            robot_list_available: extras.robot_list_available ?? null,
             passthrough: this._passthroughEnabledFor(row),
         };
     }
@@ -286,25 +287,6 @@ class RobotStreamerService {
         } catch {
             return null;
         }
-    }
-
-    extractAvailableRobots(pageData) {
-        const robots = [];
-        const seen = new Set();
-        for (const owner of pageData?.robots || []) {
-            for (const robot of owner?.robots || []) {
-                const robotId = String(robot.robot_id || '').trim();
-                if (!robotId || seen.has(robotId)) continue;
-                seen.add(robotId);
-                robots.push({
-                    robot_id: robotId,
-                    robot_name: robot.robot_name || `Robot ${robotId}`,
-                    status: robot.status || 'offline',
-                    viewers: Number(robot.viewers || 0),
-                });
-            }
-        }
-        return robots;
     }
 
     parseEndpoints(pageData) {
@@ -422,34 +404,34 @@ class RobotStreamerService {
         const token = String(login.token);
         const resolvedName = login.user_name || name;
 
-        let streamKey = '';
-        let robotListAvailable = false;
-        const robots = [];
-        try {
-            const settings = await this._rsApiPost('/v1/get_user_settings', { user_name: resolvedName, token });
-            streamKey = String(settings?.stream_key || '');
-            robotListAvailable = Array.isArray(settings?.robots);
-            for (const raw of robotListAvailable ? settings.robots.slice(0, 100) : []) {
-                const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
-                const robotId = String(robot?.robot_id ?? '').trim();
-                if (!/^\d+$/.test(robotId)) continue;
-                robots.push({ robot_id: robotId, robot_name: robot.robot_name || `Robot ${robotId}`,
-                    video_type: robot.video_type || '', status: 'unknown', viewers: null });
-            }
-        } catch (err) {
-            // The token is still valid if the account's settings could not be read.
-            console.warn('[RobotStreamer] get_user_settings failed:', err.message);
-        }
+        const account = { user_name: resolvedName, user_id: String(login.user_id ?? '') };
+        return { token, ...account, ...await this.getAccountRobots(token, account) };
+    }
 
-        // The account settings list contains configuration, while the robot page's directory has live state.
-        // One lookup covers the whole list. Only the signed-in account's known robot IDs leave this method.
-        if (robots.length) {
+    async getAccountRobots(token, account = this.decodeToken(token) || {}, pageData) {
+        let settings;
+        if (account.user_name) {
             try {
-                const page = await this.robotPageLoad(token, robots[0].robot_id);
-                const byId = new Map(robots.map(robot => [robot.robot_id, robot]));
+                settings = await this._rsApiPost('/v1/get_user_settings', { user_name: account.user_name, token });
+            } catch (err) {
+                console.warn('[RobotStreamer] get_user_settings failed:', err.message);
+            }
+        }
+        const robotListAvailable = Array.isArray(settings?.robots);
+        const robots = new Map();
+        for (const raw of robotListAvailable ? settings.robots.slice(0, 100) : []) {
+            const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
+            const id = String(robot?.robot_id ?? '').trim();
+            if (!/^\d+$/.test(id)) continue;
+            robots.set(id, { robot_id: id, robot_name: robot.robot_name || `Robot ${id}`,
+                video_type: robot.video_type || '', status: 'unknown', viewers: null });
+        }
+        if (robots.size) {
+            try {
+                const page = pageData ?? await this.robotPageLoad(token, robots.keys().next().value);
                 for (const owner of Array.isArray(page?.robots) ? page.robots.slice(0, 1000) : []) {
                     for (const listed of Array.isArray(owner?.robots) ? owner.robots.slice(0, 100) : []) {
-                        const robot = byId.get(String(listed?.robot_id ?? ''));
+                        const robot = robots.get(String(listed?.robot_id ?? ''));
                         if (!robot) continue;
                         const status = String(listed.status || '').toLowerCase();
                         if (status !== 'online' && status !== 'offline') continue;
@@ -461,41 +443,55 @@ class RobotStreamerService {
                 console.warn('[RobotStreamer] robot availability lookup failed:', err.message);
             }
         }
-
-        return {
-            token,
-            user_name: resolvedName,
-            user_id: login.user_id != null ? String(login.user_id) : '',
-            stream_key: streamKey,
-            robot_list_available: robotListAvailable,
-            robots,
-        };
+        return { robot_list_available: robotListAvailable, robots: [...robots.values()] };
     }
 
-    async validateConfiguration({ token, robotInput }) {
+    isSameAccount(row, account) {
+        if (row?.owner_id && account.user_id) return String(row.owner_id) === String(account.user_id);
+        return !!row?.owner_name && !!account.user_name &&
+            row.owner_name.toLowerCase() === account.user_name.toLowerCase();
+    }
+
+    async validateConfiguration({ token, robotInput, existing, login }) {
         const resolvedToken = String(token || '').trim();
         const robotId = this.normalizeRobotInput(robotInput);
         if (!resolvedToken) throw new Error('RobotStreamer token is required');
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
-        const tokenPayload = this.decodeToken(resolvedToken) || {};
+        const savedToken = existing?.token === resolvedToken;
+        const claims = this.decodeToken(resolvedToken) || {};
+        const account = login || {
+            user_id: claims.user_id || (savedToken ? existing.owner_id : ''),
+            user_name: claims.user_name || (savedToken ? existing.owner_name : ''),
+        };
+        const listing = login || await this.getAccountRobots(resolvedToken, account, pageData);
         const endpoints = this.parseEndpoints(pageData);
         const titleData = pageData?.title_data || {};
+        const listed = listing.robots.find(robot => robot.robot_id === robotId);
+        const savedRobot = savedToken && String(existing.robot_id) === robotId &&
+            this.isSameAccount(titleData, account);
+        const ownedRobot = listing.robot_list_available && this.isSameAccount(titleData, account);
+        if (!listed && !savedRobot && !ownedRobot) {
+            throw new Error(listing.robot_list_available
+                ? 'Choose a robot that belongs to this RobotStreamer account'
+                : 'RobotStreamer could not verify the account’s robot list. Try again.');
+        }
 
         return {
             fields: {
                 token: resolvedToken,
                 robot_id: robotId,
-                owner_id: String(titleData.owner_id || tokenPayload.user_id || '').trim(),
-                stream_name: titleData.robot_name || '',
-                owner_name: titleData.owner_name || tokenPayload.user_name || '',
+                owner_id: String(account.user_id || titleData.owner_id || '').trim(),
+                stream_name: titleData.robot_name || listed?.robot_name || '',
+                owner_name: account.user_name || titleData.owner_name || '',
                 chat_url: endpoints.chat_url || '',
                 control_url: endpoints.control_url || '',
                 rtc_sfu_url: endpoints.rtc_sfu_url || '',
                 last_validated_at: new Date().toISOString(),
             },
-            availableRobots: this.extractAvailableRobots(pageData),
+            availableRobots: listing.robots,
+            robotListAvailable: listing.robot_list_available,
         };
     }
 
@@ -516,19 +512,22 @@ class RobotStreamerService {
             || (!!updates.enabled && (!existing?.token || !existing?.robot_id));
 
         let availableRobots = [];
+        let robotListAvailable = null;
         if (needsValidation) {
             const validated = await this.validateConfiguration({
                 token: providedToken || existing?.token,
                 robotInput: providedRobot || existing?.robot_id,
+                existing,
             });
             Object.assign(updates, validated.fields);
             availableRobots = validated.availableRobots;
+            robotListAvailable = validated.robotListAvailable;
         }
 
         const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
         return {
             row,
-            integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
+            integration: this.sanitizeIntegration(row, { available_robots: availableRobots, robot_list_available: robotListAvailable }),
         };
     }
 
@@ -537,7 +536,7 @@ class RobotStreamerService {
         if (!slotId) return null;   // per slot only: there is no account-level row to refresh
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         if (!existing?.token || !existing?.robot_id) return existing;
-        const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
+        const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id, existing });
         return await db.upsertRobotStreamerIntegration(userId, {
             ...validated.fields,
             enabled: existing.enabled,
