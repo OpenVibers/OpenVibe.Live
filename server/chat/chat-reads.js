@@ -283,9 +283,11 @@ async function homeCounts(now = Date.now()) {
     try {
         const pending = reads.map(([, key, query, field]) => load(key, async () => {
             const result = await client.readStats({ kind: 'site', ...query });
-            if (!result || typeof result !== 'object' || Array.isArray(result)) throw unavailable(key);
+            if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, field)) {
+                throw unavailable(key);
+            }
             const value = result[field];
-            if (value == null) return null;
+            if (value === null) return null;
             if (!Number.isSafeInteger(value) || value < 0) throw unavailable(key);
             return value;
         }, () => null));

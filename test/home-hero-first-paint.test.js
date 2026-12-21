@@ -68,9 +68,11 @@ async function run() {
         let finishRead;
         const heldRead = new Promise(resolve => { finishRead = resolve; });
         chat.readStats = async () => heldRead;
-        const stalled = await getPulse();
-        assert.equal(stalled.chatMessages, null);
-        assert.deepEqual(stalled.chatCountOutages, ['chatMessages', 'weeklyActive', 'prevWeeklyActive'], 'the Home deadline is an outage too');
+        const stalled = await Promise.all([getPulse(), getHero().then(data => data.stats)]);
+        for (const stats of stalled) {
+            assert.equal(stats.chatMessages, null);
+            assert.deepEqual(stats.chatCountOutages, ['chatMessages', 'weeklyActive', 'prevWeeklyActive'], 'the Home deadline is an outage too');
+        }
         finishRead({ messages: 0, chatters: 123 });
         assert.equal((await getPulse()).chatMessages, 0, 'a later pulse can confirm zero after the read settles');
         chat.readStats = async () => counts;
@@ -146,6 +148,26 @@ async function run() {
         for (const stats of [(await getHero()).stats, await getPulse()]) {
             assert.equal(stats.chatMessages, 0);
             assert.equal(stats.weeklyActive, 123);
+        }
+        // Missing fields, a missing body, and refusal don't confirm an explicit null.
+        for (const reply of [{ chatters: 4 }, null, new Error('refused')]) {
+            reads._reset();
+            chat.readStats = async ({ since, until }) => {
+                if (until != null) return { chatters: null };
+                if (since != null) return { chatters: 0 };
+                if (reply instanceof Error) throw reply;
+                return reply;
+            };
+            for (const stats of [(await getHero()).stats, await getPulse()]) {
+                assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [null, 0, null]);
+                assert.deepEqual(stats.chatCountOutages, ['chatMessages'], 'missing Chat data never confirms null');
+            }
+            reads._age(reads.CACHE_TTL_MS + 1);
+            chat.readStats = async () => ({ messages: 66, chatters: 9 });
+            for (const stats of [(await getHero()).stats, await getPulse()]) {
+                assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [66, 9, 9]);
+                assert.deepEqual(stats.chatCountOutages, []);
+            }
         }
         // Resolve each window independently, even with the stale DB baseline above. All three
         // request paths must distinguish a verified zero from an unavailable window.

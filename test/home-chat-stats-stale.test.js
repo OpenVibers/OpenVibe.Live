@@ -201,6 +201,53 @@ function mountedFixture() {
             assert.equal(home.wrap.querySelector('[data-metric="follows"] .hero-stat-num').textContent, '19', label);
         }
     }
+    // A confirmed value can be zero, positive or explicitly unavailable. Two later
+    // outages must retain it, even if the original full load has yet to mount the board.
+    for (const fullFirst of [false, true]) {
+        for (const count of [0, 42, null]) {
+            home = mountedFixture();
+            const returning = run('loadHeroData()');
+            const full = requests.shift();
+            if (fullFirst) {
+                full.resolve({ stats: fullStats });
+                await returning;
+            }
+            for (const answer of [{ chatMessages: count, weeklyActive: 8 }, { weeklyActive: 9 }, null]) {
+                const poll = nextPoll();
+                const live = requests.shift();
+                if (answer) live.resolve(answer);
+                else live.reject(Error('offline'));
+                await poll;
+            }
+            if (!fullFirst) {
+                full.resolve({ stats: fullStats });
+                await returning;
+            }
+            const display = count === null ? '—' : String(count);
+            assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), [display, display], 'an older full response cannot overwrite a confirmed Message total');
+            assert.deepEqual(boardCounts(home.wrap, 'weeklyActive'), ['9', '9'], 'a partial response confirms the fields it carries');
+            assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"][data-stat-stale]').length, count === null ? 0 : 2);
+        }
+    }
+
+    home = mountedFixture();
+    const messagesBoard = run('loadHeroData()');
+    const recent = { messages: { w: 14, pw: 7 } };
+    requests.shift().resolve({ stats: { ...fullStats, recent } });
+    await messagesBoard;
+    const messageDelta = () => [...home.wrap.querySelectorAll('[data-stat="chatMessages"] .hero-stat-pair')];
+    assert.equal(messageDelta().length, 2);
+    const messageOutage = nextPoll();
+    requests.shift().resolve({ weeklyActive: 6, prevWeeklyActive: 4 });
+    await messageOutage;
+    assert.equal(messageDelta().length, 0);
+    assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"] .hero-stat-stale-note').length, 2);
+    const messageRecovery = nextPoll();
+    requests.shift().resolve({ ...fullStats, recent: { messages: { w: 20, pw: 10 } } });
+    await messageRecovery;
+    assert.deepEqual(messageDelta().map(delta => delta.querySelector('b')?.textContent), ['+20', '+20']);
+    assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"] .hero-stat-stale-note').length, 0);
+
     home = mountedFixture();
     const departed = run('loadHeroData()');
     const departedRequest = requests.shift();
