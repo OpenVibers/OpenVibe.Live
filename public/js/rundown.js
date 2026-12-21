@@ -51,14 +51,24 @@ function _rdName(u) { return u ? (u.display_name || u.username) : ''; }
 function _rdUserHref(u) { return `/rundown/${encodeURIComponent(u.username)}`; }
 function _rdChannelHref(u) { return typeof channelPath === 'function' ? channelPath(u.username) : `/@${encodeURIComponent(u.username)}`; }
 const RD_AVATAR_HOSTS = new Set(['openvibe.network', 'openvibe.media', 'openvibe.community']);
+const RD_AVATAR_LOCAL = /^\/(?:f|data\/avatars)\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
 function _rdAvatar(user, size, cls = '') {
     const initial = _rdEsc((_rdName(user) || '').trim().charAt(0).toUpperCase() || '?');
     const attrs = cls ? ` class="${cls}"` : '';
-    let url;
-    try { url = new URL(user.avatar_url); } catch { /* missing or invalid */ }
-    if (!url || url.protocol !== 'https:') return `<span${attrs} aria-hidden="true">${initial}</span>`;
-    // Share the image proxy used by the home digest and social previews to stay within the page's img-src.
-    const src = RD_AVATAR_HOSTS.has(url.hostname) ? url.href : `/api/img-proxy?url=${encodeURIComponent(url.href)}`;
+    const saved = user.avatar_url;
+    let src = '';
+    if (typeof saved === 'string' && RD_AVATAR_LOCAL.test(saved)) {
+        // Older uploads use Live's Media file proxy or its dedicated avatar store.
+        src = saved;
+    } else {
+        let url;
+        try { url = new URL(saved); } catch { /* missing or invalid */ }
+        if (url?.protocol === 'https:') {
+            // Share the image proxy used by the home digest and social previews to stay within the page's img-src.
+            src = RD_AVATAR_HOSTS.has(url.hostname) ? url.href : `/api/img-proxy?url=${encodeURIComponent(url.href)}`;
+        }
+    }
+    if (!src) return `<span${attrs} aria-hidden="true">${initial}</span>`;
     return `<img${attrs} src="${_rdEsc(src)}" alt="" loading="lazy" width="${size}" height="${size}" data-initial="${initial}" onerror="const fallback=document.createElement('span');fallback.className=this.className;fallback.setAttribute('aria-hidden','true');fallback.textContent=this.dataset.initial;this.replaceWith(fallback)">`;
 }
 function _rdAv(u, size = 36) {
