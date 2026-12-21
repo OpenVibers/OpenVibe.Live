@@ -23,6 +23,8 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const h = require('openvibe-shared/browser-harness');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
+const embedHtml = require('../server/streaming/channel-embed').html;
 const { gotoReady, localChromeArgs } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('stream-pip-popout-chrome: skipped (no Chrome)'); process.exit(0); }
@@ -32,14 +34,14 @@ const pipJs = fs.readFileSync(path.join(root, 'public/js/stream-pip.js'), 'utf8'
 const pipCss = fs.readFileSync(path.join(root, 'public/css/features/pip.css'), 'utf8');
 const embedJs = fs.readFileSync(path.join(root, 'public/js/channel-embed.js'), 'utf8');
 
-const page = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+const page = (theme) => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>PiP pop-out</title>
-<style>body{margin:0;background:#0a0f1c;font:14px system-ui}#video-container{position:relative;width:960px;height:540px;background:#111}</style>
+<style>:root{${Object.entries(theme.variables).map(([k, v]) => k + ':' + v).join(';')}}body{margin:0;background:var(--bg-primary);font:14px system-ui}#video-container{position:relative;width:min(960px,100%);height:540px;background:#111}</style>
 <div id="video-container"><video id="main" muted playsinline></video></div>
 <script>
 window.OVFloat = { attach(el, opts) {
     const geom = { x: .6, y: .65, w: .25, mode: 'dock', tuck: null, muted: true, at: 0 };
-    el.style.position = 'absolute'; el.style.left = '60%'; el.style.top = '62%'; el.style.width = '300px'; el.style.height = '170px';
+    el.style.position = 'absolute'; el.style.right = '12px'; el.style.top = '62%'; el.style.width = 'min(300px,80%)'; el.style.height = '170px';
     opts.frame && opts.frame.appendChild(el);
     return { geom: () => ({ ...geom }), set(p) { Object.assign(geom, p); },
         settle() {}, save() {}, destroy() {}, tuck() {}, untuck() {}, reset() {}, toggleMode() {}, setAspect() {}, metrics: () => ({ rw: 960 }) };
@@ -66,29 +68,36 @@ window.fetch = async () => ({ ok: true, json: async () => ({ pips: JSON.parse(JS
 
 // The embed page the pop-out window loads: the real channel-embed.js over a stubbed channel + player.
 let embedStreams = [];
-const embedPage = () => `<!doctype html><meta charset="utf-8"><title>embed</title>
-<div id="video-container" data-ov-embed-origins="[]">
-<video id="video-element" muted playsinline></video>
-<div id="live" hidden></div><div id="offline"></div>
-<div id="gate" style="display:none"><button id="continue" type="button">Continue</button></div>
-<button id="btn-volume" type="button"></button><button id="btn-play-pause" type="button"></button>
-</div>
-<script>
+const embedFixture = () => `
 window.__started = []; window.__destroyed = 0;
 window.initPlayer = (s) => { window.__started.push(s.id); };
 window.destroyPlayer = () => { window.__destroyed++; };
-window.fetch = async () => ({ ok: true, json: async () => ({ liveStreams: ${JSON.stringify(embedStreams)}, channel: { username: 'alex', display_name: 'Alex', avatar_url: '' } }) });
-</script>
-<script>${embedJs}</script>`;
+window.fetch = async () => ({ ok: true, json: async () => ({ streams: ${JSON.stringify(embedStreams)}, channel: { username: 'alex', display_name: 'Alex', avatar_url: '' } }) });
+`;
 
+const themes = BUILTIN_THEMES.filter(({ id }) => id === 'paper' || id === 'vibe');
 const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html' });
-    res.end(req.url.startsWith('/embed/') ? embedPage() : page);
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname.startsWith('/embed/')) {
+        res.setHeader('Content-Type', 'text/html');
+        return res.end(embedHtml());
+    }
+    const js = {
+        '/js/dvr-time.js': '',
+        '/js/stream-player.js': embedFixture(),
+        '/js/channel-embed.js': embedJs,
+    };
+    if (Object.hasOwn(js, url.pathname)) {
+        res.setHeader('Content-Type', 'text/javascript');
+        return res.end(js[url.pathname]);
+    }
+    res.setHeader('Content-Type', 'text/html');
+    res.end(page(themes.find(({ id }) => id === url.searchParams.get('theme')) || themes[0]));
 });
 const ev = (p, expr) => p.evaluate(expr);
 
-async function flow(p, width, base, context, browser) {
-    const L = `${width}px`;
+async function flow(p, width, theme, base, context, browser) {
+    const L = `${width}px ${theme}`;
     const box = () => ev(p, `document.querySelector('.ov-pip')`);
     const waitBox = async () => h.eventually(async () => assert.ok(await box(), 'box drawn'), { timeout: 9000, every: 50 });
     const loadEmbed = async (urlPath, streams) => {
@@ -133,14 +142,14 @@ async function flow(p, width, base, context, browser) {
 
     const opens = await ev(p, `window.__opens.map((o) => ({ url: o.url, name: o.name, features: o.features }))`);
     assert.strictEqual(opens.length, 1, `${L}: exactly one window opened`);
-    assert.strictEqual(opens[0].url, '/embed/alex?stream=900&sound=1', `${L}: the embed is asked for this stream, with Listen's sound`);
+    assert.strictEqual(opens[0].url, '/embed/alex?stream=900&source=222&sound=1', `${L}: the embed is asked for this stream, with Listen's sound`);
     assert.match(opens[0].features, /width=480/, `${L}: about 480 wide`);
     assert.ok(await ev(p, `window.__flv.destroyed`) >= 1, `${L}: the in-page session stepped aside (torn down, not doubled)`);
 
     // The embed really loads that URL: two live streams, the asked-for one is SECOND — it must play 900
     // (not the first live feed), unmuted under Listen.
     {
-        const ep = await loadEmbed(opens[0].url, [{ id: 901, is_live: true, title: 'Other' }, { id: 900, is_live: true, title: 'Cam2' }]);
+        const ep = await loadEmbed(opens[0].url, [{ id: 901, is_live: true, title: 'Other' }, { id: 900, managed_stream_id: 222, is_live: true, title: 'Cam2' }]);
         await h.eventually(async () => assert.deepStrictEqual(await ev(ep, `window.__started`), [900], 'embed plays the exact stream'), { timeout: 9000, every: 50 });
         assert.strictEqual(await ev(ep, `document.getElementById('video-element').muted`), false, `${L}: the popup starts with Listen's sound`);
         await ep.close();
@@ -151,6 +160,13 @@ async function flow(p, width, base, context, browser) {
         const ep = await loadEmbed(opens[0].url, [{ id: 901, is_live: true, title: 'Other' }]);
         await h.eventually(async () => assert.strictEqual(await ev(ep, `document.getElementById('offline').style.display`), 'block', 'embed shows unavailable'), { timeout: 9000, every: 50 });
         assert.deepStrictEqual(await ev(ep, `window.__started`), [], `${L}: no fallback to an unrelated feed`);
+        await ep.close();
+    }
+
+    // A replacement with a new broadcast ID (the same managed camera) starts in the same popup.
+    {
+        const ep = await loadEmbed(opens[0].url, [{ id: 901, managed_stream_id: 11, is_live: true }, { id: 905, managed_stream_id: 222, is_live: true }]);
+        await h.eventually(async () => assert.deepStrictEqual(await ev(ep, `window.__started`), [905], 'embed follows the selected slot'), { timeout: 9000, every: 50 });
         await ep.close();
     }
 
@@ -194,7 +210,13 @@ async function flow(p, width, base, context, browser) {
     await ev(p, `document.querySelector('.ov-pip').style.width = '200px'; window.__blockOpen = true;
         document.querySelector('[data-act="popout"]').click()`);
     await h.eventually(async () => assert.ok((await ev(p, `document.querySelector('.ov-pip-state-t')?.textContent || ''`)).includes('Pop-up blocked'), 'blocked note text'), { timeout: 9000, every: 50 });
-    assert.notStrictEqual(await ev(p, `getComputedStyle(document.querySelector('.ov-pip-state-t')).display`), 'none', `${L}: blocked note visible on a compact box`);
+    await ev(p, `window.__fireFlvError()`);
+    assert.match(await ev(p, `document.querySelector('.ov-pip-state-t').textContent`), /Pop-up blocked/, `${L}: media errors cannot replace the note`);
+    await h.eventually(async () => assert.ok(await ev(p, `(() => {
+        const note = document.querySelector('.ov-pip-state-t');
+        const {left, right, width} = note.getBoundingClientRect();
+        return width > 0 && left >= 0 && right <= document.documentElement.clientWidth && getComputedStyle(note.parentNode).opacity > 0.5;
+    })()`), `${L}: blocked note visible and entirely in the compact box`), { timeout: 1500, every: 30 });
     assert.strictEqual(await ev(p, `document.querySelector('.ov-pip').classList.contains('is-popped')`), false, `${L}: a blocked pop-out steps nothing aside`);
     await ev(p, `window.__blockOpen = false; document.querySelector('.ov-pip').style.width = ''`);
 
@@ -225,16 +247,24 @@ async function flow(p, width, base, context, browser) {
     let browser = null;
     try {
         browser = await h.launch({ tmpDir: tmp, args: localChromeArgs });
+        assert.strictEqual(themes.length, 2, 'real Paper and Vibe tokens are present');
         for (const width of [1280, 390]) {
-            const context = await browser.newContext();
-            const p = await h.openPage(browser, context, { width, height: 800 });
-            await gotoReady(p, base, { timeout: 20000 });
-            await flow(p, width, base, context, browser);
-            await p.close();
-            await context.dispose();
-            console.log(`ok ${width}px`);
+            for (const { id } of themes) {
+                const context = await browser.newContext();
+                const p = await h.openPage(browser, context, { width, height: 800 });
+                try {
+                    await gotoReady(p, base + '?theme=' + id, { timeout: 20000 });
+                    const expected = id === 'paper' ? 'rgb(250, 248, 245)' : 'rgb(10, 15, 28)';
+                    assert.equal(await ev(p, `getComputedStyle(document.body).backgroundColor`), expected);
+                    await flow(p, width, id, base, context, browser);
+                    console.log(`ok ${width}px ${id}`);
+                } finally {
+                    await p.close();
+                    await context.dispose();
+                }
+            }
         }
-        console.log('stream-pip-popout-chrome: native wording, fallback window for the chosen camera with Listen sound, embed really loads (exact or unavailable), raced close restores exactly one, removal restores none, focus back after button and P launches, compact blocked note, legacy P untouched: passed at 1280 and 390');
+        console.log('stream-pip-popout-chrome: native wording, fallback window for the chosen camera with Listen sound, embed really loads (exact or unavailable), raced close restores exactly one, removal restores none, focus back after button and P launches, compact blocked note, legacy P untouched: passed at 1280 and 390 in Paper and Vibe');
     } finally {
         if (browser) await browser.close().catch(() => {});
         server.close();

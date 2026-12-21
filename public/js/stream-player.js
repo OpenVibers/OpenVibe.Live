@@ -5026,6 +5026,7 @@ function setVolume(v) {
             vid.muted = muted;
         }
     }
+    if (typeof window.OVChannelEmbedMuted === 'boolean') return; // Embed audio is local.
     try {
         if (options.persistLevel !== false) localStorage.setItem(PLAYER_VOLUME_KEY, String(Math.round(volume * 100)));
         localStorage.setItem(PLAYER_MUTED_KEY, muted ? '1' : '0');
@@ -5050,6 +5051,7 @@ function getSavedVolume() {
 }
 
 function getSavedMuted() {
+    if (typeof window.OVChannelEmbedMuted === 'boolean') return window.OVChannelEmbedMuted;
     if (window.OVChannelEmbedForceMuted) return true;
     const P = window.OVPlayerPrefs;
     if (P && P._state && 'mute' in P._state().v) return !!P.get('mute');
@@ -5066,11 +5068,7 @@ function getSavedMuted() {
 function _prefsAudioApply() {
     const P = window.OVPlayerPrefs;
     if (!P) return;
-    const st = P._state ? P._state() : { v: {} };
-    const volume = 'volume' in st.v ? P.get('volume') : getSavedVolume() / 100;
-    // An embed's forced mute is authoritative (22:21): applying a synced unmuted choice
-    // must never unmute an embed without a user gesture -- getSavedMuted enforces it.
-    const muted = 'mute' in st.v && !window.OVChannelEmbedForceMuted ? P.get('mute') : getSavedMuted();
+    const { volume, muted } = getSavedPlayerAudioState();
     setVolume(volume, { muted, persistLevel: false });
     const slider = document.getElementById('volume-slider');
     if (slider) slider.value = Math.round(volume * 100);
@@ -5097,7 +5095,7 @@ _ensurePlayerPrefs();
 
 function getSavedPlayerAudioState() {
     return {
-        volume: getSavedVolume() / 100,
+        volume: (getSavedVolume() || (window.OVChannelEmbedMuted === false ? 75 : 0)) / 100,
         muted: getSavedMuted(),
     };
 }
@@ -5305,7 +5303,7 @@ function unlockSound() {
         // Still refused (no real activation, e.g. a synthetic event): muted again, and the hint comes back.
         video.play().catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
     }
-    try { localStorage.setItem(PLAYER_MUTED_KEY, '0'); } catch {}
+    if (window.OVChannelEmbedMuted === undefined) { try { localStorage.setItem(PLAYER_MUTED_KEY, '0'); } catch {} }
     const slider = document.getElementById('volume-slider');
     if (slider) slider.value = Math.round(vol * 100);
     const volBtn = document.getElementById('btn-volume');

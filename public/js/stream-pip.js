@@ -175,6 +175,10 @@
     function setState(o, state) {
         if (!o.el || o.state === state) return;
         o.state = state;
+        if (!o.noteTimer) paintState(o, state);
+    }
+
+    function paintState(o, state, text) {
         o.el.dataset.state = state;
         o.el.classList.toggle('is-offline', state === 'offline');
         const s = o.el.querySelector('.ov-pip-state');
@@ -183,7 +187,7 @@
         const mark = s.querySelector('.ov-mark');
         if (mark) mark.setAttribute('data-state', state === 'offline' ? 'sleep' : 'busy');
         const t = s.querySelector('.ov-pip-state-t');
-        if (t && STATE_TEXT[state]) t.textContent = STATE_TEXT[state](label);
+        if (t) t.textContent = text ?? STATE_TEXT[state]?.(label) ?? '';
     }
 
     function build(o, container) {
@@ -346,39 +350,42 @@
     /** Show one line on the state pill for a few seconds, then hand the pill back to the session state. */
     function note(o, text) {
         if (!o.el) return;
-        const prev = o.state;
-        o.state = null;   // force the repaint below even when the state word does not change
-        setState(o, 'waiting');
-        o.el.classList.add('is-note');   // the text shows even where the compact box hides its wait line (round 2)
-        const t = o.el.querySelector('.ov-pip-state-t');
-        if (t) t.textContent = text;
         clearTimeout(o.noteTimer);
-        o.noteTimer = setTimeout(() => {
-            if (o.closed || !o.el) return;
-            o.el.classList.remove('is-note');
-            o.state = null;
-            setState(o, prev === 'waiting' ? 'connecting' : prev);
-        }, 3500);
+        o.el.classList.add('is-note');   // show the note even where the compact box hides its wait line
+        paintState(o, 'waiting', text);
+        o.noteTimer = setTimeout(() => clearNote(o), 3500);
+    }
+
+    function clearNote(o) {
+        if (!o.noteTimer) return;
+        clearTimeout(o.noteTimer);
+        o.noteTimer = null;
+        if (o.closed || !o.el) return;
+        o.el.classList.remove('is-note');
+        paintState(o, o.state);
     }
 
     function popWindow(o) {
         if (popOpen(o)) { try { o.popWin.focus(); } catch { /* */ } return; }
         const user = o.pip.username;
         if (!user || !o.el) return;
-        // Ask the embed for THIS camera (its stream id, its slot as fallback): a bare /embed/<user> plays
-        // the person's first live slot, which may not be the one this PiP shows (review FIX on #1630).
-        const qs = `?stream=${encodeURIComponent(o.pip.stream_id)}${o.pip.slug ? `&slot=${encodeURIComponent(o.pip.slug)}` : ''}${o.listening ? '&sound=1' : ''}`;
-        const win = window.open(`/embed/${encodeURIComponent(user)}${qs}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
+        // The managed slot survives camera restarts and renames. The session and slug also let an older
+        // embed recognize the original stream if the page and popup are served by different versions.
+        const qs = new URLSearchParams({ stream: o.pip.stream_id, source: o.pip.source_msid });
+        if (o.pip.slug) qs.set('slot', o.pip.slug);
+        if (o.listening) qs.set('sound', '1');
+        const hadFocus = o.el.contains(document.activeElement);
+        const win = window.open(`/embed/${encodeURIComponent(user)}?${qs}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
         if (!win) {
             console.warn('[PiP] pop-out window was blocked');
             note(o, 'Pop-up blocked — allow pop-ups on this site, then try again');
             return;
         }
         o.popWin = win;
-        // Focus anywhere inside the box (the box itself for P, its pop-out button for a click) is handed back
-        // to the box on return, so the next P works at once (round 2: a button launch must not lose it).
-        o.popHadFocus = !!(document.activeElement && o.el.contains(document.activeElement));
-        o.popBusy = true;   // from here until the close check claims the one restore, nothing may start a player
+        o.popHadFocus = hadFocus;
+        o.popBusy = true;   // no in-page player until the close check claims the one restore
+        clearNote(o);
+        clearRetries(o);
         teardown(o);
         o.el.classList.add('is-popped');
         const btn = o.el.querySelector('[data-act="popout"]');
@@ -389,6 +396,11 @@
             clearInterval(o.popTimer); o.popTimer = null; o.popWin = null;
             o.popBusy = false;   // this tick claims the restore: any poll landing from here works on the restored session, never a second one
             if (o.closed || !alive(o) || !o.el) return;
+            if (!o.pip.live || !o.pip.stream_id) {
+                host.overlays.delete(o.pip.source_msid);
+                close(o, false);
+                return;
+            }
             o.el.classList.remove('is-popped');
             if (btn) btn.setAttribute('aria-pressed', 'false');
             if (!reduced()) {
@@ -399,7 +411,11 @@
             }
             connect(o);   // the one resumed session (connect() tears any stale one down first)
             if (o.listening) { const m = mainVideo(o); if (m) m.muted = true; }   // Listen's main-mute, restored
-            if (o.popHadFocus || document.activeElement === document.body) { try { o.el.focus({ preventScroll: true }); } catch { /* */ } }
+            // Leave another control (e.g. Chat) alone if the viewer went there while the popup was open.
+            const focused = document.activeElement;
+            if (o.popHadFocus && (focused === document.body || o.el.contains(focused))) {
+                try { o.el.focus({ preventScroll: true }); } catch { /* */ }
+            }
             o.popHadFocus = false;
         }, 500);
     }
@@ -502,12 +518,19 @@
         o.flv = null;
     }
 
+    function clearRetries(o) {
+        clearTimeout(o.retryTimer);
+        o.retryTimer = 0;
+        o.retryLater = false;
+    }
+
     async function connect(o) {
         // Stepped aside into its pop-out window: no reconnect from any queued retry, source change or
         // visibility wake may run behind the window's back (review FIX on #1630). popBusy extends the hold
         // across the close check itself (round 2): a poll landing between the window closing and that check
         // must not start a player the restore then replaces — the check claims the one resumed session.
-        if (popOpen(o) || o.popBusy) return;
+        if (!alive(o) || !o.pip.live || !o.pip.stream_id || popOpen(o) || o.popBusy) return;
+        clearRetries(o); // a real connection consumes both a queued retry and one parked for visibility
         const videoEl = o.el.querySelector('.ov-pip-video');
         teardown(o);
         const session = o.session;
@@ -553,7 +576,7 @@
             if (o.closed) { clearInterval(o.watch); return; }
             if (document.hidden) return;
             if (popOpen(o) || o.popBusy) return;   // in its pop-out window: no stall/retry reconnect behind its back
-            if (o.retryLater) { o.retryLater = false; connect(o); return; }
+            if (o.retryLater) { connect(o); return; }
             const idle = performance.now() - Math.max(o.lastFrame || 0, o.started || 0);
             if (o.state === 'live' && idle > STALL_MS) setState(o, 'waiting');
             else if (o.state === 'waiting' && idle > RETRY_MS && !o.retryTimer) connect(o);
@@ -570,7 +593,7 @@
         try { o.popWin?.close(); } catch { /* */ } o.popWin = null;
         clearTimeout(o.noteTimer);
         clearInterval(o.watch);
-        clearTimeout(o.retryTimer);
+        clearRetries(o);
         clearTimeout(o.landTimer);
         teardown(o);
         const el = o.el;
@@ -584,16 +607,24 @@
     /** Draw the live PIPs of `pips` and drop the rest; a PIP whose source restarted (a new stream) reconnects in place. */
     function sync(pips) {
         if (!host) return;
-        const live = (Array.isArray(pips) ? pips : []).filter((p) => p && p.live && p.stream_id && p.source_msid);
-        const keep = new Set(live.map((p) => p.source_msid));
+        const configured = new Map((Array.isArray(pips) ? pips : []).filter((p) => p?.source_msid).map((p) => [p.source_msid, p]));
         for (const [key, o] of host.overlays) {
-            if (!keep.has(key)) { close(o, true); host.overlays.delete(key); }
+            const pip = configured.get(key);
+            if (pip?.live && pip.stream_id) continue;
+            // A configured slot can go briefly offline during a restart. Its popup still follows that slot;
+            // removing the slot from the host's configuration is different and closes it immediately.
+            if (pip && o.popBusy) { o.pip = pip; continue; }
+            close(o, true);
+            host.overlays.delete(key);
         }
-        live.forEach((pip) => {
+        configured.forEach((pip) => {
+            if (!pip.live || !pip.stream_id) return;
             const cur = host.overlays.get(pip.source_msid);
             if (cur) {
-                if (cur.pip.stream_id !== pip.stream_id) { cur.pip = pip; cur.tries = 0; connect(cur); }
-                else if (cur.state === 'offline' && !cur.retryTimer) connect(cur);
+                const changed = cur.pip.stream_id !== pip.stream_id;
+                cur.pip = pip;
+                if (changed) { cur.tries = 0; connect(cur); }
+                else if (cur.state === 'offline' && !cur.retryTimer && !cur.retryLater) connect(cur);
                 return;
             }
             const o = { pip, slot: host.slot, hostId: host.streamId, gen: host.gen, geom: null, aspect: BASE, consumers: [], el: null, started: performance.now() };
@@ -606,12 +637,15 @@
 
     async function poll() {
         if (!host || document.hidden) return;
-        const myGen = host.gen;
+        const h = host;
+        const request = ++h.pollIssued;
         try {
-            const r = await fetch(`/api/streams/${encodeURIComponent(host.streamId)}/pips`, { credentials: 'same-origin' });
+            const r = await fetch(`/api/streams/${encodeURIComponent(h.streamId)}/pips`, { credentials: 'same-origin' });
             if (!r.ok) return;
             const d = await r.json();
-            if (host && host.gen === myGen) sync(d.pips);
+            if (host !== h || request < h.pollApplied) return;
+            h.pollApplied = request;
+            sync(d.pips);
         } catch { /* the next poll tries again */ }
     }
 
@@ -628,13 +662,13 @@
         const pips = Array.isArray(stream.pip_overlays) ? stream.pip_overlays
             : (stream.pip_overlay ? [Object.assign({ source_msid: stream.pip_overlay.source_msid || 0 }, stream.pip_overlay)] : []);
         if (!pips.length) return;   // a slot with no PIPs never polls
-        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null };
+        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollIssued: 0, pollApplied: 0 };
         host = h;
         await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
         if (host !== h) return;
         sync(pips);
         h.timer = setInterval(poll, POLL_MS);
-        h.onVis = () => { if (host === h && !document.hidden) for (const o of h.overlays.values()) if (o.retryLater) { o.retryLater = false; connect(o); } };
+        h.onVis = () => { if (host === h && !document.hidden) for (const o of h.overlays.values()) if (o.retryLater) connect(o); };
         document.addEventListener('visibilitychange', h.onVis);
     }
 
