@@ -13,6 +13,7 @@
  * layer the callers use; these are the raw asks):
  *   readStats(body)   POST /internal/chat/stats                  chat.stats.read             counts, or top chatters
  *   readMessages(q)   GET  /internal/chat/messages               chat.messages.read          a page of messages
+ *   readViewerStyleMessages(q) GET /internal/chat/viewer-style/messages chat.messages.read consent-scoped eligible human chat (default off)
  *   readTimeline(q)   GET  /internal/chat/timeline               chat.analysis.read          time-bucketed message counts
  *   readFirstChat(q)  GET  /internal/chat/first-chat             chat.analysis.read          has this identity ever chatted here
  *   readFirstChats(q) GET  /internal/chat/first-chats            chat.analysis.read          first-time chatters in a window
@@ -186,6 +187,7 @@ async function readStats(body) {
 }
 
 const readMessages = async (params) => await read('messages', `/internal/chat/messages${qs(params)}`);
+const readViewerStyleMessages = async (params) => await read('viewer-style-messages', `/internal/chat/viewer-style/messages${qs(params)}`);
 const readTimeline = async (params) => await read('timeline', `/internal/chat/timeline${qs(params)}`);
 const readFirstChat = async (params) => await read('first-chat', `/internal/chat/first-chat${qs(params)}`);
 const readFirstChats = async (params) => await read('first-chats', `/internal/chat/first-chats${qs(params)}`);
@@ -268,7 +270,7 @@ module.exports = {
     moderation: async (body) => await send('moderation', body),
     invalidate: async (body) => await send('invalidate', body),
     presence,
-    readStats, readMessages, readTimeline, readFirstChat, readFirstChats, readModerationMessageScope, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
+    readStats, readMessages, readViewerStyleMessages, readTimeline, readFirstChat, readFirstChats, readModerationMessageScope, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
     readSounds, readSoundByCommand, readDmBlockState, soundAsset, agentRoom, partyCount,
     _setRetryMs(ms) { retryMs = ms || RETRY_MS; },
 };

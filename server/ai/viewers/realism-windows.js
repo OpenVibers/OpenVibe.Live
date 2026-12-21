@@ -14,11 +14,14 @@
  *     openvibe), with no AI/bot/assistant provenance and no hidden/deleted/expired/filtered/moderation flags.
  *   - Verified AI viewer lines: message_type absent/chat, explicit AI/bot provenance (is_ai, is_ai_viewer, isBot,
  *     is_bot, fromAi, frame.is_ai, source_platform/origin/kind 'ai', metadata.bot/bot_id/source ambient|clone) and
- *     not a Vibe assistant reply, with no explicit human/native provenance. A configured botNames username match
- *     alone is NEVER proof of a bot: a native/relay human row keeps 'real' even when its username is in botNames
- *     (botNames is used only so those names are anonymized out of emitted text when provided).
- *   - Excluded from BOTH sides: Vibe assistant replies (source_platform 'ai' with metadata.source 'vibe-voice',
- *     username 'Vibe', assistant flags/roles), donations/system/moderation/other message types, deleted,
+ *     not a Vibe assistant reply, with no explicit human/native provenance. Producer provenance separates a Vibe
+ *     Voice reply (metadata.source vibe-voice/vibe/assistant, or an unprovenanced legacy source-ai 'Vibe') from a
+ *     verified Vibe-named viewer clone (ambient/clone producer source or explicit viewer-bot markers/bot id), and
+ *     humans/relay rows stay human by platform and sender provenance. A configured botNames username match alone is
+ *     NEVER proof of a bot: a native/relay human row keeps 'real' even when its username is in botNames (botNames is
+ *     used only so those names are anonymized out of emitted text when provided).
+ *   - Excluded from BOTH sides: Vibe assistant replies (Vibe Voice producer source, assistant flags/roles, or a
+ *     legacy source-ai username 'Vibe' with no viewer-clone provenance), donations/system/moderation/other message types, deleted,
  *     filtered, hidden, expired (auto_delete_at/expires_at in the past or an expired flag), relay-masked or
  *     ambiguous rows, and mixed human+AI provenance.
  *
@@ -26,22 +29,28 @@
  * stream_id/streamId, normalized so "78" and 78 match (same broadcast). A bare channel id fallback or missing ids
  * is NOT a known broadcast and can never pair. Only complete full windows inside one known-broadcast group are
  * eligible. Every window records its member row timestamps (SQL "YYYY-MM-DD HH:MM:SS" UTC, ISO-8601, or numeric
- * epoch ms); a window with a missing or invalid timestamp cannot pair. A real window and a bot window pair only
- * when their closed intervals [min(start), max(end)] overlap: real.start <= bot.end && bot.start <= real.end
- * (touching endpoints count, gaps of any size do not). Windows are matched one-to-one deterministically in
+ * epoch ms); a window with a missing or invalid timestamp, or with a gap between consecutive member timestamps
+ * larger than MAX_WINDOW_GAP_MS, cannot pair (bounding gaps in both the real and bot cohorts). A real window and a
+ * bot window pair only when their closed intervals [min(start), max(end)] overlap: real.start <= bot.end &&
+ * bot.start <= real.end (touching endpoints count, gaps of any size do not). Windows are matched one-to-one deterministically in
  * chronological start/end order: each real window takes the earliest unpaired overlapping bot window, unmatched
  * windows are skipped, then pairs are numbered "1", "2", ... in chronological real-window order. The newest
  * broadcast/stream group that yields at least one overlapping pair is returned, so bot and real lines from
  * different broadcasts or from different broadcasts' windows never pair.
- * Output lines are anonymous plain message text: leading and inline handles (own/other usernames, configured
- * botNames, @mentions, relay tagged "[platform] user"/"platform:user" prefixes) are replaced with a neutral token
- * or stripped, and (AI)/[AI]/AI: labels are removed; window ids are numeric strings ("1", "2", ...) matching
- * Live#1620's makeBlindPairs() keys and numeric judge answers.
+ * Output lines are anonymous plain message text: Unicode is NFC-normalized first; leading and inline handles
+ * (own/other usernames, configured botNames, whole bare handles and @mentions with combining marks, relay tagged
+ * "[platform] user"/"platform:user" prefixes) are replaced with a neutral token or stripped, and (AI)/[AI]/AI:
+ * labels are removed; window ids are numeric strings ("1", "2", ...) matching Live#1620's makeBlindPairs() keys
+ * and numeric judge answers.
  *
  * Read-only: builds windows from chat rows and lazily reads fresh channel messages directly from Chat's typed
- * client (no chat-reads cache, so deletions, expiry, filtering and outages never serve stale data). No DB writes,
- * no UI, no outbound fetch beyond the injected/default Chat read. Judging and admin wiring wait on Live#1620 and
- * the engine/admin PRs.
+ * client (no chat-reads cache, so deletions, expiry, filtering and outages never serve stale data). The default
+ * reader resolves the channel's current public live stream and AI-derivation consent, reads the human cohort
+ * through Chat's consent-scoped viewer-style read (current per-author opt-out, live stream, 60s window; fails
+ * closed when unavailable/disabled),
+ * and takes only verified bot-producer rows from the stream-scoped ordinary history, so opted-out human text never
+ * reaches the window builder or judge and ordinary history is unchanged. No DB writes, no UI, no outbound fetch
+ * beyond the injected/default Chat reads. Judging and admin wiring wait on Live#1620 and the engine/admin PRs.
  */
 
 const CHAT_READ_LIMIT = 500;
@@ -49,6 +58,7 @@ const DEFAULT_WINDOW_LINES = 8;
 const DEFAULT_MAX_WINDOWS = 10;
 const DEFAULT_MAX_ROWS = 1000;
 const DEFAULT_MAX_LINE_CHARS = 120;
+const MAX_WINDOW_GAP_MS = 5 * 60_000;
 
 // Keep every caller-supplied bound finite and modest so no loop or array can grow without limit.
 const BOUNDS = {
@@ -70,11 +80,11 @@ const RELAY_PREFIX_AT_USERNAME = new RegExp(`^(?:\\[\\s*(?:${RELAY_PLATFORMS_SOU
 const RELAY_LEADING_BRACKET = /^\s*\[\s*[A-Za-z][A-Za-z0-9 _-]{0,24}\s*\]\s*(?:@?[A-Za-z0-9_][A-Za-z0-9_.-]*\s*:\s*)?/i;
 const RELAY_LEADING_COLON = new RegExp(`^\\s*(?:${RELAY_PLATFORMS_SOURCE})\\s*:(?=\\S)\\s*`, 'i');
 const RELAY_INLINE_TAG = new RegExp(`\\s*\\[\\s*(?:${RELAY_PLATFORMS_SOURCE})\\s*\\]\\s*`, 'gi');
-const MENTION_RE = /(?<![A-Za-z0-9_])@[\p{L}\p{N}_](?:[\p{L}\p{N}_.-]*[\p{L}\p{N}_])?/gu;
+const MENTION_RE = /(?<![\p{L}\p{N}\p{M}_])@[\p{L}\p{N}\p{M}_](?:[\p{L}\p{N}\p{M}_.-]*[\p{L}\p{N}\p{M}_])?/gu;
 const INLINE_COLON_LABEL = /(^|\s)(?:ai\s*viewer|ai\s*bot|ai|bot)\s*:\s*/gi;
 const NEUTRAL_HANDLE_CANDIDATES = ['someone', 'a viewer', 'participant'];
 const MAX_ANONYMIZED_HANDLES = 2000;
-const HANDLE_TEXT = /[\p{L}\p{N}]/u;
+const HANDLE_TEXT = /[\p{L}\p{N}\p{M}]/u;
 
 const AI_LABEL_ALTERNATION = 'ai\\s*viewer|ai\\s*bot|ai|bot';
 const LEADING_NAMED_LABEL = new RegExp(`^\\s*[^:\\n]{1,64}?\\s*(?:\\((?:${AI_LABEL_ALTERNATION})\\)|\\[(?:${AI_LABEL_ALTERNATION})\\])\\s*:\\s*`, 'i');
@@ -103,11 +113,11 @@ function normalizeOptions(rawOptions) {
 
 function cleanText(value) {
     if (typeof value !== 'string' && typeof value !== 'number') return '';
-    return String(value).replace(CONTROL_CHARS, ' ').replace(WHITESPACE, ' ').trim();
+    return String(value).normalize('NFC').replace(CONTROL_CHARS, ' ').replace(WHITESPACE, ' ').trim();
 }
 
 function token(value) {
-    return typeof value === 'string' ? value.trim().toLowerCase() : '';
+    return typeof value === 'string' ? value.normalize('NFC').trim().toLowerCase() : '';
 }
 
 /** true/false for honest booleans and 0/1 strings; null for an ambiguous flag value. */
@@ -164,8 +174,27 @@ function resolveNow(value) {
     return Date.now();
 }
 
+const OPT_OUT_FLAG_KEYS = [
+    'opted_out', 'is_opted_out', 'isOptedOut', 'opt_out', 'optOut',
+    'ai_opt_out', 'aiOptOut', 'data_processing_opt_out', 'do_not_train', 'ai_training_opt_out',
+];
+const OPT_OUT_MARKER_KEYS = ['opted_out_at', 'optedOutAt', 'opt_out_at', 'optOutAt'];
+
+function hasOptOutMetadata(meta) {
+    if (!meta) return false;
+    for (const key of OPT_OUT_FLAG_KEYS) {
+        const flag = parseFlag(meta[key]);
+        if (flag === true || flag === null) return true;
+    }
+    for (const key of OPT_OUT_MARKER_KEYS) {
+        if (meta[key] != null && String(meta[key]).trim() !== '') return true;
+    }
+    return false;
+}
+
 function isHiddenRow(row, nowMs = Date.now()) {
     const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    if (hasOptOutMetadata(parseMetadata(row))) return true;
     for (const key of [
         'deleted', 'is_deleted', 'is_filtered', 'filtered', 'removed', 'is_removed', 'hidden', 'is_hidden',
         'expired', 'is_expired', 'moderated', 'is_moderated', 'moderation_hidden', 'is_moderation_hidden',
@@ -200,7 +229,24 @@ function isAssistantRow(row, meta) {
     if (metaSource.startsWith('vibe')) return true;
     if (token(row.role) === 'assistant' || token(row.kind) === 'assistant' || token(row.origin) === 'assistant') return true;
     if (token(meta && meta.role) === 'assistant' || token(meta && meta.kind) === 'assistant' || token(meta && meta.origin) === 'assistant') return true;
-    if (cleanText(row.username).toLowerCase() === 'vibe' && token(row.source_platform) === 'ai') return true;
+    if (cleanText(row.username).toLowerCase() === 'vibe' && token(row.source_platform) === 'ai') {
+        // Producer provenance: an AI viewer clone/ambient bot named Vibe carries its viewer producer or
+        // explicit viewer-bot marker and stays a viewer bot; only Vibe Voice (handled above) or an
+        // unprovenanced legacy source-ai 'Vibe' row is the assistant.
+        if (rowSource === 'ambient' || rowSource === 'clone' || metaSource === 'ambient' || metaSource === 'clone') return false;
+        if (meta && ((meta.bot_id != null && String(meta.bot_id).trim() !== '') || (meta.botId != null && String(meta.botId).trim() !== ''))) return false;
+        for (const value of [
+            row.is_ai_viewer, row.isAiViewer, row.isBot, row.is_bot, row.is_viewer_bot,
+            row.isViewerBot, row.fromAi, row.from_ai,
+        ]) {
+            if (flagTrue(value)) return false;
+        }
+        if (meta && [
+            meta.is_ai_viewer, meta.isAiViewer, meta.is_viewer_bot, meta.isViewerBot,
+            meta.fromAi, meta.from_ai,
+        ].some(flagTrue)) return false;
+        return true;
+    }
     return false;
 }
 
@@ -224,6 +270,8 @@ function hasAmbiguousSignal(row, meta) {
 function hasBotSignal(row, meta) {
     const flags = [row.isBot, row.is_bot, row.is_ai, row.isAI, row.is_ai_viewer, row.isAiViewer, row.fromAi, row.from_ai, row.is_viewer_bot, row.isViewerBot, row.bot];
     for (const value of flags) if (flagTrue(value)) return true;
+    const rowSource = token(row.source);
+    if (rowSource === 'ambient' || rowSource === 'clone') return true;
     if (row.frame && typeof row.frame === 'object' && !Array.isArray(row.frame)) {
         if (flagTrue(row.frame.is_ai) || flagTrue(row.frame.isBot)) return true;
     }
@@ -320,7 +368,7 @@ function normalizeBotNames(rawNames) {
     const list = Array.isArray(rawNames) ? rawNames : [];
     const limit = Math.min(list.length, 1000);
     for (let i = 0; i < limit; i += 1) {
-        const name = cleanText(list[i]).toLowerCase();
+        const name = cleanText(list[i]).toLowerCase().normalize('NFC');
         if (name) names.add(name);
     }
     return names;
@@ -336,7 +384,7 @@ function addHandleVariants(handles, raw) {
     const visit = (value) => {
         const text = cleanText(value).replace(/^@+/, '').trim();
         if (!text) return;
-        const key = text.toLowerCase();
+        const key = text.toLowerCase().normalize('NFC');
         if (seen.has(key)) return;
         seen.add(key);
         if (HANDLE_TEXT.test(text)) handles.add(key);
@@ -371,7 +419,7 @@ function buildHandleContext(rows, botNames) {
         .slice(0, MAX_ANONYMIZED_HANDLES);
     const source = list.map(escapeRegExp).join('|');
     const knownRegex = source
-        ? new RegExp(`(?<![\\p{L}\\p{N}_-])(?:${source})(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}_])`, 'giu')
+        ? new RegExp(`(?<![\\p{L}\\p{N}\\p{M}_-])(?:${source})(?![\\p{L}\\p{N}\\p{M}_-]|\\.[\\p{L}\\p{N}\\p{M}_])`, 'giu')
         : null;
     const leadingRegex = source ? new RegExp(`^\\s*@?(?:${source})\\s*:\\s*`, 'iu') : null;
     let neutral = '';
@@ -436,6 +484,7 @@ function fullWindows(entries, windowLines, maxWindows) {
         const startIndex = offset + (first + i) * windowLines;
         const slice = entries.slice(startIndex, startIndex + windowLines);
         const lines = [];
+        const times = [];
         let valid = slice.length === windowLines;
         let start = Infinity;
         let end = -Infinity;
@@ -445,10 +494,20 @@ function fullWindows(entries, windowLines, maxWindows) {
                 valid = false;
                 continue;
             }
+            times.push(entry.at);
             if (entry.at < start) start = entry.at;
             if (entry.at > end) end = entry.at;
         }
         if (!Number.isFinite(start) || !Number.isFinite(end)) valid = false;
+        if (valid) {
+            times.sort((a, b) => a - b);
+            for (let j = 1; j < times.length; j += 1) {
+                if (times[j] - times[j - 1] > MAX_WINDOW_GAP_MS) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
         windows.push({ lines, valid, start: valid ? start : NaN, end: valid ? end : NaN, order: i });
     }
     return windows;
@@ -613,10 +672,47 @@ function buildRealismWindows(rows, options = {}) {
     }
 }
 
+function positiveId(value) {
+    if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+        const n = Number(value.trim());
+        return Number.isSafeInteger(n) && n > 0 ? n : null;
+    }
+    return null;
+}
+
+async function resolveStreamId(channelUserId, opts) {
+    if (opts.streamId !== undefined || opts.stream_id !== undefined) {
+        return positiveId(opts.streamId !== undefined ? opts.streamId : opts.stream_id);
+    }
+    if (typeof opts.resolveStreamId === 'function') {
+        try { return positiveId(await opts.resolveStreamId(channelUserId)); } catch { return null; }
+    }
+    try {
+        const db = require('../../db/database');
+        if (typeof db.getStreamByUserId !== 'function') return null;
+        const stream = await db.getStreamByUserId(channelUserId);
+        if (!stream || typeof stream !== 'object') return null;
+        if (stream.user_id != null && Number(stream.user_id) !== channelUserId) return null;
+        if (stream.is_live != null && !(stream.is_live === true || Number(stream.is_live) === 1)) return null;
+        if (stream.ended_at != null && String(stream.ended_at).trim() !== '') return null;
+        const visibility = token(stream.visibility || stream.privacy || stream.audience);
+        if (visibility && visibility !== 'public') return null;
+        if (typeof db.isAiDerivationEnabled === 'function' && !await db.isAiDerivationEnabled(channelUserId)) return null;
+        return positiveId(stream.id);
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Read a channel's newest chat rows freshly and turn them into blind realism windows.
- * `readMessages(channelUserId, { limit })` defaults to a direct, uncached Chat read of eligible chat types
- * (Chat answers newest-first; rows are reversed to chronological order here). Failed/non-array reads answer [].
+ * The default path resolves the channel's current live stream, reads the human cohort through Chat's
+ * consent-scoped viewer-style read (`readViewerStyleMessages({ stream_id, channel_user_id, limit })`; current
+ * per-author opt-out, live stream and 60s window are enforced by Chat), then takes ONLY verified bot-producer
+ * rows from the stream-scoped ordinary history. Opted-out human text never reaches the builder or judge, and a
+ * missing/failed/disabled scoped read fails closed ([]). An injected `readMessages(channelUserId, { limit })`
+ * alone keeps the direct full-row test/offline reader. Chat answers newest-first; rows are reversed here.
  */
 async function readRealismWindows(channelUserId, options = {}) {
     const numericId = typeof channelUserId === 'number'
@@ -626,19 +722,59 @@ async function readRealismWindows(channelUserId, options = {}) {
 
     try {
         const bounds = normalizeOptions(options);
+        const opts = bounds.opts;
         const limit = Math.min(bounds.maxRows, CHAT_READ_LIMIT);
-        const readMessages = bounds.opts.readMessages === undefined || bounds.opts.readMessages === null
-            ? async (id, { limit: readLimit }) => {
-                const chatClient = require('../../chat/chat-client');
-                const out = await chatClient.readMessages({ channel_user_id: Number(id), limit: readLimit, types: ['chat'] });
-                if (!out || !Array.isArray(out.messages)) return [];
-                return out.messages.slice().reverse();   // Chat answers newest-first; build chronologically
-            }
-            : bounds.opts.readMessages;
-        if (typeof readMessages !== 'function') return [];
-        const rows = await readMessages(channelUserId, { limit });
-        if (!Array.isArray(rows)) return [];
-        return buildRealismWindows(rows, { ...bounds.opts, maxRows: bounds.maxRows });
+        const injectedFullReader = typeof opts.readMessages === 'function' ? opts.readMessages : null;
+        if (opts.readMessages !== undefined && opts.readMessages !== null && !injectedFullReader) return [];
+        const hasScopedInjection = Object.prototype.hasOwnProperty.call(opts, 'readViewerStyleMessages');
+        if (injectedFullReader && !hasScopedInjection) {
+            const rows = await injectedFullReader(channelUserId, { limit });
+            if (!Array.isArray(rows)) return [];
+            return buildRealismWindows(rows, { ...opts, maxRows: bounds.maxRows });
+        }
+
+        if (hasScopedInjection && typeof opts.readViewerStyleMessages !== 'function') return [];
+        const streamId = await resolveStreamId(numericId, opts);
+        if (!streamId) return [];
+
+        const chatClient = require('../../chat/chat-client');
+        const readScoped = hasScopedInjection
+            ? opts.readViewerStyleMessages
+            : (typeof chatClient.readViewerStyleMessages === 'function' ? chatClient.readViewerStyleMessages : null);
+        if (typeof readScoped !== 'function') return [];
+        let scopedOut;
+        try {
+            scopedOut = await readScoped({ stream_id: streamId, channel_user_id: numericId, limit });
+        } catch {
+            return [];
+        }
+        if (!scopedOut || scopedOut.ok === false || !Array.isArray(scopedOut.messages)) return [];
+        const humanRows = scopedOut.messages.slice().reverse();   // Chat answers newest-first
+
+        let genericOut = null;
+        try {
+            if (injectedFullReader) genericOut = await injectedFullReader({ stream_id: streamId, limit, types: ['chat'] });
+            else if (typeof chatClient.readMessages === 'function') genericOut = await chatClient.readMessages({ stream_id: streamId, limit, types: ['chat'] });
+        } catch {
+            genericOut = null;
+        }
+        const now = resolveNow(opts.now);
+        const humanIds = new Set();
+        for (const row of humanRows) {
+            if (row && typeof row === 'object' && !Array.isArray(row) && hasNumericId(row.id)) humanIds.add(String(Number(row.id)));
+        }
+        const botRows = genericOut && genericOut.ok !== false && Array.isArray(genericOut.messages)
+            ? genericOut.messages
+                .slice()
+                .reverse()
+                .filter((row) => {
+                    if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+                    if (hasNumericId(row.id) && humanIds.has(String(Number(row.id)))) return false;
+                    return classifyRow(row, now) === 'bot';
+                })
+            : [];
+
+        return buildRealismWindows([...humanRows, ...botRows], { ...opts, maxRows: bounds.maxRows });
     } catch {
         return [];
     }

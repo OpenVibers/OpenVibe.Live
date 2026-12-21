@@ -760,6 +760,37 @@ async function main() {
         timedBot(6, 102, 'spread bot 3', '2026-12-20 08:00:07'),
     ], { windowLines: 3 }), [], 'a five-second member gap cannot pair disjoint full window spans');
 
+    // Finding 2: a sparse window cannot pair across its own internal gap in either cohort, even when
+    // the other cohort's burst lies inside its span; dense and touching windows still pair.
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 1021, 'sparse real 0h', '2026-12-20 00:00:00'),
+        timedHuman(2, 1021, 'sparse real 8h', '2026-12-20 08:00:00'),
+        timedBot(3, 1021, 'burst bot 4h one', '2026-12-20 04:00:00'),
+        timedBot(4, 1021, 'burst bot 4h two', '2026-12-20 04:00:01'),
+    ], { windowLines: 2 }), [], 'a sparse real window cannot pair with a burst inside its gap');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 1022, 'burst real 4h one', '2026-12-20 04:00:00'),
+        timedHuman(2, 1022, 'burst real 4h two', '2026-12-20 04:00:01'),
+        timedBot(3, 1022, 'sparse bot 0h', '2026-12-20 00:00:00'),
+        timedBot(4, 1022, 'sparse bot 8h', '2026-12-20 08:00:00'),
+    ], { windowLines: 2 }), [], 'a sparse bot window cannot pair with a burst inside its gap');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 1023, 'sparse three 0h', '2026-12-20 00:00:00'),
+        timedHuman(2, 1023, 'sparse three 4h', '2026-12-20 04:00:00'),
+        timedHuman(3, 1023, 'sparse three 8h', '2026-12-20 08:00:00'),
+        timedBot(4, 1023, 'burst bot 4h', '2026-12-20 04:00:00'),
+        timedBot(5, 1023, 'burst bot 4h b', '2026-12-20 04:00:01'),
+        timedBot(6, 1023, 'burst bot 4h c', '2026-12-20 04:00:02'),
+    ], { windowLines: 3 }), [], 'any internal gap over the bound rejects the sparse window');
+    assert.deepStrictEqual(buildRealismWindows([
+        timedHuman(1, 1024, 'dense real 0h', '2026-12-20 00:00:00'),
+        timedHuman(2, 1024, 'dense real 0h 1s', '2026-12-20 00:00:01'),
+        timedBot(3, 1024, 'dense bot 0h 1s', '2026-12-20 00:00:01'),
+        timedBot(4, 1024, 'dense bot 0h 2s', '2026-12-20 00:00:02'),
+    ], { windowLines: 2 }), [{
+        id: '1', real: ['dense real 0h', 'dense real 0h 1s'], bot: ['dense bot 0h 1s', 'dense bot 0h 2s'],
+    }], 'dense windows with a touching endpoint still pair');
+
     // 5s overlap / near-match boundaries: gap fails, 5s positive overlap pairs, exact endpoint touch pairs.
     assert.deepStrictEqual(buildRealismWindows([
         timedHuman(1, 103, 'gap real 1', '2026-12-20 10:00:00'),
@@ -951,6 +982,27 @@ async function main() {
         assert.ok(!JSON.stringify(unicodeLines).includes(handle), `non-ASCII handle is masked: ${handle}`);
     }
 
+    // Finding 3: Unicode normalization handles decomposed names; combining marks are part of whole
+    // bare and @ handles so a Devanagari mention suffix never reaches the judge prompt.
+    const normalizedLines = realLines([
+        { username: 'Jose\u0301', message: 'hola Jos\u00e9 and @Jose\u0301!', source_platform: 'youtube' },
+        { username: 'Jos\u00e9', message: 'decomposed Jose\u0301 bare please', source_platform: 'youtube' },
+        { username: '\u0930\u093e\u092e', message: '\u0928\u092e\u0938\u094d\u0924\u0947 @\u0930\u093e\u092e\u0915\u0941\u092e\u093e\u0930 and \u0930\u093e\u092e!', source_platform: 'youtube' },
+    ], { maxLineChars: 100 });
+    assert.deepStrictEqual(normalizedLines, [
+        'hola someone and someone!',
+        'decomposed someone bare please',
+        '\u0928\u092e\u0938\u094d\u0924\u0947 someone and someone!',
+    ], 'decomposed/composed names and Devanagari bare/@ handles are masked whole');
+    for (const text of normalizedLines) {
+        assert.ok(!text.includes('@'), `no @mention reaches output: ${text}`);
+        assert.ok(!text.includes('\u0930\u093e\u092e'), `whole Devanagari handle is masked: ${text}`);
+    }
+    const decomposedBotName = realLines([
+        { username: 'viewer', message: 'hello Cafe\u0301!', source_platform: 'youtube' },
+    ], { botNames: ['Caf\u00e9'], maxLineChars: 100 });
+    assert.deepStrictEqual(decomposedBotName, ['hello someone!']);
+
     // Rows arrive in id order, but capture timestamps are out of order: chunk by parsed timestamp, not id.
     const nonMonotonic = buildRealismWindows([
         timedHuman(1, 200, 'nm real id1 00:00', '2026-12-20 00:00:00'),
@@ -978,6 +1030,34 @@ async function main() {
         real: ['native sender line 1', 'native sender line 2'],
         bot: ['viewer bot line 1', 'viewer bot line 2'],
     }], 'native Vibe rows are human chat; only source_platform ai Vibe assistant rows are excluded');
+
+    // Finding 1: producer provenance separates Vibe Voice from verified Vibe-named viewer clones;
+    // native and relay humans named Vibe stay real.
+    const vibeCloneRows = buildRealismWindows([
+        humanRow(1, 'clone cohort human 1', { username: 'Vibe' }),
+        humanRow(2, 'clone cohort human 2', { username: '[Twitch] Vibe', source_platform: 'twitch' }),
+        botRow(3, 'clone named Vibe one', { username: 'Vibe', metadata: { bot: 1, source: 'clone' } }),
+        botRow(4, 'ambient named Vibe two', { username: 'Vibe', metadata: { bot: 1, source: 'ambient' } }),
+        humanRow(5, 'voice reply excluded', { username: 'Vibe', source_platform: 'ai', metadata: { bot: 1, source: 'vibe-voice' } }),
+        humanRow(6, 'legacy voice excluded', { username: 'Vibe', source_platform: 'ai' }),
+        humanRow(7, 'sanitized voice excluded', { username: 'Vibe', source_platform: 'ai', metadata: '{"bot":true,"source":"vibe-voice"}' }),
+    ], { windowLines: 2 });
+    assert.deepStrictEqual(vibeCloneRows, [{
+        id: '1',
+        real: ['clone cohort human 1', 'clone cohort human 2'],
+        bot: ['clone named someone one', 'ambient named someone two'],
+    }], 'Vibe-named clones stay bots; Vibe Voice and legacy assistant rows stay excluded');
+
+    const vibeCloneSplit = buildRealismWindows([
+        humanRow(1, 'human one', { username: 'ann', source_platform: 'twitch' }),
+        botRow(2, 'sanitized clone line', { username: 'Vibe', source_platform: 'ai', is_ai: true, metadata: '{"bot":true,"source":"clone"}' }),
+    ], { windowLines: 1 });
+    assert.deepStrictEqual(vibeCloneSplit, [{ id: '1', real: ['human one'], bot: ['sanitized clone line'] }]);
+    const vibeMarkerBot = buildRealismWindows([
+        humanRow(1, 'human one', { username: 'ann' }),
+        { ...withRowDefaults({ username: 'Vibe', message: 'marked clone line', message_type: 'chat', source_platform: 'ai', is_ai_viewer: true }), id: 2 },
+    ], { windowLines: 1 });
+    assert.deepStrictEqual(vibeMarkerBot, [{ id: '1', real: ['human one'], bot: ['marked clone line'] }], 'explicit viewer marker keeps a source-ai Vibe row a bot');
 
     // ── Finding 4: fresh still-visible reads, no stale cache on outage ──
     // readRealismWindows with an injected reader: args, limit, failure, non-array, missing channel.
@@ -1099,14 +1179,21 @@ async function main() {
     assert.deepStrictEqual(await readRealismWindows(0, null), []);
     assert.deepStrictEqual(await readRealismWindows(9001, { readMessages: async () => 'nope' }), []);
 
-    // Default reader: direct uncached Chat read, fresh rows, deleted/expired filtering, failures answer [].
+    // Finding 4 (default reader): consent-scoped Chat human read + bot-only ordinary stream history,
+    // fresh on every call, fail closed when the scoped read is unavailable; stale cache is never used.
     const chatClient = require('../server/chat/chat-client');
     const chatReads = require('../server/chat/chat-reads');
+    const db = require('../server/db/database');
     const originalReadMessages = chatClient.readMessages;
+    const originalReadViewerStyleMessages = chatClient.readViewerStyleMessages;
     const originalChannelMessages = chatReads.channelMessages;
+    const originalGetStreamByUserId = db.getStreamByUserId;
     let staleCacheCalls = 0;
     let defaultReadCalls = [];
+    let scopedReadCalls = [];
     let serverRows = [];
+    let scopedRows = [];
+    let liveStreamId = 300;
     const expiredAt = '2000-01-01 00:00:00';
     const futureAt = '2999-01-01 00:00:00';
     try {
@@ -1114,11 +1201,23 @@ async function main() {
             staleCacheCalls += 1;
             return [{ id: 999, username: 'stale', message: 'stale deleted line', message_type: 'chat' }];
         };
-        chatClient.readMessages = async (params) => {
+        db.getStreamByUserId = async (userId) => (liveStreamId == null ? null : { id: liveStreamId, user_id: Number(userId), is_live: 1 });
+        const stubScoped = async (params) => {
+            scopedReadCalls.push(params);
+            return { messages: scopedRows.slice() }; // Chat answers newest-first
+        };
+        const stubGeneric = async (params) => {
             defaultReadCalls.push(params);
             return { messages: serverRows.slice() }; // Chat answers newest-first
         };
+        const installReaders = () => {
+            chatClient.readViewerStyleMessages = stubScoped;
+            chatClient.readMessages = stubGeneric;
+        };
+        installReaders();
 
+        // Opted-out human text in generic history never reaches the builder or judge; only the scoped
+        // human rows and verified bot-producer rows from the generic stream history are used.
         serverRows = [
             botRow(26, '(AI) bot new', { stream_id: 300 }),
             humanRow(25, 'newest fresh', { stream_id: 300 }),
@@ -1127,6 +1226,11 @@ async function main() {
             humanRow(22, 'expiring later', { stream_id: 300, auto_delete_at: futureAt }),
             humanRow(21, 'already expired', { stream_id: 300, auto_delete_at: expiredAt }),
             humanRow(20, 'donation line', { stream_id: 300, message_type: 'donation' }),
+            humanRow(19, 'OPTED_OUT_SECRET_LINE', { stream_id: 300 }),
+        ];
+        scopedRows = [
+            humanRow(25, 'newest fresh', { stream_id: 300 }),
+            humanRow(22, 'expiring later', { stream_id: 300, auto_delete_at: futureAt }),
         ];
         const firstFresh = await readRealismWindows(9001, { windowLines: 2, maxRows: 50 });
         assert.deepStrictEqual(firstFresh, [{
@@ -1135,11 +1239,30 @@ async function main() {
             bot: ['bot old', 'bot new'],
         }]);
         assert.strictEqual(staleCacheCalls, 0, 'default reader never uses chat-reads cached channelMessages');
+        assert.strictEqual(scopedReadCalls.length, 1);
+        assert.deepStrictEqual(scopedReadCalls[0], { stream_id: 300, channel_user_id: 9001, limit: 50 });
         assert.strictEqual(defaultReadCalls.length, 1);
-        assert.deepStrictEqual(defaultReadCalls[0], { channel_user_id: 9001, limit: 50, types: ['chat'] });
+        assert.deepStrictEqual(defaultReadCalls[0], { stream_id: 300, limit: 50, types: ['chat'] });
         assert.ok(!JSON.stringify(firstFresh).includes('deleted line'));
         assert.ok(!JSON.stringify(firstFresh).includes('already expired'));
         assert.ok(!JSON.stringify(firstFresh).includes('donation line'));
+        assert.ok(!JSON.stringify(firstFresh).includes('OPTED_OUT_SECRET_LINE'), 'opted-out generic human text never reaches windows');
+        const firstPrompt = judgePrompt(makeBlindPairs(firstFresh, { seed: 3 }).pairs);
+        assert.ok(!firstPrompt.includes('OPTED_OUT_SECRET_LINE'), 'opted-out generic human text never reaches the judge prompt');
+
+        // Injected consent-scoped + generic readers keep the same separation.
+        const injectedConsent = await readRealismWindows(777, {
+            streamId: 55,
+            windowLines: 1,
+            readViewerStyleMessages: async () => ({ messages: [humanRow(2, 'consented human', { stream_id: 55 })] }),
+            readMessages: async () => ({ messages: [
+                botRow(4, 'bot reply', { stream_id: 55 }),
+                humanRow(3, 'OPTED_OUT_INJECTED', { stream_id: 55 }),
+                humanRow(1, 'another opted out', { stream_id: 55 }),
+            ] }),
+        });
+        assert.deepStrictEqual(injectedConsent, [{ id: '1', real: ['consented human'], bot: ['bot reply'] }]);
+        assert.ok(!JSON.stringify(injectedConsent).includes('OPTED_OUT_INJECTED'));
 
         // Time/id progresses: the previously visible row expires/deletes, new rows arrive; fresh call returns current rows.
         serverRows = [
@@ -1150,8 +1273,13 @@ async function main() {
             humanRow(22, 'expiring later', { stream_id: 300, auto_delete_at: expiredAt }),
             humanRow(23, 'deleted line', { stream_id: 300, deleted: true }),
         ];
+        scopedRows = [
+            humanRow(29, 'fresh after deletion', { stream_id: 300 }),
+            humanRow(27, 'newest fresh', { stream_id: 300 }),
+        ];
         const secondFresh = await readRealismWindows(9001, { windowLines: 2, maxRows: 50 });
-        assert.strictEqual(defaultReadCalls.length, 2, 'a fresh read happens on every call (no cache/TTL reuse)');
+        assert.strictEqual(scopedReadCalls.length, 2, 'a fresh scoped read happens on every call');
+        assert.strictEqual(defaultReadCalls.length, 2, 'a fresh bot-source read happens on every call (no cache/TTL reuse)');
         assert.deepStrictEqual(secondFresh, [{
             id: '1',
             real: ['newest fresh', 'fresh after deletion'],
@@ -1163,6 +1291,7 @@ async function main() {
 
         // Fresh default Chat read with raw Chat-shaped rows: mixed visible/deleted/expired/filtered/hidden/
         // moderated/relay-masked rows around a deterministic expiry boundary; hidden rows never appear.
+        liveStreamId = 301;
         serverRows = [
             botRow(40, 'visible bot newest', { stream_id: 301 }),
             humanRow(39, 'visible newest', { stream_id: 301 }),
@@ -1177,6 +1306,11 @@ async function main() {
             humanRow(30, 'expires past newest', { stream_id: 301, expires_at: '2026-12-20 11:00:00' }),
             humanRow(29, 'relay masked newest', { stream_id: 301, username: '[Twitch] alice_1', source_platform: 'twitch', relay_hidden: true }),
             humanRow(28, 'deleted newest', { stream_id: 301, is_deleted: 1 }),
+            humanRow(27, 'OPTED_OUT_THIRD', { stream_id: 301 }),
+        ];
+        scopedRows = [
+            humanRow(39, 'visible newest', { stream_id: 301 }),
+            humanRow(31, 'expiry future valid', { stream_id: 301, auto_delete_at: '2026-12-20 12:00:01' }),
         ];
         const thirdFresh = await readRealismWindows(9001, { windowLines: 2, maxRows: 50, now: liveNow });
         assert.deepStrictEqual(thirdFresh, [{
@@ -1187,48 +1321,106 @@ async function main() {
         const thirdJson = JSON.stringify(thirdFresh);
         for (const hiddenText of [
             'filtered newest', 'filtered bool newest', 'hidden newest', 'moderated newest', 'expired flag newest',
-            'expiry boundary newest', 'expires past newest', 'relay masked newest', 'deleted newest',
+            'expiry boundary newest', 'expires past newest', 'relay masked newest', 'deleted newest', 'OPTED_OUT_THIRD',
         ]) {
             assert.ok(!thirdJson.includes(hiddenText), `fresh read omits hidden row: ${hiddenText}`);
         }
-        assert.strictEqual(defaultReadCalls.length, 3, 'each fresh call asks Chat again');
+        assert.strictEqual(scopedReadCalls.length, 3, 'each fresh call asks Chat scoped reader again');
+        assert.strictEqual(defaultReadCalls.length, 3, 'each fresh call asks the generic bot reader again');
+        assert.deepStrictEqual(scopedReadCalls[2], { stream_id: 301, channel_user_id: 9001, limit: 50 });
+        assert.deepStrictEqual(defaultReadCalls[2], { stream_id: 301, limit: 50, types: ['chat'] });
         assert.strictEqual(staleCacheCalls, 0, 'fresh read never uses the cached channelMessages reader');
+        liveStreamId = 300;
 
-        // Outages after a good read answer [] — never the last good rows, deleted lines or stale cache.
-        chatClient.readMessages = async (params) => { defaultReadCalls.push(params); return null; };
+        // Bot-source outage after a good scoped human read answers [] — never stale rows or generic humans.
+        scopedRows = [humanRow(51, 'outage human', { stream_id: 300 })];
+        serverRows = [botRow(52, 'outage bot', { stream_id: 300 })];
+        for (const reader of [
+            async (params) => { defaultReadCalls.push(params); return null; },
+            async () => { throw new Error('Chat down'); },
+            async () => ({ ok: false }),
+            async () => ({ messages: 'not-an-array' }),
+        ]) {
+            chatClient.readMessages = reader;
+            assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), []);
+        }
+        installReaders();
+
+        // Scoped consent read outage/disable/absence fails closed before any generic human fallback.
+        serverRows = [
+            botRow(53, 'must not read bots', { stream_id: 300 }),
+            humanRow(54, 'OPTED_OUT_GENERIC_ONLY', { stream_id: 300 }),
+        ];
+        scopedRows = [humanRow(51, 'outage human', { stream_id: 300 })];
+        for (const reader of [
+            async (params) => { scopedReadCalls.push(params); return null; },
+            async () => { throw new Error('scoped down'); },
+            async () => ({ ok: false }),
+            async () => ({ messages: 'not-an-array' }),
+        ]) {
+            chatClient.readViewerStyleMessages = reader;
+            const genericBefore = defaultReadCalls.length;
+            assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), []);
+            assert.strictEqual(defaultReadCalls.length, genericBefore, 'scoped failure never falls back to generic human history');
+        }
+        chatClient.readViewerStyleMessages = undefined;
+        const genericBeforeMissing = defaultReadCalls.length;
         assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), []);
-        chatClient.readMessages = async () => { throw new Error('Chat down'); };
+        assert.strictEqual(defaultReadCalls.length, genericBeforeMissing, 'missing scoped reader fails closed');
+        installReaders();
+
+        // Missing/errored/mismatched current stream and invalid explicit stream id fail closed before reads.
+        scopedRows = [humanRow(55, 'stream human', { stream_id: 300 })];
+        serverRows = [botRow(56, 'stream bot', { stream_id: 300 })];
+        const scopedBefore = scopedReadCalls.length;
+        const genericBefore = defaultReadCalls.length;
+        db.getStreamByUserId = async () => null;
         assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), []);
-        chatClient.readMessages = async () => ({ ok: false });
+        db.getStreamByUserId = async () => { throw new Error('db down'); };
         assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), []);
-        chatClient.readMessages = async () => ({ messages: 'not-an-array' });
-        assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), []);
+        db.getStreamByUserId = async (userId) => ({ id: 999, user_id: Number(userId) + 1, is_live: 1 });
+        assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1 }), [], 'stream owner mismatch fails closed');
+        assert.deepStrictEqual(await readRealismWindows(9001, { windowLines: 1, streamId: 0 }), [], 'invalid explicit stream id fails closed');
+        assert.strictEqual(scopedReadCalls.length, scopedBefore);
+        assert.strictEqual(defaultReadCalls.length, genericBefore);
+        db.getStreamByUserId = async (userId) => (liveStreamId == null ? null : { id: liveStreamId, user_id: Number(userId), is_live: 1 });
         assert.strictEqual(staleCacheCalls, 0, 'aggregate outage never falls back to the cached reader');
 
-        // Default read passes the bounded limit to Chat.
-        chatClient.readMessages = async (params) => { defaultReadCalls.push(params); return { messages: [] }; };
+        // Default reads pass the bounded limit to both Chat reads.
+        scopedRows = [];
+        serverRows = [];
         await readRealismWindows(9001, { maxRows: 900 });
-        assert.deepStrictEqual(defaultReadCalls.pop(), { channel_user_id: 9001, limit: 500, types: ['chat'] });
+        assert.deepStrictEqual(scopedReadCalls.pop(), { stream_id: 300, channel_user_id: 9001, limit: 500 });
+        assert.deepStrictEqual(defaultReadCalls.pop(), { stream_id: 300, limit: 500, types: ['chat'] });
         await readRealismWindows(9001, { maxRows: 123 });
-        assert.deepStrictEqual(defaultReadCalls.pop(), { channel_user_id: 9001, limit: 123, types: ['chat'] });
+        assert.deepStrictEqual(scopedReadCalls.pop(), { stream_id: 300, channel_user_id: 9001, limit: 123 });
+        assert.deepStrictEqual(defaultReadCalls.pop(), { stream_id: 300, limit: 123, types: ['chat'] });
         await readRealismWindows('9002', {});
-        assert.deepStrictEqual(defaultReadCalls.pop(), { channel_user_id: 9002, limit: 500, types: ['chat'] });
+        assert.deepStrictEqual(scopedReadCalls.pop(), { stream_id: 300, channel_user_id: 9002, limit: 500 });
+        assert.deepStrictEqual(defaultReadCalls.pop(), { stream_id: 300, limit: 500, types: ['chat'] });
 
         // Chat's newest-first rows without ids are reversed to chronological order by the default reader.
-        chatClient.readMessages = async () => ({ messages: [
-            { username: 'b', message: 'newest bot', message_type: 'chat', is_ai_viewer: true },
+        liveStreamId = 1;
+        scopedRows = [
             { username: 'h', message: 'newest human', message_type: 'chat' },
-            { username: 'b', message: 'oldest bot', message_type: 'chat', is_ai_viewer: true },
             { username: 'h', message: 'oldest human', message_type: 'chat' },
-        ].map(withRowDefaults) });
+        ].map(withRowDefaults);
+        serverRows = [
+            { username: 'b', message: 'newest bot', message_type: 'chat', is_ai_viewer: true },
+            { username: 'b', message: 'oldest bot', message_type: 'chat', is_ai_viewer: true },
+        ].map(withRowDefaults);
         assert.deepStrictEqual(await readRealismWindows(9004, { windowLines: 2 }), [{
             id: '1',
             real: ['oldest human', 'newest human'],
             bot: ['oldest bot', 'newest bot'],
         }]);
+        assert.deepStrictEqual(scopedReadCalls.pop(), { stream_id: 1, channel_user_id: 9004, limit: 500 });
+        assert.deepStrictEqual(defaultReadCalls.pop(), { stream_id: 1, limit: 500, types: ['chat'] });
     } finally {
         chatClient.readMessages = originalReadMessages;
+        chatClient.readViewerStyleMessages = originalReadViewerStyleMessages;
         chatReads.channelMessages = originalChannelMessages;
+        db.getStreamByUserId = originalGetStreamByUserId;
     }
 
     console.log('ai viewers realism windows: all checks passed');
