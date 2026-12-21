@@ -1,10 +1,39 @@
 const express = require('express');
 
+const crypto = require('crypto');
+
 const db = require('../db/database');
 const { requireAuth } = require('../auth/auth');
 const robotStreamerService = require('./robotstreamer-service');
 
 const router = express.Router();
+
+// Robot lists are cached per person+token for 5 minutes (plan-restream-accounts A2): opening the sheet or
+// reloading a slot must not pound robotstreamer.com. The key carries only a token hash, never the token.
+const ROBOTS_CACHE_MS = 5 * 60 * 1000;
+const robotsCache = new Map(); // `${userId}:${sha256(token).slice(0,16)}` -> { at, robots }
+async function cachedRobots(userId, token, robotId) {
+    const key = `${userId}:${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`;
+    const hit = robotsCache.get(key);
+    if (hit && Date.now() - hit.at < ROBOTS_CACHE_MS) return hit.robots;
+    const pageData = await robotStreamerService.robotPageLoad(token, robotId);
+    const robots = robotStreamerService.extractAvailableRobots(pageData);
+    robotsCache.set(key, { at: Date.now(), robots });
+    if (robotsCache.size > 500) robotsCache.delete(robotsCache.keys().next().value);
+    return robots;
+}
+
+// Sign-in attempts (login + validate share one bucket) are bounded per person: 10 a minute (A2).
+const AUTH_WINDOW_MS = 60 * 1000;
+const AUTH_MAX = 10;
+const authHits = new Map(); // userId -> number[] (ms)
+function rsAuthAllowed(userId, now = Date.now()) {
+    const hits = (authHits.get(userId) || []).filter((t) => now - t < AUTH_WINDOW_MS);
+    if (hits.length >= AUTH_MAX) { authHits.set(userId, hits); return false; }
+    hits.push(now);
+    authHits.set(userId, hits);
+    return true;
+}
 
 /**
  * Resolve + authorize an optional managed_stream_id (stream slot) parameter.
@@ -58,10 +87,10 @@ router.get('/integration', requireAuth, async (req, res) => {
         let availableRobots = [];
 
         // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
+        // (cached 5 minutes per person+token: a reload inside the window makes no outbound call).
         if (row?.token && row?.robot_id) {
             try {
-                const pageData = await robotStreamerService.robotPageLoad(row.token, row.robot_id);
-                availableRobots = robotStreamerService.extractAvailableRobots(pageData);
+                availableRobots = await cachedRobots(req.user.id, row.token, row.robot_id);
             } catch {
                 // Non-fatal — dropdown just stays empty, user can re-validate
             }
@@ -78,6 +107,7 @@ router.get('/integration', requireAuth, async (req, res) => {
 
 router.post('/integration/validate', requireAuth, async (req, res) => {
     try {
+        if (!rsAuthAllowed(req.user.id)) return res.status(429).json({ error: 'Too many RobotStreamer sign-in attempts — wait a minute' });
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
@@ -114,6 +144,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
 // as an easier alternative to pasting the token manually. The password is never stored.
 router.post('/integration/login', requireAuth, async (req, res) => {
     try {
+        if (!rsAuthAllowed(req.user.id)) return res.status(429).json({ error: 'Too many RobotStreamer sign-in attempts — wait a minute' });
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
