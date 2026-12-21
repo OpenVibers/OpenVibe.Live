@@ -670,8 +670,10 @@ function _startHeroStatsLive() {
             if (!d || !Object.hasOwn(d, 'chatMessages')) throw new Error('Missing live stats');
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
             _heroStatsBackoff = 0;
-            _markHeroChatStatsStale(wrap, false);
             const counts = _heroChatStats(d);
+            view.liveStats = counts;
+            view.statsStale = false;
+            _markHeroChatStatsStale(wrap, false);
 
             // Deltas move too — refresh them in place rather than rebuilding the chip.
             const DELTA_FOR = {
@@ -745,6 +747,7 @@ function _startHeroStatsLive() {
             next(BASE);
         } catch {
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
+            view.statsStale = true;
             _markHeroChatStatsStale(wrap, true);
             _heroStatsBackoff = Math.min(6, _heroStatsBackoff + 1);
             next(BASE * (1 + _heroStatsBackoff));
@@ -1061,7 +1064,10 @@ async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
-    const view = _heroSloganView = { page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, loading: true, clock: null, retry: null, overdue: null };
+    const view = _heroSloganView = {
+        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null, statsStale: false,
+        loading: true, clock: null, retry: null, overdue: null,
+    };
     _mountHeroCopy(view);
     view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
     view.observedAt = Number(view.copy.authored?.dataset.heroObservedAt) || 0;
@@ -1083,8 +1089,20 @@ async function loadHeroData() {
             onFresh: (data) => {
                 if (!_heroSlogansCurrent(view)) return;
                 receivedStats = data?.stats != null && Object.hasOwn(data.stats, 'chatMessages');
-                const stats = receivedStats && _acceptHeroStatsResult(view, request) ? _heroChatStats(data.stats) : null;
+                let stats = receivedStats ? _heroChatStats(data.stats) : null;
+                if (stats) {
+                    // Only the full response can build the board. A newer poll still owns its
+                    // live counts and outage state, so overlay those before mounting the board.
+                    if (_acceptHeroStatsResult(view, request)) {
+                        view.liveStats = null;
+                        view.statsStale = false;
+                    } else if (view.liveStats) {
+                        const live = view.liveStats;
+                        stats = { ...stats, ...live, recent: { ...stats.recent, ...live.recent } };
+                    }
+                }
                 _renderHeroData({ ...data, stats });
+                if (stats && view.statsStale) _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
                 _applyHeroSlogans(view, data?.slogans);
             },
         });
@@ -1093,6 +1111,7 @@ async function loadHeroData() {
         view.loading = false;
         // A cached collage can make apiSWR resolve even when the fresh request failed.
         if (!receivedStats && _acceptHeroStatsResult(view, request)) {
+            view.statsStale = true;
             _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
         }
         // Recover the SSR counts through the live stats endpoint, even when the

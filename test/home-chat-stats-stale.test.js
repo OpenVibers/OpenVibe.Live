@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const { parseHTML } = require('linkedom');
 
 const source = fs.readFileSync(require.resolve('../public/js/app-home.js'), 'utf8');
 const CHAT_STATS = { weeklyActive: 0, prevWeeklyActive: null, chatMessages: null, users: 12 };
@@ -46,18 +47,32 @@ function fixture(weekly = '0', messages = '—') {
     return { chips, wrap, page };
 }
 
+function mountedFixture() {
+    const { document } = parseHTML(`<html data-ov-motion="off"><body>
+        <section class="active" id="page-home"><div id="hero-stats">
+        <div data-stat="weeklyActive"><span class="hero-stat-num">3</span></div>
+        <div data-stat="chatMessages"><span class="hero-stat-num">7</span></div>
+        </div></section></body></html>`);
+    return { document, page: document.getElementById('page-home'), wrap: document.getElementById('hero-stats') };
+}
+
 (async () => {
     let home = fixture(), timer = 0, visible;
     const timers = new Map(), requests = [], storage = new Map();
     const ctx = vm.createContext({
-        window: { matchMedia: () => ({ matches: false }), removeEventListener() {} },
+        window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
         document: {
             getElementById: name => name === 'page-home' ? home.page : name === 'hero-stats' ? home.wrap : null,
+            get documentElement() { return home.document?.documentElement; },
             addEventListener(_, cb) { visible = cb; },
         },
         setTimeout(fn) { timers.set(++timer, fn); return timer; },
         clearTimeout(id) { timers.delete(id); },
         clearInterval() {},
+        performance: { now: () => 0 },
+        requestAnimationFrame() {},
+        esc: value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;'),
+        _fmtCount: value => String(value ?? 0),
         api: path => new Promise((resolve, reject) => requests.push({ path, resolve, reject })),
         localStorage: {
             get length() { return storage.size; },
@@ -67,6 +82,7 @@ function fixture(weekly = '0', messages = '—') {
         },
     });
     vm.runInContext(source, ctx);
+    const renderHeroData = vm.runInContext('_renderHeroData', ctx);
     vm.runInContext(`
         _mountHeroCopy = view => { view.copy = {}; };
         _stopHeroCopyTimers = startSloganCountdown = _applyHeroSlogans = () => {};
@@ -129,5 +145,59 @@ function fixture(weekly = '0', messages = '—') {
     await oldPoll;
     assertState(home, ['3', '7', '12'], [false, false, false], 'the previous view cannot mark the new page stale');
     assertState(oldPage, ['0', '—', '12'], [false, false, false], 'the previous view is no longer updated');
+
+    ctx._renderHeroData = renderHeroData;
+    const fullStats = { ...CHAT_STATS, weeklyActive: 23, chatMessages: 31, follows: 19 };
+    const boardCounts = (root, key) => [...root.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`)].map(el => el.textContent);
+    for (const order of ['poll first', 'full first']) {
+        for (const pollFails of [false, true]) {
+            home = mountedFixture();
+            const initialLoad = run('loadHeroData()');
+            requests.shift().reject(Error('initial visit offline'));
+            await initialLoad;
+            home = mountedFixture();
+            const returning = run('loadHeroData()');
+            const fullRequest = requests.shift();
+            const poll = nextPoll();
+            const pollRequest = requests.shift();
+            const finishFull = async () => {
+                fullRequest.resolve({ stats: fullStats });
+                await returning;
+            };
+            const finishPoll = async () => {
+                if (pollFails) pollRequest.reject(Error('poll offline'));
+                else pollRequest.resolve(CHAT_STATS);
+                await poll;
+            };
+            if (order === 'poll first') {
+                await finishPoll();
+                await finishFull();
+            } else {
+                await finishFull();
+                await finishPoll();
+            }
+            const label = `${order}, poll ${pollFails ? 'failed' : 'succeeded'}`;
+            const showAll = home.wrap.querySelector('#hero-stat-more');
+            assert.match(showAll?.textContent || '', /Show all \d+ stats/, label);
+            assert.deepEqual(boardCounts(home.wrap, 'weeklyActive'), pollFails ? ['23', '23'] : ['0', '0'], label);
+            assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), pollFails ? ['31', '31'] : ['—', '—'], label);
+            assert.equal(home.wrap.querySelectorAll('[data-stat-stale]').length, pollFails ? 4 : 0, label);
+            showAll.click();
+            assert.equal(showAll.getAttribute('aria-expanded'), 'true', label);
+            assert.equal(home.wrap.querySelector('#hero-stat-full').hidden, false, label);
+            assert.equal(home.wrap.querySelector('[data-metric="follows"] .hero-stat-num').textContent, '19', label);
+        }
+    }
+    home = mountedFixture();
+    const departed = run('loadHeroData()');
+    const departedRequest = requests.shift();
+    home = mountedFixture();
+    const current = run('loadHeroData()');
+    requests.shift().resolve({ stats: fullStats });
+    await current;
+    departedRequest.resolve({ stats: { ...fullStats, follows: 99, chatMessages: 99 } });
+    await departed;
+    assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), ['31', '31']);
+    assert.equal(home.wrap.querySelector('[data-metric="follows"] .hero-stat-num').textContent, '19');
     console.log('home chat stats: confirmed counts stay visible during outages and recover on the current view');
 })().catch(error => { console.error(error); process.exitCode = 1; });
