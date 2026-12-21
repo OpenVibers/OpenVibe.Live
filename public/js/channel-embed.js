@@ -15,7 +15,6 @@
     let currentStreamId = null;
     let playerRejected = false;
     let soundChange = 0;
-    let read = 0, shown = 0;
     window.OVChannelEmbedMuted = parent !== window || embedParam('sound') !== '1';
     let pausedByParent = false;
     const approved18 = new Set();
@@ -76,14 +75,15 @@
         playerRejected = initPlayer(stream) === false;
         state.playing = !playerRejected;
     };
+    let asked = 0, shown = 0;
     const load = async () => {
-        const request = ++read;
+        const n = ++asked;
         try {
             const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
-            if (request < shown) return;
-            shown = request;
+            if (n < shown) return;
+            shown = n;
             const all = (data.liveStreams || data.streams || []).filter((s) => s.is_live);
             const exact = wantStream && all.find((s) => Number(s.id) === wantStream);
             // The channel API returns newest first. A stable slot never falls back to another camera.
@@ -111,8 +111,8 @@
             }
             paint();
         } catch {
-            if (request < shown) return;
-            shown = request;
+            if (n < shown) return;
+            shown = n;
             continueButton.onclick = null;
             document.getElementById('gate').style.display = 'none';
             if (currentStreamId !== null) { destroyPlayer(); currentStreamId = null; state.playing = false; }
