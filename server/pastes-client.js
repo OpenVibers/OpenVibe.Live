@@ -4,8 +4,7 @@
  *
  * OpenVibe.Community owns pastes. Live calls its /api/pastes with a service token
  * (community.paste.create/write/moderate) and names the person it acts for in X-OV-Subject (their
- * canonical usr_ id). AI-made pastes are sent as X-OV-Origin: ai and are never filed under a person
- * (roadmap 33); the stream they came from rides along as X-OV-Source-Ref.
+ * canonical usr_ id). Live does not publish automatic Pastes.
  */
 const principal = require('./net/network-principal');
 
@@ -54,13 +53,13 @@ async function _guardAllows(guard) {
 
 /**
  * One call to Community's paste API. body: plain object (JSON) or FormData. act: { liveUserId } to act
- * as a person, { origin: 'ai', sourceRef } for derived pastes, { staff: true } when Live has already
- * decided the caller is staff (X-OV-Staff; needs community.paste.moderate), {} for Live itself.
+ * as a person, { staff: true } when Live has already decided the caller is staff
+ * (X-OV-Staff; needs community.paste.moderate), {} for Live itself.
  * An optional guard is rechecked after token resolution and before the fetch (and its 401 retry), so
  * a revoked permission never dispatches a paste.
  */
 async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20000, retried = false, guard = null } = {}) {
-    if (!await _guardAllows(guard)) return null;
+    if (act.origin === 'ai' || !await _guardAllows(guard)) return null;
     const qs = query ? `?${new URLSearchParams(Object.entries(query).filter(([, v]) => v != null && v !== '').map(([k, v]) => [k, String(v)]))}` : '';
     const headers = { Accept: 'application/json', ...(await principal.serviceHeaders(AUDIENCE)) };
     if (!await _guardAllows(guard)) return null;
@@ -68,10 +67,6 @@ async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20
         const sid = await subjectForLiveUser(act.liveUserId);
         if (!sid) throw new CommunityApiError(409, { error: 'This account is not linked to an OpenVibe account yet — sign in again and retry.' });
         headers['X-OV-Subject'] = sid;
-    }
-    if (act.origin === 'ai') {
-        headers['X-OV-Origin'] = 'ai';
-        if (act.sourceRef) headers['X-OV-Source-Ref'] = JSON.stringify(act.sourceRef);
     }
     if (act.staff) headers['X-OV-Staff'] = '1';
     if (ip) headers['X-Forwarded-For'] = ip;
@@ -91,11 +86,11 @@ async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20
     return out;
 }
 
-/** createPaste: user_id -> acting person; opts.origin 'ai' -> ownerless. */
+/** createPaste: user_id -> acting person; automatic Paste requests return no result. */
 async function createPaste({ screenshot, user_id, ...fields } = {}, opts = {}) {
-    const act = opts.origin === 'ai'
-        ? { origin: 'ai', sourceRef: fields.stream_id ? { service: 'live', type: 'stream', id: String(fields.stream_id) } : undefined }
-        : { liveUserId: user_id };
+    // Live never publishes automatic Pastes. Manual creator Paste requests keep their existing authorization.
+    if (opts.origin === 'ai') return null;
+    const act = { liveUserId: user_id };
     if (typeof fields.metadata === 'object' && fields.metadata) fields.metadata = JSON.stringify(fields.metadata);
     if (screenshot) {
         const fd = new FormData();

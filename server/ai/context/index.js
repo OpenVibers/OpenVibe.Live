@@ -391,8 +391,8 @@ async function guardAllows(guard) {
  * forwarded to the shared capture pipeline so revoked/private/budget-blocked work never
  * captures or calls the vision model. Returns true only if an allowed capture completed.
  */
-async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, guard = null, authorize = null } = {}) {
-    if (!stream) return false;
+async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, guard = null, authorize = null, signal = null } = {}) {
+    if (!stream || signal?.aborted) return false;
     const gated = guard != null || authorize != null;
     const check = typeof guard === 'function' ? guard : (typeof authorize === 'function' ? authorize : (guard != null ? guard : authorize));
     if (gated && !await guardAllows(check)) return false;
@@ -403,7 +403,7 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true, gua
         const job = require('../stream-memory-job');
         if (typeof job.captureMemoryNow !== 'function') return false;
         if (gated && !await guardAllows(check)) return false;
-        const ok = await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard: gated ? check : null });
+        const ok = await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard: gated ? check : null, signal });
         return ok === true;
     } catch { return false; }
 }

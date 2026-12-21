@@ -68,20 +68,16 @@ const community = http.createServer((req, res) => {
     await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', '11', ?)").run(u1, SID);
     const client = require('../server/pastes-client');
 
-    // AI paste: no person, origin ai, stream as source.
-    let out = await client.createPaste({ user_id: u1, title: 'moment', content: 'x', stream_id: 77, metadata: { ai_moment: true } }, { origin: 'ai' });
+    // Automatic Pastes are disabled before Community traffic; signed-in manual creation is unchanged.
+    assert.strictEqual(await client.createPaste({ user_id: u1, title: 'moment', content: 'x', stream_id: 77, metadata: { ai_moment: true } }, { origin: 'ai' }), null);
+    assert.deepStrictEqual(seen, [], 'no automatic Paste reaches Community');
+    const out = await client.createPaste({ user_id: u1, title: 't', content: 'hello' });
     assert.strictEqual(out.slug, 'new-slug-1');
     let s = seen.pop();
-    assert.strictEqual(s.subject, null, 'AI pastes are never filed under a person');
-    assert.strictEqual(s.origin, 'ai');
-    assert.deepStrictEqual(JSON.parse(s.sourceRef), { service: 'live', type: 'stream', id: '77' });
+    assert.strictEqual(s.subject, SID);
+    assert.strictEqual(s.origin, null);
     assert.ok(s.tokenOk, 'Live calls with a Community-audience service token');
     assert.ok(!('user_id' in JSON.parse(s.body)), 'no Live id reaches Community');
-
-    // A person: subject from the link table.
-    await client.createPaste({ user_id: u1, title: 't', content: 'hello' });
-    s = seen.pop();
-    assert.strictEqual(s.subject, SID);
     // Not in the link table: resolved through Network's identity map (live user 2 -> SID2).
     await d.prepare("INSERT INTO users (id, username, password_hash, stream_key) OVERRIDING SYSTEM VALUE VALUES (2, 'bob', 'x', 'k2')").run();
     await client.createPaste({ user_id: 2, content: 'hi' });

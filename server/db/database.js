@@ -610,35 +610,35 @@ async function getCurrentBroadcastAnnounceStream(streamId) {
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         WHERE s.id = ? AND ${CURRENT_ANNOUNCE}`, [streamId]);
 }
-/**
- * Current published broadcast proof for a stream: still the current announcement of its slot (no
- * waiting OpenRestream reservation, no newer published stream in the same managed slot) and
- * actually published (media seen, or a live OpenRestream session). A stub stream with no database
- * row (unit fixtures) falls back to the supplied object; a real row without proof answers null.
- */
-async function getCurrentPublishedBroadcast(streamId, fallback = null) {
-    const row = await get(`SELECT s.* FROM streams s
-        WHERE s.id = ? AND ${CURRENT_ANNOUNCE}
-          AND (s.media_seen_at IS NOT NULL OR EXISTS (
-              SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))`, [streamId]);
-    if (row) return row;
-    const exists = await get('SELECT id FROM streams WHERE id = ?', [streamId]);
-    return exists ? null : fallback;
+// The memory/AI viewer publication must be an actual, consenting current stream, not a caller's old
+// snapshot. Public agent publications additionally require a live public slot without its privacy curtain.
+const CURRENT_AI_PUBLICATION = `${CURRENT_ANNOUNCE}
+    AND u.is_banned = 0 AND u.deleted_at IS NULL AND c.ai_derivation_enabled = 1
+    AND (s.managed_stream_id IS NULL OR EXISTS (
+        SELECT 1 FROM managed_streams m WHERE m.id = s.managed_stream_id AND m.user_id = s.user_id
+          AND (m.kind = 'normal' OR EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = m.id
+              AND a.visibility = 'public' AND a.state = 'live' AND a.curtain_up = 0))))
+    AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id
+        AND (a.visibility <> 'public' OR a.state <> 'live' OR a.curtain_up <> 0))
+    AND (s.media_seen_at IS NOT NULL OR EXISTS (SELECT 1 FROM openre_sessions o
+        WHERE o.stream_id = s.id AND o.state = 'live'
+          AND o.managed_stream_id IS NOT DISTINCT FROM s.managed_stream_id))`;
+const AI_PUBLICATION_JOIN = `FROM streams s JOIN users u ON u.id = s.user_id
+    JOIN channels c ON c.user_id = s.user_id`;
+
+async function getCurrentPublishedBroadcast(streamId) {
+    return await get(`SELECT s.* ${AI_PUBLICATION_JOIN} WHERE s.id = ? AND ${CURRENT_AI_PUBLICATION}`, [streamId]);
 }
-async function lockCurrentPublishedBroadcast(streamId, { broadcastId = null, startedAt = null, fallback = null } = {}) {
-    const eb = broadcastId == null || String(broadcastId).trim() === '' ? null : broadcastId;
-    const es = startedAt == null || String(startedAt).trim() === '' ? null : String(startedAt).trim();
-    const row = await get(`SELECT s.* FROM streams s
-        WHERE s.id = ? AND ${CURRENT_ANNOUNCE}
-          AND (s.media_seen_at IS NOT NULL OR EXISTS (
-              SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live'))
-          AND (?::bigint IS NULL OR COALESCE(s.broadcast_id, s.id) = ?::bigint)
-          AND (?::text IS NULL OR ov_ts(s.started_at) = ov_ts(?::text))
-        FOR SHARE`, [streamId, eb, eb, es, es]);
-    if (row) return row;
-    const exists = await get('SELECT id FROM streams WHERE id = ?', [streamId]);
-    return exists ? null : fallback;
+
+async function lockCurrentPublishedBroadcast(streamId, { userId = null, broadcastId = null, startedAt = null } = {}) {
+    const expected = broadcastId == null || broadcastId === '' ? streamId : broadcastId;
+    if (userId == null || !startedAt || !/^\d+$/.test(String(expected))) return null;
+    return await get(`SELECT s.* ${AI_PUBLICATION_JOIN}
+        WHERE s.id = ? AND s.user_id = ? AND COALESCE(s.broadcast_id, s.id) = ?::bigint
+          AND ov_ts(s.started_at) = ov_ts(?::text) AND ${CURRENT_AI_PUBLICATION}
+        FOR SHARE OF s, u, c`, [streamId, userId, expected, startedAt]);
 }
+
 async function claimBroadcastAnnounce(streamId, { onlyCurrent = false } = {}) {
     return await get(`UPDATE streams AS s SET broadcast_announced_at = ov_now(),
         broadcast_resume_pending = CASE WHEN s.broadcast_id IS NOT NULL AND s.broadcast_id <> s.id THEN 1 ELSE s.broadcast_resume_pending END
@@ -843,7 +843,7 @@ async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, 
             const out = await run(insertSql, params);
             if (!out || !out.changes) return out;
             if (typeof commitGuard === 'function' && !await commitGuard()) throw stale;
-            const locked = await lockCurrentPublishedBroadcast(stream_id, { broadcastId: expectedBroadcast, startedAt: expectedStart });
+            const locked = await lockCurrentPublishedBroadcast(stream_id, { userId: user_id, broadcastId: expectedBroadcast, startedAt: expectedStart });
             if (!locked) throw stale;
             return out;
         });
@@ -851,6 +851,10 @@ async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, 
         if (err === stale) return { changes: 0, rows: [], lastInsertRowid: null };
         throw err;
     }
+}
+async function discardStreamMemory(id, streamId) {
+    if (id == null) return { changes: 0 };
+    return await run('DELETE FROM stream_memories WHERE id = ? AND stream_id = ?', [id, streamId]);
 }
 async function getStreamMemories(streamId) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? ORDER BY offset_seconds ASC', [streamId]);
@@ -3700,18 +3704,38 @@ function _threadClosureScope(scope) {
     }
     return { sql, params };
 }
+// Hold the real publication through the conditional update. A stale scope by itself is not a
+// publication, even if its row still matches a thread from the former broadcast.
+async function _withCurrentThreadPublication(channelUserId, scope, fn, none) {
+    if (channelUserId == null || !scope || typeof scope !== 'object') return none;
+    const { stream } = scope;
+    const streamId = scope.streamId ?? stream?.id;
+    const broadcastId = scope.broadcastId ?? stream?.broadcast_id;
+    const startedAt = scope.startedAt ?? stream?.started_at;
+    if (!/^\d+$/.test(String(streamId)) || !startedAt) return none;
+    return await tx(async () => {
+        const proof = await lockCurrentPublishedBroadcast(streamId, { userId: channelUserId, broadcastId, startedAt });
+        if (!proof) return none;
+        // The locked row is authoritative; do not pick additional IDs from a stale supplied row.
+        return await fn(_threadClosureScope({
+            streamId: proof.id, broadcastId: proof.broadcast_id, startedAt: proof.started_at,
+        }));
+    });
+}
 async function closeAiViewerThread(id, channelUserId = null, scope = null) {
     const threadId = Number(id);
-    if (!Number.isSafeInteger(threadId) || threadId <= 0 || channelUserId == null || !scope || typeof scope !== 'object') return { changes: 0 };
-    const scoped = _threadClosureScope(scope);
-    return await run(`UPDATE ai_viewer_threads SET state = 'closed', awaiting = NULL, updated_at = ov_now()
-        WHERE id = ? AND channel_user_id = ? AND state = 'open'${scoped.sql}`, [threadId, channelUserId, ...scoped.params]);
+    const none = { changes: 0 };
+    if (!Number.isSafeInteger(threadId) || threadId <= 0) return none;
+    return await _withCurrentThreadPublication(channelUserId, scope, async (scoped) =>
+        await run(`UPDATE ai_viewer_threads SET state = 'closed', awaiting = NULL, updated_at = ov_now()
+            WHERE id = ? AND channel_user_id = ? AND state = 'open'${scoped.sql}`,
+        [threadId, channelUserId, ...scoped.params]), none);
 }
 async function closeStaleAiViewerThreads(channelUserId, idleSec, maxTurns, scope = null) {
-    const scoped = _threadClosureScope(scope);
-    return (await run(`UPDATE ai_viewer_threads SET state = 'closed', awaiting = NULL, updated_at = ov_now()
-        WHERE channel_user_id = ? AND state = 'open'${scoped.sql} AND (updated_at < datetime('now', ?) OR turns >= ?)`,
-    [channelUserId, ...scoped.params, `-${Math.max(30, idleSec)} seconds`, maxTurns])).changes;
+    return await _withCurrentThreadPublication(channelUserId, scope, async (scoped) =>
+        (await run(`UPDATE ai_viewer_threads SET state = 'closed', awaiting = NULL, updated_at = ov_now()
+            WHERE channel_user_id = ? AND state = 'open'${scoped.sql} AND (updated_at < datetime('now', ?) OR turns >= ?)`,
+        [channelUserId, ...scoped.params, `-${Math.max(30, idleSec)} seconds`, maxTurns])).changes, 0);
 }
 async function closeAllAiViewerThreads(channelUserId) { return (await run("UPDATE ai_viewer_threads SET state = 'closed', awaiting = NULL, updated_at = ov_now() WHERE channel_user_id = ? AND state = 'open'", [channelUserId])).changes; }
 async function addAiViewerLog(row) {
@@ -4710,7 +4734,7 @@ module.exports = {
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedBroadcast, lockCurrentPublishedBroadcast, getCurrentPublishedStyleBroadcast, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
-    addStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
+    addStreamMemory, discardStreamMemory, getStreamMemories, getLatestStreamMemory, updateStreamAiOverview,
     setVodAiOverview, setClipAiOverview, setVodTranscript, freezeVodGeneration, setVodTranscriptWithProof, setClipTranscript, getStreamMemoriesInRange,
     getVodsNeedingOverview, getClipsNeedingOverview, getVodsNeedingTimeline, getVodsNeedingTranscript, getClipsNeedingTranscript, getMediaNeedingAiAnalysis,
     setVodTranscriptStatus, setClipTranscriptStatus, bumpVodTranscriptAttempt, bumpClipTranscriptAttempt,

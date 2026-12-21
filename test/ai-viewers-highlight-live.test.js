@@ -170,6 +170,7 @@ function createTickFixture(options = {}) {
         if (typeof state.getStream === 'function') return await state.getStream(id);
         return state.stream;
     });
+    patch(db, 'getCurrentPublishedBroadcast', async (id) => state.publicationImpl ? await state.publicationImpl(id) : {});
     patch(db, 'getChannelByUserId', async (uid) => {
         state.consentCalls++;
         if (state.consent === 'throw') throw new Error('consent read failed');
@@ -546,6 +547,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         const origPrivGetChannel = privacyDb.getChannelByUserId;
         const origPrivGetCfg = privacyDb.getChannelAiConfig;
         const origPrivGetStream = privacyDb.getStreamById;
+        const origPrivProof = privacyDb.getCurrentPublishedBroadcast;
         const origPrivBudget = privacyBudget.status;
         const origPrivQuiet = privacySettings.isQuietNow;
         engine.workers = new Map([[501, w]]);
@@ -555,6 +557,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         privacyDb.getChannelByUserId = async () => null;
         privacyDb.getChannelAiConfig = async (uid) => ({ user_id: uid, enabled: true, settings_json: '{}' });
         privacyDb.getStreamById = async (id) => makeStream({ id, user_id: 601, is_live: 1, ended_at: null });
+        privacyDb.getCurrentPublishedBroadcast = async (id) => privacyDb.getStreamById(id);
         privacyBudget.status = async () => ({ active: true, mode: 'normal', reason: null });
         privacySettings.isQuietNow = () => false;
         let intent;
@@ -607,6 +610,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             privacyDb.getChannelByUserId = origPrivGetChannel;
             privacyDb.getChannelAiConfig = origPrivGetCfg;
             privacyDb.getStreamById = origPrivGetStream;
+            privacyDb.getCurrentPublishedBroadcast = origPrivProof;
             privacyBudget.status = origPrivBudget;
             privacySettings.isQuietNow = origPrivQuiet;
         }
@@ -673,6 +677,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         db.getChannelByUserId = async () => null;
         db.getChannelAiConfig = async (uid) => ({ user_id: uid, enabled: true, settings_json: '{}' });
         db.getStreamById = async (id) => makeStream({ id, user_id: USER_ID, is_live: 1, ended_at: null });
+        const origProof = db.getCurrentPublishedBroadcast;
+        db.getCurrentPublishedBroadcast = async (id) => db.getStreamById(id);
         budget.status = async () => ({ active: true, mode: 'normal', reason: null });
         settingsMod.isQuietNow = () => false;
         const makeWorker = (id, extra = {}) => ({ streamId: id, userId: USER_ID, stopped: false, paused: false, settings: {}, intents: [], ...extra });
@@ -759,6 +765,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             db.getChannelByUserId = origGetChannel;
             db.getChannelAiConfig = origGetCfg;
             db.getStreamById = origGetStream;
+            db.getCurrentPublishedBroadcast = origProof;
             budget.status = origBudgetStatus;
             settingsMod.isQuietNow = origQuiet;
         }
@@ -838,6 +845,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             title: 'CANARY_TITLE', description: 'CANARY_DESC', username: 'CANARY_USERNAME',
         });
         patch(db, 'getStreamById', async (id) => liveStream(id));
+        patch(db, 'getCurrentPublishedBroadcast', async (id) => liveStream(id));
         const setBuckets = (peakTsEpoch) => {
             const peak = { count: 40 };
             if (peakTsEpoch !== undefined) peak.tsEpoch = peakTsEpoch;
@@ -1525,6 +1533,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             title: 'CANARY_TITLE', description: 'CANARY_DESC', username: 'CANARY_USERNAME',
         });
         patch(db, 'getStreamById', async (id) => liveStream(id));
+        patch(db, 'getCurrentPublishedBroadcast', async (id) => liveStream(id));
         const setBuckets = (peakTsEpoch) => {
             const peak = { count: 40 };
             if (peakTsEpoch !== undefined) peak.tsEpoch = peakTsEpoch;
@@ -1858,7 +1867,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             } finally { fx.restore(); }
         }
 
-        // Director null/fails: presented non-soft intents are restored (soft are not) while a new highlight is kept.
+        // Proven unsent: presented non-soft intents stay reserved (soft do not), with newer highlight kept.
         {
             const fx = createTickFixture({ streamId: 9406 });
             try {
@@ -1868,7 +1877,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 const gate = defer();
                 const entered = defer();
                 fx.state.tailHook = async () => { entered.resolve(); await gate.promise; };
-                fx.state.planHook = async () => null;
+                fx.state.planHook = async ({ onUnsent }) => { onUnsent(); return null; };
                 const ticking = fx.engine._tick(w);
                 await entered.promise;
                 fx.engine._pushIntent(w, { kind: 'highlight', text: 'NEW_HIGHLIGHT_AFTER_SNAPSHOT', bots: [], at: Date.now() + 2 });
@@ -1884,7 +1893,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             } finally { fx.restore(); }
         }
 
-        // Director throws/fails: the same presented non-soft restore and new-highlight preservation apply.
+        // Indeterminate throws consume presented work rather than risking a second paid reply.
         {
             const fx = createTickFixture({ streamId: 9408 });
             try {
@@ -1900,7 +1909,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 gate.resolve();
                 await assert.doesNotReject(async () => { await ticking; }, 'director failure never escapes the tick unhandled');
                 const texts = w.intents.map((i) => i.text);
-                assert.ok(texts.includes('PRESENTED_STREAMER_THROW'), 'presented non-soft restored after director failure');
+                assert.ok(!texts.includes('PRESENTED_STREAMER_THROW'), 'indeterminate director failure does not requeue presented work');
                 assert.ok(texts.includes('NEW_HIGHLIGHT_ON_THROW'), 'new highlight not lost on director failure');
                 assert.strictEqual(w.ticking, false, 'ticking guard resets after director failure');
             } finally { fx.restore(); }
@@ -2048,6 +2057,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             });
             patch(dbm, 'getSetting', async () => null);
             patch(dbm, 'getLatestStreamMemory', async () => null);
+            patch(dbm, 'getCurrentPublishedBroadcast', async (id) => ({ id, user_id: USER_ID, started_at: '2026-12-20 10:00:00' }));
+            patch(dbm, 'discardStreamMemory', async () => ({ changes: 1 }));
             patch(dbm, 'addStreamMemory', async () => { counts.persist++; return { changes: 1, lastInsertRowid: 1 }; });
             patch(dbm, 'inferStreamContentLabels', async () => {});
             patch(dbm, 'getStreamMemories', async () => []);
@@ -2421,7 +2432,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.strictEqual(w.lastHighlightAt, null, 'refused highlight does not mark timestamp deduped');
                 assert.strictEqual(fx.state.schedules.length, 0, 'refused highlight schedules nothing');
                 // Free space, then the same timestamp retries successfully.
-                w.intents = w.intents.slice(0, 5);
+                w.intents = w.intents.slice(0, 4);
                 assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, at)), true, 'same timestamp admitted after space frees');
                 assert.strictEqual(w.lastHighlightAt, at, 'retrieved highlight records lastHighlightAt');
                 assert.ok(w.intents.some((i) => i.kind === 'highlight'));
@@ -2429,43 +2440,25 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             } finally { fx.restore(); }
         }
 
-        // Full queue with critical + soft: highlight evicts soft only; all critical intents survive.
+        // A full mixed queue can admit one highlight while keeping a slot a fresh mention can claim.
         {
             const fx = createTickFixture({ streamId: 9522, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
             try {
                 const w = fx.addWorker();
-                for (let i = 0; i < 5; i++) {
-                    assert.strictEqual(fx.engine._pushIntent(w, { kind: 'streamer', text: `KEEP_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i }), true);
-                }
-                assert.strictEqual(fx.engine._pushIntent(w, { kind: 'viewer', text: 'EVICT_ME_SOFT', bots: [], at: NOW - 99_000, soft: true }), true);
+                for (let i = 0; i < 4; i++) assert.ok(fx.engine._pushIntent(w, { kind: 'streamer', text: `KEEP_${i}`, at: NOW - 100_000 + i }));
+                assert.ok(fx.engine._pushIntent(w, { kind:'viewer', text:'FIRST_SOFT', at:NOW - 99_000, soft:true }));
+                assert.ok(fx.engine._pushIntent(w, { kind:'viewer', text:'SECOND_SOFT', at:NOW - 98_000, soft:true }));
                 const at = NOW - 20_000;
-                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, at)), true);
-                const texts = w.intents.map((i) => i.text);
-                for (let i = 0; i < 5; i++) assert.ok(texts.some((t) => t === `KEEP_${i}`), `critical intent KEEP_${i} preserved`);
-                assert.ok(!texts.includes('EVICT_ME_SOFT'), 'soft intent evicted before critical');
-                assert.ok(texts.some((t) => /highlight-worthy/.test(t)));
-                assert.strictEqual(w.lastHighlightAt, at);
-            } finally { fx.restore(); }
-        }
-
-        // Full queue already holding an older highlight: older ambient is displaced, new highlight admitted.
-        {
-            const fx = createTickFixture({ streamId: 9523, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
-            try {
-                const w = fx.addWorker();
-                for (let i = 0; i < 5; i++) {
-                    assert.strictEqual(fx.engine._pushIntent(w, { kind: 'mention', text: `MENTION_${i}`, bots: [], at: NOW - 100_000 + i }), true);
-                }
-                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 30_000, 0.7)), true);
-                assert.strictEqual(w.intents.length, 6);
-                const olderText = w.intents.find((i) => i.kind === 'highlight').text;
-                assert.strictEqual(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 10_000, 0.9)), true);
-                const highlights = w.intents.filter((i) => i.kind === 'highlight');
-                assert.strictEqual(highlights.length, 1, 'one highlight slot kept');
-                assert.ok(/salience 0\.900/.test(highlights[0].text), 'new highlight replaces older ambient highlight');
-                assert.ok(!w.intents.some((i) => i.text === olderText));
-                assert.strictEqual(w.intents.filter((i) => i.kind === 'mention').length, 5, 'critical mentions preserved');
-                assert.strictEqual(w.lastHighlightAt, NOW - 10_000);
+                assert.equal(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, at)), true);
+                assert.equal(await fx.engine.onHighlightMoment(w.streamId, fx.moment(w.streamId, NOW - 10_000)), false);
+                assert.equal(w.lastHighlightAt, at, 'refusal cannot rewrite the admitted highlight');
+                assert.ok(fx.engine._pushIntent(w, { kind: 'mention', text: 'FRESH_MENTION', at: NOW }));
+                const texts = w.intents.map(i => i.text);
+                assert.equal(texts.length, 6);
+                for (let i = 0; i < 4; i++) assert.ok(texts.includes(`KEEP_${i}`));
+                assert.ok(texts.includes('FRESH_MENTION'));
+                assert.equal(texts.filter(t => /highlight-worthy/.test(t)).length, 1, 'admitted highlight survives');
+                assert.equal(texts.filter(t => t.endsWith('_SOFT')).length, 0);
             } finally { fx.restore(); }
         }
 
@@ -2492,7 +2485,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 assert.strictEqual(await wire.notify(stream, makeRated(), at), null, 'refused engine delivery returns null');
                 assert.strictEqual(wire.source.snapshot(w.streamId), null, 'refused delivery does not advance source dedupe');
                 assert.strictEqual(w.intents.length, 6);
-                w.intents = w.intents.slice(0, 5);
+                w.intents = w.intents.slice(0, 4);
                 const admitted = await wire.notify(stream, makeRated(), at);
                 assert.ok(admitted, 'same timestamp retries through bridge after space frees');
                 assert.strictEqual(w.lastHighlightAt, at);
@@ -2585,16 +2578,14 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             let allowed = true;
             let transcriptionOn = false;
             let revokeInCapture = false;
-            let revokeInPaste = false;
             let captureGate = null;
             let audioGate = null;
             let txOpts = null;
-            let pasteOpts = null;
             let audioFile = null;
             patch(ai, 'streamMemoryEnabled', async () => true);
             patch(ai, 'transcriptionEnabled', async () => transcriptionOn);
             patch(ai, 'captureIntervalSec', async () => 120);
-            patch(ai, 'analyzeStreamFrame', async () => { counts.analyze++; return { description: 'A desk', tags: [] }; });
+            patch(ai, 'analyzeStreamFrame', async () => { counts.analyze++; return { description: 'A desk', title: 'A desk', worthy: true, tags: [] }; });
             patch(ai, 'summarizeStreamMemories', async () => null);
             patch(vision, 'captureFrame', async (stream, gate) => {
                 counts.capture++;
@@ -2624,6 +2615,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             patch(timelineJob, 'timelineEnabled', async () => false);
             patch(titleSources, 'enabled', () => false);
             patch(db, 'getSetting', async () => null);
+            patch(db, 'getCurrentPublishedBroadcast', async (id) => ({ id, user_id: USER_ID, started_at: '2026-12-20 10:00:00' }));
+            patch(db, 'discardStreamMemory', async () => ({ changes: 1 }));
             patch(db, 'addStreamMemory', async () => { counts.persist++; return { changes: 1, lastInsertRowid: 1 }; });
             patch(db, 'inferStreamContentLabels', async () => {});
             patch(db, 'getStreamMemories', async () => []);
@@ -2632,14 +2625,7 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             patch(db, 'getDb', () => ({}));
             patch(db, 'isAiDerivationEnabled', async () => true);
             patch(db, 'getUserById', async () => ({ username: 'u' }));
-            patch(pastesClient, 'createPaste', async (fields, opts) => {
-                counts.paste++;
-                pasteOpts = opts;
-                assert.strictEqual(typeof opts.guard, 'function');
-                assert.strictEqual(await opts.guard(), true);
-                if (revokeInPaste) allowed = false;
-                return { slug: 'p' };
-            });
+            patch(pastesClient, 'createPaste', async () => { counts.paste++; return { slug: 'p' }; });
             patch(registry, 'lastOfKind', async () => null);
             patch(registry, 'usedReason', async () => null);
             patch(registry, 'record', async () => { counts.record++; });
@@ -2670,16 +2656,21 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 try { fs.rmSync(momentsRoot, { recursive: true, force: true }); } catch { /* */ }
                 patch(transcribe, 'transcribeWavDetailed', async () => ({ text: '', segments: [] }));
                 allowed = true;
-                let guardCalls = 0;
-                assert.strictEqual(await job.captureMemoryNow(mkStream(7300), { guard: async () => { guardCalls++; return true; } }), true);
+                let guardCalls = 0, publishAt = 0;
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7300), { guard: async () => {
+                    guardCalls++;
+                    const dir = path.join(momentsRoot, '7300');
+                    if (!publishAt && fs.existsSync(dir) && fs.readdirSync(dir).some((n) => n.endsWith('.jpg'))) publishAt = guardCalls;
+                    return true;
+                } }), true);
                 assert.ok(guardCalls > 0);
                 const successDir = path.join(momentsRoot, '7300');
                 assert.strictEqual(fs.readdirSync(successDir).filter((n) => !n.startsWith('.')).length, 1, 'allowed capture writes its public thumbnail');
-                const totalGuardCalls = guardCalls;
+                assert.ok(publishAt > 0 && publishAt <= guardCalls);
                 try { fs.rmSync(successDir, { recursive: true, force: true }); } catch { /* */ }
 
-                // Any denial along the pipeline (including during/after the thumbnail write) leaves no public file.
-                for (let allow = 0; allow < totalGuardCalls; allow++) {
+                // A denial before the first committed publication never leaves a public or staged image.
+                for (let allow = 0; allow < publishAt - 1; allow++) {
                     let calls = 0;
                     const sid = 7310 + allow;
                     const ok = await job.captureMemoryNow(mkStream(sid), { guard: async () => (++calls <= allow) });
@@ -2690,15 +2681,18 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* */ }
                 }
 
-                // Paste dispatch receives the guard and records nothing when a revocation lands in flight.
-                allowed = true; revokeInPaste = true;
-                counts.paste = 0; counts.record = 0;
-                await job._internals.maybeLivePaste(mkStream(7400), Buffer.alloc(4000, 7),
-                    { worthy: true, title: 'Lights out', description: 'Dark.', tags: ['dark'] }, 120, async () => allowed);
-                assert.strictEqual(counts.paste, 1);
-                assert.strictEqual(typeof pasteOpts.guard, 'function');
-                assert.strictEqual(counts.record, 0, 'revoked paste is not recorded');
-                revokeInPaste = false;
+                // The worthy live observation cannot auto-publish regardless of what the old setting says.
+                const stock = db.getSetting;
+                for (const [i, setting] of ['missing', 'enabled', 'unreadable'].entries()) {
+                    db.getSetting = async (...args) => {
+                        if (args[0] !== 'ai_live_pastes_enabled') return await stock(...args);
+                        if (setting === 'unreadable') throw new Error('ordinary settings outage');
+                        return setting === 'enabled' ? '1' : null;
+                    };
+                    assert.strictEqual(await job.captureMemoryNow(mkStream(7400 + i)), true);
+                    assert.strictEqual(counts.paste, 0);
+                    assert.strictEqual(counts.record, 0);
+                }
             } finally {
                 for (const fn of restoreAll.reverse()) fn();
                 try { fs.rmSync(momentsRoot, { recursive: true, force: true }); } catch { /* */ }
@@ -2819,16 +2813,25 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             const fx = createTickFixture({ streamId: 9535, workerSettings: { lines_per_tick: 5, vision_policy: 'off' } });
             try {
                 const w = fx.addWorker();
+                fx.engine._pushIntent(w, { kind: 'mention', text: 'Keep the ordinary square blue', at: NOW, bots: [] });
                 let calls = 0;
-                fx.state.planHook = async () => {
+                fx.state.chatMaxId = 57;
+                fx.state.planHook = async ({ onDispatch, guard }) => {
                     calls++;
-                    fx.state.budget = { active: true, mode: 'economy', reason: null };
-                    return null; // lost/unknown reply after dispatch: not proof the call was unsent
+                    onDispatch();
+                    fx.state.budget = { active: false, mode: 'silent', reason: 'over_daily_cap' };
+                    assert.equal(await guard(), false);
+                    return null;
                 };
                 w.lastVolatileHash = 'old';
                 await fx.engine._tick(w);
                 assert.strictEqual(calls, 1, 'lost director reply after budget drop never triggers a second billable call');
-                assert.strictEqual(fx.state.planCalls.length, 1);
+                assert.strictEqual(w.intents.length, 0, 'a dispatched request is no longer queued');
+                assert.strictEqual(w.lastChatId, 57, 'the exact dispatched chat window is retired before a subsequent tick');
+                fx.state.budget = { active: true, mode: 'economy', reason: null };
+                await fx.engine._tick(w);
+                assert.ok(fx.state.planCalls.slice(1).every(args => !args.volatileText.includes('Keep the ordinary square blue')),
+                    'a later tick cannot rebill the lost dispatched intent');
             } finally { fx.restore(); }
         }
         {
@@ -2867,49 +2870,37 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
         }
     }
 
-    // ── 20. Refusals preserve intents admitted while the tick was pending (finding 3) ──
+    // ── 20. Reserved and waiting work share one six-item limit; no post-failure reinsert. ──
     {
-        {
-            const fx = createTickFixture({ streamId: 9533, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
+        for (const [i, outcome] of ['unsent', 'refused', 'unknown'].entries()) {
+            const fx = createTickFixture({ streamId: 9533 + i * 10, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
             try {
                 const w = fx.addWorker();
-                for (let i = 0; i < 5; i++) fx.engine._pushIntent(w, { kind: 'streamer', text: `OLD_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i });
-                fx.state.providerHook = async () => {
-                    fx.engine._pushIntent(w, { kind: 'highlight', text: 'ARRIVAL_HIGHLIGHT', bots: [], at: NOW - 20_000 });
-                    fx.engine._pushIntent(w, { kind: 'streamer', text: 'ARRIVAL_STREAMER', bots: [], at: NOW - 19_000, msgId: 99 });
+                for (let k = 0; k < 4; k++) assert.equal(fx.engine._pushIntent(w,
+                    { kind: 'streamer', text: `OLD_${k}`, bots: [], at: NOW - 100_000 + k }), true);
+                let checked = false;
+                fx.state.planHook = async ({ onDispatch, onUnsent, onRefused }) => {
+                    if (checked) return null;
+                    checked = true;
+                    assert.equal(fx.engine._pushIntent(w, { kind: 'highlight', text: 'WAITING_HIGHLIGHT', bots: [], at: NOW - 20_000 }), true);
+                    assert.equal(fx.engine._pushIntent(w, { kind: 'highlight', text: 'EXTRA_BACKGROUND', bots: [], at: NOW - 19_000 }), false);
+                    assert.equal(fx.engine._pushIntent(w, { kind: 'mention', text: 'FRESH_MENTION', bots: [], at: NOW - 18_000 }), true);
+                    assert.equal(w.intents.length, 6);
+                    if (outcome === 'unsent') onUnsent();
+                    if (outcome === 'refused') { onDispatch(); onRefused(); }
                     return null;
                 };
-                fx.state.planHook = async () => null;
                 w.lastVolatileHash = 'old';
                 await fx.engine._tick(w);
-                const texts = w.intents.map((i) => i.text);
-                assert.ok(texts.includes('ARRIVAL_HIGHLIGHT'), 'director refusal preserves admitted highlight arrival');
-                assert.ok(texts.includes('ARRIVAL_STREAMER'), 'director refusal preserves admitted streamer arrival');
-                for (let i = 0; i < 5; i++) assert.ok(texts.includes(`OLD_${i}`), `refusal preserves admitted presented intent OLD_${i}`);
-                assert.strictEqual(w.intents.length, 7, 'all admitted work is preserved without dropping refused intents');
-            } finally { fx.restore(); }
-        }
-        // Refusal with all six newer slots filled and five presented intents preserves all admitted work, and a
-        // later arrival is refused instead of dropping them.
-        {
-            const fx = createTickFixture({ streamId: 9538, workerSettings: { lines_per_tick: 3, vision_policy: 'off' } });
-            try {
-                const w = fx.addWorker();
-                for (let i = 0; i < 5; i++) fx.engine._pushIntent(w, { kind: 'streamer', text: `PRESENTED_${i}`, bots: [], at: NOW - 100_000 + i, msgId: i });
-                fx.state.providerHook = async () => {
-                    for (let i = 0; i < 6; i++) fx.engine._pushIntent(w, { kind: 'mention', text: `ARRIVED_${i}`, bots: [], at: NOW - 20_000 + i });
-                    return null;
-                };
-                fx.state.planHook = async () => null;
-                w.lastVolatileHash = 'old';
+                const texts = w.intents.map(i => i.text);
+                assert.ok(texts.includes('WAITING_HIGHLIGHT'));
+                assert.ok(texts.includes('FRESH_MENTION'));
+                assert.equal(w.intents.length, outcome === 'unknown' ? 2 : 6);
+                for (let k = 0; k < 4; k++) assert.equal(texts.includes(`OLD_${k}`), outcome !== 'unknown');
                 await fx.engine._tick(w);
-                let texts = w.intents.map((i) => i.text);
-                for (let i = 0; i < 5; i++) assert.ok(texts.includes(`PRESENTED_${i}`), `presented ${i} preserved`);
-                for (let i = 0; i < 6; i++) assert.ok(texts.includes(`ARRIVED_${i}`), `arrival ${i} preserved`);
-                assert.strictEqual(w.intents.length, 11);
-                const admitted = fx.engine._pushIntent(w, { kind: 'streamer', text: 'NEXT', bots: [], at: NOW });
-                assert.strictEqual(admitted, false, 'a full post-refusal queue refuses the next arrival');
-                assert.strictEqual(w.intents.length, 11, 'the next arrival drops no admitted work');
+                assert.equal(fx.state.planCalls.length, 2);
+                assert.equal(fx.state.planCalls[1].volatileText.includes('OLD_0'), outcome !== 'unknown');
+                assert.ok(fx.state.planCalls[1].volatileText.includes('FRESH_MENTION'));
             } finally { fx.restore(); }
         }
         {
@@ -2932,5 +2923,46 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
     }
     console.log('✓ refusals preserve admitted arrivals while dropping the refused presented ambient work');
 
+    // Periodic Vision never blocks chat; a slow initial context read is inside the addressed deadline.
+    {
+        const fx = createTickFixture({ streamId: 9590, workerSettings: { vision_policy: 'periodic' } });
+        const context = require('../server/ai/context');
+        const originalSeen = context.seenBlock, originalTimeout = global.setTimeout;
+        try {
+            const w = fx.addWorker({ lastPeriodicVisionAt: 0, lastRealInputAt: Date.now() });
+            const seeing = defer();
+            let timedOut;
+            global.setTimeout = (fn, delay, ...args) => {
+                if (delay === 12000) { timedOut = fn; return originalTimeout(() => {}, 60000); }
+                return originalTimeout(fn, delay, ...args);
+            };
+            context.seenBlock = () => seeing.promise;
+            await fx.engine._maybeVision(w, false);
+            assert.equal(typeof timedOut, 'function', 'periodic vision did not await a slow seenBlock');
+            timedOut();
+            seeing.resolve({ ageMs: null, text: '' });
+            await new Promise(setImmediate);
+            assert.equal(fx.state.visionCalls.length, 0, 'expired periodic work did not begin capture');
+
+            const active = defer();
+            context.seenBlock = async () => ({ ageMs: null, text: '' });
+            fx.state.wantFreshFrameImpl = async (_stream, opts) => {
+                assert.equal(opts.signal.aborted, false);
+                active.resolve(opts);
+                await new Promise(resolve => opts.signal.addEventListener('abort', resolve, { once: true }));
+                return false;
+            };
+            const addressed = fx.engine._maybeVision(w, true);
+            const opts = await active.promise;
+            timedOut();
+            await addressed;
+            assert.equal(opts.signal.aborted, true, 'the full addressed pipeline receives its deadline signal');
+            assert.equal(await opts.guard(), false, 'an expired completion cannot sample or commit');
+        } finally {
+            context.seenBlock = originalSeen;
+            global.setTimeout = originalTimeout;
+            fx.restore();
+        }
+    }
     console.log('ai-viewers-highlight-live: all passed');
 })().catch((e) => { console.error(e); process.exit(1); });

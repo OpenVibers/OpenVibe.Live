@@ -62,7 +62,8 @@ function formatFmtp(params) {
         .join(';');
 }
 
-async function mayCapture({ signal, beforeCapture }) {
+async function mayCapture(gate) {
+    const { signal, beforeCapture } = gate || {};
     if (signal?.aborted) return false;
     try { return (!beforeCapture || await beforeCapture() === true) && !signal?.aborted; }
     catch { return false; }
@@ -80,17 +81,19 @@ async function captureRtmp(stream, gate) {
     const out = tmpFile(stream.id, 'jpg');
     const pin = strict ? `?ov_ocr_publication=${publication.id}` : '';
     const url = `http://127.0.0.1:${FLV_PORT}/live/${streamKey}.flv${pin}`;
-    const ok = await runFfmpeg([
-        '-y', '-rw_timeout', '10000000',
-        '-analyzeduration', '3000000', '-probesize', '3000000',
-        '-i', url,
-        '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
-        out,
-    ], 15000, gate?.signal);
-    const data = ok && await mayCapture(gate) && (!strict || publication.current())
-        ? jpgToDataUrl(out) : null;
-    try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
-    return data;
+    try {
+        const ok = await runFfmpeg([
+            '-y', '-rw_timeout', '10000000',
+            '-analyzeduration', '3000000', '-probesize', '3000000',
+            '-i', url,
+            '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
+            out,
+        ], 15000, gate?.signal);
+        return ok && await mayCapture(gate) && (!strict || publication.current())
+            ? jpgToDataUrl(out) : null;
+    } finally {
+        try { fs.unlinkSync(out); } catch { /* no temporary frame remains */ }
+    }
 }
 
 // A producer listed in the SFU may never have connected, may be paused, or may only be a stale
@@ -172,31 +175,31 @@ async function captureWebrtc(stream, gate) {
         try { fs.existsSync(sdpPath) && fs.unlinkSync(sdpPath); } catch {}
     };
 
-    if ((gate && !await mayCapture(gate)) || !publishing()) { cleanup(); return null; }
     try {
+        if (!await mayCapture(gate) || !publishing()) return null;
         fs.writeFileSync(sdpPath, sdpLines.join('\r\n'), 'utf8');
         if (strict) await webrtcSFU.setPlainConsumerPaused(roomId, consumer.transportId, false);
-    } catch { cleanup(); return null; }
-    if (strict && (!await mayCapture(gate) || !publishing())) { cleanup(); return null; }
+        if (strict && (!await mayCapture(gate) || !publishing())) return null;
 
-    const ok = await runFfmpeg([
-        '-y',
-        '-protocol_whitelist', 'file,rtp,udp',
-        '-thread_queue_size', '2048',
-        '-analyzeduration', '5000000', '-probesize', '5000000',
-        '-use_wallclock_as_timestamps', '1',
-        '-fflags', '+genpts+discardcorrupt+igndts',
-        '-err_detect', 'ignore_err',
-        '-i', sdpPath,
-        '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
-        out,
-    ], 12000, gate?.signal);
-
-    cleanup();
-    const data = ok && await mayCapture(gate) && (!strict || publishing()) ? jpgToDataUrl(out) : null;
-    try { fs.existsSync(out) && fs.unlinkSync(out); } catch {}
-    if (!data) console.warn(`[AI-See] stream ${stream.id}: frame capture empty (ffmpeg ok=${ok})`);
-    return data;
+        const ok = await runFfmpeg([
+            '-y',
+            '-protocol_whitelist', 'file,rtp,udp',
+            '-thread_queue_size', '2048',
+            '-analyzeduration', '5000000', '-probesize', '5000000',
+            '-use_wallclock_as_timestamps', '1',
+            '-fflags', '+genpts+discardcorrupt+igndts',
+            '-err_detect', 'ignore_err',
+            '-i', sdpPath,
+            '-frames:v', '1', '-vf', `scale=${FRAME_WIDTH}:-1`, '-q:v', '5',
+            out,
+        ], 12000, gate?.signal);
+        const data = ok && await mayCapture(gate) && publishing() ? jpgToDataUrl(out) : null;
+        if (!data) console.warn(`[AI-See] stream ${stream.id}: frame capture empty (ffmpeg ok=${ok})`);
+        return data;
+    } finally {
+        cleanup();
+        try { fs.unlinkSync(out); } catch { /* no temporary frame remains */ }
+    }
 }
 
 /**

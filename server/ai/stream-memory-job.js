@@ -46,18 +46,14 @@ function _pubMs(v) {
 /** Current published broadcast proof guard (also bounds a periodic capture to its exact starting part). */
 function _publicationGuard(stream) {
     return async () => {
-        if (!stream || stream.id == null || stream.user_id == null) return false;
+        if (!stream || stream.id == null || stream.user_id == null || _pubMs(stream.started_at) == null) return false;
         try {
-            const current = await db.getCurrentPublishedBroadcast(stream.id, stream);
-            if (!current) return false;
-            if (current.user_id != null && String(current.user_id) !== String(stream.user_id)) return false;
-            if (stream.broadcast_id != null && current.broadcast_id != null
-                && String(current.broadcast_id) !== String(stream.broadcast_id)) return false;
-            if (stream.started_at != null && current.started_at != null) {
-                const a = _pubMs(stream.started_at), b = _pubMs(current.started_at);
-                if (a == null || b == null || a !== b) return false;
-            }
-            return true;
+            const current = await db.getCurrentPublishedBroadcast(stream.id);
+            return !!current && String(current.id) === String(stream.id)
+                && String(current.user_id) === String(stream.user_id)
+                && String(current.broadcast_id ?? current.id) === String(stream.broadcast_id ?? stream.id)
+                && String(current.managed_stream_id ?? '') === String(stream.managed_stream_id ?? '')
+                && _pubMs(current.started_at) === _pubMs(stream.started_at);
         } catch { return false; }
     };
 }
@@ -67,18 +63,18 @@ function _publicationGuard(stream) {
  * throwaway vision call — the result is cached for every consumer.
  * An optional `guard`/`authorize` callback is rechecked before joining an in-flight capture,
  * before frame capture, before AI analysis and before persisting the memory; a denied/errored
- * guard returns false without capturing, calling the model or writing a memory. Callers without
- * a guard keep the previous behavior.
+ * guard returns false without capturing, calling the model or writing a memory. Every caller,
+ * including the periodic job, needs current publication regardless of its optional guard.
  */
-async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', guard = null, authorize = null } = {}) {
+async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', guard = null, authorize = null, signal = null } = {}) {
     if (!stream || !stream.id) return false;
     const gated = guard != null || authorize != null;
     const g = typeof guard === 'function' ? guard : (typeof authorize === 'function' ? authorize : (guard != null ? guard : authorize));
     const pubGuard = _publicationGuard(stream);
     const effective = async () => {
-        if (!await _guardAllows(pubGuard)) return false;
+        if (signal?.aborted || !await _guardAllows(pubGuard)) return false;
         if (gated && !await _guardAllows(g)) return false;
-        return true;
+        return !signal?.aborted;
     };
     if (!await effective()) return false;
     let enabled = false;
@@ -93,14 +89,13 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
             let ok = false;
             try { ok = await existing.promise; } catch { ok = false; }
             if (!ok) return false;
-            if (!await effective()) { _dropPublishedFile(existing); return false; }
-            return true;
+            return await effective();
         }
         if (!await effective()) return false;
         if (_inflight.has(stream.id)) continue;   // another caller created the shared capture while the guard awaited
-        const entry = { guards: [effective], published: null };
+        const entry = { guards: [effective] };
         const entryGuard = async () => await _guardsAllow(entry.guards);
-        const p = _analyzeOne(stream, { allowFfmpeg, reason, guard: entryGuard, onPublished: (file) => { entry.published = file || null; } })
+        const p = _analyzeOne(stream, { allowFfmpeg, reason, guard: entryGuard, signal })
             .then((ran) => ran !== false)
             .catch(() => false)
             .finally(() => { if (_inflight.get(stream.id) === entry) _inflight.delete(stream.id); });
@@ -109,33 +104,22 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
         _last.set(stream.id, Date.now());
         let ok = false;
         try { ok = await p; } catch { ok = false; }
-        if (!ok) { _dropPublishedFile(entry); return false; }
-        if (!await effective()) { _dropPublishedFile(entry); return false; }
-        return true;
+        return ok && await effective();
     }
-}
-function _dropPublishedFile(entry) {
-    if (!entry || !entry.published) return;
-    try { require('fs').unlinkSync(entry.published); } catch { /* denied capture leaves no public frame */ }
-    entry.published = null;
 }
 
 // ── Moment frames ────────────────────────────────────────────
-// The live thumbnail a moment used to point at rotates every few seconds and is deleted
-// within the hour, so every moment in the timeline ended up showing the placeholder
-// pixel (a white box). Keep a small JPEG of the analysed frame per moment instead,
-// under data/ai-moments/<streamId>/<offset>.jpg (served at /data/ai-moments/…, ~15 KB).
+// Encode into a hidden spool on the same filesystem. An immutable URL gets its own filename;
+// a losing same-second insert cannot overwrite, publish, or unlink a previous winner's frame.
 const MOMENTS_DIR = require('../paths').dir('AI_MOMENTS_PATH', 'ai-moments');
-async function _persistMomentFrame(image, streamId, offset, guard = null) {
-    if (!image) return null;
-    if (!await _guardAllows(guard)) return null;
-    let fs = null, path = null;
-    let tmpPath = null, filePath = null, published = false, keep = false;
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const removeFrameFile = (file) => { if (file) { try { fs.unlinkSync(file); } catch { /* already absent */ } } };
+async function stageMomentFrame(image, streamId, offset, guard) {
+    if (!image || !await _guardAllows(guard)) return null;
+    let tmp = null;
     try {
-        fs = require('fs'); path = require('path');
-        const sharp = require('sharp');
-        // captureFrame may hand back a Buffer, a file path, or a data: URI (the AI viewers'
-        // "look now" path). A data URI is not a filename — decode it instead of open()ing it.
         let input;
         if (Buffer.isBuffer(image)) input = image;
         else if (typeof image === 'string' && image.startsWith('data:')) {
@@ -144,33 +128,19 @@ async function _persistMomentFrame(image, streamId, offset, guard = null) {
             input = Buffer.from(m[1], 'base64');
         } else input = fs.readFileSync(image);
         if (!await _guardAllows(guard)) return null;
-        // Render in memory first: a denied or revoked capture must never expose a public
-        // frame (or a half-written one) under /data/ai-moments.
-        const buffer = await sharp(input).resize({ width: 320, withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer();
-        if (!buffer || !buffer.length) return null;
-        if (!await _guardAllows(guard)) return null;
+        const buffer = await require('sharp')(input).resize({ width: 320, withoutEnlargement: true }).jpeg({ quality: 72 }).toBuffer();
+        if (!buffer?.length || !await _guardAllows(guard)) return null;
         const dir = path.join(MOMENTS_DIR, String(streamId));
-        const file = `${Math.max(0, Math.round(offset))}.jpg`;
-        filePath = path.join(dir, file);
+        const name = `${Math.max(0, Math.round(offset))}-${randomUUID()}.jpg`;
         fs.mkdirSync(dir, { recursive: true });
-        // The hidden temp name is denied by the static mount's dotfiles rule; publish it by an
-        // atomic rename only after the permission recheck at the handoff.
-        tmpPath = path.join(dir, `.${file}.${process.pid}-${Date.now()}.tmp`);
-        fs.writeFileSync(tmpPath, buffer);
-        if (!await _guardAllows(guard)) return null;
-        // All guard checks completed before this synchronous publish; there is no await between the
-        // final check and the atomic rename, so no denied capture can briefly expose a public frame.
-        fs.renameSync(tmpPath, filePath);
-        tmpPath = null;
-        published = true;
-        keep = true;
-        return { url: `/data/ai-moments/${streamId}/${file}`, file: filePath };
+        tmp = path.join(dir, `.${name}.tmp`);
+        // The production static mount denies dotfiles. Promotion happens only after the row commits.
+        fs.writeFileSync(tmp, buffer, { flag: 'wx', mode: 0o644 });
+        return { tmp, file: path.join(dir, name), url: `/data/ai-moments/${streamId}/${name}` };
     } catch (e) {
-        console.warn('[AI-See] moment frame not saved:', e.message);
+        removeFrameFile(tmp);
+        console.warn('[AI-See] moment frame not staged:', e.message);
         return null;
-    } finally {
-        if (tmpPath) { try { fs.unlinkSync(tmpPath); } catch { /* denied capture leaves no file */ } }
-        if (published && !keep && filePath) { try { fs.unlinkSync(filePath); } catch { /* denied capture leaves no file */ } }
     }
 }
 // A live thumbnail URL (/api/thumbnails/stream-…) is never worth storing — it will be gone
@@ -181,7 +151,7 @@ function _stableThumb(url) {
     return u;
 }
 
-async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', guard = null, onPublished = null } = {}) {
+async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', guard = null, signal = null } = {}) {
     const allowed = async () => {
         if (guard == null) return true;
         if (typeof guard !== 'function') return false;
@@ -189,7 +159,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     };
     if (!await allowed()) return false;
     let image = null;
-    const captureGate = guard != null ? { beforeCapture: allowed } : null;
+    const captureGate = guard != null || signal ? { beforeCapture: allowed, signal } : null;
     if (allowFfmpeg) {
         if (!await allowed()) return false;
         try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream, captureGate); } catch { /* */ }
@@ -208,14 +178,15 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
         } catch { /* */ }
     }
     if (!await allowed()) return false;
-    if (!image) return true;
+    if (!image) return false;
 
     if (!await allowed()) return false;
     const r = await ai.analyzeStreamFrame(image, { guard: allowed });
     if (!await allowed()) return false;
-    if (!r || !r.description) return true;
+    if (!r || !r.description) return false;
 
-    const startedMs = stream.started_at ? new Date(String(stream.started_at).replace(' ', 'T') + 'Z').getTime() : Date.now();
+    const startedMs = _pubMs(stream.started_at);
+    if (startedMs == null) return false;
     const offset = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
     const CHUNK_SEC = 12;
 
@@ -282,51 +253,21 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     if (!hasSpeech) heardSegments = null;             // don't keep inaudible-only segments either
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
-    let persistedFrame = null;
-    const denyFrame = () => {
-        if (persistedFrame && persistedFrame.file) {
-            try { require('fs').unlinkSync(persistedFrame.file); } catch { /* denied capture leaves no public frame */ }
-            persistedFrame = null;
-            if (typeof onPublished === 'function') { try { onPublished(null); } catch { /* */ } }
-        }
-        return false;
-    };
+    let staged = null;
+    let stored = null;
+    let committed = false;
     try {
-        let thumbUrl = null;
-        try {
-            if (!await allowed()) return false;
-            persistedFrame = await _persistMomentFrame(image, stream.id, offset, allowed);
-            if (persistedFrame && persistedFrame.file && typeof onPublished === 'function') { try { onPublished(persistedFrame.file); } catch { /* */ } }
-            if (!await allowed()) return denyFrame();
-            thumbUrl = persistedFrame ? persistedFrame.url : null;
-        } catch { thumbUrl = null; }
-        if (!await allowed()) return denyFrame();
-        const staleMemory = new Error('stale memory');
-        let stored = null;
-        try {
-            stored = await db.tx(async () => {
-                if (!await allowed()) throw staleMemory;
-                const out = await db.addStreamMemory({
-                    stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
-                    description: memDesc, tags: r.tags, thumbnail_url: thumbUrl || _stableThumb(stream.thumbnail_url),
-                    transcript_json: heardSegments,
-                    commitGuard: allowed, expectedBroadcast: stream.broadcast_id ?? null, expectedStart: stream.started_at ?? null,
-                });
-                if (!out || !out.changes) return out;
-                if (!await allowed()) throw staleMemory;
-                if (typeof db.lockCurrentPublishedBroadcast === 'function') {
-                    const locked = await db.lockCurrentPublishedBroadcast(stream.id, {
-                        broadcastId: stream.broadcast_id ?? null, startedAt: stream.started_at ?? null, fallback: stream,
-                    });
-                    if (!locked) throw staleMemory;
-                }
-                return out;
-            });
-        } catch (e) {
-            if (e === staleMemory) { denyFrame(); return false; }
-            throw e;
-        }
-        if (!stored?.changes || !await allowed()) return denyFrame();
+        staged = await stageMomentFrame(image, stream.id, offset, allowed);
+        if (!await allowed()) return false;
+        stored = await db.addStreamMemory({
+            stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
+            description: memDesc, tags: r.tags, thumbnail_url: staged?.url || _stableThumb(stream.thumbnail_url),
+            transcript_json: heardSegments,
+            commitGuard: allowed, expectedBroadcast: stream.broadcast_id ?? stream.id, expectedStart: stream.started_at,
+        });
+        if (!stored?.changes || !await allowed()) return false;
+        if (staged) fs.renameSync(staged.tmp, staged.file);
+        committed = true;
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && stored?.changes && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.
             titleSources.frame(db.getDb(), { streamId: stream.id, rowId: stored.lastInsertRowid,
@@ -334,7 +275,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
         }
         // Labels from what this frame shows and what was said (2026-11-13: the AI infers them; they apply to this live
         // session at once). A label is a viewer's choice, never a takedown: it blurs or hides only for people who asked.
-        if (!await allowed()) return denyFrame();
+        if (!await allowed()) return false;
         try { await db.inferStreamContentLabels(stream.id, contentLabels.suggestFrom({ description: r.description, transcript: heardClean })); } catch (e) { console.warn('[AI-Labels] not stored:', e.message); }
         // Roll this stream's memories into an overview — but only RE-summarize when
         // enough new memories have accumulated (SUMMARY_MIN_NEW) or enough time has
@@ -342,81 +283,42 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
         // summarizer API calls ~2-3x. Between rollups the existing overview is kept
         // (better than overwriting it with a single-frame description).
         try {
-            if (!await allowed()) return denyFrame();
+            if (!await allowed()) return false;
             const memories = await db.getStreamMemories(stream.id) || [];
-            if (!await allowed()) return denyFrame();
+            if (!await allowed()) return false;
             const now = Date.now();
             const last = _lastSummary.get(stream.id) || { count: 0, at: 0 };
             const grew = (memories.length - last.count) >= SUMMARY_MIN_NEW;
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
             if (memories.length > 1 && (!last.at || grew || stale)) {
-                if (!await allowed()) return denyFrame();
+                if (!await allowed()) return false;
                 const summary = await ai.summarizeStreamMemories(memories, stream.id, { guard: allowed });
-                if (!await allowed()) return denyFrame();
+                if (!await allowed()) return false;
                 if (summary && summary.overview) {
-                    if (!await allowed()) return denyFrame();
+                    if (!await allowed()) return false;
                     await db.updateStreamAiOverview(stream.id, summary.overview);
-                    if (!await allowed()) return denyFrame();
+                    if (!await allowed()) return false;
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);
                     _lastSummary.set(stream.id, { count: memories.length, at: now });
                 }
             } else if (!stream.ai_overview) {
                 // Nothing summarized yet — seed the card with the latest observation.
-                if (!await allowed()) return denyFrame();
+                if (!await allowed()) return false;
                 await db.updateStreamAiOverview(stream.id, r.description);
             }
         } catch { /* keep existing overview */ }
-    } catch (e) { console.warn('[AI] memory store failed:', e.message); }
-
-    // Live paste: when the vision model flags THIS frame as screenshot-worthy, post it as an image
-    // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream
-    // and deduped through the shared moment registry so the paste job / clip job never re-use it.
-    if (!await allowed()) return denyFrame();
-    try { await _maybeLivePaste(stream, image, r, offset, allowed); } catch (e) { console.warn('[AI] live paste:', e.message); }
-    return true;
-}
-
-const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;
-async function _maybeLivePaste(stream, image, r, offset, guard = null) {
-    if (!r || !r.worthy || !r.title || !image) return;
-    if (!await _guardAllows(guard)) return;
-    try { if (String(await db.getSetting('ai_live_pastes_enabled') ?? 'true') === 'false') return; } catch { /* default on */ }
-    if (!await _guardAllows(guard)) return;
-    // A channel that turned AI Moments off (channels.ai_derivation_enabled) gets no "caught live" pastes.
-    try { if (!await db.isAiDerivationEnabled(stream.user_id)) return; } catch { /* default on */ }
-    if (!await _guardAllows(guard)) return;
-    const registry = require('./moment-registry');
-    const last = await registry.lastOfKind('paste', { stream_id: stream.id });
-    if (!await _guardAllows(guard)) return;
-    if (last && Date.now() - (last.ts || 0) < LIVE_PASTE_MIN_GAP_MS) return;
-    const why = await registry.usedReason({ stream_id: stream.id, offset, desc: r.description, title: r.title });
-    if (!await _guardAllows(guard)) return;
-    if (why) return;
-    const moments = require('./ai-moments-job');
-    if (typeof image === 'string' && !image.startsWith('data:') && moments.frameTooDark && await moments.frameTooDark(image)) return;
-    if (!await _guardAllows(guard)) return;
-    let buffer = null;
-    try { buffer = Buffer.isBuffer(image) ? image : (typeof image === 'string' && image.startsWith('data:') ? Buffer.from(image.split(',')[1] || '', 'base64') : require('fs').readFileSync(image)); } catch { return; }
-    if (!buffer || buffer.length < 2000) return;
-    const username = stream.username || (await db.getUserById(stream.user_id) || {}).username || 'someone';
-    if (!await _guardAllows(guard)) return;
-    // Public text: nothing about how anyone looks, in the page or its title.
-    const desc = r.description;
-    const title = moments.publicTitle ? moments.publicTitle(r.title, { title: stream.title, username }, offset, desc) : r.title.slice(0, 80);
-    let base = 'https://openvibe.live'; try { const c = require('../config'); base = String(c.baseUrl || c.publicUrl || base).replace(/\/$/, ''); } catch { /* */ }
-    if (!await _guardAllows(guard)) return;
-    // AI output is never filed under a person (roadmap 33): origin 'ai', the stream rides along as its source.
-    const paste = await require('../pastes-client').createPaste({
-        slug: moments.makeSlug ? moments.makeSlug() : undefined, user_id: stream.user_id,
-        title, content: `${desc}\n\n🔴 Caught live on @${username}'s stream — ${base}/@${encodeURIComponent(username)}`, language: 'text', visibility: 'public',
-        stream_id: stream.id, metadata: JSON.stringify({ ai_moment: true, live: true, stream_id: stream.id, offset, username, vod_link: null }),
-        ai_summary: desc, ai_tags: JSON.stringify(Array.isArray(r.tags) ? r.tags.slice(0, 8) : []),
-        screenshot: { buffer, filename: `live-${stream.id}-${offset}.jpg`, contentType: 'image/jpeg' },
-    }, { origin: 'ai', guard });
-    if (!await _guardAllows(guard)) return;
-    if (paste) {
-        await registry.record({ kind: 'paste', stream_id: stream.id, offset, desc: r.description, title: r.title });
-        console.log(`[AI-Moments] live paste for stream ${stream.id} at ${offset}s: "${title}"`);
+        return true;
+    } catch (e) {
+        console.warn('[AI] memory store failed:', e.message);
+        return false;
+    } finally {
+        removeFrameFile(staged?.tmp);
+        if (stored?.changes && !committed) {
+            // Remove only this admitted row when revocation or I/O prevented its publication.
+            try { await db.discardStreamMemory(stored.lastInsertRowid, stream.id); } catch (err) {
+                console.warn('[AI] uncommitted frame reference not discarded:', err.message);
+            }
+        }
     }
 }
 
@@ -449,4 +351,4 @@ function start() {
     console.log('[AI] Stream memory job started (30s poll; captures at the configured interval when enabled)');
 }
 
-module.exports = { start, tick, captureMemoryNow, _internals: { maybeLivePaste: _maybeLivePaste } };
+module.exports = { start, tick, captureMemoryNow };
