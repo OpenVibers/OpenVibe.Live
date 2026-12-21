@@ -1,12 +1,14 @@
 /**
  * RobotStreamer target lists are cached per token+robot for 5 minutes
  * (plan-restream A2), hardened per review:
- * - only valid successes cache (a provider error returned as HTTP 200 with no
- *   robots array is not cached; a genuine empty list is);
+ * - only valid successes cache (a provider failure returned as HTTP 200 —
+ *   with or without an empty robots array — is not cached; a genuine empty
+ *   list is);
  * - login/validate/save/remove invalidate, concurrent cold reads coalesce to
- *   one call, and a completion finishing after invalidation is discarded;
+ *   one call, and a pending read superseded mid-flight refetches instead of
+ *   returning the old targets;
  * - keys are token hashes (never raw tokens), entries store only the
- *   extracted robot list, and the map is bounded.
+ *   extracted robot list, and all cache/invalidation state is bounded.
  * The served GET uses the cache.
  *
  *   node test/restream-rs-cache.test.js
@@ -59,6 +61,15 @@ const TTL = 5 * 60_000;
     let threw = false;
     try { await robotStreamerService.cachedRobots('tok-err', 'r1'); } catch { threw = true; }
     check('invalid provider response throws', threw);
+
+    // Provider failure as HTTP 200 WITH an empty robots array: still a failure,
+    // never cached as a genuine empty list.
+    pageLoadImpl = async () => ({ ok: false, error: 'login required', robots: [] });
+    const callsBeforeFailEmpty = pageLoadCalls;
+    let threwFailEmpty = false;
+    try { await robotStreamerService.cachedRobots('tok-fail-empty', 'r1'); } catch { threwFailEmpty = true; }
+    check('failure-as-200 with robots:[] throws and is not cached', threwFailEmpty && pageLoadCalls === callsBeforeFailEmpty + 1
+        && ![...robotStreamerService._robotsCache.keys()].some((k) => k === robotStreamerService.robotsCacheKey('tok-fail-empty', 'r1')));
     pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r9', robot_name: 'Nine', status: 'online', viewers: 1 }] }] });
     const recovered = await robotStreamerService.cachedRobots('tok-err', 'r1');
     check('recovery is visible immediately (error was not cached)', recovered.length === 1 && recovered[0].robot_id === 'r9');
@@ -80,16 +91,27 @@ const TTL = 5 * 60_000;
     const [c1, c2] = await Promise.all([p1, p2]);
     check('concurrent cold reads coalesce', pageLoadCalls === callsBeforeCoalesce + 1 && c1 === c2 && c1[0].robot_id === 'r5');
 
-    // A completion finishing after invalidation is discarded, not stored.
+    // A pending read superseded by invalidation must not RETURN the old targets:
+    // it refetches and resolves with the fresh list.
     let release2;
-    pageLoadImpl = () => new Promise((resolve) => { release2 = () => resolve({ robots: [{ robots: [{ robot_id: 'old', robot_name: 'Stale', status: 'offline', viewers: 0 }] }] }); });
+    let loads = 0;
+    pageLoadImpl = () => new Promise((resolve) => {
+        loads++;
+        release2 = () => resolve({ robots: [{ robots: [{ robot_id: loads === 1 ? 'old' : 'new', robot_name: 'R', status: 'offline', viewers: 0 }] }] });
+    });
     const staleRead = robotStreamerService.cachedRobots('tok-stale', 'r1');
     robotStreamerService.invalidateRobotsCache('tok-stale');
     release2();
-    await staleRead;
-    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'new', robot_name: 'Fresh', status: 'online', viewers: 2 }] }] });
-    const fresh = await robotStreamerService.cachedRobots('tok-stale', 'r1');
-    check('stale completion discarded after invalidation', fresh[0].robot_id === 'new');
+    // Let the fenced loader start its refetch, then release it fresh.
+    for (let i = 0; i < 100 && loads < 2; i++) await new Promise((r) => setImmediate(r));
+    if (loads >= 2) release2();
+    const fenced = await Promise.race([
+        staleRead,
+        new Promise((resolve) => setTimeout(() => resolve([]), 5000)),
+    ]);
+    check('pending read fenced by invalidation returns fresh targets', fenced[0]?.robot_id === 'new' && loads >= 2);
+
+    pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }] }] });
 
     // Explicit invalidation forces a refetch.
     const callsBeforeInvalidate = pageLoadCalls;
@@ -101,6 +123,10 @@ const TTL = 5 * 60_000;
     pageLoadImpl = async () => ({ robots: [] });
     for (let i = 0; i < 510; i++) await robotStreamerService.cachedRobots(`tok-bound-${i}`, 'r1');
     check('cache is bounded', robotStreamerService._robotsCache.size <= 500);
+
+    // Invalidation state does not grow per token: one generation counter, no map.
+    for (let i = 0; i < 600; i++) robotStreamerService.invalidateRobotsCache(`tok-gen-${i}`);
+    check('invalidation state is bounded (no per-token generation map)', robotStreamerService._robotsGens === undefined && typeof robotStreamerService._robotsGen === 'number');
 
     // Served: two GETs for one slot make one outbound page load.
     pageLoadImpl = async () => ({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 3 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] });
@@ -132,6 +158,12 @@ const TTL = 5 * 60_000;
     const g2 = await get();
     check('two served GETs make one outbound page load', pageLoadCalls === before + 1);
     check('both GETs serve the robots', g1.body.integration.available_robots?.length === 2 && g2.body.integration.available_robots?.length === 2);
+
+    // A settings-only save (no upstream validation) still invalidates the cache.
+    const callsBeforeSave = pageLoadCalls;
+    await robotStreamerService.upsertIntegration(41, { mirror_chat: false }, slotId);
+    await robotStreamerService.cachedRobots('tok-served', 'r1');
+    check('settings-only save invalidates cached targets', pageLoadCalls === callsBeforeSave + 1);
     server.close();
 
     const failed = results.filter(([, ok]) => !ok);
