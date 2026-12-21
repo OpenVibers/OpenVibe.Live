@@ -175,7 +175,7 @@ async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Se
     const lines = rows.map(r => {
         const isBot = r.source_platform === 'ai' || botNames.has(String(r.username || '').toLowerCase());
         const tag = isBot ? ' (AI viewer)' : (r.source_platform && r.source_platform !== 'ai' ? '' : '');
-        return { id: r.id, username: r.username, message: clip(r.message, 160), isBot, userId: r.user_id, anonId: r.anon_id, platform: r.source_platform || null, replyTo: r.reply_to_id || null, tag };
+        return { id: r.id, username: r.username, message: clip(r.message, 160), isBot, userId: r.user_id, anonId: r.anon_id, platform: r.source_platform || null, replyTo: r.reply_to_id || null, tag, type: r.type || null, streamId: r.stream_id != null ? r.stream_id : (r.streamId != null ? r.streamId : null), optedOut: !!(r.opted_out || r.ai_opt_out), moderated: !!(r.moderated || r.hidden || r.deleted_at), expires_at: r.expires_at || null };
     });
     const text = lines.map(l => `${l.username}${l.isBot ? ' (AI viewer)' : ''}: ${l.message}`).join('\n');
     return { lines, text: text.length > 2500 ? text.slice(-2500) : text, maxId: rows.length ? rows[rows.length - 1].id : sinceId || 0 };

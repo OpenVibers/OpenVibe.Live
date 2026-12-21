@@ -37,12 +37,21 @@ const { aggregate } = require('../server/ai/viewers/style-guide');
 assert.deepStrictEqual(aggregate(null).samples, 0);
 assert.deepStrictEqual(aggregate([{ message: 'hi', isBot: true }, { message: 'bot line here now', is_ai: 1 }]).samples, 0, 'bot lines never calibrate');
 const agg = aggregate([
-    { message: 'lol' },
-    { message: 'what is that?' },
-    { message: 'big play right there :PogChamp:' },
-    { message: 'a much longer line with quite a few words in it yes indeed' },
-    { message: 'ignored bot', isBot: true },
+    { username: 'ana', message: 'lol' },
+    { username: 'bo', message: 'what is that?' },
+    { username: 'cy', message: 'big play right there :PogChamp:' },
+    { username: 'di', message: 'a much longer line with quite a few words in it yes indeed' },
+    { username: 'botty', message: 'ignored bot', isBot: true },
 ]);
+assert.equal(aggregate([{ username: 'ana', message: 'one viewer only' }]).samples, 0, 'one viewer is no style');
+assert.equal(aggregate([
+    { username: 'ana', message: 'hi' }, { username: 'bo', message: 'yo' }, { username: 'host', message: 'broadcaster words here' },
+], { broadcaster: 'host' }).samples, 0, 'broadcaster excluded: only two viewers remain');
+assert.equal(aggregate([
+    { username: 'ana', message: 'hi' }, { username: 'bo', message: 'yo' }, { username: 'cy', message: 'hey' },
+    { username: 'di', message: 'donated', type: 'donation' }, { username: 'ed', message: 'gone', moderated: true },
+    { username: 'fy', message: 'no', optedOut: true }, { username: 'gy', message: 'old', streamId: 9 },
+], { streamId: 7 }).samples, 3, 'donation/moderated/opted-out/other-stream rows excluded');
 assert.equal(agg.samples, 4);
 assert.equal(agg.length.median_words, 4);
 assert.ok(Math.abs(agg.question_rate - 0.25) < 1e-9 && Math.abs(agg.emote_rate - 0.25) < 1e-9);
@@ -51,6 +60,6 @@ assert.deepStrictEqual(styleGuidance(agg), [
     'Emotes: about 25% of lines carry a colon emote.',
     'Questions: about 25% of lines end with a question.',
 ]);
-assert.equal(aggregate(Array.from({ length: 2500 }, (_, i) => ({ message: 'x ' + i }))).samples, 2000, 'samples capped');
+assert.equal(aggregate(Array.from({ length: 2500 }, (_, i) => ({ username: 'v' + (i % 50), message: 'x ' + i }))).samples, 2000, 'samples capped');
 
 console.log('ai-viewer-style-guide: channel style aggregates become bounded director calibration lines');

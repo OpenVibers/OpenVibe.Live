@@ -736,13 +736,9 @@ class AiViewersEngineV3 {
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
             let volatileText = tail.text;
             if (sceneChanged && !w.intents.length) volatileText += '\n\nNote: what is on screen just changed — an ambient reaction is welcome.';
-            // Channel style calibration (plan-ai-viewers §6): aggregates over the real chat in this
-            // tail, never bot lines and never raw text — the director aims at how this room talks.
-            try {
-                const guide = require('./style-guide');
-                const lines = guide.styleGuidance(guide.aggregate(tail.chatLines));
-                if (lines.length) volatileText += '\n\nChannel style (from real chat):\n' + lines.join('\n');
-            } catch { /* calibration is best-effort */ }
+            // Channel style calibration (plan-ai-viewers §6): aggregates over eligible real chat,
+            // rechecked against the fresh broadcast before dispatch (same rules as preview).
+            volatileText += await this._styleBlock(w, tail);
             if (sound) volatileText += `\n\nNote: a "${sound.label}" sound was just detected on stream.`;
 
             const consumed = w.intents.splice(0, w.intents.length);
@@ -962,6 +958,26 @@ class AiViewersEngineV3 {
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
 
+    /**
+     * Style calibration block for a tail, or '' — one rule for the live tick and Paid Preview:
+     * the broadcast is re-read fresh (must still be live and unended) and only eligible rows
+     * calibrate (>=3 distinct viewers; broadcaster, bots, opted-out, moderated, expired,
+     * donation/system and other-stream rows excluded by style-guide.aggregate).
+     */
+    async _styleBlock(w, tail) {
+        try {
+            const fresh = await db.getStreamById(w.streamId);
+            if (!fresh || !(fresh.is_live === true || Number(fresh.is_live) === 1) || fresh.ended_at) return '';
+            const guide = require('./style-guide');
+            const lines = guide.styleGuidance(guide.aggregate(tail.chatLines, {
+                broadcaster: fresh.username || (w.stream && w.stream.username) || '',
+                broadcasterId: w.userId,
+                streamId: w.streamId,
+            }));
+            return lines.length ? '\n\nChannel style (from real chat):\n' + lines.join('\n') : '';
+        } catch { return ''; }
+    }
+
     /** Dry run: assemble the real context and ask the director what it would do (nothing posted). */
     async preview(userId) {
         let w = this.workerForUser(userId);
@@ -980,8 +996,9 @@ class AiViewersEngineV3 {
         const s = w.settings;
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
         const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
-        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: tail.text.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: tail.text.slice(0, 1500) };
+        const volatileText = tail.text + await this._styleBlock(w, tail);
+        const res = await director.plan({ stableText: stable.text, volatileText, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
+        return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: volatileText.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: volatileText.slice(0, 1500) };
     }
 
     nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; this._scheduleTick(w, 500); return true; }
