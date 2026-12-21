@@ -942,68 +942,6 @@ function sanitizeIceServers(iceServers) {
     return sanitized;
 }
 
-/** The ICE list for a retry a browser accepts. WebKit refuses a TURN URL that carries a query
- * string: the endpoint stays usable without it, so the query comes off the URL and the relay stays
- * in the list. The plain TURN URL loses its transport query; the TLS one keeps the transport it was
- * given, and if that is refused too it falls back to the bare TLS URL, so the TLS relay never
- * vanishes. The same endpoint is never listed twice. */
-function _iceServersWithoutTurnQuery(iceServers, keepTlsTransport) {
-    const seen = new Set();
-    const compatible = [];
-    for (const server of iceServers) {
-        const urls = [];
-        for (const candidate of (Array.isArray(server.urls) ? server.urls : [server.urls])) {
-            const url = String(candidate || '').trim();
-            const bare = /^turns?:/i.test(url) ? url.replace(/\?.*$/, '') : url;
-            const next = keepTlsTransport && /^turns:/i.test(url) ? url : bare;
-            if (!next || seen.has(next)) continue;
-            seen.add(next);
-            urls.push(next);
-        }
-        if (!urls.length) continue;
-        compatible.push({ ...server, urls: urls.length === 1 ? urls[0] : urls });
-    }
-    return compatible;
-}
-
-/** The ICE entries this browser accepts. One unusable URL makes it refuse the whole list, so every
- * URL is offered on its own, with the credentials it travels with, and the ones it refuses are left
- * out of the list. */
-function _iceServersThisBrowserAccepts(iceServers) {
-    const usable = [];
-    for (const server of iceServers) {
-        if (!server || typeof server !== 'object') continue;
-        const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
-        const accepted = urls.filter((url) => _browserAcceptsIceUrl(url, server));
-        if (!accepted.length) continue;
-        usable.push({ ...server, urls: accepted.length === 1 ? accepted[0] : accepted });
-    }
-    return usable;
-}
-
-/** Whether this browser builds a peer connection with one ICE URL. The credentials travel with it,
- * so the answer is the one the whole list would get. */
-function _browserAcceptsIceUrl(url, server) {
-    if (!url || !/^(stun|turn|turns):/i.test(String(url))) return false;
-    let probe = null;
-    try {
-        probe = new RTCPeerConnection({ iceServers: [{ urls: url, username: server.username, credential: server.credential }] });
-        return true;
-    } catch {
-        return false;
-    } finally {
-        try { probe?.close(); } catch { /* the probe only answers for the URL */ }
-    }
-}
-
-/** Two ICE lists, compared by the URLs they carry. */
-function _sameIceServers(left, right) {
-    const list = (servers) => servers.map((server) => (Array.isArray(server.urls) ? server.urls : [server.urls]).map(String).join('|'));
-    const a = list(left);
-    const b = list(right);
-    return a.length === b.length && a.every((urls, index) => urls === b[index]);
-}
-
 function createRecvTransportWithIceFallback(device, params, iceServers) {
     try {
         return device.createRecvTransport({ ...params, iceServers });
@@ -1011,14 +949,39 @@ function createRecvTransportWithIceFallback(device, params, iceServers) {
         // WebKit rejects the valid ?transport=tcp TURN form while Chromium accepts it.
         // Keep the base TURN endpoint and credentials, then retry the same transport.
         if (error?.name !== 'SyntaxError') throw error;
-        const retries = [];
-        if (/TURN URL query string/i.test(error.message)) {
-            retries.push(_iceServersWithoutTurnQuery(iceServers, true));    // the TLS URL keeps its transport
-            retries.push(_iceServersWithoutTurnQuery(iceServers, false));   // the TLS URL falls back to its bare form
-        }
-        retries.push(_iceServersThisBrowserAccepts(iceServers));
-        for (const compatible of retries) {
-            if (!compatible.length || _sameIceServers(compatible, iceServers)) continue;
+        // The list this browser accepts: the plain TURN URL loses its transport query, the TLS URL keeps
+        // the one it was given and falls back to its bare form, and a URL the browser refuses is left out.
+        const list = (keepTlsQuery) => {
+            const out = [];
+            const seen = new Set();
+            for (const server of iceServers) {
+                const urls = [];
+                for (const raw of [].concat(server.urls || [])) {
+                    const url = String(raw || '').trim();
+                    const next = /^turns:/i.test(url) && keepTlsQuery ? url : url.replace(/\?.*$/, '');
+                    if (!next || seen.has(next)) continue;
+                    seen.add(next);
+                    urls.push(next);
+                }
+                if (urls.length) out.push({ ...server, urls: urls.length === 1 ? urls[0] : urls });
+            }
+            return out;
+        };
+        // One unusable URL makes the browser refuse the whole list, so each URL is offered on its own.
+        const accepted = () => {
+            const out = [];
+            for (const server of iceServers) {
+                const urls = [].concat(server.urls || []).filter((url) => {
+                    try { new RTCPeerConnection({ iceServers: [{ urls: url, username: server.username, credential: server.credential }], iceTransportPolicy: 'relay' }).close(); return true; }
+                    catch { return false; }
+                });
+                if (urls.length) out.push({ ...server, urls: urls.length === 1 ? urls[0] : urls });
+            }
+            return out;
+        };
+        for (const build of [() => list(true), () => list(false), () => accepted()]) {
+            const compatible = build();
+            if (!compatible.length || JSON.stringify(compatible) === JSON.stringify(iceServers)) continue;
             try {
                 console.warn('[Player] Browser rejected the ICE list; retrying with the endpoints it accepts');
                 return device.createRecvTransport({ ...params, iceServers: compatible });
