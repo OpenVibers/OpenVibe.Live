@@ -4703,9 +4703,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     ).join('');
 
     overlay.innerHTML = `
-    <div class="bc-ws-confirm-dialog bc-restream-sheet" role="dialog" aria-modal="true" aria-labelledby="ws-rs-title">
+    <div class="bc-ws-confirm-dialog bc-restream-sheet" role="dialog" aria-modal="true" aria-labelledby="ws-rs-title" tabindex="-1">
         <header class="bc-restream-sheet-header">
-            <h3 id="ws-rs-title" tabindex="-1">${isEdit || isRsEdit ? 'Edit' : 'Add'} Restream Destination</h3>
+            <h3 id="ws-rs-title">${isEdit || isRsEdit ? 'Edit' : 'Add'} Restream Destination</h3>
         </header>
         <div class="bc-restream-sheet-body">
             <input type="hidden" id="ws-rs-platform" value="${esc(selPlatform)}">
@@ -4748,7 +4748,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                     </label>
                     <label class="bc-toggle-label" style="flex:1">
                         <input type="checkbox" id="ws-rs-rs-mirror-chat" checked>
-                        <i class="fa-solid fa-comments"></i> Mirror RS chat
+                        <i class="fa-solid fa-comments"></i> Mirror RobotStreamer chat
                     </label>
                 </div>
             </div>
@@ -4818,7 +4818,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                     </div>
                 </div>
                 <details style="margin-top:8px">
-                    <summary style="font-size:0.82rem;color:var(--text-secondary);cursor:pointer"><i class="fa-solid fa-sliders"></i> Custom Encoding Overrides</summary>
+                    <summary style="font-size:0.82rem;color:var(--text-secondary);cursor:pointer"><i class="fa-solid fa-sliders"></i> Custom encoding</summary>
                     <div class="bc-ws-row" style="margin-top:8px">
                         <div class="form-group" style="flex:1;margin:0">
                             <label style="font-size:0.78rem">Video Bitrate (kbps)</label>
@@ -4858,6 +4858,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     const login = field('ws-rs-rs-login');
     const save = field('ws-rs-save');
     const cancel = field('ws-rs-cancel');
+    const dialog = overlay.querySelector('.bc-restream-sheet');
     const holdFocus = (button) => {
         const moved = document.activeElement === button;
         if (moved) cancel.focus({ preventScroll: true });
@@ -4951,7 +4952,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                 && (element.type !== 'radio' || element.checked));
         const first = focusable[0];
         const last = focusable.at(-1);
-        if (event.shiftKey && (document.activeElement === first || document.activeElement === field('ws-rs-title'))) {
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
             event.preventDefault();
             last?.focus();
         } else if (!event.shiftKey && document.activeElement === last) {
@@ -5060,7 +5061,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             }
         }
     };
-    field(recovery ? 'ws-rs-name' : 'ws-rs-title').focus({ preventScroll: true });
+    (recovery ? field('ws-rs-name') : dialog).focus({ preventScroll: true });
     return true;
 }
 

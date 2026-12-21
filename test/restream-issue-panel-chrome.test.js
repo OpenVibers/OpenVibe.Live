@@ -189,6 +189,21 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await p.evaluate('_wsShowRestreamForm()');
             assert.ok(await p.evaluate("!!document.querySelector('.bc-restream-sheet-body')"),
                 'the restream sheet has its own scrolling body and keeps the header and Save outside it');
+            assert.deepEqual(await p.evaluate(`(() => {
+                const dialog = document.querySelector('.bc-restream-sheet');
+                const heading = document.getElementById(dialog.getAttribute('aria-labelledby'));
+                return [document.activeElement === dialog, heading.textContent,
+                    getComputedStyle(document.activeElement).outlineStyle];
+            })()`), [true, 'Add Restream Destination', 'none'], 'initial focus announces the sheet without a hard outline');
+            for (const type of ['rawKeyDown', 'keyUp']) {
+                await p.send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+            }
+            assert.ok(await p.evaluate(`document.activeElement.matches('.bc-restream-sheet button:focus-visible') &&
+                getComputedStyle(document.activeElement).outlineStyle !== 'none'`), 'Tab enters the sheet and shows a focus ring');
+            const labels = await p.evaluate("document.querySelector('.bc-restream-sheet-body').textContent");
+            assert.match(labels, /Mirror RobotStreamer chat/);
+            assert.match(labels, /Custom encoding/);
+            assert.doesNotMatch(labels, /Mirror RS chat|Custom Encoding Overrides/);
             const fit = () => p.evaluate(`(() => {
                 const body = document.querySelector('.bc-restream-sheet-body');
                 const save = document.getElementById('ws-rs-save').getBoundingClientRect();
