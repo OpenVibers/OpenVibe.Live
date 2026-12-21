@@ -305,8 +305,16 @@
             const v = o.el.querySelector('.ov-pip-video');
             const main = mainVideo(o);
             o.listening = !o.listening;
-            if (o.listening) { o.mainWasMuted = main ? main.muted : null; if (main) main.muted = true; v.muted = false; v.play().catch(() => {}); }
-            else { if (main && o.mainWasMuted === false) main.muted = false; v.muted = o.geom.muted; }
+            if (o.listening) {
+                o.mainWasMuted = main ? main.muted : null;
+                if (main) main.muted = true;
+                o.listenMuted = v.muted = false;
+                v.play().catch(() => {});
+            } else {
+                if (main && o.mainWasMuted === false) main.muted = false;
+                v.muted = o.geom.muted;
+            }
+            muteButton(o.el.querySelector('[data-act="mute"]'), v.muted, o.pip.title || 'Picture-in-picture');
             o.el.querySelector('[data-act="listen"]')?.setAttribute('aria-pressed', String(!!o.listening));
             o.el.classList.toggle('is-listening', !!o.listening);
             return;
@@ -326,10 +334,10 @@
         else if (what === 'reset') o.float.reset();
         else if (what === 'float') { o.float.toggleMode(); }
         else if (what === 'mute') {
-            const geom = o.float.geom();
-            const muted = !geom.muted;
             const v = o.el.querySelector('.ov-pip-video');
+            const muted = !v.muted;
             v.muted = muted;
+            if (o.listening) o.listenMuted = muted;
             if (!muted) v.play().catch(() => {});
             muteButton(o.el.querySelector('[data-act="mute"]'), muted, o.pip.title || 'Picture-in-picture');
             o.float.set({ muted }, { save: true });
@@ -373,7 +381,7 @@
         // embed recognize the original stream if the page and popup are served by different versions.
         const qs = new URLSearchParams({ stream: o.pip.stream_id, source: o.pip.source_msid });
         if (o.pip.slug) qs.set('slot', o.pip.slug);
-        if (o.listening) qs.set('sound', '1');
+        if (!o.el.querySelector('.ov-pip-video').muted) qs.set('sound', '1');
         const hadFocus = o.el.contains(document.activeElement);
         const win = window.open(`/embed/${encodeURIComponent(user)}?${qs}`, `ov-pip-${o.pip.source_msid}`, 'popup=yes,width=480,height=270');
         if (!win) {
@@ -540,8 +548,8 @@
             if (o.pip.protocol === 'rtmp') await connectFlv(o, videoEl, session);
             else await connectWebrtc(o, videoEl, session);
             if (!alive(o, session)) return;
-            videoEl.muted = o.geom.muted;
-            if (o.listening) videoEl.muted = false;   // Listen survives reconnects, pop-out return included (FIX #1630)
+            // Listen starts audible, but a later manual mute must survive a reconnect or popup return.
+            videoEl.muted = o.listening ? o.listenMuted : o.geom.muted;
             videoEl.play().catch(() => {});
             o.tries = 0;
             // Live once a frame arrives (watchFrames); until then it says it is waiting for the picture.
