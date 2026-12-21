@@ -261,7 +261,11 @@ class AiViewersEngineV3 {
      * broadcast identity, live/public state, pause/kill, consent, config/slot permission and an
      * active normal/economy budget (tally errors fail closed) at the actual capture/analysis handoff.
      */
-    _visionGuard(w, baseline) {
+    _visionGuard(w, baseline, options = {}) {
+        const opts = options && typeof options === 'object' ? options : {};
+        const allowFfmpeg = typeof opts.allowFfmpeg === 'boolean'
+            ? opts.allowFfmpeg
+            : !(w && w.settings && w.settings.vision_policy === 'thumbnail');
         return async () => {
             try {
                 if (!this._isCurrent(w)) return false;
@@ -276,9 +280,17 @@ class AiViewersEngineV3 {
                 try { freshSettings = await settingsMod.getSettings(w.userId); } catch { return false; }
                 if (!freshSettings || typeof freshSettings !== 'object') return false;
                 if (this._pausedNow(w.userId, freshSettings)) return false;
+                // Recheck the current Vision mode at the dispatch handoff too: an off switch or a switch
+                // to thumbnail-only capture must stop an in-flight refresh from capturing/calling the model.
+                if (freshSettings.vision_policy === 'off') return false;
+                if (allowFfmpeg && freshSettings.vision_policy === 'thumbnail') return false;
                 if (!this._isCurrent(w)) return false;
                 check = await this._checkTick(w, base);
                 if (!check.ok) return false;
+                if (!this._isCurrent(w)) return false;
+                // Budget can change again while the fresh settings were read: confirm it at the last gate.
+                const finalBudget = await this._budgetStatusSafe(w.userId);
+                if (!finalBudget || !highlightGates.budgetAllows(finalBudget)) return false;
                 return this._isCurrent(w);
             } catch { return false; }
         };
@@ -417,9 +429,18 @@ class AiViewersEngineV3 {
         w.intents = w.intents.filter(i => !remove.has(i));
     }
     _restorePresented(w, items) {
-        if (!w || !Array.isArray(items)) return;
+        if (!w || !Array.isArray(w.intents) || !Array.isArray(items)) return;
+        const MAX_INTENTS = 6;
         const restore = items.filter(i => !i.soft);
-        if (restore.length) w.intents.unshift(...restore);
+        if (!restore.length) return;
+        const restoreSet = new Set(restore);
+        const existing = w.intents.filter(i => !restoreSet.has(i));
+        const keepRestore = restore.slice(0, MAX_INTENTS);
+        const slots = Math.max(0, MAX_INTENTS - keepRestore.length);
+        // Restored presented work (including an ambient highlight) stays at the front of the next pass even
+        // if new intents filled the queue while the provider failed, and the queue stays bounded.
+        const ordered = existing.slice().sort((a, b) => (a.soft ? 1 : 0) - (b.soft ? 1 : 0) || ((a.at || 0) - (b.at || 0)));
+        w.intents = [...keepRestore, ...ordered.slice(0, slots)];
     }
 
     // ── Lifecycle ─────────────────────────────────────────────
@@ -854,7 +875,7 @@ class AiViewersEngineV3 {
             });
             if (!admitted) return false;
             w.lastHighlightAt = at;
-            this._scheduleTick(w, 1000);
+            try { this._scheduleTick(w, 1000); } catch { /* the admitted intent is still queued */ }
             return true;
         } catch { return false; }
     }
@@ -1155,6 +1176,30 @@ class AiViewersEngineV3 {
             this._removeIntents(w, presented);
             let provider = null;
             try { provider = await this._providerFor(w); } catch { this._restorePresented(w, presented); await poster.log(w, { event: 'error', reason: 'provider unavailable' }); return; }
+            const applyAssembled = (next) => {
+                tail = next.tail;
+                linesAllowed = next.linesAllowed;
+                promptMode = next.mode;
+                dispatchPost = next.dispatch;
+                w.stream = dispatchPost.fresh;
+                w.mode = dispatchPost.st.mode;
+                volatileText = addTailNotes(tail.text);
+                w.lastVolatileHash = tail.hash;
+            };
+            const rebuildBudget = async () => {
+                const next = await this._assembleTailForBudget(w, baseline, presented, s);
+                if (!this._isCurrent(w)) return { ok: false, stopped: true };
+                if (!next.ok) return next;
+                applyAssembled(next);
+                return { ok: true };
+            };
+            const deferBudget = async (err) => {
+                if (err && err.abort) await this._handleDispatchAbort(w, err.abort, presented);
+                else {
+                    this._restorePresented(w, presented);
+                    await this._logSkip(w, 'budget changed before director');
+                }
+            };
             let dispatchPost = await this._dispatchCheck(w, baseline, presented);
             if (!this._isCurrent(w)) return;
             if (!dispatchPost.ok) { await this._handleDispatchAbort(w, dispatchPost, presented); return; }
@@ -1163,60 +1208,79 @@ class AiViewersEngineV3 {
             if (dispatchPost.st.mode !== promptMode || this._linesAllowed(s, dispatchPost.st.mode) !== linesAllowed) {
                 // Budget changed while the provider resolved: rebuild the prompt with the final
                 // mode/line allowance so the director never receives a stale budget.
-                assembled = await this._assembleTailForBudget(w, baseline, presented, s);
+                const built = await rebuildBudget();
                 if (!this._isCurrent(w)) return;
-                if (!assembled.ok) {
-                    if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, presented);
-                    else await this._logSkip(w, 'budget changed before director');
-                    return;
-                }
-                tail = assembled.tail;
-                linesAllowed = assembled.linesAllowed;
-                promptMode = assembled.mode;
-                dispatchPost = assembled.dispatch;
-                w.stream = dispatchPost.fresh;
-                w.mode = dispatchPost.st.mode;
-                volatileText = addTailNotes(tail.text);
-                w.lastVolatileHash = tail.hash;
-            }
-            let guardBlocked = null;
-            const allowed = async () => {
-                const r = await this._dispatchCheck(w, baseline, presented);
-                if (r.ok) { if (r.fresh) w.stream = r.fresh; if (r.st) w.mode = r.st.mode; return true; }
-                if (!guardBlocked) guardBlocked = r;
-                return false;
-            };
-            if (!await allowed()) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
-            if (w.mode !== promptMode || this._linesAllowed(s, w.mode) !== linesAllowed) {
-                // Budget mode moved during the final pre-director check: rebuild the prompt so the
-                // director still receives the final mode and line allowance.
-                assembled = await this._assembleTailForBudget(w, baseline, presented, s);
-                if (!this._isCurrent(w)) return;
-                if (!assembled.ok) {
-                    if (assembled.abort) await this._handleDispatchAbort(w, assembled.abort, presented);
-                    else await this._logSkip(w, 'budget changed before director');
-                    return;
-                }
-                tail = assembled.tail;
-                linesAllowed = assembled.linesAllowed;
-                promptMode = assembled.mode;
-                dispatchPost = assembled.dispatch;
-                w.stream = dispatchPost.fresh;
-                w.mode = dispatchPost.st.mode;
-                volatileText = addTailNotes(tail.text);
-                w.lastVolatileHash = tail.hash;
-                if (!await allowed()) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
+                if (!built.ok) { await deferBudget(built); return; }
             }
             let res = null;
-            try {
-                res = await director.plan({
-                    stableText: stable.text, volatileText, maxLines: linesAllowed,
-                    provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
-                });
-            } catch { res = null; }
-            if (!await this._isCurrent(w)) return;
-            if (guardBlocked) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
-            if (!await allowed()) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
+            let directorDone = false;
+            for (let attempt = 0; attempt < 3 && !directorDone; attempt++) {
+                let guardBlocked = null;
+                let modeChanged = false;
+                const allowed = async () => {
+                    const r = await this._dispatchCheck(w, baseline, presented);
+                    if (r.ok) {
+                        if (r.fresh) w.stream = r.fresh;
+                        if (r.st) w.mode = r.st.mode;
+                        if (w.mode !== promptMode || this._linesAllowed(s, w.mode) !== linesAllowed) {
+                            modeChanged = true;
+                            return false;
+                        }
+                        return true;
+                    }
+                    if (!guardBlocked) guardBlocked = r;
+                    return false;
+                };
+                if (!await allowed()) {
+                    if (!this._isCurrent(w)) return;
+                    if (modeChanged && !guardBlocked) {
+                        const built = await rebuildBudget();
+                        if (!this._isCurrent(w)) return;
+                        if (built.ok) continue;
+                        await deferBudget(built);
+                        return;
+                    }
+                    await this._handleDispatchAbort(w, guardBlocked || { ok: false, kind: 'budget', reason: 'budget check failed' }, presented);
+                    return;
+                }
+                res = null;
+                try {
+                    res = await director.plan({
+                        stableText: stable.text, volatileText, maxLines: linesAllowed,
+                        provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
+                    });
+                } catch { res = null; }
+                if (!this._isCurrent(w)) return;
+                if (guardBlocked) { await this._handleDispatchAbort(w, guardBlocked, presented); return; }
+                if (modeChanged) {
+                    // The guard inside preflight/token auth denied the call because the budget mode or line
+                    // allowance dropped. No provider request was sent; rebuild the prompt/maxLines and retry.
+                    const built = await rebuildBudget();
+                    if (!this._isCurrent(w)) return;
+                    if (built.ok) { res = null; continue; }
+                    await deferBudget(built);
+                    return;
+                }
+                if (!await allowed()) {
+                    if (!this._isCurrent(w)) return;
+                    if (modeChanged && !guardBlocked) {
+                        const built = await rebuildBudget();
+                        if (!this._isCurrent(w)) return;
+                        if (built.ok) { res = null; continue; }
+                        await deferBudget(built);
+                        return;
+                    }
+                    await this._handleDispatchAbort(w, guardBlocked || { ok: false, kind: 'budget', reason: 'budget check failed' }, presented);
+                    return;
+                }
+                directorDone = true;
+            }
+            if (!directorDone) {
+                // The budget kept moving during preflight/auth: defer without consuming the presented work.
+                this._restorePresented(w, presented);
+                await this._logSkip(w, 'budget changed before director');
+                return;
+            }
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
@@ -1250,6 +1314,23 @@ class AiViewersEngineV3 {
         if (Date.now() - w.lastSkipLogAt > SKIP_LOG_EVERY_MS) { w.lastSkipLogAt = Date.now(); await poster.log(w, { event: 'skip', reason }); }
     }
 
+    /** Current broadcast/session scope used for open-thread limits and adoption. */
+    _threadScope(w) {
+        const stream = w && w.stream && typeof w.stream === 'object' ? w.stream : { id: w && w.streamId };
+        return {
+            stream,
+            streamId: w && w.streamId != null ? w.streamId : stream.id,
+            broadcastId: stream.broadcast_id != null ? stream.broadcast_id : undefined,
+            startedAt: stream.started_at != null ? stream.started_at : undefined,
+        };
+    }
+    _threadInCurrentSession(w, thread) {
+        if (!thread || typeof thread !== 'object') return false;
+        const uid = w && w.userId;
+        if (thread.channel_user_id != null && uid != null && String(thread.channel_user_id) !== String(uid)) return false;
+        if (thread.state != null && thread.state !== 'open') return false;
+        return context.threadRowInStream(thread, w && w.stream, uid);
+    }
     /** Validate + enqueue a plan. Returns the number of accepted lines. */
     async _acceptPlan(w, plan, bots, consumed) {
         if (!plan || plan.skip || !plan.lines.length) return 0;
@@ -1280,12 +1361,18 @@ class AiViewersEngineV3 {
             try {
                 if (raw.thread === 'new') {
                     const kind = target === 'bot' ? 'bot_bot' : target === 'streamer' ? 'bot_streamer' : 'bot_viewer';
-                    const open = await db.getOpenAiViewerThreads(w.userId, 10);
+                    const openRows = await db.getOpenAiViewerThreads(w.userId, 10, this._threadScope(w)) || [];
+                    const open = openRows.filter((t) => this._threadInCurrentSession(w, t));
                     if (open.length < (s.max_open_threads || 3)) {
                         const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind, participants: [bot.username, raw.reply_to].filter(Boolean), topic: raw.topic ? clip(raw.topic, 80) : null, awaiting: target === 'bot' ? raw.reply_to : null });
                         threadId = t && t.id;
                     }
-                } else if (raw.thread && /^\d+$/.test(String(raw.thread))) threadId = parseInt(raw.thread, 10);
+                } else if (raw.thread && /^\d+$/.test(String(raw.thread))) {
+                    const candidateId = parseInt(raw.thread, 10);
+                    let candidate = null;
+                    try { candidate = typeof db.getAiViewerThread === 'function' ? await db.getAiViewerThread(candidateId) : null; } catch { candidate = null; }
+                    if (this._threadInCurrentSession(w, candidate)) threadId = candidateId;
+                }
             } catch { threadId = null; }
             lastBot = bot.username;
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
@@ -1378,7 +1465,7 @@ class AiViewersEngineV3 {
         const allowFfmpeg = s.vision_policy !== 'thumbnail';
         if (addressed || periodicDue) {
             if (periodicDue) w.lastPeriodicVisionAt = Date.now();
-            const guard = this._visionGuard(w, streamIdentity(w.stream, w.userId));
+            const guard = this._visionGuard(w, streamIdentity(w.stream, w.userId), { allowFfmpeg });
             const p = await context.wantFreshFrame(w.stream, { maxAgeSec: s.vision_max_age_sec, allowFfmpeg, guard });
             // Addressed: wait up to 12s so the answer can reference the screen; otherwise fire and forget.
             if (addressed) {

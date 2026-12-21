@@ -93,14 +93,16 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
 // pixel (a white box). Keep a small JPEG of the analysed frame per moment instead,
 // under data/ai-moments/<streamId>/<offset>.jpg (served at /data/ai-moments/…, ~15 KB).
 const MOMENTS_DIR = require('../paths').dir('AI_MOMENTS_PATH', 'ai-moments');
-async function _persistMomentFrame(image, streamId, offset) {
+async function _persistMomentFrame(image, streamId, offset, guard = null) {
     if (!image) return null;
+    if (!await _guardAllows(guard)) return null;
     try {
         const fs = require('fs'), path = require('path');
         const sharp = require('sharp');
         const dir = path.join(MOMENTS_DIR, String(streamId));
         fs.mkdirSync(dir, { recursive: true });
         const file = `${Math.max(0, Math.round(offset))}.jpg`;
+        const filePath = path.join(dir, file);
         // captureFrame may hand back a Buffer, a file path, or a data: URI (the AI viewers'
         // "look now" path). A data URI is not a filename — decode it instead of open()ing it.
         let input;
@@ -110,8 +112,13 @@ async function _persistMomentFrame(image, streamId, offset) {
             if (!m) return null;
             input = Buffer.from(m[1], 'base64');
         } else input = fs.readFileSync(image);
-        await sharp(input).resize({ width: 320, withoutEnlargement: true }).jpeg({ quality: 72 }).toFile(path.join(dir, file));
-        return `/data/ai-moments/${streamId}/${file}`;
+        if (!await _guardAllows(guard)) return null;
+        await sharp(input).resize({ width: 320, withoutEnlargement: true }).jpeg({ quality: 72 }).toFile(filePath);
+        if (!await _guardAllows(guard)) {
+            try { fs.unlinkSync(filePath); } catch { /* denied capture leaves no file */ }
+            return null;
+        }
+        return { url: `/data/ai-moments/${streamId}/${file}`, file: filePath };
     } catch (e) {
         console.warn('[AI-See] moment frame not saved:', e.message);
         return null;
@@ -154,7 +161,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     if (!image) return true;
 
     if (!await allowed()) return false;
-    const r = await ai.analyzeStreamFrame(image);
+    const r = await ai.analyzeStreamFrame(image, { guard: allowed });
     if (!await allowed()) return false;
     if (!r || !r.description) return true;
 
@@ -188,16 +195,24 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
             console.log(`[AI-Hear] stream ${stream.id}: from timeline transcript=${JSON.stringify((heard || '').slice(0, 100))}`);
         } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled()) {
             if (!await allowed()) return false;
-            const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC) : null;
-            if (!await allowed()) return false;
-            if (audio) {
-                const transcribe = require('./transcribe');
-                const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), language: await transcribe.speechLanguage(stream.user_id) });
-                heard = tx.text || '';
-                heardSegments = (tx.segments && tx.segments.length) ? tx.segments : null;
-                try { require('fs').unlinkSync(audio); } catch { /* */ }
+            let audio = null;
+            try {
+                audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC) : null;
+                if (!await allowed()) return false;
+                if (audio) {
+                    const transcribe = require('./transcribe');
+                    const language = await transcribe.speechLanguage(stream.user_id);
+                    if (!await allowed()) return false;
+                    const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), language });
+                    heard = tx.text || '';
+                    heardSegments = (tx.segments && tx.segments.length) ? tx.segments : null;
+                }
+                console.log(`[AI-Hear] stream ${stream.id}: audio=${audio ? 'captured' : 'null'} transcript=${JSON.stringify((heard || '').slice(0, 100))}`);
+            } finally {
+                // A denied or failed capture never leaves its temporary audio chunk behind.
+                if (audio) { try { require('fs').unlinkSync(audio); } catch { /* */ } }
             }
-            console.log(`[AI-Hear] stream ${stream.id}: audio=${audio ? 'captured' : 'null'} transcript=${JSON.stringify((heard || '').slice(0, 100))}`);
+            if (!await allowed()) return false;
         } else {
             console.log(`[AI-Hear] stream ${stream.id}: transcription disabled (enabled=${ai.transcriptionEnabled && await ai.transcriptionEnabled()})`);
         }
@@ -218,7 +233,16 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
 
     try {
         let thumbUrl = null;
-        try { thumbUrl = await _persistMomentFrame(image, stream.id, offset); } catch { thumbUrl = null; }
+        let persistedFrame = null;
+        try {
+            if (!await allowed()) return false;
+            persistedFrame = await _persistMomentFrame(image, stream.id, offset, allowed);
+            if (!await allowed()) {
+                if (persistedFrame && persistedFrame.file) { try { require('fs').unlinkSync(persistedFrame.file); } catch { /* */ } }
+                return false;
+            }
+            thumbUrl = persistedFrame ? persistedFrame.url : null;
+        } catch { thumbUrl = null; }
         if (!await allowed()) return false;
         const stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
@@ -233,6 +257,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
         }
         // Labels from what this frame shows and what was said (2026-11-13: the AI infers them; they apply to this live
         // session at once). A label is a viewer's choice, never a takedown: it blurs or hides only for people who asked.
+        if (!await allowed()) return false;
         try { await db.inferStreamContentLabels(stream.id, contentLabels.suggestFrom({ description: r.description, transcript: heardClean })); } catch (e) { console.warn('[AI-Labels] not stored:', e.message); }
         // Roll this stream's memories into an overview — but only RE-summarize when
         // enough new memories have accumulated (SUMMARY_MIN_NEW) or enough time has
@@ -242,21 +267,25 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
         try {
             if (!await allowed()) return false;
             const memories = await db.getStreamMemories(stream.id) || [];
+            if (!await allowed()) return false;
             const now = Date.now();
             const last = _lastSummary.get(stream.id) || { count: 0, at: 0 };
             const grew = (memories.length - last.count) >= SUMMARY_MIN_NEW;
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
             if (memories.length > 1 && (!last.at || grew || stale)) {
                 if (!await allowed()) return false;
-                const summary = await ai.summarizeStreamMemories(memories, stream.id);
+                const summary = await ai.summarizeStreamMemories(memories, stream.id, { guard: allowed });
                 if (!await allowed()) return false;
                 if (summary && summary.overview) {
+                    if (!await allowed()) return false;
                     await db.updateStreamAiOverview(stream.id, summary.overview);
+                    if (!await allowed()) return false;
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);
                     _lastSummary.set(stream.id, { count: memories.length, at: now });
                 }
             } else if (!stream.ai_overview) {
                 // Nothing summarized yet — seed the card with the latest observation.
+                if (!await allowed()) return false;
                 await db.updateStreamAiOverview(stream.id, r.description);
             }
         } catch { /* keep existing overview */ }
@@ -266,31 +295,39 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream
     // and deduped through the shared moment registry so the paste job / clip job never re-use it.
     if (!await allowed()) return false;
-    try { await _maybeLivePaste(stream, image, r, offset); } catch (e) { console.warn('[AI] live paste:', e.message); }
+    try { await _maybeLivePaste(stream, image, r, offset, allowed); } catch (e) { console.warn('[AI] live paste:', e.message); }
     return true;
 }
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;
-async function _maybeLivePaste(stream, image, r, offset) {
+async function _maybeLivePaste(stream, image, r, offset, guard = null) {
     if (!r || !r.worthy || !r.title || !image) return;
+    if (!await _guardAllows(guard)) return;
     try { if (String(await db.getSetting('ai_live_pastes_enabled') ?? 'true') === 'false') return; } catch { /* default on */ }
+    if (!await _guardAllows(guard)) return;
     // A channel that turned AI Moments off (channels.ai_derivation_enabled) gets no "caught live" pastes.
     try { if (!await db.isAiDerivationEnabled(stream.user_id)) return; } catch { /* default on */ }
+    if (!await _guardAllows(guard)) return;
     const registry = require('./moment-registry');
     const last = await registry.lastOfKind('paste', { stream_id: stream.id });
+    if (!await _guardAllows(guard)) return;
     if (last && Date.now() - (last.ts || 0) < LIVE_PASTE_MIN_GAP_MS) return;
     const why = await registry.usedReason({ stream_id: stream.id, offset, desc: r.description, title: r.title });
+    if (!await _guardAllows(guard)) return;
     if (why) return;
     const moments = require('./ai-moments-job');
     if (typeof image === 'string' && !image.startsWith('data:') && moments.frameTooDark && await moments.frameTooDark(image)) return;
+    if (!await _guardAllows(guard)) return;
     let buffer = null;
     try { buffer = Buffer.isBuffer(image) ? image : (typeof image === 'string' && image.startsWith('data:') ? Buffer.from(image.split(',')[1] || '', 'base64') : require('fs').readFileSync(image)); } catch { return; }
     if (!buffer || buffer.length < 2000) return;
     const username = stream.username || (await db.getUserById(stream.user_id) || {}).username || 'someone';
+    if (!await _guardAllows(guard)) return;
     // Public text: nothing about how anyone looks, in the page or its title.
     const desc = r.description;
     const title = moments.publicTitle ? moments.publicTitle(r.title, { title: stream.title, username }, offset, desc) : r.title.slice(0, 80);
     let base = 'https://openvibe.live'; try { const c = require('../config'); base = String(c.baseUrl || c.publicUrl || base).replace(/\/$/, ''); } catch { /* */ }
+    if (!await _guardAllows(guard)) return;
     // AI output is never filed under a person (roadmap 33): origin 'ai', the stream rides along as its source.
     const paste = await require('../pastes-client').createPaste({
         slug: moments.makeSlug ? moments.makeSlug() : undefined, user_id: stream.user_id,

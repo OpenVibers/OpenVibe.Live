@@ -233,7 +233,7 @@ async function chatDelta(channelUserId, sinceId, { limit = 40, botNames = new Se
     // Scope to the current broadcast/session BEFORE the sinceId/maxId cursor filters, so stale
     // cached rows can never appear in lines/people or advance the chat cursor.
     try {
-        const page = await chatReads.channelMessagesPeek(channelUserId, limit) || [];
+        const page = await chatReads.channelMessagesPeek(channelUserId, limit, { stream }) || [];
         const currentRows = page.filter((r) => chatRowInStream(r, stream));
         rows = currentRows.filter((r) => Number(r.id) > (sinceId || 0));
     } catch { rows = []; }

@@ -45,6 +45,14 @@ async function sharedKeyReady() { return await isEnabled() && await withinBudget
 /** Background analysis jobs stop at the bulk reserve (85 % of the cap) and the day's pace, leaving room for one-call jobs. */
 async function bulkKeyReady() { return await isEnabled() && await bulkWithinBudget(); }
 
+// A caller-supplied capture/analysis guard must be rechecked at the actual model dispatch,
+// after every await (budget preflight, image conversion, timeline reads) and fail closed.
+async function _guardOk(guard) {
+    if (guard == null) return true;
+    if (typeof guard !== 'function') return false;
+    try { return (await guard()) === true; } catch { return false; }
+}
+
 // ── Public analysis functions ──
 
 /** Describe an image paste → { description, tags }. */
@@ -63,12 +71,17 @@ async function analyzeTextPaste(content, title) {
 }
 
 /** Analyze a live-stream frame → { description, tags }. */
-async function analyzeStreamFrame(image) {
+async function analyzeStreamFrame(image, { guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
+    if (!await _guardOk(guard)) return null;
     if (!await bulkKeyReady()) return null;
+    if (!await _guardOk(guard)) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
-    const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' } }) : null;
+    if (!await _guardOk(guard)) return null;
+    if (!img) return null;
+    if (!await _guardOk(guard)) return null;
+    const o = await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' } });
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
 }
 
@@ -77,22 +90,25 @@ const CATEGORIES = ['outdoors', 'travel', 'building', 'music', 'gaming', 'robot'
 function normalizeCategory(c) { const t = String(c || '').toLowerCase().trim(); if (!t) return null; if (CATEGORIES.includes(t)) return t; const map = { 'just chatting': 'irl', chatting: 'irl', talk: 'irl', coding: 'desktop', programming: 'desktop', software: 'desktop', tech: 'desktop', art: 'building', craft: 'building', diy: 'building', cooking: 'irl', hiking: 'outdoors', driving: 'travel', 'road trip': 'travel', robotics: 'robot', game: 'gaming', games: 'gaming', dj: 'music' }; return map[t] || null; }
 
 /** Condense a stream's memories into a one-line "AI Overview" for the home card. */
-async function summarizeStreamMemories(memories, streamId = null) {
+async function summarizeStreamMemories(memories, streamId = null, { guard = null } = {}) {
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
     const observations = (memories || []).slice(-80).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
-    if (!observations.length || !await bulkKeyReady()) return null;
+    if (!observations.length || !await _guardOk(guard) || !await bulkKeyReady()) return null;
+    if (!await _guardOk(guard)) return null;
     // The audio timeline, when one exists, goes along with its timestamps: what was SAID and what
     // was HEARD, both anchored in time.
     const input = { observations };
     if (streamId) {
         try {
             input.speech = (await db.getTimeline(streamId, { kind: 'speech', limit: 400 }) || []).slice(-200).map(r => ({ start_sec: Number(r.start_sec) || 0, text: String(r.text || '').slice(0, 2000) }));
+            if (!await _guardOk(guard)) return null;
             // Tagged sounds above their bar only, by tag (sound-captions.evidence): the long tail is mostly wrong.
             input.sounds = require('./sound-captions').evidence((await db.getTimeline(streamId, { kind: 'sound', limit: 120 }) || []).slice(-60)
                 .map(r => ({ start_sec: Number(r.start_sec) || 0, label: String(r.label || '').slice(0, 120), confidence: Number(r.confidence || 0) })));
         } catch { /* timeline optional */ }
     }
+    if (!await _guardOk(guard)) return null;
     // The same run also classifies the stream: the category is inferred from what is actually on
     // screen / said, never from the streamer's go-live selector.
     const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, meter: { kind: 'stream_memory', role: 'legacy' } });

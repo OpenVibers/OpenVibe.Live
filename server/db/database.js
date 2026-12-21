@@ -3516,8 +3516,53 @@ async function createAiViewerThread({ channel_user_id, stream_id = null, kind, p
         [channel_user_id, stream_id, kind, JSON.stringify(participants || []), topic, awaiting]);
     return await get('SELECT * FROM ai_viewer_threads WHERE id = ?', [r.lastInsertRowid]);
 }
-async function getOpenAiViewerThreads(channelUserId, limit = 6) {
-    return await all("SELECT * FROM ai_viewer_threads WHERE channel_user_id = ? AND state = 'open' ORDER BY updated_at DESC LIMIT ?", [channelUserId, limit]);
+/**
+ * Open threads for a channel. With a current-broadcast scope (stream/broadcast ids and start),
+ * the stream/start filters run in SQL BEFORE LIMIT so another session's older or newer rows can
+ * never crowd current context out of the page. Without a scope the channel-wide listing is kept.
+ */
+async function getOpenAiViewerThreads(channelUserId, limit = 6, scope = null) {
+    let sql = "SELECT * FROM ai_viewer_threads WHERE channel_user_id = ? AND state = 'open'";
+    const params = [channelUserId];
+    if (scope && typeof scope === 'object') {
+        const hasStreamScope = Object.prototype.hasOwnProperty.call(scope, 'streamId')
+            || Object.prototype.hasOwnProperty.call(scope, 'broadcastId')
+            || Object.prototype.hasOwnProperty.call(scope, 'stream_id')
+            || Object.prototype.hasOwnProperty.call(scope, 'broadcast_id')
+            || Object.prototype.hasOwnProperty.call(scope, 'id');
+        if (hasStreamScope) {
+            const ids = [];
+            const add = (v) => {
+                if (v == null || v === '') return;
+                const s = String(v);
+                if (!/^\d+$/.test(s) || !(Number(s) > 0)) return;
+                if (!ids.includes(s)) ids.push(s);
+            };
+            add(scope.streamId != null ? scope.streamId : scope.stream_id != null ? scope.stream_id : scope.id);
+            add(scope.broadcastId != null ? scope.broadcastId : scope.broadcast_id);
+            if (!ids.length) {
+                sql += ' AND 1 = 0';
+            } else {
+                sql += ` AND stream_id IN (${ids.map(() => '?').join(', ')})`;
+                params.push(...ids.map((id) => Number(id)));
+            }
+        }
+        const started = scope.startedAt != null ? scope.startedAt : scope.started_at;
+        if (started != null && started !== '') {
+            // Mirror context.threadRowInStream: at least one parseable timestamp, and neither present
+            // created_at nor present updated_at may be before the current session start.
+            sql += ' AND ((ov_ts(created_at) IS NULL OR ov_ts(created_at) >= ov_ts(?))'
+                + ' AND (ov_ts(updated_at) IS NULL OR ov_ts(updated_at) >= ov_ts(?))'
+                + ' AND (ov_ts(created_at) IS NOT NULL OR ov_ts(updated_at) IS NOT NULL))';
+            params.push(started, started);
+        }
+    }
+    sql += ' ORDER BY updated_at DESC LIMIT ?';
+    params.push(limit);
+    return await all(sql, params);
+}
+async function getAiViewerThread(id) {
+    return await get('SELECT * FROM ai_viewer_threads WHERE id = ?', [id]);
 }
 async function getRecentClosedAiViewerThreads(channelUserId, limit = 3) {
     return await all("SELECT * FROM ai_viewer_threads WHERE channel_user_id = ? AND state = 'closed' AND topic IS NOT NULL ORDER BY updated_at DESC LIMIT ?", [channelUserId, limit]);
@@ -4596,7 +4641,7 @@ module.exports = {
     // Site Settings
     getSetting, getSettingRow, getAllSettings, setSetting, deleteSetting,
     saveVodTranscriptProgress, getVodTranscriptProgress,
-    createAiViewerThread, getOpenAiViewerThreads, getRecentClosedAiViewerThreads, touchAiViewerThread, closeAiViewerThread, closeStaleAiViewerThreads, closeAllAiViewerThreads,
+    createAiViewerThread, getOpenAiViewerThreads, getAiViewerThread, getRecentClosedAiViewerThreads, touchAiViewerThread, closeAiViewerThread, closeStaleAiViewerThreads, closeAllAiViewerThreads,
     addAiViewerLog, getAiViewerLog, pruneAiViewerLog, getAiViewerLogStats,
     getState, setState, deleteState,
     // Verification Keys

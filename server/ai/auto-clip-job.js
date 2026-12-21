@@ -158,6 +158,37 @@ function _rememberHighlightWake(streamId, atMs) {
     while (_recentHighlightWakes.size > HIGHLIGHT_WAKE_MAX_STREAMS) _recentHighlightWakes.delete(_recentHighlightWakes.keys().next().value);
 }
 
+// A highlight refused after its clip was cut (for example a full viewer queue or a failed bridge
+// delivery) stays pending only while its 150s detector bucket is fresh. The 12-minute clip spacing
+// cooldown would otherwise block every later poll before the bridge is retried, letting the moment
+// expire; retry it separately on each poll without recording the wake or consuming source state.
+const _pendingHighlights = new Map();   // String(streamId) → { at, rated: { verdict, score } }
+function _rememberPendingHighlight(streamId, atMs, rated) {
+    if (typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) return;
+    if (!_highlightBucketFresh(atMs)) return;
+    const key = String(streamId);
+    _pendingHighlights.delete(key);
+    _pendingHighlights.set(key, { at: atMs, rated: { verdict: rated.verdict, score: rated.score } });
+    while (_pendingHighlights.size > HIGHLIGHT_WAKE_MAX_STREAMS) _pendingHighlights.delete(_pendingHighlights.keys().next().value);
+}
+async function _retryPendingHighlight(stream) {
+    const streamId = stream && stream.id;
+    if (streamId == null) return;
+    const key = String(streamId);
+    const pending = _pendingHighlights.get(key);
+    if (!pending) return;
+    if (!_highlightBucketFresh(pending.at) || _highlightWakeSuppressed(streamId, pending.at)) {
+        _pendingHighlights.delete(key);
+        return;
+    }
+    let emitted = null;
+    try { emitted = await highlightLive.notifyLiveHighlight(stream, pending.rated, pending.at); } catch { emitted = null; }
+    if (emitted) {
+        _rememberHighlightWake(streamId, pending.at);
+        _pendingHighlights.delete(key);
+    }
+}
+
 /** What was said around a stream second: the registry uses it so a static camera alone is not a repeat. */
 function _speechNear(transcript, sec, windowSec = 45) {
     try {
@@ -172,6 +203,9 @@ async function _checkLiveStream(stream) {
     try {
         if (!await _derivationOn(stream.user_id)) return;
         if (db.isStreamClipRecordingEnabled && !await db.isStreamClipRecordingEnabled(stream)) return;
+        // Retry a refused, still-fresh highlight from an earlier clip cut before the clip spacing
+        // cooldown can return, so the 12-minute cooldown never strands a 150-second highlight.
+        await _retryPendingHighlight(stream);
         // Hourly cap + min spacing.
         if (await _countClipsSince(streamId, 60) >= MAX_PER_HOUR) return;
         if (await _countClipsSince(streamId, MIN_SPACING_MIN) > 0) return;
@@ -251,7 +285,13 @@ async function _checkLiveStream(stream) {
             if (!clip.deduplicated && !staleBucket && !repeatedWake) {
                 try {
                     const emitted = await highlightLive.notifyLiveHighlight(stream, rated, highlightAt);
-                    if (emitted && highlightAt != null) _rememberHighlightWake(streamId, highlightAt);
+                    if (emitted && highlightAt != null) {
+                        _rememberHighlightWake(streamId, highlightAt);
+                        _pendingHighlights.delete(String(streamId));
+                    } else if (emitted === null || emitted === false) {
+                        // Refusal: do not remember a wake yet; retry while the detector bucket is fresh.
+                        if (highlightAt != null) _rememberPendingHighlight(streamId, highlightAt, rated);
+                    }
                 } catch { /* highlight moments never break auto-clip */ }
             }
         }
@@ -596,7 +636,7 @@ function stop() {
     require('./clip-evaluation').stop();
 }
 
-module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, highlightMomentAt: _highlightMomentAt, highlightBucketFresh: _highlightBucketFresh, VOD_POLICY } };
+module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, highlightMomentAt: _highlightMomentAt, highlightBucketFresh: _highlightBucketFresh, pendingHighlight: (streamId) => _pendingHighlights.get(String(streamId)) || null, clearPendingHighlight: (streamId) => _pendingHighlights.delete(String(streamId)), VOD_POLICY } };
 
 // CLI: force a historical backfill batch, e.g. `node server/ai/auto-clip-job.js --backfill --limit=4`
 if (require.main === module) {

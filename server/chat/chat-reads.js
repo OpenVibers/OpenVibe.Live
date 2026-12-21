@@ -390,25 +390,106 @@ function messageById(id) {
     }, () => null, { ttl: 0, strict: true });
 }
 
+/** Parse a warning/current-broadcast timestamp (SQL naive UTC, ISO, offset, or epoch ms/s) to UTC ms. */
+function scopeTs(value) {
+    if (value == null || value === '') return null;
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value) || value <= 0) return null;
+        return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+    }
+    const s = String(value).trim();
+    if (/^\d+$/.test(s)) { const n = Number(s); return Number.isFinite(n) && n > 0 ? (n < 1e12 ? n * 1000 : n) : null; }
+    const naive = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?$/.test(s);
+    const t = Date.parse(naive ? `${s.replace(' ', 'T')}Z` : s);
+    return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * Optional current-broadcast scope for channelMessages: { stream } (or a stream object itself) with
+ * the current stream/broadcast lineage ids and start. When present, Chat is asked by stream_id BEFORE
+ * the page limit so messages from other sessions can never crowd the current broadcast out of the
+ * channel-wide newest page; channel/start filters apply before returning the page too.
+ */
+function channelScope(scope) {
+    if (!scope || typeof scope !== 'object') return { active: false, ids: [], channelId: null, startedMs: null };
+    const raw = scope.stream && typeof scope.stream === 'object' ? scope.stream : scope;
+    const ids = [];
+    for (const v of [raw.id, raw.broadcast_id, raw.streamId, raw.broadcastId]) {
+        const s = v == null || v === '' ? '' : String(v);
+        if (/^\d+$/.test(s) && Number(s) > 0 && !ids.includes(s)) ids.push(s);
+    }
+    const chRaw = raw.user_id != null ? raw.user_id : raw.channel_user_id;
+    const channelId = chRaw != null && /^\d+$/.test(String(chRaw)) ? Number(chRaw) : null;
+    const startedRaw = raw.started_at != null ? raw.started_at : raw.startedAt;
+    return { active: true, ids, channelId, startedMs: scopeTs(startedRaw) };
+}
+
+const SCOPED_PAGE_MAX = 25;
+async function readChannelMessages(channelUserId, limit, scope) {
+    const sc = channelScope(scope);
+    if (sc.active) {
+        if (!sc.ids.length) return [];
+        if (sc.startedMs == null) return [];
+        const take = Math.max(1, Number(limit) || 40);
+        const pageLimit = Math.min(500, Math.max(100, Math.max(1, Number(limit) || 40) * 2));
+        const seen = new Set();
+        const rows = [];
+        // Chat's `/messages` filter takes one exact column (stream_id) and the page limit is applied by
+        // Chat before Live can see timestamps. Page backwards with before_id until this broadcast's page
+        // is covered, filtering channel/start on every row BEFORE taking the newest `take`, so older
+        // sessions sharing the stream id (or pre-start rows) can never crowd the current session out.
+        for (const sid of sc.ids) {
+            let beforeId = null;
+            let idRows = 0;
+            for (let pageNo = 0; pageNo < SCOPED_PAGE_MAX && idRows < take; pageNo++) {
+                const params = { stream_id: Number(sid), limit: pageLimit, types: ['chat', 'donation'] };
+                if (beforeId != null) params.before_id = beforeId;
+                const out = await client.readMessages(params);
+                if (!out || !Array.isArray(out.messages)) throw unavailable('channel messages');
+                const page = out.messages;
+                if (!page.length) break;
+                let minId = null;
+                for (const row of page) {
+                    const idNum = Number(row && row.id);
+                    if (Number.isFinite(idNum)) minId = minId == null ? idNum : Math.min(minId, idNum);
+                    const key = row && row.id != null ? String(row.id) : null;
+                    if (key != null) { if (seen.has(key)) continue; seen.add(key); }
+                    if (sc.channelId != null && row && row.channel_user_id != null && Number(row.channel_user_id) !== sc.channelId) continue;
+                    const at = scopeTs(row && (row.timestamp != null ? row.timestamp : row.created_at));
+                    if (at == null || at < sc.startedMs) continue;
+                    rows.push(row);
+                    idRows++;
+                }
+                if (page.length < pageLimit) break;
+                if (minId == null) break;
+                if (beforeId != null && minId >= beforeId) break;
+                beforeId = minId;
+            }
+        }
+        rows.sort((a, b) => (Number(a && a.id) || 0) - (Number(b && b.id) || 0));
+        return rows.slice(-take);
+    }
+    const out = await client.readMessages({ channel_user_id: channelUserId, limit, types: ['chat', 'donation'] });
+    if (!out || !Array.isArray(out.messages)) throw unavailable('channel messages');
+    return out.messages.slice().reverse();   // Chat answers newest-first; the caller wants oldest-first
+}
+
+function channelMessagesKey(channelUserId, limit, scope) {
+    const sc = channelScope(scope);
+    if (!sc.active) return `ch:${channelUserId}:${limit}`;
+    return `ch:${channelUserId}:${limit}:s${sc.ids.join('.')}:t${sc.startedMs == null ? '' : sc.startedMs}`;
+}
+
 /** Newest `limit` messages of a channel, oldest→newest (the AI persona's chat delta reads the cache). */
-function channelMessages(channelUserId, limit = 40) {
+function channelMessages(channelUserId, limit = 40, scope = null) {
     const id = Number(channelUserId) || 0;
     if (!id) return Promise.resolve([]);
-    const key = `ch:${id}:${limit}`;
-    return load(key, async () => {
-        const out = await client.readMessages({ channel_user_id: id, limit, types: ['chat', 'donation'] });
-        if (!out || !Array.isArray(out.messages)) throw unavailable('channel messages');
-        return out.messages.slice().reverse();   // Chat answers newest-first; the caller wants oldest-first
-    }, () => []);
+    return load(channelMessagesKey(id, limit, scope), async () => await readChannelMessages(id, limit, scope), () => []);
 }
-function channelMessagesPeek(channelUserId, limit = 40) {
+function channelMessagesPeek(channelUserId, limit = 40, scope = null) {
     const id = Number(channelUserId) || 0;
     if (!id) return [];
-    return peek(`ch:${id}:${limit}`, async () => {
-        const out = await client.readMessages({ channel_user_id: id, limit, types: ['chat', 'donation'] });
-        if (!out || !Array.isArray(out.messages)) throw unavailable('channel messages');
-        return out.messages.slice().reverse();
-    }, () => []) || [];
+    return peek(channelMessagesKey(id, limit, scope), async () => await readChannelMessages(id, limit, scope), () => []) || [];
 }
 
 /** A user's chat history page (admin console): { messages, total }. */
