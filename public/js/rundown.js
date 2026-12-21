@@ -50,15 +50,26 @@ function _rdLength(min) { min = Number(min) || 0; return min >= 60 ? `${Math.flo
 function _rdName(u) { return u ? (u.display_name || u.username) : ''; }
 function _rdUserHref(u) { return `/rundown/${encodeURIComponent(u.username)}`; }
 function _rdChannelHref(u) { return typeof channelPath === 'function' ? channelPath(u.username) : `/@${encodeURIComponent(u.username)}`; }
+const RD_AVATAR_HOSTS = new Set(['openvibe.network', 'openvibe.media', 'openvibe.community']);
+function _rdAvatar(user, size, cls = '') {
+    const initial = _rdEsc((_rdName(user) || '').trim().charAt(0).toUpperCase() || '?');
+    const attrs = cls ? ` class="${cls}"` : '';
+    let url;
+    try { url = new URL(user.avatar_url); } catch { /* missing or invalid */ }
+    if (!url || url.protocol !== 'https:') return `<span${attrs} aria-hidden="true">${initial}</span>`;
+    // Share the image proxy used by the home digest and social previews to stay within the page's img-src.
+    const src = RD_AVATAR_HOSTS.has(url.hostname) ? url.href : `/api/img-proxy?url=${encodeURIComponent(url.href)}`;
+    return `<img${attrs} src="${_rdEsc(src)}" alt="" loading="lazy" width="${size}" height="${size}" data-initial="${initial}" onerror="const fallback=document.createElement('span');fallback.className=this.className;fallback.setAttribute('aria-hidden','true');fallback.textContent=this.dataset.initial;this.replaceWith(fallback)">`;
+}
 function _rdAv(u, size = 36) {
     if (!u) return '';
-    const inner = u.avatar_url ? `<img src="${_rdEsc(u.avatar_url)}" alt="" loading="lazy" width="${size}" height="${size}">` : `<span>${_rdEsc(_rdName(u).trim().charAt(0).toUpperCase() || '?')}</span>`;
+    const inner = _rdAvatar(u, size);
     return _rdA(_rdUserHref(u), inner, 'rd-av', _rdName(u)).replace('class="rd-av"', `class="rd-av" style="--rd-av:${size}px;--rd-c:${_rdEsc(u.profile_color || '#64748b')}"`);
 }
 // The same face, not a link: for inside another link (a link in a link is closed early by the browser).
 function _rdFace(u, size = 36) {
     if (!u) return '';
-    const inner = u.avatar_url ? `<img src="${_rdEsc(u.avatar_url)}" alt="" loading="lazy" width="${size}" height="${size}">` : `<span>${_rdEsc(_rdName(u).trim().charAt(0).toUpperCase() || '?')}</span>`;
+    const inner = _rdAvatar(u, size);
     return `<span class="rd-av" aria-hidden="true" style="--rd-av:${size}px;--rd-c:${_rdEsc(u.profile_color || '#64748b')}">${inner}</span>`;
 }
 function _rdUser(u) { return u ? _rdA(_rdUserHref(u), _rdEsc(_rdName(u)), 'rd-user') : ''; }
@@ -210,12 +221,12 @@ function _rdHow() {
 function _rdOnAir(list) {
     if (!list.length) return '';
     return `<section class="rd-onair" aria-labelledby="rd-onair-h"><h2 id="rd-onair-h" class="rd-h2"><span class="rd-dot" aria-hidden="true"></span> On air now</h2>
-        <ul class="rd-onair-list">${list.map((x) => `<li>${_rdA(_rdChannelHref(x.user), `${x.user.avatar_url ? `<img src="${_rdEsc(x.user.avatar_url)}" alt="" width="32" height="32" loading="lazy">` : `<span class="rd-onair-i">${_rdEsc(_rdName(x.user).charAt(0).toUpperCase())}</span>`}<span class="rd-onair-t"><b>${_rdEsc(_rdName(x.user))}</b><small>${x.talking_about ? `talking about ${_rdEsc(x.talking_about)}` : _rdEsc(x.stream_title || 'live now')}</small></span>`, 'rd-onair-item')}</li>`).join('')}</ul></section>`;
+        <ul class="rd-onair-list">${list.map((x) => `<li>${_rdA(_rdChannelHref(x.user), `${_rdAvatar(x.user, 32, 'rd-onair-i')}<span class="rd-onair-t"><b>${_rdEsc(_rdName(x.user))}</b><small>${x.talking_about ? `talking about ${_rdEsc(x.talking_about)}` : _rdEsc(x.stream_title || 'live now')}</small></span>`, 'rd-onair-item')}</li>`).join('')}</ul></section>`;
 }
 function _rdTrending(list) {
     return `<section class="rd-box rd-trend-box" aria-labelledby="rd-trend-h"><h2 id="rd-trend-h" class="rd-h2">Trending topics <small>this week</small></h2>
         ${list.length ? `<ol class="rd-trend">${list.map((t, i) => `<li><span class="rd-trend-n" aria-hidden="true">${i + 1}</span><div>${_rdTopicFilter(t)}
-            <p class="rd-trend-meta"><span class="rd-stack" aria-hidden="true">${(t.people || []).map((p) => `<i style="--rd-c:${_rdEsc(p.profile_color || '#64748b')}">${p.avatar_url ? `<img src="${_rdEsc(p.avatar_url)}" alt="" width="20" height="20" loading="lazy">` : _rdEsc(_rdName(p).charAt(0).toUpperCase())}</i>`).join('')}</span>
+            <p class="rd-trend-meta"><span class="rd-stack" aria-hidden="true">${(t.people || []).map((p) => `<i style="--rd-c:${_rdEsc(p.profile_color || '#64748b')}">${_rdAvatar(p, 20)}</i>`).join('')}</span>
             ${t.streamers} streamer${t.streamers === 1 ? '' : 's'} · ${t.takes} take${t.takes === 1 ? '' : 's'}</p></div></li>`).join('')}</ol>` : '<p class="rd-quiet">No topics yet this week.</p>'}
         ${_rdA('/rundown/topics', 'Every topic <i class="fa-solid fa-arrow-right" aria-hidden="true"></i>', 'rd-more-link')}
     </section>`;
@@ -253,7 +264,7 @@ function _rdTopicCard(t) {
             ${_rdTopicChip(t)}
             ${t.headline ? `<h3 class="rd-h3">${_rdA(`/rundown/t/${encodeURIComponent(t.slug)}`, _rdEsc(t.headline))}</h3>` : ''}
             ${t.summary ? `<p class="rd-what rd-what-clip">${_rdEsc(t.summary)}</p>` : ''}
-            <p class="rd-trend-meta"><span class="rd-stack" aria-hidden="true">${(t.people || []).map((p) => `<i style="--rd-c:${_rdEsc(p.profile_color || '#64748b')}">${p.avatar_url ? `<img src="${_rdEsc(p.avatar_url)}" alt="" width="20" height="20" loading="lazy">` : _rdEsc(_rdName(p).charAt(0).toUpperCase())}</i>`).join('')}</span>
+            <p class="rd-trend-meta"><span class="rd-stack" aria-hidden="true">${(t.people || []).map((p) => `<i style="--rd-c:${_rdEsc(p.profile_color || '#64748b')}">${_rdAvatar(p, 20)}</i>`).join('')}</span>
             ${t.streamers} streamer${t.streamers === 1 ? '' : 's'} · ${t.takes} take${t.takes === 1 ? '' : 's'} · ${_rdEsc(_rdAgo(t.last_seen_at))}</p>
         </article>`;
 }
