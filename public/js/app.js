@@ -740,6 +740,8 @@ function _ovRaiseToasts() {
         if (!n.hasAttribute('popover')) { n.setAttribute('popover', 'manual'); n.setAttribute('data-ov-top', ''); }
         if (!n.__ovFocusBack && document.activeElement && document.activeElement !== document.body && !n.contains(document.activeElement)) n.__ovFocusBack = document.activeElement;
         try { if (!n.matches(':popover-open')) { n.showPopover(); _ovRaiseToasts(); } } catch { /* */ }
+        // the layer may still be sliding in: place the toasts again once it has settled
+        setTimeout(_ovRaiseToasts, 250); setTimeout(_ovRaiseToasts, 800);
     };
     const recheck = () => candidates.forEach((n) => (n.isConnected ? consider(n) : candidates.delete(n)));
     const start = () => {
