@@ -323,6 +323,18 @@ class RobotStreamerService {
         return endpoints;
     }
 
+    // Target lists are cached per token+robot for 5 minutes (plan-restream A2):
+    // a second read inside the window makes no outbound call to robotstreamer.com.
+    async cachedRobotPageLoad(token, robotId, now = Date.now()) {
+        const key = `${token}::${robotId}`;
+        const cache = (this._pageLoadCache ||= new Map());
+        const hit = cache.get(key);
+        if (hit && now - hit.at < 5 * 60_000) return hit.pageData;
+        const pageData = await this.robotPageLoad(token, robotId);
+        cache.set(key, { pageData, at: now });
+        return pageData;
+    }
+
     async robotPageLoad(token, robotId) {
         const body = JSON.stringify({
             token,

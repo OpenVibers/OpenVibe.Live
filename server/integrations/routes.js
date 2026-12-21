@@ -60,7 +60,7 @@ router.get('/integration', requireAuth, async (req, res) => {
         // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
         if (row?.token && row?.robot_id) {
             try {
-                const pageData = await robotStreamerService.robotPageLoad(row.token, row.robot_id);
+                const pageData = await robotStreamerService.cachedRobotPageLoad(row.token, row.robot_id);
                 availableRobots = robotStreamerService.extractAvailableRobots(pageData);
             } catch {
                 // Non-fatal — dropdown just stays empty, user can re-validate
