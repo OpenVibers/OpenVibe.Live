@@ -1,0 +1,13 @@
+/* The standalone terms, privacy and DMCA pages use the same saved theme as Live. */
+:root {
+    --border: #2a2a32;
+    --accent: #8b5cf6;
+    --danger: #e74c3c;
+    --bg: var(--bg-primary, #0d0d0f);
+    --surface: var(--bg-card, #1a1a20);
+    --accent-l: var(--accent-light, #a78bfa);
+    --text: var(--text-primary, #e8e6e3);
+    --muted: var(--text-secondary, #9a9a9a);
+    --dim: var(--text-secondary, #9a9a9a);
+    --legal-topbar: var(--bg-secondary, #111118);
+}
