@@ -158,8 +158,9 @@ async function _initDonateModal() {
     _paintDonateScale();
     if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 ? ' — <a href="#" onclick="window.OpenVibeNavbar.openWallet();return false">buy some</a> to donate Vibes' : ''}`;
     if (bal < 1 && !directAvailable) {
-        // 12-20 review of #1674: no toast here: the wallet opening over Donate says it, and the balance line above says why
-        window.OpenVibeNavbar.openWallet();
+        // 12-21 review of #1674: the reason goes into the Wallet itself (Shared #968's note: shown at its top and read with
+        // its name), not a toast or a line left behind the sheet
+        window.OpenVibeNavbar.openWallet({ note: `Donating needs Vibes. Your balance is ${vibesText(bal)}: add Vibes here, then donate.` });
     } else if (bal < 1 && directAvailable) {
         toast('No Vibes yet — tip this channel directly via PowerChat below, or buy Vibes first. ⚡', 'info');
     }

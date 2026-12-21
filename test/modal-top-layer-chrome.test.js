@@ -28,10 +28,13 @@ const money = app.match(/const MONEY_MODALS = [^\n]+\n/);
 assert.ok(money, 'MONEY_MODALS');
 const watch = app.slice(app.indexOf('(function ovTopLayerWatch()'), app.indexOf('})();', app.indexOf('(function ovTopLayerWatch()')) + 5);
 assert.ok(watch.startsWith('(function ovTopLayerWatch()'), 'the watcher is in app.js');
-// zero balance: Donate opens the wallet without a toast of its own (the wallet says it; 12-20 review)
+// zero balance: Donate opens the wallet with the reason inside it (Shared #968's note), no toast and nothing left behind
+// the sheet (12-20 and 12-21 reviews)
 const vibes = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'vibes.js'), 'utf8');
-const zeroBranch = vibes.slice(vibes.indexOf('if (bal < 1 && !directAvailable)'), vibes.indexOf('if (bal < 1 && !directAvailable)') + 400);
-assert.ok(/openWallet\(\)/.test(zeroBranch) && !/toast\(/.test(zeroBranch.split('openWallet()')[0]), 'Donate at zero opens the wallet with no toast over it');
+const zeroBranch = vibes.slice(vibes.indexOf('if (bal < 1 && !directAvailable)'), vibes.indexOf('if (bal < 1 && !directAvailable)') + 500);
+const opens = zeroBranch.indexOf('openWallet(');
+assert.ok(opens > 0 && /openWallet\(\{\s*note:\s*`[^`]*Vibes[^`]*`/.test(zeroBranch) && !/toast\(/.test(zeroBranch.slice(0, opens)),
+    'Donate at zero opens the wallet with its reason as the note, and no toast over it');
 const code = [money[0], pick('ovTopLayer'), pick('_ovTopOpen'), pick('_ovRaiseToasts'), pick('toast'), pick('showModal'), pick('closeModal'), watch].join('\n');
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css"><style>body{margin:0;background:#0b0f19;color:#e6edf7;font:14px system-ui}
