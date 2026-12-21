@@ -158,7 +158,7 @@ function _setHeroAudience(copy, phrase) {
     copy.audience.node.textContent = phrase;
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
-    if (act && acts && acts.length && phrase) act.textContent = acts[Math.abs([...phrase].reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)) % acts.length];
+    if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
     copy.authored.classList.toggle('is-standby', !!phrase);
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
@@ -203,8 +203,8 @@ function _syncHeroCopy(view) {
                 // 12-19: the audience and its activity roll up into place like a slot; the quip rises a little
                 const roll = track === copy.audience;
                 const frames = roll
-                    ? [{ opacity: 0, transform: 'translateY(.42em)', filter: 'blur(5px)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
-                    : [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: track.opacity, transform: 'none' }];
+                    ? [{ opacity: .8, transform: 'translateY(.12em)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
+                    : [{ opacity: .8, transform: 'translateY(3px)' }, { opacity: track.opacity, transform: 'none' }];
                 const timing = { duration: roll ? 460 : 380, easing: 'cubic-bezier(.2,.8,.2,1)' };
                 track.animation = track.node.animate?.(frames, timing);
                 if (actNode && actNode.textContent !== actWas) actNode.animate?.(frames, { ...timing, delay: 40 });   // only a new word rolls
@@ -311,6 +311,7 @@ function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) {
  * the week before. "+66 7d" under a chip reading 66 said the same number twice.
  */
 function _heroWindowDeltaHTML(w, pw) {
+    if (w == null || pw == null) return '';
     w = Number(w); pw = Number(pw);
     if (!Number.isFinite(w) || !Number.isFinite(pw)) return '';
     const trend = _heroTrendHalf(w, pw);
@@ -320,7 +321,8 @@ function _heroWindowDeltaHTML(w, pw) {
 /** A running total's pair: what the last 7 days added, and how that compares with the 7 days before. */
 function _heroRecentDeltaHTML(rec, u = '') {
     if (!rec) return '';
-    const w = Number(rec.w), pw = Number(rec.pw);
+    const w = rec.w == null ? NaN : Number(rec.w);
+    const pw = rec.pw == null ? NaN : Number(rec.pw);
     if (!Number.isFinite(w)) return '';
     if (w === 0 && !Number.isFinite(pw)) return '';
     const prev = Number.isFinite(pw) ? `, against ${_fmtCount(pw)}${u} the seven days before` : '';
@@ -338,6 +340,7 @@ function _heroStatFmt(n) {
 function _heroCountUp(el, target) {
     const dur = 1100, start = performance.now();
     const step = (now) => {
+        if (Number(el.dataset.n) !== target) return;
         const t = Math.min(1, (now - start) / dur);
         el.textContent = _heroStatFmt(target * (1 - Math.pow(1 - t, 3)));
         if (t < 1) requestAnimationFrame(step); else el.textContent = _heroStatFmt(target);
@@ -492,11 +495,12 @@ function _renderHeroStats(stats) {
             recent: r.recent ? { d: r.recent.d, w: r.recent.w, m: r.recent.m, unit: r.unit || '' } : null,
             metric: r.metric || null,
         };
+        const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
         const clickable = !!r.metric;
         const aiNow = Number(r.ai) || 0;
         const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
         const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
-        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">${_heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
+        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" ${unknown ? 'aria-label="Unavailable"' : `data-n="${r.num || 0}"`}>${unknown ? '—' : _heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${unknown ? '' : r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
     // The full board is four groups and two dozen chips. Shown by default it pushed every live
     // stream on the site below the fold, and because it only arrives once the stats request lands
@@ -598,17 +602,17 @@ function _renderHeroStats(stats) {
         // several hundred pixels short of where the board actually settles, and the animation
         // finished with a jump. Write the final text first, measure, animate, then count up from
         // zero over the top of it.
-        const pending = full.hidden ? [...full.querySelectorAll('.hero-stat-num:not([data-counted])')] : [];
+        const pending = full.hidden ? [...full.querySelectorAll('.hero-stat-num[data-n]:not([data-counted])')] : [];
         pending.forEach(el => { el.textContent = _heroStatFmt(parseInt(el.dataset.n, 10) || 0); });
         swap();
         pending.forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
     });
-    wrap.querySelectorAll('.hero-stat-strip .hero-stat-num').forEach(el => {
+    wrap.querySelectorAll('.hero-stat-strip .hero-stat-num[data-n]').forEach(el => {
         el.setAttribute('data-counted', '1');
         if (window.OVNum) OVNum.mount(el, parseInt(el.dataset.n, 10) || 0);
     });
     _startHeroStatsLive();
-    if (open) full.querySelectorAll('.hero-stat-num').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
+    if (open) full.querySelectorAll('.hero-stat-num[data-n]').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
     _heroBindInteractions(wrap);
 }
 
@@ -671,6 +675,16 @@ function _startHeroStatsLive() {
             for (const [key, value] of Object.entries(d || {})) {
                 if (key === 'recent') continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
+                    if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
+                        delete el.dataset.n;
+                        delete el.dataset.shape;
+                        el.classList.remove('ovnum', 'is-up', 'is-down');
+                        el.setAttribute('aria-label', 'Unavailable');
+                        if (el.textContent !== '—') el.textContent = '—';
+                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta')?.remove();
+                        return;
+                    }
+                    el.removeAttribute('aria-label');
                     if (Number(el.dataset.n) === Number(value)) return;
                     if (window.OVNum) OVNum.set(el, value); else el.textContent = _heroStatFmt(value);
                     el.dataset.n = String(value);
@@ -904,17 +918,6 @@ function _heroParallaxInit() {
 }
 
 // ── Hero data: stats + collage + AI slogans (falls back gracefully) ──
-function _cleanAudiences(arr) {
-    if (!Array.isArray(arr)) return [];
-    return arr.filter(s => typeof s === 'string')
-        .map(s => s
-            .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
-            .replace(/^\s*for\s+/i, '')
-            .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
-            .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
-            .replace(/[.!,;:]+$/, ''))
-        .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
-}
 let _heroSloganView = null;
 function _heroSlogansCurrent(view) {
     return _heroSloganView === view && view.page.classList.contains('active')
@@ -932,21 +935,61 @@ function _stopHeroSlogans(view) {
     copy.button?.removeEventListener('click', copy.toggle);
     if (copy.button) copy.button.hidden = true;
 }
-function _applyHeroSlogans(view, batch) {
-    if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
-        || batch.updated_at <= view.updatedAt || !Number.isSafeInteger(batch.next_at) || batch.next_at <= batch.updated_at) return false;
-    // The API also sends authored arrays on ai:false. Only a real, dated batch can replace either line.
-    const words = _cleanAudiences(batch.audiences);
-    // 12-19 (the owner: "make it so live streaming can be replaced with other terms that it automatically AI generates"):
-    // a batch may carry activities ("Live coding", "Robot racing" …), shown in place of "Live streaming" and moving on
-    // with each audience; without them the line keeps "Live streaming"
-    const acts = Array.isArray(batch.activities) ? batch.activities.filter((a) => typeof a === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} '&-]{1,30}$/u.test(a.trim())).map((a) => a.trim()) : [];
-    if (acts.length) view.activities = [...new Set(acts)];
-    const quips = Array.isArray(batch.quips) ? batch.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
-    if (!words.length && !quips.length) return false;
+function _applyHeroSlogans(view, input) {
+    if (!_heroSlogansCurrent(view)) return false;
+    const observed = input?.observed_at;
+    if (Number.isSafeInteger(observed) && observed < view.observedAt) return false;
+    const copy = view.copy;
+    const say = view.page.querySelector('#hero-say');
+    if (input?.state === 'disabled') {
+        if (Number.isSafeInteger(observed)) {
+            view.observedAt = observed;
+            if (copy.authored) copy.authored.dataset.heroObservedAt = String(observed);
+        }
+        if (view.withdrawn) return false;
+        view.withdrawn = true;
+        if (copy.authored) copy.authored.dataset.heroWithdrawn = 'true';
+        view.confirmed = false;
+        view.activities = [];
+        _stopHeroCopyTimers(copy);
+        for (const track of copy.tracks) {
+            track.next = null;
+            track.values = [];
+        }
+        copy.audience.show('');
+        if (copy.quip.node) copy.quip.show(copy.quip.node.dataset.authoredCopy);
+        say?.classList.remove('is-ai');
+        say?.querySelector('.hero-say-bar')?.removeAttribute('style');
+        _syncHeroCopy(view);
+        startSloganCountdown(view, null);
+        return true;
+    }
+
+    const batch = OVHomeHeroCopy.parse(input);
+    if (!batch || batch.updated_at < view.updatedAt || (batch.updated_at === view.updatedAt && view.confirmed)
+        || (view.withdrawn && (!Number.isSafeInteger(observed) || observed <= view.observedAt))) return false;
+    view.withdrawn = false;
+    view.confirmed = true;
+    if (Number.isSafeInteger(observed)) view.observedAt = observed;
     view.updatedAt = batch.updated_at;
-    if (words.length) view.copy.audience.next = [...new Set(words)];
-    if (quips.length) view.copy.quip.next = [...new Set(quips)];
+    if (copy.authored) {
+        delete copy.authored.dataset.heroWithdrawn;
+        copy.authored.dataset.heroRevision = String(view.updatedAt);
+        copy.authored.dataset.heroObservedAt = String(view.observedAt);
+    }
+    view.activities = batch.activities;
+    for (const [track, values, fallback] of [
+        [copy.audience, batch.audiences, ''],
+        [copy.quip, batch.quips, copy.quip.node?.dataset.authoredCopy],
+    ]) {
+        if (!track.node) continue;
+        if (values.length) track.next = values;
+        else {
+            track.next = null;
+            track.values = [];
+            track.show(fallback);
+        }
+    }
     _syncHeroCopy(view);
     startSloganCountdown(view, batch.next_at);
     _markHeroSay(view, batch);
@@ -974,6 +1017,9 @@ async function loadHeroData() {
     if (!page) return;
     const view = _heroSloganView = { page, timer, updatedAt: 0, loading: true, clock: null, retry: null, overdue: null };
     _mountHeroCopy(view);
+    view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
+    view.observedAt = Number(view.copy.authored?.dataset.heroObservedAt) || 0;
+    view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
     startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
     // Cached stats/collage still paint immediately; never treat ordinary SWR bytes as a confirmed batch.
@@ -1000,7 +1046,6 @@ function _renderHeroData(data) {
 }
 
 // Playful countdown and one bounded recovery loop for the current home view.
-const SLOGAN_OVERDUE_HIDE_MS = 10 * 60 * 1000;
 // Hide stale timer copy and reclaim the space until there is a new countdown.
 function _showSloganTimer(el, visible) {
     if (!el) return;
@@ -1031,8 +1076,9 @@ function startSloganCountdown(view, nextAt) {
             if (view.updatedAt === previous) ensureRefreshPoll(Math.min(delay * 2, 300_000));
         }, delay);
     };
+    if (nextAt) el.dataset.nextAt = String(nextAt);
+    else delete el.dataset.nextAt;
     if (!nextAt) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
-    const pad = (n) => String(n).padStart(2, '0');
     const tick = () => {
         if (!_heroSlogansCurrent(view)) { _stopHeroSlogans(view); return; }
         const now = Date.now();
@@ -1040,7 +1086,7 @@ function startSloganCountdown(view, nextAt) {
         if (ms <= 0) {
             if (view.clock !== null) { clearInterval(view.clock); view.clock = null; }
             ensureRefreshPoll();
-            if (now - nextAt > SLOGAN_OVERDUE_HIDE_MS) {
+            if (now - nextAt > OVHomeHeroCopy.overdueHideMs) {
                 _showSloganTimer(el, false);
                 if (view.overdue !== null) { clearTimeout(view.overdue); view.overdue = null; }
                 return;
@@ -1048,13 +1094,12 @@ function startSloganCountdown(view, nextAt) {
             _showSloganTimer(el, true);
             el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> brewing fresh slogans…`;
             if (view.overdue === null) {
-                view.overdue = setTimeout(tick, Math.max(1000, nextAt + SLOGAN_OVERDUE_HIDE_MS - now + 50));
+                view.overdue = setTimeout(tick, Math.max(1000, nextAt + OVHomeHeroCopy.overdueHideMs - now + 50));
             }
             return;
         }
         _showSloganTimer(el, true);
-        const s = Math.floor(ms / 1000) % 60, m = Math.floor(ms / 60000) % 60, h = Math.floor(ms / 3600000);
-        const clock = `${pad(h)}:${pad(m)}:${pad(s)}`;
+        const clock = OVHomeHeroCopy.clock(ms);
         // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
         // second re-created the icon element and was the largest remaining source of idle DOM churn
         // on the home page (20 of 82 mutations in a 20s idle sample).
@@ -1065,6 +1110,7 @@ function startSloganCountdown(view, nextAt) {
     };
     tick();
     if (nextAt > Date.now()) view.clock = setInterval(tick, 1000);
+    ensureRefreshPoll();
 }
 
 // The "Streaming the way it should be" About block is collapsed by default — but expanded for

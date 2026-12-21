@@ -13,6 +13,7 @@ const { captureTimer, gotoReady, localChromeArgs } = require('./helpers/chrome-r
 const SEED = `(async () => {
     const db = require('./server/db/database');
     await db.initDb();
+    await db.setSetting('ai_enabled', 'true');
     const updatedAt = Date.now() - (6 * 60 * 60 * 1000 + 30 * 60 * 1000);
     await db.setState('home_hero_slogans', JSON.stringify({
         v: 4,

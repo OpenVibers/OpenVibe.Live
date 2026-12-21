@@ -28,24 +28,30 @@ const unavailable = { slogans: { ai: false, audiences: ['Never show this authore
 const ready = { slogans: { ai: true, audiences: ['copper radio makers', 'weekend astronomy clubs with handheld telescopes', 'wooden boat builders', 'river map readers'], quips: [],
     updated_at: now - 24 * 60 * 60 * 1000, next_at: now - 11 * 60 * 1000 } };
 const overdueWithQuips = { slogans: { ...ready.slogans, quips: ['Synthetic garden quip one', 'Synthetic garden quip two'] } };
-const future = { slogans: { ...overdueWithQuips.slogans, updated_at: now - 60 * 1000, next_at: now + 60 * 60 * 1000 } };
+const future = { slogans: { ...overdueWithQuips.slogans,
+    quips: ['In the late evening, the neighborhood garden club gathers to talk about planting seeds and sharing the next harvest.', 'Synthetic garden quip two'],
+    updated_at: now - 60 * 1000, next_at: now + 60 * 60 * 1000 } };
 const stale = { slogans: { ...ready.slogans, audiences: ['obsolete synthetic audience'], updated_at: ready.slogans.updated_at - 1 } };
 const invalid = { slogans: { ...ready.slogans, audiences: [{ bad: true }, '  '], updated_at: ready.slogans.updated_at + 1 } };
 
 function installFixture(scheme) {
     if (location.origin !== 'null') {
-        localStorage.setItem('ov_theme', JSON.stringify({ id: scheme === 'light' ? 'snowfall' : 'frost' }));
-        localStorage.setItem('ov_display', JSON.stringify({ scheme: 'manual', motion: 'full' }));
+        localStorage.setItem('ov_theme', JSON.stringify({ id: scheme === 'light' ? 'paper' : 'vibe' }));
+        localStorage.setItem('ov_display', JSON.stringify({ seasonal: 'off', scheme: 'manual', motion: 'full' }));
     }
     const nativeFetch = window.fetch.bind(window), nativeSet = window.setTimeout.bind(window), nativeClear = window.clearTimeout.bind(window);
     const nativeInterval = window.setInterval.bind(window), nativeClearInterval = window.clearInterval.bind(window);
     const scheduled = new Map(), rotations = new Map();
-    let id = -1, next, pending, hold = true, calls = 0;
+    let id = -1, next, pending, hold = true, calls = 0, observedAt = 0;
     window.fetch = (input, options) => {
         const target = new URL(typeof input === 'string' ? input : input.url || input, location.href);
         if (target.origin !== location.origin || target.pathname !== '/api/home/hero') return nativeFetch(input, options);
         calls++;
-        const respond = data => new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } });
+        const respond = data => {
+            observedAt = Math.max(Date.now(), observedAt + 1);
+            const payload = data?.slogans ? { ...data, slogans: { ...data.slogans, observed_at: observedAt } } : data;
+            return new Response(JSON.stringify(payload), { headers: { 'Content-Type': 'application/json' } });
+        };
         if (!hold) return Promise.resolve(respond(next));
         hold = false;
         return new Promise(resolve => { pending = value => resolve(respond(value)); });
@@ -111,6 +117,7 @@ const read = `(() => {
         timerFits: t.scrollWidth <= t.clientWidth + 1,
         quip: q.textContent, quipVisible: q.classList.contains('visible'),
         motion: document.documentElement.dataset.ovMotion, scheme: document.documentElement.dataset.themeMode,
+        theme: document.documentElement.dataset.theme,
         pause: display(p), paused: p.getAttribute('aria-pressed'),
         background: getComputedStyle(document.documentElement).getPropertyValue('--bg-primary').trim(),
         rotationStyles: new Set([...document.styleSheets].flatMap(sheet => {
@@ -154,7 +161,8 @@ const read = `(() => {
                 const found = await page.evaluate(read);
                 assert.deepStrictEqual(found.viewport, [width, height]);
                 assert.strictEqual(found.scheme, scheme, label + ': actual theme');
-                assert.strictEqual(found.background, scheme === 'light' ? '#f2f8fb' : '#08111b', label + ': theme CSS tokens');
+                assert.strictEqual(found.theme, scheme === 'light' ? 'paper' : 'vibe', label + ': named theme');
+                assert.strictEqual(found.background, scheme === 'light' ? '#faf8f5' : '#0a0f1c', label + ': theme CSS tokens');
                 assert.strictEqual(found.h1, 1, label + ': one headline');
                 assert.strictEqual(found.text, generated ? 'Live streaming for ' + audience : authored, label);
                 assert.strictEqual(found.fallback, !generated, label);
@@ -235,18 +243,31 @@ const read = `(() => {
             await page.evaluate("document.getElementById('hero-copy-pause').click()");
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'resume restarts both clocks');
 
-            // Keep headline and quip text fixed across an on-time batch so this measures only the timer.
+            // The fresh countdown arrives alongside a quip long enough to wrap on the phone.
             await page.evaluate('heroFixture.poll(' + JSON.stringify(future) + ', 60000)');
             await h.eventually(async () => assert.ok(await page.evaluate("document.querySelector('#hero-slogan-timer b[data-clock]') !== null")), { timeout: 6000 });
+            await page.evaluate('heroFixture.tick(5000)');
             const withTimer = await expect(true, 'future-dated batch shows the countdown');
+            assert.equal(withTimer.quip, future.slogans.quips[0], 'the long quip is visible beside the countdown');
             assert.ok(withTimer.timerFits && withTimer.timerHeight > 0, 'the countdown fits at its content height');
             if (width === 390) assert.ok(withTimer.timerWraps, 'the constrained countdown wraps');
+            compare([withTimer.buttonTop, beforeTimer.buttonTop], [noTimer.buttonTop, noTimer.buttonTop],
+                width + 'px: long copy and the active or overdue countdown preserve the CTA top');
             compare([withTimer.buttonLeft, beforeTimer.buttonLeft], [noTimer.buttonLeft, noTimer.buttonLeft],
                 width + 'px: countdown preserves CTA alignment');
             compare([noTimer.timerHeight, beforeTimer.timerHeight], [0, 0],
                 width + 'px: missing and overdue countdowns use no height');
             compare([noTimer.timerAria, beforeTimer.timerAria, withTimer.timerAria], ['true', 'true', null],
                 width + 'px: placeholder is hidden from AT');
+            await mode('off');
+            const timerWithoutPause = await expect(true, 'Motion Off hides Pause beside the active countdown');
+            assert.deepEqual([timerWithoutPause.pause, timerWithoutPause.buttonTop], [false, noTimer.buttonTop]);
+            await mode('full');
+            await page.evaluate('startSloganCountdown(_heroSloganView, Date.now() - 1000)');
+            const brewing = await expect(true, 'a just-expired countdown shows the brewing line');
+            assert.ok(brewing.timerHeight > 0);
+            assert.equal(brewing.buttonTop, noTimer.buttonTop);
+            await page.evaluate('startSloganCountdown(_heroSloganView, ' + future.slogans.next_at + ')');
             console.log(`hero-ai-headline: ${width}px ${scheme} CTA top ${beforeTimer.buttonTop} → ${withTimer.buttonTop}; timer slot ${beforeTimer.timerHeight} → ${withTimer.timerHeight}`);
 
             // Leave during a real quip animation, then come back to the retained home page.
@@ -267,12 +288,40 @@ const read = `(() => {
             await h.eventually(async () => assert.strictEqual(await page.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
             const noBatch = await expect(true, 'SPA re-entry keeps the last batch through an unavailable result');
             compare([noBatch.quip, noBatch.quipVisible], [keptQuip, true], width + 'px: the old fade cannot overwrite or hide the quip');
+            await page.evaluate('heroFixture.poll({ slogans: { state: "disabled", ai: false } }, 60000)');
+            const withdrawn = await expect(false, 'a disabled response restores authored copy');
+            assert.match(withdrawn.quip, /^No investors/);
+            assert.deepEqual([withdrawn.timerHeight, withdrawn.pause, withdrawn.buttonTop], [0, false, noTimer.buttonTop]);
             await page.close();
             await context.dispose();
         };
         await Promise.all([[390, 844], [1280, 900]].flatMap(([width, height]) => ['light', 'dark'].map((scheme) => combo(width, height, scheme))));
+        const db = require('../server/db/database');
+        await db.setSetting('ai_enabled', 'true');
+        const revision = Date.now();
+        const audiences = ['cedar radio makers', 'fire tower lookouts', 'velvet drum makers', 'coastal field reporters'];
+        await db.setState('home_hero_slogans', JSON.stringify({ updated_at: revision, audiences }));
+        const seededContext = await browser.newContext();
+        const seededPage = await h.openPage(browser, seededContext, { width: 390, height: 844 });
+        await seededPage.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installFixture.toString() + ')("light")' });
+        await seededPage.goto(srv.base + '/', { maxMs: 15000 });
+        await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
+        const seededAudience = await seededPage.evaluate("document.getElementById('hero-rotate').textContent");
+        assert.ok(audiences.includes(seededAudience), 'first paint shows the server revision');
+        const chatStats = `(() => ['weeklyActive', 'chatMessages'].map(key => {
+            const number = document.querySelector('#hero-stats .hero-stat-strip [data-stat="' + key + '"] .hero-stat-num');
+            return [number.querySelector('.ovnum-sr')?.textContent ?? number.textContent, number.getAttribute('aria-label'), number.getAttribute('data-n')];
+        }))()`;
+        await seededPage.evaluate('heroFixture.initial(' + JSON.stringify({ ...ready, stats: { weeklyActive: null, chatMessages: 0 } }) + ')');
+        await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
+        assert.deepEqual(await seededPage.evaluate("[document.getElementById('hero-rotate').textContent, _heroSloganView.updatedAt]"), [seededAudience, revision]);
+        assert.deepEqual(await seededPage.evaluate(chatStats), [['—', 'Unavailable', null], ['0', null, '0']]);
+        await seededPage.evaluate('_renderHeroData({stats: { weeklyActive: 12, chatMessages: null }})');
+        assert.deepEqual(await seededPage.evaluate(chatStats), [['12', null, '12'], ['—', 'Unavailable', null]]);
+        await seededPage.close();
+        await seededContext.dispose();
         if (regressions.length) throw new AggregateError(regressions, 'Hero countdown/re-entry regressions');
-        console.log('hero-ai-headline: 390x844 and 1280x900 in light and dark, first paint, bounded recovery, motion and accessible pause');
+        console.log('hero-ai-headline: 390x844 and 1280x900 in Paper and Vibe, first paint, bounded recovery, motion, accessible pause and hydrated Chat counts');
     } finally {
         await browser?.close().catch(() => {});
         tmp.cleanup();
