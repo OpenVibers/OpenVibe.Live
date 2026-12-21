@@ -2138,31 +2138,35 @@ async function _glPreviewStart(key) {
  */
 function _glPvLight(stream) {
     if (_glPv.stopLight) { _glPv.stopLight(); _glPv.stopLight = null; }
+    const watch = _glPv.lightWatch = { reading: 0 };
     const hint = document.getElementById('gl-pv-light');
     if (hint) { hint.hidden = true; hint.textContent = ''; }
-    if (!window.OVCapture || typeof OVCapture.light !== 'function' || !stream || !stream.getVideoTracks().length) return;
+    const track = stream && stream.getVideoTracks()[0];
+    if (!window.OVCapture || typeof OVCapture.light !== 'function' || !track) return;
+    const current = () => _glPv.lightWatch === watch && _glPv.stream === stream
+        && stream.getVideoTracks()[0] === track && track.readyState === 'live';
     try {
-        const track = stream.getVideoTracks()[0];
         _glPv.stopLight = OVCapture.light(stream, async (d) => {
+            if (!current()) return;
+            const reading = ++watch.reading;
             const el = document.getElementById('gl-pv-light');
             if (!el) return;
-            if (d.state === 'ok') { el.hidden = true; el.textContent = ''; return; }
-            // Checked against a frame taken from the camera itself before it is said (12-14: the watch's own unseen video
-            // element read as black while the picture was fine; broadcast.js _bcCameraLuma).
-            if (el.hidden && typeof _bcCameraLuma === 'function') {
-                const seen = await _bcCameraLuma(track);
-                if (_glPv.stream !== stream) return;
-                // 12-20 (review of #1626): no frame, no warning; and the frame's own word (dark is never said as black)
-                if (seen == null) return;
-                if (_bcLightOf(seen) === 'ok') { _glPvLight(stream); return; }
-                d = { ...d, state: _bcLightOf(seen) };
+            let state = !document.hidden && (d.state === 'black' || d.state === 'dark') ? d.state : 'ok';
+            if (state === 'black' || (state === 'dark' && (el.hidden || el.dataset.state !== 'dark'))) {
+                const seen = typeof _bcCameraLuma === 'function' ? await _bcCameraLuma(track) : null;
+                if (!current() || watch.reading !== reading) return;
+                state = seen == null || document.hidden ? 'ok' : _bcLightOf(seen);
             }
-            el.dataset.state = d.state;
-            el.textContent = d.state === 'black'
-                ? 'Your picture is black. Uncover the lens, turn a light on, or try the other camera.'
-                : 'Your picture is very dark. Turn a light on or face a window.';
+            el.dataset.state = state;
+            if (state === 'ok') { el.hidden = true; el.textContent = ''; return; }
+            const screen = typeof _bcLightIsScreen === 'function' && _bcLightIsScreen(track);
+            el.textContent = state === 'black'
+                ? (screen ? 'Your screen share is black. Check that the window is visible.'
+                    : 'Your picture is black. Uncover the lens, turn a light on, or try the other camera.')
+                : (screen ? 'Your screen share is very dark. Brighten the window you share.'
+                    : 'Your picture is very dark. Turn a light on or face a window.');
             el.hidden = false;
-        });
+        }, { everyMs: 1600, holdMs: 3000 });
     } catch { _glPv.stopLight = null; }
 }
 

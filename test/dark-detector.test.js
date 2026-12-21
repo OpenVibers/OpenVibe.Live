@@ -46,7 +46,8 @@ assert.strictEqual(ctx.lightOf(frame([[0.97, 2], [0.03, 40]])), 'dark', 'a light
 assert.strictEqual(ctx.lightOf(frame([[0.5, 60], [0.5, 150]])), 'ok');
 // An average alone (an older reading).
 assert.strictEqual(ctx.lightOf(5), 'dark');
-assert.strictEqual(ctx.lightOf(2), 'black');
+assert.strictEqual(ctx.lightOf(2), 'dark', 'a coarse average cannot prove black');
+assert.strictEqual(ctx.lightOf({ mean: 2, p95: 4 }), 'dark', 'no confirmed brightest-pixel data');
 assert.strictEqual(ctx.lightOf(18), 'ok', 'an average of 18 is a picture (12-20)');
 assert.strictEqual(ctx.lightOf(null), 'ok', 'nothing known is never dark');
 // Firefox and Safari (no ImageCapture) read the frame from the page's own video of the camera, not the average alone;
@@ -59,12 +60,68 @@ assert.ok(/state = _bcLightOf\(seen\);/.test(src), 'the frame decides black or d
 assert.ok(/if \(seen == null\) \{\s*if \(!standing\) return;\s*state = 'ok';/.test(src), 'an unknown clears a standing note');
 assert.ok(/!changed && \(state === 'black' \|\| state === 'dark'\)[^\n]*!document\.getElementById\('bc-light-note'\)\) \{\s*_showBroadcastLightNote\(state, screen\);/.test(src), 'a put-away note comes back while it is still true');
 const ws = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
-assert.ok(/if \(seen == null\) return;\s*if \(_bcLightOf\(seen\) === 'ok'\) \{ _glPvLight\(stream\); return; \}\s*d = \{ \.\.\.d, state: _bcLightOf\(seen\) \};/.test(ws), 'pre-live: no frame, no warning; the frame decides');
 const bcss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'broadcast.css'), 'utf8');
 assert.ok(/#bc-light-note \{ flex-wrap/.test(bcss) && !/\n\.bc-light-note \{ flex-wrap/.test(bcss), 'the chip rules touch only the light note (the recording offer shares the class)');
 const scss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'style.css'), 'utf8');
 assert.ok(/\.camera-paused-note\.camera-dark-note \{[^}]*pointer-events: none/.test(scss), "the viewers' pill never takes the DVR bar's input");
-const fcss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'features', 'broadcast.css'), 'utf8');
-assert.ok(/bcs-chat-peek \.chat-messages > \* \{ animation-play-state: paused; opacity: 1 !important; \}/.test(fcss), 'a peek pauses the age, never restarts it');
-assert.ok(/ss\._lightOkUntil = Date\.now\(\) \+ 60000;/.test(src) && /Date\.now\(\) < \(ss\._lightOkUntil \|\| 0\)\) state = 'ok';/.test(src), 'believed for a minute');
-console.log('dark detector: a dim room with something lit is fine; very dark only when nothing is lit');
+// Use the real watcher and preview callbacks. Only the camera, transport, DOM note and clock are fake.
+const live = src.slice(src.indexOf('const BC_LIGHT_READ'), src.indexOf("/** The studio's own preview when"));
+const stop = src.slice(src.indexOf('function _stopBroadcastLight('), src.indexOf("/** The studio's own words"));
+const pv = ws.slice(ws.indexOf('function _glPvLight('), ws.indexOf("/** The preview's microphone meter"));
+const TRUE_BLACK = { mean: 1, p90: 1, p95: 1, p99: 1 };
+const DARK = { mean: 4, p90: 7, p95: 7, p99: 7 };
+const DIM_FACE = { mean: 7, p90: 10, p95: 11, p99: 14 };
+function fixture(screen) {
+    let now = 100000, callback, seen, reads = 0, note = '', mutedUntil = 0;
+    let track = { readyState: 'live', getSettings: () => screen ? { displaySurface: 'window' } : {} };
+    const stream = { getVideoTracks: () => [track] };
+    const hint = { hidden: true, textContent: '', dataset: {} }, sent = [];
+    const ss = { localStream: stream, signalingWs: { readyState: 1, send: raw => sent.push(JSON.parse(raw)) } };
+    const OVCapture = { light(_src, f) { callback = f; return () => {}; } };
+    const c = { Date: { now: () => now }, WebSocket: { OPEN: 1 }, window: { OVCapture }, OVCapture, _glPv: { stream },
+        document: { hidden: false, getElementById: id => id === 'gl-pv-light' ? hint : id === 'bc-light-note' && note ? {} : null },
+        getActiveStreamState: () => ss, _bcLightPreview: () => null, _bcCamDiag() {},
+        _bcCameraLuma: () => { reads++; return seen; },
+        _showBroadcastLightNote(state, type) { note = state === 'black' && now >= mutedUntil ? (type ? 'screen' : 'camera') : state === 'dark' ? 'dark' : ''; },
+    };
+    vm.runInNewContext([src.slice(start, end), live, stop, pv, 'this.live = _watchBroadcastLight; this.preview = _glPvLight;'].join('\n'), c);
+    return { sent, hint, live: () => c.live(ss), preview: () => c.preview(stream),
+        get reads() { return reads; }, get note() { return note; },
+        dismiss() { note = ''; mutedUntil = now + 120000; },
+        replaceTrack() { track = { ...track }; },
+        tick(state, frame, elapsed = 16000) { now += elapsed; seen = frame; return callback({ state, luma: 2 }); },
+    };
+}
+(async () => {
+    for (const screen of [false, true]) {
+        const l = fixture(screen); l.live();
+        await l.tick('black', null); assert.strictEqual(l.sent.length, 0);
+        await l.tick('black', TRUE_BLACK); await l.tick('black', TRUE_BLACK);
+        assert.deepStrictEqual(l.sent.slice(-2).map(x => [x.state, x.screen]), [['black', screen], ['black', screen]]);
+        assert.strictEqual(l.reads, 3, 'repeated black still samples');
+        l.dismiss(); await l.tick('black', TRUE_BLACK, 1000); assert.strictEqual(l.note, '');
+        await l.tick('black', TRUE_BLACK, 120000); assert.strictEqual(l.note, screen ? 'screen' : 'camera');
+        await l.tick('black', DARK); assert.strictEqual(l.sent.at(-1).state, 'dark');
+        await l.tick('black', DIM_FACE); assert.strictEqual(l.sent.at(-1).state, 'ok');
+        await l.tick('black', TRUE_BLACK); assert.strictEqual(l.sent.at(-1).state, 'black');
+        await l.tick('black', null); assert.strictEqual(l.sent.at(-1).state, 'ok');
+        let late;
+        const old = l.tick('black', new Promise(r => { late = r; }));
+        l.replaceTrack(); l.live(); await l.tick('ok', null); late(TRUE_BLACK); await old;
+        assert.strictEqual(l.sent.at(-1).state, 'ok', 'former track cannot revive the warning');
+
+        const p = fixture(screen); p.preview();
+        await p.tick('black', null); assert.ok(p.hint.hidden);
+        await p.tick('black', DARK); await p.tick('black', DARK); assert.strictEqual(p.hint.dataset.state, 'dark');
+        assert.strictEqual(p.reads, 3);
+        await p.tick('black', TRUE_BLACK); assert.strictEqual(p.hint.dataset.state, 'black');
+        assert.match(p.hint.textContent, screen ? /screen share/ : /picture/);
+        await p.tick('black', null); assert.ok(p.hint.hidden);
+        await p.tick('black', TRUE_BLACK); await p.tick('black', DIM_FACE); assert.ok(p.hint.hidden);
+        let pending;
+        const stale = p.tick('black', new Promise(r => { pending = r; }));
+        await p.tick('ok', null); pending(TRUE_BLACK); await stale;
+        assert.ok(p.hint.hidden, 'late preview confirmation cannot overwrite a later fine reading');
+    }
+    console.log('dark detector: genuine black evidence for live and preview, camera and screen, repeat, dismissal and recovery');
+})().catch(e => { console.error(e); process.exitCode = 1; });

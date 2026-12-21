@@ -81,7 +81,7 @@ const tick = async (camAdvance, encoded) => { now += 1000; if (camAdvance) track
     assert.ok(/if \(seen == null\) \{\s*if \(!standing\) return;\s*state = 'ok';/.test(bjs), 'an unknown is never black or dark');
     assert.ok(/const seen = await _bcCameraLuma\(track\);/.test(bjs) && /_bcLightOf\(seen\) === 'ok'/.test(bjs), 'black is checked against a frame from the camera');
     assert.ok(/_stopBroadcastLight\(ss\);[^\n]*\n\s*videoTrack\.stop\(\);/.test(bjs), 'a switch stops the light watch before it stops the camera');
-    assert.ok(/const seen = await _bcCameraLuma\(track\);/.test(ws), 'the Go live preview checks its black the same way');
+    assert.ok(/await _bcCameraLuma\(track\)/.test(ws), 'the Go live preview checks its black the same way');
 
     // ── What the camera did, in the server's log ──
     for (const ev of ['video-ended', 'video-mute', 'video-unmute', 'cam-reopen', 'cam-switch', 'cam-switched', 'cam-switch-failed', 'recovery', 'sfu-replace-failed', 'light-false', 'camera-stuck', 'encoder-stuck', 'encoder-still-stuck', 'heal-failed']) {

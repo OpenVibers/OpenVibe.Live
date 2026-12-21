@@ -2578,8 +2578,11 @@ function _watchBroadcastLight(ss) {
     ss._lightStream = stream;
     ss._lightTrack = track;
     ss._lightSource = source;
+    const watch = ss._lightWatch = { reading: 0 };
     try {
         ss._stopLight = OVCapture.light(source, async (d) => {
+            if (ss._lightWatch !== watch) return;
+            const reading = ++watch.reading;
             // 12-13: with its tab hidden the studio may not see its own picture (a page in the background can stop drawing
             // it), so it never says black then; and it says its light again every 15 s, so a server that missed a change
             // (a reconnect, a dropped message) hears it. Stream 3321 stayed "black" for its viewers over a picture.
@@ -2587,18 +2590,20 @@ function _watchBroadcastLight(ss) {
             // the switch held the stats) read the stopped track as black (12-14, reproduced headless after a reopen).
             const current = ss.localStream && ss.localStream.getVideoTracks()[0];
             if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) { if (ss._lightTrack === track) _stopBroadcastLight(ss); return; }
-            let state = document.hidden && d.state === 'black' ? 'ok' : d.state;
+            let state = !document.hidden && (d.state === 'black' || d.state === 'dark') ? d.state : 'ok';
             // A frame from the camera said fine a moment ago: the watch is not asked again for a minute (12-15: stream 3364
             // checked and dropped the same "dark" every 5-10 s for an hour).
-            if ((state === 'black' || state === 'dark') && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
+            if (state === 'dark' && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
             // 12-20: a dark note that went away is not said again for 10 minutes (a night walk flipped it every 20-100 s)
             if (state === 'dark' && Date.now() < (ss._lightQuietUntil || 0)) state = 'ok';
             // Black or dark is checked against a frame taken from the camera itself before anyone is told (12-14: five of
             // the owner's streams said "only black" a few minutes in while his studio showed the picture). The watch reads
             // its own unseen video element, and an element that has no frame to give reads as black.
-            if ((state === 'black' || state === 'dark') && state !== ss._lightState) {
+            // Repeats may skip a dark-frame confirmation, never the evidence for a black claim.
+            if (state === 'black' || (state === 'dark' && state !== ss._lightState)) {
                 const seen = await _bcCameraLuma(track);
-                if (ss._lightTrack !== track) return;   // the camera changed meanwhile: the new watch speaks
+                if (ss._lightWatch !== watch || watch.reading !== reading || track.readyState !== 'live'
+                    || ss.localStream?.getVideoTracks()[0] !== track) return;
                 // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
                 // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give); and a
                 // standing black or dark is cleared by an unknown, never kept (review of #1626)
@@ -2609,11 +2614,12 @@ function _watchBroadcastLight(ss) {
                 } else if (_bcLightOf(seen) === 'ok') {
                     _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
                     ss._lightOkUntil = Date.now() + 60000;
-                    if (!standing) { _stopBroadcastLight(ss); return; }   // a fresh watch on the next tick, with a new element
+                    if (!standing && state === 'dark') { _stopBroadcastLight(ss); return; }
                     state = 'ok';   // a visible picture clears a standing note
                 } else {
                     // the frame's own word: a dark frame is said as dark, never as black (review of #1626)
                     state = _bcLightOf(seen);
+                    if (document.hidden || (state === 'dark' && Date.now() < Math.max(ss._lightOkUntil || 0, ss._lightQuietUntil || 0))) state = 'ok';
                     _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
                 }
             } else if (state === 'ok' && ss._lightState && ss._lightState !== 'ok') {
@@ -2712,7 +2718,7 @@ function _bcLumaStats(px) {
 function _bcLightOf(v) {
     const s = typeof v === 'number' ? { mean: v, p95: null, p99: null } : (v || {});
     if (!Number.isFinite(s.mean)) return 'ok';
-    if (s.mean < 4 && (s.p99 == null || s.p99 < 8)) return 'black';
+    if (s.mean < 4 && Number.isFinite(s.p99) && s.p99 < 8) return 'black';
     if (s.mean < 6 && (s.p95 == null || s.p95 < 12)) return 'dark';
     return 'ok';
 }
@@ -2750,7 +2756,7 @@ function _stopBroadcastLight(ss) {
     // A watcher that stops takes its black with it (12-13): the server and viewers never keep a claim nobody makes.
     const ws = ss.signalingWs;
     if (ss._lightState === 'black' && ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: 'ok' })); } catch { /* gone */ } }
-    ss._stopLight = null; ss._lightStream = null; ss._lightTrack = null; ss._lightSource = null; ss._lightState = ''; ss._lightSentAt = 0;
+    ss._stopLight = null; ss._lightWatch = null; ss._lightStream = null; ss._lightTrack = null; ss._lightSource = null; ss._lightState = ''; ss._lightSentAt = 0;
     _showBroadcastLightNote('ok');
 }
 

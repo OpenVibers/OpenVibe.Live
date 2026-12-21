@@ -81,7 +81,7 @@ assert.ok(/typeof OVCapture\.light !== 'function'\) return;/.test(studio), 'noth
 assert.ok(studio.includes("ws.send(JSON.stringify({ type: 'picture', state, screen }))"), 'the studio tells the server, and says what the picture is');
 assert.ok(studio.includes('screenStream.getVideoTracks().forEach(_bcMarkScreenTrack);'), 'the screen capture marks the tracks it got from the screen');
 assert.ok(studio.includes('compositeStream.getVideoTracks().forEach(_bcMarkScreenTrack);'), 'and so does the screen with a camera drawn on it');
-assert.ok(studio.includes("let state = document.hidden && d.state === 'black' ? 'ok' : d.state;"), 'never black from a hidden tab');
+assert.ok(/let state = !document\.hidden && \(d\.state === 'black'/.test(studio), 'never black from a hidden tab');
 assert.ok(/else if \(now - \(ss\._lightSentAt \|\| 0\) < 15000\) return;/.test(studio), 'said again every 15 s');
 assert.ok(/if \(ss\._lightState === 'black' && ws && ws\.readyState === WebSocket\.OPEN\) \{ try \{ ws\.send\(JSON\.stringify\(\{ type: 'picture', state: 'ok' }\)\)/.test(studio), 'a stopped watcher takes its black with it');
 assert.ok(/_stopBroadcastLight\(ss\);\n\s*_teardownAudioMixer\(ss\);/.test(studio), 'the watcher stops with the stream');

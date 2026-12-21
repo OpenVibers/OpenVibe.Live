@@ -4134,9 +4134,12 @@ body.bc-studio-on .bc-notes { top: calc(56px + env(safe-area-inset-top, 0px) + v
 body.bc-studio-on #bc-stats-overlay.bc-stats-overlay { z-index: 1260; background: rgba(10, 14, 22, 0.97); }
 body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer { display: none !important; }
 @media (max-width: 420px) { body.bcs-clean .bcs-focus .bcs-focus-t { display: inline; } }
-/* old chat on a phone: each line fades 20 s after it arrives, until a tap on the chat (bcs-chat-peek) shows them again */
-body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > * { animation: bcsChatAge 0.8s ease 20s forwards; }
-/* a peek pauses each line's age (it does not start it again: review of #1626) and shows it */
-body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar.bcs-chat-peek .chat-messages > * { animation-play-state: paused; opacity: 1 !important; }
-@keyframes bcsChatAge { to { opacity: 0; } }
-html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > * { animation-duration: 0.01s; }
+/* Only the portrait overlay ages out, and peeking does not change a row's receipt time. */
+@media (orientation: portrait) {
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged:not(:focus-within) {
+        opacity: 0; visibility: hidden; transition: opacity 0.8s ease, visibility 0s 0.8s;
+    }
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged:not(:focus-within),
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged:not(:focus-within) * { pointer-events: none; }
+    html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged { transition: none; }
+}

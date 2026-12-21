@@ -492,18 +492,44 @@
     }
     /** A tap on the picture brings the controls back (a double tap is the zoom's: wait to see which it is). */
     let cleanTap = 0;
-    // 12-20 (the owner, on the phone studio: "on mobile hide old chats unless you tap in area"): each message fades 20 s
-    // after it arrives (CSS); a tap where the chat is shows them all again for 20 s.
-    let chatPeek = 0;
+    // A row is timed from receipt, independently of how long the viewer peeks at the chat.
+    const CHAT_AGE_MS = 20000;
+    const chatReceipts = new WeakMap();
+    let chatList, chatAgeObserver, chatAgeTimer = 0, chatPeek = 0;
+    function ageChatRows() {
+        clearTimeout(chatAgeTimer);
+        if (!chatList) return;
+        const now = performance.now();
+        let next = Infinity;
+        for (const row of chatList.children) {
+            if (!chatReceipts.has(row)) chatReceipts.set(row, now);
+            const left = chatReceipts.get(row) + CHAT_AGE_MS - now;
+            row.classList.toggle('bcs-chat-aged', left <= 0);
+            if (left > 0) next = Math.min(next, left);
+        }
+        if (next !== Infinity) chatAgeTimer = setTimeout(ageChatRows, Math.ceil(next));
+    }
+    function watchChatAge(list) {
+        if (chatList === list) return;
+        chatAgeObserver?.disconnect();
+        chatList = list;
+        if (list) {
+            chatAgeObserver = new MutationObserver(ageChatRows);
+            chatAgeObserver.observe(list, { childList: true });
+        } else chatAgeObserver = null;
+        ageChatRows();
+    }
     function onChatPeek(e) {
-        const side = document.getElementById('bc-chat-sidebar');
+        if (columns() || !matchMedia('(orientation: portrait)').matches) return;
+        const side = $('bc-chat-sidebar');
         const list = side && side.querySelector('.chat-messages');
         if (!list) return;
         const r = list.getBoundingClientRect();
-        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+        if (!r.width || !r.height || e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+        // Reveal only after the click target is fixed; this tap cannot activate a newly shown link.
         side.classList.add('bcs-chat-peek');
         clearTimeout(chatPeek);
-        chatPeek = setTimeout(() => side.classList.remove('bcs-chat-peek'), 20000);
+        chatPeek = setTimeout(() => side.classList.remove('bcs-chat-peek'), CHAT_AGE_MS);
     }
     function onPictureTap(e) {
         if (!st.clean || !st.root) return;
@@ -749,7 +775,7 @@
         // Asked for on a bigger screen (a tablet, a computer): the chat as a column beside the picture, as sideways on a phone.
         document.body.classList.toggle('bcs-columns', !NARROW.matches);
         document.addEventListener('click', onPictureTap, true);
-        document.addEventListener('pointerdown', onChatPeek, true);
+        document.addEventListener('click', onChatPeek, true);
         document.addEventListener('dblclick', onPictureDoubleTap, true);
         st.root = build();
         document.body.append(st.root);
@@ -777,7 +803,10 @@
         closeViewer();
         document.body.classList.remove('bc-studio-on', 'bc-studio-chat-off', 'bcs-columns');
         document.removeEventListener('click', onPictureTap, true);
-        document.removeEventListener('pointerdown', onChatPeek, true);
+        document.removeEventListener('click', onChatPeek, true);
+        clearTimeout(chatPeek);
+        $('bc-chat-sidebar')?.classList.remove('bcs-chat-peek');
+        watchChatAge(null);
         document.removeEventListener('dblclick', onPictureDoubleTap, true);
         clearTimeout(cleanTap);
         if (st.clean) setClean(false);
@@ -1324,6 +1353,7 @@
         }
         if (wanted()) {
             if (!st.root) mount();
+            watchChatAge($('bc-chat-messages'));
             refresh();
             const pv = $('bc-video-preview');
             if (pv && pv.paused && pv.srcObject && pv.style.display !== 'none') pv.play().catch(() => {});
