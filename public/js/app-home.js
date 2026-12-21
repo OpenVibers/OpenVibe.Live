@@ -1835,7 +1835,11 @@ function _renderHomePulse(p) {
             face.classList.add('is-glyph');
         } else if (person.avatar_url) {
             const img = document.createElement('img');
-            img.src = person.avatar_url;
+            const avatar = String(person.avatar_url);
+            // Legacy Twitch pictures use the same image proxy as the home digest.
+            img.src = avatar.startsWith('https://static-cdn.jtvnw.net/')
+                ? `/api/img-proxy?url=${encodeURIComponent(avatar)}`
+                : avatar;
             img.alt = '';
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
