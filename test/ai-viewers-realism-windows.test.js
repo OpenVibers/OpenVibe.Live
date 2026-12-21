@@ -939,6 +939,46 @@ async function main() {
     });
     assert.deepStrictEqual(JSON.parse(JSON.stringify(firstShape)), firstShape);
 
+    // ── Codex 3 follow-up: non-ASCII handles, timestamp ordering, native Vibe sender ──
+    // A stored YouTube handle made only of non-ASCII letters, inline and after a relay prefix, is masked.
+    const unicodeLines = realLines([
+        { username: 'Алиса', message: 'привет Алиса and 視聴者', source_platform: 'youtube' },
+        { username: '[YouTube] 視聴者', message: 'hello 視聴者 thanks', source_platform: 'youtube' },
+        { username: 'ゆき', message: 'ping ゆき please', source_platform: 'youtube' },
+    ], { maxLineChars: 100 });
+    assert.deepStrictEqual(unicodeLines, ['привет someone and someone', 'hello someone thanks', 'ping someone please']);
+    for (const handle of ['Алиса', '視聴者', 'ゆき']) {
+        assert.ok(!JSON.stringify(unicodeLines).includes(handle), `non-ASCII handle is masked: ${handle}`);
+    }
+
+    // Rows arrive in id order, but capture timestamps are out of order: chunk by parsed timestamp, not id.
+    const nonMonotonic = buildRealismWindows([
+        timedHuman(1, 200, 'nm real id1 00:00', '2026-12-20 00:00:00'),
+        timedHuman(2, 200, 'nm real id2 10:00', '2026-12-20 10:00:00'),
+        timedHuman(3, 200, 'nm real id3 00:01', '2026-12-20 00:00:01'),
+        timedHuman(4, 200, 'nm real id4 10:01', '2026-12-20 10:00:01'),
+        timedBot(5, 200, 'nm bot id5 05:00', '2026-12-20 05:00:00'),
+        timedBot(6, 200, 'nm bot id6 05:01', '2026-12-20 05:00:01'),
+        timedBot(7, 200, 'nm bot id7 05:02', '2026-12-20 05:00:02'),
+        timedBot(8, 200, 'nm bot id8 05:03', '2026-12-20 05:00:03'),
+    ], { windowLines: 2 });
+    assert.deepStrictEqual(nonMonotonic, [], 'non-monotonic capture timestamps are sorted before chunking and do not pair across disjoint spans');
+
+    // A native human named Vibe stays real; the name fallback excludes only the source_platform 'ai' assistant row.
+    const vibeRows = buildRealismWindows([
+        humanRow(1, 'native sender line 1', { username: 'Vibe' }),
+        humanRow(2, 'native sender line 2', { username: 'Vibe' }),
+        botRow(3, 'viewer bot line 1'),
+        botRow(4, 'viewer bot line 2'),
+        humanRow(5, 'source-ai assistant excluded', { username: 'Vibe', source_platform: 'ai' }),
+        humanRow(6, 'second source-ai assistant excluded', { username: 'Vibe', source_platform: 'ai' }),
+    ], { windowLines: 2 });
+    assert.deepStrictEqual(vibeRows, [{
+        id: '1',
+        real: ['native sender line 1', 'native sender line 2'],
+        bot: ['viewer bot line 1', 'viewer bot line 2'],
+    }], 'native Vibe rows are human chat; only source_platform ai Vibe assistant rows are excluded');
+
     // ── Finding 4: fresh still-visible reads, no stale cache on outage ──
     // readRealismWindows with an injected reader: args, limit, failure, non-array, missing channel.
     const readRows = [

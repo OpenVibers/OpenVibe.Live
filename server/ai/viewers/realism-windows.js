@@ -74,6 +74,7 @@ const MENTION_RE = /(?<![A-Za-z0-9_])@[\p{L}\p{N}_](?:[\p{L}\p{N}_.-]*[\p{L}\p{N
 const INLINE_COLON_LABEL = /(^|\s)(?:ai\s*viewer|ai\s*bot|ai|bot)\s*:\s*/gi;
 const NEUTRAL_HANDLE_CANDIDATES = ['someone', 'a viewer', 'participant'];
 const MAX_ANONYMIZED_HANDLES = 2000;
+const HANDLE_TEXT = /[\p{L}\p{N}]/u;
 
 const AI_LABEL_ALTERNATION = 'ai\\s*viewer|ai\\s*bot|ai|bot';
 const LEADING_NAMED_LABEL = new RegExp(`^\\s*[^:\\n]{1,64}?\\s*(?:\\((?:${AI_LABEL_ALTERNATION})\\)|\\[(?:${AI_LABEL_ALTERNATION})\\])\\s*:\\s*`, 'i');
@@ -199,7 +200,7 @@ function isAssistantRow(row, meta) {
     if (metaSource.startsWith('vibe')) return true;
     if (token(row.role) === 'assistant' || token(row.kind) === 'assistant' || token(row.origin) === 'assistant') return true;
     if (token(meta && meta.role) === 'assistant' || token(meta && meta.kind) === 'assistant' || token(meta && meta.origin) === 'assistant') return true;
-    if (cleanText(row.username).toLowerCase() === 'vibe') return true;
+    if (cleanText(row.username).toLowerCase() === 'vibe' && token(row.source_platform) === 'ai') return true;
     return false;
 }
 
@@ -338,7 +339,7 @@ function addHandleVariants(handles, raw) {
         const key = text.toLowerCase();
         if (seen.has(key)) return;
         seen.add(key);
-        if (/[A-Za-z0-9]/.test(text)) handles.add(key);
+        if (HANDLE_TEXT.test(text)) handles.add(key);
         const relay = RELAY_PREFIX_AT_USERNAME.exec(text);
         if (relay) {
             const inner = cleanText(relay[1]).replace(/^@+/, '').trim();
@@ -365,14 +366,14 @@ function buildHandleContext(rows, botNames) {
         addHandleVariants(handles, row.displayName);
     }
     const list = Array.from(handles)
-        .filter((name) => /[A-Za-z0-9]/.test(name))
+        .filter((name) => HANDLE_TEXT.test(name))
         .sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
         .slice(0, MAX_ANONYMIZED_HANDLES);
     const source = list.map(escapeRegExp).join('|');
     const knownRegex = source
-        ? new RegExp(`(?<![A-Za-z0-9_-])(?:${source})(?![A-Za-z0-9_-]|\\.[A-Za-z0-9_])`, 'gi')
+        ? new RegExp(`(?<![\\p{L}\\p{N}_-])(?:${source})(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}_])`, 'giu')
         : null;
-    const leadingRegex = source ? new RegExp(`^\\s*@?(?:${source})\\s*:\\s*`, 'i') : null;
+    const leadingRegex = source ? new RegExp(`^\\s*@?(?:${source})\\s*:\\s*`, 'iu') : null;
     let neutral = '';
     for (const candidate of NEUTRAL_HANDLE_CANDIDATES) {
         const lower = candidate.toLowerCase();
@@ -575,10 +576,19 @@ function buildRealismWindows(rows, options = {}) {
         // Newest known broadcast/stream with overlapping complete pairs wins; unknown groups never supply pairs.
         for (const group of groupList) {
             if (!group.knownBroadcast) continue;
-            let entries = group.entries;
-            if (entries.every((entry) => hasNumericId(entry.row.id))) {
-                entries = entries.slice().sort((a, b) => Number(a.row.id) - Number(b.row.id) || a.pos - b.pos);
-            }
+            const entries = group.entries.slice().sort((a, b) => {
+                const atA = rowTimestamp(a.row);
+                const atB = rowTimestamp(b.row);
+                const validA = Number.isFinite(atA);
+                const validB = Number.isFinite(atB);
+                if (validA && validB && atA !== atB) return atA - atB;
+                if (validA !== validB) return validA ? -1 : 1;
+                if (hasNumericId(a.row.id) && hasNumericId(b.row.id)) {
+                    const idDiff = Number(a.row.id) - Number(b.row.id);
+                    if (idDiff) return idDiff;
+                }
+                return a.pos - b.pos;
+            });
             const realEntries = [];
             const botEntries = [];
             for (const entry of entries) {
