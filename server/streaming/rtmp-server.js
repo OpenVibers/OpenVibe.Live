@@ -6,6 +6,7 @@ const { maskKey, redactUrl } = require('../utils/redact');
  * Uses node-media-server for RTMP handling.
  */
 const EventEmitter = require('events');
+const { randomUUID } = require('node:crypto');
 const config = require('../config');
 const db = require('../db/database');
 const recorder = require('./recorder');
@@ -258,6 +259,9 @@ class RTMPServer extends EventEmitter {
                 connectedAt: new Date().toISOString(),
                 heartbeatTimer,
                 recordingReady: publisher.recordingReady,
+                publicationCurrent: publisher.isCurrent,
+                publicationId: randomUUID(),
+                streamPath,
             });
             console.log(`[RTMP] Stream started: ${resolvedUser.username} (stream ${streamId})`);
 
@@ -310,7 +314,11 @@ class RTMPServer extends EventEmitter {
             }
         });
 
-        this.nms.on('prePlay', () => {});
+        this.nms.on('prePlay', (id, streamPath, args) => {
+            if (args && Object.hasOwn(args, 'ov_ocr_publication') && !this.matchesCapturePlayback(streamPath, args.ov_ocr_publication)) {
+                this.nms.getSession(id)?.reject();
+            }
+        });
         this.nms.on('donePlay', () => {});
 
         // Bind the HTTP-FLV server to loopback. node-media-server 2.7.4 calls httpServer.listen(port)
@@ -340,12 +348,31 @@ class RTMPServer extends EventEmitter {
         console.log(`[RTMP] Server started on port ${config.rtmp.port} (HTTP-FLV on 127.0.0.1:${flvPort})`);
     }
 
+    // Used only by Live's loopback OCR sampler. Standard FLV players remain unchanged.
+    capturePublication(streamKey, streamId, userId) {
+        if (typeof streamKey !== 'string' || !/^[A-Za-z0-9_-]+$/.test(streamKey)) return null;
+        const info = this.activeStreams.get(streamKey);
+        if (!info || typeof info.publicationId !== 'string'
+            || String(info.streamId) !== String(streamId) || String(info.userId) !== String(userId)) return null;
+        const current = () => this.activeStreams.get(streamKey) === info
+            && info.streamPath === '/live/' + streamKey && info.publicationCurrent?.() === true;
+        return current() ? { id: info.publicationId, current } : null;
+    }
+
+    // NMS emits prePlay synchronously before choosing a publisher for the FLV request. The pin
+    // prevents a reconnect on the same key from substituting a different publisher after selection.
+    matchesCapturePlayback(streamPath, publicationId) {
+        const info = typeof streamPath === 'string' && streamPath.startsWith('/live/')
+            ? this.activeStreams.get(streamPath.slice('/live/'.length)) : null;
+        return typeof publicationId === 'string' && !!info && info.streamPath === streamPath
+            && info.publicationId === publicationId && info.publicationCurrent?.() === true;
+    }
+
     getActiveStreams() {
-        return Array.from(this.activeStreams.entries()).map(([key, info]) => ({
-            streamKey: key,
-            ...info,
-            heartbeatActive: !!info.heartbeatTimer,
-        }));
+        return Array.from(this.activeStreams.entries()).map(([key, info]) => {
+            const { publicationId, publicationCurrent, streamPath, ...visible } = info;
+            return { streamKey: key, ...visible, heartbeatActive: !!info.heartbeatTimer };
+        });
     }
 
     /**
