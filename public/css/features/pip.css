@@ -145,6 +145,8 @@
     /* Its wait keeps the whole picture: the bar comes up on a touch or a hover, not by itself. */
     .ov-pip:not([data-state="live"]):not(:hover):not(.is-active):not(:focus-within) .ov-pip-bar { opacity: 0; pointer-events: none; }
 }
+/* A one-line note (a blocked pop-out) is never hidden by the compact box above: the words are the point. */
+.ov-pip.is-note .ov-pip-state-t { display: block; }
 
 /* Touch: the controls are always reachable (no hover) and big enough for a finger. */
 @media (pointer: coarse) {
