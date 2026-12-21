@@ -9,6 +9,7 @@ const browser = require('openvibe-shared/browser-harness');
 const shared = require('openvibe-shared/files');
 const { document } = require('../server/web/assets');
 const { localChromeArgs } = require('./helpers/chrome-ready');
+const { measureLegalTargets, assertLegalTargets } = require('./helpers/live-polish-probes');
 
 const legalPaths = ['/tos', '/privacy', '/dmca'];
 const server = http.createServer((req, res) => {
@@ -79,6 +80,26 @@ function contrast(foreground, background) {
                         assert.equal(measured.mode, mode, label + ' follows the page theme');
                         assert.deepEqual(rgb(measured.body), rgb(variables['--bg-primary']), label + ' uses the theme canvas');
                         assert.equal(measured.overflow, 0, label + ' fits the viewport');
+                        assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
+                        if (route === '/dmca' && width === 390 && id === 'paper') {
+                            const hidden = await page.evaluate(`(() => {
+                                const measure = ${measureLegalTargets};
+                                const hide = (selector, pick) => {
+                                    const element = document.querySelector(selector);
+                                    const style = element.getAttribute('style');
+                                    element.style.setProperty('opacity', '0', 'important');
+                                    try { return pick(measure()).visible; }
+                                    finally {
+                                        if (style === null) element.removeAttribute('style');
+                                        else element.setAttribute('style', style);
+                                    }
+                                };
+                                return [hide('.topbar-brand', (m) => m.brand),
+                                    hide('.page-footer a', (m) => m.links[0]),
+                                    hide('.page-footer', (m) => m.links[0])];
+                            })()`);
+                            assert.deepEqual(hidden, [false, false, false], label + ' detects transparent brand, link and ancestor');
+                        }
                         assert.ok(measured.links.length > 1);
                         for (const [name, color, bg] of measured.links) {
                             assert.ok(contrast(color, bg) >= 4.5, label + ' gives ' + name + ' readable contrast');
@@ -101,11 +122,13 @@ function contrast(foreground, background) {
             ]`);
             assert.ok(contrast(fallback[0], fallback[1]) >= 4.5);
             assert.equal(fallback[2], 'https://openvibe.live');
+            assertLegalTargets('/tos at 390px without JavaScript', '/tos',
+                await page.evaluate(`(${measureLegalTargets})()`));
         } finally {
             await page.close();
             await context.dispose();
         }
-        console.log('legal-links-contrast: legal pages use Paper and Vibe with readable links and dates');
+        console.log('legal-links-contrast: legal pages use Paper and Vibe with readable links and dates and visible 44px targets');
     } finally {
         if (chrome) await chrome.close();
         server.close();
