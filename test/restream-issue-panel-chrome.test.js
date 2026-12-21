@@ -19,6 +19,7 @@ function section(src, startMarker, endMarker) {
 }
 const panel = section(read('js/broadcast.js'), 'const MARK_BUSY_16', '/* ── RobotStreamer Restream');
 const workspace = read('js/broadcast-workspace.js');
+const rosterError = section(read('js/app.js'), 'function savedRsSettingsOnRosterError', '/** The access token');
 const editor = section(workspace, 'const _wsRestreamPlatforms', '// ── Per-platform OAuth')
     + section(workspace, 'function _wsRenderRestreamConnect', '/** Open the OAuth popup')
     + section(workspace, 'function _wsRestreamPlatformChanged()', 'function _wsCopyOverlayUrl()');
@@ -55,6 +56,7 @@ async function api(url, opts) {
     calls.push({ url, method: opts?.method || 'GET', body: opts?.body });
     if (url === '/restream/destinations?managed_stream_id=2') return { destinations: [dest, paused, needsRelink] };
     if (url === '/restream/destinations?managed_stream_id=1') return { destinations: [studio, studioPaused] };
+    if (url === '/robotstreamer/integration?managed_stream_id=1') return { exists: false, integration: null };
     if (url === '/restream/status') {
         polls++;
         return { statuses: { 901: [
@@ -68,6 +70,7 @@ async function api(url, opts) {
     throw new Error('Unexpected fixture request');
 }
 </script><script src="/issue.js"></script><script>
+${rosterError}
 ${panel}
 ${editor}
 _wsRestreamDests = [studio, studioPaused];

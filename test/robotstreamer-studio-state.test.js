@@ -1,0 +1,113 @@
+'use strict';
+// Actual Studio handlers, with controlled fields/API responses only; no browser or relay process.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const ws = fs.readFileSync(require('node:path').join(__dirname, '../public/js/broadcast-workspace.js'), 'utf8');
+function cut(a, b) {
+    const first = ws.indexOf(a), last = ws.indexOf(b, first + 1);
+    assert.ok(first >= 0 && last > first, a);
+    return ws.slice(first, last);
+}
+const source = cut('let _wsSlotRsIntegration =', 'async function _wsLoadRestreamDests')
+    + cut('function _wsApplySlotRsToLiveStreams', 'function _wsCanRelinkRestreamDest')
+    + 'async function saveFixture(overlay) { const plat = {isRobotStreamer:true};'
+    + cut('        // RobotStreamer — saved as a per-slot integration', '        const body = {')
+    + '}';
+const valid = (id, enabled = true) => ({ has_token: true, enabled, robot_id: id, passthrough: false, stream_name: 'Fixture', managed_stream_id: 41 });
+const list = (...ids) => ids.map(robot_id => ({ robot_id, robot_name: 'Fixture ' + robot_id, viewers: null }));
+const flush = () => new Promise(setImmediate);
+function make() {
+    const fields = new Map(), calls = [], notices = [], starts = [], stops = [], responses = new Map();
+    const id = (n) => 'ws-rs-rs-' + n;
+    for (const [n, value] of Object.entries({ username: 'fixture', password: 'fixture-only', token: '', 'robot-input': '', enabled: '', 'mirror-chat': '', status: '' })) {
+        fields.set(id(n), { value, checked: n === 'enabled' || n === 'mirror-chat', style: {}, isConnected: true });
+    }
+    const select = { value: '', options: [], appendChild(el) { this.options.push(el); } };
+    Object.defineProperty(select, 'innerHTML', { set() { this.value = ''; this.options = []; } });
+    fields.set(id('robot-select'), select);
+    let removed = 0, holdStop = null;
+    const overlay = { remove() { removed++; } };
+    const stream = { streamData: { managed_stream_id: 41 }, localStream: {}, _rsSlotIntegration: null };
+    const context = vm.createContext({
+        _wsState: { selectedId: 41 }, _wsRenderRestreamList() {}, updateRsRestreamSlotUI() {},
+        _rsSlotIntegrationCache: new Map(), broadcastState: { streams: new Map([[91, stream]]) },
+        rsSlotIntegrationUsable: row => row?.enabled && row?.has_token && !!row?.robot_id,
+        stopRobotStreamerRestream: (id) => { stops.push(id); return holdStop ? holdStop() : Promise.resolve(); },
+        startRobotStreamerRestream: (id) => { starts.push([id, stream._rsSlotIntegration.robot_id]); return Promise.resolve(); },
+        toast: (text) => notices.push(text),
+        api: async (route, opts) => {
+            calls.push({ route, payload: { ...opts?.body } });
+            const next = responses.get(route);
+            if (!next) throw new Error('Unknown fixture route ' + route);
+            return next();
+        },
+        document: { getElementById: (key) => fields.get(key), createElement: () => ({ value: '', textContent: '' }) },
+        overlay,
+    });
+    vm.runInContext(source, context);
+    return { fields, id, select, calls, notices, stops, starts, responses, stream, overlay,
+        holdStop: (fn) => { holdStop = fn; },
+        eval: (s) => vm.runInContext(s, context),
+        seed: (row) => { context.seeded = row; vm.runInContext('_wsSetCurrentRsSettings(41, seeded);', context); stream._rsSlotIntegration = row; },
+        payloads: () => calls.filter(x => x.route === '/robotstreamer/integration').map(x => x.payload),
+        removed: () => removed,
+    };
+}
+const login = (row, robots, changed = true) => ({ integration: row, available_robots: robots, robot_count: robots.length, changed, binding_changed: changed, user_name: 'fixture' });
+(async () => {
+    {
+        const t = make();
+        t.responses.set('/robotstreamer/integration/login', () => login(valid('33'), list('33')));
+        t.responses.set('/robotstreamer/integration', () => ({ integration: valid('33'), changed: false, binding_changed: false }));
+        await t.eval('_wsRsLogin()');
+        await flush();
+        assert.equal(t.fields.get(t.id('token')).value, '');
+        assert.equal(t.fields.get(t.id('robot-input')).value, '33');
+        assert.equal(t.fields.get(t.id('password')).value, '');
+        const lifecycle = [t.stops.length, t.starts.length];
+        await t.eval('saveFixture(overlay)');
+        await flush();
+        assert.deepEqual(t.payloads().map(p => [p.token, p.robot_input, p.managed_stream_id]), [['', '33', 41]]);
+        assert.equal(t.removed(), 1);
+        assert.deepEqual([t.stops.length, t.starts.length], lifecycle, 'unchanged Save does not cut existing browser playback/rebroadcast');
+    }
+    {
+        const t = make();
+        t.seed(valid('9'));
+        t.fields.get(t.id('robot-input')).value = '9';
+        t.select.value = '9';
+        let release;
+        t.responses.set('/robotstreamer/integration/validate', () => new Promise(r => { release = r; }));
+        const ongoing = t.eval('_wsValidateSlotRs()');
+        t.responses.set('/robotstreamer/integration/login', () => login({ ...valid('', false), robot_id: '' }, list('10', '11')));
+        await t.eval('_wsRsLogin()');
+        release({ integration: { ...valid('9'), available_robots: list('9') } });
+        await ongoing;
+        assert.equal(t.select.value, '', 'late prior Validate cannot reselect the old robot');
+        assert.equal(t.fields.get(t.id('robot-input')).value, '');
+        await t.eval('saveFixture(overlay)');
+        assert.deepEqual(t.payloads(), [], 'relink requires a new choice instead of silently submitting the former robot');
+        assert.ok(t.notices.includes('Enter or select a robot'));
+        t.select.value = '10';
+        t.responses.set('/robotstreamer/integration', () => ({ integration: valid('10'), changed: true, binding_changed: true }));
+        await t.eval('saveFixture(overlay)');
+        await flush();
+        assert.deepEqual(t.payloads().map(p => [p.token, p.robot_input, p.managed_stream_id]), [['', '10', 41]]);
+    }
+    {
+        const t = make();
+        const releases = [];
+        t.seed(valid('9'));
+        t.holdStop(() => new Promise(r => releases.push(r)));
+        t.eval('_wsApplySlotRsToLiveStreams(41, {enabled:true,has_token:true,robot_id:"10"}, {bindingChanged:true})');
+        t.eval('_wsApplySlotRsToLiveStreams(41, {enabled:true,has_token:true,robot_id:"11"}, {bindingChanged:true})');
+        releases[1](); await flush();
+        releases[0](); await flush();
+        assert.deepEqual(t.starts, [[91, '11']], 'late former browser operation does not restart after its replacement');
+        const before = t.stops.length;
+        t.eval('_wsApplySlotRsToLiveStreams(41, {enabled:true,has_token:true,robot_id:"11"}, {changed:false})');
+        await flush(); assert.equal(t.stops.length, before);
+    }
+    console.log('RobotStreamer Studio: stored Login token, relink selection, late Validate, and browser restart fencing passed');
+})().catch(err => { console.error(err); process.exitCode = 1; });

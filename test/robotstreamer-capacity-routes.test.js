@@ -20,7 +20,18 @@ function stub(name, exports) {
 }
 const actualRelay = require('../server/integrations/rs-passthrough-relay');
 let relayStarts = 0;
-const fakeRelay = { available: () => true, start: () => { relayStarts++; }, stop() {}, status: () => ({ state: 'connecting' }) };
+const relayHistory = [], relays = new Map();
+const fakeRelay = {
+    available: () => true,
+    start(stream, row) {
+        relayStarts++;
+        relayHistory.push([stream.id, String(row.robot_id)]);
+        relays.set(stream.id, { active: true, state: 'starting', robot_id: String(row.robot_id) });
+        return true;
+    },
+    stop(id) { relays.delete(id); },
+    status(id) { return relays.get(id) || null; },
+};
 stub('../server/integrations/rs-passthrough-relay', fakeRelay);
 stub('../server/streaming/restream-manager', { getExternalViewerCountsForUser: async () => ({ total: 4, breakdown: [], complete: true }) });
 stub('../server/openre/destination-viewers', { destinationsForSlot: async () => [] });
@@ -32,12 +43,25 @@ stub('ws', FixtureSocket);
 const reads = [], logins = [];
 let nextLogin = { token: 'new-fixture-token', robots: ['77'] };
 let mode = 'normal';
-let rejectPage = null;
+let rejectPage = null, holdPage = null;
+const holdNextPage = (token) => {
+    let enter, release;
+    const entered = new Promise(r => { enter = r; });
+    const waiting = new Promise(r => { release = r; });
+    holdPage = { token, enter, waiting };
+    let deadline;
+    return {
+        entered: Promise.race([entered, new Promise((_, reject) => {
+            deadline = setTimeout(() => reject(new Error('expected a delayed local provider attempt')), 2500);
+        })]).finally(() => clearTimeout(deadline)),
+        release,
+    };
+};
 const pageOf = (robotId, count) => ({
     robots: [{ robots: [{ robot_id: robotId, robot_name: `Fixture robot ${robotId}`, viewers: count }] }],
     chat_service: { host: 'chat.example.invalid', port: 443 },
     rtc_sfu: { host: 'video.example.invalid', port: 443 },
-    title_data: { owner_id: 'fixture', robot_name: `Fixture robot ${robotId}` },
+    title_data: { owner_id: '7', robot_name: `Fixture robot ${robotId}` },
 });
 https.request = (options, respond) => {
     assert.equal(options.hostname, 'api.robotstreamer.com', 'the fixture can only stand in for RobotStreamer');
@@ -45,23 +69,29 @@ https.request = (options, respond) => {
     let body;
     req.write = (data) => { body = JSON.parse(data); };
     req.destroy = (err) => req.emit('error', err);
-    req.end = () => queueMicrotask(() => {
+    req.end = () => queueMicrotask(async () => {
         const res = new EventEmitter();
         res.statusCode = 200;
         let answer;
         switch (options.path) {
         case '/v1/robot_page_load': {
             reads.push([body.token, String(body.robot_id)]);
+            if (holdPage?.token === body.token) {
+                const hold = holdPage;
+                holdPage = null;
+                hold.enter();
+                await hold.waiting;
+            }
             if (String(body.robot_id) === rejectPage) { res.statusCode = 502; answer = {}; break; }
             if (mode === 'empty') { answer = { robots: [] }; break; }
             if (mode === 'provider-error') { answer = { status: false, robots: [] }; break; }
-            const viewer = String(body.robot_id) === '131' ? 9 : String(body.robot_id) === '100' ? 0 : '2';
+            const viewer = String(body.robot_id) === '131' ? 9 : String(body.robot_id) === '100' ? 0 : String(body.robot_id) === '333' ? undefined : '2';
             answer = pageOf(body.robot_id, viewer);
             break;
         }
         case '/v1/login':
             logins.push(options.path);
-            answer = { status: 'ok', token: nextLogin.token, user_name: 'fixture-user', user_id: 7 };
+            answer = { status: 'ok', token: nextLogin.token, user_name: 'fixture-user', user_id: nextLogin.userId ?? 7 };
             break;
         case '/v1/get_user_settings':
             logins.push(options.path);
@@ -199,6 +229,8 @@ const unavailable = (r, after) => {
     assert.equal(linked.token, 'new-fixture-token');
     assert.equal(linked.robot_id, '77');
     assert(!Object.hasOwn(relink.body.integration, 'token'));
+    assert.equal(relink.body.available_robots[0].viewers, 2, 'Login does not replace verified viewers with fabricated zero');
+    assert.deepEqual(relink.body.available_robots, relink.body.integration.available_robots);
     if (rs._startingStreams.has(92)) await rs._startingStreams.get(92);
     assert.equal(rs.chatBridges.get(92)?.robotId, '77', 'successful relink switches the active bridge to the new binding');
     nextLogin = { token: 'pending-fixture', robots: null };
@@ -211,7 +243,75 @@ const unavailable = (r, after) => {
     assert.equal(pending.body.robot_count, 2);
     assert.equal((await snapshot(primary)).robot_id, null, 'an unselected account cannot inherit a different account’s robot');
     assert.equal((await snapshot(primary)).enabled, 0);
+    assert.deepEqual(pending.body.available_robots.map(r => r.viewers), [null, null], 'identities alone prove no viewer count');
     console.log('RobotStreamer routes: 429/retry, binding preservation and recovery, cached and no-op paths passed');
+
+    newWindow();
+    const renewal = await slot('renewal'), saveRace = await slot('save-race'), deleteRace = await slot('delete-race'), videoOnly = await slot('video-only');
+    await put(renewal, { token: 'expiring-fixture', robot_id: '100', owner_id: '7', enabled: 1, mirror_chat: 0 });
+    nextLogin = { token: 'renewed-fixture', robots: ['100', '333'] };
+    const renewed = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(renewed.status, 200);
+    assert.equal(renewed.body.integration.robot_id, '100', 'verified same owner keeps its still-listed selection');
+    assert.equal(renewed.body.integration.enabled, true);
+    assert.equal(renewed.body.integration.mirror_chat, false);
+    assert.deepEqual(renewed.body.available_robots.map(r => r.viewers), [0, null], 'checked zero and unknown stay distinct');
+    assert.equal(renewed.body.binding_changed, true);
+    const fresh = await snapshot(renewal);
+    nextLogin = { token: 'renewed-fixture', robots: ['100', '333'] };
+    const same = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(same.body.changed, false);
+    assert.deepEqual(await snapshot(renewal), fresh);
+    nextLogin = { token: 'renewed-fixture', robots: ['333', '88'] };
+    const absent = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(absent.body.integration.robot_id, '', 'a former robot genuinely missing from the roster is not preserved');
+    assert.equal(absent.body.integration.enabled, false);
+    nextLogin = { token: 'unknown-count-fixture', robots: ['333'] };
+    const unknown = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(unknown.status, 200);
+    assert.equal(unknown.body.available_robots[0].viewers, null, 'even a successful binding may not know a viewer count');
+    nextLogin = { token: 'different-owner-fixture', userId: 8, robots: ['333', '82'] };
+    const other = await call('POST', '/integration/login', at(renewal, { user_name: 'fixture', password: 'fixture-only' }));
+    assert.equal(other.status, 200);
+    assert.equal(other.body.integration.robot_id, '', 'an overlapping robot id alone does not establish same-account renewal');
+
+    for (const [streamId, slotId, token, robot] of [[94, saveRace, 'late-save', '51'], [95, deleteRace, 'late-delete', '52'], [96, videoOnly, 'video-only', '53']]) {
+        await put(slotId, { token, robot_id: robot, owner_id: '7', enabled: 1, mirror_chat: 0 });
+        fakeStreams.set(streamId, { id: streamId, managed_stream_id: slotId, user_id: 1, protocol: 'webrtc', is_live: true });
+    }
+    {
+        const hold = holdNextPage('late-save');
+        const inflight = call('POST', '/restream/start', { stream_id: 94 });
+        await hold.entered;
+        let reply;
+        try { reply = await call('PUT', '/integration', at(saveRace, { token: 'replacement', robot_input: '54', enabled: true, mirror_chat: false })); }
+        finally { hold.release(); }
+        assert.equal(reply.status, 200);
+        assert.equal((await inflight).status, 503, 'the superseded Start may not claim success from the new robot');
+        if (rs._startingStreams.has(94)) await rs._startingStreams.get(94);
+        assert.equal((await snapshot(saveRace)).token, 'replacement');
+        assert.equal((await snapshot(saveRace)).robot_id, '54');
+        assert.deepEqual(relayHistory.filter(([stream]) => stream === 94), [[94, '54']], 'only the saved replacement starts');
+    }
+    {
+        const hold = holdNextPage('late-delete');
+        const inflight = call('POST', '/restream/start', { stream_id: 95 });
+        await hold.entered;
+        let reply;
+        try { reply = await call('DELETE', int(deleteRace)); }
+        finally { hold.release(); }
+        assert.equal(reply.status, 200);
+        assert.equal((await inflight).status, 503);
+        assert.ok(!(await snapshot(deleteRace)), 'a late discovery response never recreates a deleted binding');
+        assert.equal(relayHistory.some(([stream]) => stream === 95), false);
+    }
+    rejectPage = '53';
+    assert.equal((await call('POST', '/restream/start', { stream_id: 96 })).status, 503, 'video-only discovery failure is not success');
+    assert.equal(fakeRelay.status(96), null);
+    rejectPage = null;
+    assert.equal((await call('POST', '/restream/start', { stream_id: 96 })).status, 200);
+    assert.equal(fakeRelay.status(96)?.robot_id, '53');
+    console.log('RobotStreamer login, start/save/delete ordering, video-only refusal and recovery passed');
 
     newWindow();
     mode = 'provider-error';
@@ -258,6 +358,25 @@ const unavailable = (r, after) => {
     assert.equal(rs._extractRobotViewers(pageOf('different', 9), '131'), null);
     assert.equal(rs._extractRobotViewers(pageOf('131', undefined), '131'), null);
     assert.equal(rs._extractRobotViewers(pageOf('131', 0), '131'), 0);
+    newWindow();
+    rejectPage = null;
+    rs.chatBridges.clear();
+    rs.chatBridges.set(100, { userId: 100, robotId: '100', token: 'poll-fixture-100', managedStreamId: 100, stopped: false });
+    rs.setRsViewerCount(100, 6, 100);
+    mode = 'provider-error';
+    await rs._pollRsViewers();
+    assert.equal(rs.getRsViewerCount(100, 100), 6, 'a logical refusal preserves the fresh sample like an HTTP refusal');
+    mode = 'normal';
+    rejectPage = '100';
+    await rs._pollRsViewers();
+    assert.equal(rs.getRsViewerCount(100, 100), 6, 'HTTP refusal also keeps a fresh sample');
+    rejectPage = null;
+    mode = 'empty';
+    await rs._pollRsViewers();
+    assert.equal(rs.getRsViewerCount(100, 100), null, 'successful absence is unknown, not refusal or zero');
+    mode = 'normal';
+    await rs._pollRsViewers();
+    assert.equal(rs.getRsViewerCount(100, 100), 0, 'a fresh verified zero can replace the unknown reading');
     console.log('RobotStreamer polling: fair rotation, failed/removed bridges, real zero, stale/unknown counts and known subtotal passed');
 })().catch(err => { console.error(err); process.exitCode = 1; }).finally(async () => {
     Date.now = originalNow;

@@ -5026,6 +5026,7 @@ function setVolume(v) {
             vid.muted = muted;
         }
     }
+    if (typeof window.OVChannelEmbedMuted === 'boolean') return; // Embed audio is local.
     try {
         if (options.persistLevel !== false) localStorage.setItem(PLAYER_VOLUME_KEY, String(Math.round(volume * 100)));
         localStorage.setItem(PLAYER_MUTED_KEY, muted ? '1' : '0');
@@ -5050,6 +5051,7 @@ function getSavedVolume() {
 }
 
 function getSavedMuted() {
+    if (typeof window.OVChannelEmbedMuted === 'boolean') return window.OVChannelEmbedMuted;
     if (window.OVChannelEmbedForceMuted) return true;
     const P = window.OVPlayerPrefs;
     if (P && P._state && 'mute' in P._state().v) return !!P.get('mute');
@@ -5066,11 +5068,7 @@ function getSavedMuted() {
 function _prefsAudioApply() {
     const P = window.OVPlayerPrefs;
     if (!P) return;
-    const st = P._state ? P._state() : { v: {} };
-    const volume = 'volume' in st.v ? P.get('volume') : getSavedVolume() / 100;
-    // An embed's forced mute is authoritative (22:21): applying a synced unmuted choice
-    // must never unmute an embed without a user gesture -- getSavedMuted enforces it.
-    const muted = 'mute' in st.v && !window.OVChannelEmbedForceMuted ? P.get('mute') : getSavedMuted();
+    const { volume, muted } = getSavedPlayerAudioState();
     setVolume(volume, { muted, persistLevel: false });
     const slider = document.getElementById('volume-slider');
     if (slider) slider.value = Math.round(volume * 100);
@@ -5097,7 +5095,7 @@ _ensurePlayerPrefs();
 
 function getSavedPlayerAudioState() {
     return {
-        volume: getSavedVolume() / 100,
+        volume: (getSavedVolume() || (window.OVChannelEmbedMuted === false ? 75 : 0)) / 100,
         muted: getSavedMuted(),
     };
 }
@@ -5289,6 +5287,11 @@ function _clearStreamError() {
    so reconnects come back audible by themselves; the pill stays as the hint until then. */
 let _soundHeldBack = false;
 
+// Embed choices last for this player window, not the site or account.
+function hasEmbedSoundChoice() {
+    return typeof window !== 'undefined' && typeof window.OVChannelEmbedMuted === 'boolean';
+}
+
 /** Turn on sound the browser held back. Returns whether there was any. */
 function unlockSound() {
     if (!_soundHeldBack || getSavedMuted()) return false;
@@ -5305,7 +5308,8 @@ function unlockSound() {
         // Still refused (no real activation, e.g. a synthetic event): muted again, and the hint comes back.
         video.play().catch(() => { video.muted = true; video.play().catch(() => {}); showUnmuteOverlay(video); });
     }
-    try { localStorage.setItem(PLAYER_MUTED_KEY, '0'); } catch {}
+    if (hasEmbedSoundChoice()) window.OVChannelEmbedMuted = false;
+    else { try { localStorage.setItem(PLAYER_MUTED_KEY, '0'); } catch {} }
     const slider = document.getElementById('volume-slider');
     if (slider) slider.value = Math.round(vol * 100);
     const volBtn = document.getElementById('btn-volume');
@@ -5318,7 +5322,8 @@ function unlockSound() {
 // decides for itself (a click on the mute button means mute).
 for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
     document.addEventListener(type, (e) => {
-        if (!_soundHeldBack) return;
+        // The embed handles its own clicks; a pointer-up unlock followed by its normal click would toggle again.
+        if (!_soundHeldBack || (type !== 'keydown' && hasEmbedSoundChoice())) return;
         if (type === 'keydown' && (e.key === 'Escape' || e.key === 'Tab' || e.metaKey || e.ctrlKey || e.altKey)) return;
         if (e.target && e.target.closest && e.target.closest('#btn-volume, #volume-slider')) return;
         unlockSound();
@@ -5350,7 +5355,7 @@ function showUnmuteOverlay(video) {
     overlay.setAttribute('aria-label', 'Turn the sound on');
     // The stream stays in view (owner, 2026-10-25): a small pill says the sound waits for a tap, anywhere on the page.
     overlay.innerHTML = '<span class="unmute-pill"><i class="fa-solid fa-volume-xmark"></i> Tap for sound</span>';
-    overlay.addEventListener('click', () => unlockSound());
+    overlay.addEventListener('click', (e) => { e.stopPropagation(); unlockSound(); });
     container.appendChild(overlay);
 }
 
@@ -5383,6 +5388,7 @@ function showMutedHint() {
     hint.addEventListener('click', (e) => {
         e.stopPropagation();
         hint.remove();
+        if (hasEmbedSoundChoice()) window.OVChannelEmbedMuted = false;
         setVolume((getSavedVolume() || 75) / 100, { muted: false });
         const video = document.getElementById('video-element');
         if (video) video.play().catch(() => {});

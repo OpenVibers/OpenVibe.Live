@@ -85,6 +85,22 @@ const RS_UPSTREAM_PING_INTERVAL_MS = 25000;
 // Skip refreshIntegration() if last validation was within this window (avoids 870KB API call on every reconnect)
 const RS_REFRESH_CACHE_MS = 5 * 60 * 1000;
 
+function acceptedRobotPage(page) {
+    return page != null && typeof page === 'object'
+        && (!Object.hasOwn(page, 'status') || page.status === true || page.status === 'ok');
+}
+
+function rosterReadable(page) {
+    return acceptedRobotPage(page) && Array.isArray(page.robots)
+        && page.robots.every(owner => Array.isArray(owner?.robots)
+            && owner.robots.every(robot => /^[1-9]\d{0,11}$/.test(String(robot?.robot_id ?? ''))));
+}
+
+function sameSavedBinding(a, b) {
+    return a && b && a.id === b.id && a.token === b.token && a.robot_id === b.robot_id
+        && a.enabled === b.enabled && a.mirror_chat === b.mirror_chat;
+}
+
 class RobotStreamerService {
     constructor() {
         this.chatBridges = new Map();
@@ -106,7 +122,7 @@ class RobotStreamerService {
 
     /** Extract a robot's live viewer count from a robot_page_load response. */
     _extractRobotViewers(pageData, robotId) {
-        if (pageData && Object.hasOwn(pageData, 'status') && pageData.status !== true && pageData.status !== 'ok') return null;
+        if (!rosterReadable(pageData)) return null;
         for (const owner of Array.isArray(pageData?.robots) ? pageData.robots : []) {
             for (const r of Array.isArray(owner?.robots) ? owner.robots : []) {
                 if (r && String(r.robot_id) === String(robotId)) return knownViewerCount(r.viewers);
@@ -142,7 +158,7 @@ class RobotStreamerService {
             try {
                 const pageData = await this.robotPageLoad(bridge.token, bridge.robotId);
                 this._lastRsViewerBridge = id;
-                if (!bridge.stopped && this.chatBridges.get(id) === bridge) {
+                if (rosterReadable(pageData) && !bridge.stopped && this.chatBridges.get(id) === bridge) {
                     this.setRsViewerCount(bridge.userId, this._extractRobotViewers(pageData, bridge.robotId), bridge.managedStreamId || null);
                 }
             } catch (err) {
@@ -346,7 +362,7 @@ class RobotStreamerService {
                 robots.push({
                     robot_id: robotId,
                     robot_name: robot.robot_name || `Robot ${robotId}`,
-                    status: robot.status || 'offline',
+                    status: robot.status || 'unknown',
                     viewers: knownViewerCount(robot.viewers),
                 });
             }
@@ -380,9 +396,7 @@ class RobotStreamerService {
         if (pending) return pending;
         const next = (async () => {
             const page = await this.robotPageLoad(token, robotId);
-            if (!Array.isArray(page?.robots) || (Object.hasOwn(page, 'status') && page.status !== true && page.status !== 'ok')
-                || page.robots.some(owner => !Array.isArray(owner?.robots)
-                    || owner.robots.some(robot => !/^[1-9]\d{0,11}$/.test(String(robot?.robot_id ?? ''))))) {
+            if (!rosterReadable(page)) {
                 throw new Error('RobotStreamer robot list is temporarily unavailable');
             }
             const robots = this.extractAvailableRobots(page);
@@ -502,19 +516,19 @@ class RobotStreamerService {
         const robots = [];
         try {
             const settings = await this._rsApiPost('/v1/get_user_settings', { user_name: resolvedName, token });
-            if (!Array.isArray(settings?.robots) || (Object.hasOwn(settings, 'status') && settings.status !== true && settings.status !== 'ok')) {
+            if (!acceptedRobotPage(settings) || !Array.isArray(settings.robots)) {
                 throw new Error('RobotStreamer account roster is unavailable');
             }
             streamKey = String(settings.stream_key || '');
             for (const raw of (settings?.robots || [])) {
                 const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
-                if (!robot || robot.robot_id === undefined || robot.robot_id === null) continue;
+                if (!/^[1-9]\d{0,11}$/.test(String(robot?.robot_id ?? ''))) throw new Error('RobotStreamer account roster is unavailable');
                 robots.push({
                     robot_id: String(robot.robot_id),
                     robot_name: robot.robot_name || `Robot ${robot.robot_id}`,
                     video_type: robot.video_type || '',
-                    status: 'offline',
-                    viewers: 0,
+                    status: robot.status || 'unknown',
+                    viewers: knownViewerCount(robot.viewers),
                 });
             }
         } catch (err) {
@@ -540,7 +554,7 @@ class RobotStreamerService {
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
-        if (!pageData || (Object.hasOwn(pageData, 'status') && pageData.status !== true && pageData.status !== 'ok')) {
+        if (!acceptedRobotPage(pageData)) {
             throw new Error('RobotStreamer could not verify this binding');
         }
         const tokenPayload = this.decodeToken(resolvedToken) || {};
@@ -598,17 +612,12 @@ class RobotStreamerService {
         };
     }
 
-    async refreshIntegration(userId, managedStreamId = null) {
-        const slotId = managedStreamId || null;
-        if (!slotId) return null;   // per slot only: there is no account-level row to refresh
-        const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
+    async refreshIntegration(userId, managedStreamId = null, snapshot = null) {
+        if (!managedStreamId) return null;  // no account-level fallback
+        const existing = snapshot || await db.getRobotStreamerIntegrationBySlot(userId, managedStreamId);
         if (!existing?.token || !existing?.robot_id) return existing;
         const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
-        return await db.upsertRobotStreamerIntegration(userId, {
-            ...validated.fields,
-            enabled: existing.enabled,
-            mirror_chat: existing.mirror_chat,
-        }, slotId);
+        return await db.refreshRobotStreamerIntegrationIfCurrent(existing, validated.fields);
     }
 
     /**
@@ -628,18 +637,18 @@ class RobotStreamerService {
         if (!stream?.id || !stream?.user_id) return;
         const inflight = this._startingStreams.get(stream.id);
         if (inflight) return inflight;
-        const p = this._startForStream(stream, opts).finally(() => {
+        const p = this._startForStream(stream, { ...opts, current: () => this._startingStreams.get(stream.id) === p }).finally(() => {
             if (this._startingStreams.get(stream.id) === p) this._startingStreams.delete(stream.id);
         });
         this._startingStreams.set(stream.id, p);
         return p;
     }
 
-    async _startForStream(stream, opts = {}) {
+    async _startForStream(stream, { current = () => true } = {}) {
         if (!stream?.id || !stream?.user_id) return;
 
         let integration = await this.getIntegrationForStream(stream);
-        if (!integration?.enabled || !integration.token || !integration.robot_id) {
+        if (!current() || !integration?.enabled || !integration.token || !integration.robot_id) {
             return null;
         }
 
@@ -650,8 +659,8 @@ class RobotStreamerService {
         let startChat = integration.mirror_chat !== 0 && !existingBridge;
         if ((startChat && !integration.chat_url) || needsVideoAddress) {
             try {
-                const refreshed = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null);
-                if (!refreshed?.enabled || !refreshed.token || !refreshed.robot_id) return null;
+                const refreshed = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null, integration);
+                if (!current() || !refreshed?.enabled || !refreshed.token || !refreshed.robot_id) return null;
                 integration = refreshed;
                 startChat = !existingBridge && integration.mirror_chat !== 0 && Boolean(integration.chat_url);
             } catch (err) {
@@ -661,6 +670,11 @@ class RobotStreamerService {
                 if (!integration.chat_url) startChat = false;
             }
         }
+
+        const saved = await this.getIntegrationForStream(stream);
+        if (!current() || !sameSavedBinding(integration, saved)) return null;
+        integration = saved;
+        startChat = !existingBridge && integration.mirror_chat !== 0 && Boolean(integration.chat_url);
 
         // RAW passthrough relay (zero re-encode) is the ONLY restream path now: the server
         // forwards the source's already-encoded RTP straight to RobotStreamer, replacing both
@@ -683,7 +697,7 @@ class RobotStreamerService {
             console.warn(`[RS] Passthrough relay unavailable — RobotStreamer video restream disabled for stream ${stream.id} (chat mirror still active). Install werift or unset RS_PASSTHROUGH=0.`);
         }
 
-        if (integration.mirror_chat === 0) return null;
+        if (!current() || integration.mirror_chat === 0) return null;
         if (existingBridge) return existingBridge;
         if (!startChat) return null;
 
@@ -840,7 +854,12 @@ class RobotStreamerService {
         return bridge;
     }
 
+    cancelStartForStream(streamId) {
+        this._startingStreams.delete(streamId);
+    }
+
     stopChatBridge(streamId) {
+        this.cancelStartForStream(streamId);
         const bridge = this.chatBridges.get(streamId);
         if (bridge) {
             bridge.disconnect();
@@ -1004,7 +1023,8 @@ class RobotStreamerService {
         if (needsRefresh) {
             console.log('[RS Publish] Refreshing integration for user', ctx.user.id, '(last validated:', integration.last_validated_at || 'never', ', slot:', integration.managed_stream_id || 'default', ')');
             try {
-                integration = await this.refreshIntegration(ctx.user.id, integration.managed_stream_id || null);
+                integration = await this.refreshIntegration(ctx.user.id, integration.managed_stream_id || null, integration);
+                if (!integration?.enabled) { ws.close(1008, 'RobotStreamer settings changed'); return; }
                 console.log('[RS Publish] Refreshed integration:', {
                     robot_id: integration.robot_id,
                     rtc_sfu_url: integration.rtc_sfu_url,
