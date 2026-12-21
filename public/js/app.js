@@ -700,10 +700,20 @@ function _ovRaiseToasts() {
         if (!_ovTopOpen()) { if (t.matches(':popover-open')) t.hidePopover(); t.classList.remove('ov-toast-through'); return; }
         if (!t.hasAttribute('popover')) { t.setAttribute('popover', 'manual'); t.setAttribute('data-ov-top', ''); }
         if (t.matches(':popover-open')) t.hidePopover();
+        t.style.top = ''; t.style.bottom = '';
         t.showPopover();   // shown again = on top of what opened since
-        // over a layer opened from the dialog (the Buy Vibes wallet), a toast stays readable but lets clicks through to it
-        // (12-20 review: the zero-balance toast sat over the wallet's Close)
-        t.classList.toggle('ov-toast-through', !!document.querySelector('[data-ov-top]:popover-open:not(#toast-container)'));
+        // Over a layer opened from the dialog (the Buy Vibes wallet) a toast never covers that layer's controls (12-20
+        // review: the zero-balance toast sat over the wallet's Close): it moves into the free space above or below the
+        // layer, lets clicks through, and when there is no room it waits under the layer, as before this change.
+        const layers = [...document.querySelectorAll('[data-ov-top]:popover-open:not(#toast-container)')];
+        t.classList.toggle('ov-toast-through', layers.length > 0);
+        if (layers.length && t.children.length) {
+            const r = layers[layers.length - 1].getBoundingClientRect();
+            const h = t.getBoundingClientRect().height;
+            if (r.top >= h + 16) t.style.top = '8px';
+            else if (innerHeight - r.bottom >= h + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
+            else t.hidePopover();
+        }
     } catch { /* no top layer */ }
 }
 
@@ -728,6 +738,7 @@ function _ovRaiseToasts() {
         if (!_ovTopOpen() || before.has(n) || (n.hasAttribute && n.hasAttribute('popover') && !n.hasAttribute('data-ov-top'))) return;
         if (!isLayer(n)) return;
         if (!n.hasAttribute('popover')) { n.setAttribute('popover', 'manual'); n.setAttribute('data-ov-top', ''); }
+        if (!n.__ovFocusBack && document.activeElement && document.activeElement !== document.body && !n.contains(document.activeElement)) n.__ovFocusBack = document.activeElement;
         try { if (!n.matches(':popover-open')) { n.showPopover(); _ovRaiseToasts(); } } catch { /* */ }
     };
     const recheck = () => candidates.forEach((n) => (n.isConnected ? consider(n) : candidates.delete(n)));
@@ -745,8 +756,15 @@ function _ovRaiseToasts() {
             if (!_ovTopOpen()) return;
             for (const r of records) {
                 if (r.type === 'childList') {
-                    // a layer over the dialog closed: toasts take clicks again
-                    if ([...r.removedNodes].some((n) => n.nodeType === 1 && n.hasAttribute('data-ov-top'))) _ovRaiseToasts();
+                    // a layer over the dialog closed: toasts take clicks again, and focus goes back where it was (the Buy Vibes button)
+                    const gone = [...r.removedNodes].filter((n) => n.nodeType === 1 && n.hasAttribute('data-ov-top'));
+                    if (gone.length) {
+                        _ovRaiseToasts();
+                        const back = gone[gone.length - 1].__ovFocusBack;
+                        if (back && back.isConnected && (!document.activeElement || document.activeElement === document.body)) {
+                            try { back.focus({ preventScroll: true }); } catch { /* */ }
+                        }
+                    }
                     for (const n of r.addedNodes) {
                         if (n.nodeType !== 1 || n.parentNode !== document.body) continue;
                         candidates.add(n);
