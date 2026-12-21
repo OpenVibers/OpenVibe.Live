@@ -51,16 +51,26 @@ async function checkSavedThemes(chrome, base, width, themes) {
     const context = await chrome.newContext();
     const page = await browser.openPage(chrome, context, { width });
     try {
-        for (const { id, mode, variables } of themes) {
+        for (const id of ['paper', 'vibe']) {
+            const { mode, variables } = themes.find((theme) => theme.id === id);
             await page.goto(base + '/theme-fixture');
+            if (id === 'paper') {
+                // In December the rotating Frost palette can override a saved Vibe preference.
+                await page.evaluate("OpenVibeThemeLoader.display.set({ seasonal: 'off' }, { local: true })");
+            } else {
+                assert.equal(await page.evaluate('OpenVibeThemeLoader.getCurrent()'), 'paper',
+                    width + 'px switches from saved Paper back to Vibe');
+            }
             await page.evaluate(`OpenVibeThemeLoader.save(${JSON.stringify(id)}, null, { sync: false })`);
             for (const route of legalPaths) {
                 await page.goto(base + route);
-                const [shownMode, canvas] = await page.evaluate(`[
+                const [savedId, shownMode, canvas] = await page.evaluate(`[
+                    OpenVibeThemeLoader.getCurrent(),
                     document.documentElement.dataset.themeMode,
                     getComputedStyle(document.body).backgroundColor,
                 ]`);
                 const label = route + ' at ' + width + 'px with saved ' + id;
+                assert.equal(savedId, id, label + ' keeps the saved preference');
                 assert.equal(shownMode, mode, label + ' applies the saved theme');
                 assert.deepEqual(rgb(canvas), rgb(variables['--bg-primary']), label + ' uses the saved canvas');
             }
