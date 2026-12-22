@@ -26,8 +26,6 @@
 }
 @property --a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 
-
-
 /* Phones: five equal directory tiles with the glyph above the label. */
 @media (max-width: 560px) {
     #page-home .hero-cta { max-width: 420px; }
@@ -62,7 +60,7 @@
 html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display: none}html[data-ov-motion=off] .hfx-reveal{opacity: 1;transform: none}
 
 .rs-lite .hfx-sparks, .rs-lite .hfx-spot { display: none; }
- .rs-lite #page-home .section-header h2 .live-dot, .rs-lite #page-home .section-header h2 .live-dot::after { animation: none !important; text-shadow: none; }
+.rs-lite #page-home .section-header h2 .live-dot, .rs-lite #page-home .section-header h2 .live-dot::after { animation: none !important; text-shadow: none; }
 .rs-lite #page-home .stream-card { transition: none; }
 
 /* ── A phone: the home's motion plays (the owner, 2026-11-10: it was all switched off here, and on every phone by
@@ -104,18 +102,6 @@ html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display:
 #page-home .home-part[data-part="foryou"] { contain-intrinsic-size: auto 1700px; }
 #page-home .home-part[data-part="catchup"] { contain-intrinsic-size: auto 1800px; }
 #page-home .home-part[data-part="openvibe"] { contain-intrinsic-size: auto 3200px; }
-@keyframes hbVibeWash { 0%, 100% { transform: translateX(0); } 50% { transform: translateX(27%); } }
-
-/* Touch devices get no hover, so the one button on the row that has something extra to say needs
-   to advertise it. A small pulsing dot marks it as tappable-for-more; it is pointer-events:none
-   so it never eats the tap itself. */
-@media (hover: none) {
-    @keyframes hbHintPulse {
-        0%   { transform: scale(1);   opacity: 0.85; }
-        70%  { transform: scale(3.3); opacity: 0; }
-        100% { transform: scale(3.3); opacity: 0; }
-    }
-}
 
 
 /* ═══════════════════════════════════════════════════════════════════════════

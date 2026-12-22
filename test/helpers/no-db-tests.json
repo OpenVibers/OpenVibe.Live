@@ -8,7 +8,7 @@
   "paths": {
     "package.json": "b65aebff56967bad9590f949efefcc96911354d3bacdfe81c9b0059749abaaa6",
     "public/css/features/home.css": "e3225be5e2a660f27a2d64bbe55bedd8287950177e718bcd9fac3d04358f0c0b",
-    "public/css/home-fx.css": "9806b28cd9cc037484c8c227e38b27452e7867f3d3e014368c5da999be3b3bec",
+    "public/css/home-fx.css": "a999da1d7b58df5dfe96a5ee29f4583863178bb4e42c12506735a9a036ff25de",
     "public/css/style.css": "9214abfe7e3ec51badd759192299da48917050ef23b4e829e87c6a465790a052",
     "public/features.json": "1652674c5c0353083d1d27d5ce73a14e85631ed2f36e51cd4186f4d03ccf5711",
     "public/fragments/home.html": "011e7d02956057d0fdf6a33e7027562d7ced3ec4058e6811e1030d1a41ecadec",
