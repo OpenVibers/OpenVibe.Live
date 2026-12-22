@@ -108,41 +108,100 @@ async function status(userId) {
     return { ...st, mode, reason, active: st.active && mode !== 'silent' };
 }
 
-// ── Holds on the AI viewers' looks (12-21, review of #1612 on e5386dfa) ───────────────
-// A look's runs (live.stream.describe_frame, live.stream.summarize) are not capped by OpenVibe.AI, and their cost is
-// known only once they settle into ai_usage. Admission read only settled spend, so two slots of one streamer looking
-// at once both passed under a $0.01 cap and settled $0.012. Each run now takes a hold before it is sent and gives it
-// back once it has settled (its ai_usage row is written) or failed:
-//   - per streamer (the site's AI, a daily cap set): one run at a time; an unsettled run holds the rest of the day's
-//     cap, since what it costs is not known yet
-//   - across all streamers (the global viewers cap): an unsettled run holds the largest look run settled so far (at
-//     least LOOK_HOLD_FLOOR_USD); a run is admitted beside others only while settled + held + its own hold fits
-// A streamer's own key is billed by their provider, under no Live cap, so it holds nothing here.
-const LOOK_HOLD_FLOOR_USD = 0.01;
-const _ownerHolds = new Set();   // owner ids with an unsettled look run
-let _globalHeld = 0;
-let _lookEstimate = LOOK_HOLD_FLOOR_USD;
-let _settledGen = 0;             // bumped on every settle/release: a spend read from before it may miss that run
+// ── Holds on the AI viewers' looks ─────────────────────────────────────────────────────
+// A look's runs (live.stream.describe_frame, then the live.stream.summarize overview it may roll up) are not capped by
+// OpenVibe.AI, and their cost is known only once they settle. 12-21 (review of #1612 on 93a58326): a hold per run, with
+// the streamer's side counted as "one run at a time" and the global side only beside other holds, let a look's frame
+// and its overview each pass on settled spend and together settle past both caps; and a run that failed after it was
+// sent gave its hold back without its cost being counted anywhere. Now:
+//   - one reservation per look, taken before its frame grab: an amount (LOOK_RUNS × the run estimate) that must fit
+//     under the streamer's daily cap (settled + every look held for them + this one) and under the global viewers cap
+//     (settled + every look held + this one), checked and taken in one step with no await between them
+//   - each run of the look is sent only while what the look has left covers one run estimate, so the frame and the
+//     overview together stay inside the amount that was admitted (a frame that cost more than the estimate leaves no
+//     room for the overview)
+//   - it is reconciled once, when the look ends: a run whose cost is known has been written to ai_usage (ai-service
+//     meters a paid failure too) and its share of the hold goes back; a run that was sent and whose cost is not known
+//     (no answer, a timeout, a 5xx, a run still running) keeps its estimate held until the day's spend resets, since
+//     OpenVibe.AI may still bill it
+// The run estimate is the largest look run settled so far, at least LOOK_RUN_FLOOR_USD. A streamer's own key is billed
+// by their provider, under no Live cap, so it reserves nothing here.
+const LOOK_RUN_FLOOR_USD = 0.01;
+const LOOK_RUNS = 2;
+const _ownerHeld = new Map();    // owner id → USD held by their open looks
+let _globalHeld = 0;             // USD held by every open look on the site's AI
+let _runEstimate = LOOK_RUN_FLOOR_USD;
+let _settledGen = 0;             // bumped on every reconcile: a spend read from before it may miss that look's rows
+// Runs sent whose cost never became known: held until the day changes (ai_usage's day is UTC: ov_now()).
+let _unknown = { day: '', owner: new Map(), global: 0 };
 
-function _ticket(ownerId, globalHold) {
+function _today() { return new Date().toISOString().slice(0, 10); }
+function _unknownNow() {
+    const day = _today();
+    if (_unknown.day !== day) _unknown = { day, owner: new Map(), global: 0 };
+    return _unknown;
+}
+function _ownerHeldNow(uid) { return (_ownerHeld.get(uid) || 0) + (_unknownNow().owner.get(uid) || 0); }
+function _globalHeldNow() { return _globalHeld + _unknownNow().global; }
+const _EPS = 1e-12;
+
+function _look(ownerId, amount, onGlobal) {
     let open = true;
+    let used = 0;        // known cost of this look's runs (already in ai_usage)
+    let pending = 0;     // estimates of runs sent and not settled yet
+    let unknown = 0;     // estimates of runs sent whose cost never became known
     return {
-        /** The run settled (its ai_usage row is written) or never ran: give the hold back. `costUsd`: what it cost. */
-        release(costUsd) {
+        amount,
+        /**
+         * One run of the look is about to be built and sent → a run handle (settle it once the run is over) or null:
+         * what the look has left does not cover one run estimate.
+         */
+        begin() {
+            if (!open) return null;
+            const est = _runEstimate;
+            if (amount !== Infinity && used + pending + unknown + est > amount + _EPS) return null;
+            pending += est;
+            let done = false;
+            return {
+                /** { known, cost }: known → its cost is in ai_usage; not known → its estimate stays held for the day. */
+                settle(info) {
+                    if (done) return;
+                    done = true;
+                    pending = Math.max(0, pending - est);
+                    const c = info && info.known === true ? Number(info.cost) : NaN;
+                    if (Number.isFinite(c) && c >= 0) {
+                        used += c;
+                        if (c > _runEstimate) _runEstimate = c;
+                    } else unknown += est;
+                },
+            };
+        },
+        /** The look is over: give its hold back, keeping what was sent and never settled held for the day. Once. */
+        close() {
             if (!open) return;
             open = false;
-            if (ownerId != null) _ownerHolds.delete(ownerId);
-            _globalHeld = Math.max(0, _globalHeld - globalHold);
-            const c = Number(costUsd);
-            if (Number.isFinite(c) && c > _lookEstimate) _lookEstimate = c;
+            const late = unknown + pending;          // a run still unsettled at close is unknown too
+            if (amount !== Infinity) {
+                if (ownerId != null) {
+                    const left = (_ownerHeld.get(ownerId) || 0) - amount;
+                    if (left > _EPS) _ownerHeld.set(ownerId, left); else _ownerHeld.delete(ownerId);
+                }
+                if (onGlobal) _globalHeld = Math.max(0, _globalHeld - amount);
+                if (late > 0) {
+                    const u = _unknownNow();
+                    if (ownerId != null) u.owner.set(ownerId, (u.owner.get(ownerId) || 0) + late);
+                    if (onGlobal) u.global += late;
+                }
+            }
             _settledGen++;
         },
     };
 }
 
 /**
- * Take a hold for one run of an AI viewers' look, right before it is sent. → a ticket (release it once the run has
- * settled or failed) or null: the streamer's budget or the global viewers cap has no room for it now.
+ * Reserve one AI viewers' look (its frame run and the overview it may roll up), before its frame grab. → a look
+ * (begin() before each run, close() once when the look is over) or null: the streamer's budget or the global viewers
+ * cap has no room for it now.
  */
 async function reserveLook(userId) {
     const uid = Number(userId);
@@ -157,18 +216,18 @@ async function reserveLook(userId) {
                 if (gcap > 0) gSpent = await globalViewerSpendToday();
             }
         } catch { return null; }
-        if (gen !== _settledGen) continue;           // a run settled while we read: its row may be missing from the read
+        if (gen !== _settledGen) continue;           // a look reconciled while we read: its rows may be missing from the read
         // From here on nothing awaits: the check and the hold are one step.
-        if (!st.useShared) return _ticket(null, 0);
-        if (st.capUsd > 0 && _ownerHolds.has(uid)) return null;
-        const est = _lookEstimate;
-        if (gcap > 0 && (gSpent >= gcap || (_globalHeld > 0 && gSpent + _globalHeld + est > gcap))) return null;
-        if (st.capUsd > 0) _ownerHolds.add(uid);
-        const hold = gcap > 0 ? est : 0;
-        _globalHeld += hold;
-        return _ticket(st.capUsd > 0 ? uid : null, hold);
+        if (!st.useShared) return _look(null, Infinity, false);
+        const amount = LOOK_RUNS * _runEstimate;
+        const ownerCapped = st.capUsd > 0;
+        if (ownerCapped && (Number(st.spentToday) || 0) + _ownerHeldNow(uid) + amount > st.capUsd + _EPS) return null;
+        if (gcap > 0 && gSpent + _globalHeldNow() + amount > gcap + _EPS) return null;
+        _ownerHeld.set(uid, (_ownerHeld.get(uid) || 0) + amount);
+        _globalHeld += amount;
+        return _look(uid, amount, true);
     }
     return null;
 }
 
-module.exports = { budgetStatus, status, byoUsable, byoProvider, globalViewerSpendToday, reserveLook, LOOK_HOLD_FLOOR_USD, SOURCE };
+module.exports = { budgetStatus, status, byoUsable, byoProvider, globalViewerSpendToday, reserveLook, LOOK_RUN_FLOOR_USD, LOOK_RUNS, SOURCE };

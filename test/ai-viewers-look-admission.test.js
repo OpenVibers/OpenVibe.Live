@@ -5,7 +5,8 @@
 //   1. a legacy Off (vision_enabled 0) stays Off; only a row that never chose (NULL, migration 0075) takes the
 //      periodic default; a legacy opt-in and a saved policy keep their meaning
 //   2. the streamer's daily cap holds the look's frame AND overview runs (OpenVibe.AI's per-streamer cap covers only
-//      live.viewers.*): no run once the cap is spent, and no overview after the frame run spent it
+//      live.viewers.*): a look reserves room for both before its grab (review of #1612 on 93a58326), so no grab and no
+//      run once the cap has no room for a look, and no overview after a frame run that cost more than its estimate
 //   3. a look pending when the streamer pauses, the worker stops, Kill turns on, or the channel turns its viewers or
 //      seeing off never grabs a frame (before the grab) or sends a billable run (during the grab)
 const assert = require('assert');
@@ -94,14 +95,15 @@ async function until(cond, what) {
     };
 
     // ── 2. The streamer's daily cap holds the frame and the overview ─────
-    await db.upsertChannelAiConfig(users.cap, { enabled: 1, use_shared_key: 1, daily_budget_cents: 1 });   // $0.01 a day
+    await db.upsertChannelAiConfig(users.cap, { enabled: 1, use_shared_key: 1, daily_budget_cents: 3 });   // $0.03 a day
+    await settingsMod.updateSettings(users.cap, { hear_enabled: true });                                    // may roll up overviews
     const capStream = await liveStream(users.cap);
-    frameCost = 0.012;                                   // this one frame run spends the whole cap
+    frameCost = 0.025;                                   // above the $0.01 run estimate: the look has no room left
     await resetLooks(capStream);
     await engine._maybeVision(await worker(users.cap, capStream), true, { mode: 'normal' });
     await capturesDone();
     assert.deepStrictEqual(workflows(), ['live.stream.describe_frame'], 'the frame ran; the overview after it spent the cap did not');
-    assert.ok(Math.abs(await db.getAiCostTodayForUser(users.cap, 'ai_viewers') - 0.012) < 1e-9, 'only the frame was billed to the streamer');
+    assert.ok(Math.abs(await db.getAiCostTodayForUser(users.cap, 'ai_viewers') - 0.025) < 1e-9, 'only the frame was billed to the streamer');
     await resetLooks(capStream);
     await engine._maybeVision(await worker(users.cap, capStream), true, { mode: 'normal' });
     await capturesDone();
@@ -111,6 +113,7 @@ async function until(cond, what) {
 
     // ── 3. A pending look rechecks Pause, Stop, Kill and consent ─────────
     await db.upsertChannelAiConfig(users.pause, { enabled: 1, use_shared_key: 1, daily_budget_cents: 500 });
+    await settingsMod.updateSettings(users.pause, { hear_enabled: true });
     const S = await liveStream(users.pause);
     const periodicLook = async (w) => { await engine._maybeVision(w, false, { mode: 'normal' }); };
 

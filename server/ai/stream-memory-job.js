@@ -88,17 +88,41 @@ function _stableThumb(url) {
 }
 
 async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', meter = null } = {}) {
+    if (!meter) return await _analyzeLook(stream, { allowFfmpeg, reason, meter: null });
+    // A look the AI viewers pay for holds ONE reservation for all of its runs (the frame and the overview it may roll
+    // up), taken before its frame grab and reconciled once when it is over (12-21, review of #1612 on 93a58326:
+    // viewers/budget.js reserveLook). No room: no grab, no run.
+    let look = null;
+    try { look = typeof meter.reserve === 'function' ? await meter.reserve() : null; } catch { look = null; }
+    if (!look || typeof look.begin !== 'function') return false;
+    try { return await _analyzeLook(stream, { allowFfmpeg, reason, meter: { ...meter, look } }); }
+    finally { try { look.close(); } catch { /* */ } }
+}
+
+async function _analyzeLook(stream, { allowFfmpeg = true, reason = 'periodic', meter = null } = {}) {
     // A capture is queued (two at a time) and each step awaits, so the start's admission does not hold for the steps.
     // 12-21 (review of #1612 on e5386dfa): Stream Memory and, for a payer, its guard (ownership, slot, consent, Pause,
     // Stop, Kill, budget) are asked again right before the frame's RTMP decode or SFU consumer, before the audio
     // chunk's capture and its decode, and before each billed run (ai-analysis _payer, and ai-service before the POST).
+    // The payer's guard is always the last thing asked: it ends on Pause, Stop and Kill with no await after them.
     const memoryOn = async () => { try { return await ai.streamMemoryEnabled() === true; } catch { return false; } };
     const admit = async () => {
         if (!await memoryOn()) return false;
         if (!meter) return true;
         try { return typeof meter.guard === 'function' && await meter.guard() === true; } catch { return false; }
     };
+    // Hearing (12-21, review of #1612 on 93a58326): a look the AI viewers pay for listens only while their Hearing is on
+    // now, for this slot (meter.hears reads the current settings, then asks the look's guard). With Hearing off the
+    // look is seeing-only: no audio chunk captured or decoded, no speech read from the timeline, and no overview (its
+    // run reads the stream's speech). Asked before the speech read, before the audio capture, after it, and by
+    // transcribe.js right before the decode starts (after the stream's turn and a live slot were waited for).
+    const hears = async () => {
+        if (!await memoryOn()) return false;
+        if (!meter) return true;
+        try { return typeof meter.hears === 'function' && await meter.hears() === true; } catch { return false; }
+    };
     const gate = { beforeCapture: admit };
+    const audioGate = { beforeCapture: hears };
     let image = null;
     if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream, gate); } catch { /* */ } }
     const frameObservedAt = image ? Date.now() : null;
@@ -133,24 +157,27 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', me
         // capturing digital silence (-91dB) once continuous capture was switched on.
         // Read the timeline instead: strictly more speech, and free.
         const _timeline = await (async () => { try { return await require('./timeline-job').timelineEnabled(); } catch { return false; } })();
-        if (_timeline) {
+        if (meter && !await hears()) {
+            console.log(`[AI-Hear] stream ${stream.id}: seeing-only look (the AI viewers' Hearing is off)`);
+        } else if (_timeline) {
             try {
                 const from = Math.max(0, offset - await ai.captureIntervalSec());
-                const rows = await db.getTimeline(stream.id, { kind: 'speech', from, to: offset, limit: 200 }) || [];
+                const rows = (!meter || await hears()) ? await db.getTimeline(stream.id, { kind: 'speech', from, to: offset, limit: 200 }) || [] : [];
                 heard = rows.map(r => String(r.text || '').trim()).filter(Boolean).join(' ');
                 heardSegments = rows.length
                     ? rows.map(r => ({ start: r.start_sec, end: r.end_sec, text: r.text }))
                     : null;
             } catch { /* fall through to empty */ }
             console.log(`[AI-Hear] stream ${stream.id}: from timeline transcript=${JSON.stringify((heard || '').slice(0, 100))}`);
-        } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled() && await admit()) {
-            const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC, gate) : null;
-            if (audio && !await admit()) { try { require('fs').unlinkSync(audio); } catch { /* */ } }
+        } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled() && await hears()) {
+            const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC, audioGate) : null;
+            if (audio && !await hears()) { try { require('fs').unlinkSync(audio); } catch { /* */ } }
             else if (audio) {
                 const transcribe = require('./transcribe');
                 // Live audio: the live lane and this stream's turn (12-21: it took the batch slot and waited behind VOD
-                // backfill, and could decode beside this stream's Studio captions).
-                const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), live: true, streamKey: stream.id, language: await transcribe.speechLanguage(stream.user_id) });
+                // backfill, and could decode beside this stream's Studio captions). Its gate is asked once the turn
+                // and a slot are held, right before the decode (a Pause while it waited decodes nothing).
+                const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), live: true, streamKey: stream.id, language: await transcribe.speechLanguage(stream.user_id), gate: hears });
                 heard = tx.text || '';
                 heardSegments = (tx.segments && tx.segments.length) ? tx.segments : null;
                 try { require('fs').unlinkSync(audio); } catch { /* */ }
@@ -200,8 +227,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', me
             const last = _lastSummary.get(stream.id) || { count: 0, at: 0 };
             const grew = (memories.length - last.count) >= SUMMARY_MIN_NEW;
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
-            if (memories.length > 1 && (!last.at || grew || stale)) {
-                const summary = await ai.summarizeStreamMemories(memories, stream.id, meter, { guard: memoryOn });
+            if (memories.length > 1 && (!last.at || grew || stale) && (!meter || await hears())) {
+                // A look's overview run sends the stream's speech: Hearing is asked again before it is built and sent.
+                const summary = await ai.summarizeStreamMemories(memories, stream.id, meter, { guard: meter ? hears : memoryOn });
                 if (summary && summary.overview) {
                     await db.updateStreamAiOverview(stream.id, summary.overview);
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);

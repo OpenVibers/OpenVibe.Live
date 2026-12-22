@@ -201,11 +201,21 @@ function _endTurn(key) {
     if (next) next();
     else _streamTurns.delete(key);
 }
+// A caller whose work can be revoked while it waits (an AI viewers' look: Pause, Stop, Kill, consent, Hearing) passes
+// opts.gate, an async () => boolean. It is asked right before a decode starts, after the stream's turn and a live slot
+// were waited for (12-21, review of #1612 on 93a58326: a Pause landing during that wait still decoded the audio): before
+// a local process is spawned and before a segment is sent to the shared node. Closed: nothing decodes, and the answer
+// says revoked (no Whisper retry after it).
+function _gated(opts) { return typeof (opts && opts.gate) === 'function'; }
+async function _mayDecode(opts) {
+    try { return await opts.gate() === true; } catch { return false; }
+}
+function _revoked() { return { text: '', segments: [], ok: false, error: 'revoked', revoked: true }; }
 /** Run a LOCAL decode: on the live lane it holds one of the live slots for exactly as long as the process runs. */
 async function _local(opts, fn) {
-    if (!(opts && opts.live)) return await fn();        // batch callers already hold the batch slot
+    if (!(opts && opts.live)) return !_gated(opts) || await _mayDecode(opts) ? await fn() : _revoked();   // batch callers hold the batch slot
     await _acquire('live');
-    try { return await fn(); } finally { _release('live'); }
+    try { return !_gated(opts) || await _mayDecode(opts) ? await fn() : _revoked(); } finally { _release('live'); }
 }
 function laneStatus() {
     const out = Object.fromEntries(Object.entries(_lanes).map(([k, L]) => [k, { running: L.running, queued: L.waiters.length }]));
@@ -347,6 +357,7 @@ function _splitWav(wavPath, dir) {
 }
 async function _parakeetInner(wavPath, opts = {}) {
     if (!wavPath || wavSeconds(wavPath) <= CHUNK_MAX_SEC) return await _parakeetOnce(wavPath, opts);
+    if (_gated(opts) && !await _mayDecode(opts)) return _revoked();   // the split is an ffmpeg pass over the audio too
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openvibe-pk-'));
     try {
         const pieces = await _splitWav(wavPath, dir);
@@ -374,6 +385,7 @@ async function _parakeetOnce(wavPath, opts = {}) {
     if (live && parakeetAvailable() && wavPath) {
         const remote = require('./asr-run').asrRun();
         if (remote.configured()) {
+            if (_gated(opts) && !await _mayDecode(opts)) return _revoked();
             const r = await remote.decode(wavPath, { timeoutMs: Math.min(opts.timeoutMs || 15000, 15000) });
             if (r.ok) {
                 const segments = _cleanSegments(parseParakeet(r.stderr, offsetSec));
@@ -525,7 +537,7 @@ async function _decode(wavPath, opts = {}) {
     if (engineFor(opts && opts.language) === 'parakeet') {
         const r = await _parakeetInner(wavPath, opts);
         // A Parakeet failure (a crash, a bad model file) must not leave a hole: whisper takes the same audio.
-        if (r.ok || !whisperAvailable()) return r;
+        if (r.ok || r.revoked || !whisperAvailable()) return r;
         console.warn(`[Transcribe] parakeet failed (${r.error}); whisper takes this audio`);
     }
     return await _local(opts, () => _transcribeWavInner(wavPath, opts));

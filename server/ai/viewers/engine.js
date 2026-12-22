@@ -902,6 +902,8 @@ class AiViewersEngineV3 {
     // the SFU consumer of the frame, before the audio chunk and its decode), and each billed run holds its spend until
     // it settles (budget.reserveLook), so two slots of one streamer, or many streamers, looking at once stay under the
     // streamer's cap and the global viewers cap.
+    // 12-21 (review of #1612 on 93a58326): one reservation per look covers its frame and overview and is reconciled
+    // once; the look hears only while Hearing is on (_lookHears), else it is seeing-only.
     async _maybeVision(w, addressed, { mode = 'normal' } = {}) {
         const s = w.settings;
         const policy = s.vision_policy;
@@ -919,7 +921,8 @@ class AiViewersEngineV3 {
         if (provider && !provider.credentialSubject) return;            // no usable payer: never the site's AI by accident
         const allowFfmpeg = policy !== 'thumbnail';
         const credentialSubject = provider ? provider.credentialSubject : null;
-        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard: this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject }),
+        const guard = this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject });
+        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard, hears: this._lookHears(w, guard),
             reserve: () => budget.reserveLook(w.userId) };
         if (periodicDue) w.lastPeriodicVisionAt = now;
         const p = Promise.resolve().then(() => context.wantFreshFrame(w.stream, { maxAgeSec: bar, allowFfmpeg, meter })).catch(() => false);
@@ -966,6 +969,22 @@ class AiViewersEngineV3 {
                 if (!st || !st.active || st.mode === 'silent') return false;
                 if (!addressed && st.mode !== 'normal' && st.mode !== 'economy') return false;
                 return await fence();
+            } catch { return false; }
+        };
+    }
+
+    /**
+     * Whether a look may hear: the channel's Hearing is on in its current settings, and the look's own guard still
+     * admits it (ownership, this slot, consent, Pause, Stop, Kill, payer, budget; asked last, so nothing awaits after its
+     * fence). Off, the look is seeing-only (12-21, review of #1612 on 93a58326: a saved Hearing Off still let a look
+     * capture and decode fresh audio and read the stream's speech for its memory and overview).
+     */
+    _lookHears(w, guard) {
+        return async () => {
+            try {
+                const s = await settingsMod.getSettings(w.userId);
+                if (!s || s.hear_enabled !== true) return false;
+                return await guard() === true;
             } catch { return false; }
         };
     }

@@ -139,7 +139,7 @@ async function until(cond, what) {
     await until(() => logs.some((e) => e.event === 'vision'), 'the periodic look logged');
     assert.deepStrictEqual(logs.filter((e) => e.event === 'vision').map((e) => e.reason), ['periodic frame analyzed']);
     const look = runs.find((r) => r.workflow === 'live.stream.describe_frame');
-    assert.deepStrictEqual(look.opts.meter, { kind: 'stream_memory', role: 'vision', ownerUserId: U, source: 'ai_viewers', provider: 'openvibe-ai' }, 'the look is metered to the streamer as AI viewers');
+    assert.deepStrictEqual(look.opts.meter, { kind: 'stream_memory', role: 'vision', ownerUserId: U, source: 'ai_viewers', provider: 'openvibe-ai', paidFailures: true }, 'the look is metered to the streamer as AI viewers (a paid failure too)');
     assert.ok(!look.opts.credentialSubject, 'on the site\'s AI');
     assert.ok(Math.abs(await db.getAiCostTodayForUser(U, 'ai_viewers') - 0.0042) < 1e-9, 'the streamer\'s AI-viewer spend today counts the look (their daily cap applies)');
     assert.ok(w.lastPeriodicVisionAt > 0);

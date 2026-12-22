@@ -64,14 +64,17 @@ async function analyzeTextPaste(content, title) {
 
 /**
  * Who pays for a stream-memory run: the site's stream-memory budget (no payer), or a payer such as the AI viewers
- * ({ ownerUserId, source, credentialSubject, guard, reserve }): on the site's AI it is metered to that owner and source
+ * ({ ownerUserId, source, credentialSubject, guard, look }): on the site's AI it is metered to that owner and source
  * (so their daily cap counts it); with a credentialSubject it runs on that person's own key in OpenVibe.AI (metered 'byo').
  * A payer's guard is its admission (12-21: OpenVibe.AI's per-streamer cap covers only live.viewers.* workflows, so a
  * look's live.stream.* runs are held to the streamer's cap here): it is asked before the run is built and again by
- * ai-service right before the run is sent, and a payer without one is refused. Its reserve takes a hold on the spend
- * (viewers/budget.js reserveLook) that is kept until the run has settled into ai_usage, so runs in flight at the same
- * time count against the caps too; a payer without one is refused. `gate`: a further admission for any payer (the
- * stream-memory job's own switch), asked at the same points.
+ * ai-service right before the run is sent, and a payer without one is refused. Its look is the one reservation the
+ * whole look holds (viewers/budget.js reserveLook, taken by stream-memory-job before the frame grab): each run is sent
+ * only while the look has room left for it, and tells the look what it is known to have cost once it is over (a paid
+ * failure is metered too); a payer without one is refused. `gate`: a further admission for any payer (the stream-memory
+ * job's own switch), asked at the same points and BEFORE the payer's guard (12-21, review of #1612 on 93a58326: asked
+ * after it, a Pause landing while the switch was read still let the run go out), so the last thing asked before a run
+ * is sent is the payer's own fence, which ends on Pause, Stop and Kill read with no await after them.
  */
 function _payer(payer, gate = null) {
     const extra = typeof gate === 'function' ? gate : null;
@@ -84,19 +87,19 @@ function _payer(payer, gate = null) {
     }
     const own = payer.credentialSubject ? String(payer.credentialSubject) : null;
     const base = typeof payer.guard === 'function' ? payer.guard : async () => false;
-    const guard = extra ? async () => await base() && await extra() : base;
-    const reserve = typeof payer.reserve === 'function' ? payer.reserve : async () => null;
-    const meter = (kind, role) => ({ kind, role, ownerUserId: payer.ownerUserId || null, source: payer.source || null, provider: own ? 'byo' : 'openvibe-ai' });
+    const guard = extra ? async () => await extra() && await base() : base;
+    const look = payer.look && typeof payer.look.begin === 'function' ? payer.look : null;
+    const meter = (kind, role) => ({ kind, role, ownerUserId: payer.ownerUserId || null, source: payer.source || null, provider: own ? 'byo' : 'openvibe-ai', paidFailures: true });
     return {
-        ready: async () => (own ? aiService.enabled() : await sharedKeyReady()) && await guard(),
-        // The hold is taken right before the run and given back once structured() has metered it, or the run failed.
+        ready: async () => !!look && (own ? aiService.enabled() : await sharedKeyReady()) && await guard(),
+        // The look's room for one more run is taken right before it, and reconciled with what it cost once it is over.
         spend: async (fn) => {
-            let ticket = null;
-            try { ticket = await reserve(); } catch { ticket = null; }
-            if (!ticket || typeof ticket.release !== 'function') return null;
-            let cost;
-            try { return await fn((r) => { cost = r && r.usage ? Number(r.usage.cost_usd) : undefined; }); }
-            finally { ticket.release(cost); }
+            let slot = null;
+            try { slot = look ? look.begin() : null; } catch { slot = null; }
+            if (!slot || typeof slot.settle !== 'function') return null;
+            let info = null;
+            try { return await fn((r, settled) => { info = settled || null; }); }
+            finally { slot.settle(info || { known: false }); }
         },
         opts: (kind, role) => ({ meter: meter(kind, role), credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId), guard }),
     };

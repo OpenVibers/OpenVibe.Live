@@ -56,13 +56,16 @@ let _lastProblem = null;
 function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
-async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null) {
+// `track` (a run's POST only): { sent, status } — whether the request left Live, and the HTTP status it got back, so a
+// payer can tell a run that cannot have been billed (never sent, or refused with a 4xx) from one whose cost is unknown.
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, track = null) {
     let headers;
     try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return null; }
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
     // billable run POST (nor its 401 retry).
     if (guard && !await guard()) return null;
     let res;
+    if (track) { track.sent = true; track.status = null; }
     try {
         res = await fetch(`${baseUrl()}${path}`, {
             method,
@@ -71,11 +74,12 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
             signal: AbortSignal.timeout(timeoutMs),
         });
     } catch (e) { warn(`${method} ${path} failed: ${e.message}`); return null; }
+    if (track) track.status = res.status;
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
         if (guard && !await guard()) return null;
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true, guard);
+        return await _fetchJson(method, path, body, timeoutMs, true, guard, track);
     }
     if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); return null; }
     if (!res.ok && res.status !== 202) {
@@ -92,7 +96,7 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
  * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, track = null } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -101,7 +105,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
-    }, wait + 15000, false, guard);
+    }, wait + 15000, false, guard, track);
     let r = created && created.run;
     if (!r) return null;
     // Still queued/running after the wait: poll (the service caps a wait at 60 s; pollMs keeps polling longer,
@@ -155,20 +159,47 @@ function usable(r) {
 // llm.js installs the recorder so this module stays free of the database.
 let _recorder = null;
 function setRecorder(fn) { _recorder = typeof fn === 'function' ? fn : null; }
-/** Records the run (best-effort: never throws, never rejects); await it so the row is there before the caller goes on. */
+/**
+ * Records the run (best-effort: never throws, never rejects); await it so the row is there before the caller goes on.
+ * → true when a row was written. A succeeded, real run is recorded; with m.paidFailures (a payer under a Live cap: the
+ * AI viewers' looks) a finished run that failed, was cancelled or answered from the stub is recorded too when it
+ * still cost money (12-21: its known cost was dropped, so the caps never counted it).
+ */
 async function meter(r, m) {
-    if (!_recorder || !m || !r || r.status !== 'succeeded' || r.synthetic) return;
-    try { await _recorder(r, m); } catch { /* metering is best-effort */ }
+    if (!_recorder || !m || !r) return false;
+    const real = r.status === 'succeeded' && !r.synthetic;
+    if (!real && !(m.paidFailures === true && TERMINAL.has(r.status) && _costOf(r) > 0)) return false;
+    try { await _recorder(r, m); return true; } catch { return false; /* metering is best-effort */ }
+}
+function _costOf(r) { const c = Number(r && r.usage && r.usage.cost_usd); return Number.isFinite(c) && c > 0 ? c : 0; }
+
+/**
+ * What a run is known to have cost, once structured() is done with it: { known: true, cost } when the run finished
+ * (its cost is its usage, and any cost above zero is in ai_usage) or could not have been billed (never sent, or refused
+ * with a 4xx before it ran); { known: false } when it was sent and Live never learned its end (no answer, a timeout, a
+ * 5xx, still running when the wait ran out), or a cost could not be recorded.
+ */
+function _settleOf(r, track, recorded) {
+    if (r && TERMINAL.has(r.status)) {
+        const cost = _costOf(r);
+        return cost > 0 && !recorded ? { known: false } : { known: true, cost };
+    }
+    if (!track.sent) return { known: true, cost: 0 };
+    const st = Number(track.status);
+    if (!r && st >= 400 && st < 500) return { known: true, cost: 0 };
+    return { known: false };
 }
 
 /**
- * opts: run() options plus meter: { kind, role, ownerUserId, source } for Live's ai_usage row, and onSettled(run), told
- * the run once its row is written (a payer's hold on the spend is given back then: viewers/budget.js reserveLook).
+ * opts: run() options plus meter: { kind, role, ownerUserId, source, paidFailures } for Live's ai_usage row, and
+ * onSettled(run, { known, cost }), told once the row is written what the run is known to have cost (a payer reconciles
+ * its hold with it: viewers/budget.js reserveLook).
  */
 async function structured(workflow, input, opts = {}) {
-    const r = await run(workflow, input, { ...opts, attribution: opts.attribution || ownerRef(opts.meter && opts.meter.ownerUserId) });
-    await meter(r, opts.meter);
-    if (typeof opts.onSettled === 'function') { try { opts.onSettled(r); } catch { /* the caller's bookkeeping */ } }
+    const track = { sent: false, status: null };
+    const r = await run(workflow, input, { ...opts, track, attribution: opts.attribution || ownerRef(opts.meter && opts.meter.ownerUserId) });
+    const recorded = await meter(r, opts.meter);
+    if (typeof opts.onSettled === 'function') { try { opts.onSettled(r, _settleOf(r, track, recorded)); } catch { /* the caller's bookkeeping */ } }
     // The hard floor refused the input: the same input is refused again, so the caller may remember it (onRefused).
     const rule = refusalRule(r);
     if (rule && typeof opts.onRefused === 'function') {

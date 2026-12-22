@@ -12,6 +12,8 @@
 //     stream; when the node fails, the segment decodes here at normal priority
 //   - with the timeline off, the stream-memory job's own audio chunk is live audio too (12-21): it decodes on the live
 //     lane while a backfill runs, and takes its stream's turn, so never beside that stream's Studio captions
+//   - a look the AI viewers pay for asks its gate once that turn is held, right before the decode (review of #1612 on
+//     93a58326): a Pause landing while its chunk waited decodes nothing, here or on the shared node
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -293,6 +295,30 @@ const { createCaptionSessions } = require('../server/ai/caption-sessions');
     const captions8Done = (async () => { while ((() => { const st = captions8.stats('81'); return st && (st.running || st.queued); })()) await turn(); })();
     await runUntil(Promise.all([backfill8, memory8, captions8Done]));
     assert.strictEqual(maxPer.get('81'), 1, 'stream 81 never held two decodes at once');
+    world.timeline = true;
+
+    // 9. A look the AI viewers pay for: its audio chunk waits for its stream's turn (behind that stream's captions), and
+    //    a Pause lands meanwhile. Its gate is asked once the turn is held: nothing decodes, locally or on the node.
+    for (const onNode of [false, true]) {
+        resetStats();
+        node.on = onNode;
+        world.timeline = false;
+        const captions9 = createCaptionSessions({ dir: path.join(dir, `cap9-${onNode ? 'node' : 'local'}`), log: { warn() {} } });
+        assert.ok(captions9.feed('91', { seq: 1, t0_ms: 0, pcm16: TONE.subarray(44) }, () => {}), 'stream 91 caption window accepted');
+        for (let k = 0; k < 25; k++) await turn();
+        assert.ok([...open].some((r) => r.kind === 'caption' && r.stream === '91'), 'stream 91\'s captions are decoding');
+        let admitted = true;
+        const gate = async () => admitted;
+        const meter = { ownerUserId: 9, source: 'ai_viewers', guard: gate, hears: gate, reserve: async () => ({ begin: () => ({ settle() {} }), close() {} }) };
+        const look9 = memoryJob.captureMemoryNow({ id: 91, user_id: 9, is_live: 1, started_at: started }, { reason: 'ai-viewers', meter });
+        for (let k = 0; k < 25; k++) await turn();
+        assert.ok(![...open].some((r) => r.kind === 'memory'), 'the look\'s chunk waits for its stream\'s caption decode');
+        admitted = false;                                     // Pause, while the chunk waits for its turn
+        const captions9Done = (async () => { while ((() => { const st = captions9.stats('91'); return st && (st.running || st.queued); })()) await turn(); })();
+        await runUntil(Promise.all([look9, captions9Done]));
+        assert.deepStrictEqual(log.filter((r) => r.kind === 'memory').map((r) => r.on), [], `paused while it waited: no decode ${onNode ? 'on the node' : 'here'}`);
+    }
+    node.on = false;
     world.timeline = true;
 
     const lanes = transcribe.laneStatus();
