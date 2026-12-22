@@ -142,6 +142,10 @@ function openvibeBucksDonateModal() {
 //    directly (no Vibes needed) or go buy Vibes first.
 //  - Balance 0 + no direct route: straight to Buy Vibes (any channel, all rails).
 async function _initDonateModal() {
+    // The replies below belong to this Donate dialog: one that comes back after it closed, was replaced (Sign Up) or was
+    // opened again opens nothing and paints nothing (12-21 review of #1674: a late zero balance opened the Wallet over the
+    // page, or wrote over a reopened Donate's newer balance)
+    const shown = typeof ovDialogToken === 'function' ? ovDialogToken() : null;
     window.ovVibes.ready().then(_paintDonateScale);
     const streamerId = _donateStreamerId();
     const [bal, directAvailable] = await Promise.all([
@@ -150,6 +154,7 @@ async function _initDonateModal() {
             ? api(`/powerchat/donate-link?streamer_id=${streamerId}`).then(d => !!(d && d.mode === 'direct')).catch(() => false)
             : Promise.resolve(false),
     ]);
+    if (typeof ovDialogIsCurrent === 'function' && !ovDialogIsCurrent(shown)) return;
     const box = document.getElementById('donate-powerchat-direct');
     if (box && directAvailable) box.style.display = '';
     if (typeof _appendSupport === 'function') _appendSupport(document.getElementById('donate-elsewhere'), _channelUsername());   // channel-support.js
@@ -203,7 +208,15 @@ try {
  */
 function _openWalletFromDonate(from, opts) {
     const open = () => window.OpenVibeNavbar.openWallet(opts);
-    return typeof window.ovOverDialog === 'function' ? window.ovOverDialog(open, from) : open();
+    return typeof window.ovOverDialog === 'function' ? window.ovOverDialog(open, from, _isWalletSurface) : open();
+}
+/**
+ * The shared Wallet's own surfaces: its window (ov-window.js, data-ov-window="ov-wallet") and the scrim it adds right
+ * before it. Nothing else that turns up while the Wallet loads is lifted over the dialog (12-21 review of #1674).
+ */
+function _isWalletSurface(n) {
+    const isWallet = (e) => !!(e && e.nodeType === 1 && e.matches('.ovw[data-ov-window="ov-wallet"]'));
+    return isWallet(n) || (n.classList.contains('ovw-scrim') && isWallet(n.nextElementSibling));
 }
 
 // Resolve the streamer being viewed (live stream data, else the channel page owner).
