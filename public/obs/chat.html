@@ -388,20 +388,61 @@ body.no-shadow .msg { text-shadow: none; }
         if (typeof u === 'string' && OV_NAME_USER.test(u)) return ` data-ov-user="${esc(u)}"`;
         return '';
     }
-    function decorateName(scope) {
-        if (!window.OpenVibeItems || typeof window.OpenVibeItems.decorate !== 'function') return;
-        try { window.OpenVibeItems.decorate(scope); } catch { /* names stay plain */ }
-    }
-    function decorRender(decor) {
-        const d = decor && typeof decor === 'object' ? decor : {};
-        const slots = {}, defs = new Map(), hat = d.hatFX;
-        if (d.nameFX && /^name-fx-[a-z]{2,24}$/.test(String(d.nameFX.cssClass || ''))) slots['live.name_effect'] = { token: d.nameFX.cssClass };
-        if (d.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(d.badgeFX.mediaId || ''))) slots['network.badge'] = { media_id: d.badgeFX.mediaId };
-        if (hat && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hat.mediaId || ''))) {
-            defs.set('decor:hat', { art: { media_id: hat.mediaId }, attributes: { animated: ['float', 'pulse', 'warp'].includes(hat.animated) ? hat.animated : null } });
-            slots['live.hat'] = { definition_id: 'decor:hat' };
+    // Latest confirmed display decor by user id: seeded by message/history cosmetics and replaced by
+    // decor-updated announcements; kept across reconnect, and re-applied after delayed shared-item reads.
+    const confirmedDecor = new Map();
+    function displayDecor(value) {
+        const d = value && typeof value === 'object' ? value : {};
+        const out = {};
+        if (d.nameFX && /^name-fx-[a-z]{2,24}$/.test(String(d.nameFX.cssClass || ''))) out.nameFX = { cssClass: String(d.nameFX.cssClass) };
+        if (d.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(d.badgeFX.mediaId || ''))) out.badgeFX = { mediaId: String(d.badgeFX.mediaId) };
+        if (d.hatFX && typeof d.hatFX === 'object' && ((typeof d.hatFX.hatChar === 'string' && d.hatFX.hatChar) || /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(d.hatFX.mediaId || '')))) {
+            const hat = {};
+            if (typeof d.hatFX.hatChar === 'string' && d.hatFX.hatChar) hat.hatChar = d.hatFX.hatChar.slice(0, 8);
+            if (/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(d.hatFX.mediaId || ''))) hat.mediaId = String(d.hatFX.mediaId);
+            if (['float', 'pulse', 'warp'].includes(d.hatFX.animated)) hat.animated = d.hatFX.animated;
+            out.hatFX = hat;
         }
         if (d.particleFX && /^px-[a-z]{2,24}$/.test(String(d.particleFX.cssClass || '')) && typeof d.particleFX.chars === 'string' && d.particleFX.chars) {
+            out.particleFX = { cssClass: String(d.particleFX.cssClass), chars: d.particleFX.chars.slice(0, 16) };
+        }
+        return out;
+    }
+    function applyConfirmedDecor(scope) {
+        const root = scope || document;
+        if (!root || !window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function') return 0;
+        const els = [];
+        if (root.nodeType === 1 && root.matches && root.matches('.username[data-user-id]')) els.push(root);
+        if (root.querySelectorAll) els.push(...root.querySelectorAll('.username[data-user-id]'));
+        let applied = 0;
+        for (const el of els) {
+            const id = Number(el.dataset.userId);
+            if (id && confirmedDecor.has(id) && applyNameDecor(el, confirmedDecor.get(id))) applied++;
+        }
+        return applied;
+    }
+    function decorateName(scope) {
+        if (!window.OpenVibeItems || typeof window.OpenVibeItems.decorate !== 'function') return;
+        let pending;
+        try { pending = window.OpenVibeItems.decorate(scope); } catch { return; }
+        // A shared items read may have started before a newer decor-updated (cold/warm cache): re-apply
+        // the latest confirmed state once it settles so a stale answer never sticks.
+        Promise.resolve(pending).catch(() => {}).then(() => applyConfirmedDecor(scope));
+    }
+    function decorRender(decor) {
+        const d = displayDecor(decor);
+        const slots = {}, defs = new Map();
+        if (d.nameFX) slots['live.name_effect'] = { token: d.nameFX.cssClass };
+        if (d.badgeFX) slots['network.badge'] = { media_id: d.badgeFX.mediaId };
+        if (d.hatFX) {
+            const hat = d.hatFX;
+            defs.set('decor:hat', {
+                art: Object.assign(hat.mediaId ? { media_id: hat.mediaId } : {}, hat.hatChar ? { emoji: hat.hatChar } : {}),
+                attributes: { animated: hat.animated || null },
+            });
+            slots['live.hat'] = { definition_id: 'decor:hat' };
+        }
+        if (d.particleFX) {
             defs.set('decor:particle', { attributes: { chars: d.particleFX.chars.slice(0, 16) } });
             slots['live.particle'] = { token: d.particleFX.cssClass, definition_id: 'decor:particle' };
         }
@@ -410,16 +451,22 @@ body.no-shadow .msg { text-shadow: none; }
     function applyNameDecor(el, decor) {
         if (!el || !window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function') return false;
         const rendered = decorRender(decor);
-        try { window.OpenVibeItems.apply(el, rendered.slots, rendered.defs); return true; } catch { return false; }
+        try {
+            window.OpenVibeItems.apply(el, rendered.slots, rendered.defs);
+            if (el.dataset) el.dataset.ovItems = '1';
+            return true;
+        } catch { return false; }
     }
     function applyDecorUpdate(msg) {
         if (!msg || msg.user_id == null) return;
         const id = Number(msg.user_id);
         if (!id) return;
-        const decor = msg.decor && typeof msg.decor === 'object' ? msg.decor : {};
-        document.querySelectorAll('.username[data-user-id]').forEach((el) => {
-            if (Number(el.dataset.userId) === id) applyNameDecor(el, decor);
-        });
+        confirmedDecor.set(id, displayDecor(msg.decor));
+        applyConfirmedDecor(document);
+    }
+    function decorateOnReady() {
+        applyConfirmedDecor(container);
+        decorateName(container);
     }
 
     // ── Role badge (icon chips, matches main chat) ────────────
@@ -530,6 +577,11 @@ body.no-shadow .msg { text-shadow: none; }
         // unmarked names keep only the safe shared class/image fallback, never the old emoji hat.
         const nameAttrs = chatNameAttrs(msg);
         const nameMarked = !!nameAttrs;
+        const uid = Number(msg.user_id || 0);
+        if (uid && nameAttrs && !confirmedDecor.has(uid)) {
+            const seed = displayDecor(msg);
+            if (Object.keys(seed).length) confirmedDecor.set(uid, seed);
+        }
         const nameFXClass = !nameMarked && msg.nameFX?.cssClass && /^name-fx-[a-z]{2,24}$/.test(String(msg.nameFX.cssClass))
             ? ` ov-fx ${esc(msg.nameFX.cssClass)}` : '';
         const badgeFallback = !nameMarked && msg.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(msg.badgeFX.mediaId || ''))
@@ -573,7 +625,7 @@ body.no-shadow .msg { text-shadow: none; }
         }
 
         appendMessage(el);
-        decorateName(el);
+        if (!applyConfirmedDecor(el)) decorateName(el);
     }
 
     function appendMessage(el) {
@@ -751,11 +803,11 @@ body.no-shadow .msg { text-shadow: none; }
             let i = 0;
             const one = () => { const [username, message] = DEMO[i++ % DEMO.length]; addMessage({ type: 'chat', username, message, stream_channel: lookupUsername }); };
             for (let k = 0; k < 4; k++) one();
-            document.addEventListener('DOMContentLoaded', () => decorateName(container));
+            document.addEventListener('DOMContentLoaded', decorateOnReady);
             setInterval(one, 2600);
             return;
         }
-        document.addEventListener('DOMContentLoaded', () => decorateName(container));
+        document.addEventListener('DOMContentLoaded', decorateOnReady);
         const ok = await resolveStream();
         if (ok) {
             await loadEmotes();

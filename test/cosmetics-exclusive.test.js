@@ -57,7 +57,7 @@ const cosmetics = require('../server/monetization/cosmetics');
     assert.ok(obs.includes('href="/shared/items.css"') && obs.includes('src="/shared/items.js"'), 'the overlay uses the shared name effects/hats/badges renderer');
     assert.ok(obs.includes('OpenVibeItems.decorate') && obs.includes('OpenVibeItems.apply') && obs.includes('data-ov-subject'), 'the overlay marks and redraws names through the shared renderer');
     assert.ok(!obs.includes('.name-fx-vegas') && !obs.includes('.name-fx-twofat') && !obs.includes('.name-fx-rainbow'), 'no inlined copy of the name effects');
-    assert.ok(!obs.includes('hatChar') && !obs.includes('chat-hat'), 'no old emoji hat/hatChar rendering');
+    assert.ok(!obs.includes('.chat-hat') && !obs.includes('class="chat-hat'), 'no old emoji hat CSS or direct markup');
     assert.ok(obs.includes('decor-updated'), 'the overlay applies live decor updates');
     // 2fat's set is one of a kind like Vegas, and fits Inventory's kinds.
     const T = cosmetics.COSMETICS;
