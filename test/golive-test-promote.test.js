@@ -15,7 +15,12 @@
  *     again, and the stream that starts uses them up;
  *   - another stream live from this browser keeps its own switches, and a replaced camera or microphone is handed on
  *     as the switch says (broadcast.js _bcHoldSwitches); with manual gain, Mute is on the track that goes out and the
- *     microphone behind it stays on, so Unmute is heard.
+ *     microphone behind it stays on, so Unmute is heard;
+ *   - the press keeps its slot and its choice through the waits (a save, the camera): read once (bcStudio.pick), the
+ *     stream made in that slot; a slot chosen during the save stops the press. A failure after the stream's row was
+ *     made (rolled back) keeps the choice for Try again; only a full start retires it (bcStudio.retire);
+ *   - a recovered camera and microphone (with or without manual gain), a switched camera and every recording or
+ *     sending start follow the stream's own switches, on the stream they belong to.
  *
  *   node test/golive-test-promote.test.js
  */
@@ -33,7 +38,10 @@ const bcSrc = read('public/js/broadcast.js');
 function extract(src, name) {
     const m = new RegExp(`(?:async )?function ${name}\\(`).exec(src);
     assert.ok(m, `${name}() must exist`);
-    let i = src.indexOf('{', m.index);
+    // Past the parameters first (a default `opts = {}` is not the body).
+    let i = m.index + m[0].length;
+    for (let p = 1; p > 0; i++) { if (src[i] === '(') p++; else if (src[i] === ')') p--; }
+    i = src.indexOf('{', i);
     let depth = 0;
     for (; i < src.length; i++) {
         if (src[i] === '{') depth++;
@@ -91,8 +99,10 @@ const enabled = (stream) => stream.getTracks().map((t) => t.enabled);
     const s = loadStudio(() => active);
     assert.strictEqual(typeof s.api.carry, 'function', 'bcStudio.carry');
     assert.strictEqual(typeof s.api.keep, 'function', 'bcStudio.keep');
+    assert.strictEqual(typeof s.api.pick, 'function', 'bcStudio.pick');
+    assert.strictEqual(typeof s.api.retire, 'function', 'bcStudio.retire');
     s.api.carry({ micOff: true, camOff: false, slot: 5 });
-    assert.strictEqual(s.api.keep(ss, '5'), true, 'going live in the test\'s slot takes its choices');
+    assert.strictEqual(s.api.keep(ss, s.api.pick('5')), true, 'going live in the test\'s slot takes its choices');
     assert.deepStrictEqual(enabled(ss.localStream), [false, true], 'the mic is off before the stream exists; the camera stays on');
     assert.deepStrictEqual([ss._micOff, ss._camOff], [true, false], 'they are that stream\'s own switches');
     active = ss;
@@ -108,15 +118,15 @@ const enabled = (stream) => stream.getTracks().map((t) => t.enabled);
 //     uses them up, so a later ordinary Go Live keeps both on.
 {
     const s = loadStudio(() => null);
-    s.api.carry({ micOff: true, camOff: true, slot: 5 });
+    const held = s.api.carry({ micOff: true, camOff: true, slot: 5 });
     const refused = stateOf(streamOf(track('audio'), track('video')));
-    assert.strictEqual(s.api.keep(refused, 5), true);
+    assert.strictEqual(s.api.keep(refused, s.api.pick(5)), true);
     const retry = stateOf(streamOf(track('audio'), track('video')));
-    assert.strictEqual(s.api.keep(retry, 5), true, 'Try again after a refusal still takes the test\'s choices');
+    assert.strictEqual(s.api.keep(retry, s.api.pick(5)), true, 'Try again after a refusal still takes the test\'s choices');
     assert.deepStrictEqual(enabled(retry.localStream), [false, false], 'and goes out with both off');
-    s.api.carry(null);   // createNewStream, once the stream exists
+    s.api.retire(held);   // createNewStream, once the stream has fully started
     const later = stateOf(streamOf(track('audio'), track('video')));
-    assert.strictEqual(s.api.keep(later, 5), false, 'used up: an ordinary Go Live later');
+    assert.strictEqual(s.api.keep(later, s.api.pick(5)), false, 'used up: an ordinary Go Live later');
     assert.deepStrictEqual(enabled(later.localStream), [true, true], 'keeps both on');
     assert.ok(!later._micOff && !later._camOff);
 }
@@ -134,12 +144,14 @@ const enabled = (stream) => stream.getTracks().map((t) => t.enabled);
     assert.strictEqual(s.api._state.micOff, false, 'and its studio still shows Mic on');
 
     const elsewhere = stateOf(streamOf(track('audio'), track('video')));
-    assert.strictEqual(s.api.keep(elsewhere, 6), false, 'a go-live in another slot does not take them');
+    assert.strictEqual(s.api.pick(6), null, 'a go-live in another slot finds none');
+    assert.strictEqual(s.api.keep(elsewhere, s.api.pick(6)), false, 'and does not take them');
     assert.deepStrictEqual(enabled(elsewhere.localStream), [true, true]);
 
     const b = stateOf(streamOf(track('audio'), track('video')));
-    assert.strictEqual(s.api.keep(b, 5), true);
-    s.api.carry(null);
+    const forB = s.api.pick(5);
+    assert.strictEqual(s.api.keep(b, forB), true);
+    s.api.retire(forB);
     active = b;
     s.tick();
     assert.deepStrictEqual(enabled(b.localStream), [false, false], 'the new stream goes out as the test left it');
@@ -277,12 +289,10 @@ function loadTest({ alreadyLive = false, starts = true } = {}) {
     // it is made in, and uses them up once the stream exists.
     const create = extract(bcSrc, 'createNewStream');
     const verdictAt = create.indexOf('_bcVerdictAccepted(verdict, accept)');
-    const keepAt = create.indexOf("bcStudio.keep(pending, document.getElementById('bc-managed-stream')?.value || null)");
+    const keepAt = create.indexOf('bcStudio.keep(pending, choice)');
     const rowAt = create.indexOf("api('/streams', {");
-    const setAt = create.indexOf('broadcastState.streams.set(streamData.id, ss)');
-    const usedAt = create.indexOf('if (carried) bcStudio.carry(null)');
     assert.ok(verdictAt > 0 && keepAt > verdictAt && rowAt > keepAt, 'readiness check, then the switches, then the stream');
-    assert.ok(setAt > rowAt && usedAt > setAt, 'the stream that exists uses the choices up; a failure before keeps them');
+    assert.ok(!/bcStudio\.carry\(null\)/.test(create), 'going live never forgets the choices outright; only a full start retires them (below)');
 
     // The test still sends nothing anywhere.
     assert.ok(!/\bapi\(|fetch\(|XMLHttpRequest|sendBeacon|WebSocket/.test(extract(workspaceSrc, '_glTestGoLive')), 'nothing is sent from the test');
@@ -333,7 +343,7 @@ function loadTest({ alreadyLive = false, starts = true } = {}) {
         const ss = stateOf(streamOf(raw, cam));
         const s = loadStudio(() => ss);
         s.api.carry({ micOff: true, slot: 5 });
-        s.api.keep(ss, 5);
+        s.api.keep(ss, s.api.pick(5));
         assert.strictEqual(raw.enabled, false, 'the test\'s Mic off, before the stream exists');
         const outputs = [];
         class AudioContext {
@@ -355,6 +365,206 @@ function loadTest({ alreadyLive = false, starts = true } = {}) {
         assert.deepStrictEqual([out.enabled, raw.enabled], [true, true], 'Unmute: the output and its source are both on, so viewers hear it');
         s.api.toggleMic();
         assert.deepStrictEqual([out.enabled, raw.enabled], [false, true], 'Mute again: silence goes out');
+    }
+
+    /**
+     * Runs top-level functions of `src` against `globals`; any other name they use is a no-op function (the page's
+     * many helpers that do not matter here). Names Node itself has (Promise, Map, JSON …) stay Node's own.
+     */
+    const runIn = (src, names, globals) => {
+        const noop = () => undefined;
+        const scope = new Proxy(globals, {
+            has: (t, k) => typeof k === 'string' && (k in t || !(k in globalThis)),
+            get: (t, k) => (k === Symbol.unscopables ? undefined : (k in t ? t[k] : noop)),
+            set: (t, k, v) => { t[k] = v; return true; },
+        });
+        // eslint-disable-next-line no-new-func
+        return new Function('__scope', `with (__scope) { ${names.map((n) => extract(src, n)).join('\n')}\nreturn { ${names.join(', ')} }; }`)(scope);
+    };
+
+    /** createNewStream for a browser camera, the real studio behind bcStudio; `during` runs while the camera opens. */
+    const goLiveRig = (studio) => {
+        const posts = [];
+        const pendings = [];
+        const slotEl = { value: '5' };
+        const rig = { posts, pendings, slotEl, during: null, tabsFail: 0, toasts: [] };
+        const bc = { pick: (x) => studio.api.pick(x), keep: (a, b) => studio.api.keep(a, b), retire: (c) => studio.api.retire(c), carry: (c) => studio.api.carry(c), celebrate: () => true };
+        const els = { 'bc-title': { value: 'Live' }, 'bc-description': { value: '' }, 'bc-managed-stream': slotEl };
+        let nextId = 100;
+        rig.g = {
+            window: { bcStudio: bc, location: { href: 'https://openvibe.live/broadcast' } }, bcStudio: bc,
+            document: { getElementById: (id) => els[id] || null },
+            localStorage: { setItem() {}, getItem: () => null }, navigator: { userAgent: 'test' },
+            fetch: () => Promise.resolve(), setTimeout: () => 0, console: { log() {}, warn() {}, error() {} },
+            broadcastState: { selectedMethod: 'webrtc', selectedWebRTCSub: 'browser', selectedBrowserSource: 'camera', settings: {}, streams: new Map() },
+            createStreamState: () => ({}),
+            captureMediaInto: async (ss) => { ss.localStream = streamOf(track('audio'), track('video')); pendings.push(ss); if (rig.during) rig.during(); },
+            _bcMediaVerdict: async () => ({ ok: true }), _bcVerdictAccepted: () => true, _goLiveCaptureMode: () => 'camera',
+            api: async (url, opts) => {
+                if (opts && opts.method === 'POST') { posts.push(opts.body); return { stream: { id: nextId++, managed_stream_id: opts.body.managed_stream_id } }; }
+                return {};
+            },
+            buildBroadcastTabs: async () => { if (rig.tabsFail > 0) { rig.tabsFail--; throw new Error('tabs failed'); } },
+            toast: (m) => rig.toasts.push(m),
+        };
+        rig.create = runIn(bcSrc, ['createNewStream'], rig.g).createNewStream;
+        return rig;
+    };
+
+    // 5. A stable originating slot: the choice and the stream stay on the slot the press was for, through the waits.
+    {
+        const studio = loadStudio(() => null);
+        studio.api.carry({ micOff: true, camOff: true, slot: 5 });
+        const rig = goLiveRig(studio);
+        rig.during = () => { rig.slotEl.value = '6'; };   // another slot chosen while the camera opens
+        await rig.create();
+        assert.deepStrictEqual(enabled(rig.pendings[0].localStream), [false, false], 'a slot chosen while the camera opened does not lose the test\'s Mic and Camera off');
+        assert.strictEqual(rig.posts[0].managed_stream_id, 5, 'and the stream is made in the slot the press was for');
+
+        // A new test opened, or nothing carried any more, while the camera opens: the press keeps what it was given.
+        const studio2 = loadStudio(() => null);
+        studio2.api.carry({ micOff: true, camOff: false, slot: 5 });
+        const rig2 = goLiveRig(studio2);
+        rig2.during = () => studio2.api.carry(null);
+        await rig2.create();
+        assert.deepStrictEqual(enabled(rig2.pendings[0].localStream), [false, true], 'the choice read at the press is the one that goes out');
+
+        // Same and different slot, inert: an ordinary Go Live in another slot goes out as it was.
+        const studio3 = loadStudio(() => null);
+        studio3.api.carry({ micOff: true, camOff: true, slot: 5 });
+        const rig3 = goLiveRig(studio3);
+        rig3.slotEl.value = '6';
+        await rig3.create();
+        assert.deepStrictEqual(enabled(rig3.pendings[0].localStream), [true, true], 'another slot does not take the test\'s choices');
+        assert.ok(studio3.api.pick(5), 'and they stay for the test\'s own slot');
+
+        // The workspace's press: a slot chosen while the title saved stops this press (its settings, its camera and the
+        // test's choices belong to the slot it left).
+        const runWs = async (switchDuringSave) => {
+            const calls = [];
+            const ws = { selectedId: 5, selectedMs: { id: 5, streaming_method: 'browser', browser_mode: 'camera' }, profile: {} };
+            const toasts = [];
+            const g = {
+                _wsState: ws, window: { _glCameraAllowed: true }, document: { getElementById: () => null }, setTimeout: () => 0,
+                _glPv: { stream: null }, broadcastState: { settings: {} }, toast: (m) => toasts.push(m),
+                _wsFlushSave: async () => { if (switchDuringSave) { ws.selectedId = 6; ws.selectedMs = { id: 6, streaming_method: 'browser', browser_mode: 'camera' }; } },
+                createNewStream: async (accept) => { calls.push(accept); },
+            };
+            await runIn(workspaceSrc, ['startGoLiveFromWorkspace'], g).startGoLiveFromWorkspace();
+            return { calls, toasts };
+        };
+        assert.strictEqual((await runWs(false)).calls.length, 1, 'an ordinary press goes live');
+        const moved = await runWs(true);
+        assert.strictEqual(moved.calls.length, 0, 'a slot chosen during the save: nothing goes live from the slot it left');
+        assert.ok(moved.toasts.some((m) => /Go live again/.test(m)), 'and the person is told to press again');
+    }
+
+    // 6. Post-row rollback: a failure after the stream's row was made keeps the choice for Try again; only a full start
+    //    retires it, and only that same choice.
+    {
+        const studio = loadStudio(() => null);
+        studio.api.carry({ micOff: true, camOff: true, slot: 5 });
+        const rig = goLiveRig(studio);
+        rig.tabsFail = 1;
+        await rig.create();
+        assert.strictEqual(rig.posts.length, 1, 'the row was made, then setup failed (rolled back)');
+        assert.ok(studio.api.pick(5), 'the rolled-back start keeps the test\'s choices');
+        await rig.create();   // Try again
+        assert.deepStrictEqual(enabled(rig.pendings[1].localStream), [false, false], 'Try again after the rollback goes out with both off');
+        assert.deepStrictEqual([rig.pendings[1]._micOff, rig.pendings[1]._camOff], [true, true]);
+        assert.strictEqual(studio.api.pick(5), null, 'started in full: the choice is used up');
+
+        // A newer test's choice carried while an older go-live finishes is not retired by it.
+        const studio2 = loadStudio(() => null);
+        studio2.api.carry({ micOff: false, camOff: true, slot: 5 });
+        const rig2 = goLiveRig(studio2);
+        let newer = null;
+        rig2.during = () => { newer = studio2.api.carry({ micOff: true, camOff: false, slot: 5 }); };
+        await rig2.create();
+        assert.strictEqual(studio2.api.pick(5), newer, 'the newer choice stays');
+    }
+
+    /** Fakes for the gain: an AudioContext whose destination makes a new track, and a MediaStream of given tracks. */
+    const gainFakes = () => {
+        const outputs = [];
+        const sources = [];
+        class AudioContext {
+            createMediaStreamSource(st) { sources.push(st.getAudioTracks()[0]); return { connect() {} }; }
+            createGain() { return { gain: { value: 1 }, connect() {} }; }
+            createMediaStreamDestination() { const out = track('audio'); outputs.push(out); return { stream: streamOf(out, null) }; }
+        }
+        class MediaStream { constructor(list) { return streamOf(list.find((t) => t.kind === 'audio'), list.find((t) => t.kind === 'video')); } }
+        return { outputs, sources, AudioContext, MediaStream };
+    };
+
+    // 7. Muted recapture, with and without manual gain: a recovery opens the camera and microphone again (on); they are
+    //    recorded and sent as the stream's switches say, and with gain the microphone behind it stays on for Unmute.
+    for (const gainOn of [true, false]) {
+        const ss = { localStream: streamOf(track('audio'), track('video')), _micOff: true, _camOff: true, vodAsk: 'done', vodDevice: true, mediaRecoveryAttempts: 0 };
+        const fresh = [];
+        const recorded = [];
+        const f = gainFakes();
+        const g = {
+            getStreamState: () => ss, broadcastState: { activeStreamId: 7, settings: { manualGainEnabled: gainOn, manualGain: 150 }, streams: new Map([[7, ss]]) },
+            document: { getElementById: () => null }, setTimeout: () => 0, console: { log() {}, warn() {} },
+            uploadVodRecording: async () => {}, stopRobotStreamerRestream: async () => {},
+            captureMediaInto: async (s) => { const a = track('audio'); const v = track('video'); fresh.push(a, v); s.localStream = streamOf(a, v); },
+            MediaRecorder: Object.assign(class { constructor(st) { recorded.push(st.getTracks().map((t) => [t.kind, t.enabled])); } start() {} }, { isTypeSupported: () => true }),
+            AudioContext: f.AudioContext, MediaStream: f.MediaStream,
+        };
+        const fns = runIn(bcSrc, ['recoverStreamMedia', 'startMediaCapture', 'wireMediaCapture', 'applyManualGain', 'startVodRecording', '_bcHoldSwitches'], g);
+        await fns.recoverStreamMedia(7, 'test');
+        const sent = ss.localStream.getTracks().map((t) => [t.kind, t.enabled]);
+        assert.ok(sent.every(([, on]) => on === false), `recovered${gainOn ? ' (manual gain)' : ''}: the new camera and microphone are off, as the switches say`);
+        assert.strictEqual(recorded.length, 1, 'the recording starts again');
+        assert.ok(recorded[0].every(([, on]) => on === false), `recovered${gainOn ? ' (manual gain)' : ''}: the recording starts with Mic and Camera off`);
+        if (gainOn) {
+            assert.strictEqual(f.outputs.length, 1, 'the gain is built on the new microphone');
+            assert.strictEqual(ss.localStream.getAudioTracks()[0], f.outputs[0], 'the gain\'s output is what goes out');
+            assert.strictEqual(f.sources[0].enabled, true, 'the microphone behind the gain stays on, so Unmute is heard');
+        }
+        const studio = loadStudio(() => ss);
+        studio.tick();
+        assert.ok(ss.localStream.getTracks().every((t) => !t.enabled), 'the studio keeps them off');
+        studio.api.toggleMic();
+        assert.strictEqual(ss.localStream.getAudioTracks()[0].enabled, true, 'Unmute after the recovery turns what goes out on');
+    }
+
+    // 7b. Every other recording or sending start holds the switches first.
+    {
+        const before = (fn, hold, at) => { const src = extract(bcSrc, fn); const h = src.indexOf(hold); const a = src.indexOf(at); assert.ok(h > 0 && a > h, `${fn}: ${hold} before ${at}`); };
+        before('startVodRecording', '_bcHoldSwitches(ss)', 'new MediaRecorder(');
+        before('_handleSfuProduceRequest', '_bcHoldSwitches(', 'transport.produce(');
+        before('startRobotStreamerRestream', '_bcHoldSwitches(ss)', 'transport.produce(');
+        before('_replaceAllViewerTracks', '_bcHoldSwitches(ss)', 'syncRobotStreamerTracks(');
+        before('_republishAudioTrack', '_bcHoldSwitches(ss)', 'replaceTrack(');
+    }
+
+    // 8. Replacement on the originating stream: a camera switched while another stream is made active goes out off on
+    //    its own stream (Camera off there), and that stream's outputs are the ones synced.
+    {
+        const oldCam = Object.assign(track('video'), { getSettings: () => ({ deviceId: 'a', width: 1280, height: 720 }) });
+        oldCam.enabled = false;
+        const ss = { localStream: streamOf(null, oldCam), _camOff: true };
+        const other = { localStream: streamOf(null, track('video')), _camOff: false };
+        const synced = [];
+        const newCam = track('video');
+        const bs = { activeStreamId: 7, settings: { screenShare: false }, streams: new Map([[7, ss], [8, other]]) };
+        const g = {
+            broadcastState: bs, getActiveStreamState: () => bs.streams.get(bs.activeStreamId), setTimeout: () => 0, clearTimeout: () => {},
+            document: { getElementById: () => null }, console: { log() {}, warn() {}, error() {} },
+            _enumerateBroadcastVideoInputs: async () => [],
+            _getUserMediaWithTimeout: async () => { bs.activeStreamId = 8; return streamOf(null, newCam); },   // another tab made active meanwhile
+            _bcWaitTrackFrames: async () => true,
+            syncRobotStreamerTracks: async (id) => { synced.push(['rs', id]); }, _syncSfuProducerTracks: async (id) => { synced.push(['sfu', id]); },
+            attachLocalStreamRecoveryHandlers: (id) => synced.push(['handlers', id]),
+        };
+        const fns = runIn(bcSrc, ['_switchActiveCameraNow', '_bcHoldSwitches'], g);
+        await fns._switchActiveCameraNow('b', { quiet: true });
+        assert.ok(ss.localStream.getVideoTracks()[0] === newCam, 'the new camera is in the stream it was switched on');
+        assert.strictEqual(newCam.enabled, false, 'and goes out off there, as that stream\'s Camera switch says');
+        assert.deepStrictEqual(synced, [['rs', 7], ['sfu', 7], ['handlers', 7]], 'that stream\'s outputs are synced, not the tab made active meanwhile');
+        assert.strictEqual(other.localStream.getVideoTracks()[0].enabled, true, 'the other stream is untouched');
     }
 
     console.log('golive-test-promote: all passed');

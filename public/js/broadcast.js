@@ -1605,6 +1605,10 @@ async function createNewStream(accept = null) {
     const description = document.getElementById('bc-description')?.value.trim() || '';
     const method = broadcastState.selectedMethod;
     if (!title) return toast('Stream title is required', 'error');
+    // The slot this press is for, read once before anything is waited for (plan 71): a slot chosen while the camera
+    // opens does not move the stream, nor the private test's Mic and Camera choices for this one (bcStudio.pick).
+    const originSlot = document.getElementById('bc-managed-stream')?.value || null;
+    const choice = window.bcStudio && typeof bcStudio.pick === 'function' ? bcStudio.pick(originSlot) : null;
 
     const isBrowserStream = method === 'webrtc' && broadcastState.selectedWebRTCSub === 'browser';
     const isScreenMode = isBrowserStream && broadcastState.selectedBrowserSource === 'screen';
@@ -1666,7 +1670,7 @@ async function createNewStream(accept = null) {
     // is made on the server, so nobody is told a stream is live, and no viewer waits for a broadcaster, until there is
     // something to send. A camera that gives nothing says so here, with what can be pressed.
     let pending = null;
-    let carried = false;   // the private test's Mic and Camera choices were taken by this stream (bcStudio.keep)
+    let carried = false;   // the private test's Mic and Camera choices (choice) were taken by this stream (bcStudio.keep)
     if (isBrowserStream) {
         const soundOnly = accept === 'sound-only';
         broadcastState.settings.screenShare = isScreenMode;
@@ -1700,14 +1704,13 @@ async function createNewStream(accept = null) {
         // The private test's Mic and Camera choices hold from the first frame sent, before the stream exists (plan 71: a
         // mic turned off in the test stays off when it goes live). Only in the slot the test was made in, and only on
         // this stream: they become its own switches (pending._micOff/_camOff), not those of another live stream.
-        if (window.bcStudio && typeof bcStudio.keep === 'function') carried = !!bcStudio.keep(pending, document.getElementById('bc-managed-stream')?.value || null);
+        if (choice && typeof bcStudio.keep === 'function') carried = !!bcStudio.keep(pending, choice);
         if (typeof _glShowFix === 'function') _glShowFix(null, { box: 'gl-golive-fix' });   // the picture is there: an old warning goes
     }
 
     let _diagStreamId = null; // captured in catch for diagnostic logging
     try {
-        const selectedManagedStream = document.getElementById('bc-managed-stream')?.value;
-        const managedStreamId = selectedManagedStream ? parseInt(selectedManagedStream) : null;
+        const managedStreamId = originSlot ? parseInt(originSlot) : null;
         const data = await api('/streams', {
             method: 'POST',
             body: {
@@ -1737,8 +1740,6 @@ async function createNewStream(accept = null) {
         ss.startedAt = new Date().toISOString();
         broadcastState.streams.set(streamData.id, ss);
         broadcastState.activeStreamId = streamData.id;
-        // The test's choices are this stream's now; until here a refusal or a failed start keeps them for Try again.
-        if (carried) bcStudio.carry(null);
         // Remember that THIS device started this session, so after a refresh/reboot
         // the broadcast page can open the Active Streams tab to resume it.
         try {
@@ -1805,6 +1806,9 @@ async function createNewStream(accept = null) {
             startRestreamStatusPolling();
             toast('Stream created — start FFmpeg with the command below', 'success');
         }
+        // Started in full: the test's choices are this stream's own now. Until here a refusal, or a failure after the
+        // row was made (rolled back below), keeps them for Try again.
+        if (carried && typeof bcStudio.retire === 'function') bcStudio.retire(choice);
     } catch (e) {
         toast(_goLiveErrorWords(e), 'error');
         // Diagnostic: log the error to server so we can see it in logs
@@ -3389,6 +3393,7 @@ function startVodRecording(streamId) {
         ss.vodUploading = false;    // upload lock
         ss.vodFinalized = false;    // prevent double finalize on actual stream end
         ss.vodSegmentId = (ss.vodSegmentId || 0) + 1;
+        _bcHoldSwitches(ss);   // the recording starts as the stream's Mic and Camera switches say (plan 71)
         const recorder = new MediaRecorder(ss.localStream, {
             mimeType,
             videoBitsPerSecond: Math.max(600000, Math.round(getTargetVideoBitrate() * 0.85)),
@@ -4161,6 +4166,9 @@ function wireMediaCapture(streamId) {
     if (!ss) return;
     optimizeOutgoingStream(streamId);
     applyManualGain(streamId);
+    // A camera or microphone opened again (a recovery) starts on: the stream's own Mic and Camera off hold on it before
+    // it is recorded or sent (plan 71).
+    _bcHoldSwitches(ss);
     attachLocalStreamRecoveryHandlers(streamId);
     startTrackKeepalive(streamId);
 
@@ -5024,6 +5032,7 @@ async function startRobotStreamerRestream(streamId) {
             ss.robotStreamer = null;
             throw new Error('localStream unavailable for produce');
         }
+        _bcHoldSwitches(ss);   // sent as the stream's Mic and Camera switches say (plan 71)
         const videoTrack = ss.localStream.getVideoTracks()[0] || null;
         const audioTrack = ss.localStream.getAudioTracks()[0] || null;
         console.log('[RS Restream] Tracks — video:', !!videoTrack, 'audio:', !!audioTrack);
@@ -5685,6 +5694,7 @@ async function _handleSfuProduceRequest(streamId) {
             }
         }
         const audioTrack = liveStream() && liveStream().getAudioTracks()[0];
+        _bcHoldSwitches(getStreamState(streamId) || ss);   // sent as the stream's Mic and Camera switches say (plan 71)
 
         if (videoTrack) {
             const opts = sfuVideoProduceOptions(device, videoTrack);
@@ -6542,6 +6552,9 @@ async function _switchActiveCamera(cameraId, opts = {}) {
 async function _switchActiveCameraNow(cameraId, opts = {}) {
     const ss = getActiveStreamState();
     if (!ss || !ss.localStream) return;
+    // The stream this switch is for, kept through the waits below: another tab made active meanwhile does not get its
+    // tracks synced, nor lend its Mic and Camera switches to this one's new camera (plan 71).
+    const streamId = broadcastState.activeStreamId;
 
     // Block live camera replacement during screen share — screen mode owns the video track.
     if (broadcastState.settings.screenShare) {
@@ -6579,7 +6592,6 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
 
     // A browser recording ends when its stream's tracks change (MediaRecorder stops with an error): close the
     // segment first and start the next one after the switch, as the screen share toggle does.
-    const streamId = broadcastState.activeStreamId;
     const recording = !!(ss.vodRecorder && ss.vodRecorder.state !== 'inactive');
     if (recording) await uploadVodRecording(streamId, { finalizeStream: false });
 
@@ -6629,13 +6641,14 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
         ss._bcSwitchKeyframeBlip = !!(ns.width && ns.height && oldSettings.width && oldSettings.height
             && (ns.width !== oldSettings.width || ns.height !== oldSettings.height));
         ss.localStream.addTrack(newTrack);
-        syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-        _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+        _bcHoldSwitches(ss);   // the new camera opens on: Camera off holds on it before it is sent or shown
+        syncRobotStreamerTracks(streamId).catch(() => {});
+        _syncSfuProducerTracks(streamId).catch(() => {});
         const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
         _detectBroadcastVerticalPreview(ss.localStream);
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;   // the frame watchdog counts from the new track now, never the stopped one
         if (recording) startVodRecording(streamId);
         const appliedDeviceId = newTrack.getSettings?.().deviceId || cameraId || 'default';
@@ -6658,15 +6671,16 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
             ss._bcSwitchKeyframeBlip = !!(rs.width && rs.height && oldSettings.width && oldSettings.height
                 && (rs.width !== oldSettings.width || rs.height !== oldSettings.height));
             ss.localStream.addTrack(recoveryTrack);
-            syncRobotStreamerTracks(broadcastState.activeStreamId).catch(() => {});
-            _syncSfuProducerTracks(broadcastState.activeStreamId).catch(() => {});
+            _bcHoldSwitches(ss);
+            syncRobotStreamerTracks(streamId).catch(() => {});
+            _syncSfuProducerTracks(streamId).catch(() => {});
             const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
             _detectBroadcastVerticalPreview(ss.localStream);
             _syncCameraSelectionUI(oldDeviceId || 'default');
         } catch { /* truly stuck — no video track */ }
         clearTimeout(suppressTimeout);
         ss._suppressRecovery = false;
-        attachLocalStreamRecoveryHandlers(broadcastState.activeStreamId);
+        attachLocalStreamRecoveryHandlers(streamId);
         ss._watchdogResetRequested = true;
         if (recording) startVodRecording(streamId);
         throw err;
@@ -7062,6 +7076,7 @@ function _bcHoldSwitches(ss) {
 function _replaceAllViewerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.localStream) return;
+    _bcHoldSwitches(ss);
     return Promise.all([syncRobotStreamerTracks(streamId).catch(() => {}),
         // Also update the local SFU mediasoup producers so server-side consumers get the new tracks.
         _syncSfuProducerTracks(streamId).catch(() => {})]);
@@ -7298,6 +7313,7 @@ async function toggleScreenShareMic() {
 function _republishAudioTrack(streamId, track) {
     const ss = getStreamState(streamId);
     if (!ss || !track) return;
+    _bcHoldSwitches(ss);   // the new track is handed on as the stream's Mic switch says (plan 71)
 
     // Local SFU producer
     try {

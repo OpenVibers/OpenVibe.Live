@@ -4240,7 +4240,15 @@ async function startGoLiveFromWorkspace(accept = null) {
     }
 
     // What was just typed (the title above all) is saved before the stream starts.
+    const originId = _wsState.selectedId;
     await _wsFlushSave();
+    // Another slot was chosen while that saved (plan 71): this press was for the slot it left, whose settings, camera
+    // and private test's Mic and Camera choices are not the ones on screen now. Nothing goes live; the press is asked
+    // again on the slot that is shown.
+    if (_wsState.selectedId !== originId || !_wsState.selectedMs) {
+        toast('You switched slots while this one was saving. Press Go live again.', 'info');
+        return;
+    }
     // The studio opens the camera itself: the preview lets go of it first (a phone cannot open one camera twice).
     // 12-13 (@savita, Android 10 / Chrome 138: closing the preview's camera and opening it again at once hung or failed
     // on 5 of 8 go-lives): a browser camera go-live takes the preview's open camera and mic as they are instead, when they

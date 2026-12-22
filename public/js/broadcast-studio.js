@@ -236,27 +236,39 @@
     function toggleCamera() { switches(); setSwitch('camOff', !st.camOff); applyTracks(); refresh(); }
     /**
      * The private test's Mic and Camera choices for the stream it goes live as (plan 71), for the slot it was made in;
-     * null forgets them. They wait here, touching no stream, until a go-live in that slot opens its camera (keep); a
-     * refusal and its "Try again" keep them, and the stream that starts takes them as its own.
+     * null forgets them. They wait here, touching no stream, until a go-live in that slot takes them (pick, at the press,
+     * then keep); a refusal, a failed start and its "Try again" keep them, and only a stream that has fully started
+     * retires them (retire). Returns the choice as held, which is what pick hands back.
      */
     function carry(choice) {
         st.carried = choice ? { micOff: !!choice.micOff, camOff: !!choice.camOff, slot: choice.slot == null ? null : String(choice.slot) } : null;
+        return st.carried;
+    }
+    /** The carried choice a go-live in `slot` goes out with, read once when it is pressed, so a slot chosen or a test
+     *  opened while it waits (a save, the camera) does not rebind it. null: none for this slot. */
+    function pick(slot) {
+        const c = st.carried;
+        return c && (c.slot == null || c.slot === (slot == null ? null : String(slot))) ? c : null;
     }
     /**
-     * Going live in `slot`, its camera opened and not yet sent anywhere: the test's choices become that stream's own
-     * (`ss`, the stream's state) and its tracks follow them at once. True when there were choices to take.
+     * Going live, its camera opened and not yet sent anywhere: `choice` (from pick) becomes that stream's own switches
+     * (`ss`, the stream's state) and its tracks follow them at once. True when there was a choice to take.
      */
-    function keep(ss, slot) {
-        const c = st.carried;
-        if (!ss || !c || (c.slot != null && c.slot !== (slot == null ? null : String(slot)))) return false;
-        ss._micOff = c.micOff;
-        ss._camOff = c.camOff;
+    function keep(ss, choice) {
+        const c = choice && typeof choice === 'object' ? choice : null;
+        if (!ss || !c) return false;
+        ss._micOff = !!c.micOff;
+        ss._camOff = !!c.camOff;
         const s = ss.localStream;
         if (s) {
             for (const t of s.getAudioTracks()) t.enabled = !c.micOff;
             for (const t of s.getVideoTracks()) t.enabled = !c.camOff;
         }
         return true;
+    }
+    /** The stream that took `choice` has fully started: it is used up, unless a newer test has carried its own since. */
+    function retire(choice) {
+        if (choice && st.carried === choice) st.carried = null;
     }
     async function toggleLight() {
         const t = videoTrack();
@@ -1442,7 +1454,7 @@
     if (NARROW.addEventListener) NARROW.addEventListener('change', tick);
     ensureReturn();
 
-    window.bcStudio = { toggleMic, toggleCamera, carry, keep, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
+    window.bcStudio = { toggleMic, toggleCamera, carry, pick, keep, retire, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
         // The full page's Full screen: the studio on any screen, controls hidden (12-13, Maticus).
         fullscreen: () => { st.forced = true; st.dismissedFor = null; tick(); if (st.root) setClean(true); },
         _state: st };
