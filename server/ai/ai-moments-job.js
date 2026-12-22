@@ -152,7 +152,9 @@ function _sample(arr, max) {
     return out;
 }
 async function _momentContext(streamId, vodId) {
-    const memories = _sample((await db.getStreamMemories(streamId) || []).filter(m => m.description), 45);
+    // `frames`: every described capture, for the note of the frame at a chosen second (the sample has gaps of minutes).
+    const frames = (await db.getStreamMemories(streamId) || []).filter(m => m.description);
+    const memories = _sample(frames, 45);
     // The picker reads a sample spread over the stream; the evidence at the chosen second reads everything near it.
     const said = await db.getStreamTranscriptSegments(streamId) || [];
     const transcript = _sample(said, 60);
@@ -185,7 +187,7 @@ async function _momentContext(streamId, vodId) {
     // A sound the stream hears all evening (a shooter's gunfire) is its background, not a moment: only the rare ones
     // count as evidence or as a place to cut (clip-score.rareSounds).
     const notable = clipScore.rareSounds(heard, spanSec);
-    return _inPart({ memories, transcript, said, clipTimes, spikes, sounds, heard: notable, chatAvg }, vodId);
+    return _inPart({ memories, frames, transcript, said, clipTimes, spikes, sounds, heard: notable, chatAvg }, vodId);
 }
 
 /**
@@ -203,6 +205,7 @@ async function _inPart(ctx, vodId) {
     return {
         ...ctx,
         memories: ctx.memories.filter(m => inside(Number(m.offset_seconds) || 0)).map(m => ({ ...m, offset_seconds: move(Number(m.offset_seconds) || 0) })),
+        frames: (ctx.frames || []).filter(m => inside(Number(m.offset_seconds))).map(m => ({ ...m, offset_seconds: move(Number(m.offset_seconds)) })),
         transcript: ctx.transcript.filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) })),
         said: (ctx.said || []).filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) })),
         spikes: ctx.spikes.filter(sp => inside(Number(sp.offset))).map(sp => ({ ...sp, offset: move(Number(sp.offset)) })),
@@ -210,9 +213,23 @@ async function _inPart(ctx, vodId) {
         heard: (ctx.heard || []).filter(e => inside(Number(e.start_sec))).map(e => ({ ...e, start_sec: move(Number(e.start_sec)), end_sec: e.end_sec == null ? null : move(Number(e.end_sec)) })),
     };
 }
-function _nearestMemory(memories, offset) {
-    let best = null, bestD = Infinity;
-    for (const m of memories) { const d = Math.abs((m.offset_seconds || 0) - offset); if (d < bestD) { bestD = d; best = m; } }
+/**
+ * The captured frame a moment at `offset` is described by (AI-MEDIA-03): the nearest one with a description and a real
+ * second, at most NEAR_FRAME_SEC away (the boundary counts), the earlier one on a tie whatever the order. None that near
+ * is null: a scene minutes away once gave a moment's picture another scene's description, tags and explicit check.
+ * 90 s covers the default 120 s capture interval plus the job's 30 s poll.
+ */
+const NEAR_FRAME_SEC = 90;
+function _nearestMemory(memories, offset, maxGap = NEAR_FRAME_SEC) {
+    const at = Number(offset);
+    if (!Number.isFinite(at)) return null;
+    let best = null, bestD = Infinity, bestT = Infinity;
+    for (const m of memories || []) {
+        if (!m || !String(m.description || '').trim() || m.offset_seconds == null || m.offset_seconds === '') continue;
+        const t = Number(m.offset_seconds), d = Math.abs(t - at);
+        if (!Number.isFinite(t) || d > maxGap) continue;
+        if (d < bestD || (d === bestD && t < bestT)) { best = m; bestD = d; bestT = t; }
+    }
     return best;
 }
 /**
@@ -243,7 +260,7 @@ function _linesNear(ctx, offset, span = 60) {
     const t = Number(offset) || 0;
     const near = (x) => Number.isFinite(x) && Math.abs(x - t) <= span;
     return {
-        timeline: (ctx.memories || []).filter((m) => near(Number(m.offset_seconds)) && m.description).slice(0, 30).map((m) => ({ t: Number(m.offset_seconds), text: _cleanText(_deJson(m.description), 300) })),
+        timeline: (ctx.frames || ctx.memories || []).filter((m) => near(Number(m.offset_seconds)) && m.description).slice(0, 30).map((m) => ({ t: Number(m.offset_seconds), text: _cleanText(_deJson(m.description), 300) })),
         transcript: _rowsNear(ctx.said || ctx.transcript, t, span).map((r) => ({ t: r.start, text: _cleanText(r.text, 300) })),
         sounds: (ctx.heard || ctx.sounds || []).filter((e) => near(Number(e.start_sec)) && e.label).slice(0, 30).map((e) => ({ t: Number(e.start_sec), label: _cleanText(e.label, 80) })),
     };
@@ -306,7 +323,7 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
             if (!isNaN(t)) {
                 t = clamp(t);
                 if (!farFromUsed(t)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: pick at ${_mmss(t)} is next to a used moment — trying the objective signals instead`); throw new Error('near used'); }
-                const near = _nearestMemory(ctx.memories, t);
+                const near = _nearestMemory(ctx.frames || ctx.memories, t);
                 const result = { offset: t, title: _publicTitle(j.title, vod, t, j.desc), desc: _cleanText(_deJson(j.desc), 400) || (near && _deJson(near.description)) || '', speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
                 if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
                 return _isEmptyScene(result.desc) ? null : result;
@@ -325,12 +342,16 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
         ...strongSounds.map(e => ({ t: Number(e.start_sec) || 0, w: 2, by: 'sound' })),     // laughter, a crowd, a bang
         ...(flavor === 'clip' ? [] : ctx.memories.slice().sort((a, b) => String(b.description).length - String(a.description).length).slice(0, 8).map(m => ({ t: m.offset_seconds || 0, w: 1, by: 'scene' }))), // richest scene notes
     ].filter(c => farFromUsed(clamp(c.t))).sort((a, b) => b.w - a.w);
-    if (!candidates.length) return null;
-    let offset = clamp(candidates[0].t);
-    const near = _nearestMemory(ctx.memories, offset);
-    const desc = near ? _deJson(near.description) : '';
-    if (near && explicit.isExplicit(near.description)) return null;   // never a moment of sexual content (server/ai/explicit.js)
-    return _isEmptyScene(desc) ? null : { offset, title: _fallbackTitle(vod, offset, desc), desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, candidates[0].by) };
+    // The strongest candidate with a frame captured near it: one with none would borrow another scene's description.
+    for (const c of candidates) {
+        const offset = clamp(c.t);
+        const near = _nearestMemory(ctx.frames || ctx.memories, offset);
+        if (!near) continue;
+        const desc = _deJson(near.description);
+        if (explicit.isExplicit(near.description)) return null;   // never a moment of sexual content (server/ai/explicit.js)
+        return _isEmptyScene(desc) ? null : { offset, title: _fallbackTitle(vod, offset, desc), desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, c.by) };
+    }
+    return null;
 }
 // True when a description says the frame is essentially empty — black/dark/loading/blank — so we
 // never turn "nothing" into a clip or paste.
@@ -666,7 +687,7 @@ function start() {
     setInterval(() => { tick().catch(() => {}); }, 5 * 60 * 1000);
 }
 
-module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull } };
+module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { nearestFrame: _nearestMemory, NEAR_FRAME_SEC, rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull } };
 
 // CLI: force a one-off regeneration, e.g. a whole-dataset "best of all-time" test run:
 //   node server/ai/ai-moments-job.js --fresh --target=6 --perUser=2
