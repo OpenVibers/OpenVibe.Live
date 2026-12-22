@@ -117,4 +117,79 @@ function evidence(events, { spanSec } = {}) {
     return out;
 }
 
-module.exports = { cues, tagOf, evidence, TAGS };
+/**
+ * OpenVibe.AI's shaping of POST /v1/audio/descriptions events, replayed (its server/providers/descriptions.js
+ * soundCues is a port of cues() above: same tags and bars, 1.5 to 6 s cues, same-tag bursts within 4 s merged,
+ * times rounded to 0.01 s). Every rare-only tag counts as kept, so the replay is never narrower than AI's.
+ */
+function aiShape(events) {
+    const raw = [];
+    for (const e of events) {
+        const start = Math.max(0, Number(e.start_sec));
+        const end = Number.isFinite(Number(e.end_sec)) && Number(e.end_sec) > start ? Number(e.end_sec) : start + MIN_LEN;
+        if (String(e.label || '') === 'Music') {
+            if (Number(e.confidence || 0) >= 0.5) raw.push({ start, end: start + MUSIC_LEN, sound: 'music', first: e });
+            continue;
+        }
+        const t = tagOf(e.label);
+        if (!t || Number(e.confidence || 0) < t.min) continue;
+        raw.push({ start, end, sound: t.tag, first: e });
+    }
+    raw.sort((a, b) => a.start - b.start || a.sound.localeCompare(b.sound));
+    const out = [];
+    const last = new Map();
+    for (const c of raw) {
+        const prev = last.get(c.sound);
+        if (prev && c.start - prev.end <= MERGE_GAP && c.sound !== 'music') {
+            prev.end = Math.min(prev.start + MAX_LEN, Math.max(prev.end, c.end));
+            continue;
+        }
+        if (prev && c.sound === 'music' && c.start - prev.end <= MERGE_GAP) continue;
+        const cue = { start: c.start, end: Math.min(c.start + MAX_LEN, Math.max(c.start + MIN_LEN, c.end)), sound: c.sound, first: c.first };
+        out.push(cue);
+        last.set(c.sound, cue);
+    }
+    return out.map((c) => ({ start: Math.round(c.start * 100) / 100, end: Math.round(c.end * 100) / 100, sound: c.sound, first: c.first }));
+}
+
+/**
+ * The classifier events (already in the VOD's own clock) a stored descriptions track may carry so that NO cue AI
+ * makes of them leaves its segment (Live review): AI pads and merges but never clamps, so an event 0.1 s before the
+ * end of an 8.3 s part came back as a cue to 9.7 s, and a burst at a seam merged across the cut. Each event is put on
+ * AI's 0.01 s grid inside its own segment (so AI's rounding moves nothing), AI's shaping is replayed, and the event
+ * that opens a cue leaving its segment is dropped until none does. Nothing moves in time; only events within 6 s of a
+ * segment's end can drop, and the next part's opening keeps its own cue.
+ *
+ *   fitToSegments(events, segments) → events   segments: [{ start, end }] seconds, half-open
+ */
+function fitToSegments(events, segments) {
+    const segs = (Array.isArray(segments) ? segments : []).filter((s) => s && Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start);
+    const grid = (v) => Math.round(v * 100) / 100;
+    const ceilGrid = (v) => Math.ceil(Math.round(v * 1000) / 10) / 100;
+    const floorGrid = (v) => Math.floor(Math.round(v * 1000) / 10) / 100;
+    const segOf = (t) => segs.find((s) => t >= s.start && t < s.end) || null;
+    let list = [];
+    for (const e of (Array.isArray(events) ? events : [])) {
+        const start = Number(e && e.start_sec), seg = segOf(start);
+        if (!seg) continue;
+        let a = grid(start);
+        if (a < seg.start) a = ceilGrid(seg.start);
+        if (a >= seg.end) a = floorGrid(start);
+        if (!(a >= seg.start && a < seg.end)) continue;
+        const rawEnd = Number(e.end_sec);
+        let b = Number.isFinite(rawEnd) ? Math.min(grid(rawEnd), floorGrid(seg.end)) : a;
+        if (!(b > a)) b = a;   // AI gives it its shortest cue; the replay checks that it fits
+        list.push({ ...e, start_sec: a, end_sec: b });
+    }
+    for (;;) {
+        const bad = new Set();
+        for (const c of aiShape(list)) {
+            const seg = segOf(c.start);
+            if (!seg || c.end > seg.end + 1e-9) bad.add(c.first);
+        }
+        if (!bad.size) return list;
+        list = list.filter((e) => !bad.has(e));
+    }
+}
+
+module.exports = { cues, tagOf, evidence, fitToSegments, TAGS };

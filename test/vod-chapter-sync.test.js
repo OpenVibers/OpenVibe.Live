@@ -12,7 +12,9 @@
  * Pure mapping test (the mapping is injected, so no database): `node test/vod-chapter-sync.test.js`
  */
 const assert = require('assert');
-const { inVodTime, playbackDuration } = require('../server/media-proxy/vod-time');
+const { inVodTime, playbackDuration, vodSegments, spansInVodTime, streamBounds } = require('../server/media-proxy/vod-time');
+const soundCaptions = require('../server/ai/sound-captions');
+const { aiStoredCues, insideSegments } = require('./helpers/ai-sound-cues');
 const recordings = require('../server/streaming/recordings');
 
 (async () => {
@@ -78,18 +80,61 @@ const recordings = require('../server/streaming/recordings');
         [15.802, 15.803, 'clamped final cue'],
     ]);
 
-    // Standalone exact Media bound (Live review): an 8.3 s part whose duration_seconds rounds
-    // down to 8 keeps its playable tail — chapter clocks and sound cues alike.
-    const tailVod = { id: 6100, stream_id: 2795, duration_seconds: 8, duration_ms: 8300 };
+    // Standalone exact Media bound (Live review): Media's VOD detail has whole seconds only
+    // (duration_seconds 8 for an 8.3 s part) and NO top-level duration_ms; the exact length is
+    // recording.this_part.duration_ms. Chapters and sounds keep the playable tail, EOF exclusive.
+    const tailVod = { id: 6100, stream_id: 2795, duration_seconds: 8, recording: {
+        id: 'med_R', vod_id: 6099, parts: [{ vod_id: 6099, start_ms: 0, duration_ms: 5000 }, { vod_id: 6100, start_ms: 5000, duration_ms: 8300 }],
+        this_part: { seq: 2, vod_id: 6100, start_ms: 5000, duration_ms: 8300 },
+    } };
+    const tailPart = { part: { at: 100, end: null, stream_id: 2795 } };
     const tail = await inVodTime(tailVod, [
         { start_sec: 100, end: 100.4, title: 'opens' },
         { start_sec: 108.2, end: 109, title: 'tail chapter' },
         { start_sec: 108.3, title: 'exact end' },
-    ], 'start_sec', { round: false, mapping: { part: { at: 100, end: null, stream_id: 2795 } } });
+    ], 'start_sec', { round: false, mapping: tailPart });
     assert.deepStrictEqual(tail.map((r) => [r.title, r.start_sec, r.end]), [
         ['opens', 0, 0.4], ['tail chapter', 8.2, 8.3],
-    ], 'standalone: the exact duration_ms bound keeps the playable tail, half-open at the end');
+    ], 'standalone: this_part.duration_ms bounds the part, half-open at the end');
     assert.strictEqual(playbackDuration(tailVod), 8.3, 'standalone playback duration is the exact Media length');
+    assert.deepStrictEqual(vodSegments(tailVod, tailPart), [{ start: 0, end: 8.3, stream: 100 }], 'one verified segment');
+    assert.deepStrictEqual(streamBounds(tailVod, tailPart), [{ start: 100, end: 108.3 }]);
+    // A closed history row shorter than the file still wins (the verified part bound is the shorter).
+    assert.deepStrictEqual(vodSegments(tailVod, { part: { at: 100, end: 108, stream_id: 2795 } }), [{ start: 0, end: 8, stream: 100 }]);
+    // No exact length anywhere: whole seconds, as before.
+    assert.deepStrictEqual(vodSegments({ id: 6101, stream_id: 2795, duration_seconds: 8 }, tailPart), [{ start: 0, end: 8, stream: 100 }]);
+
+    // Speech spans map BOTH endpoints and are cut at every cut (Live review): a line from the
+    // gap into part 2 is speech at part 2's opening, on the joined and the part clock alike.
+    const line = [{ start: 650, end: 665 }, { start: 590, end: 605 }];
+    assert.deepStrictEqual(spansInVodTime(joinedVod, { parts }, line), [{ start: 590, end: 600 }, { start: 600, end: 605 }]);
+    assert.deepStrictEqual(spansInVodTime(part2Vod, { part: { at: 660, end: 1560, stream_id: 2795 } }, line), [{ start: 0, end: 5 }]);
+
+    // What OpenVibe.AI stores never clamps (test/helpers/ai-sound-cues.js): Live must hand it only
+    // events whose cues stay inside their own segment.
+    // Standalone 8.3 s part: an event 0.1 s before EOF would be stored to 9.7 s.
+    const tailEvents = [
+        { start_sec: 1, end_sec: 1.4, label: 'Applause', confidence: 0.9 },
+        { start_sec: 8.2, end_sec: 8.25, label: 'Laughter', confidence: 0.9 },
+    ];
+    assert.ok(!insideSegments(aiStoredCues(tailEvents), [{ start: 0, end: 8.3 }]), 'unfitted, AI pads the tail event past the end of the file');
+    const fittedTail = soundCaptions.fitToSegments(tailEvents, vodSegments(tailVod, tailPart));
+    assert.deepStrictEqual(fittedTail.map((e) => [e.start_sec, e.end_sec, e.label]), [[1, 1.4, 'Applause']], 'only the event that cannot fit drops');
+    assert.ok(insideSegments(aiStoredCues(fittedTail), [{ start: 0, end: 8.3 }]), 'every stored cue inside the 8.3 s file');
+    // Joined seam (fractional join at 8.303): the part-1 tail would merge across the cut, and
+    // part 2's opening at 8.303 would round to 8.30, in part 1. Part 2 keeps its opening.
+    const seam = [{ start: 0, end: 8.303 }, { start: 8.303, end: 15.803 }];
+    const seamEvents = [
+        { start_sec: 2, end_sec: 2.5, label: 'Applause', confidence: 0.9 },
+        { start_sec: 7.5, end_sec: 8.303, label: 'Laughter', confidence: 0.9 },
+        { start_sec: 8.303, end_sec: 9, label: 'Laughter', confidence: 0.9 },
+        { start_sec: 15, end_sec: 15.5, label: 'Music', confidence: 0.9 },
+    ];
+    assert.ok(!insideSegments(aiStoredCues(seamEvents), seam), 'unfitted, AI merges across the seam');
+    const fittedSeam = soundCaptions.fitToSegments(seamEvents, seam);
+    assert.deepStrictEqual(fittedSeam.map((e) => [e.start_sec, e.end_sec, e.label]), [[2, 2.5, 'Applause'], [8.31, 9, 'Laughter']],
+        'the part-1 tail drops, part 2 opens on the 0.01 s grid inside part 2, the music past EOF drops');
+    assert.ok(insideSegments(aiStoredCues(fittedSeam), seam), 'no stored cue crosses the cut or the end');
 
     console.log('vod chapter sync: joined and per-part clocks agree across the join');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -26,7 +26,7 @@ function chunkOpensVod(stream, buffer) {
 const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
-const { inVodTime, clockMapping, streamBounds } = require('./vod-time');
+const { inVodTime, resolveClock, streamBounds } = require('./vod-time');
 const { mediaPlanOf, verifiedSourceRevision } = require('./source-revision');
 const purge = require('./purge');
 const { commentCount } = require('./comments');
@@ -496,12 +496,13 @@ router.get('/:id/sounds', optionalAuth, async (req, res) => {
         if (!streamId) return res.json({ cues: [] });
         const events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000 }) || [];
         const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
-        // One mapping resolution partitions the merge AND maps the cues (22:21): repeats merge
-        // only inside their own recorded part, never across a gap into the next part's opening.
-        let mapping = null;
-        try { mapping = await clockMapping(vod); } catch { mapping = null; }
-        const cues = require('../ai/sound-captions').cues(events, { spanSec: last, bounds: streamBounds(vod, mapping) });
-        res.json({ cues: await inVodTime(vod, cues, 'start', { round: false, ...(mapping ? { mapping } : {}) }) });
+        // ONE clock partitions the merge AND maps the cues (22:21, Live review): repeats merge
+        // only inside their own recorded part, never across a gap or seam into the next part's
+        // opening. A failed lookup fails this answer (the player asks again) -- it is never
+        // recovered by merging stream-wide and then mapping through a second, later lookup.
+        const clock = await resolveClock(vod);
+        const cues = require('../ai/sound-captions').cues(events, { spanSec: last, bounds: streamBounds(vod, clock) });
+        res.json({ cues: await inVodTime(vod, cues, 'start', { round: false, mapping: clock }) });
     } catch {
         res.status(500).json({ error: 'Failed to load the sounds' });
     }
