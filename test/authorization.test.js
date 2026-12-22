@@ -54,7 +54,7 @@ let RELAY_ROW = null;
 const moderated = [];
 const chatReads = require('../server/chat/chat-reads');
 const delivery = require('../server/chat/chat-delivery');
-chatReads.messageById = async (id) => (Number(id) === MSG_B ? { id: MSG_B, stream_id: Number(streamB), channel_user_id: 4, user_id: 5 } : null);
+chatReads.moderationMessageScope = async (id) => (Number(id) === MSG_B ? { id: MSG_B, stream_id: Number(streamB), channel_user_id: 4 } : null);
 chatReads.channelSamples = async (channelUserId, { userId } = {}) => (Number(channelUserId) === 4 && Number(userId) === 5 ? [{ id: 1, username: 'carol', message: 'only in bob' }] : []);
 chatReads.relayUser = async (id) => (RELAY_ROW && Number(id) === RELAY_ROW.id ? RELAY_ROW : null);
 delivery.moderate = async (action, fields) => { moderated.push({ action, fields }); return { ids: fields && fields.id ? [Number(fields.id)] : [] }; };
@@ -94,8 +94,9 @@ async function check(name, fn) {
 
     await check('chat: owning stream A does not let you delete a message in stream B', async () => {
         const r = await call('POST', '/api/mod/delete-message', 3, { message_id: MSG_B, stream_id: streamA });
-        assert.strictEqual(r.status, 403, r.text);
-        assert.ok(!moderated.some((m) => m.action === 'delete-message'), 'nothing reached Chat');
+        assert.deepStrictEqual([r.status, r.json], [404, { error: 'Message not found' }]);
+        assert.ok(!moderated.some((m) => m.action === 'delete-message' || m.action === 'log'),
+            'neither a delete nor its audit reached Chat');
     });
     await check('chat: the owner of stream B can delete it', async () => {
         const r = await call('POST', '/api/mod/delete-message', 4, { message_id: MSG_B });
