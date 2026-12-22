@@ -163,6 +163,25 @@ function _setHeroAudience(copy, phrase) {
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
     copy.generated.hidden = !phrase;
+    _fitHeroHeadline(copy);
+}
+
+// Measure the visible span at the current column width, including the loaded theme font.
+function _fitHeroHeadline(copy) {
+    const line = copy.generated?.hidden ? copy.authored : copy.generated;
+    if (!line?.clientWidth) return;
+    line.style.removeProperty('font-size');
+    const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05;
+    line.style.webkitLineClamp = 'unset';
+    line.style.blockSize = 'max-content';
+    const style = getComputedStyle(line);
+    let size = parseFloat(style.fontSize);
+    while (size > floor && line.offsetHeight > 2 * parseFloat(style.lineHeight) + 1) {
+        size = Math.max(floor, size - 2);
+        line.style.fontSize = size + 'px';
+    }
+    line.style.removeProperty('block-size');
+    line.style.removeProperty('-webkit-line-clamp');
 }
 
 function _stopHeroCopyTimers(copy) {
@@ -178,7 +197,7 @@ function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
     const motion = document.documentElement.dataset.ovMotion;
-    const calm = motion === 'reduced' || (!motion && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const calm = motion === 'reduced' || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const stopped = _heroCopyPaused || motion === 'off';
     for (const track of copy.tracks) {
         if (!track.node) continue;
@@ -214,6 +233,7 @@ function _syncHeroCopy(view) {
     if (copy.button) {
         copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
+        copy.button.firstElementChild.dataset.ovIcon = _heroCopyPaused ? 'play' : 'pause';
     }
 }
 
@@ -226,6 +246,12 @@ function _mountHeroCopy(view) {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
+    if (copy.authored) {
+        const fit = () => _fitHeroHeadline(copy);
+        copy.resize = new ResizeObserver(fit);
+        copy.resize.observe(copy.authored.parentElement);
+        document.fonts.ready.then(() => { if (_heroSlogansCurrent(view)) fit(); });
+    }
     audience.show = phrase => _setHeroAudience(copy, phrase);
     quip.show = phrase => { quip.node.textContent = phrase; };
     copy.sync = () => _syncHeroCopy(view);
@@ -971,6 +997,7 @@ function _stopHeroSlogans(view) {
     clearTimeout(view.overdue);
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
+    copy.resize?.disconnect();
     window.removeEventListener('ov:display', copy.sync);
     copy.button?.removeEventListener('click', copy.toggle);
     if (copy.button) copy.button.hidden = true;
@@ -999,7 +1026,6 @@ function _applyHeroSlogans(view, input) {
         copy.audience.show('');
         if (copy.quip.node) copy.quip.show(copy.quip.node.dataset.authoredCopy);
         say?.classList.remove('is-ai');
-        say?.querySelector('.hero-say-bar')?.removeAttribute('style');
         _syncHeroCopy(view);
         startSloganCountdown(view, null);
         return true;
@@ -1032,25 +1058,10 @@ function _applyHeroSlogans(view, input) {
     }
     _syncHeroCopy(view);
     startSloganCountdown(view, batch.next_at);
-    _markHeroSay(view, batch);
+    say?.classList.toggle('is-ai', batch.quips.length > 0);
     return true;
 }
 
-// 12-19 (the owner, phone shot of the old hero: "You never finish improving"): the quip is a line from the AI in a card;
-// its thin bar is the time from this batch to the next, set once per batch (a CSS animation, no per-second writes),
-// resting at its place under Off.
-function _markHeroSay(view, batch) {
-    const say = view.page.querySelector('#hero-say');
-    if (!say) return;
-    say.classList.toggle('is-ai', !!(view.copy.quip.values.length || view.copy.quip.next?.length));
-    const bar = say.querySelector('.hero-say-bar');
-    if (!bar) return;
-    const span = batch.next_at - batch.updated_at, done = Math.min(Math.max(Date.now() - batch.updated_at, 0), span);
-    bar.style.setProperty('--p', (done / span).toFixed(4));
-    bar.style.animation = 'none';
-    void bar.offsetWidth;
-    bar.style.animation = `hero-say-bar ${span}ms linear -${done}ms both`;
-}
 function _heroChatStats(stats) {
     return {
         ...stats,
@@ -1180,7 +1191,7 @@ function startSloganCountdown(view, nextAt) {
                 return;
             }
             _showSloganTimer(el, true);
-            el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> brewing fresh slogans…`;
+            el.textContent = 'brewing fresh slogans…';
             if (view.overdue === null) {
                 view.overdue = setTimeout(tick, Math.max(1000, nextAt + OVHomeHeroCopy.overdueHideMs - now + 50));
             }
@@ -1188,11 +1199,9 @@ function startSloganCountdown(view, nextAt) {
         }
         _showSloganTimer(el, true);
         const clock = OVHomeHeroCopy.clock(ms);
-        // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
-        // second re-created the icon element and was the largest remaining source of idle DOM churn
-        // on the home page (20 of 82 mutations in a 20s idle sample).
+        // Keep one clock text node for the whole countdown.
         let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
+        if (!b) { el.innerHTML = `new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
         if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
         else b.textContent = clock;
     };

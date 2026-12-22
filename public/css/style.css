@@ -201,7 +201,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 /* Home hero rises UNDER the transparent nav (its art fills the very top); the copy is padded
    clear of the nav so nothing hides behind it. */
 #page-home.page { padding-top: 0; }
-#page-home .hero { padding-top: calc(var(--navbar-h) + clamp(20px, 4vw, 44px)); }
+#page-home .hero { padding-top: calc(var(--navbar-h) + var(--space-4)); }
 .nav-brand {
     display: flex; align-items: center; gap: 8px;
     font-size: 1.2rem; cursor: pointer; white-space: nowrap;
@@ -392,26 +392,11 @@ body.ov-nav-overlay .navbar.ovnav-top {
     max-width: 780px;
     margin: 0 auto;
 }
-.hero h1 {
-    font-size: clamp(2.2rem, 5vw, 4rem); color: var(--accent);
-    margin-bottom: 8px;
-    letter-spacing: -0.03em;
-}
 .hero p {
     color: var(--text-secondary);
     font-size: clamp(1rem, 2.2vw, 1.16rem);
     margin: 0 auto 24px;
     max-width: 640px;
-}
-.hero .hero-tagline {
-    display: block;
-    text-align: center;
-    line-height: 1.25;
-    white-space: nowrap;
-    font-size: clamp(1.5rem, 3.8vw, 2.35rem);
-    font-weight: 600;
-    color: var(--text-primary);
-    margin: 2px auto 22px;
 }
 /* Two standout callouts under the tagline */
 .hero-standouts {
@@ -460,13 +445,6 @@ body.ov-nav-overlay .navbar.ovnav-top {
     font-size: 0.82rem;
     line-height: 1.4;
 }
-.hero-golive-note {
-    display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 4px 14px;
-    margin: 18px auto 0; font-size: 0.86rem; color: var(--text-secondary);
-}
-.hero-golive-note span { display: inline-flex; align-items: center; gap: 6px; }
-.hero-golive-note i { color: var(--success-text, var(--success, #22c55e)); font-size: 0.78rem; }
-.hero-golive-note a { color: var(--accent-light); font-weight: 600; }
 .hero-philosophy-btn {
     display: inline-flex;
     align-items: center;
@@ -1131,17 +1109,6 @@ html[data-ov-motion=off] .hero-bg-layer.active{transform: scale(1.08)}
 }
 @keyframes heroSheen { 0% { background-position: 0% 0%; } 100% { background-position: 100% 100%; } }
 
-/* Rotating tagline + AI quip — FIXED heights + centered so swapping copy never reflows the
-   page (no scroll jump) and long lines don't blow out the layout. */
-.hero .hero-tagline {
-    white-space: normal; text-align: center; margin: 0 auto 2px; max-width: 860px;
-    display: grid; place-items: center; min-height: 2.6em;
-    text-wrap: balance; overflow-wrap: break-word;
-}
-/* The authored span keeps the first-paint space when the generated span takes over. */
-.hero-tagline > span { grid-area: 1 / 1; }
-.hero-tagline .is-standby { visibility: hidden; }
-.hero-quip.visible { opacity: 0.92; transform: translateY(0); }
 /* keep the whole content column centered even when a card's nowrap text is wide */
 .hero-content { min-width: 0; max-width: min(860px, 92vw); margin: 0 auto; }
 
@@ -1275,10 +1242,6 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 .hero-stat-sub { font-size: .75rem; font-weight: 700; color: color-mix(in srgb, var(--accent, #8b5cf6) 85%, var(--text-muted)); letter-spacing: 0.02em; }
 .hero-stat--live > i { color: #e0245e; animation: heroLivePulse 1.6s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes heroLivePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
-
-/* Playful "next slogan batch" countdown */
-.hero-slogan-timer i { color: var(--accent); margin-right: 4px; }
-.hero-slogan-timer b { color: var(--text-secondary); font-weight: 700; font-variant-numeric: tabular-nums; }
 
 @media (max-width: 640px) {
     .hero { min-height: clamp(480px, 82vh, 620px); }
@@ -4240,7 +4203,6 @@ html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px
     .nav-right { gap: 4px; }
     .nav-balance, .nav-coins { padding: 3px 6px; font-size: .75rem; gap: 2px; }
 
-    .hero h1 { font-size: 1.6rem; }
     .hero { padding-left: 16px; padding-right: 16px; }
     .comment-item { gap: 10px; }
     .comment-meta { flex-wrap: wrap; }
@@ -4457,7 +4419,6 @@ html.ov-has-appbar .mobile-chat-toggle { bottom: calc(var(--ovnav-appbar-h, 58px
     /* Hide currency on tiny screens to save space */
     .nav-balance, .nav-coins { display: none; }
 
-    .hero h1 { font-size: 1.3rem; }
     .hero p { font-size: 0.85rem; }
     .ch-info-bar-top h2 { font-size: 0.82rem; }
     .btn-follow { font-size: .75rem; padding: 3px 8px; }
@@ -9148,17 +9109,6 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
     0%, 100% { transform: translateX(0) translateY(0);       opacity: 0.28; }
     50%      { transform: translateX(-7%) translateY(-4%);   opacity: 0.42; }
 }
-.hero h1 {
-    background: linear-gradient(90deg, var(--accent, var(--accent)), #ffd479, var(--accent, var(--accent)));
-    background-size: 200% auto;
-    -webkit-background-clip: text; background-clip: text;
-    -webkit-text-fill-color: transparent; color: transparent;
-    animation: heroShimmer 7s linear infinite;
-}
-.hero h1 i { -webkit-text-fill-color: var(--accent, var(--accent)); color: var(--accent, var(--accent)); }
-/* On a light page the shimmer's pale gold sank into the white; a deep amber keeps the name readable through it. */
-html[data-theme-mode="light"] .hero h1 { background-image: linear-gradient(90deg, var(--accent, var(--accent)), #b7791f, var(--accent, var(--accent))); }
-@keyframes heroShimmer { to { background-position: 200% center; } }
 
 /* Stream description on live cards (collapsible) */
 
@@ -9594,7 +9544,6 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
        reason to stop motion (the owner, 2026-11-10). */
 }
 
-.hero h1 .ov-mark { width: 1.05em; height: 1.05em; vertical-align: -0.14em; margin-right: 0.08em; }
 .ov-mark--ph { opacity: 0.45; color: var(--text-muted); }
 
 /* ── Hero stat board: headline strip + expandable full board ──────────────────

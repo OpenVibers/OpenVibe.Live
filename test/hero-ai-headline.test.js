@@ -6,8 +6,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const h = require('openvibe-shared/browser-harness');
 const crawl = require('./security-crawl');
+const { gotoReady } = require('./helpers/chrome-ready');
 
-const authored = 'Go live from your browser, watch streams and catch up on recordings from independent creators.';
+const authored = 'Go live from your browser and watch independent creators.';
 const fullStyles = ['/css/style.css', '/css/features/home.css'];
 const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/home.html'), 'utf8');
 assert.doesNotMatch(fragment.match(/<div class="hero-stats"[^>]*>[^]*?<\/div>/)[0], /ovsk-bar/, 'the hero never ships stat skeletons');
@@ -122,8 +123,6 @@ const read = `(() => {
     const q = document.querySelector('#hero-quip');
     const p = document.querySelector('#hero-copy-pause');
     const t = document.querySelector('#hero-slogan-timer');
-    const timerText = document.createRange();
-    timerText.selectNodeContents(t);
     const cta = document.querySelector('#page-home .hb-stream');
     const btn = cta.getBoundingClientRect();
     const hits = [btn.top + 1, (btn.top + btn.bottom) / 2, btn.bottom - 1].map(y =>
@@ -148,7 +147,7 @@ const read = `(() => {
         buttonUncovered: hits.every(target => cta.contains(target)),
         appBarTop: barRect?.height > 0 && getComputedStyle(bar).visibility === 'visible' ? barRect.top : null,
         timerHeight: t.getBoundingClientRect().height, timerAria: t.getAttribute('aria-hidden'),
-        timerWraps: timerText.getBoundingClientRect().height > parseFloat(getComputedStyle(t).lineHeight),
+        timerWraps: t.clientHeight > parseFloat(getComputedStyle(t).lineHeight) + 1,
         timerFits: t.scrollWidth <= t.clientWidth + 1,
         quip: q.textContent, quipVisible: q.classList.contains('visible'),
         motion: document.documentElement.dataset.ovMotion, scheme: document.documentElement.dataset.themeMode,
@@ -209,13 +208,15 @@ const read = `(() => {
                 assert.ok(found.netFits, label + ': the row fits the width');
                 assert.ok(found.netHrefs.length === 12 && found.netHrefs.every(u => /^https:\/\/openvibe\.[a-z]+\/(#network)?$/.test(u)), label + ': each word opens its site');
                 assert.ok(found.noLive && found.fits && found.buttonVisible, width + 'px ' + scheme + ' ' + label + ': no live announcements, clipping or hidden Go live button (' + JSON.stringify({ noLive: found.noLive, fits: found.fits, buttonVisible: found.buttonVisible, buttonTop: found.buttonTop, height: found.height }) + ')');
-                const ax = await page.send('Accessibility.getFullAXTree');
+                const { result } = await page.send('Runtime.evaluate', { expression: "document.querySelector('.hero-tagline')", objectGroup: 'hero-ax' });
+                const ax = await page.send('Accessibility.queryAXTree', { objectId: result.objectId, role: 'StaticText' });
+                await page.send('Runtime.releaseObjectGroup', { objectGroup: 'hero-ax' });
                 const words = ax.nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name?.value).join(' ');
                 assert.strictEqual(words.includes(authored), !generated, label + ': canonical label in accessibility tree');
                 assert.strictEqual(words.includes(audience), generated, label + ': generated label in accessibility tree');
                 return found;
             };
-            await page.goto(srv.base + '/', { maxMs: 15000 });
+            await gotoReady(page, srv.base + '/');
             await h.eventually(async () => assert.strictEqual(await page.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
             const first = await expect(false, 'first paint before any answer');
             assert.strictEqual(first.controlsHeight, 0, 'cold first paint has no empty controls row');
@@ -274,10 +275,8 @@ const read = `(() => {
             // A previous release wrote the full hero response into this cache. It must not reveal
             // generated copy before a fresh response, nor block an identical freshly confirmed batch.
             await page.evaluate('localStorage.setItem("ovswr:0:/home/hero", JSON.stringify({v:2, at:Date.now(), d:' + JSON.stringify(overdueWithQuips) + '}))');
-            await page.goto(srv.base + '/', { maxMs: 15000 });
+            await gotoReady(page, srv.base + '/');
             await h.eventually(async () => assert.strictEqual(await page.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
-            // Simulate less inline space from wider fonts beside Pause on phones, which wrapped the countdown on CI.
-            if (width === 390) await page.evaluate("document.getElementById('hero-slogan-timer').style.maxInlineSize = '150px'");
             const noTimer = await expect(false, 'reload still starts with authored markup despite warm old cache');
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
             await h.eventually(async () => assert.strictEqual((await page.evaluate(read)).generated, true), { timeout: 6000 });
@@ -304,7 +303,7 @@ const read = `(() => {
             const withTimer = await expect(true, 'future-dated batch shows the countdown');
             assert.equal(withTimer.quip, future.slogans.quips[0], 'the long quip is visible beside the countdown');
             assert.ok(withTimer.timerFits && withTimer.timerHeight > 0, 'the countdown fits at its content height');
-            if (width === 390) assert.ok(withTimer.timerWraps, 'the constrained countdown wraps');
+            assert.ok(!withTimer.timerWraps, 'the countdown fits on one line beside Pause');
             compare([withTimer.buttonTop, beforeTimer.buttonTop], [noTimer.buttonTop, noTimer.buttonTop],
                 width + 'px: long copy and the active or overdue countdown preserve the CTA top');
             compare([withTimer.buttonLeft, beforeTimer.buttonLeft], [noTimer.buttonLeft, noTimer.buttonLeft],
@@ -386,7 +385,7 @@ const read = `(() => {
         const seededContext = await browser.newContext();
         const seededPage = await h.openPage(browser, seededContext, { width: 390, height: 844 });
         await seededPage.send('Page.addScriptToEvaluateOnNewDocument', { source: '(' + installFixture.toString() + ')("light")' });
-        await seededPage.goto(srv.base + '/', { maxMs: 15000 });
+        await gotoReady(seededPage, srv.base + '/');
         await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
         const seededAudience = await seededPage.evaluate("document.getElementById('hero-rotate').textContent");
         assert.ok(audiences.includes(seededAudience), 'first paint shows the server revision');
@@ -411,7 +410,7 @@ const read = `(() => {
             await seededPage.evaluate(saved
                 ? "localStorage.setItem(_swrKey('/home/hero'), JSON.stringify({ v: _SWR_SCHEMA, at: Date.now() - " + age + ", d: " + JSON.stringify(saved) + " }))"
                 : "localStorage.removeItem(_swrKey('/home/hero'))");
-            await seededPage.goto(srv.base + '/', { maxMs: 15000 });
+            await gotoReady(seededPage, srv.base + '/');
             await h.eventually(async () => assert.equal(await seededPage.evaluate('heroFixture.ready()'), true), { timeout: 12000 });
             compare(await seededPage.evaluate(chatStats), unknown, name + ': first-paint unavailable counts survive until a verified reply');
             await seededPage.evaluate('heroFixture.initial(' + JSON.stringify(reply) + ')');

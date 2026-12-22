@@ -1134,7 +1134,7 @@ function _homeHero(html, batch, stats) {
         if (remaining >= -homeCopy.overdueHideMs) {
             const line = remaining > 0 ? `new memes in <b data-clock>${homeCopy.clock(remaining)}</b>` : 'brewing fresh slogans…';
             html = html.replace('<div class="hero-slogan-timer" id="hero-slogan-timer" aria-hidden="true"></div>',
-                `<div class="hero-slogan-timer" id="hero-slogan-timer" data-next-at="${batch.next_at}"><i class="fa-solid fa-fire" aria-hidden="true"></i> ${line}</div>`);
+                `<div class="hero-slogan-timer" id="hero-slogan-timer" data-next-at="${batch.next_at}">${line}</div>`);
         } else {
             html = html.replace('id="hero-slogan-timer"', `id="hero-slogan-timer" data-next-at="${batch.next_at}"`);
         }
