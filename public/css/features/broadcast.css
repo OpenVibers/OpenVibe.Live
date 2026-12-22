@@ -4136,10 +4136,10 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
 @media (max-width: 420px) { body.bcs-clean .bcs-focus .bcs-focus-t { display: inline; } }
 /* Only the portrait overlay ages out, and peeking does not change a row's receipt time. */
 @media (orientation: portrait) {
-    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged:not(:focus-within) {
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged:not(:focus-within) {
         opacity: 0; visibility: hidden; transition: opacity 0.8s ease, visibility 0s 0.8s;
     }
-    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged:not(:focus-within),
-    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged:not(:focus-within) * { pointer-events: none; }
-    html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar:not(.bcs-chat-peek) .chat-messages > .bcs-chat-aged { transition: none; }
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged:not(:focus-within),
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged:not(:focus-within) * { pointer-events: none; }
+    html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged { transition: none; }
 }

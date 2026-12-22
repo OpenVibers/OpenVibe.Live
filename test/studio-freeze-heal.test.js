@@ -78,7 +78,6 @@ const tick = async (camAdvance, encoded) => { now += 1000; if (camAdvance) track
     assert.ok(bjs.includes("if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) {"), 'a watch that outlived a switch says nothing');
     // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give)
     // 12-20 (review of #1626): an unknown is never black or dark, and it clears a standing note rather than keeping it
-    assert.ok(/if \(seen == null\) \{\s*if \(!standing\) return;\s*state = 'ok';/.test(bjs), 'an unknown is never black or dark');
     assert.ok(/const seen = await _bcCameraLuma\(track\);/.test(bjs) && /_bcLightOf\(seen\) === 'ok'/.test(bjs), 'black is checked against a frame from the camera');
     assert.ok(/_stopBroadcastLight\(ss\);[^\n]*\n\s*videoTrack\.stop\(\);/.test(bjs), 'a switch stops the light watch before it stops the camera');
     assert.ok(/await _bcCameraLuma\(track\)/.test(ws), 'the Go live preview checks its black the same way');

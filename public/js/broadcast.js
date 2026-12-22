@@ -2561,6 +2561,38 @@ function _bcLightIsScreen(track) {
         return !!(st && st.displaySurface);
     } catch { return false; }
 }
+// Shared skips readings while hidden, muted or waiting for a decoded frame. A warning lasts
+// at most three sample intervals without fresh evidence. Losing the picture also retires pending grabs.
+function _bcLightEvidence(track, everyMs, onUnknown) {
+    let timer, stopped = false;
+    const watch = {
+        reading: 0,
+        available: () => !document.hidden && track.readyState === 'live' && !track.muted && track.enabled !== false,
+        confirmed(state) {
+            clearTimeout(timer);
+            if (state === 'black' || state === 'dark') timer = setTimeout(unknown, 3 * everyMs);
+        },
+        stop() {
+            stopped = true;
+            watch.reading++;
+            clearTimeout(timer);
+            document.removeEventListener('visibilitychange', visibility);
+            track.removeEventListener('mute', unknown);
+            track.removeEventListener('ended', unknown);
+        },
+    };
+    function unknown() {
+        if (stopped) return;
+        clearTimeout(timer);
+        watch.reading++;
+        onUnknown();
+    }
+    function visibility() { if (document.hidden) unknown(); }
+    document.addEventListener('visibilitychange', visibility);
+    track.addEventListener('mute', unknown);
+    track.addEventListener('ended', unknown);
+    return watch;
+}
 function _watchBroadcastLight(ss) {
     if (!ss || !window.OVCapture || typeof OVCapture.light !== 'function') return;
     const stream = ss.localStream;
@@ -2578,7 +2610,10 @@ function _watchBroadcastLight(ss) {
     ss._lightStream = stream;
     ss._lightTrack = track;
     ss._lightSource = source;
-    const watch = ss._lightWatch = { reading: 0 };
+    const screen = _bcLightIsScreen(track);
+    const watch = ss._lightWatch = _bcLightEvidence(track, BC_LIGHT_READ.everyMs, () => {
+        if (ss._lightState === 'black' || ss._lightState === 'dark') _bcReportLight(ss, 'ok', screen);
+    });
     try {
         ss._stopLight = OVCapture.light(source, async (d) => {
             if (ss._lightWatch !== watch) return;
@@ -2590,7 +2625,7 @@ function _watchBroadcastLight(ss) {
             // the switch held the stats) read the stopped track as black (12-14, reproduced headless after a reopen).
             const current = ss.localStream && ss.localStream.getVideoTracks()[0];
             if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) { if (ss._lightTrack === track) _stopBroadcastLight(ss); return; }
-            let state = !document.hidden && (d.state === 'black' || d.state === 'dark') ? d.state : 'ok';
+            let state = watch.available() && (d.state === 'black' || d.state === 'dark') ? d.state : 'ok';
             // A frame from the camera said fine a moment ago: the watch is not asked again for a minute (12-15: stream 3364
             // checked and dropped the same "dark" every 5-10 s for an hour).
             if (state === 'dark' && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
@@ -2599,8 +2634,7 @@ function _watchBroadcastLight(ss) {
             // Black or dark is checked against a frame taken from the camera itself before anyone is told (12-14: five of
             // the owner's streams said "only black" a few minutes in while his studio showed the picture). The watch reads
             // its own unseen video element, and an element that has no frame to give reads as black.
-            // Repeats may skip a dark-frame confirmation, never the evidence for a black claim.
-            if (state === 'black' || (state === 'dark' && state !== ss._lightState)) {
+            if (state === 'black' || state === 'dark') {
                 const seen = await _bcCameraLuma(track);
                 if (ss._lightWatch !== watch || watch.reading !== reading || track.readyState !== 'live'
                     || ss.localStream?.getVideoTracks()[0] !== track) return;
@@ -2608,7 +2642,7 @@ function _watchBroadcastLight(ss) {
                 // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give); and a
                 // standing black or dark is cleared by an unknown, never kept (review of #1626)
                 const standing = ss._lightState === 'black' || ss._lightState === 'dark';
-                if (seen == null) {
+                if (seen == null || !watch.available()) {
                     if (!standing) return;
                     state = 'ok';
                 } else if (_bcLightOf(seen) === 'ok') {
@@ -2625,25 +2659,25 @@ function _watchBroadcastLight(ss) {
             } else if (state === 'ok' && ss._lightState && ss._lightState !== 'ok') {
                 _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
-            const now = Date.now();
-            // A screen share that is all black is said as a screen share, not as a camera (12-18): the studio's own note
-            // and the word the server passes to viewers both follow what this outgoing track is, not what the studio's
-            // screen-share switch happens to say.
-            const screen = _bcLightIsScreen(track);
-            const changed = state !== ss._lightState;
-            // 12-20 (review of #1626): a note put away for a while comes back once its time is up if the picture is still black
-            if (!changed && (state === 'black' || state === 'dark') && ss === getActiveStreamState() && !document.getElementById('bc-light-note')) {
-                _showBroadcastLightNote(state, screen);
-            }
-            if (changed) {
-                if (ss._lightState === 'dark' && state === 'ok') ss._lightQuietUntil = now + 600000;
-                ss._lightState = state;
-                if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
-            } else if (now - (ss._lightSentAt || 0) < 15000) return;
-            const ws = ss.signalingWs;
-            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state, screen })); ss._lightSentAt = now; } catch { /* the next tick */ } }
+            watch.confirmed(state);
+            _bcReportLight(ss, state, screen);
         }, BC_LIGHT_READ);
-    } catch { ss._stopLight = null; }
+    } catch { _stopBroadcastLight(ss); }
+}
+function _bcReportLight(ss, state, screen) {
+    const now = Date.now();
+    const changed = state !== ss._lightState;
+    // 12-20 (review of #1626): a note put away for a while comes back once its time is up if the picture is still black
+    if (!changed && (state === 'black' || state === 'dark') && ss === getActiveStreamState() && !document.getElementById('bc-light-note')) {
+        _showBroadcastLightNote(state, screen);
+    }
+    if (changed) {
+        if (ss._lightState === 'dark' && state === 'ok') ss._lightQuietUntil = now + 600000;
+        ss._lightState = state;
+        if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
+    } else if (now - (ss._lightSentAt || 0) < 15000) return;
+    const ws = ss.signalingWs;
+    if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state, screen })); ss._lightSentAt = now; } catch { /* the next tick */ } }
 }
 /** The studio's own preview when it is on screen, playing and showing this camera: the light watch reads it. */
 function _bcLightPreview(track) {
@@ -2752,12 +2786,13 @@ function _bcCamDiag(ss, event, detail) {
 
 function _stopBroadcastLight(ss) {
     if (!ss) return;
+    ss._lightWatch?.stop();
     if (ss._stopLight) { try { ss._stopLight(); } catch { /* already stopped */ } }
     // A watcher that stops takes its black with it (12-13): the server and viewers never keep a claim nobody makes.
     const ws = ss.signalingWs;
     if (ss._lightState === 'black' && ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify({ type: 'picture', state: 'ok' })); } catch { /* gone */ } }
     ss._stopLight = null; ss._lightWatch = null; ss._lightStream = null; ss._lightTrack = null; ss._lightSource = null; ss._lightState = ''; ss._lightSentAt = 0;
-    _showBroadcastLightNote('ok');
+    if (ss === getActiveStreamState()) _showBroadcastLightNote('ok');
 }
 
 /** The studio's own words on its preview: what the camera shows and what to try. 'ok' takes them away. */

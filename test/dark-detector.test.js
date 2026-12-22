@@ -57,7 +57,6 @@ assert.ok(/if \(typeof ImageCapture === 'undefined'\) \{[\s\S]{0,400}getVideoTra
 // standing note instead of keeping it, a note put away comes back once its time is up, and the pre-live check says
 // nothing without a frame.
 assert.ok(/state = _bcLightOf\(seen\);/.test(src), 'the frame decides black or dark');
-assert.ok(/if \(seen == null\) \{\s*if \(!standing\) return;\s*state = 'ok';/.test(src), 'an unknown clears a standing note');
 assert.ok(/!changed && \(state === 'black' \|\| state === 'dark'\)[^\n]*!document\.getElementById\('bc-light-note'\)\) \{\s*_showBroadcastLightNote\(state, screen\);/.test(src), 'a put-away note comes back while it is still true');
 const ws = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
 const bcss = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'broadcast.css'), 'utf8');
@@ -73,13 +72,19 @@ const DARK = { mean: 4, p90: 7, p95: 7, p99: 7 };
 const DIM_FACE = { mean: 7, p90: 10, p95: 11, p99: 14 };
 function fixture(screen) {
     let now = 100000, callback, seen, reads = 0, note = '', mutedUntil = 0;
-    let track = { readyState: 'live', getSettings: () => screen ? { displaySurface: 'window' } : {} };
+    const documentEvents = new EventTarget(), trackEvents = new EventTarget(), timers = new Map();
+    let serial = 0;
+    let track = { addEventListener: trackEvents.addEventListener.bind(trackEvents),
+        removeEventListener: trackEvents.removeEventListener.bind(trackEvents), readyState: 'live', getSettings: () => screen ? { displaySurface: 'window' } : {} };
     const stream = { getVideoTracks: () => [track] };
     const hint = { hidden: true, textContent: '', dataset: {} }, sent = [];
     const ss = { localStream: stream, signalingWs: { readyState: 1, send: raw => sent.push(JSON.parse(raw)) } };
     const OVCapture = { light(_src, f) { callback = f; return () => {}; } };
     const c = { Date: { now: () => now }, WebSocket: { OPEN: 1 }, window: { OVCapture }, OVCapture, _glPv: { stream },
-        document: { hidden: false, getElementById: id => id === 'gl-pv-light' ? hint : id === 'bc-light-note' && note ? {} : null },
+        setTimeout(fn, ms) { timers.set(++serial, { fn, at: now + ms }); return serial; },
+        clearTimeout(id) { timers.delete(id); },
+        document: { hidden: false, addEventListener: documentEvents.addEventListener.bind(documentEvents),
+            removeEventListener: documentEvents.removeEventListener.bind(documentEvents), getElementById: id => id === 'gl-pv-light' ? hint : id === 'bc-light-note' && note ? {} : null },
         getActiveStreamState: () => ss, _bcLightPreview: () => null, _bcCamDiag() {},
         _bcCameraLuma: () => { reads++; return seen; },
         _showBroadcastLightNote(state, type) { note = state === 'black' && now >= mutedUntil ? (type ? 'screen' : 'camera') : state === 'dark' ? 'dark' : ''; },
@@ -87,6 +92,12 @@ function fixture(screen) {
     vm.runInNewContext([src.slice(start, end), live, stop, pv, 'this.live = _watchBroadcastLight; this.preview = _glPvLight;'].join('\n'), c);
     return { sent, hint, live: () => c.live(ss), preview: () => c.preview(stream),
         get reads() { return reads; }, get note() { return note; },
+        silence(ms) {
+            now += ms;
+            for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); timer.fn(); }
+        },
+        hidden(value) { c.document.hidden = value; documentEvents.dispatchEvent(new Event('visibilitychange')); },
+        mute(value) { track.muted = value; trackEvents.dispatchEvent(new Event(value ? 'mute' : 'unmute')); },
         dismiss() { note = ''; mutedUntil = now + 120000; },
         replaceTrack() { track = { ...track }; },
         tick(state, frame, elapsed = 16000) { now += elapsed; seen = frame; return callback({ state, luma: 2 }); },
@@ -94,6 +105,34 @@ function fixture(screen) {
 }
 (async () => {
     for (const screen of [false, true]) {
+        for (const mode of ['live', 'preview']) {
+            for (const state of ['black', 'dark']) {
+                for (const loss of ['no decoded frames', 'mute', 'hidden']) {
+                    const f = fixture(screen);
+                    f[mode]();
+                    const frame = state === 'black' ? TRUE_BLACK : DARK;
+                    await f.tick(state, frame);
+                    const warned = () => mode === 'live' ? !!f.note : !f.hint.hidden;
+                    assert.ok(warned(), `${mode} confirmed ${state}`);
+                    let resolve;
+                    const pending = f.tick(state, new Promise(r => { resolve = r; }), 1);
+                    if (loss === 'mute') f.mute(true);
+                    if (loss === 'hidden') f.hidden(true);
+                    if (loss === 'no decoded frames') f.silence(10000);
+                    assert.ok(!warned(), `${mode} clears ${state} on ${loss} without a callback`);
+                    if (mode === 'live') assert.equal(f.sent.at(-1).state, 'ok');
+                    if (loss === 'mute') f.mute(false);
+                    if (loss === 'hidden') f.hidden(false);
+                    resolve(frame); await pending;
+                    assert.ok(!warned(), 'a confirmation started before evidence was lost is retired');
+                }
+                const f = fixture(screen);
+                f[mode]();
+                await f.tick(state, DARK);
+                await f.tick(state, null);
+                assert.ok(mode === 'live' ? !f.note : f.hint.hidden, 'repeated dark needs a current frame');
+            }
+        }
         const l = fixture(screen); l.live();
         await l.tick('black', null); assert.strictEqual(l.sent.length, 0);
         await l.tick('black', TRUE_BLACK); await l.tick('black', TRUE_BLACK);

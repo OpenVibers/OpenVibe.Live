@@ -2138,36 +2138,47 @@ async function _glPreviewStart(key) {
  */
 function _glPvLight(stream) {
     if (_glPv.stopLight) { _glPv.stopLight(); _glPv.stopLight = null; }
-    const watch = _glPv.lightWatch = { reading: 0 };
-    const hint = document.getElementById('gl-pv-light');
-    if (hint) { hint.hidden = true; hint.textContent = ''; }
+    function clearHint() {
+        const hint = document.getElementById('gl-pv-light');
+        if (hint) { hint.hidden = true; hint.textContent = ''; hint.dataset.state = 'ok'; }
+    }
+    clearHint();
     const track = stream && stream.getVideoTracks()[0];
-    if (!window.OVCapture || typeof OVCapture.light !== 'function' || !track) return;
+    if (!window.OVCapture || typeof OVCapture.light !== 'function' || !track || typeof _bcLightEvidence !== 'function') return;
+    const options = { everyMs: 1600, holdMs: 3000 };
+    const watch = _glPv.lightWatch = _bcLightEvidence(track, options.everyMs, clearHint);
     const current = () => _glPv.lightWatch === watch && _glPv.stream === stream
         && stream.getVideoTracks()[0] === track && track.readyState === 'live';
     try {
-        _glPv.stopLight = OVCapture.light(stream, async (d) => {
+        const stop = OVCapture.light(stream, async (d) => {
             if (!current()) return;
             const reading = ++watch.reading;
-            const el = document.getElementById('gl-pv-light');
-            if (!el) return;
-            let state = !document.hidden && (d.state === 'black' || d.state === 'dark') ? d.state : 'ok';
-            if (state === 'black' || (state === 'dark' && (el.hidden || el.dataset.state !== 'dark'))) {
-                const seen = typeof _bcCameraLuma === 'function' ? await _bcCameraLuma(track) : null;
+            let state = 'ok';
+            if (watch.available() && (d.state === 'black' || d.state === 'dark')) {
+                const seen = await _bcCameraLuma(track);
                 if (!current() || watch.reading !== reading) return;
-                state = seen == null || document.hidden ? 'ok' : _bcLightOf(seen);
+                if (watch.available()) state = _bcLightOf(seen);
             }
-            el.dataset.state = state;
-            if (state === 'ok') { el.hidden = true; el.textContent = ''; return; }
-            const screen = typeof _bcLightIsScreen === 'function' && _bcLightIsScreen(track);
-            el.textContent = state === 'black'
+            watch.confirmed(state);
+            if (state === 'ok') { clearHint(); return; }
+            const hint = document.getElementById('gl-pv-light');
+            if (!hint) return;
+            const screen = _bcLightIsScreen(track);
+            hint.dataset.state = state;
+            hint.textContent = state === 'black'
                 ? (screen ? 'Your screen share is black. Check that the window is visible.'
                     : 'Your picture is black. Uncover the lens, turn a light on, or try the other camera.')
                 : (screen ? 'Your screen share is very dark. Brighten the window you share.'
                     : 'Your picture is very dark. Turn a light on or face a window.');
-            el.hidden = false;
-        }, { everyMs: 1600, holdMs: 3000 });
-    } catch { _glPv.stopLight = null; }
+            hint.hidden = false;
+        }, options);
+        _glPv.stopLight = () => {
+            _glPv.lightWatch = null;
+            watch.stop();
+            stop();
+            clearHint();
+        };
+    } catch { watch.stop(); _glPv.lightWatch = null; }
 }
 
 /** The preview's microphone meter, on the stream the preview shows now. */

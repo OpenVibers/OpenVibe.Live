@@ -494,18 +494,41 @@
     let cleanTap = 0;
     // A row is timed from receipt, independently of how long the viewer peeks at the chat.
     const CHAT_AGE_MS = 20000;
-    const chatReceipts = new WeakMap();
-    let chatList, chatAgeObserver, chatAgeTimer = 0, chatPeek = 0;
+    // Keep receipts across DOM replacements in this room, including live rows racing a history fetch.
+    const chatReceipts = new Map();
+    let receiptRoom, peekAt = -Infinity;
+    let chatList, chatAgeObserver, chatAgeTimer = 0;
     function ageChatRows() {
         clearTimeout(chatAgeTimer);
         if (!chatList) return;
         const now = performance.now();
+        if (receiptRoom !== chatList.dataset.room) {
+            receiptRoom = chatList.dataset.room;
+            chatReceipts.clear();
+            peekAt = -Infinity;
+        }
+        const present = new Set();
         let next = Infinity;
         for (const row of chatList.children) {
-            if (!chatReceipts.has(row)) chatReceipts.set(row, now);
-            const left = chatReceipts.get(row) + CHAT_AGE_MS - now;
+            const id = row.dataset.msgId || row.dataset.deployId;
+            if (id) present.add(id);
+            let receipt = row._bcsReceipt ?? chatReceipts.get(id);
+            if (receipt == null) {
+                receipt = now;
+                if (row._chatHistoryAt !== undefined) {
+                    const age = Date.now() - row._chatHistoryAt;
+                    receipt -= Number.isFinite(age) && age >= 0 ? age : CHAT_AGE_MS;
+                }
+            }
+            row._bcsReceipt = receipt;
+            if (id) chatReceipts.set(id, receipt);
+            const deadline = receipt + CHAT_AGE_MS;
+            const left = (deadline <= peekAt ? peekAt + CHAT_AGE_MS : deadline) - now;
             row.classList.toggle('bcs-chat-aged', left <= 0);
             if (left > 0) next = Math.min(next, left);
+        }
+        for (const [id, receipt] of chatReceipts) {
+            if (!present.has(id) && receipt + CHAT_AGE_MS <= now) chatReceipts.delete(id);
         }
         if (next !== Infinity) chatAgeTimer = setTimeout(ageChatRows, Math.ceil(next));
     }
@@ -516,7 +539,12 @@
         if (list) {
             chatAgeObserver = new MutationObserver(ageChatRows);
             chatAgeObserver.observe(list, { childList: true });
-        } else chatAgeObserver = null;
+        } else {
+            chatAgeObserver = null;
+            receiptRoom = undefined;
+            chatReceipts.clear();
+            peekAt = -Infinity;
+        }
         ageChatRows();
     }
     function onChatPeek(e) {
@@ -527,9 +555,8 @@
         const r = list.getBoundingClientRect();
         if (!r.width || !r.height || e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
         // Reveal only after the click target is fixed; this tap cannot activate a newly shown link.
-        side.classList.add('bcs-chat-peek');
-        clearTimeout(chatPeek);
-        chatPeek = setTimeout(() => side.classList.remove('bcs-chat-peek'), CHAT_AGE_MS);
+        peekAt = performance.now();
+        ageChatRows();
     }
     function onPictureTap(e) {
         if (!st.clean || !st.root) return;
@@ -804,8 +831,6 @@
         document.body.classList.remove('bc-studio-on', 'bc-studio-chat-off', 'bcs-columns');
         document.removeEventListener('click', onPictureTap, true);
         document.removeEventListener('click', onChatPeek, true);
-        clearTimeout(chatPeek);
-        $('bc-chat-sidebar')?.classList.remove('bcs-chat-peek');
         watchChatAge(null);
         document.removeEventListener('dblclick', onPictureDoubleTap, true);
         clearTimeout(cleanTap);
