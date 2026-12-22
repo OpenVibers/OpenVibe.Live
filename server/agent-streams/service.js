@@ -327,6 +327,20 @@ function reportClientFor() {
     return reportClient;
 }
 
+/** Bot stops launched by end() and not yet settled. Tracked so a failure is logged and a shutdown or a
+ * test can see them land — but never awaited by teardown: an optional external call must not hold up
+ * ingest, playback, curtain or chat closure on any end path (owner End, revoke, moderation, expiry). */
+const pendingBotStops = new Set();
+
+function trackBotStop(row) {
+    const stopped = Promise.resolve()
+        .then(() => require('../bot/kill').stop(row))
+        .catch((err) => { console.warn('[AgentStream] bot stop: ' + err.message); });
+    pendingBotStops.add(stopped);
+    stopped.finally(() => pendingBotStops.delete(stopped));
+    return stopped;
+}
+
 async function end(row, { reason = 'ended' } = {}) {
     if (row.state === 'ended') return row;
     const session = await liveSession(row.managed_stream_id);
@@ -338,10 +352,13 @@ async function end(row, { reason = 'ended' } = {}) {
         set: { state: 'ended', ended_at: now, worked_seconds: worked, curtain_up: 0, curtain_since: null, curtain_reason: null, paused: 0, paused_by: null, paused_by_role: null, paused_at: null },
         event: { kind: 'ended', extra: { reason } },
     });
+    // S7: a robot the channel is bound to is stopped. Dispatched the moment the row says ended, before any other
+    // teardown step: nothing below (tickets, the schedule, WHIP, Chat, Report's token and write, 15 s each) may
+    // delay it, and nothing in end() waits on Bot (pendingBotStops tracks it).
+    trackBotStop(row);
     await require('./tickets').revokeAll(row.managed_stream_id);
-    // S7: the schedule that started this stream ends with it, and a robot the channel is bound to is stopped.
+    // S7: the schedule that started this stream ends with it.
     try { await require('./schedules').markEnded(row.managed_stream_id); } catch (err) { console.warn('[AgentStream] schedule end: ' + err.message); }
-    try { require('../bot/kill').stop(row); } catch (err) { console.warn('[AgentStream] bot stop: ' + err.message); }
     if (session) {
         try {
             const whip = require('../streaming/whip-handler');
@@ -506,6 +523,6 @@ module.exports = {
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
-    create, update, markPublishing, end, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
+    create, update, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
     mayView, syncChatRoom, closeChatRoom,
 };
