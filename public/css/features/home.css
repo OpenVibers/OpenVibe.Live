@@ -173,13 +173,6 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .streamer-group-stream.is-live .streamer-group-stream-thumb { box-shadow: 0 0 0 2px #ef4444; border-radius: 8px; }
 .streamer-group-stream-title { font-size: 0.88rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .streamer-group-stream-time { font-size: 0.75rem; }
-.hero-rotate {
-    display: inline-block;
-    color: var(--accent);
-    font-weight: 650;
-    max-width: 100%;
-    overflow-wrap: anywhere;
-}
 .hero-float-title { font-size: .75rem; font-weight: 650; color: #fff; line-height: 1.2; overflow: hidden;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; text-shadow: 0 1px 3px rgba(0,0,0,0.8); }
 .hero-float-badge {
@@ -192,14 +185,6 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .hero-float:hover .hero-float-inner {
     transform: scale(1.07); filter: none; opacity: 1;
     box-shadow: 0 26px 60px -10px rgba(0, 0, 0, 0.85), 0 0 0 1px var(--accent) inset;
-}
-.hero-quip {
-    height: 2.8em; margin: 2px auto 18px; max-width: 640px; overflow: hidden;
-    display: grid; place-items: center; text-align: center; text-wrap: balance;
-    font-size: clamp(0.98rem, 1.9vw, 1.16rem);
-    font-style: italic; color: var(--accent-light, var(--accent-light)); opacity: 0;
-    transform: translateY(5px); transition: opacity var(--ov-dur-4, 0.5s) var(--ov-ease-out, ease), transform var(--ov-dur-4, 0.5s) var(--ov-ease-out, ease);
-    text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55); line-height: 1.35;
 }
 .hero-philosophy-links { margin-top: 24px; }
 .hero-stat-group {
@@ -381,28 +366,6 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .streamer-group-goal .goal-bar { flex: 1; }
 .sgg-title { color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 42%; }
 .sgg-pct { font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
-/* Reserve room for the optional rotation control from the first paint. */
-.hero-copy-controls {
-    display: flex; gap: .5rem; align-items: center; justify-content: center;
-    margin: -14px 0 22px; min-block-size: 32px;
-}
-.hero-copy-pause {
-    flex: none; min-block-size: 32px; min-inline-size: 6.5rem; padding: 2px .5rem;
-    border: 1px solid var(--text-secondary); border-radius: 6px; cursor: pointer;
-    color: var(--text-primary); background: var(--bg-secondary); font: inherit; font-size: .75rem;
-}
-.hero-copy-pause[hidden] { display: none; }
-.hero-copy-pause[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-.hero-copy-pause:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-/* At full strength; transparency made this hard to read in light themes. */
-.hero-slogan-timer {
-    font-size: .75rem; letter-spacing: 0.02em; line-height: 1.5; min-block-size: 1.5em;
-    color: var(--text-secondary);
-}
-.hero-slogan-timer[aria-hidden="true"] { visibility: hidden; }
-/* Beside Pause, the countdown can wrap on phones. Reserve the second line before it arrives. */
-@media (max-width: 640px) { .hero-slogan-timer { min-block-size: 3em; } }
-
 @media (max-width: 640px) {
     .hero-stats { border-radius: 14px; }
     .hero-stat-group { grid-template-columns: 1fr; gap: 8px; padding: 10px 10px 10px 0; }
@@ -531,7 +494,6 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 }
 
 @media (max-width: 640px) {
-    .hero .hero-tagline { white-space: normal; font-size: clamp(1.35rem, 6vw, 1.9rem); }
     .home-pastes-list { grid-template-columns: 1fr; }
     .home-paste-media { height: 136px; }
 }
@@ -672,7 +634,6 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 @media (max-width: 640px) {
     .hero-stats { min-height: 182px; }
 }
-.hero-tagline { text-wrap: balance; overflow-wrap: break-word; }
 /* 12-18 (the owner: "Update and expand beyond Live"): what else OpenVibe is, under the go-live promise. Each word is its
    own site in its own colour (the network home's words, the same order); Live is marked as the one you are on. */
 .hero-net {
@@ -700,13 +661,6 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 }
 @media (pointer: coarse) { .hero-net a, .hero-net b { padding: 7px 1px; } }
 @media (max-width: 760px) { .hero-net { gap: 0 11px; max-width: 23rem; font-size: 1rem; margin-top: 10px; } }
-@media (max-width: 760px) {
-    .hero-tagline { font-size: clamp(1.15rem, 6vw, 1.7rem); line-height: 1.25; }
-    /* Its own box on phones too, wrapping inside the line (2026-11-19): as display:inline every new word was a new paint
-       of the tagline's text, and with the glow's shadow it outgrew the first paint, so the browser called the 3rd or
-       6th second the largest paint (lab: LCP 4.6 s at 390, 0.8 s as its own box; field p95 4.9 s on phones). */
-    .hero-rotate { display: inline-block; white-space: normal; max-width: 100%; }
-}
 .hero-stats { margin-bottom: 8px; }
 @media (max-width: 380px) { .hero-stats { min-height: 224px; } }
 .section-kicker {
@@ -724,7 +678,7 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 /* One quiet line under the actions: "What is OpenVibe?" reads as a link like Terms, not a fourth kind of button. */
 #page-home .hero-philosophy-links { margin: 22px auto 14px; gap: 6px 12px; flex-wrap: wrap; justify-content: center; font-size: 0.8rem; }
 #page-home .hero-philosophy-btn { gap: 6px; padding: 0; border: 0; background: none; font-size: 0.8rem; color: var(--accent-light); }
-#page-home .hero-philosophy-btn:hover { background: none; color: #fff; transform: none; }
+#page-home .hero-philosophy-btn:hover { background: none; color: var(--text-primary); transform: none; }
 #page-home .hero-legal { display: inline-flex; align-items: center; gap: 12px; }
 #page-home .hero-philosophy-link { font-size: 0.8rem; }
 @media (max-width: 480px) {
@@ -1306,7 +1260,6 @@ html[data-ov-motion=off] .star-petals{display: none}
     .hero-stat-strip .hero-stat > i { width: 22px; height: 22px; }
 }
 /* Hero rhythm: one consistent vertical beat between title → tagline → buttons → links → receipt → stats. */
-.hero-copy-controls { margin: -4px 0 16px; }
 .hero-philosophy-links { margin-top: 18px; }
 
 /* ── Hero rhythm ──────────────────────────────────────────────────────────────
@@ -1403,10 +1356,6 @@ html[data-ov-motion=off] .star-petals{display: none}
    memes timer waits for the upright phone, so the button shows without scrolling. */
 @media (max-height: 520px) and (orientation: landscape) {
     #page-home .hero { min-height: 0; padding-top: calc(var(--navbar-h) + 12px); padding-bottom: 12px; }
-    #page-home .hero h1 { font-size: clamp(26px, 6.5vh, 32px); margin-bottom: 2px; }
-    #page-home .hero .hero-tagline { font-size: clamp(18px, 5.2vh, 22px); margin: 0 0 4px; }
-    #page-home .hero .hero-quip { font-size: 14px; margin: 0 0 8px; }
-    #page-home .hero .hero-slogan-timer { display: none; }
 }
 
 /* ── Stat board, 2026-10-27 review ──────────────────────────────────────────
@@ -1465,7 +1414,7 @@ html[data-ov-motion=off] .star-petals{display: none}
     #page-home .hero-latest, #page-home .digest-hot-line { min-height: 44px; display: flex; align-items: center; }
     #page-home .star-act.star-expand { min-width: 44px; }
     #page-home .streamer-group-identity, #page-home .hf-who { min-height: 44px; display: flex; align-items: center; }
-    #page-home .section-action, #page-home .digest-recap, #page-home .hf-hide, #page-home .star-name a, #page-home .hero-golive-note a { position: relative; }
+    #page-home .section-action, #page-home .digest-recap, #page-home .hf-hide, #page-home .star-name a { position: relative; }
     /* The rail below starts right under its header, and its cards reached into the link's last pixels and took the taps
        under the old hit area (11-03 re-audit: "View all" measured 28 to 32px). The header sits above the rail, and the
        link's hit area grows up into the header's own room, never down into the cards: 44px. */
@@ -1474,7 +1423,7 @@ html[data-ov-motion=off] .star-petals{display: none}
     #page-home .digest-recap::after { content: ''; position: absolute; inset: -8px; }
     #page-home .hf-hide::after { content: ''; position: absolute; inset: -11px; }
     /* Text links in a row: taller only, so neighbours never take each other's taps. */
-    #page-home .star-name a::after, #page-home .hero-golive-note a::after { content: ''; position: absolute; left: 0; right: 0; top: -14px; bottom: -14px; }
+    #page-home .star-name a::after { content: ''; position: absolute; left: 0; right: 0; top: -14px; bottom: -14px; }
     /* Second phone pass (2026-11-06): the legal row's own words carry the 44 px, not an invisible overlay.
        "Terms" and "DMCA" are shorter than a finger, so each link is at least 44 px wide and 44 px tall, with
        the word in the middle of its own box. */
@@ -1943,12 +1892,6 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* Task 75 (12-16): the nine timeline stat tiles are keyboard stops; show the accent ring on the focused one (#2080). */
 .hero-stat--clickable:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; }
 
-/* ── Home hero, 12-19 (the owner's phone shots: "improve … redesign the buttons … the go live … the next fresh batch …
-   redesign and reorganize cards … remove the numbers from the key"; then on the first try: the colour chips yes, the
-   go-live and the countdown no). The site words are chips in each app's own colour with the current site lit; the meme
-   countdown is one quiet line with an icon pause; Go live is a live pill in Live's colour with pulsing rings; the ways
-   to go live are one real-time line (WebRTC, WHIP, JSMPEG, RTMP, phone); the quick tiles are equal; the stats are three
-   groups of three with a key written in symbols. Motion follows html[data-ov-motion]. ── */
 /* the site words as chips in each app's own colour (v1, the owner liked these), the current site lit */
 .hero .hero-net{display:flex;flex-wrap:wrap;justify-content:center;gap:7px;margin:16px auto 6px;max-width:640px;padding:0}
 .hero .hero-net a,.hero .hero-net .hn-here,.hero .hero-net .hn-more{position:relative;display:inline-flex;align-items:center;gap:6px;min-height:34px;margin:0!important;padding:0 13px!important;border-radius:999px!important;font:650 14.5px/1 var(--font-heading,inherit);letter-spacing:.01em;text-decoration:none!important;white-space:nowrap;transition:transform .25s cubic-bezier(.2,.8,.2,1),background .25s,border-color .25s,box-shadow .25s}
@@ -1967,80 +1910,26 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 @keyframes hn-sheen{0%,60%{background-position:120% 0}100%{background-position:-120% 0}}
 html[data-ov-motion=off] .hero .hero-net *,html[data-ov-motion=off] .hero .hero-net *::before{animation:none!important}
 
-/* the meme countdown and pause: one quiet line of text */
-.hero .hero-copy-controls{display:flex;align-items:center;justify-content:center;gap:6px;margin:4px auto 16px;min-height:28px}
-.hero .hero-slogan-timer{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:rgba(203,213,225,.62);background:none;border:0;padding:0}
-.hero .hero-slogan-timer b{font:600 12.5px var(--font-mono,ui-monospace,monospace);color:rgba(226,232,240,.85)}
-.hero .hero-copy-controls .hero-copy-pause{position:relative;flex:none!important;width:26px!important;height:26px!important;min-width:0!important;min-height:0!important;max-width:26px!important;padding:0!important;border-radius:50%!important;font-size:0!important;color:transparent!important;background:transparent!important;border:1px solid rgba(255,255,255,.18)!important;box-shadow:none!important}
-.hero .hero-copy-controls .hero-copy-pause::before,.hero .hero-copy-controls .hero-copy-pause::after{content:"";position:absolute;top:8px;width:2.5px;height:9px;border-radius:2px;background:rgba(226,232,240,.8)}
-.hero .hero-copy-controls .hero-copy-pause::before{left:9px}.hero .hero-copy-controls .hero-copy-pause::after{left:13.5px}
-.hero .hero-copy-controls .hero-copy-pause[aria-pressed=true]::before{left:9.5px;top:7.5px;width:0;height:0;border-radius:0;background:none;border-style:solid;border-width:5.5px 0 5.5px 8px;border-color:transparent transparent transparent rgba(226,232,240,.85)}
-.hero .hero-copy-controls .hero-copy-pause[aria-pressed=true]::after{display:none}
-.hero .hero-copy-controls .hero-copy-pause:hover{border-color:rgba(255,255,255,.4)!important}
-@media (pointer:coarse){.hero .hero-copy-controls .hero-copy-pause::selection{background:none}}
-
-/* Go live: one line, the label and its note side by side */
-.hero .hero-primary{display:grid;gap:10px;max-width:520px;margin:0 auto}
-.hero .hero-primary .hb.hb-stream .hb-label{display:flex!important;align-items:baseline;gap:8px;flex-wrap:nowrap;white-space:nowrap}
-.hero .hero-primary .hb.hb-stream .hb-label small{opacity:.8}
-/* the ways to go live: one line of text, not a wall of chips */
-.hero .hero-golive-note{display:block!important;text-align:center;margin:0!important;font-size:13px!important;line-height:1.7!important;color:rgba(203,213,225,.75)!important}
-.hero .hero-golive-note .hw{display:inline;white-space:nowrap}
-.hero .hero-golive-note .hw+.hw::before{content:"·";margin:0 7px;color:rgba(203,213,225,.35)}
-.hero .hero-golive-note .hw b{color:#e2e8f0;font-weight:650}
-.hero .hero-golive-note .hw-how{color:#5eead4!important;font-weight:650;text-decoration:none}
-.hero .hero-golive-note .hw-how:hover{text-decoration:underline}
-
-/* the go-live button: strong, the label on one line */
-.hero .hb.hb-stream{position:relative;display:flex!important;align-items:center;gap:14px;width:100%!important;min-height:60px;padding:8px 16px 8px 8px!important;border-radius:20px!important;background:linear-gradient(135deg,#14b8a6 0%,#0d9488 45%,#0e7490 100%)!important;border:1px solid rgba(255,255,255,.18)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.25),0 14px 34px -14px rgba(20,184,166,.75)!important;overflow:hidden;color:#fff!important;transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .2s}
-.hero .hb.hb-stream::after{content:"";position:absolute;inset:0;background:linear-gradient(105deg,transparent 35%,rgba(255,255,255,.16) 50%,transparent 65%);background-size:250% 100%;animation:hn-sheen 4.5s ease-in-out infinite;pointer-events:none}
-.hero .hb.hb-stream:hover{transform:translateY(-2px)}
-.hero .hb.hb-stream .hb-ico{flex:none;width:44px!important;height:44px!important;border-radius:14px!important;display:grid;place-items:center;background:rgba(255,255,255,.18)!important;border:1px solid rgba(255,255,255,.28)!important;font-size:17px}
-.hero .hb.hb-stream .hb-label{display:flex!important;align-items:baseline;gap:9px;min-width:0;white-space:nowrap;font:750 20px/1 var(--font-heading,inherit)!important}
-.hero .hb.hb-stream .hb-label small{font:550 13px/1 var(--font-body,inherit)!important;opacity:.85;margin:0!important;overflow:hidden;text-overflow:ellipsis}
-.hero .hb.hb-stream .hb-go{flex:none;margin-left:auto;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.16);font-size:12px}
-html[data-ov-motion=off] .hero .hb.hb-stream::after{animation:none}
-/* the ways line: real-time first */
-.hero .hero-golive-note .hw-rt{color:#fde68a!important;font-weight:650}
-.hero .hero-golive-note .hw-rt i{color:#fbbf24;margin-right:4px}
-.hero .hero-golive-note .hw-br{display:block;height:0}
-.hero .hero-golive-note .hw-br+.hw::before{content:none}
-/* v3 go-live (the owner: "I didn't like the go live"): a live pill in Live's own colour, the icon pulsing, centred */
-.hero .hero-primary{justify-items:center}
-.hero .hero-primary .hb.hb-stream{width:auto!important;min-width:min(100%,300px);max-width:100%;min-height:58px;padding:7px 22px 7px 7px!important;border-radius:999px!important;background:linear-gradient(135deg,#ff4d6d 0%,#ff6b5e 55%,#ff8a4c 100%)!important;border:1px solid rgba(255,255,255,.25)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 14px 32px -12px rgba(255,77,109,.75),0 0 0 6px rgba(255,77,109,.12)!important;justify-content:center;gap:12px}
-.hero .hero-primary .hb.hb-stream .hb-ico{position:relative;width:44px!important;height:44px!important;border-radius:50%!important;background:rgba(255,255,255,.2)!important;border:1px solid rgba(255,255,255,.35)!important}
-.hero .hero-primary .hb.hb-stream .hb-ico::before,.hero .hero-primary .hb.hb-stream .hb-ico::after{content:"";position:absolute;inset:-1px;border-radius:50%;border:2px solid rgba(255,255,255,.55);animation:gl-ring 2.4s ease-out infinite;pointer-events:none}
-.hero .hero-primary .hb.hb-stream .hb-ico::after{animation-delay:1.2s}
-@keyframes gl-ring{0%{transform:scale(1);opacity:.8}100%{transform:scale(1.7);opacity:0}}
-.hero .hero-primary .hb.hb-stream .hb-label{font:750 20px/1 var(--font-heading,inherit)!important;gap:8px}
-.hero .hero-primary .hb.hb-stream .hb-label small{font:600 12.5px/1 var(--font-body,inherit)!important;opacity:.9;padding:4px 8px;border-radius:999px;background:rgba(255,255,255,.18)}
-.hero .hero-primary .hb.hb-stream .hb-go{display:none}
-.hero .hero-primary .hb.hb-stream::after{background:linear-gradient(105deg,transparent 35%,rgba(255,255,255,.22) 50%,transparent 65%)}
-html[data-ov-motion=off] .hero .hero-primary .hb.hb-stream .hb-ico::before,html[data-ov-motion=off] .hero .hero-primary .hb.hb-stream .hb-ico::after{animation:none;opacity:0}
-.hero .hero-golive-note{display:flex!important;flex-wrap:wrap;justify-content:center;align-items:center;row-gap:4px;column-gap:0;max-width:520px;margin:0 auto!important}
-.hero .hero-golive-note .hw-br{flex-basis:100%;height:0}
-.hero .hero-golive-note .hw-rt{flex-basis:100%;text-align:center;margin-bottom:1px}
-.hero .hero-golive-note .hw-rt+.hw::before{content:none}
-.hero .hero-primary .hb.hb-stream .hb-label small{background:rgba(255,255,255,.16);font-size:12px!important}
 /* the five quick tiles: equal, aligned */
 .hero .hero-links{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px!important;max-width:560px;margin:16px auto 0!important}
-.hero .hero-links .hb{display:grid!important;justify-items:center;align-content:center;gap:7px;min-height:78px!important;padding:10px 4px!important;border-radius:18px!important;background:rgba(12,18,34,.55)!important;border:1px solid rgba(255,255,255,.09)!important;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:inset 0 1px 0 rgba(255,255,255,.06)!important;transition:transform .2s cubic-bezier(.2,.8,.2,1),border-color .2s,background .2s}
-.hero .hero-links .hb:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--hbc) 55%,transparent)!important;background:color-mix(in srgb,var(--hbc) 12%,rgba(12,18,34,.55))!important}
+.hero .hero-links .hb{display:grid!important;justify-items:center;align-content:center;gap:7px;min-height:78px!important;padding:10px 4px!important;border-radius:18px!important;background:var(--live-home-glass-fill)!important;border:1px solid var(--live-home-glass-edge)!important;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:inset 0 1px 0 rgba(255,255,255,.06)!important;transition:transform .2s cubic-bezier(.2,.8,.2,1),border-color .2s,background .2s}
+.hero .hero-links .hb:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--hbc) 55%,transparent)!important;background:var(--bg-hover)!important}
 .hero .hero-links .hb .hb-ico{width:36px!important;height:36px!important;border-radius:12px!important;display:grid;place-items:center;font-size:16px;color:var(--hbc)!important;background:color-mix(in srgb,var(--hbc) 16%,transparent)!important;border:1px solid color-mix(in srgb,var(--hbc) 30%,transparent)!important}
-.hero .hero-links .hb .hb-label{font:650 12.5px/1.1 var(--font-body,inherit)!important;color:#e2e8f0!important;text-align:center}
+.hero .hero-links .hb .hb-label{font:650 12.5px/1.1 var(--font-body,inherit)!important;color:var(--text-primary)!important;text-align:center}
 .hero .hero-links .hb .hb-label small,.hero .hero-links .hb .hb-amp,.hero .hero-links .hb .hb-go{display:none!important}
 .hero .hero-links .hb-tools{--hbc:#2dd4bf}.hero .hero-links .hb-game{--hbc:#4ade80}.hero .hero-links .hb-vibe{--hbc:#f472b6}.hero .hero-links .hb-github{--hbc:#cbd5e1}.hero .hero-links .hb-discord{--hbc:#818cf8}
+html[data-theme-mode=light] .hero .hero-links .hb{--hbc:var(--c)}
 /* the small links */
 .hero .hero-philosophy-links{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px 14px;margin:18px auto 14px;font-size:13px}
 .hero .hero-philosophy-links .hero-philosophy-sep,.hero .hero-legal>span[aria-hidden]{display:none}
 .hero .hero-legal{display:inline-flex;gap:14px}
-.hero .hero-philosophy-btn{color:#5eead4!important;font-weight:650}
-.hero .hero-philosophy-link{color:rgba(203,213,225,.7)!important}
+.hero .hero-philosophy-btn{color:var(--accent-light)!important;font-weight:650}
+.hero .hero-philosophy-link{color:var(--text-secondary)!important}
 /* stats: three groups stacked, three tiles a row, the key in symbols */
 .hero .hero-stat-strip{display:grid!important;grid-template-columns:minmax(0,1fr)!important;gap:14px!important;height:auto!important;min-height:0!important}
 .hero .hero-stat-group{display:grid;gap:7px;min-width:0}
-.hero .hero-stat-group>h3{margin:2px 2px 0;font:650 11px/1 var(--font-heading,inherit);letter-spacing:.14em;text-transform:uppercase;color:rgba(203,213,225,.6);display:flex;align-items:center;gap:8px}
-.hero .hero-stat-group>h3::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,rgba(255,255,255,.12),transparent)}
+.hero .hero-stat-group>h3{margin:2px 2px 0;font:650 11px/1 var(--font-heading,inherit);letter-spacing:.14em;text-transform:uppercase;color:var(--text-secondary);display:flex;align-items:center;gap:8px}
+.hero .hero-stat-group>h3::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--live-home-glass-edge),transparent)}
 .hero .hero-stat-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 /* Keep the grouped hero tile shape; Home glass below supplies its themed surface. */
 .hero .hero-stat{border-radius:16px!important;border-width:1px;border-style:solid}
@@ -2048,128 +1937,97 @@ html[data-ov-motion=off] .hero .hero-primary .hb.hb-stream .hb-ico::before,html[
 
 .hero .hero-stat-group>h3{padding-left:6px}
 
-/* ── Home hero top, 12-19 b (the owner's phone shot of the old hero: "You never finish improving", circling the name,
-   the tagline, the quip and its countdown). The name is a small glass badge; the AI line is the headline (the activity
-   on its own line, the audience in the accent gradient, both rolling in); the quip, its countdown, Pause and a thin
-   time-to-next-batch bar share one card that reads like a line from the AI. Sizes are reserved from the first paint. */
-#page-home .hero .hero-content > h1.hero-brand {
-    display: inline-flex; align-items: center; gap: 8px; margin: 0 auto 16px; padding: 6px 14px 6px 9px;
-    font-size: 15px; font-weight: 750; letter-spacing: .01em; line-height: 1.2;
-    background: rgba(15, 23, 42, .5); border: 1px solid rgba(255, 255, 255, .13); border-radius: 999px;
-    -webkit-backdrop-filter: blur(12px) saturate(1.3); backdrop-filter: blur(12px) saturate(1.3);
-    -webkit-text-fill-color: currentColor; color: #e8eefc; animation: none;
-    box-shadow: 0 10px 28px -16px rgba(0, 0, 0, .7), inset 0 1px 0 rgba(255, 255, 255, .06);
+/* The two text tracks keep the same footprint from the server's first paint. */
+/* Keep the overlay's footprint zero while Shared mounts and measures its sticky navbar. */
+body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: calc(-1 * var(--navbar-h)) !important; }
+#page-home .hero .hero-brand {
+    display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px; margin: 0 auto 12px;
+    background: var(--live-home-glass-fill); border: 1px solid var(--live-home-glass-edge); border-radius: var(--radius-pill);
+    font-size: 14px; line-height: 1.25; letter-spacing: normal; color: var(--text-primary);
 }
-#page-home .hero h1.hero-brand .ov-mark { width: 20px; height: 20px; margin: 0; vertical-align: 0; }
-#page-home .hero h1.hero-brand .hb-name {
-    background: linear-gradient(90deg, #5eead4, #a5b4fc 55%, #5eead4); background-size: 200% auto;
-    -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; color: transparent;
-    animation: heroShimmer 9s linear infinite;
+#page-home .hero-brand .hero-mark { width: 16px; height: 16px; margin: 0; }
+@media (max-width: 640px) {
+    #page-home .hero .hero-brand {
+        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; border: 0;
+        overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+    }
 }
-/* An empty mount has no navbar height to offset yet. */
-body.ov-nav-overlay > #navbar-mount:empty { margin-bottom: 0; }
-/* Reserve space for the full localized headline before any slogan arrives. At
-   narrower widths full-width glyphs can wrap more often than English words. */
-#page-home .hero .hero-tagline {
-    --hero-headline-size: clamp(26px, 5.2vw, 46px);
-    --hero-headline-lines: 6;
-    min-block-size: calc(var(--hero-headline-lines) * 1.06 * var(--hero-headline-size));
+.hero .hero-tagline {
+    font-size: clamp(1.65rem, 4vw, 2.5rem); font-weight: 750; letter-spacing: -.035em; line-height: 1.1;
+    color: var(--text-primary); text-wrap: balance; overflow-wrap: anywhere;
+    min-height: calc(2lh + 1px); width: 100%; max-width: 26ch; margin: 0 auto 8px;   /* 1px: two real lines round up a hair */
     display: grid;
-    align-content: center;
-    margin: 0 auto 18px;
-    inline-size: 100%;
-    max-width: 1000px;
 }
-@media (max-width: 640px) { #page-home .hero .hero-tagline { --hero-headline-lines: 8; } }
-@media (max-width: 375px) { #page-home .hero .hero-tagline { --hero-headline-lines: 9; } }
-@media (max-width: 350px) { #page-home .hero .hero-tagline { --hero-headline-lines: 10; } }
-#page-home .hero #hero-tagline-generated[hidden] { display: none; }
-#page-home .hero #hero-tagline-generated {
-    display: block; font-size: var(--hero-headline-size); font-weight: 800; line-height: 1.06; letter-spacing: -.025em; color: #f8fafc;
-    justify-self: stretch;
-    min-inline-size: 0; overflow-wrap: anywhere;
-    text-shadow: 0 2px 24px rgba(0, 0, 0, .45); text-wrap: balance;
+/* Two lines are kept free; a longer line shrinks, then takes the room it needs (app-home.js). It's never cut. The line
+   fills its place and centres its words, so a one-line headline after a two-line one moves no box. */
+.hero-tagline > span { display: block; align-content: center; }
+.hero-tagline > [hidden], .hero-tagline .is-standby { display: none; }
+.hero-rotate { color: var(--accent-light); }
+.hero-say {
+    display: grid; grid-template-rows: minmax(2.6em, auto) 24px; align-items: center;
+    font-size: 15px; margin: 0 auto 16px; max-width: 56ch;
 }
-#page-home .hero #hero-tagline-generated .hero-activity { display: block; }
-#page-home .hero #hero-tagline-generated .hero-rotate {
-    display: inline; font-weight: 800;
-    background: linear-gradient(90deg, #5eead4, #38bdf8 45%, #a78bfa); -webkit-background-clip: text; background-clip: text;
-    -webkit-text-fill-color: transparent; color: transparent; text-shadow: none; filter: drop-shadow(0 2px 14px rgba(56, 189, 248, .28));
+.hero .hero-quip {
+    width: 100%; margin: 0; font-size: inherit; font-weight: 500; line-height: 1.3;
+    color: var(--text-primary); overflow-wrap: anywhere; text-wrap: balance;
 }
-/* Keep the card content-sized inside a slot that fits wide copy and the
-   controls together. Removing Pause or the timer must not move Go Live. */
-.hero .hero-say-slot {
-    --hero-quip-size: 15.5px;
-    --hero-quip-lines: 5;
-    --hero-quip-controls-space: 60px;
-    display: grid;
-    align-items: center;
-    min-block-size: calc(var(--hero-quip-lines) * 1.4 * var(--hero-quip-size) + var(--hero-quip-controls-space));
-    margin: 0 auto 20px;
+.hero-copy-controls {
+    display: flex; justify-content: center; align-items: center; gap: 8px;
+    color: var(--text-secondary); font-size: 12px; line-height: 1.25;
 }
-.hero .hero-say {
-    position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 6px 11px; align-items: start;
-    width: min(100%, 520px); margin: 0 auto; padding: 12px 14px 11px 12px; text-align: left; overflow: hidden;
-    background: rgba(15, 23, 42, .46); border: 1px solid rgba(255, 255, 255, .11); border-radius: 18px;
-    -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3);
-    box-shadow: 0 14px 34px -20px rgba(0, 0, 0, .8), inset 0 1px 0 rgba(255, 255, 255, .05);
+.hero-say-ai { color: var(--accent-light); font-weight: 750; letter-spacing: .06em; }
+.hero-say:not(.is-ai) .hero-say-ai, .hero-slogan-timer[aria-hidden="true"],
+.hero-copy-pause[hidden], html[data-ov-motion="off"] .hero-copy-pause,
+.hero-copy-controls:has([aria-hidden="true"].hero-slogan-timer):has(.hero-copy-pause[hidden]) { display: none; }
+.hero-slogan-timer { color: var(--text-secondary); white-space: nowrap; }
+.hero-slogan-timer b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.hero-copy-pause {
+    display: grid; place-items: center; width: 44px; height: 44px; padding: 15px; margin: -10px -12px -10px -8px;
+    font-size: 14px; border: 0; border-radius: 50%; color: inherit; background: transparent;
 }
-.hero .hero-say-ai {
-    grid-row: 1 / 3; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center;
-    font: 800 11px/1 var(--font-display, system-ui); letter-spacing: .02em; color: #06202a;
-    background: linear-gradient(135deg, #5eead4, #a78bfa); box-shadow: 0 0 0 3px rgba(94, 234, 212, .14);
+.hero-copy-pause:is(:hover, :focus-visible) { background: var(--live-home-glass-fill); color: var(--text-primary); }
+.hero-primary { display: grid; justify-items: center; gap: 12px; width: 100%; }
+.hb-stream {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 24px;
+    min-height: 48px; border: 0; border-radius: var(--radius-pill); font: inherit; font-size: 18px; font-weight: 750;
+    color: oklch(from var(--live-red) .19 .04 h);
+    background: linear-gradient(105deg, oklch(from var(--live-red) .73 c h), oklch(from var(--warning) .8 c 52));
+    box-shadow: 0 6px 16px -8px var(--live-red);
 }
-.hero .hero-say:not(.is-ai) { grid-template-columns: minmax(0, 1fr); }
-.hero .hero-say:not(.is-ai) .hero-say-ai { display: none; }
-.hero .hero-say .hero-quip {
-    display: block; height: auto; margin: 0; max-width: none; text-align: left; place-items: initial;
-    font-size: var(--hero-quip-size); overflow-wrap: anywhere; font-style: normal; font-weight: 500; line-height: 1.4; color: #e8eefc; text-shadow: none;
+.hb-stream small { font-size: 13px; font-weight: 550; }
+.hb-stream:hover { filter: brightness(1.06); }
+.hero-methods {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;
+    width: min(100%, 32rem); margin: 4px auto 0;
 }
-.hero .hero-say .hero-copy-controls { justify-content: space-between; margin: 0; min-height: 0; gap: 10px; }
-.hero .hero-say .hero-copy-controls:has(.hero-slogan-timer[aria-hidden="true"]):has(.hero-copy-pause[hidden]) { display: none; }
-html[data-ov-motion="off"] .hero .hero-say .hero-copy-controls:has(.hero-slogan-timer[aria-hidden="true"]),
-html[data-ov-motion="off"] .hero .hero-say .hero-copy-pause,
-.hero .hero-say .hero-slogan-timer[aria-hidden="true"] { display: none; }
-.hero .hero-say .hero-slogan-timer { min-block-size: 0; font-size: 12px; color: rgba(203, 213, 225, .66); }
-.hero .hero-say .hero-slogan-timer b { font-size: 12px; color: rgba(226, 232, 240, .9); }
-.hero .hero-say .hero-slogan-timer i { color: #fb923c; }
-.hero-say-bar {
-    position: absolute; left: 0; right: 0; bottom: 0; height: 2px; transform-origin: left center; transform: scaleX(var(--p, 0));
-    background: linear-gradient(90deg, #5eead4, #38bdf8, #a78bfa); opacity: .85;
+.hero-methods a {
+    display: grid; justify-items: center; align-content: center; gap: 2px; min-height: 72px; padding: 8px 0;
+    font-size: 14px; line-height: 1.2; color: var(--text-primary); text-decoration: none;
+    background: var(--live-home-glass-fill); border: 1px solid var(--live-home-glass-edge); border-radius: 12px;
 }
-.hero .hero-say:not(.is-ai) .hero-say-bar { display: none; }
-@keyframes hero-say-bar { from { transform: scaleX(0); } to { transform: scaleX(1); } }
-html[data-ov-motion="off"] .hero-say-bar { animation: none !important; }
-
-/* light theme: the same shapes on a light page */
-html[data-theme-mode="light"] #page-home .hero .hero-content > h1.hero-brand { background: rgba(255, 255, 255, .72); border-color: rgba(15, 23, 42, .1); color: #0f172a; }
-html[data-theme-mode="light"] #page-home .hero h1.hero-brand .hb-name { background-image: linear-gradient(90deg, #0d9488, #4f46e5 55%, #0d9488); }
-html[data-theme-mode="light"] #page-home .hero #hero-tagline-generated { color: #0f172a; text-shadow: none; }
-html[data-theme-mode="light"] #page-home .hero #hero-tagline-generated .hero-rotate { background-image: linear-gradient(90deg, #0d9488, #0284c7 45%, #7c3aed); filter: none; }
-html[data-theme-mode="light"] .hero .hero-say { background: rgba(255, 255, 255, .72); border-color: rgba(15, 23, 42, .1); }
-html[data-theme-mode="light"] .hero .hero-say .hero-quip { color: #0f172a; }
-html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer, html[data-theme-mode="light"] .hero .hero-say .hero-slogan-timer b { color: #334155; }
+.hero-methods a > i { font-size: 18px; margin-bottom: 4px; color: var(--accent-light); }
+.hero-methods small { color: var(--text-secondary); font-size: 12px; }
+.hero-methods a:hover { border-color: var(--accent-light); background: var(--bg-hover); }
+.hero-methods a:active, .hb-stream:active { box-shadow: inset 0 0 0 2px currentColor; }
+.hero .hero-golive-note { margin: 0; font-size: 13px; color: var(--text-secondary); }
+.hero-golive-note a { position: relative; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
+.hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0; }
+.hero :is(.hero-copy-pause, .hb-stream, .hero-methods a, .hero-golive-note a):focus-visible { outline: 2px solid var(--accent-light); outline-offset: 2px; }
+@media (max-width: 640px) {
+    #page-home .hero { padding-inline: 12px; }
+    .hero-methods a { font-size: 13px; }
+}
 @media (max-width: 420px) {
-    #page-home .hero .hero-content > h1.hero-brand { margin-bottom: 12px; }
-    #page-home .hero .hero-tagline { --hero-headline-size: clamp(20px, 5.6vw, 24px); margin-bottom: 8px; }
     .hero .hero-net { gap: 3px 5px; margin-top: 6px; }
     .hero .hero-net :is(a, .hn-here, .hn-more) { min-height: 44px; min-width: 44px; justify-content: center; font-size: 13px; padding-inline: 10px !important; }
     .hero .hero-net .hn-here { padding-left: 23px !important; }
     .hero .hero-net .hn-more .hn-faces { display: none; }
-    .hero .hero-say-slot { --hero-quip-size: 15px; --hero-quip-lines: 7; --hero-quip-controls-space: 70px; margin-bottom: 8px; }
-    .hero .hero-say { padding: 11px 12px 10px 11px; }
 }
-@media (max-width: 375px) {
-    .hero .hero-say-slot { --hero-quip-lines: 8; }
-}
-/* light: the chips' names darken toward ink and their glass turns white; the Pause bars turn ink on the white card */
+/* light: the chips' names darken toward ink and their glass turns white */
 html[data-theme-mode="light"] .hero .hero-net a:not(.hn-more), html[data-theme-mode="light"] .hero .hero-net b:not(.hn-here) {
-    color: color-mix(in srgb, var(--c) 62%, #0f172a); background: color-mix(in srgb, var(--c) 10%, rgba(255, 255, 255, .78));
+    color: color-mix(in srgb, var(--c) 48%, #0f172a); background: color-mix(in srgb, var(--c) 10%, rgba(255, 255, 255, .78)); text-shadow: none;
     border-color: color-mix(in srgb, var(--c) 34%, transparent);
 }
-html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause { border-color: rgba(15, 23, 42, .22) !important; background: rgba(255, 255, 255, .6) !important; }
-html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause::before, html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause::after { background: #334155; }
-html[data-theme-mode="light"] .hero .hero-copy-controls .hero-copy-pause[aria-pressed=true]::before { background: none; border-left-color: #334155; }
 
 /* Home glass: use Shared's surface contract when the pin carries it. The local defaults
    mirror that contract until the existing pin moves, and do not affect other routes. */
