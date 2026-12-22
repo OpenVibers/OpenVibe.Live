@@ -9,6 +9,7 @@ const browser = require('openvibe-shared/browser-harness');
 const shared = require('openvibe-shared/files');
 const { document } = require('../server/web/assets');
 const { localChromeArgs } = require('./helpers/chrome-ready');
+const { measureLegalTargets, assertLegalTargets } = require('./helpers/live-polish-probes');
 
 const legalPaths = ['/tos', '/privacy', '/dmca'];
 const server = http.createServer((req, res) => {
@@ -73,6 +74,7 @@ async function checkSavedThemes(chrome, base, width, themes) {
                 assert.equal(savedId, id, label + ' keeps the saved preference');
                 assert.equal(shownMode, mode, label + ' applies the saved theme');
                 assert.deepEqual(rgb(canvas), rgb(variables['--bg-primary']), label + ' uses the saved canvas');
+                assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
             }
         }
     } finally {
@@ -102,6 +104,7 @@ async function checkWithoutScripts(chrome, base, width) {
             assert.ok(contrast(fallback.foreground, fallback.background) >= 4.5, label + ' keeps the date readable');
             assert.equal(fallback.home, 'https://openvibe.live');
             assert.equal(fallback.contact, 'mailto:dmca@openvibe.live');
+            assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
         }
     } finally {
         await page.close();
@@ -148,6 +151,26 @@ async function checkWithoutScripts(chrome, base, width) {
                         assert.equal(measured.mode, mode, label + ' follows the page theme');
                         assert.deepEqual(rgb(measured.body), rgb(variables['--bg-primary']), label + ' uses the theme canvas');
                         assert.equal(measured.overflow, 0, label + ' fits the viewport');
+                        assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
+                        if (route === '/dmca' && width === 390 && id === 'paper') {
+                            const hidden = await page.evaluate(`(() => {
+                                const measure = ${measureLegalTargets};
+                                const hide = (selector, pick) => {
+                                    const element = document.querySelector(selector);
+                                    const style = element.getAttribute('style');
+                                    element.style.setProperty('opacity', '0', 'important');
+                                    try { return pick(measure()).visible; }
+                                    finally {
+                                        if (style === null) element.removeAttribute('style');
+                                        else element.setAttribute('style', style);
+                                    }
+                                };
+                                return [hide('.topbar-brand', (m) => m.brand),
+                                    hide('.page-footer a', (m) => m.links[0]),
+                                    hide('.page-footer', (m) => m.links[0])];
+                            })()`);
+                            assert.deepEqual(hidden, [false, false, false], label + ' detects transparent brand, link and ancestor');
+                        }
                         assert.ok(measured.links.length > 1);
                         for (const [name, color, bg] of measured.links) {
                             assert.ok(contrast(color, bg) >= 4.5, label + ' gives ' + name + ' readable contrast');
@@ -159,7 +182,7 @@ async function checkWithoutScripts(chrome, base, width) {
                 await context.dispose();
             }
         }
-        console.log('legal-links-contrast: Paper and Vibe preview and saved themes, plus all three pages without JavaScript');
+        console.log('legal-links-contrast: visible 44px targets, Paper and Vibe preview and saved themes, and all three pages without JavaScript');
     } finally {
         if (chrome) await chrome.close();
         server.close();
