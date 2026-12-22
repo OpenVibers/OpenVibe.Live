@@ -658,23 +658,25 @@ async function _homeMeta() {
     const title = 'OpenVibe.Live — Free Live Streaming From Your Browser, With or Without OBS';
     const description = 'Free live streaming from your browser or phone, with or without OBS: sub-second WebRTC, WHIP, free RTMP and JSMPEG. No downloads, no follower minimum. Open source, with chat, VODs, clips and multistreaming to Twitch, YouTube and Kick.';
 
-    // Pull the actual live content so the source has real, crawlable text. The home page is the owner's clean
-    // page (L1): a stream labelled 18+ is never listed here, whatever a viewer's prefs say.
-    let live = [];
-    try { live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12); } catch { /* */ }
-    // Each rail waits at most LIST_WAIT_MS: a slow upstream leaves its rail out, never the page.
-    // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
-    let homeStats = null;
-    try { homeStats = { ...await db.getHomeStats() }; } catch { homeStats = null; }
-    if (homeStats) { try { homeStats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ } }
+    // Each read waits at most LIST_WAIT_MS, all at once: a slow upstream leaves its part out, never the page. Live's own
+    // database counts as one (OPS-06): a stalled pool held the home's first byte for every read in turn, while the
+    // heading, the go-live steps and the docs links below need none of them.
     const track = { partial: false };
     const settle = async (promise) => { const r = await _within(promise, LIST_WAIT_MS); if (r === _TIMED_OUT) { track.partial = true; return null; } return r; };
-    let [vods, clips, pastes, stats] = await Promise.all([
-        settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12)),
-        homeStats ? settle(require('../media-proxy/lookups').withArchiveStats(homeStats)) : null,
-    ]);
-    vods = vods || []; clips = clips || []; pastes = pastes || [];
-    const ownerName = async (row, id) => row.display_name || row.username || _nameOf(await _channelOwner(id));
+    // Pull the actual live content so the source has real, crawlable text. The home page is the owner's clean
+    // page (L1): a stream labelled 18+ is never listed here, whatever a viewer's prefs say.
+    const liveRead = settle((async () => require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12))());
+    // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
+    const statsRead = settle((async () => {
+        const s = { ...await db.getHomeStats() };
+        try { s.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ }
+        return s;
+    })());
+    const heroRead = settle(require('../home/routes').heroMoments());
+    const archiveRead = statsRead.then((s) => (s ? settle(require('../media-proxy/lookups').withArchiveStats(s)) : null));
+    let [live, homeStats, vods, clips, pastes, stats] = await Promise.all([liveRead, statsRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12)), archiveRead]);
+    live = live || []; vods = vods || []; clips = clips || []; pastes = pastes || [];
+    const ownerName = async (row, id) => row.display_name || row.username || _nameOf(await settle(_channelOwner(id)));
 
     const liveItems = live.map(s => ({ url: `/@${s.username}`, name: s.title || `${s.display_name || s.username} live`, by: s.display_name || s.username, meta: s.category || 'live' }));
     const vodItems = (await Promise.all(vods.map(async v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: await ownerName(v, v.user_id), meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short }))));
@@ -736,7 +738,7 @@ async function _homeMeta() {
     // The hero's first AI-moment frame is the page's largest paint; named here, it is fetched with the HTML and
     // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
     let heroImage = null;
-    try { const first = (await require('../home/routes').heroMoments())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
+    try { const first = ((await heroRead) || [])[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
     return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
