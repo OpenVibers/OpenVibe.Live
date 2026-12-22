@@ -8,6 +8,10 @@
  *     to ready or failed, says so once per retry, keeps the pending cut across a "reload" and resumes it
  *     (a trim's cut with the trim handlers, by its kind), and forgets a job the server no longer knows.
  *   - the clip editor's Save ignores a second press while it runs (a second trim would narrow the clip again).
+ *   - a clip deleted in the editor is dropped (OVClipJobs.drop): its pending cut gives no "saved" and opens no editor,
+ *     even when the poll was already on its way.
+ *   - the editor's Save and Delete name the account that opened it (X-OV-Expected-Account): the server refuses another
+ *     account (409) before it reads or writes anything; without the header (API clients) nothing changes.
  *
  *   node test/clip-cut-job.test.js
  */
@@ -49,6 +53,11 @@ console.error = () => {};
         mjob_01M3BBBBBBBBBBBBBBBBBBBBBB: { id: 'mjob_01M3BBBBBBBBBBBBBBBBBBBBBB', type: 'object.sprite', status: 'succeeded', attempts: 1, max_attempts: 3, params: {}, error: null },
     };
     media.getClip = async (id) => { const c = CLIPS[Number(id)]; if (!c) throw new media.MediaApiError('not found', 404, null); return c; };
+    const mediaCalls = [];
+    media.deleteClip = async (id) => { mediaCalls.push(['delete', Number(id)]); return {}; };
+    media.trimClip = async (id) => { mediaCalls.push(['trim', Number(id)]); return { status: 'ready' }; };
+    media.updateClip = async (id) => { mediaCalls.push(['update', Number(id)]); return {}; };
+    require('../server/media-proxy/purge').afterDelete = async () => {};
     media.getJob = async (id) => { const j = JOBS[id]; if (!j) throw new media.MediaApiError('No such job', 404, null); return { job: j }; };
 
     const express = require('express');
@@ -76,6 +85,30 @@ console.error = () => {};
     JOBS[A] = { ...JOBS[A], status: 'failed', attempts: 1, error: 'No decodable footage in that window' };
     r = await get(`/api/clips/10/job?job=${A}`, 3);
     assert.strictEqual(r.body.job.error, 'No decodable footage in that window', 'a failed cut says why');
+
+    // ── Save and Delete act as the account that opened the editor ──
+    const send = async (method, p, user, expected, body) => {
+        const headers = { 'x-test-user': String(user), 'content-type': 'application/json' };
+        if (expected !== undefined) headers['x-ov-expected-account'] = expected;
+        const res = await fetch(base() + p, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        return { status: res.status, body: await res.json().catch(() => null) };
+    };
+    const reads = [];
+    const getClip = media.getClip;
+    media.getClip = async (id) => { reads.push(Number(id)); return getClip(id); };
+    for (const [method, p, body] of [['DELETE', '/api/clips/11'], ['POST', '/api/clips/11/trim', { start: 1, end: 5, title: 'Cut' }]]) {
+        for (const expected of ['4', '', '03']) {
+            r = await send(method, p, 3, expected, body);
+            assert.deepStrictEqual([r.status, r.body.code], [409, 'account_changed'], `${method} ${p} as 3 for "${expected}": refused`);
+        }
+        assert.deepStrictEqual([reads, mediaCalls], [[], []], `${method}: another account reads and writes nothing`);
+        const plainAnswer = await send(method, p, 3, undefined, body);
+        const sameAccount = await send(method, p, 3, '3', body);
+        assert.notStrictEqual(plainAnswer.status, 409, `${method} without the header: as before`);
+        assert.deepStrictEqual([sameAccount.status, sameAccount.body], [plainAnswer.status, plainAnswer.body], `${method}: the opener's own account passes the check`);
+        reads.length = 0; mediaCalls.length = 0;
+    }
+    media.getClip = getClip;
 
     // ── The client helper, against a scripted server ──
     const src = fs.readFileSync(path.join(__dirname, '../public/js/ov-clip-jobs.js'), 'utf8');
@@ -151,11 +184,33 @@ console.error = () => {};
     await settle(); await drain();
     assert.deepStrictEqual(seen5, ['trim saved'], 'a resumed trim does not reopen the editor');
 
-    // The editor's Save ignores a second press (Enter in the title field) while the first save runs.
+    // The editor's Save ignores a second press (Enter in the title field) while the first save runs (its dialog in
+    // Chrome: test/clip-dialog-delete-chrome.test.js).
     const player = fs.readFileSync(path.join(__dirname, '../public/js/stream-player.js'), 'utf8');
-    assert.ok(/const doSave = async \(\) => \{\s*(\/\/[^\n]*\n\s*)*if \(saveBtn\.disabled\) return;/.test(player), 'doSave returns while a save is running');
-    assert.ok(/OVClipJobs\.resume\(_clipCutHandlers, \{ trim: _clipTrimHandlers \}\)/.test(player) && /follow\(clipId, data\.job_id, _clipTrimHandlers, 'trim'\)/.test(player),
+    const editor = fs.readFileSync(path.join(__dirname, '../public/js/clip-editor.js'), 'utf8');
+    assert.ok(/const doSave = async \(\) => \{\s*(\/\/[^\n]*\n\s*)*if \(work\.busy \|\| work\.gone\) return;/.test(editor), 'doSave returns while a save is running');
+    assert.ok(/OVClipJobs\.resume\(_clipCutHandlers, \{ trim: _clipTrimHandlers \}\)/.test(player) && /follow\(clipId, data\.job_id, _clipTrimHandlers, 'trim'\)/.test(editor),
         'the editor follows its trim as a trim, and a reload resumes it so');
+
+    // A clip deleted in the editor: its trim's cut, already answered "succeeded" on the way, says nothing; a cut not yet
+    // polled again stops; both are forgotten; another clip's cut goes on.
+    const w7 = makeWindow();
+    vm.runInNewContext(src, w7);
+    const seen7 = [];
+    script.mjob_7 = [{ status: 200, body: { job: { status: 'succeeded' }, clip: { id: 17 } } }];
+    script.mjob_8 = [{ status: 200, body: { job: { status: 'running', attempts: 0 } } }, { status: 200, body: { job: { status: 'succeeded' }, clip: { id: 17 } } }];
+    script.mjob_9 = [{ status: 200, body: { job: { status: 'succeeded' }, clip: { id: 18 } } }];
+    polls.length = 0;
+    w7.OVClipJobs.follow(17, 'mjob_7', { onReady: () => seen7.push('trim saved') }, 'trim');
+    w7.OVClipJobs.follow(18, 'mjob_9', { onReady: () => seen7.push('other clip ready') });
+    w7.OVClipJobs.drop(17);
+    await settle(); await drain();
+    w7.OVClipJobs.follow(17, 'mjob_8', { onReady: () => seen7.push('editor reopened') });
+    await settle();
+    w7.OVClipJobs.drop('17');
+    await drain();
+    assert.deepStrictEqual([seen7, polls, plain(w7.OVClipJobs.pending())], [['other clip ready'], ['mjob_7', 'mjob_9', 'mjob_8'], []],
+        'a deleted clip gets no "saved" and no editor');
 
     // A job the server no longer knows (or no longer shows this person) is dropped silently.
     const w3 = makeWindow();

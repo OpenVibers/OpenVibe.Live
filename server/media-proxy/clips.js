@@ -35,6 +35,19 @@ async function refuse(req, res, clip, message) {
     return res.status(403).json({ error: message });
 }
 
+/**
+ * The clip editor's Save and Delete name the account that opened the dialog (X-OV-Expected-Account,
+ * public/js/clip-editor.js): when the request now signs in as another one (accounts switched in another tab, or a
+ * token refresh brought another), it is refused before anything is read or written. A caller that does not send the
+ * header (an API client) is unchanged.
+ */
+function otherAccount(req, res) {
+    const expected = req.get('X-OV-Expected-Account');
+    if (expected === undefined || String(req.user.id) === expected) return false;
+    res.status(409).json({ error: 'You changed accounts since opening this clip: nothing was changed', code: 'account_changed' });
+    return true;
+}
+
 /** An auto-clip: cut by Live's auto-clip job (Media's auto_generated), not by a person. */
 const isAiClip = (c) => !!(c && (c.auto_generated === true || Number(c.auto_generated) === 1));
 
@@ -544,6 +557,7 @@ router.post('/bulk', requireAuth, async (req, res) => {
 });
 
 router.delete('/:id', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
     try {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
@@ -568,6 +582,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
  *   the editor follows (GET /api/clips/:id/job).
  */
 router.post('/:id/trim', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
     try {
         if (!/^\d+$/.test(req.params.id)) return clipNotFound(res);
         let clip;

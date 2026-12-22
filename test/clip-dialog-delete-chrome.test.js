@@ -1,7 +1,16 @@
 'use strict';
 /**
- * The dialog after making a clip has Delete (the owner: "add delete clip button with no warning"): one press sends one DELETE and
- * closes the dialog; no confirm; a refusal says why and leaves the dialog usable; Save cannot run beside it.
+ * The dialog after making a clip has Delete (the owner: "add delete clip button with no warning"), in real Chromium at
+ * 390 and 1280 px, in Paper and in Vibe, with the site's api() (public/js/app.js) and a scripted server:
+ *   - one press sends one DELETE and closes the dialog; no confirm; a refusal says why and leaves the dialog usable;
+ *   - "Clip deleted" only when the server confirms it: a 404 (also the answer for a clip this account may not see) is a
+ *     refusal, not a success;
+ *   - the work on a clip outlives its dialog: Save → Skip → reopen → Delete, Delete → Skip → reopen → Save, and Delete
+ *     twice over two dialogs never run side by side, a deleted clip's dialogs close, it does not open again, and its
+ *     pending cuts are dropped (OVClipJobs.drop);
+ *   - Save and Delete act as the account that opened the dialog: the request names it (X-OV-Expected-Account), also on
+ *     api()'s retry after a token refresh, and the dialog closes when the page's account changes;
+ *   - Delete's words read at 4.5:1 or better on the dialog in both themes (the theme's --danger-text), 44 px targets.
  *
  *   node test/clip-dialog-delete-chrome.test.js
  */
@@ -10,71 +19,185 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const h = require('openvibe-shared/browser-harness');
+const shared = require('openvibe-shared/files');
+const { localChromeArgs } = require('./helpers/chrome-ready');
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('clip-dialog-delete: skipped (no Chrome)'); process.exit(0); }
 
 const root = path.join(__dirname, '..');
-const source = fs.readFileSync(path.join(root, 'public/js/stream-player.js'), 'utf8');
-const from = source.indexOf('function _buildClipTrimModal(');
-const dialog = source.slice(from, source.indexOf('\n}\n', from) + 3);
-assert.ok(from > 0 && dialog.includes('clip-trim-save'), 'the dialog is where it was');
+const appJs = fs.readFileSync(path.join(root, 'public/js/app.js'), 'utf8');
+const from = appJs.indexOf('async function api(');
+const apiSource = appJs.slice(from, appJs.indexOf('\n}\n', from) + 3);
+assert.ok(from > 0 && apiSource.includes('tryRefreshToken()'), 'the site\'s api() is where it was');
 
-const html = `<!doctype html><html data-theme-mode="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><title>Clip</title></head><body><script>
-window.calls = []; window.toasts = []; window.asked = 0; window.confirm = () => { window.asked++; return false; };
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><script src="/theme-loader.js"></script><link rel="stylesheet" href="/style.css"><title>Clip</title></head><body><script>
+var currentUser = { id: 7 };
+var API = '';
+var token = 'tok-7';
+localStorage.setItem('token', 'tok-7');   // the editor's Save reads it there
+var refreshes = 0;
+function authHeaders() { return { Authorization: 'Bearer ' + token }; }
+async function tryRefreshToken() { refreshes++; token = 'tok-8'; return true; }   // the refresh brought another account
+${apiSource}
+window.calls = []; window.toasts = []; window.asked = 0; window.drops = []; window.follows = [];
+window.confirm = () => { window.asked++; return false; };
 window.toast = (text, kind) => window.toasts.push([kind, text]);
-window.api = (url, o = {}) => new Promise((ok, no) => { window.calls.push([o.method || 'GET', url]); window.answer = { ok, no }; });
-const _clipTrimHandlers = {};
-${dialog}
-window.show = () => _buildClipTrimModal(42, 30, 'A good one');
-</script></body></html>`;
+window.OVClipJobs = { drop: (id) => drops.push(id), follow: (...a) => follows.push(a) };
+var _clipTrimHandlers = {};
+const pending = [];
+const realFetch = window.fetch.bind(window);
+window.fetch = (url, o = {}) => {
+    if (!String(url).startsWith('/api/clips/')) return realFetch(url, o);
+    const hd = o.headers || {};
+    calls.push([o.method || 'GET', String(url), hd['X-OV-Expected-Account'] ?? null, hd.Authorization ?? null]);
+    return new Promise((ok) => pending.push(ok));
+};
+window.reply = (status, body) => pending.shift()({ ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body });
+window.show = (id = 42) => _buildClipTrimModal(id, 30, 'A good one');
+</script><script src="/clip-editor.js"></script></body></html>`;
+const files = {
+    '/style.css': [path.join(root, 'public/css/style.css'), 'text/css'],
+    '/clip-editor.js': [path.join(root, 'public/js/clip-editor.js'), 'text/javascript'],
+    '/theme-loader.js': [shared.path('theme-loader.js'), 'text/javascript'],
+};
 const server = http.createServer((req, res) => {
-    if (req.url === '/') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(html); }
-    if (req.url === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(html); }
+    if (files[url.pathname]) { res.writeHead(200, { 'content-type': files[url.pathname][1] }); return res.end(fs.readFileSync(files[url.pathname][0])); }
     res.writeHead(404); return res.end();
 });
 
-const OPEN = '!!document.getElementById("clip-trim-overlay")';
-const PRESS = 'document.getElementById("clip-trim-delete").click()';
-const STATE = `(() => { const q = (id) => document.getElementById(id); return { open: ${OPEN}, calls, toasts, asked,
-    del: q('clip-trim-delete')?.disabled, save: q('clip-trim-save')?.disabled }; })()`;
+const q = (id) => `document.getElementById(${JSON.stringify(id)})`;
+const OPEN = `!!${q('clip-trim-overlay')}`;
+const OPENED = `document.querySelectorAll('#clip-trim-overlay').length`;
+const DELETE = `${q('clip-trim-delete')}.click()`;
+const SAVE = `${q('clip-trim-save')}.click()`;
+const SKIP = `${q('clip-trim-skip')}.click()`;
+const KEY = (key) => `${q('clip-trim-title')}.dispatchEvent(new KeyboardEvent('keydown', { key: '${key}' }))`;
+const STATE = `(() => ({ open: ${OPENED}, calls, toasts, asked, drops, refreshes,
+    del: ${q('clip-trim-delete')}?.disabled ?? null, save: ${q('clip-trim-save')}?.disabled ?? null }))()`;
+const STATE_KEYS = 'open, calls, toasts, asked, drops, refreshes, del, save';
+const reset = 'calls.length = 0; toasts.length = 0; drops.length = 0; refreshes = 0; token = "tok-7"';
+const DEL = (id, as = '7', auth = 'Bearer tok-7') => ['DELETE', `/api/clips/${id}`, as, auth];
+const TRIM = (id) => ['POST', `/api/clips/${id}/trim`, '7', 'Bearer tok-7'];
+
+/** WCAG contrast of the Delete button's words over what is painted under them (any colour syntax, through a canvas). */
+const CONTRAST = `(() => {
+    const x = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    const rgba = (c) => { x.clearRect(0, 0, 1, 1); x.fillStyle = '#0000'; x.fillStyle = c; x.fillRect(0, 0, 1, 1); const d = x.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
+    const over = (top, under) => top.slice(0, 3).map((v, i) => v * top[3] + under[i] * (1 - top[3]));
+    const button = ${q('clip-trim-delete')};
+    const chain = [];
+    for (let el = button; el; el = el.parentElement) chain.unshift(getComputedStyle(el).backgroundColor);
+    let ground = [255, 255, 255];
+    for (const c of chain) ground = over(rgba(c), ground);
+    const ink = over(rgba(getComputedStyle(button).color), ground);
+    const lum = (c) => { const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    const [a, b] = [lum(ink), lum(ground)].sort((m, n) => n - m);
+    return { ratio: Math.round((a + 0.05) / (b + 0.05) * 100) / 100, ink, ground, theme: document.documentElement.getAttribute('data-ov-trying') };
+})()`;
 
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-    const browser = await h.launch({});
+    const browser = await h.launch({ args: localChromeArgs });
     try {
         for (const width of [390, 1280]) {
-            const p = await h.openPage(browser, await browser.newContext(), { width, height: 800 });
-            await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 5000 });
-            await p.evaluate('show()');
+            for (const theme of ['paper', 'vibe']) {
+                const label = `${width} ${theme}`;
+                const p = await h.openPage(browser, await browser.newContext(), { width, height: 800 });
+                await p.goto(`http://127.0.0.1:${server.address().port}/?ov-try=${theme}`, { maxMs: 8000 });
+                const st = async () => p.evaluate(STATE);
+                const pick = (s, keys) => Object.fromEntries(keys.split(', ').map((k) => [k, s[k]]));
+                await p.evaluate('show()');
 
-            const box = await p.evaluate(`(() => { const r = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return { l: b.left, r: b.right, h: b.height, t: b.top }; };
-                return { del: r('clip-trim-delete'), skip: r('clip-trim-skip'), save: r('clip-trim-save'), name: document.getElementById('clip-trim-delete').textContent.trim(),
-                    wide: document.documentElement.scrollWidth <= innerWidth }; })()`);
-            assert.equal(box.name, 'Delete');
-            assert.ok(Math.min(box.del.h, box.skip.h, box.save.h) >= 44 && box.wide, `${width}: a full-size button, no sideways scroll: ${JSON.stringify(box)}`);
-            assert.ok(box.del.r + 8 <= box.skip.l && box.skip.r <= box.save.l && Math.abs(box.del.t - box.save.t) < 4, `${width}: Delete stands apart from Save, on its line`);
+                // ── How it looks ──
+                const box = await p.evaluate(`(() => { const r = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return { l: b.left, r: b.right, h: b.height, t: b.top }; };
+                    return { del: r('clip-trim-delete'), skip: r('clip-trim-skip'), save: r('clip-trim-save'), name: ${q('clip-trim-delete')}.textContent.trim(),
+                        wide: document.documentElement.scrollWidth <= innerWidth }; })()`);
+                assert.equal(box.name, 'Delete');
+                assert.ok(Math.min(box.del.h, box.skip.h, box.save.h) >= 44 && box.wide, `${label}: full-size buttons, no sideways scroll: ${JSON.stringify(box)}`);
+                assert.ok(box.del.r + 8 <= box.skip.l && box.skip.r <= box.save.l && Math.abs(box.del.t - box.save.t) < 4, `${label}: Delete stands apart from Save, on its line`);
+                const ink = await p.evaluate(CONTRAST);
+                assert.equal(ink.theme, theme, `${label}: the theme is applied`);
+                assert.ok(ink.ratio >= 4.5, `${label}: Delete reads at ${ink.ratio}:1 (${JSON.stringify(ink)})`);
 
-            // refused: it says why, and everything works again
-            await p.evaluate(`${PRESS}; ${PRESS}; document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))`);
-            assert.deepEqual(await p.evaluate(STATE), { open: true, calls: [['DELETE', '/clips/42']], toasts: [], asked: 0, del: true, save: true }, `${width}: one press, one request, no Save beside it`);
-            await p.evaluate('answer.no({ status: 403, message: "Not authorized to delete this clip" })');
-            assert.deepEqual(await p.evaluate(STATE), {
-                open: true, calls: [['DELETE', '/clips/42']], toasts: [['error', 'Not authorized to delete this clip']], asked: 0, del: false, save: false,
-            }, `${width}: a refusal leaves the dialog as it was`);
+                // ── Refused: it says why, and everything works again ──
+                await p.evaluate(`${DELETE}; ${DELETE}; ${KEY('Enter')}`);
+                assert.deepEqual(pick(await st(), STATE_KEYS), { open: 1, calls: [DEL(42)], toasts: [], asked: 0, drops: [], refreshes: 0, del: true, save: true },
+                    `${label}: one press, one request naming the account, no Save beside it`);
+                await p.evaluate('reply(403, { error: "Not authorized to delete this clip" })');
+                assert.deepEqual(pick(await st(), 'open, toasts, del, save'), { open: 1, toasts: [['error', 'Clip not deleted: Not authorized to delete this clip']], del: false, save: false },
+                    `${label}: a refusal leaves the dialog as it was`);
 
-            await p.evaluate(PRESS);
-            await p.evaluate('answer.ok({ message: "Clip deleted" })');
-            const done = await p.evaluate(STATE);
-            assert.equal(done.open, false, `${width}: deleted: the dialog closes`);
-            assert.deepEqual([done.calls.length, done.asked, done.toasts.at(-1)], [2, 0, ['success', 'Clip deleted']]);
+                // ── A 404 is not a deletion ──
+                await p.evaluate(`${reset}; ${DELETE}`);
+                await p.evaluate('reply(404, { error: "Clip not found" })');
+                assert.deepEqual(pick(await st(), 'open, toasts, drops, del'), { open: 1, toasts: [['error', 'Clip not deleted: Clip not found']], drops: [], del: false },
+                    `${label}: a 404 says the clip was not deleted, and the dialog stays`);
 
-            // already gone (deleted in another tab): the same end
-            await p.evaluate(`show(); ${PRESS}`);
-            await p.evaluate('answer.no({ status: 404, message: "Clip not found" })');
-            assert.equal(await p.evaluate(OPEN), false, `${width}: a clip that is gone is deleted`);
-            await p.close();
+                // ── Deleted ──
+                await p.evaluate(`${reset}; ${DELETE}`);
+                await p.evaluate('reply(200, { message: "Clip deleted" })');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, asked, drops'), { open: 0, calls: [DEL(42)], toasts: [['success', 'Clip deleted']], asked: 0, drops: [42] },
+                    `${label}: deleted: the dialog closes, its cuts are dropped`);
+                await p.evaluate('show()');
+                assert.equal(await p.evaluate(OPEN), false, `${label}: a deleted clip does not open again`);
+
+                // ── Save → Skip → reopen → Delete: Delete waits for the save ──
+                await p.evaluate(`${reset}; show(43); ${SAVE}`);
+                await p.evaluate(`${SKIP}; show(43)`);
+                assert.deepEqual(pick(await st(), 'open, calls, del, save'), { open: 1, calls: [TRIM(43)], del: true, save: true }, `${label}: the reopened dialog waits for the save`);
+                await p.evaluate(`${DELETE}; ${KEY('Enter')}`);
+                assert.deepEqual((await st()).calls, [TRIM(43)], `${label}: no Delete or second Save beside the save`);
+                await p.evaluate('reply(200, { id: 43, title: "A good one", unchanged: false, status: "ready", job_id: null })');
+                assert.deepEqual(pick(await st(), 'open, toasts, del, save'), { open: 1, toasts: [['success', 'Clip trimmed & saved!']], del: false, save: false },
+                    `${label}: once saved, the open dialog is usable again`);
+                await p.evaluate(DELETE);
+                await p.evaluate('reply(200, { message: "Clip deleted" })');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, drops'), { open: 0, calls: [TRIM(43), DEL(43)], toasts: [['success', 'Clip trimmed & saved!'], ['success', 'Clip deleted']], drops: [43] },
+                    `${label}: then deleted, and nothing said after it`);
+
+                // ── Delete → Skip → reopen → Save: the reopened dialog closes when the delete lands ──
+                await p.evaluate(`${reset}; show(44); ${DELETE}`);
+                await p.evaluate(`${SKIP}; show(44); ${SAVE}; ${KEY('Enter')}`);
+                assert.deepEqual(pick(await st(), 'open, calls, del, save'), { open: 1, calls: [DEL(44)], del: true, save: true }, `${label}: no Save beside the delete`);
+                await p.evaluate('reply(200, { message: "Clip deleted" })');
+                await p.evaluate('show(44)');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, drops'), { open: 0, calls: [DEL(44)], toasts: [['success', 'Clip deleted']], drops: [44] },
+                    `${label}: the clip's dialogs close and it does not open again`);
+
+                // ── Delete twice over two dialogs: one request at a time ──
+                await p.evaluate(`${reset}; show(45); ${DELETE}`);
+                await p.evaluate(`${KEY('Escape')}; show(45); ${DELETE}`);
+                assert.deepEqual((await st()).calls, [DEL(45)], `${label}: the second Delete waits for the first`);
+                await p.evaluate('reply(502, { error: "Media service unavailable" })');
+                assert.deepEqual(pick(await st(), 'open, toasts, del'), { open: 1, toasts: [['error', 'Clip not deleted: Media service unavailable']], del: false }, `${label}: a failure frees the open dialog`);
+                await p.evaluate(DELETE);
+                await p.evaluate('reply(200, { message: "Clip deleted" })');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts'), { open: 0, calls: [DEL(45), DEL(45)], toasts: [['error', 'Clip not deleted: Media service unavailable'], ['success', 'Clip deleted']] },
+                    `${label}: and its own press deletes once`);
+
+                // ── The account that opened it ──
+                await p.evaluate(`${reset}; show(46); currentUser = { id: 8 }; window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
+                assert.deepEqual(pick(await st(), 'open, calls'), { open: 0, calls: [] }, `${label}: another account signed in: the dialog closes`);
+                for (const press of [DELETE, SAVE]) {
+                    await p.evaluate(`currentUser = { id: 7 }; show(46); currentUser = { id: 8 }; ${press}`);
+                    assert.deepEqual(pick(await st(), 'open, calls'), { open: 0, calls: [] }, `${label}: switched without an event: ${press} sends nothing`);
+                }
+                await p.evaluate('currentUser = null; show(46)');
+                assert.equal(await p.evaluate(OPEN), false, `${label}: nobody signed in: no dialog`);
+                // A token refresh that brings another account: api() retries with the opener's name, the server refuses it.
+                await p.evaluate(`currentUser = { id: 7 }; show(46); ${DELETE}`);
+                await p.evaluate('reply(401, { error: "Token expired" })');
+                assert.deepEqual(pick(await st(), 'calls, refreshes'), { calls: [DEL(46), DEL(46, '7', 'Bearer tok-8')], refreshes: 1 }, `${label}: the retry still names the account that opened the dialog`);
+                await p.evaluate('reply(409, { error: "You changed accounts since opening this clip: nothing was changed", code: "account_changed" })');
+                assert.deepEqual(pick(await st(), 'open, toasts, drops, del'), {
+                    open: 1, toasts: [['error', 'Clip not deleted: You changed accounts since opening this clip: nothing was changed']], drops: [], del: false,
+                }, `${label}: refused, and not called deleted`);
+                await p.close();
+            }
         }
-        console.log('clip-dialog-delete: one press, one DELETE, no question; a refusal keeps the dialog');
+        console.log('clip-dialog-delete: one press, one DELETE, no question; success only when confirmed; one action per clip over its dialogs; the opener\'s account only; 4.5:1 in Paper and Vibe');
     } finally {
         await browser.close();
         server.close();

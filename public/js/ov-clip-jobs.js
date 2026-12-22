@@ -8,6 +8,7 @@
  *   OVClipJobs.follow(clipId, jobId, { onReady(clip), onFailed(message), onRetry(job) }, kind?)
  *   OVClipJobs.resume({ onReady, onFailed, onRetry }, byKind?)   follow what an earlier page left pending
  *   OVClipJobs.pending()                                  [{ clipId, jobId, kind, at }]
+ *   OVClipJobs.drop(clipId)                               a clip deleted on this page: its cuts are no longer followed
  *
  * `kind` names what the cut is for ('trim': a clip cut down in its editor), so a reload resumes it with that kind's
  * handlers (byKind[kind]) instead of a new clip's (which open the editor again); without one, the first handlers.
@@ -16,7 +17,7 @@
     'use strict';
     var KEY = 'ov_clip_jobs';
     var MAX_AGE_MS = 30 * 60 * 1000;
-    var followed = {};
+    var followed = {};   // jobId -> its clip's id, while this page follows it
 
     function load() {
         try {
@@ -42,14 +43,16 @@
     function follow(clipId, jobId, h, kind) {
         h = h || {};
         if (!clipId || !jobId || followed[jobId]) return;
-        followed[jobId] = true;
+        followed[jobId] = String(clipId);
         remember(clipId, jobId, kind);
         var started = Date.now(), tries = 0, retried = 0;
         (function poll() {
+            if (!followed[jobId]) return;
             if (Date.now() - started > MAX_AGE_MS) { forget(jobId); return; }
             fetch('/api/clips/' + encodeURIComponent(clipId) + '/job?job=' + encodeURIComponent(jobId), { headers: headers(), credentials: 'same-origin' })
                 .then(function (r) { return r.status === 404 || r.status === 403 ? { gone: true } : (r.ok ? r.json() : null); })
                 .then(function (d) {
+                    if (!followed[jobId]) return;   // dropped while this poll ran
                     if (d && d.gone) { forget(jobId); return; }
                     var job = d && d.job;
                     if (job && job.status === 'succeeded') { forget(jobId); if (h.onReady) h.onReady(d.clip || { id: clipId }); return; }
@@ -70,5 +73,12 @@
         });
     }
 
-    window.OVClipJobs = { follow: follow, resume: resume, pending: load };
+    // The clip editor's Delete (clip-editor.js): no "saved" toast or reopened editor for a clip that is gone.
+    function drop(clipId) {
+        var id = String(clipId);
+        load().forEach(function (e) { if (String(e.clipId) === id) forget(e.jobId); });
+        Object.keys(followed).forEach(function (jobId) { if (followed[jobId] === id) delete followed[jobId]; });
+    }
+
+    window.OVClipJobs = { follow: follow, resume: resume, pending: load, drop: drop };
 })();
