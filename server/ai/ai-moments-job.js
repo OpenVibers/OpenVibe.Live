@@ -368,11 +368,14 @@ function _dedupePastes() { /* moved to Media — sig-dedup happens pre-post */ }
 // stream memories, filtered by the shared freshness policy (clip-policy.js): footage from the
 // last 48h normally; the archive only after 72h of site quietness, one archival clip per UTC day.
 // Media down → an empty pool (and never "quiet": an outage does not open the archive).
+let _poolAnswered = false;   // Media answered the last pool listing (an outage judges nothing)
 async function _momentPool(limit) {
+    _poolAnswered = false;
     try {
         const now = Date.now();
         const r = await media.listVods({ limit: Math.max(24, limit * 2), order: 'newest' });
         const all = r?.vods || (Array.isArray(r) ? r : []);
+        _poolAnswered = !!r;
         const history = require('../streaming/stream-history');
         const site = clipPolicy.siteStatus({ now, ...await clipPolicy.siteActivity(db, { now }), upstreamHealthy: true });
         let clipLog = [];
@@ -405,7 +408,7 @@ async function _momentPool(limit) {
             const channel = ch ? { quiet: ch.quiet, newest: ch.stream_id ? v.stream_id === ch.stream_id : v.id === ch.vod_id } : null;
             const verdict = clipPolicy.classifySource({ vod: v, stream, part, now, site, channel });
             if (!verdict.ok || (verdict.archival && !archivalAllowed)) continue;
-            rows.push({ ...v, archival: verdict.archival, captured_at: verdict.capturedAt, age_hours: verdict.ageHours, peak_viewers: stream ? stream.peak_viewers : 0 });
+            rows.push({ ...v, archival: verdict.archival, captured_at: verdict.capturedAt, ended_at: verdict.endedAt, age_hours: verdict.ageHours, peak_viewers: stream ? stream.peak_viewers : 0 });
             if (rows.length >= limit) break;
         }
         if (rows.length) {
@@ -429,7 +432,7 @@ async function _momentPool(limit) {
                     peak_viewers: Number(v.peak_viewers) || 0, created_at: v.created_at || null,
                     clip_count: Number(v.clip_count) || 0,
                     memory_count, archival: !!v.archival,
-                    captured_at: v.captured_at, age_hours: v.age_hours,
+                    captured_at: v.captured_at, ended_at: v.ended_at, age_hours: v.age_hours,
                 };
             })));
         }
@@ -440,18 +443,59 @@ async function _momentPool(limit) {
 /**
  * The hero set after a run: this run's moments first, then the last set's (not the same VOD), up to the target. A run
  * that found little or nothing used to replace the set with what it found, and the home hero went empty (11-03: a run
- * where the AI declined every VOD left 0 moments for six hours).
+ * where the AI declined every VOD left 0 moments for six hours). An earlier moment is carried only while `stillFresh`
+ * says the freshness policy still allows it (heroStillFresh); without that check nothing is carried.
  */
-function keepHeroFull(fresh, previous, target) {
+function keepHeroFull(fresh, previous, target, stillFresh) {
     const out = [...(fresh || [])];
     const vods = new Set(out.map((m) => m && m.vodId));
+    const keep = typeof stillFresh === 'function' ? stillFresh : () => false;
     for (const m of Array.isArray(previous) ? previous : []) {
         if (out.length >= target) break;
-        if (!m || vods.has(m.vodId)) continue;
+        if (!m || vods.has(m.vodId) || !keep(m)) continue;
         vods.add(m.vodId);
         out.push(m);
     }
     return out;
+}
+
+/**
+ * What a hero moment needs for the freshness policy to be asked again on a later run: when its stream ended, when its
+ * footage was captured, whether it was an archive pick, and whose channel it is.
+ */
+function heroStamp(m, v) {
+    return { ...m, endedAt: v && v.ended_at != null ? v.ended_at : null, capturedAt: v && v.captured_at != null ? v.captured_at : null,
+        archival: !!(v && v.archival), userId: v && v.user_id != null ? Number(v.user_id) : null };
+}
+
+/**
+ * Whether a moment from an earlier run may stay on the home, by the same policy that picks new ones (clip-policy.js).
+ * The home kept every earlier moment whenever a run found fewer than its target, and kept the whole set when no source
+ * was fresh at all, so months-old footage stayed up on an active site. A moment stays while its stream ended inside the
+ * freshness window; past it, only while the site is quiet, or while it was an archive pick and its channel is still
+ * quiet (no new stream, so it is still that channel's newest). A moment with no stamp (made before them) has no known
+ * age and goes, as an unknown-age source does.
+ */
+function heroStillFresh(m, { now = Date.now(), site = { quiet: false }, quietChannels = new Set() } = {}) {
+    if (!m) return false;
+    const channel = m.archival && m.userId != null && quietChannels.has(Number(m.userId)) ? { quiet: true, newest: true } : null;
+    return clipPolicy.classifySource({ vod: { captured_at: m.capturedAt }, stream: { ended_at: m.endedAt }, now, site, channel }).ok;
+}
+
+/**
+ * heroStillFresh with the site's state, and the channels of the earlier set's archive picks, read once per run. Only
+ * after Media answered the pool listing: during an outage nothing is judged, and the run leaves the set as it is.
+ */
+async function _heroFreshCheck(previous) {
+    const now = Date.now();
+    const site = clipPolicy.siteStatus({ now, ...await clipPolicy.siteActivity(db, { now }), upstreamHealthy: true });
+    const quietChannels = new Set();
+    const users = new Set((Array.isArray(previous) ? previous : []).filter((m) => m && m.archival && m.userId != null).map((m) => Number(m.userId)));
+    for (const id of users) {
+        const lastAt = clipPolicy.streamActivityAt(await clipPolicy.latestStreamForUser(db, id), now);
+        if (clipPolicy.channelStatus({ now, lastStreamAt: lastAt }).quiet) quietChannels.add(id);
+    }
+    return (m) => heroStillFresh(m, { now, site, quietChannels });
 }
 
 async function tick(opts = {}) {
@@ -479,10 +523,22 @@ async function tick(opts = {}) {
         // fill in if Media is unreachable.
         let vods = (await _momentPool(VOD_POOL))
             .filter(v => v.vod_id && (v.memory_count > 0 || (v.ai_overview && v.ai_overview.length > 20)));
+        const poolByVod = new Map(vods.map((v) => [v.vod_id, v]));
+        if (!_poolAnswered) { _busy = false; return; }   // Media down: nothing to pick from, and nothing judged
+        const stillFresh = await _heroFreshCheck(prev.moments);
         const totalEligible = vods.length;
         const freshVods = vods.filter(v => !usedVods.has(v.vod_id));
         if (freshVods.length >= TARGET_N) vods = freshVods;
-        if (!vods.length) { _busy = false; return; }
+        if (!vods.length) {
+            // Nothing to pick from: the earlier set still loses what the policy no longer allows (the run time stays, so
+            // the job keeps looking every few minutes).
+            const kept = keepHeroFull([], prev.moments, TARGET_N, stillFresh);
+            if (Array.isArray(prev.moments) && kept.length < prev.moments.length) {
+                await db.setState(SETTING, JSON.stringify({ ...prev, moments: kept }));
+                console.log(`[AI-Moments] no fresh source; ${prev.moments.length - kept.length} stale moment(s) left the home`);
+            }
+            _busy = false; return;
+        }
 
         const ranked = await _rankVods(vods, TARGET_N * 3 + 2);
 
@@ -644,7 +700,7 @@ async function tick(opts = {}) {
 
         const usedLog = [...newUsedVods, ...(prev.usedVods || [])].slice(0, 300);
         const found = moments.length;
-        const shown = keepHeroFull(moments, prev.moments, TARGET_N);
+        const shown = keepHeroFull(moments.map((m) => heroStamp(m, poolByVod.get(m.vodId))), prev.moments, TARGET_N, stillFresh);
         await db.setState(SETTING, JSON.stringify({ moments: shown, usedVods: usedLog, rankCache: _rankCacheOut, updated_at: Date.now() }));
         console.log(`[AI-Moments] ${found} moment(s) from ${chosen.length}/${totalEligible} ranked VODs + pastes created${shown.length > found ? `; ${shown.length - found} kept from the last set` : ''}`);
     } catch (e) {
@@ -666,7 +722,7 @@ function start() {
     setInterval(() => { tick().catch(() => {}); }, 5 * 60 * 1000);
 }
 
-module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull } };
+module.exports = { start, tick, findBestMoment: _findBestMoment, frameTooDark: _frameTooDark, makeSlug: _slug, publicTitle: _publicTitle, _internals: { rowsNear: _rowsNear, linesNear: _linesNear, momentPool: _momentPool, fallbackTitle: _fallbackTitle, captionTitle: _captionTitle, evidenceAt: _evidenceAt, keepHeroFull, heroStamp, heroStillFresh } };
 
 // CLI: force a one-off regeneration, e.g. a whole-dataset "best of all-time" test run:
 //   node server/ai/ai-moments-job.js --fresh --target=6 --perUser=2
