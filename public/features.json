@@ -43,6 +43,8 @@
     "home": {
       "ready": "loadHome", "fragment": "home",
       "css": [
+        "/shared/ov-icons.css",
+        "/shared/ov-app-row.css",
         "/css/features/home.css",
         "/css/home-fx.css",
         "/css/home-tour.css",
@@ -62,6 +64,7 @@
         "/js/ov-odometer.js",
         "/js/ov-density.js",
         "/js/home-fx.js",
+        "/shared/ov-app-row.js",
         "/shared/tooltip.js"
       ],
       "idle": [
