@@ -6,7 +6,7 @@
     "test/helpers/no-db-guard.js"
   ],
   "paths": {
-    "package.json": "a1437e5ab0b6e26a9b3fe71d3276b699e1d8052a585e32861fd2fa53dced40ef",
+    "package.json": "13ea36687e85f78aca3b7df2ec3e4d1b3afcdb4991b37a62a843ea9b078cf3ac",
     "public/css/features/home.css": "1470aacdb3416ae0d7857c7f38ce2475ff9b6c416e142d0be02269d34ba394ce",
     "public/css/home-fx.css": "f913b8b6ae567cc9334adb4734091d4f6af1a2fa6679addd0c12598cd940f571",
     "public/css/style.css": "94c5e9c74ed10b7167aa5fb2d88b4b770c9a1eeec95bb93f51e9d9a91f8ec44c",
@@ -24,7 +24,7 @@
     "server/streaming/package.json": null,
     "server/streaming/restream-issues": null,
     "server/streaming/restream-issues.js": "8f3de36d886f821a0b77df91f85c2017c395503309673f5988a7b14818eea132",
-    "server/streaming/routes.js": "d5fdc8e474a1c9f570d67164386969843f3ccc0375d971379cb63256be137bd6",
+    "server/streaming/routes.js": "29faaccff26d617aad7734da23bf6b08b2c8b2f6b91c229c397b8e04919f5746",
     "test/helpers/no-db-guard.js": "e47d7d6a0cb3813a03e3f54535183608dfb984b8fa3d69e31b88cb2d84139dea",
     "test/helpers/package.json": null,
     "test/home-feature-ready.test.js": "0673a48071cbcb26636db469b163b76b2090650aec51bc3daaaa5049d5bdea78",

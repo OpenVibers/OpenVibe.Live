@@ -76,6 +76,27 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             assert.strictEqual(seen.at(-1).url, '/api/v1/robots/rob_crab2/stage/chat');
         });
 
+        await check('a saved robot choice forgets only the streams it changes: the slot\'s own, or the channel\'s followers', async () => {
+            let n = 0;
+            const word = (streamId) => relay._relayStageWord({ platform: 'kick', streamId }, `Forget${++n}`, '!left');
+            for (const id of [7, 9, 10]) await word(id); // warm
+            const looked = () => lookups.splice(0).sort();
+            looked();
+            relay.forgetStageRobots({ managedStreamId: 100 });
+            for (const id of [7, 9, 10]) await word(id);
+            assert.deepStrictEqual(looked(), [10], 'only slot 100\'s stream looks again');
+            relay.forgetStageRobots({ userId: 70 });
+            for (const id of [7, 9, 10]) await word(id);
+            assert.deepStrictEqual(looked(), [7], 'only the stream that follows the channel\'s robot looks again');
+            SLOTS[100] = { bot_attach: JSON.stringify({ robot_id: null }) };
+            relay.forgetStageRobots({ managedStreamId: 100 });
+            const before = seen.length;
+            assert.strictEqual(await word(10), null, 'its new choice, none, at once');
+            assert.strictEqual(seen.length, before);
+            SLOTS[100] = { bot_attach: JSON.stringify({ robot_id: 'rob_crab2' }) };
+            relay.forgetStageRobots({ managedStreamId: 100 });
+        });
+
         await check('a relayed line still reaches Chat, and its !word reaches the stage', async () => {
             const n = seen.length;
             const sent = [];
