@@ -102,9 +102,11 @@ async function startBilling({ network }) {
     function route(method, path, q, b, res) {
         let m;
         if (method === 'GET' && path === '/rates') {
-            return send(res, 200, { bits_per_usd: 100, min_purchase_bits: 100, subscription: { price_cents: 499, streamer_share_pct: 70, site_route_fee_pct: 10 }, cashout: { min_bits: 500, escrow_days: 14 }, providers: state.providers || { powerchat: true, stripe: true, nowpayments: true } });
+            return send(res, 200, { bits_per_usd: 100, min_purchase_bits: 100, subscription: { price_cents: 499, streamer_share_pct: 70, site_route_fee_pct: 10 }, cashout: { min_bits: 500, escrow_days: 14 }, providers: state.providers || { powerchat: true, stripe: true, nowpayments: true }, ...(state.payments ? { payments: state.payments } : {}) });
         }
         if (method === 'POST' && path === '/intents') {
+            // Billing's own gate (ops/payments-open.js): no new intent while payments are closed.
+            if (state.payments && state.payments.open === false) return problem(res, 409, 'billing.payments_closed', 'We’re not taking payments yet, on purpose. Nothing was charged.', { details: { payments: state.payments } });
             const kind = b.kind;
             const i = { id: newId('pi'), provider: b.provider, provider_ref: b.provider === 'powerchat' ? null : `prov_${intents.length + 1}`, kind, subject: { type: 'user', id: subject(b.subject) }, streamer: b.streamer ? { type: 'user', id: subject(b.streamer) } : null, bits: kind === 'purchase' ? b.bits : 0, route: kind === 'subscription' ? (b.route === 'direct' ? 'direct' : (b.provider === 'powerchat' ? 'site' : null)) : null, auto_renew: !!b.auto_renew, status: 'created' };
             if (i.streamer && i.streamer.id === i.subject.id) return problem(res, 422, 'billing.self_dealing', 'you cannot subscribe to yourself');

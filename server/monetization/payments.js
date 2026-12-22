@@ -24,15 +24,31 @@ const PROVIDERS_MAX_STALE_MS = 10 * 60_000;
 // Live's provider names → Billing's adapters.
 const BILLING_NAME = { paypal: 'paypal', stripe: 'stripe', crypto: 'nowpayments' };
 let _providers = { at: 0, value: null, pending: null };
+// Billing's word on whether money is taken at all (the owner, 2026-12-22: not until OpenVibe is what it is meant to be):
+// null while it is, else the words every selling screen shows. The last word stands until Billing says another.
+let _closed = null;
+/** { title, message, note } while Billing takes no payments, else null (open, or a Billing that does not say). */
+function closedWords(rates) {
+    const p = rates && rates.payments;
+    if (!p || p.open !== false) return null;
+    const text = (v) => String(v || '').slice(0, 600);
+    return { title: text(p.title) || 'Not for sale right now', message: text(p.message) || 'We are not taking payments right now.', note: text(p.note) };
+}
 async function billingProviders() {
     const age = Date.now() - _providers.at;
     if (_providers.value && age < PROVIDERS_FRESH_MS) return _providers.value;
     _providers.pending ||= billing.api.rates()
-        .then((r) => { _providers = { at: Date.now(), value: (r && r.providers) || {}, pending: null }; })
+        .then((r) => { _providers = { at: Date.now(), value: (r && r.providers) || {}, pending: null }; _closed = closedWords(r); })
         .catch(() => { _providers.pending = null; });
     await _providers.pending;
     if (_providers.value && Date.now() - _providers.at < PROVIDERS_MAX_STALE_MS) return _providers.value;
     return {};
+}
+
+/** The closed words for a screen, at most a minute old: null while things can be bought. */
+async function closed() {
+    await billingProviders();
+    return _closed;
 }
 
 /** Card, PayPal and crypto rails Live offers: master switch, the provider's switch, and Billing holds its keys. */
@@ -47,12 +63,16 @@ async function offered() {
 /** Public provider availability + pricing for the client. */
 async function publicConfig() {
     const hb = require('./vibes');
-    const powerchatAvailable = await (async () => { try { return await require('../integrations/powerchat-checkout').isAvailable(); } catch { return false; } })();
+    const closedNow = await closed();
+    // PowerChat takes the money for Billing's intents, so it closes with everything else.
+    const powerchatAvailable = !closedNow && await (async () => { try { return await require('../integrations/powerchat-checkout').isAvailable(); } catch { return false; } })();
     return {
         // "Something can be bought here": the card/PayPal master switch OR PowerChat.
         // (The old flag hid the subscribe modal entirely whenever the master switch was
         // off — even for streamers with PowerChat fully set up.)
-        enabled: await isEnabled() || powerchatAvailable,
+        enabled: !closedNow && (await isEnabled() || powerchatAvailable),
+        // Billing's own answer: { open: true }, or closed with the words to show in place of what sells.
+        payments: closedNow ? { open: false, ...closedNow } : { open: true },
         paymentsMaster: await isEnabled(),
         subSiteRouteFeePct: await n('sub_site_route_fee_pct', 10),
         // Bit-style: 100 bucks = $1 cashout. Buy packages carry a per-buck premium.
@@ -75,8 +95,8 @@ async function publicConfig() {
 }
 
 module.exports = {
-    isEnabled, publicConfig, offered,
-    _resetProviders() { _providers = { at: 0, value: null, pending: null }; },
+    isEnabled, publicConfig, offered, closed, closedWords,
+    _resetProviders() { _providers = { at: 0, value: null, pending: null }; _closed = null; },
     // settings accessors (for routes)
     _get: s, _bool: b, _num: n,
 };

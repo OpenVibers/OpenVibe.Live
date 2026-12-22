@@ -13,6 +13,20 @@ function openvibeSubscribeModal(username) {
         </div>`;
 }
 
+/**
+ * Billing takes no payments for now (/payments/config `payments`): its own words, in place of what sells.
+ */
+function _paymentsClosedNote(p) {
+    const el = document.createElement('section');
+    el.className = 'payments-closed';
+    el.style.cssText = 'border:1px solid var(--accent);border-radius:14px;padding:14px 16px;margin:0 0 12px;background:var(--bg-tertiary);text-align:left';
+    const line = (tag, text, css) => { if (!text) return; const n = document.createElement(tag); n.textContent = text; n.style.cssText = css; el.append(n); };
+    line('strong', p.title, 'display:block;font-size:1.05rem;margin-bottom:4px');
+    line('p', p.message, 'margin:0;font-size:0.9rem;line-height:1.5');
+    line('p', p.note, 'margin:8px 0 0;font-size:0.9rem;line-height:1.5');
+    return el;
+}
+
 async function _initSubscribe() {
     const box = document.getElementById('subscribe-options');
     if (!box) return;
@@ -27,7 +41,8 @@ async function _initSubscribe() {
     const pc = info.powerchat || {};
     const price = Number(info.priceUsd || cfg.subPriceUsd || 4.99);
     const anyPowerchat = !!(pc.direct || pc.site);
-    if (!cfg.enabled && !anyPowerchat) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
+    const closed = cfg.payments && cfg.payments.open === false ? cfg.payments : null;
+    if (!cfg.enabled && !anyPowerchat && !closed) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
     let html = '';
     const name = (typeof esc === 'function' ? esc(username) : String(username || ''));
     if (cfg.paymentsMaster && cfg.providers && cfg.providers.stripe) {
@@ -49,9 +64,10 @@ async function _initSubscribe() {
     // Vibes balance — this toggle covers the Vibes and PowerChat buttons.
     html += `<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.85rem;cursor:pointer">
         <input type="checkbox" id="sub-auto-renew" checked style="width:16px;height:16px;cursor:pointer">
-        Auto-renew monthly from my Vibes balance (Vibes/PowerChat)
+        Auto-renew monthly from my Vibes balance${closed ? '' : ' (Vibes/PowerChat)'}
     </label>`;
     box.innerHTML = html;
+    if (closed) box.prepend(_paymentsClosedNote(closed));   // Vibes someone already has still subscribe
     if (typeof _appendTiers === 'function') _appendTiers(box, username);   // channel-support.js (channel pages)
 }
 
@@ -121,7 +137,7 @@ function openvibeBucksDonateModal() {
         <button class="btn btn-primary btn-lg" id="modal-donate-send" onclick="doDonate()" style="width:100%;margin-top:4px">
             <i class="fa-solid fa-coins"></i> Donate Vibes
         </button>
-        <button class="btn btn-outline" onclick="window.OpenVibeNavbar.openWallet()" style="width:100%;margin-top:8px">
+        <button class="btn btn-outline" id="modal-donate-buy" onclick="window.OpenVibeNavbar.openWallet()" style="width:100%;margin-top:8px">
             <i class="fa-solid fa-cart-plus"></i> Buy Vibes
         </button>
         <!-- Only shown when THIS streamer has their own PowerChat (money goes to them
@@ -144,19 +160,23 @@ function openvibeBucksDonateModal() {
 async function _initDonateModal() {
     window.ovVibes.ready().then(_paintDonateScale);
     const streamerId = _donateStreamerId();
-    const [bal, directAvailable] = await Promise.all([
+    const [bal, directAvailable, closed] = await Promise.all([
         currentUser ? api('/funds/balance').then(d => { _learnVibesScale(d); return Math.round(d.balance || 0); }).catch(() => null) : null,
         streamerId
             ? api(`/powerchat/donate-link?streamer_id=${streamerId}`).then(d => !!(d && d.mode === 'direct')).catch(() => false)
             : Promise.resolve(false),
+        api('/payments/config').then((c) => (c.payments && c.payments.open === false ? c.payments : null)).catch(() => null),
     ]);
     const box = document.getElementById('donate-powerchat-direct');
+    const buy = document.getElementById('modal-donate-buy');
+    if (closed && buy) buy.replaceWith(_paymentsClosedNote(closed));
     if (box && directAvailable) box.style.display = '';
     if (typeof _appendSupport === 'function') _appendSupport(document.getElementById('donate-elsewhere'), _channelUsername());   // channel-support.js
     const line = document.getElementById('donate-balance-line');
     if (bal === null) return; // not logged in / balance unavailable — leave the form as-is
     _paintDonateScale();
-    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 ? ' — <a href="#" onclick="window.OpenVibeNavbar.openWallet();return false">buy some</a> to donate Vibes' : ''}`;
+    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 && !closed ? ' — <a href="#" onclick="window.OpenVibeNavbar.openWallet();return false">buy some</a> to donate Vibes' : ''}`;
+    if (closed) return;   // nothing to buy: the note says why, and a creator's own PowerChat stays above
     if (bal < 1 && !directAvailable) {
         toast('You don’t have any Vibes yet — grab some first, then come back to donate! 🛒', 'info');
         window.OpenVibeNavbar.openWallet();
@@ -343,6 +363,8 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(() => window.OpenVibeNavbar.refreshWallet(), 1500);
     } else if (purchase === 'cancel' || sub === 'cancel') {
         toast('Checkout canceled.', 'info');
+    } else if (purchase === 'closed') {
+        toast('We’re not taking payments right now, on purpose. If your payment did go through, it is credited once the provider confirms it.', 'info');
     } else if (purchase === 'error') {
         toast('Payment could not be completed.', 'error');
     }

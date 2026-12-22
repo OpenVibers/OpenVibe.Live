@@ -107,6 +107,11 @@ function toLive(err, msgs = {}) {
             return { status: msgs.insufficientStatus || 400, body: { error: m, code: 'insufficient_funds' } };
         }
         case 'billing.self_dealing': return { status: 400, body: { error: msgs.self || 'You cannot send Vibes to yourself', code: 'self_dealing' } };
+        // No payments by any method for now: a decision, with Billing's own words for the screen that asked.
+        case 'billing.payments_closed': {
+            const words = require('./payments').closedWords({ payments: { ...(err.details && err.details.payments), open: false } });
+            return { status: 409, body: { error: detail, code: 'payments_closed', payments: { open: false, ...words } } };
+        }
         case 'billing.frozen': return { status: 503, body: { error: 'Payments, donations and cashouts are paused for maintenance. Nothing was charged — please try again later.', code: 'billing_frozen' } };
         case 'billing.provider_disabled': return { status: 403, body: { error: 'Payments are not enabled', code: 'provider_disabled' } };
         case 'billing.provider_error': return { status: 502, body: { error: 'Payment provider error. Try again.', code: 'provider_error' } };
@@ -285,6 +290,18 @@ async function history(liveUserId, limit = 50, trace = null) {
 // ── Checkout (Buy Vibes) ─────────────────────────────────────
 const PROVIDER = { crypto: 'nowpayments' };
 
+/**
+ * The last step before a payment link leaves Live. Billing refuses a new intent while payments are closed, but a link can
+ * outlive that answer: one built from an intent stored before the close (a repeated request), or while it closed. PowerChat
+ * asks nobody before it takes the money, so Live asks Billing now, not its cache. No answer: no link (the caller's
+ * billing_unavailable). A Billing that does not say is open.
+ */
+async function assertPaymentsOpen() {
+    const rates = await api.rates();
+    const words = require('./payments').closedWords(rates);
+    if (words) throw new BillingCallError('refused', { status: 409, code: 'billing.payments_closed', detail: words.message, details: { payments: rates.payments } });
+}
+
 async function checkout(req, { provider, bucks }) {
     const sid = await subjectFor(req.user.id);
     const pc = provider === 'powerchat' ? require('../integrations/powerchat-checkout') : null;
@@ -300,6 +317,7 @@ async function checkout(req, { provider, bucks }) {
     if (pc) {
         const link = await pc.buildBillingPurchaseLink(intent);
         if (!link) return { status: 400, body: { error: 'PowerChat purchases are not available right now' } };
+        await assertPaymentsOpen();
         return {
             status: 200,
             body: {
@@ -309,6 +327,7 @@ async function checkout(req, { provider, bucks }) {
         };
     }
     if (!out.checkout_url) return { status: 502, body: { error: 'Payment provider error. Try again.' } };
+    await assertPaymentsOpen();
     return { status: 200, body: { url: out.checkout_url } };
 }
 
@@ -398,6 +417,7 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
         const intent = out.intent || {};
         const link = await checkout.buildBillingSubscribeLink(intent, streamer.id);
         if (!link) return { status: 400, body: { error: 'PowerChat payments are not available right now' } };
+        await assertPaymentsOpen();
         const totalUsd = (intent.amount_cents || 0) / 100;
         const feeUsd = (intent.fee_cents || 0) / 100;
         return {
@@ -419,6 +439,7 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
         };
         const { out } = await perform({ action: 'subscribe_intent', path: '/intents', body, key: actionKey('subscribe_intent', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         if (!out.checkout_url) return { status: 502, body: { error: 'Payment provider error. Try again.' } };
+        await assertPaymentsOpen();
         return { status: 200, body: { url: out.checkout_url } };
     }
     return { status: 400, body: { error: 'Subscriptions support Stripe or Vibes' } };

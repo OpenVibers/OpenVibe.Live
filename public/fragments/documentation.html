@@ -541,7 +541,7 @@ while True:
 </table>
 
 <h3>Buying Vibes &amp; subscriptions &mdash; <code>/api/payments</code></h3>
-<p>Real-money purchases via <strong>Stripe, PayPal, crypto (NOWPayments) or PowerChat</strong>. Off by default (<code>payments_enabled</code>). Since 2026-10-17 <strong>OpenVibe.Billing</strong> (<code>billing.openvibe.network</code>) is the ledger: these endpoints create the purchase or subscription there, the provider's webhook settles it there, once, and Live keeps no money record of its own.</p>
+<p>Real-money purchases via <strong>Stripe, PayPal, crypto (NOWPayments) or PowerChat</strong>. Off by default (<code>payments_enabled</code>). Since 2026-10-17 <strong>OpenVibe.Billing</strong> (<code>billing.openvibe.network</code>) is the ledger: these endpoints create the purchase or subscription there, the provider's webhook settles it there, once, and Live keeps no money record of its own. While Billing takes no payments (<code>payments.open</code> is <code>false</code> in <code>/api/payments/config</code>), every request here that would take money answers <code>409 payments_closed</code> with the reason in <code>payments</code>; spending Vibes you already have works as always.</p>
 <table class="doc-table" tabindex="0">
 <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Notes</th></tr></thead>
 <tbody>
