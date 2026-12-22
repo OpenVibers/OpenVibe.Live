@@ -7,6 +7,10 @@
  *   chatRobotFor(channel) → the robot chat's !forward, !say … and the deck drive: Chat names only the channel, so with
  *                           streams live it is the one robot they show (the channel's own when it is among several,
  *                           else the oldest live stream's), none when none of them shows one; offline, the channel's
+ *   streamRobotFor(channel, streamId) → the robot a chat word goes to when Chat also names the stream the chatter
+ *                           watches (plan card 84): a live stream of this channel sends to the robot its slot shows, or
+ *                           to none when it shows none, never to another stream's; no stream, an ended one, another
+ *                           channel's or an agent stream: chatRobotFor's answer
  *   mayTicket(channel, robotId) → whether the channel page may hand out a Drive ticket for that robot: the channel's
  *                           own, or one any of its slots shows
  */
@@ -41,6 +45,23 @@ async function chatRobotFor(channel) {
     return own && shown.includes(own) ? own : shown[0];
 }
 
+async function streamRobotFor(channel, streamId) {
+    if (!channel) return null;
+    const id = Number(streamId);
+    if (Number.isSafeInteger(id) && id > 0) {
+        let row = null;
+        try {
+            row = await db.get(`
+                SELECT ms.bot_attach FROM streams s
+                LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+                WHERE s.id = ? AND s.user_id = ? AND s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
+            `, [id, channel.user_id]);
+        } catch { row = null; }
+        if (row) return embed.robotFor(channel, row);
+    }
+    return chatRobotFor(channel);
+}
+
 async function mayTicket(channel, robotId) {
     if (!channel || !embed.validRobotId(robotId)) return false;
     if (channel.bot_robot_id === robotId) return true;
@@ -48,4 +69,4 @@ async function mayTicket(channel, robotId) {
     return rows.some((r) => embed.slotRobot(r) === robotId);
 }
 
-module.exports = { shownRobots, chatRobotFor, mayTicket };
+module.exports = { shownRobots, chatRobotFor, streamRobotFor, mayTicket };
