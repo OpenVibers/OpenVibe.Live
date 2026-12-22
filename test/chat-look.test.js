@@ -133,6 +133,80 @@ const moves = (bot) => bot.sent.map((c) => [c.kind, c.value.name, c.value.value,
         assert.deepStrictEqual(out, { result: 'ack' });
     }
 
+    // Review of 0b327ad8, final settlement: two looks on one robot whose answers come back late. A robot whose answers
+    // are held until the test lets each go (inert: no device, only Bot's answers), in both orders.
+    const heldBot = () => {
+        const held = [];
+        let arrived = null;
+        const bot = {
+            BotRefusal, held,
+            next: () => new Promise((resolve) => { arrived = resolve; }),
+            command(robotId, subject, body) {
+                return new Promise((resolve, reject) => {
+                    held.push({ body, resolve, reject });
+                    if (arrived) { const a = arrived; arrived = null; a(); }
+                });
+            },
+        };
+        return bot;
+    };
+    const settle = (p) => p.then((out) => ({ out }), (err) => ({ err }));
+    for (const order of ['newer answered first', 'older answered first']) {
+        // An ack that comes back after a newer camera word began is not the older look's success: it is superseded, and
+        // the newer look's own answer is its outcome.
+        const bot = heldBot();
+        let seen = bot.next();
+        const older = settle(look(bot, `rob_late_${order}`, 'usr_1', 'left'));
+        await seen;
+        seen = bot.next();
+        const newer = settle(look(bot, `rob_late_${order}`, 'usr_2', 'right'));
+        await seen;
+        assert.deepStrictEqual(bot.held.map((h) => [h.body.value.name, h.body.value.value]), [['pan', -1], ['pan', 1]], order);
+        const [first, second] = order === 'newer answered first' ? [bot.held[1], bot.held[0]] : [bot.held[0], bot.held[1]];
+        first.resolve({ result: 'ack' });
+        if (order === 'newer answered first') assert.deepStrictEqual(await newer, { out: { result: 'ack' } }, order);
+        second.resolve({ result: 'ack' });
+        const old = await older;
+        assert.ok(old.err instanceof chatLook.LookSuperseded && old.err.code === 'look.superseded', `${order}: the older ack is superseded, got ${JSON.stringify(old)}`);
+        assert.deepStrictEqual(await newer, { out: { result: 'ack' } }, `${order}: the newer look is its own ack`);
+
+        // Bot's refusal, nack or expiry of the older look stays its answer however late it comes back: a refusal is
+        // never turned into "superseded", and the newer look's answer is still its own.
+        for (const late of [{ refuse: 'bot.not_your_turn' }, { result: 'nack', code: 'bot.device_error' }, { result: 'expired' }]) {
+            const b = heldBot();
+            let s = b.next();
+            const o = settle(look(b, `rob_refused_${order}`, 'usr_1', 'up'));
+            await s;
+            s = b.next();
+            const n = settle(look(b, `rob_refused_${order}`, 'usr_2', 'down'));
+            await s;
+            const answerOld = () => (late.refuse ? b.held[0].reject(new BotRefusal(late.refuse, 'wait for your turn')) : b.held[0].resolve(late));
+            if (order === 'newer answered first') { b.held[1].resolve({ result: 'ack' }); answerOld(); } else { answerOld(); b.held[1].resolve({ result: 'ack' }); }
+            const got = await o;
+            if (late.refuse) assert.ok(got.err instanceof BotRefusal && got.err.code === late.refuse, `${order}: the late refusal stands, got ${JSON.stringify(got)}`);
+            else assert.deepStrictEqual(got, { out: late }, `${order}: Bot's late ${late.result} stands`);
+            assert.deepStrictEqual(await n, { out: { result: 'ack' } }, `${order}: the newer look is unaffected`);
+        }
+    }
+
+    // Review of 0b327ad8, refusal versus unsupported: the same bot.command_not_allowed is "the robot cannot" only in Bot's
+    // words for that; the owner's allowlist, or a refusal with no words, is the person's refusal.
+    {
+        const { unsupported } = chatLook;
+        assert.strictEqual(unsupported(new BotRefusal('bot.command_not_allowed', 'this robot takes no actuator commands')), true);
+        assert.strictEqual(unsupported(new BotRefusal('bot.command_not_allowed', 'this robot has no such button')), true);
+        assert.strictEqual(unsupported(new BotRefusal('bot.unknown_actuator', 'this robot has no actuator pan')), true);
+        assert.strictEqual(unsupported(new BotRefusal('bot.command_not_allowed', 'actuator is not allowed for queue')), false, 'the role\'s allowlist');
+        assert.strictEqual(unsupported(new BotRefusal('bot.command_not_allowed', 'Only the owner and Mods change the robot\'s settings.')), false);
+        assert.strictEqual(unsupported(new BotRefusal('bot.command_not_allowed')), false, 'no words: a refusal');
+        assert.strictEqual(unsupported(new BotRefusal('bot.not_your_turn', 'this robot takes no actuator commands')), false);
+        assert.strictEqual(unsupported(null), false);
+        // The look itself passes Bot's allowlist refusal on unchanged, and tries no other head after it.
+        const bot = fakeBot(['pan', 'tilt'], (name) => (name === 'head' ? 'bot.command_not_allowed' : null));
+        await assert.rejects(look(bot, 'rob_11', 'usr_1', 'up'), (e) => e instanceof BotRefusal && e.code === 'bot.command_not_allowed' && !unsupported(e));
+        assert.strictEqual(bot.sent.length, 1);
+    }
+
     // Permission is Bot's: a refusal that is not about the head's names stands, and nothing more is tried.
     {
         const bot = fakeBot(['pan', 'tilt'], () => 'bot.not_your_turn');

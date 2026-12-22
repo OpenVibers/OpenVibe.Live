@@ -32,12 +32,22 @@
  *   the same request (at most MAX_WAIT_MS; a longer wait is the cooldown refusal). Before each later command the look
  *   checks it is still the robot's newest look: a newer camera word on the same robot (from anyone) ends it with
  *   LookSuperseded, so an old centre never lands on top of a newer look.
+ * - Final settlement (review of 0b327ad8): an ack is the look's success only while it is still the robot's newest
+ *   look. Bot's ack that comes back after a newer camera word began, whether before or after the newer one's own
+ *   answer, settles as LookSuperseded: the head is the newer word's, so the older one is not said as done. A refusal,
+ *   `nack` or `expired` is Bot's own answer and stays the look's answer however late it comes.
+ * - Refusal versus unsupported (review of 0b327ad8): Bot answers bot.command_not_allowed both for a robot that cannot
+ *   take the command at all and for a person the owner's allowlist refuses. unsupported(err) is true only for Bot's
+ *   words for the first (OpenVibe.Bot server/domain: "this robot takes no actuator commands", "this robot has no such
+ *   button", and bot.unknown_actuator); any other refusal, or one with no words, is the person's refusal and stands.
  *
  *   wordOf(command)   → 'up' | 'down' | 'left' | 'right' | 'center' for Chat's command (head_up, button:lookleft …), or null
  *   look(bot, robotId, subject, where, { id, wait })
  *                     → Bot's answer: the last `ack`, or the first answer that was not an ack; a refusal throws
  *                       (bot.command_not_allowed: the robot has no head commands, or the viewer's role may not use
- *                       them; the route may press the button of the same name, and this refusal stands if that fails)
+ *                       them; the route presses the button of the same name only when unsupported(err), and this
+ *                       refusal stands if the robot has no such button either)
+ *   unsupported(err)  → true when Bot's refusal says the robot cannot take the command, false for a refusal of the person
  */
 'use strict';
 
@@ -83,6 +93,15 @@ function waitOf(err) {
     return ms <= MAX_WAIT_MS ? ms : null;
 }
 
+// Bot's words when the robot cannot take a command at all, as against refusing it to this person (OpenVibe.Bot
+// server/domain/index.js prepare and buildValue; its role allowlist says "<kind> is not allowed for <role>").
+const UNSUPPORTED = /^this robot (?:takes no [a-z_]+ commands|has no such button)$/;
+function unsupported(err) {
+    if (!err) return false;
+    if (err.code === 'bot.unknown_actuator') return true;
+    return err.code === 'bot.command_not_allowed' && UNSUPPORTED.test(String(err.message || ''));
+}
+
 const confirmed = (out) => !!out && out.result === 'ack';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -114,9 +133,11 @@ async function look(bot, robotId, subject, where, { id = () => `chat-${require('
             }
             if (!confirmed(out)) return out;
         }
+        // Settled: Bot acked every command, but a newer camera word that began meanwhile owns the head now.
+        current();
         return out;
     }
     throw refusal;
 }
 
-module.exports = { wordOf, look, LookSuperseded, WORDS, TRIES, MAX_WAIT_MS };
+module.exports = { wordOf, look, unsupported, LookSuperseded, WORDS, TRIES, MAX_WAIT_MS };

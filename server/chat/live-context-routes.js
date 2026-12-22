@@ -574,6 +574,8 @@ const ROBOT_REFUSALS = {
     'bot.unknown_actuator': 'This robot does not do that.',
     'bot.robot_not_found': 'This channel\'s robot no longer exists.',
 };
+// bot.command_not_allowed for a camera word when it is the owner's allowlist, not the robot (chatLook.unsupported).
+const LOOK_NOT_ALLOWED = 'The robot\'s owner does not let you move its camera.';
 async function pressButton(bot, robotId, subject, name) {
     const key = `${robotId}:${name}`;
     const press = (hold) => bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, kind: 'button', value: hold ? { name, state: 'down' } : { name }, ...(hold ? { ms: CHAT_ROBOT_MS } : {}) });
@@ -673,10 +675,14 @@ effectsRouter.post('/hardware', async (req, res) => {
                     : await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
             } catch (err) {
                 if (!(err instanceof bot.BotRefusal) || err.code !== 'bot.command_not_allowed' || mapped.kind === 'say') throw err;
-                // No drive or actuator here, or not for this viewer: its button of the same name, if it has one; else the
-                // first refusal stands. A look's refusal (the role's allowlist too) stands whenever the button is refused.
+                // A look the owner's allowlist refuses this viewer is that refusal: never pressed as a button instead
+                // (review of 0b327ad8). Only a robot that takes no head commands at all presses its button of the name.
+                if (mapped.kind === 'look' && !chatLook.unsupported(err)) throw err;
+                // No drive or actuator here: its button of the same name, if it has one; else the first refusal stands.
+                // A look's button refused for the person (not your turn …) is that refusal, not "does not do that".
                 out = await pressButton(bot, robotId, subject, mapped.name || command).catch((again) => {
-                    throw mapped.kind === 'look' || (again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed') ? err : again;
+                    const missing = mapped.kind === 'look' ? chatLook.unsupported(again) : again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed';
+                    throw missing ? err : again;
                 });
             }
         }
@@ -692,7 +698,9 @@ effectsRouter.post('/hardware', async (req, res) => {
         // A newer camera word on the robot came first: this one is dropped, and the newer one says how it went.
         if (err instanceof chatLook.LookSuperseded) return res.json({ ok: false, reason: err.code });
         if (err instanceof bot.BotRefusal) {
-            const message = Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, err.code) ? ROBOT_REFUSALS[err.code] : (err.message || 'The robot refused that.');
+            // A look refused to this viewer is said as theirs, not as something the robot cannot do (review of 0b327ad8).
+            const message = mapped.kind === 'look' && err.code === 'bot.command_not_allowed' && !chatLook.unsupported(err) ? LOOK_NOT_ALLOWED
+                : Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, err.code) ? ROBOT_REFUSALS[err.code] : (err.message || 'The robot refused that.');
             return res.json({ ok: false, reason: err.code, ...(message ? { message } : {}) });
         }
         return res.json({ ok: false, reason: 'robot_unavailable', message: 'The robot service did not answer. Try again in a moment.' });

@@ -1192,9 +1192,11 @@ const waitFor = async (pred, what, ms = 3000) => {
                         return res.end(JSON.stringify(a.body));
                     }
                     seen.push({ url: req.url, auth: req.headers.authorization, subject: req.headers['x-ov-subject'], body });
-                    const a = typeof answer === 'function' ? answer(body) : answer;
-                    res.statusCode = a.status;
-                    return res.end(JSON.stringify(a.body));
+                    // An answer may be held (a promise) until the test lets it go: Bot's late results.
+                    return Promise.resolve(typeof answer === 'function' ? answer(body) : answer).then((a) => {
+                        res.statusCode = a.status;
+                        res.end(JSON.stringify(a.body));
+                    });
                 });
             });
             await new Promise((r) => stub.listen(0, '127.0.0.1', r));
@@ -1235,10 +1237,11 @@ const waitFor = async (pred, what, ms = 3000) => {
                 // A robot made of buttons (Maticus's Cozmo Hobo: forward, turn_left, head_up … ir_light): Bot refuses drive
                 // and actuator before anything is spent, and the chat word is pressed as its button of that name. A hold
                 // button (Bot: "a hold button needs down or up") is pressed down for the pulse and released after it.
-                const NOT_ALLOWED = { status: 422, body: { code: 'bot.command_not_allowed', detail: 'not on this robot' } };
+                // Bot's own words for a command the robot cannot take (OpenVibe.Bot server/domain prepare and buildValue).
+                const notAllowed = (b) => ({ status: 422, body: { code: 'bot.command_not_allowed', detail: b.kind === 'button' ? 'this robot has no such button' : `this robot takes no ${b.kind} commands` } });
                 const BUTTONS = ['forward', 'turn_left', 'head_up', 'ir_light'];
                 answer = (b) => {
-                    if (b.kind !== 'button' || !BUTTONS.includes(b.value.name)) return NOT_ALLOWED;
+                    if (b.kind !== 'button' || !BUTTONS.includes(b.value.name)) return notAllowed(b);
                     if (b.value.name === 'head_up' && !b.value.state) return { status: 422, body: { code: 'bot.invalid_input', detail: 'a hold button needs down or up' } };
                     return { status: 200, body: { result: 'ack' } };
                 };
@@ -1273,7 +1276,7 @@ const waitFor = async (pred, what, ms = 3000) => {
                 // The camera words on a pan-tilt head (plan 177, the owner's Adeept): !headup tilts it, !lookleft pans it,
                 // each a place with no pulse, and on a robot of buttons !lookleft is still its button of that name.
                 answer = (b) => (b.kind === 'actuator' && ['pan', 'tilt'].includes(b.value.name) ? { status: 200, body: { result: 'ack' } }
-                    : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : NOT_ALLOWED);
+                    : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : notAllowed(b));
                 await pause();
                 const nLook = seen.length;
                 const sLook = stageSeen.length;
@@ -1296,7 +1299,7 @@ const waitFor = async (pred, what, ms = 3000) => {
                 // is a failure.
                 answer = (b) => (b.kind === 'actuator' && b.value.name === 'pan' ? { status: 200, body: { result: 'ack' } }
                     : b.kind === 'actuator' && b.value.name === 'tilt' ? { status: 403, body: { code: 'bot.not_your_turn', detail: 'wait for your turn' } }
-                        : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : NOT_ALLOWED);
+                        : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : notAllowed(b));
                 await pause();
                 const nCentre = seen.length;
                 const centre = await hw({ from_user_id: viewer, command: 'button:lookcenter' });
@@ -1310,17 +1313,63 @@ const waitFor = async (pred, what, ms = 3000) => {
                 await pause();
                 const expired = await hw({ from_user_id: viewer, command: 'forward' });
                 assert.deepStrictEqual([expired.body.ok, expired.body.reason, expired.body.message], [false, 'robot_expired', 'The robot did not answer in time.']);
-                answer = (b) => (b.kind === 'button' && b.value.name === 'lookleft' ? { status: 200, body: { result: 'ack' } } : NOT_ALLOWED);
+                answer = (b) => (b.kind === 'button' && b.value.name === 'lookleft' ? { status: 200, body: { result: 'ack' } } : notAllowed(b));
                 await pause();
                 const nLook2 = seen.length;
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'button:lookleft' })).body.ok, true);
                 assert.deepStrictEqual(seen.slice(nLook2).map((x) => [x.body.kind, x.body.value]), [['actuator', { name: 'pan', value: -1 }], ['button', { name: 'lookleft' }]]);
-                // The look's refusal (here the role's allowlist) stands when the button of that name is refused too, not the
-                // button's own refusal (a plain press and a hold press of a button the robot does not have).
-                answer = (b) => (b.kind === 'button' ? { status: 422, body: { code: 'bot.invalid_input', detail: 'no such button' } } : NOT_ALLOWED);
+                // A robot with no head commands and no button of that name either: the look's "does not do that" stands.
+                answer = (b) => notAllowed(b);
                 await pause();
-                const policy = await hw({ from_user_id: viewer, command: 'button:lookup' });
-                assert.deepStrictEqual([policy.body.ok, policy.body.reason, policy.body.message], [false, 'bot.command_not_allowed', 'This robot does not do that.']);
+                const missingLook = await hw({ from_user_id: viewer, command: 'button:lookup' });
+                assert.deepStrictEqual([missingLook.body.ok, missingLook.body.reason, missingLook.body.message], [false, 'bot.command_not_allowed', 'This robot does not do that.']);
+                // Review of 0b327ad8, refusal versus unsupported. The owner's allowlist refusing this viewer the head
+                // ("actuator is not allowed for queue") is the refusal, said as theirs: the button of the same name is
+                // never pressed instead, even on a robot that has one and would ack it.
+                // Each call as its own viewer, so the route's per-viewer cooldown never needs a pause here.
+                const fresh = (() => { let n = 0; const A = 'ABCDEFGHJKMNPQRSTVWXYZ'; return () => `usr_01J9${A[n % 22].repeat(11)}${A[Math.floor(n++ / 22) % 22].repeat(11)}`; })();
+                answer = (b) => (b.kind === 'button' ? { status: 200, body: { result: 'ack' } } : { status: 422, body: { code: 'bot.command_not_allowed', detail: 'actuator is not allowed for queue' } });
+                const nRole = seen.length;
+                const role = await hw({ from_subject: fresh(), command: 'button:lookup' });
+                assert.deepStrictEqual([role.body.ok, role.body.reason, role.body.message], [false, 'bot.command_not_allowed', 'The robot\'s owner does not let you move its camera.'], JSON.stringify(role.body));
+                assert.deepStrictEqual(seen.slice(nRole).map((x) => x.body.kind), ['actuator'], 'no button pressed around the refusal');
+                // A robot that cannot take head commands at all presses its button, and that button's own refusal for the
+                // person (not your turn) is the answer, not "this robot does not do that".
+                answer = (b) => (b.kind === 'button' ? { status: 403, body: { code: 'bot.not_your_turn', detail: 'wait for your turn' } } : notAllowed(b));
+                const turn = await hw({ from_subject: fresh(), command: 'button:lookleft' });
+                assert.deepStrictEqual([turn.body.ok, turn.body.reason, turn.body.message], [false, 'bot.not_your_turn', 'It is not your turn at the robot yet.'], JSON.stringify(turn.body));
+                // Review of 0b327ad8, final settlement through the route: two viewers' camera words on one robot whose acks
+                // come back late, in both orders. The older one answers look.superseded (said by nobody), the newer its ack.
+                for (const order of ['newer answered first', 'older answered first']) {
+                    const held = [];
+                    let arrived = null;
+                    const next = () => new Promise((resolve) => { arrived = resolve; });
+                    answer = (b) => new Promise((resolve) => { held.push({ b, resolve }); if (arrived) { const a = arrived; arrived = null; a(); } });
+                    let came = next();
+                    const older = hw({ from_subject: fresh(), command: 'button:lookleft' });
+                    await came;
+                    came = next();
+                    const newer = hw({ from_subject: fresh(), command: 'button:lookright' });
+                    await came;
+                    assert.deepStrictEqual(held.map((h) => h.b.value), [{ name: 'pan', value: -1 }, { name: 'pan', value: 1 }], order);
+                    const ack = { status: 200, body: { result: 'ack' } };
+                    if (order === 'newer answered first') { held[1].resolve(ack); assert.deepStrictEqual((await newer).body, { ok: true, result: 'ack' }, order); held[0].resolve(ack); }
+                    else { held[0].resolve(ack); held[1].resolve(ack); }
+                    assert.deepStrictEqual((await older).body, { ok: false, reason: 'look.superseded' }, `${order}: the older look is not said as done`);
+                    assert.deepStrictEqual((await newer).body, { ok: true, result: 'ack' }, `${order}: the newer look's own answer`);
+                    // A late refusal of the older look is its answer, in either order.
+                    came = next();
+                    const olderRefused = hw({ from_subject: fresh(), command: 'button:lookup' });
+                    await came;
+                    came = next();
+                    const newerAcked = hw({ from_subject: fresh(), command: 'button:lookdown' });
+                    await came;
+                    const refusal = { status: 403, body: { code: 'bot.not_your_turn', detail: 'wait for your turn' } };
+                    if (order === 'newer answered first') { held[3].resolve(ack); held[2].resolve(refusal); } else { held[2].resolve(refusal); held[3].resolve(ack); }
+                    const late = (await olderRefused).body;
+                    assert.deepStrictEqual([late.ok, late.reason, late.message], [false, 'bot.not_your_turn', 'It is not your turn at the robot yet.'], `${order}: ${JSON.stringify(late)}`);
+                    assert.deepStrictEqual((await newerAcked).body, { ok: true, result: 'ack' }, order);
+                }
                 // !drive / !join / !line / !turn get in the robot's line and !leave gets out (11-23): Bot's queue route as
                 // the viewer, its answer in chat words; on a robot that takes no turns the word is pressed as a button.
                 answer = (b) => ({ status: 200, body: { robot_id: ROBOT, queue: { active: false, position: 3, turn_ends_at: null } } });
