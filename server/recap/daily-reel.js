@@ -8,6 +8,17 @@
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_CLIPS = 12;
 const MAX_SECONDS = 180;
+const DECIMAL_SECONDS = /^\+?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
+const powerOfTen = (scale) => 10n ** BigInt(scale);
+
+// Number durations use their canonical decimal representation. Keep original decimal digits when supplied as text.
+function exactSeconds(value, number) {
+    const text = typeof value === 'string' ? DECIMAL_SECONDS.exec(value.trim()) : null;
+    const [, whole, fraction = '', exponent = '0'] = text || DECIMAL_SECONDS.exec(String(number));
+    const scale = fraction.length - Number(exponent);
+    const units = BigInt(whole + fraction);
+    return scale >= 0 ? { units, scale } : { units: units * powerOfTen(-scale), scale: 0 };
+}
 
 function parseTime(value) {
     const raw = value == null ? '' : String(value).trim();
@@ -50,7 +61,8 @@ function buildDailyReel(recaps, day) {
         for (const c of (Array.isArray(r.clips) ? r.clips : [])) {
             if (!c || c.id == null) continue;
             if (c.is_public === false || c.is_public === 0 || c.visibility === 'private') continue;
-            const rawDuration = Number(c.duration_seconds != null ? c.duration_seconds : c.duration);
+            const value = c.duration_seconds != null ? c.duration_seconds : c.duration;
+            const rawDuration = Number(value);
             if (!Number.isFinite(rawDuration) || rawDuration <= 0) continue;
             const durationUs = Math.round(rawDuration * 1000000);
             if (durationUs <= 0 || durationUs > MAX_SECONDS * 1000000) continue;
@@ -67,24 +79,25 @@ function buildDailyReel(recaps, day) {
                 _when: when,
                 _source: source,
                 _at: when + source * 1000,
-                _ms: durationUs,
-                _raw: rawDuration,
+                _duration: exactSeconds(value, rawDuration),
             });
         }
     }
     // Best clips first for selection; ties stay stable by actual UTC moment then clip id.
     candidates.sort((a, b) => b.view_count - a.view_count || a._at - b._at || String(a.clip_id).localeCompare(String(b.clip_id)));
     const picked = [], seen = new Set();
-    let totalUs = 0, totalRaw = 0;
+    let total = { units: 0n, scale: 0 };
     for (const c of candidates) {
         if (picked.length >= MAX_CLIPS) break;
         const key = String(c.clip_id);
         if (seen.has(key)) continue;
-        if (totalUs + c._ms > MAX_SECONDS * 1000000) continue;
-        if (totalRaw + c._raw > MAX_SECONDS) continue;
+        const duration = c._duration;
+        const scale = Math.max(total.scale, duration.scale);
+        const units = total.units * powerOfTen(scale - total.scale) + duration.units * powerOfTen(scale - duration.scale);
+        // Enforce the cap on the whole exact sum. Individually rounded clip display values must not decide selection.
+        if (units > BigInt(MAX_SECONDS) * powerOfTen(scale)) continue;
         seen.add(key);
-        totalUs += c._ms;
-        totalRaw += c._raw;
+        total = { units, scale };
         picked.push(c);
     }
     // The reel plays in actual UTC moment order so overlapping streams and joined clips read chronologically.
@@ -92,8 +105,8 @@ function buildDailyReel(recaps, day) {
     return {
         day: bounds.day,
         clip_count: picked.length,
-        total_duration_seconds: totalUs / 1000000,
-        clips: picked.map(({ _when, _source, _at, _ms, _raw, ...c }) => c),
+        total_duration_seconds: Number(`${total.units}e-${total.scale}`),
+        clips: picked.map(({ _when, _source, _at, _duration, ...c }) => c),
     };
 }
 
