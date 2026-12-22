@@ -1056,6 +1056,23 @@ function _channelSlotAddress(username, slot) {
     return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
 }
 
+// Public chat archive (OpenVibe.Chat /logs, plan-public-chat-1218 piece 5): the
+// channel's day page for today — the archive's day key is the UTC date, and day
+// pages carry previous/next links, so today is the right landing even on a
+// quiet day. Linked from both chat headers (live and offline); the fragment's
+// placeholder href (the /logs index) stands until a channel loads.
+function chatHistoryUrlFor(username, when = new Date()) {
+    const day = when.toISOString().slice(0, 10);
+    return `https://openvibe.chat/logs/@${encodeURIComponent(String(username || ''))}/${day}`;
+}
+function _applyChatHistoryLinks(username) {
+    const href = chatHistoryUrlFor(username);
+    for (const id of ['ch-chat-history-live', 'ch-chat-history-offline']) {
+        const el = document.getElementById(id);
+        if (el) el.href = href;
+    }
+}
+
 async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null) {
     _restoreChannelChat();
     _watchTabsClip();
@@ -1063,6 +1080,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
     try {
         const isNewChannel = currentChannelUsername !== username;
         currentChannelUsername = username;
+        _applyChatHistoryLinks(username);
         if (isNewChannel) {
             _channelReady(false);
             channelVodsPageByUser[username] = 1;
