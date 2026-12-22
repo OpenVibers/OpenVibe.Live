@@ -1938,6 +1938,38 @@ async function setPipsForManagedStream(managedStreamId, pips) {
     return list;
 }
 
+/**
+ * Whether a live stream is a camera PIP of another live stream on the same account. Starting that camera slot is a
+ * stream of its own, not a second channel go-live; a cross-user PiP (a co-host's slot) still announces its own channel.
+ * Fail open on a lookup error: a transient DB problem must never block an announcement.
+ */
+async function isLivePipOfSameOwner(stream, userId) {
+    try {
+        let msid = null;
+        let uid = Number(userId) || null;
+        if (stream && typeof stream === 'object') {
+            msid = Number(stream.managed_stream_id) || null;
+            if (!uid) uid = Number(stream.user_id) || null;
+            if (!msid && stream.id != null) {
+                const row = await get('SELECT managed_stream_id, user_id FROM streams WHERE id = ?', [stream.id]);
+                if (!row) return false;
+                msid = Number(row.managed_stream_id) || null;
+                if (!uid) uid = Number(row.user_id) || null;
+            }
+        } else if (stream != null) {
+            const row = await get('SELECT managed_stream_id, user_id FROM streams WHERE id = ?', [stream]);
+            if (!row) return false;
+            msid = Number(row.managed_stream_id) || null;
+            if (!uid) uid = Number(row.user_id) || null;
+        }
+        if (!Number.isInteger(msid) || msid <= 0 || !Number.isInteger(uid) || uid <= 0) return false;
+        const host = await get(`SELECT 1 AS found FROM stream_pips p
+            JOIN streams host ON host.managed_stream_id = p.managed_stream_id AND host.is_live = 1
+            WHERE p.source_msid = ? AND host.user_id = ? LIMIT 1`, [msid, uid]);
+        return !!(host && host.found);
+    } catch { return false; }
+}
+
 /** A person's slots, as PIP sources: id, title, slug, and whether each is live now. */
 async function getPipSourceSlots(userId) {
     try {
@@ -4629,7 +4661,7 @@ module.exports = {
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getBroadcastDevice, setBroadcastDevice,
-    getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
+    getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, isLivePipOfSameOwner, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,

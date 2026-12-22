@@ -2726,10 +2726,10 @@ async function createGoLive(req, managedStream, { title, description, category, 
     // another live stream, the host already announced the channel. Create and record the camera stream,
     // but do not send another cross-site go-live toast or chat link.
     if (!awaitOpenrePublication) {
-        const pipHost = await db.get(`SELECT p.managed_stream_id FROM stream_pips p
-            JOIN streams host ON host.managed_stream_id = p.managed_stream_id AND host.is_live = 1
-            WHERE p.source_msid = ? LIMIT 1`, [managedStream.id]);
-        if (!pipHost) try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
+        const liveEvents = require('./live-events');
+        if (await liveEvents.shouldAnnounceGoLive(stream, req.user)) {
+            try { liveEvents.announceGoLive(stream, req.user); } catch { /* */ }
+        }
     }
 
     return { status: 201, body: { stream, endpoint } };

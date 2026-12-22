@@ -626,7 +626,10 @@ async function autoCreateWhipSession(managedStream, user) {
         console.log(`[WHIP] Auto-created live session ${streamId} for WHIP slot ${managedStream.id} (user: ${user.username})`);
 
         // Fire-and-forget side effects
-        try { require('./live-events').announceGoLive(stream || { id: streamId }, user); } catch { /* */ }
+        const liveEvents = require('./live-events');
+        if (await liveEvents.shouldAnnounceGoLive(stream || { id: streamId }, user)) {
+            try { liveEvents.announceGoLive(stream || { id: streamId }, user); } catch { /* */ }
+        }
         if (chatRelayService) {
             chatRelayService.startForStream(stream).catch(() => {});
         }

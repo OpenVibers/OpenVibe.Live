@@ -278,7 +278,10 @@ class RTMPServer extends EventEmitter {
                 // First media announces a pre-existing OpenRestream reservation after native rollback.
                 // On reconnect after actual media, keep the usual repeat SSE so existing players recover.
                 if (!rtmpStream || rtmpStream.media_seen_at || !await db.isOpenreReservation(streamId)) {
-                    require('./live-events').announceGoLive(stream || { id: streamId }, resolvedUser);
+                    const liveEvents = require('./live-events');
+                    if (await liveEvents.shouldAnnounceGoLive(stream || { id: streamId }, resolvedUser)) {
+                        liveEvents.announceGoLive(stream || { id: streamId }, resolvedUser);
+                    }
                 }
             } catch { /* optional notification */ }
         });
