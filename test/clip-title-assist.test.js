@@ -256,6 +256,14 @@ console.warn = () => {};
     const repeated = await titles.buildAssistContext({ ...joined, start_time: 59 }, null, 0, 5);
     assert.strictEqual((repeated.match(/shared words/g) || []).length, 2, 'one shared cue plus the distinct later utterance');
 
+    // Inside one slice (no join), an overlapping copy of a cue is emitted once and a later repeat is kept.
+    transcripts.clear();
+    db.getTimeline = async () => [speech(55, 57, 'same slice words'), speech(55.5, 57, 'same slice words'), speech(58, 59, 'same slice words')];
+    speechReads.length = 0;
+    const sameSlice = await titles.buildAssistContext(joined, null, 0, 4);
+    assert.strictEqual((sameSlice.match(/same slice words/g) || []).length, 2, 'overlapping copy dropped, distinct repeat kept');
+    assert.deepStrictEqual(speechReads.map(({ from, to }) => [from, to]), [[55, 59]], 'one read for the one slice');
+
     // ── Rate limit: ASSIST_LIMIT per person per hour, others unaffected ──
     titles.resetTitleAssist();
     answer = { title: 'Fine Title' };

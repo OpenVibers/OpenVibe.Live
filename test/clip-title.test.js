@@ -165,6 +165,14 @@ console.warn = () => {};
         (await db.getTimelineSpeechInWindow({ streamId: lateStream.id, firstCue: 21200, from: 21200, to: 21206 })).map((r) => r.text),
         ['late unstamped words'], 'a genuine gap fences cue starts before it');
 
+    // Merging main keeps both sides of the shared modules: this PR's windowed speech and Chat replay reads, and
+    // main's live-captions cursor read and AI-viewer style read (a one-sided merge drops one export).
+    const upTo = await db.getTimelineSpeechUpTo(lateStream.id, Number.MAX_SAFE_INTEGER, 3);
+    assert.deepStrictEqual(upTo.map((r) => r.text), ['zero span', 'late unstamped words', 'starts at right edge'],
+        "main's captions read still returns the newest speech rows up to its cursor, oldest first");
+    const chatClient = require('../server/chat/chat-client');
+    for (const name of ['readClipReplay', 'readViewerStyleMessages']) assert.strictEqual(typeof chatClient[name], 'function', `chat-client exports ${name}`);
+
     // ── The chat announcement waits for the AI title, briefly ──
     const notify = require('../server/media-proxy/clip-notify');
     const stream = { title: 'Friday ranked' };
