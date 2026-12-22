@@ -12,6 +12,10 @@
 //      Memory switched off during the frame grab never sends the paid frame run
 //   3. Hearing Off keeps a look seeing-only (review of #1612 on 93a58326): no audio chunk, no speech read into its
 //      memory, no overview (its run reads the stream's speech), also when Hearing is switched off mid-look
+//   4. (review of #1612 on 819923ce) every look run is sent with its ceiling (max_cost_usd) and an idempotency key, and
+//      that ceiling is in ai_usage before the POST: a lost run's ceiling still counts after a restart (a fresh budget
+//      module); a global spend that cannot be read admits no look; a run settled above its ceiling stops looks on the
+//      site's AI for the day; a look its payer refuses never joins a capture already running
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -59,7 +63,7 @@ async function until(cond, what) {
     const db = require('../server/db/database');
     await db.initDb();
     const raw = db.getDb();
-    const users = { slots: 981, g1: 982, g2: 983, gate: 984, fail: 985, edge: 986, unk: 987, g3: 988 };
+    const users = { slots: 981, g1: 982, g2: 983, gate: 984, fail: 985, edge: 986, unk: 987, g3: 988, brk: 989 };
     for (const [name, id] of Object.entries(users)) {
         await raw.prepare('INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)')
             .run(id, `spend${name.toLowerCase()}`, name, `spend${name}`.padEnd(32, 'k'));
@@ -76,7 +80,8 @@ async function until(cond, what) {
     let holdFrames = false;
     const held = [];
     // The next frame run: { refuse: 429 } (refused before it ran), { failedCost } (ran, failed, cost money), 'lost'
-    // (sent; no answer ever came back).
+    // (sent; no answer ever came back), { overCeiling } (billed that much, whatever max_cost_usd said). Otherwise a run
+    // costs at most the max_cost_usd it was sent with, as OpenVibe.AI clamps a run whose cost it holds.
     let nextFrame = null;
     let onFrameRun = null;
     const realFetch = global.fetch;
@@ -89,14 +94,16 @@ async function until(cond, what) {
         if (isFrame) nextFrame = null;
         if (mode === 'lost') throw new Error('test: the connection dropped after the run was sent');
         if (mode && mode.refuse) return new Response(JSON.stringify({ code: 'quota' }), { status: mode.refuse, headers: { 'Content-Type': 'application/json' } });
+        const ceiling = body.max_cost_usd != null ? Number(body.max_cost_usd) : Infinity;
+        const billed = (usd) => (mode && mode.overCeiling ? mode.overCeiling : Math.min(usd, ceiling));
         if (mode && mode.failedCost) {
             const run = { id: `run_${runs.length}`, status: 'failed', workflow: { key: body.workflow }, provenance: { model: 'test' }, error: { code: 'provider.bad_output' },
-                usage: { cost_usd: mode.failedCost, tokens_in: 10, tokens_out: 10 } };
+                usage: { cost_usd: billed(mode.failedCost), tokens_in: 10, tokens_out: 10 } };
             return new Response(JSON.stringify({ run }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         const run = {
             id: `run_${runs.length}`, status: 'succeeded', workflow: { key: body.workflow }, provenance: { model: 'test' },
-            usage: { cost_usd: isFrame ? frameCost : overviewCost, tokens_in: 10, tokens_out: 10 },
+            usage: { cost_usd: billed(isFrame ? frameCost : overviewCost), tokens_in: 10, tokens_out: 10 },
             output: isFrame ? { description: 'a cutting board with garlic', tags: ['cooking'], worthy: false } : { overview: 'cooking pork bowls', category: 'irl', tags: [] },
         };
         if (isFrame && onFrameRun) { const f = onFrameRun; onFrameRun = null; await f(); }
@@ -274,13 +281,79 @@ async function until(cond, what) {
     nextFrame = 'lost';
     await look(await worker(users.unk, U));
     await capturesDone();
-    assert.deepStrictEqual([frameRuns(), await spent(users.unk)], [1, 0], 'the frame run was sent and no answer came back');
+    const lost = runs[0];
+    assert.strictEqual(frameRuns(), 1, 'the frame run was sent and no answer came back');
+    assert.strictEqual(lost.max_cost_usd, '0.024000000', 'it was sent with the whole look ($0.024) as its ceiling');
+    assert.ok(/^live\.look\.[0-9a-f-]{36}$/.test(lost.idempotency_key), `and with an idempotency key (${lost.idempotency_key})`);
+    const lostRow = await db.get('SELECT cost_usd, cost_ceiling_usd, settled_at FROM ai_usage WHERE run_key = ?', [lost.idempotency_key]);
+    assert.ok(lostRow && near(lostRow.cost_usd, 0.024) && near(lostRow.cost_ceiling_usd, 0.024) && lostRow.settled_at === null,
+        `its ceiling is in ai_usage under that key, unsettled (${JSON.stringify(lostRow)})`);
+    assert.ok(near(await spent(users.unk), 0.024), 'and the streamer\'s spend counts it');
     await resetLooks(U);
     await look(await worker(users.unk, U));
     await capturesDone();
-    assert.deepStrictEqual([ffmpeg.length, workflows()], [0, []], 'its $0.012 stays held: $0.012 + $0.024 does not fit under $0.03');
+    assert.deepStrictEqual([ffmpeg.length, workflows()], [0, []], 'its $0.024 stays held: $0.024 + $0.024 does not fit under $0.03');
     engine.workers.delete(U);
+    // ── 4a. A restart forgets nothing: a fresh budget module (a new process's memory) still counts the lost run ──
+    const budgetPath = require.resolve('../server/ai/viewers/budget');
+    delete require.cache[budgetPath];
+    const restarted = require('../server/ai/viewers/budget');
+    assert.notStrictEqual(restarted, budget, 'a fresh budget module');
+    const afterRestart = await restarted.reserveLook(users.unk);
+    assert.strictEqual(afterRestart, null, 'after a restart the lost run\'s ceiling still holds the streamer\'s cap: no look admitted');
+    assert.ok(near(await restarted.lookRunEstimate(), 0.012), 'and the run estimate is read back from the settled runs, not reset to the floor');
+    require.cache[budgetPath] = { id: budgetPath, filename: budgetPath, loaded: true, exports: budget };
     frameCost = 0.001; overviewCost = 0.001;
+
+    // ── 4b. A global viewers spend that cannot be read admits no look ──
+    await db.setSetting('ai_viewers_global_cap_usd_per_day', '1000');
+    const realGet = db.get;
+    db.get = async (sql, params) => { if (/SUM\(cost_usd\).*<> 'byo'/s.test(sql)) throw new Error('test: the read failed'); return realGet(sql, params); };
+    await resetLooks(G3);
+    await look(await worker(users.g3, G3));
+    await capturesDone();
+    db.get = realGet;
+    assert.deepStrictEqual([ffmpeg.length, workflows()], [0, []], 'the global spend could not be read: no look (it used to count as $0)');
+    await resetLooks(G3);
+    await look(await worker(users.g3, G3));
+    await capturesDone();
+    assert.strictEqual(frameRuns(), 1, 'control: with the read back, the look runs');
+    await db.setSetting('ai_viewers_global_cap_usd_per_day', '0');
+
+    // ── 4c. A run billed above its ceiling stops looks on the site's AI for the rest of the day ──
+    await hearingChannel(users.brk, 500);
+    const K = await liveStream(users.brk);
+    await resetLooks(K);
+    nextFrame = { overCeiling: 0.05 };
+    await look(await worker(users.brk, K));
+    await capturesDone();
+    assert.deepStrictEqual(workflows(), ['live.stream.describe_frame'], 'the frame went out with a $0.024 ceiling and was billed $0.05');
+    const broke = await db.get('SELECT id, cost_usd, cost_ceiling_usd FROM ai_usage WHERE run_key = ?', [runs[0].idempotency_key]);
+    assert.ok(broke && near(broke.cost_usd, 0.05) && near(broke.cost_ceiling_usd, 0.024), `its known cost replaced the ceiling (${JSON.stringify(broke)})`);
+    for (const [uid, sid] of [[users.brk, K], [users.g3, G3]]) {
+        await resetLooks(sid);
+        await look(await worker(uid, sid));
+        await capturesDone();
+        assert.deepStrictEqual([ffmpeg.length, workflows()], [0, []], `a ceiling was not kept today: no look for streamer ${uid}`);
+    }
+    await db.run('DELETE FROM ai_usage WHERE id = ?', [broke.id]);
+    await resetLooks(G3);
+    await look(await worker(users.g3, G3));
+    await capturesDone();
+    assert.strictEqual(frameRuns(), 1, 'control: without that row, looks run again');
+    engine.workers.delete(K); engine.workers.delete(G3);
+
+    // ── 4d. A look its payer refuses never joins a capture already running ──
+    await resetLooks(G3);
+    holdFrames = true;
+    await look(await worker(users.g3, G3));
+    await until(() => held.length === 1, 'a look\'s frame run is out');
+    const refusedJoin = realCapture(await db.getStreamById(G3), { meter: { ownerUserId: users.g3, source: 'ai_viewers', guard: async () => false, hears: async () => false, reserve: async () => null } });
+    holdFrames = false;
+    while (held.length) held.shift()();
+    assert.strictEqual(await refusedJoin, false, 'a look whose payer refuses gets nothing from the capture already running');
+    await capturesDone();
+    engine.workers.delete(G3);
 
     // ── 2. Delayed work rechecks at the capture and billing boundaries ─────────────
     vision.captureFrame = realCaptureFrame;

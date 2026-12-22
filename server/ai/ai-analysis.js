@@ -70,8 +70,9 @@ async function analyzeTextPaste(content, title) {
  * look's live.stream.* runs are held to the streamer's cap here): it is asked before the run is built and again by
  * ai-service right before the run is sent, and a payer without one is refused. Its look is the one reservation the
  * whole look holds (viewers/budget.js reserveLook, taken by stream-memory-job before the frame grab): each run is sent
- * only while the look has room left for it, and tells the look what it is known to have cost once it is over (a paid
- * failure is metered too); a payer without one is refused. `gate`: a further admission for any payer (the stream-memory
+ * only while the look has room left for it, with that room as its max_cost_usd and an idempotency key, after its
+ * ceiling was written to ai_usage, and tells the look what it is known to have cost once it is over (a paid failure
+ * too); a payer without one is refused. `gate`: a further admission for any payer (the stream-memory
  * job's own switch), asked at the same points and BEFORE the payer's guard (12-21, review of #1612 on 93a58326: asked
  * after it, a Pause landing while the switch was read still let the run go out), so the last thing asked before a run
  * is sent is the payer's own fence, which ends on Pause, Stop and Kill read with no await after them.
@@ -81,7 +82,7 @@ function _payer(payer, gate = null) {
     if (!payer || typeof payer !== 'object') {
         return {
             ready: async () => await bulkKeyReady() && (!extra || await extra()),
-            spend: async (fn) => await fn(() => {}),
+            spend: async (fn) => await fn(() => {}, null),
             opts: (kind, role) => ({ meter: { kind, role }, ...(extra ? { guard: extra } : {}) }),
         };
     }
@@ -92,16 +93,24 @@ function _payer(payer, gate = null) {
     const meter = (kind, role) => ({ kind, role, ownerUserId: payer.ownerUserId || null, source: payer.source || null, provider: own ? 'byo' : 'openvibe-ai', paidFailures: true });
     return {
         ready: async () => !!look && (own ? aiService.enabled() : await sharedKeyReady()) && await guard(),
-        // The look's room for one more run is taken right before it, and reconciled with what it cost once it is over.
-        spend: async (fn) => {
+        // The look's room for one more run is taken right before it (its ceiling held in ai_usage), and reconciled with
+        // what it cost once it is over. fn(onSettled, slot): the run goes out with the slot's key and ceiling (opts).
+        spend: async (fn, role = null) => {
             let slot = null;
-            try { slot = look ? look.begin() : null; } catch { slot = null; }
+            try { slot = look ? await look.begin({ role }) : null; } catch { slot = null; }
             if (!slot || typeof slot.settle !== 'function') return null;
-            let info = null;
-            try { return await fn((r, settled) => { info = settled || null; }); }
-            finally { slot.settle(info || { known: false }); }
+            let info = null, run = null;
+            try { return await fn((r, settled) => { run = r || null; info = settled || null; }, slot); }
+            finally { try { await slot.settle(info || { known: false }, run); } catch { /* the ceiling stays held */ } }
         },
-        opts: (kind, role) => ({ meter: meter(kind, role), credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId), guard }),
+        // 12-22 (review of #1612 on 819923ce): every run sent for a look carries its idempotency key and its ceiling
+        // (max_cost_usd); a held run's cost goes on its held row (meter.held), never on a second one.
+        opts: (kind, role, slot = null) => ({
+            meter: { ...meter(kind, role), ...(slot && slot.holdId != null ? { held: true } : {}) },
+            credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId), guard,
+            ...(slot && slot.key ? { idempotencyKey: slot.key } : {}),
+            ...(slot && slot.maxCostUsd != null ? { maxCostUsd: slot.maxCostUsd } : {}),
+        }),
     };
 }
 
@@ -112,7 +121,7 @@ async function analyzeStreamFrame(image, payer = null, { guard = null } = {}) {
     const pay = _payer(payer, guard);
     if (!await pay.ready()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
-    const o = img ? await pay.spend((settled) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision'), onSettled: settled })) : null;
+    const o = img ? await pay.spend((settled, slot) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision', slot), onSettled: settled }), 'vision') : null;
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
 }
 
@@ -140,7 +149,7 @@ async function summarizeStreamMemories(memories, streamId = null, payer = null, 
     }
     // The same run also classifies the stream: the category is inferred from what is actually on
     // screen / said, never from the streamer's go-live selector.
-    const o = await pay.spend((settled) => aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, ...pay.opts('stream_memory', 'legacy'), onSettled: settled }));
+    const o = await pay.spend((settled, slot) => aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, ...pay.opts('stream_memory', 'legacy', slot), onSettled: settled }), 'legacy');
     return o && o.overview ? { overview: o.overview, category: normalizeCategory(o.category), tags: Array.isArray(o.tags) ? o.tags.map(String).slice(0, 6) : [] } : null;
 }
 

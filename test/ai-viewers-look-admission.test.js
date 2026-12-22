@@ -6,7 +6,9 @@
 //      periodic default; a legacy opt-in and a saved policy keep their meaning
 //   2. the streamer's daily cap holds the look's frame AND overview runs (OpenVibe.AI's per-streamer cap covers only
 //      live.viewers.*): a look reserves room for both before its grab (review of #1612 on 93a58326), so no grab and no
-//      run once the cap has no room for a look, and no overview after a frame run that cost more than its estimate
+//      run once the cap has no room for a look, and no overview after a frame run that cost more than its estimate;
+//      each run goes out with what the look has left as its max_cost_usd (review of #1612 on 819923ce), so at the
+//      smallest remainder a look is admitted at, a frame that would cost more than that settles at the cap, not past it
 //   3. a look pending when the streamer pauses, the worker stops, Kill turns on, or the channel turns its viewers or
 //      seeing off never grabs a frame (before the grab) or sends a billable run (during the grab)
 const assert = require('assert');
@@ -54,9 +56,11 @@ async function until(cond, what) {
         const body = JSON.parse(init.body);
         runs.push(body);
         const frame = body.workflow === 'live.stream.describe_frame';
+        // A run costs at most the max_cost_usd it was sent with: OpenVibe.AI clamps a run whose cost it holds to it.
+        const ceiling = body.max_cost_usd != null ? Number(body.max_cost_usd) : Infinity;
         const run = {
             id: `run_${runs.length}`, status: 'succeeded', workflow: { key: body.workflow }, provenance: { model: 'test' },
-            usage: { cost_usd: frame ? frameCost : 0.001, tokens_in: 10, tokens_out: 10 },
+            usage: { cost_usd: Math.min(frame ? frameCost : 0.001, ceiling), tokens_in: 10, tokens_out: 10 },
             output: frame ? { description: 'a cutting board with garlic', tags: ['cooking'], worthy: false } : { overview: 'cooking pork bowls', category: 'irl', tags: [] },
         };
         return new Response(JSON.stringify({ run }), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -97,13 +101,19 @@ async function until(cond, what) {
     // ── 2. The streamer's daily cap holds the frame and the overview ─────
     await db.upsertChannelAiConfig(users.cap, { enabled: 1, use_shared_key: 1, daily_budget_cents: 3 });   // $0.03 a day
     await settingsMod.updateSettings(users.cap, { hear_enabled: true });                                    // may roll up overviews
+    // $0.01 already spent: $0.02 left, the smallest remainder a look (2 x the $0.01 run estimate) is admitted at.
+    await db.recordAiUsage({ kind: 'ai_viewers', cost_usd: 0.01, owner_user_id: users.cap, source: 'ai_viewers', provider: 'openvibe-ai' });
     const capStream = await liveStream(users.cap);
-    frameCost = 0.025;                                   // above the $0.01 run estimate: the look has no room left
+    frameCost = 0.025;                                   // what the frame would cost unbounded: past the $0.03 cap
     await resetLooks(capStream);
     await engine._maybeVision(await worker(users.cap, capStream), true, { mode: 'normal' });
     await capturesDone();
     assert.deepStrictEqual(workflows(), ['live.stream.describe_frame'], 'the frame ran; the overview after it spent the cap did not');
-    assert.ok(Math.abs(await db.getAiCostTodayForUser(users.cap, 'ai_viewers') - 0.025) < 1e-9, 'only the frame was billed to the streamer');
+    assert.strictEqual(runs[0].max_cost_usd, '0.020000000', 'the frame was sent with the $0.02 the look had left as its ceiling');
+    assert.ok(/^live\.look\./.test(runs[0].idempotency_key || ''), 'and with an idempotency key');
+    const capSpent = await db.getAiCostTodayForUser(users.cap, 'ai_viewers');
+    assert.ok(capSpent <= 0.03 + 1e-9, `the streamer's daily cap held: $${capSpent} of $0.03 (an unbounded frame settled $0.035)`);
+    assert.ok(Math.abs(capSpent - 0.03) < 1e-9, 'only the frame was billed to the streamer, at its ceiling');
     await resetLooks(capStream);
     await engine._maybeVision(await worker(users.cap, capStream), true, { mode: 'normal' });
     await capturesDone();

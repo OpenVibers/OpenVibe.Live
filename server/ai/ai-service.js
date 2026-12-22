@@ -94,14 +94,22 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
 
 /**
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
- * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
+ * opts: { target, attribution, idempotencyKey, maxCostUsd, waitMs (default 60s), timeoutMs }
+ * maxCostUsd: the most the run may cost (its max_cost_usd, a plain decimal in whole nano-USD, rounded down), for a
+ * payer that holds a ceiling per run (viewers/budget.js reserveLook).
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, track = null } = {}) {
+function _plainUsd(v) {
+    const n = Number(v);
+    if (v == null || !Number.isFinite(n) || n < 0) return undefined;
+    return (Math.floor(n * 1e9 + 1e-6) / 1e9).toFixed(9);
+}
+async function run(workflow, input, { target, attribution, idempotencyKey, maxCostUsd = null, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, track = null } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
     const created = await _fetchJson('POST', `/api/v1/runs?wait=${wait}`, {
         workflow, input, target: target || undefined, attribution: attribution || undefined, idempotency_key: idempotencyKey || undefined,
+        max_cost_usd: _plainUsd(maxCostUsd),
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
@@ -163,9 +171,13 @@ function setRecorder(fn) { _recorder = typeof fn === 'function' ? fn : null; }
  * Records the run (best-effort: never throws, never rejects); await it so the row is there before the caller goes on.
  * → true when a row was written. A succeeded, real run is recorded; with m.paidFailures (a payer under a Live cap: the
  * AI viewers' looks) a finished run that failed, was cancelled or answered from the stub is recorded too when it
- * still cost money (12-21: its known cost was dropped, so the caps never counted it).
+ * still cost money (12-21: its known cost was dropped, so the caps never counted it). With m.held the row already
+ * exists (the run's held ceiling) and its payer puts the known cost on it.
  */
 async function meter(r, m) {
+    // A run whose ceiling was held in ai_usage before it was sent (m.held, viewers/budget.js) is settled on that row by
+    // its payer, never written twice.
+    if (m && m.held === true && r) return true;
     if (!_recorder || !m || !r) return false;
     const real = r.status === 'succeeded' && !r.synthetic;
     if (!real && !(m.paidFailures === true && TERMINAL.has(r.status) && _costOf(r) > 0)) return false;

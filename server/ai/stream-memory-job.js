@@ -34,15 +34,15 @@ const _inflight = new Map(); // streamId → Promise
 async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', meter = null } = {}) {
     if (!stream || !stream.id) return Promise.resolve(false);
     if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
+    // A payer's guard is its admission (12-21: a look the AI viewers asked for went on after Pause, Stop or Kill): it
+    // is asked here, before the frame grab, and again before each run it pays for (ai-analysis.js _payer). 12-22
+    // (review of #1612 on 819923ce): asked before a look joins a capture already running too, so a look its payer
+    // refuses (Pause, Stop, Kill, consent, budget) never rides another capture, the site's own included.
+    if (meter) {
+        try { if (typeof meter.guard !== 'function' || await meter.guard() !== true) return false; } catch { return false; }
+    }
     const existing = _inflight.get(stream.id);
     if (existing) return existing;
-    // A payer's guard is its admission (12-21: a look the AI viewers asked for went on after Pause, Stop or Kill): it
-    // is asked here, before the frame grab, and again before each run it pays for (ai-analysis.js _payer).
-    if (meter) {
-        if (typeof meter.guard !== 'function' || !await meter.guard()) return false;
-        const joined = _inflight.get(stream.id);
-        if (joined) return joined;
-    }
     const p = _analyzeOne(stream, { allowFfmpeg, reason, meter }).then((ok) => ok === true).catch(() => false).finally(() => _inflight.delete(stream.id));
     _inflight.set(stream.id, p);
     _last.set(stream.id, Date.now());
