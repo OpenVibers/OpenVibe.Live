@@ -1935,7 +1935,9 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-copy-pause:is(:hover, :focus-visible) { background: var(--live-home-glass-fill); color: var(--text-primary); }
 /* The row of apps runs from edge to edge of the page, wider than the words above it. Its height is kept free, so that it
    moves nothing when it arrives after the page (someone who came from another page of the site). */
-.hero-apps { width: 100vw; max-width: 100vw; margin: 10px calc(50% - 50vw) 8px; min-height: 196px; }
+/* As wide as the hero, not as the window: 100vw counts the scrollbar, so beside a classic one the row sat 7.5 px to the left. */
+.hero { container: hero / inline-size; }
+.hero-apps { width: 100vw; width: 100cqw; max-width: none; margin: 10px calc(50% - 50vw) 8px; margin-inline: calc(50% - 50cqw); min-height: 196px; }
 @media (min-width: 700px) { .hero-apps { min-height: 216px; } }
 .hero-primary { display: grid; justify-items: center; gap: 12px; width: 100%; }
 .hb-stream {

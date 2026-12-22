@@ -51,6 +51,8 @@
         "/css/i18n-star.css"
       ],
       "deferCss": [
+        "/shared/ov-icons.css",
+        "/shared/ov-app-row.css",
         "/css/home-tour.css",
         "/css/i18n-star.css"
       ],

@@ -156,7 +156,7 @@ const read = `(() => {
         text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
         apps: n ? [...n.querySelectorAll('.ov-row-name')].map(e => e.textContent.trim()) : [],
         appLinks: n ? [...n.querySelectorAll('a[href]')].map(a => a.href) : [],
-        appsFit: n ? n.getBoundingClientRect().left >= -1 && n.getBoundingClientRect().right <= innerWidth + 1 && document.documentElement.scrollWidth <= innerWidth : false,
+        appsFit: n ? n.getBoundingClientRect().left >= -1 && n.getBoundingClientRect().right <= document.documentElement.clientWidth + 1 && document.documentElement.scrollWidth <= document.documentElement.clientWidth : false,
         appTapTargets: n ? [...n.querySelectorAll('a[href]')].every(a => {
             const r = a.getBoundingClientRect();
             return r.width >= 44 && r.height >= 44;
@@ -247,6 +247,8 @@ const read = `(() => {
         });
         const combo = async (width, height, scheme) => {
             await resetPage(width, height);
+            // A classic scrollbar takes room from the page, and a row as wide as the window then sticks out (12-21).
+            await page.send('Emulation.setScrollbarsHidden', { hidden: width < 700 });
             // Fail only the two deferred assets at the request stage. Checking populated rules below
             // distinguishes applied CSS from empty stylesheet objects left by a failed link.
             blockRequests = [];
