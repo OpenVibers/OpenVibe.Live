@@ -10,6 +10,15 @@
  *   - warm cache, render throws → the copy;
  *   - unchanged: the switch off, a cold cache, a signed-in visitor, a copy older than maxAgeMs, and a page whose
  *     upstream now says "not found" all reach the app page, as before.
+ * Review of d7546f41:
+ *   - age-crossed-while-waiting: a copy young enough when the request came in but past maxAgeMs once the render
+ *     failed is not sent;
+ *   - invalid-age-bound: a maxAgeMs or afterMs that is not a usable number (NaN from a garbled env var, a timer
+ *     past 2^31-1 ms) turns the switch off rather than sending copies of any age;
+ *   - note-across-hydration-free-markup: the visible note lands in any page's first <main>, classed or not, or
+ *     right after <body> when there is none;
+ *   - late-result-never-replaces-newer-copy: a stalled render that finishes after a newer render was cached does
+ *     not put its older page back in the cache.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -59,7 +68,8 @@ function get(port, path, headers = {}, timeoutMs = 3000) {
     });
 }
 const hang = () => new Promise(() => {});
-const later = (ms, v) => new Promise((r) => setTimeout(r, ms, v));
+// Lets queued promise callbacks run (the recap render path does no I/O once its upstream answers).
+const settle = () => new Promise((r) => setImmediate(r));
 
 (async () => {
     const server = app.listen(0, '127.0.0.1');
@@ -101,7 +111,7 @@ const later = (ms, v) => new Promise((r) => setTimeout(r, ms, v));
 
     // The stalled render finishes and refills the cache: the next visitor gets the fresh page.
     release();
-    await later(50);
+    await settle();
     upstream = hang;
     r = await get(port, '/recap/7');
     assert.ok(!r.timedOut && r.body.includes('Alice builds a second desk'), 'the late render refilled the cache');
@@ -138,6 +148,75 @@ const later = (ms, v) => new Promise((r) => setTimeout(r, ms, v));
     upstream = async () => null;
     r = await get(port, '/recap/7');
     assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('third desk'), 'not found stays not found');
+
+    // ::age-crossed-while-waiting: the copy is 59 minutes old when the request comes in, and the clock passes the
+    // 60-minute bound while the render runs and fails. The over-age copy is not sent.
+    upstream = async () => report('Alice builds a fourth desk');
+    r = await get(port, '/recap/8');
+    assert.ok(r.body.includes('fourth desk') && !r.body.includes('data-ov-stale'), 'age-crossed: warm');
+    shift += 59 * MIN;
+    assets.renderRoute = () => { shift += 2 * MIN; throw new Error('render broke'); };
+    r = await get(port, '/recap/8');
+    assets.renderRoute = realRoute;
+    assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('fourth desk') && !r.body.includes('data-ov-stale'),
+        'age-crossed-while-waiting: a copy that passed maxAgeMs during the wait is not sent');
+
+    // ::invalid-age-bound: bounds that are not usable numbers turn the switch off; a day-old copy is never sent.
+    for (const [label, bad] of [
+        ['maxAgeMs NaN', { maxAgeMs: NaN }],
+        ['maxAgeMs negative', { maxAgeMs: -1 }],
+        ['maxAgeMs Infinity', { maxAgeMs: Infinity }],
+        ['afterMs NaN', { afterMs: NaN }],
+        ['afterMs past the timer limit', { afterMs: 2 ** 31 }],
+    ]) {
+        config.seoStale = { enabled: true, afterMs: AFTER, maxAgeMs: 60 * MIN };
+        upstream = async () => report('Alice builds a sixth desk');
+        r = await get(port, '/recap/9');
+        assert.ok(r.body.includes('sixth desk'), `invalid-age-bound (${label}): warm`);
+        shift += 6 * MIN;
+        config.seoStale = { enabled: true, afterMs: AFTER, maxAgeMs: 60 * MIN, ...bad };
+        if (label.startsWith('maxAgeMs')) shift += 24 * 60 * MIN;
+        assets.renderRoute = () => { throw new Error('render broke'); };
+        r = await get(port, '/recap/9');
+        assets.renderRoute = realRoute;
+        assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('data-ov-stale'), `invalid-age-bound (${label}): the switch is off`);
+    }
+    config.seoStale = { enabled: true, afterMs: AFTER, maxAgeMs: 60 * MIN };
+
+    // ::note-across-hydration-free-markup: the note a reader without JavaScript sees, whatever the page's markup.
+    const NOTE = /<p role="status" data-ov-stale>This is a saved copy from 2026-12-01 10:00 UTC\. Some parts may be out of date\.<\/p>/;
+    const AT = Date.UTC(2026, 11, 1, 10, 0);
+    for (const [label, html, after] of [
+        ['a classed <main>', '<html><head></head><body class="doc"><main class="article-body"><h1>Desk</h1></main></body></html>', '<main class="article-body">'],
+        ['a <main> with an id and classes', '<html><head></head><body><header>x</header><main id="content" class="a b"><h1>Desk</h1></main></body></html>', '<main id="content" class="a b">'],
+        ['a bare <main>', '<html><head></head><body><main><h1>Desk</h1></main></body></html>', '<main>'],
+        ['no <main>', '<html><head></head><body class="plain"><div><h1>Desk</h1></div></body></html>', '<body class="plain">'],
+    ]) {
+        const out = pages._markStale(html, AT);
+        assert.match(out, /<meta name="ov-stale" content="2026-12-01T10:00:00.000Z">/, `note (${label}): the head says it is stale`);
+        assert.ok(new RegExp(after.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + NOTE.source).test(out), `note-across-hydration-free-markup (${label}): the visible note follows ${after}`);
+        assert.strictEqual((out.match(/data-ov-stale/g) || []).length, 1, `note (${label}): one note`);
+    }
+
+    // ::late-result-never-replaces-newer-copy: request A's render stalls (A gets the copy); request B renders the
+    // newest page, which is cached; then A's render finishes with what it read before B. The cache keeps B's page.
+    upstream = async () => report('Alice builds a seventh desk');
+    r = await get(port, '/recap/10');
+    assert.ok(r.body.includes('seventh desk'), 'late result: warm');
+    shift += 6 * MIN;
+    let releaseA;
+    upstream = () => new Promise((resolve) => { releaseA = () => resolve(report('Alice builds an older desk')); });
+    r = await get(port, '/recap/10');
+    assert.ok(r.body.includes('seventh desk') && r.body.includes('data-ov-stale'), 'late result: A gets the copy');
+    upstream = async () => report('Alice builds the newest desk');
+    r = await get(port, '/recap/10');
+    assert.ok(r.body.includes('newest desk') && !r.body.includes('data-ov-stale'), 'late result: B renders the newest page');
+    releaseA();
+    await settle();
+    upstream = hang;
+    r = await get(port, '/recap/10');
+    assert.ok(!r.timedOut && r.body.includes('newest desk') && !r.body.includes('older desk'),
+        'late-result-never-replaces-newer-copy: the newest page stays in the cache');
 
     server.close();
     Date.now = realNow;

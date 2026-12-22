@@ -1304,6 +1304,10 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX = 500;
 function _cacheGet(key) { const e = _cache.get(key); return e && (Date.now() - e.at) < e.ttl ? e : null; }
 function _cacheSet(key, entry) {
+    // A render that started earlier read older data: its result never replaces the copy of one that started later
+    // (a stalled render can finish after a newer one has been cached).
+    const held = _cache.get(key);
+    if (held && held.startedAt > entry.startedAt) return;
     if (_cache.size >= CACHE_MAX) { const first = _cache.keys().next().value; _cache.delete(first); }
     _cache.set(key, entry);
 }
@@ -1313,22 +1317,42 @@ function _cacheSet(key, entry) {
 // after afterMs, a signed-out visitor gets that copy (at most maxAgeMs old), marked stale and not cached, rather than
 // the empty app page or an endless wait. A page that answered "not found" or "private" is never replaced by a copy,
 // and a copy that says a stream is live is never sent (it may have ended).
+// setTimeout fires at once for a delay past 2^31-1 ms, so a larger afterMs is as invalid as NaN.
+const _MAX_TIMER_MS = 2 ** 31 - 1;
+const _okMs = (n, min, max) => typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max;
+/** The switch's settings, or null when it is off or a bound is not a usable number (an unset or garbled env var). */
 function _staleSettings() {
     const s = config && config.seoStale;
-    return s && s.enabled ? s : null;
+    if (!s || s.enabled !== true) return null;
+    if (!_okMs(s.afterMs, 0, _MAX_TIMER_MS) || !_okMs(s.maxAgeMs, 1, Number.MAX_SAFE_INTEGER)) return null;
+    return s;
+}
+/** When a cached copy's data was read: the start of its render (a late render read its data that long ago). */
+const _copyTime = (e) => (e.startedAt ?? e.at);
+/** True when a copy read at `time` is still within maxAgeMs now; false for a time that is not a valid past instant. */
+function _youngEnough(time, s) {
+    const age = Date.now() - time;
+    return typeof time === 'number' && Number.isFinite(age) && age >= 0 && age <= s.maxAgeMs;
 }
 function _staleCopy(key, s) {
     const e = _cache.get(key);
-    if (!e || !e.html || Date.now() - e.at > s.maxAgeMs || e.html.includes('"isLiveBroadcast":true')) return null;
+    if (!e || !e.html || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true')) return null;
     return e;
 }
+/**
+ * Marks a copy stale: a <meta name="ov-stale"> in the head, and a note at the top of the page's first <main> (the
+ * no-JS snapshot's, the standalone channel list's, or any other), or right after <body> when it has none, so a reader
+ * without JavaScript sees it whatever the page's markup.
+ */
 function _markStale(html, at) {
     const when = new Date(at);
     const note = `<p role="status" data-ov-stale>This is a saved copy from ${when.toISOString().slice(0, 16).replace('T', ' ')} UTC. Some parts may be out of date.</p>`;
-    return html
-        .replace(/<\/head>/i, `    <meta name="ov-stale" content="${when.toISOString()}">\n</head>`)
-        .replace(`${NOJS_NAV}<main>`, () => `${NOJS_NAV}<main>${note}`)
-        .replace('<main class="ch-list-content">', () => `<main class="ch-list-content">${note}`);
+    html = html.replace(/<\/head>/i, `    <meta name="ov-stale" content="${when.toISOString()}">\n</head>`);
+    const body = /<body\b[^>]*>/i.exec(html);
+    const from = body ? body.index + body[0].length : 0;
+    const main = /<main\b[^>]*>/i.exec(html.slice(from));
+    const cut = main ? from + main.index + main[0].length : (body ? from : -1);
+    return cut === -1 ? html : html.slice(0, cut) + note + html.slice(cut);
 }
 
 const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|glossary$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
@@ -1418,6 +1442,7 @@ async function middleware(req, res, next) {
     const noStore = req.liveIdentity || req.liveLocalProfile;
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
+    const staleSettings = noStore ? null : _staleSettings();
     const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl, staleAt = 0) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
@@ -1432,6 +1457,8 @@ async function middleware(req, res, next) {
         // hard deadline. Zeroing max-age alone still sends the expired body.
         const now = Date.now();
         if (now >= registryExpiresAt) return false;
+        // A copy may cross maxAgeMs while the render or the home's extras are awaited: it is not sent then.
+        if (staleAt && !(staleSettings && _youngEnough(staleAt, staleSettings))) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
         res.set('Cache-Control', staleAt || noStore || p === '/' ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
@@ -1451,9 +1478,9 @@ async function middleware(req, res, next) {
             if (!cached.html.includes('"isLiveBroadcast":true') && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
-        const staleSettings = noStore ? null : _staleSettings();
         const stale = staleSettings ? _staleCopy(key, staleSettings) : null;
         const rendering = (async () => {
+            const startedAt = Date.now();
             const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
             if (!meta) return { meta: null };
             const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
@@ -1461,15 +1488,27 @@ async function middleware(req, res, next) {
             const at = Date.now();
             const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
             const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-            return { meta, entry: { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt } };
+            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt } };
         })();
-        const done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
+        let done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
         if (stale && (done === _TIMED_OUT || done == null)) {
-            // The render keeps going; when it finishes it refills the cache, so the next visitor gets a fresh page.
-            rendering.then((r) => { if (r && r.entry && r.entry.ttl > 0) _cacheSet(key, r.entry); }, () => {});
-            console.warn('[SEO] render', done === _TIMED_OUT ? 'too slow' : 'failed', 'for', p, '- sent the copy from', new Date(stale.at).toISOString());
-            if (await send(stale, 0, stale.at)) return;
-            return next();
+            // The render keeps going; when it finishes it refills the cache (unless a later render already did), so the
+            // next visitor gets a fresh page.
+            const refill = () => rendering.then((r) => { if (r && r.entry && r.entry.ttl > 0) _cacheSet(key, r.entry); }, () => {});
+            // While this request waited, another may have cached a newer page, and the copy may have aged past
+            // maxAgeMs: what is sent is read from the cache now, never the entry looked at before the wait.
+            const newer = _cacheGet(key);
+            if (newer && !newer.html.includes('"isLiveBroadcast":true') && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
+            const copy = _staleCopy(key, staleSettings);
+            if (copy && await send(copy, 0, _copyTime(copy))) {
+                refill();
+                console.warn('[SEO] render', done === _TIMED_OUT ? 'too slow' : 'failed', 'for', p, '- sent the copy from', new Date(_copyTime(copy)).toISOString());
+                return;
+            }
+            // No copy young enough any more: as if there had been none (a failed render reaches the app page, a slow
+            // one is awaited).
+            if (done == null) return next();
+            done = await rendering;
         }
         const { meta, entry } = done;
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
@@ -1494,4 +1533,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _markStale, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
