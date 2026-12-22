@@ -10,6 +10,7 @@ const avatarFiles = require('../server/media/avatar-files');
 const imageProxy = require('../server/media/external-image-proxy');
 const egress = require('../server/net/egress');
 const browser = require('openvibe-shared/browser-harness');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const shared = require('openvibe-shared/files');
 const { localChromeArgs } = require('./helpers/chrome-ready');
 
@@ -135,6 +136,7 @@ async function stubMediaAvatars(page) {
             assert.equal(response.status, 200, route);
             assert.equal(response.headers.get('content-type'), 'image/png', route);
             assert.equal(response.headers.get('x-content-type-options'), 'nosniff', route);
+            assert.equal(response.headers.get('content-disposition'), 'inline', route + ' displays the image inline');
             await response.arrayBuffer();
         }
         chrome = await browser.launch({ args: localChromeArgs });
@@ -143,9 +145,27 @@ async function stubMediaAvatars(page) {
             const page = await browser.openPage(chrome, context, { width, height: 900 });
             try {
                 await stubMediaAvatars(page);
-                for (const [theme, mode] of [['paper', 'light'], ['vibe', 'dark']]) {
+                const themes = BUILTIN_THEMES.filter(({ id }) => id === 'paper' || id === 'vibe');
+                for (const { id: theme, mode, variables } of themes) {
                     const label = width + 'px ' + theme;
                     await page.goto(base + '/rundown?ov-try=' + theme);
+                    const paint = await page.evaluate(`(() => {
+                        const root = document.documentElement;
+                        const sample = document.createElement('div');
+                        sample.style.backgroundColor = ${JSON.stringify(variables['--bg-primary'])};
+                        document.body.append(sample);
+                        const result = {
+                            id: root.getAttribute('data-ov-trying'),
+                            mode: root.dataset.themeMode,
+                            canvas: getComputedStyle(root).backgroundColor,
+                            expectedCanvas: getComputedStyle(sample).backgroundColor,
+                        };
+                        sample.remove();
+                        return result;
+                    })()`);
+                    assert.equal(paint.id, theme, label + ' applies the requested built-in theme');
+                    assert.equal(paint.mode, mode, label + ' uses the selected theme mode');
+                    assert.equal(paint.canvas, paint.expectedCanvas, label + ' paints the theme canvas');
                     const urls = await page.evaluate("Array.from(document.images, (image) => image.getAttribute('src'))");
                     assert.equal(urls.length >= 4, true, label + ' renders each picture');
                     assert.ok(urls.every((url) => url.startsWith('/api/img-proxy?')
@@ -157,7 +177,6 @@ async function stubMediaAvatars(page) {
                             const disk = ${JSON.stringify(diskAvatar)};
                             const loaded = (selector, src) => document.querySelector(selector + ' img[src="' + src + '"]')?.naturalWidth ?? 0;
                             return {
-                                mode: document.documentElement.dataset.themeMode,
                                 proxied: [...document.querySelectorAll('img[src^="/api/img-proxy?"]')].map((image) => image.naturalWidth),
                                 uploadViews: ['.rd-onair', '.rd-episode', '.rd-streamer-head', '.rd-trend-box', '.rd-topic-card'].map((view) => loaded(view, file)),
                                 diskUpload: loaded('.rd-trend-box', disk),
@@ -167,7 +186,6 @@ async function stubMediaAvatars(page) {
                                 fits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
                             };
                         })()`);
-                        assert.equal(got.mode, mode, label + ' uses the selected theme');
                         assert.deepEqual(got.uploadViews, [32, 32, 32, 32, 32], label + ' loads the saved upload on air, in cards and stacks, and on the profile');
                         assert.equal(got.diskUpload, 32, label + ' loads older Live avatars');
                         assert.deepEqual(got.proxied, [32, 32, 32, 32], label + ' loads all four Twitch avatars through the proxy');
