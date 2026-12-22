@@ -411,6 +411,7 @@ class StreamRecorder {
             (rec.type === 'rtmp' || rec.type === 'rtp') &&
             await utcTimeline.readPolicy(streamId).catch(() => null);
         const requestTimeline = policy && Number(policy.user_id) === Number(stream.user_id);
+        const visibility = requestTimeline ? policy.visibility : await db.resolveStreamVodVisibility(stream);
         const { id } = await media.createVod({
             title: this._title(stream, opts),
             stream_id: streamId,
@@ -418,7 +419,7 @@ class StreamRecorder {
             managed_stream_id: stream.managed_stream_id || undefined,
             user_id: stream.user_id,
             clips_only: rec.clipsOnly || undefined,
-            visibility: requestTimeline ? policy.visibility : await db.resolveStreamVodVisibility(stream),
+            visibility,
             meta: {
                 protocol: rec.protocol,
                 mode: rec.mode,
@@ -430,6 +431,12 @@ class StreamRecorder {
             },
         });
         rec.vodId = id;
+        // Remember what the recording was created with: a missing mirror row must not let a private-at-creation
+        // recording look public to later readers (the AI viewer memory fold, Rundown episode audiences). Seed only:
+        // a later part never overwrites the audience the stream's recording already has.
+        if (!rec.clipsOnly) {
+            try { await require('../rundown/visibility').seedVodVisibility(streamId, visibility); } catch { /* best effort */ }
+        }
         return id;
     }
 
