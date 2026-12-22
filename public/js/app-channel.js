@@ -4484,7 +4484,7 @@ function _renderOfflineScreen(ch, data) {
             <p class="ch-offline-state"><span class="ch-offline-dot" aria-hidden="true"></span>Offline${when}</p>
             <a class="ch-last-hero"${typeof ovViewAttr === 'function' ? ovViewAttr('vod', v.id) : ''} href="${href}" onclick="return handleLinkClick(event, '${href}')">
                 <span class="ch-last-hero-thumb">${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`).replace('loading="lazy"', 'fetchpriority="high"')}
-                    <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play"></i></span>
+                    <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play" class="ovg-solid"></i></span>
                     ${secs ? `<span class="ch-last-hero-dur">${esc(formatDuration(secs))}</span>` : ''}</span>
                 <span class="ch-last-hero-info">
                     <span class="ch-last-hero-label">${isLast ? 'the last stream' : 'latest recording'}</span>
@@ -4672,9 +4672,9 @@ function _offlineTopCard(kind, item) {
         <div class="off-top-info">
             <div class="off-top-title">${esc(item.title || label)}</div>
             <div class="off-top-meta">
-                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, item, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''}
+                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>
                 <span class="off-top-dot">·</span>
-                <span>${timeAgo(item.created_at)}</span>
+                <span>${timeAgo(item.created_at)}</span>${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, item, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : ''), line: true }) : ''}
             </div>
         </div>
     </a>`;
