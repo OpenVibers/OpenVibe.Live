@@ -218,7 +218,7 @@ const twoColumns = (m) => m.grid === 'grid' && m.cardDisplay === 'contents';
                     await p.evaluate('requestMediaPermissions()');
                     assert.strictEqual(await p.evaluate("document.getElementById('gl-preview').classList.contains('is-allowed')"), true, `${tag}: the camera is on`);
                 }
-                const m = await p.evaluate(measure); 
+                const m = await p.evaluate(measure);
                 const t = `${tag} ${mode}`;
                 assert.ok(twoColumns(m), `${t}: two columns with a preview (${m.grid}/${m.cardDisplay})`);
                 assert.strictEqual(m.docW, m.vw, `${t}: no sideways scroll`);
