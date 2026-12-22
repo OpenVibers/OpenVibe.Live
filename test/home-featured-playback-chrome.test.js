@@ -55,6 +55,20 @@ function fixture() {
         attachMedia(video) { video.engine = this; this.dispatchEvent(new Event('parsed')); }
         destroy() { this.destroyed = true; }
     };
+    // flv.js as the OBS (RTMP) relay player: errors arrive through its own emitter, frames through the video.
+    window.flvjs = {
+        isSupported: () => true,
+        createPlayer(source) {
+            const p = new EventTarget();
+            return Object.assign(p, {
+                source,
+                on(type, fn) { p.addEventListener(type, e => fn(...(e.detail || []))); },
+                attachMediaElement(video) { video.engine = p; },
+                load() {}, pause() {}, unload() {}, detachMediaElement() {},
+                destroy() { p.destroyed = true; },
+            });
+        },
+    };
     window.JSMpeg = { Player: class {
         constructor(_url, opts) { window.output = this.audioOut = opts.audio && { volume: 1 }; }
         play() {}
@@ -102,7 +116,7 @@ async function exercise() {
         window.nextRequest = null;
         window.nativeHls = native;
         Object.defineProperty(document, 'hidden', { configurable: true, value: false });
-        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint: { videoPort: 9710 }, preview_url: preview, label };
+        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint: { videoPort: 9710, flvUrl: '/api/streams/rtmp-proxy/1.flv' }, preview_url: preview, label };
         homeFeatured.boot(true);
         await settle();
         OVLabels.apply();
@@ -288,6 +302,84 @@ async function exercise() {
             }
         });
     }
+    // Plan 68: an OBS (RTMP) card waits for the relay's first frame like HLS, retries a silent or failing relay, and
+    // releases a pending relay on every cancellation.
+    const flvError = v => v.engine.dispatchEvent(new CustomEvent('error', { detail: ['NetworkError', 'Exception'] }));
+    await run('FLV pending until the first frame', async () => {
+        await mount(null, '', false, 'rtmp');
+        const pending = video();
+        check(pending?.engine && getComputedStyle(pending).visibility === 'hidden' && !sound(), 'a pending relay is hidden and has no sound control');
+        await playable();
+    });
+    await run('FLV silent relay falls back and retries', async () => {
+        await mount(null, '', false, 'rtmp');
+        const pending = video();
+        fire(10000);
+        await settle();
+        check(!pending.isConnected && pending.engine.destroyed, 'a relay with no frame in 10 s is released');
+        still();
+        const img = one('.hf-frame');
+        fire(4000);
+        await settle();
+        const retry = video();
+        check(retry && retry !== pending && img.isConnected && getComputedStyle(retry).visibility === 'hidden', 'the retry keeps the still until its first frame');
+        await frame(retry);
+        check(!img.isConnected, 'the first frame replaces the still');
+    });
+    await run('FLV error before a frame retries', async () => {
+        await mount(null, '', false, 'rtmp');
+        flvError(video());
+        await settle();
+        still();
+        fire(4000);
+        await settle();
+        await playable();
+    });
+    await run('FLV error while playing retries', async () => {
+        await mount(null, '', false, 'rtmp');
+        await playable();
+        flvError(video());
+        await settle();
+        still();
+        fire(4000);
+        await settle();
+        await playable();
+    });
+    for (const cause of ['Next', 'Hide', 'page exit', 'hidden tab', 'offscreen']) {
+        await run('FLV pending ' + cause, async () => {
+            await mount(null, '', false, 'rtmp');
+            const pending = video();
+            if (cause === 'Next') {
+                window.nextRequest = new Promise(() => {});
+                one('.hf-next').click();
+            }
+            if (cause === 'Hide') one('.hf-hide').click();
+            if (cause === 'page exit') document.dispatchEvent(new CustomEvent('ov:page', { detail: { page: 'watch' } }));
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(false);
+            await settle();
+            check(!pending.isConnected && pending.engine.destroyed, 'cancel and release the pending relay immediately');
+            await frame(pending);
+            flvError(pending);
+            await settle();
+            fire(4000);
+            await settle();
+            check(!sound() && !video(), 'a late relay event revived a cancelled card');
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(true);
+            if (['hidden tab', 'offscreen'].includes(cause)) {
+                await settle();
+                check(video() !== pending, 'a fresh relay after visibility recovery');
+                await playable();
+            }
+        });
+    }
     // 12-21 review (3): a late playlist leaves the still as the picture until the video has a frame.
     await run('late playlist keeps the still until the first frame', async () => {
         await mount(null);
@@ -354,7 +446,7 @@ async function exercise() {
             }
         }
         assert.equal(failures.length, 0, [...new Set(failures.map(f => f.slice(f.indexOf(' ') + 1)))].join('\n'));
-        console.log('home-featured-playback-chrome: label, sound, first-frame, fallback, retry, still and cancellation matrix at 390/1280 in Paper/Vibe');
+        console.log('home-featured-playback-chrome: label, sound, first-frame, fallback, retry, still and cancellation matrix (HLS and FLV) at 390/1280 in Paper/Vibe');
     } finally {
         await browser?.close();
         server.closeAllConnections();

@@ -91,31 +91,58 @@
         st.still = null;
         try { still?.destroy(); } catch { /* */ }
     }
+    // 12-21 (plan 68): an OBS (RTMP) card follows the same first-frame contract as HLS. Its video stays hidden over the
+    // still until the relay delivers a picture; a relay that errors or sends nothing for 10 s is released and retried
+    // (startPlayer); and any cancellation (Next, Hide, page exit, a hidden tab, scrolled away) releases it at once, so a
+    // late frame can neither show a black box nor install a sound control.
     async function playFlv(url, media, signal) {
         if (typeof flvjs === 'undefined') await loadScript('/js/vendor/flv-1.6.2.min.js', signal);
         signal.throwIfAborted();
         if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw Object.assign(new Error('flv unsupported'), { permanent: true });
         const video = document.createElement('video');
-        video.muted = !st.unmuted; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
+        video.muted = true; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
+        video.className = 'hf-pending';
         media.appendChild(video);
         const player = flvjs.createPlayer({ type: 'flv', url, isLive: true }, { enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 20, autoCleanupMinBackwardDuration: 8 });
-        player.attachMediaElement(video);
-        player.load();
-        // A dropped network or a source that went quiet leaves the picture standing still: the
-        // player picks itself up (the owner's rule, 2026-10-31) instead of asking for a reload.
-        player.on('error', (errType, errDetail) => {
-            if (signal.aborted) return;
-            console.warn('[Featured] The live feed failed:', errType, errDetail);
-            scheduleRetry();
-        });
-        video.addEventListener('error', () => { console.warn('[Featured] The live video failed'); scheduleRetry(); }, { signal });
-        video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
+        function destroy() { try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch { /* */ } video.remove(); }
+        let deadline;
+        try {
+            await new Promise((resolve, reject) => {
+                // A dropped network or a source that went quiet leaves the picture standing still: the
+                // player picks itself up (the owner's rule, 2026-10-31) instead of asking for a reload.
+                const fail = (detail) => {
+                    if (signal.aborted) return;
+                    console.warn('[Featured] The live feed failed:', detail || 'video error');
+                    if (st.player?.video === video) scheduleRetry();
+                    else reject(new Error('flv: playback failed'));
+                };
+                const frameReady = () => {
+                    if (video.readyState >= 2 && video.videoWidth && video.videoHeight) resolve();
+                };
+                deadline = setTimeout(() => reject(new Error('flv: no first frame')), 10000);
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                player.on('error', (errType, errDetail) => fail(`${errType} ${errDetail || ''}`.trim()));
+                video.addEventListener('error', () => fail(), { signal });
+                video.addEventListener('loadeddata', frameReady, { signal });
+                video.addEventListener('canplay', frameReady, { signal });
+                video.addEventListener('resize', frameReady, { signal });
+                player.attachMediaElement(video);
+                player.load();
+                video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
+            });
+        } catch (err) {
+            destroy();
+            throw err;
+        } finally {
+            clearTimeout(deadline);
+        }
+        video.classList.remove('hf-pending');
         return {
             video,
             pause() { try { video.pause(); } catch { /* */ } },
             resume() { video.play().catch(() => { }); },
             setMuted(m) { video.muted = m; if (!m) video.play().catch(() => { }); },
-            destroy() { try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch { /* */ } video.remove(); },
+            destroy,
         };
     }
     // 12-20 (the owner: "how come some of these when it goes next don't let the stream autoplay video, it's showing
