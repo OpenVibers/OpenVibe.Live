@@ -1,0 +1,112 @@
+/* The people beside the popout chat (public/js/popout-guests.js): a panel on any side or floating, that lays itself out by
+   its own width. Colours come from the theme's tokens only. */
+.pc-body[data-guests="left"] { flex-direction: row-reverse; }
+.pc-body[data-guests="top"] { flex-direction: column-reverse; }
+.pc-body[data-guests="bottom"] { flex-direction: column; }
+.pc-body[data-guests="top"] > .pc-chat-col, .pc-body[data-guests="bottom"] > .pc-chat-col { min-height: 0; }
+
+.pg {
+    --pg-line: var(--border, #2a2a3e);
+    position: relative; flex: none; display: flex; flex-direction: column; min-width: 0; min-height: 0; box-sizing: border-box;
+    container: guests / inline-size;
+    background: var(--bg-secondary, #1a1a2e); color: var(--text-secondary, #ccc); font-size: 0.84rem;
+}
+.pg[hidden] { display: none; }
+.pg[data-dock="right"] { border-left: 1px solid var(--pg-line); }
+.pg[data-dock="left"] { border-right: 1px solid var(--pg-line); }
+.pg[data-dock="top"] { border-bottom: 1px solid var(--pg-line); }
+.pg[data-dock="bottom"] { border-top: 1px solid var(--pg-line); }
+.pg[data-dock="float"], .pg.moving {
+    position: absolute; z-index: 40; border: 1px solid var(--pg-line); border-radius: 14px; overflow: hidden;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, .38);
+}
+.pg.moving { opacity: .94; cursor: grabbing; pointer-events: none; }
+
+/* Header: the dots, how many, close. All of it is the handle. */
+.pg-head { flex: none; display: flex; align-items: center; gap: 2px; height: 34px; padding: 0 4px 0 2px; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.pg-busy .pg-head { cursor: grabbing; }
+.pg-count { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted, #888); font-size: 0.78rem; }
+.pg-count b { color: var(--text-primary, #eee); font-weight: 700; font-variant-numeric: tabular-nums; }
+.pg-move, .pg-close { flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: none; color: var(--text-muted, #888); font-size: 0.8rem; }
+.pg-move { cursor: inherit; touch-action: none; }
+.pg-close { cursor: pointer; opacity: .65; }
+.pg-move:hover, .pg-close:hover { background: color-mix(in srgb, var(--text-primary, #fff) 9%, transparent); color: var(--text-primary, #eee); opacity: 1; }
+.pg-dots { width: 8px; height: 14px; opacity: .8; background: radial-gradient(circle, currentColor 1.1px, transparent 1.5px) 0 0 / 4px 4.7px; }
+
+.pg-find { flex: none; margin: 0 8px 6px; min-width: 0; height: 30px; padding: 0 10px; border: 1px solid var(--pg-line); border-radius: 9px; background: var(--bg-primary, #0d0d1a); color: var(--text-primary, #eee); font: inherit; }
+.pg-find[hidden] { display: none; }
+
+.pg-body { flex: 1; min-height: 0; overflow: hidden auto; padding: 0 6px 8px; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--accent, #3b82f6) 35%, transparent) transparent; }
+.pg-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); gap: 1px 4px; margin: 0; padding: 0; list-style: none; }
+.pg-row { display: flex; align-items: center; gap: 9px; width: 100%; min-width: 0; min-height: 34px; padding: 3px 6px; border: 0; border-radius: 9px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.pg-row:hover { background: color-mix(in srgb, var(--text-primary, #fff) 7%, transparent); color: var(--text-primary, #eee); }
+.pg-row .chat-badge { flex: none; margin: 0; }
+.pg-face { position: relative; flex: none; width: 26px; height: 26px; }
+.pg-pic { display: grid; place-items: center; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
+.pg-blank { background: color-mix(in srgb, var(--accent, #3b82f6) 24%, var(--bg-tertiary, #252540)); color: var(--text-primary, #eee); font-size: 0.78rem; font-weight: 700; }
+.pg-state { position: absolute; right: -1px; bottom: -1px; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--bg-secondary, #1a1a2e); background: var(--success, #22c55e); }
+.pg-state.is-live { background: var(--danger, #ef4444); }
+.pg-state.is-away { background: var(--warning, #f59e0b); }
+.pg-state.is-dnd { background: var(--text-muted, #888); }
+.pg-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pg-rest { margin: 4px 6px 0; color: var(--text-muted, #888); font-size: 0.78rem; }
+.pg-rest[hidden] { display: none; }
+
+/* A thin rail: pictures only. The name stays for screen readers and as the tooltip. */
+@container guests (max-width: 118px) {
+    .pg-head { justify-content: center; padding: 0; }
+    .pg-count { flex: none; }
+    .pg-count span, .pg-close, .pg-row .chat-badge, .pg-find, .pg-rest { display: none; }
+    .pg-move { width: 18px; }
+    .pg-body { padding: 0 4px 8px; }
+    .pg-list { grid-template-columns: repeat(auto-fill, 44px); justify-content: center; gap: 2px; }
+    .pg-row { justify-content: center; min-height: 40px; padding: 0; }
+    .pg-face { width: 30px; height: 30px; }
+    .pg-name { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+}
+
+/* The edge: a wide target around a hairline that lights up. */
+.pg-edge { position: absolute; z-index: 2; touch-action: none; }
+.pg-edge::after { content: ''; position: absolute; border-radius: 2px; background: var(--accent, #3b82f6); opacity: 0; transition: opacity var(--ov-dur-1, .12s); }
+.pg-edge:hover::after, .pg-edge:focus-visible::after, .pg-busy .pg-edge:active::after { opacity: 1; }
+.pg-edge:focus-visible { outline: none; }
+:is(.pg[data-dock="right"], .pg[data-dock="left"], .pg[data-dock="float"]) > .pg-edge { top: 0; bottom: 0; width: 12px; cursor: col-resize; }
+:is(.pg[data-dock="right"], .pg[data-dock="left"], .pg[data-dock="float"]) > .pg-edge::after { top: 0; bottom: 0; left: 5px; width: 2px; }
+.pg[data-dock="right"] > .pg-edge { left: -6px; }
+.pg[data-dock="left"] > .pg-edge { right: -6px; }
+.pg[data-dock="float"] > .pg-edge { right: 0; width: 8px; }
+:is(.pg[data-dock="top"], .pg[data-dock="bottom"]) > .pg-edge { left: 0; right: 0; height: 12px; cursor: row-resize; }
+:is(.pg[data-dock="top"], .pg[data-dock="bottom"]) > .pg-edge::after { left: 0; right: 0; top: 5px; height: 2px; }
+.pg[data-dock="top"] > .pg-edge { bottom: -6px; }
+.pg[data-dock="bottom"] > .pg-edge { top: -6px; }
+.pg-corner { display: none; position: absolute; z-index: 3; right: 0; bottom: 0; width: 22px; height: 22px; cursor: nwse-resize; touch-action: none; }
+.pg-corner::after { content: ''; position: absolute; right: 5px; bottom: 5px; width: 8px; height: 8px; border: solid var(--text-muted, #888); border-width: 0 2px 2px 0; border-radius: 0 0 4px; opacity: .7; }
+.pg[data-dock="float"] > .pg-corner { display: block; }
+.pg-busy, .pg-busy * { user-select: none !important; -webkit-user-select: none !important; }
+
+/* Where it lands if you let go now. */
+.pg-drop { position: absolute; z-index: 39; margin: 6px; border-radius: 12px; border: 2px solid var(--accent, #3b82f6); background: color-mix(in srgb, var(--accent, #3b82f6) 16%, transparent); pointer-events: none; }
+.pg-drop[hidden] { display: none; }
+.pg-drop[data-to="left"], .pg-drop[data-to="right"] { top: 0; bottom: 0; width: calc(var(--size) - 12px); box-sizing: border-box; }
+.pg-drop[data-to="top"], .pg-drop[data-to="bottom"] { left: 0; right: 0; height: calc(var(--size) - 12px); box-sizing: border-box; }
+.pg-drop[data-to="left"] { left: 0; } .pg-drop[data-to="right"] { right: 0; } .pg-drop[data-to="top"] { top: 0; } .pg-drop[data-to="bottom"] { bottom: 0; }
+
+/* The button in the popout's header carries the number, so the list can stay shut. */
+.pc-hbtn#pc-btn-users { display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: auto; min-width: 38px; padding: 0 10px; }
+.pg-badge { font-size: 0.8rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+/* Fingers: bigger rows, and an edge you can catch. */
+@media (pointer: coarse) {
+    .pg-head { height: 44px; }
+    .pg-move, .pg-close { width: 44px; height: 44px; }
+    .pg-row { min-height: 44px; }
+    .pg-face { width: 30px; height: 30px; }
+    .pg-corner { width: 44px; height: 44px; }
+    :is(.pg[data-dock="right"], .pg[data-dock="left"]) > .pg-edge { width: 24px; }
+    :is(.pg[data-dock="right"], .pg[data-dock="left"]) > .pg-edge::after { left: 11px; }
+    .pg[data-dock="right"] > .pg-edge { left: -16px; } .pg[data-dock="left"] > .pg-edge { right: -16px; }
+    :is(.pg[data-dock="top"], .pg[data-dock="bottom"]) > .pg-edge { height: 24px; }
+    :is(.pg[data-dock="top"], .pg[data-dock="bottom"]) > .pg-edge::after { left: calc(50% - 22px); right: calc(50% - 22px); top: 11px; height: 3px; opacity: .55; }
+    .pg[data-dock="top"] > .pg-edge { bottom: -16px; } .pg[data-dock="bottom"] > .pg-edge { top: -16px; }
+}
+html[data-ov-motion="off"] .pg-edge::after { transition: none; }

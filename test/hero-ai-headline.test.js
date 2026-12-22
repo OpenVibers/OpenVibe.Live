@@ -7,7 +7,7 @@ const path = require('node:path');
 const h = require('openvibe-shared/browser-harness');
 const crawl = require('./security-crawl');
 
-const authored = 'Go live from your browser, watch streams and catch up on recordings from independent creators.';
+const authored = 'Go live from your browser and watch independent creators.';
 const fullStyles = ['/css/style.css', '/css/features/home.css'];
 const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/home.html'), 'utf8');
 assert.doesNotMatch(fragment.match(/<div class="hero-stats"[^>]*>[^]*?<\/div>/)[0], /ovsk-bar/, 'the hero never ships stat skeletons');
@@ -133,8 +133,6 @@ const read = `(() => {
     const q = document.querySelector('#hero-quip');
     const p = document.querySelector('#hero-copy-pause');
     const t = document.querySelector('#hero-slogan-timer');
-    const timerText = document.createRange();
-    timerText.selectNodeContents(t);
     const cta = document.querySelector('#page-home .hb-stream');
     const btn = cta.getBoundingClientRect();
     const hits = [btn.top + 1, (btn.top + btn.bottom) / 2, btn.bottom - 1].map(y =>
@@ -142,7 +140,19 @@ const read = `(() => {
     const bar = document.querySelector('.ovnav-appbar');
     const barRect = bar?.getBoundingClientRect();
     const display = el => { const c = getComputedStyle(el); return c.display !== 'none' && c.visibility === 'visible'; };
-    return { viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
+    // Where the words really are: every line of text inside its box, no box that cuts, and nothing over the next one.
+    const lines = el => { const r = document.createRange(); r.selectNodeContents(el); return [...r.getClientRects()].filter(b => b.width > 0); };
+    const cut = [], head = display(s) ? s : g;
+    for (const [name, el, below] of [['headline', head, q.getBoundingClientRect().top], ['quip', q, (t.parentElement.offsetHeight ? t.parentElement : cta).getBoundingClientRect().top]]) {   // the row under it, or Go Live when that row is empty
+        const box = el.getBoundingClientRect();
+        if (getComputedStyle(el).overflowY !== 'visible' && el.scrollHeight > el.clientHeight + 1) cut.push(name + ' is clipped: ' + [el.scrollHeight, el.clientHeight]);
+        for (const b of lines(el)) {
+            if (b.top < box.top - 6 || b.bottom > box.bottom + 6) cut.push(name + ' leaves its box: ' + [b.top, b.bottom, box.top, box.bottom]);
+            if (b.left < -1 || b.right > innerWidth + 1) cut.push(name + ' leaves the screen: ' + [b.left, b.right]);
+            if (b.bottom > below + 4) cut.push(name + ' runs over what is below: ' + [b.bottom, below]);
+        }
+    }
+    return { cut, viewport: [innerWidth, innerHeight], h1: document.querySelectorAll('#page-home h1').length,
         shimmer: getComputedStyle(h, '::after').content,
         controlsHeight: t.parentElement.getBoundingClientRect().height,
         text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
@@ -159,7 +169,7 @@ const read = `(() => {
         buttonUncovered: hits.every(target => cta.contains(target)),
         appBarTop: barRect?.height > 0 && getComputedStyle(bar).visibility === 'visible' ? barRect.top : null,
         timerHeight: t.getBoundingClientRect().height, timerAria: t.getAttribute('aria-hidden'),
-        timerWraps: timerText.getBoundingClientRect().height > parseFloat(getComputedStyle(t).lineHeight),
+        timerWraps: t.clientHeight > parseFloat(getComputedStyle(t).lineHeight) + 1,
         timerFits: t.scrollWidth <= t.clientWidth + 1,
         quip: q.textContent, quipVisible: q.classList.contains('visible'),
         motion: document.documentElement.dataset.ovMotion, scheme: document.documentElement.dataset.themeMode,
@@ -342,13 +352,19 @@ const read = `(() => {
                 assert.equal(warm.rotationStyles, 2);
                 if (width === 390) assert.notEqual(warm.appBarTop, null);
             }, { timeout: 6000 });
-            // Simulate less inline space from wider fonts beside Pause on phones, which wrapped the countdown on CI.
-            if (width === 390) await page.evaluate("document.getElementById('hero-slogan-timer').style.maxInlineSize = '150px'");
             const noTimer = await expect(false, 'reload still starts with authored markup despite warm old cache');
             await page.evaluate('heroFixture.initial(' + JSON.stringify(overdueWithQuips) + ')');
             await h.eventually(async () => assert.equal(await page.evaluate("!document.getElementById('hero-tagline-generated').hidden"), true), { timeout: 6000 });
             const beforeTimer = await expect(true, 'identical fresh response unlocks the generated audience');
             assert.deepEqual(await page.evaluate('heroFixture.intervals()'), [3000, 5000], 'full motion starts both text loops');
+            // A device that asks for less motion decides for Auto only; a person who chose Full gets Full.
+            await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+            for (const [motion, pace] of [['full', [3000, 5000]], ['auto', [6000, 10000]]]) {
+                await mode(motion);
+                assert.deepEqual(await page.evaluate('heroFixture.intervals()'), pace, motion + ' on a device that prefers less motion');
+            }
+            await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: '' }] });
+            await mode('full');
             // Activate the visible native button with the keyboard, in the middle of a Full-mode animation.
             await page.evaluate("heroFixture.advance(5000); document.getElementById('hero-copy-pause').focus()");
             assert.equal(await page.evaluate('document.activeElement.id'), 'hero-copy-pause');
@@ -370,9 +386,14 @@ const read = `(() => {
             const withTimer = await expect(true, 'future-dated batch shows the countdown', 'wooden boat builders');
             assert.equal(withTimer.quip, future.slogans.quips[0], 'the long quip is visible beside the countdown');
             assert.ok(withTimer.timerFits && withTimer.timerHeight > 0, 'the countdown fits at its content height');
-            if (width === 390) assert.ok(withTimer.timerWraps, 'the constrained countdown wraps');
-            compare([withTimer.buttonTop, beforeTimer.buttonTop], [noTimer.buttonTop, noTimer.buttonTop],
-                width + 'px: long copy and the active or overdue countdown preserve the CTA top');
+            assert.ok(!withTimer.timerWraps, 'the countdown fits on one line beside Pause');
+            compare(beforeTimer.buttonTop, noTimer.buttonTop, width + 'px: the first fresh batch and the overdue countdown preserve the CTA top');
+            // A batch with a longer line takes the room for it once, when it comes; its rotation moves nothing.
+            assert.ok(withTimer.buttonTop >= noTimer.buttonTop && withTimer.buttonTop <= noTimer.buttonTop + 20, width + 'px: room for one more line at most: ' + [withTimer.buttonTop, noTimer.buttonTop]);
+            await page.evaluate('heroFixture.advance(5000)');
+            await h.eventually(async () => assert.equal((await page.evaluate(read)).quip, future.slogans.quips[1]), { timeout: 6000 });
+            assert.equal((await page.evaluate(read)).buttonTop, withTimer.buttonTop, width + 'px: a short quip after the long one keeps the CTA still');
+            await page.evaluate('heroFixture.advance(55000)');   // a whole minute: both lines are back where they were
             compare([withTimer.buttonLeft, beforeTimer.buttonLeft], [noTimer.buttonLeft, noTimer.buttonLeft],
                 width + 'px: countdown preserves CTA alignment');
             compare([noTimer.timerHeight, beforeTimer.timerHeight], [0, 0],
@@ -381,12 +402,12 @@ const read = `(() => {
                 width + 'px: placeholder is hidden from AT');
             await mode('off');
             const timerWithoutPause = await expect(true, 'Motion Off hides Pause beside the active countdown', 'wooden boat builders');
-            assert.deepEqual([timerWithoutPause.pause, timerWithoutPause.buttonTop], [false, noTimer.buttonTop]);
+            assert.deepEqual([timerWithoutPause.pause, timerWithoutPause.buttonTop], [false, withTimer.buttonTop]);
             await mode('full');
             await page.evaluate('startSloganCountdown(_heroSloganView, Date.now() - 1000)');
             const brewing = await expect(true, 'a just-expired countdown shows the brewing line', 'wooden boat builders');
             assert.ok(brewing.timerHeight > 0);
-            assert.equal(brewing.buttonTop, noTimer.buttonTop);
+            assert.equal(brewing.buttonTop, withTimer.buttonTop);
             await page.evaluate('startSloganCountdown(_heroSloganView, ' + future.slogans.next_at + ')');
             console.log(`hero-ai-headline: ${width}px ${scheme} CTA top ${beforeTimer.buttonTop} → ${withTimer.buttonTop}; timer slot ${beforeTimer.timerHeight} → ${withTimer.timerHeight}`);
 
@@ -422,6 +443,7 @@ const read = `(() => {
             await h.eventually(async () => assert.equal(await page.evaluate('heroFixture.ready()'), true), { timeout: 6000 });
             await page.evaluate('heroFixture.initial(' + JSON.stringify(wide) + ')');
             await h.eventually(async () => assert.equal(await page.evaluate("document.getElementById('hero-rotate').textContent"), wideAudience), { timeout: 6000 });
+            let wideTop = null;   // this batch needs more room: it's reserved once, then nothing moves
             const states = await page.evaluate(`(async () => {
                 const states = [];
                 for (const [timer, nextAt] of [
@@ -441,10 +463,23 @@ const read = `(() => {
                 assert.ok(state.fits && state.buttonVisible && state.buttonUncovered &&
                     (width !== 390 || (state.appBarTop !== null && state.buttonBottom <= state.appBarTop)),
                     timer + ': localized copy fits and Go Live stays tappable');
-                compare([state.buttonTop, state.buttonLeft], [withdrawn.buttonTop, withdrawn.buttonLeft],
+                assert.deepEqual(state.cut, [], width + 'px ' + scheme + ', ' + motion + ': every line of the long localized copy is on screen, uncut');
+                wideTop ??= state.buttonTop;
+                compare([state.buttonTop, state.buttonLeft], [wideTop, withdrawn.buttonLeft],
                     width + 'px ' + scheme + ': full localized copy, ' + timer + ' countdown, and ' + motion + ' preserve CTA position');
                 compare([state.timerHeight > 0, state.pause], [timer === 'active' || timer === 'brewing', motion === 'full'],
                     width + 'px ' + scheme + ': countdown and Pause visibility remain independent');
+            }
+            // Rotating to the batch's short lines and back moves nothing, and larger text is still whole.
+            await mode('full');
+            await page.evaluate('heroFixture.advance(5000)');
+            const turned = await page.evaluate(read);
+            assert.notEqual(turned.text, wideActivity + ' for ' + wideAudience, 'the batch rotated');
+            assert.equal(turned.buttonTop, wideTop, width + 'px ' + scheme + ': a short line keeps the long line\'s room');
+            await page.evaluate('heroFixture.advance(7000)');   // 12 s in: both lines are round to the long one again
+            for (const text of ['125', '100']) {
+                await page.evaluate('OpenVibeThemeLoader.display.set({text:' + JSON.stringify(text) + '}, {local:true, noRepaint:true})');
+                await h.eventually(async () => assert.deepEqual((await page.evaluate(read)).cut, [], width + 'px ' + scheme + ': whole at ' + text + '% text'), { timeout: 6000 });
             }
         };
         for (const [width, height] of [[390, 844], [1280, 900]]) {

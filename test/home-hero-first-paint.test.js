@@ -98,8 +98,10 @@ async function run() {
         assert.match(ready, new RegExp(`data-hero-revision="${batch.updated_at}"`));
         assert.match(ready, /id="hero-tagline-generated">/);
         assert.match(ready, /id="hero-rotate">radio &amp; telescope makers</);
-        assert.match(ready, /id="hero-activity">Live coding</, 'clean activity appears on first paint');
-        assert.deepEqual((await getHero()).slogans.activities, ['Live coding'], 'hydration uses the same order and compact display limit');
+        assert.match(ready, /id="hero-activity" data-compact>Extraordinary telescope engineering</,
+            'first paint renders the selected long activity without dropping its compact styling');
+        assert.deepEqual((await getHero()).slogans.activities, ['Live coding', 'Extraordinary telescope engineering'],
+            'hydration receives both approved activities in order, without the duplicate or named product');
         assert.match(ready, /id="hero-quip"[^>]*>[^<]+&amp;[^<]+</);
         assert.match(ready, /id="hero-slogan-timer" data-next-at="[0-9]+"/);
         assert.match(ready, /<b data-clock>[0-9:]+<\/b>/);
