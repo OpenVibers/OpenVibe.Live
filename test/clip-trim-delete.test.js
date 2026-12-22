@@ -1,182 +1,197 @@
 'use strict';
-// The owner, 12-20 (phone screenshot of "Trim & Name Your Clip"): "add delete clip button with no warning". Delete is
-// one tap with no question; an Undo stays for 5 s (not a warning). The reviews of #1665 added, and this checks with the
-// real code (stream-player.js's record helpers and the whole clip-delete.js, in linkedom with a clock this test moves):
-//   - the delete is written before clip-delete.js loads (leaving at once loses nothing), per account;
-//   - the notice has a 44 px Undo that takes focus; Undo sends nothing and gives focus back to what opened the editor;
-//   - at 5 s one DELETE goes; "Clip deleted" only on success; a 404 is "no longer there" (it can be a masked refusal);
-//     a refusal says the clip is still there; no answer tries again on the next load, three times, then says so;
-//   - leaving during the window sends it with keepalive; a load after the window sends it; a restored page never sends
-//     a second DELETE while the first is unanswered; another account's delete is left alone;
-//   - while a delete waits or is sent, the clip's Save and reopen are refused and a late trim result is silent.
-//   node test/clip-trim-delete.test.js
+
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const { parseHTML } = require('linkedom');
 
-const pub = path.join(__dirname, '..', 'public');
-const player = fs.readFileSync(path.join(pub, 'js', 'stream-player.js'), 'utf8');
-const moduleSrc = fs.readFileSync(path.join(pub, 'js', 'clip-delete.js'), 'utf8');
-const line = (start) => { const i = player.indexOf(start); assert.notEqual(i, -1, start); return player.slice(i, player.indexOf('\n', i)); };
-const helpers = [line('const _cdR = '), line('const _cdHas = '), line('const _cdMark = ')].join('\n');
-const trimHandlers = (() => { const i = player.indexOf('const _clipTrimHandlers = {'); return player.slice(i, player.indexOf('\n};', i) + 3); })();
-
-const K = 'ov-clip-delete-v2';
-function world({ answers = {}, store = {}, user = 7, now = 1000 } = {}) {
-    const { document, CustomEvent: CE } = parseHTML('<!doctype html><html><body><button id="opener">Clip</button><div id="toast-container"></div></body></html>');
-    const calls = [], toasts = [], timers = [], handlers = {};
-    const clock = { now };
-    const fetch = (url, opts = {}) => {
-        const method = opts.method || 'GET';
-        const id = url.split('/').pop();
-        calls.push(`${method} ${id}${opts.keepalive ? ' keepalive' : ''}`);
-        const a = answers[`${method} ${id}`] ?? 200;
-        if (a === 'throw') return Promise.reject(new Error('offline'));
-        if (a === 'hold') return new Promise(() => {});
-        return Promise.resolve({ ok: a >= 200 && a < 300, status: a });
-    };
-    let active = null;
-    const proto = document.defaultView && document.defaultView.HTMLElement && document.defaultView.HTMLElement.prototype;
-    const HE = proto || Object.getPrototypeOf(document.createElement('button'));
-    HE.focus = function () { active = this; };
-    Object.defineProperty(document, 'activeElement', { get: () => active, configurable: true });
-    const win = { currentUser: user ? { id: user } : null };
-    const env = {
-        document, window: win, fetch,
-        localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } },
-        toast: (m, t) => toasts.push([m, t]),
-        setTimeout: (f, ms) => { timers.push({ at: clock.now + (ms || 0), f }); return timers.length; },
-        clearTimeout: (n) => { if (timers[n - 1]) timers[n - 1].f = null; },
-        addEventListener: (t, f) => { (handlers[t] = handlers[t] || []).push(f); },
-        CustomEvent: CE || function (t, o) { return { type: t, detail: o && o.detail }; },
-        MutationObserver: undefined,
-        Date: { now: () => clock.now },
-    };
-    const rows = () => JSON.parse(store[K] || '[]');
-    const advance = async (ms) => {
-        clock.now += ms;
-        for (const t of timers) if (t.f && t.at <= clock.now) { const f = t.f; t.f = null; f(); }
-        await flush();
-    };
-    const fire = async (type, e = {}) => { (handlers[type] || []).forEach((f) => f(e)); await flush(); };
-    return { env, calls, toasts, store, document, win, rows, advance, fire, clock, active: () => active };
+const read = name => fs.readFileSync(path.join(__dirname, '../public/js', name), 'utf8');
+const app = read('app.js');
+const player = read('stream-player.js');
+function section(source, start, end) {
+    const first = source.indexOf(start), last = source.indexOf(end, first);
+    assert.ok(first >= 0 && last > first, start);
+    return source.slice(first, last);
 }
-const flush = () => new Promise((r) => setImmediate(r)).then(() => new Promise((r) => setImmediate(r)));
-const run = (w, src) => { const keys = Object.keys(w.env); return new Function(...keys, src)(...keys.map((k) => w.env[k])); };
-const load = async (w) => { run(w, moduleSrc); await flush(); };
-const api = (w) => run(w, `${helpers}\n${trimHandlers}\nreturn { _cdR, _cdHas, _cdMark, _clipTrimHandlers };`);
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+async function editor(user = 7) {
+    const { document, CustomEvent, Event } = parseHTML(`<html><body>
+        <a href="https://openvibe.video/c/42"></a><article data-clip-id="42"><video></video></article>
+        <div data-sel-type="clip" data-sel-id="42"></div><a href="https://openvibe.video/c/420"></a>
+    </body></html>`);
+    const media = Object.getPrototypeOf(document.createElement('video'));
+    media.play = async () => {};
+    media.pause = () => {};
+    document.cookie = '';
+    const store = new Map([['ov-clip-delete-v2', 'left over']]);
+    if (user) store.set('token', String(user));
+    const calls = [], notices = [];
+    const server = { creatorMayDelete: true, exists: true };
+    // A regular viewer clipped someone else's stream. The channel can revoke creator deletion
+    // between the detail read and the write. A public clip gives a visible refusal.
+    const fetch = async (url, options = {}) => {
+        const method = options.method || 'GET';
+        const actor = options.headers?.Authorization;
+        const allowed = actor === 'Bearer 7' && server.creatorMayDelete;
+        const answer = (status, data) => ({ status, ok: status < 300, json: async () => data });
+        if (url === '/api/clips/42' && method === 'GET') {
+            return answer(200, { clip: { id: 42, can_delete: allowed, vod_id: 1, file_path: 'cut', duration_seconds: 30 } });
+        }
+        if (url === '/api/clips/42/job?job=trim') {
+            await new Promise(resolve => { server.finishTrim = resolve; });
+            return answer(200, { job: { status: 'succeeded' }, clip: { id: 42 } });
+        }
+        assert.ok((url === '/api/clips/42' && method === 'DELETE') || (url === '/api/clips/42/trim' && method === 'POST'), method + ' ' + url);
+        calls.push({ method, body: options.body && JSON.parse(options.body) });
+        await new Promise(resolve => { server.reply = resolve; });
+        if (server.offline) throw new TypeError('Failed to fetch');
+        if (!actor || server.expired) return answer(401, { error: 'Authentication required' });
+        if (!server.exists) return answer(404, { error: 'Clip not found' });
+        if (!allowed) return answer(403, { error: 'Not authorized to delete this clip' });
+        if (method === 'DELETE') server.exists = false;
+        return answer(200, {});
+    };
+    const win = new EventTarget();
+    win._sel = { clip: new Set() };
+    const context = vm.createContext({
+        document, window: win, CustomEvent, fetch, AbortSignal, setTimeout,
+        localStorage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) },
+        toast: message => notices.push(message),
+        tryRefreshToken: async () => { throw new Error('Delete must not refresh and retry'); },
+    });
+    const run = code => vm.runInContext(code, context);
+    run(`const API = ''; let currentUser = ${JSON.stringify(user ? { id: user } : null)};`);
+    run(section(app, 'function parseJwtExp(', "/** The access token's expiry"));
+    run(section(app, 'function videoHref(', "/** A paste's page"));
+    run(read('ov-clip-jobs.js'));
+    run(section(player, 'const _clipCutHandlers =', '/** Whether this browser lets'));
+    await run('openClipTrimEditor(42)');
+    const item = name => document.querySelector('#clip-trim-' + name);
+    const adjust = (name, value) => { item(name).value = value; item(name).dispatchEvent(new Event('input')); };
+    return { item, adjust, calls, notices, document, server, run, store };
+}
+
+async function checkLayout() {
+    const browser = require('openvibe-shared/browser-harness');
+    if (process.env.OV_SKIP_BROWSER === '1' || !browser.findChrome()) return;
+    const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
+    const { localChromeArgs } = require('./helpers/chrome-ready');
+    const shared = require('openvibe-shared/files');
+    const css = [path.join(__dirname, '../public/css/style.css'), shared.path('ov-glyphs.css')]
+        .map(file => fs.readFileSync(file, 'utf8')).join('\n');
+    const glyphs = fs.readFileSync(shared.path('ov-glyphs.js'), 'utf8');
+    const chrome = await browser.launch({ args: localChromeArgs });
+    try {
+        for (const width of [360, 1280]) {
+            const context = await chrome.newContext();
+            const page = await browser.openPage(chrome, context, { width });
+            await page.goto('data:text/html,<meta name="viewport" content="width=device-width,initial-scale=1"><body>');
+            await page.evaluate(`document.head.appendChild(document.createElement('style')).textContent = ${JSON.stringify(css)}; 0`);
+            await page.evaluate(glyphs);
+            await page.evaluate("let currentUser = {id: 7}; const api = () => new Promise(() => {});");
+            await page.evaluate(section(player, 'function promptClipTitle(', '/** Whether this browser lets'));
+            for (const id of ['paper', 'vibe']) {
+                const theme = BUILTIN_THEMES.find(theme => theme.id === id);
+                await page.evaluate(`document.body.className = 'theme-${theme.mode}';
+                    for (const [key, value] of Object.entries(${JSON.stringify(theme.variables)})) document.documentElement.style.setProperty(key, value);
+                    _buildClipTrimModal(42, 30, '', 7);`);
+                for (const busy of [false, true]) {
+                    const layout = await page.evaluate(`(() => {
+                        const del = document.getElementById('clip-trim-delete');
+                        if (${busy}) del.click();
+                        return { glyph: !!del.querySelector('svg'), buttons: [...del.parentNode.children].map(b => b.getBoundingClientRect().toJSON()) };
+                    })()`);
+                    const [left, skip, save] = layout.buttons;
+                    assert.ok(layout.glyph && left.height >= 44 && left.width >= 44 && left.left >= 0
+                        && left.right < skip.left && skip.right < save.left && save.right <= width && left.top === save.top,
+                    `${id} at ${width}px, ${busy ? 'deleting' : 'ready'}: ${JSON.stringify(layout)}`);
+                }
+                await page.evaluate("document.getElementById('clip-trim-skip').click()");
+            }
+            await context.dispose();
+        }
+    } finally { await chrome.close(); }
+    console.log('clip-trim-delete: layout checked in Paper and Vibe at 360 and 1280');
+}
 
 (async () => {
-    // written before the module loads, for this account only
-    {
-        const w = world();
-        const p = api(w);
-        assert.equal(p._cdMark(42), true, 'the player writes the delete itself');
-        assert.deepEqual(w.rows().map((r) => [r.id, r.acct, r.state, r.until]), [[42, 7, 'waiting', 6000]], 'waiting for 5 s, for this account');
-        assert.equal(p._cdHas(42, true), true, 'a waiting delete is open: Save and reopen are refused');
-        assert.equal(world({ user: null }).env && api(world({ user: null }))._cdMark(42), false, 'signed out: nothing is written');
+    const w = await editor();
+    const del = w.item('delete'), save = w.item('save');
+    assert.ok(del, 'the signed-in clip creator with permission sees Delete');
+    assert.equal(del.type, 'button');
+    assert.ok(del.querySelector('[data-ov-icon="trash"]'));
+    assert.ok(!w.store.has('ov-clip-delete-v2'));
+    w.run("window.OVClipJobs.follow(42, 'trim', _clipTrimHandlers, 'trim')");
+    del.click();
+    assert.deepEqual(w.calls.map(c => c.method), ['DELETE'], 'the first press sends immediately');
+    assert.ok(del.disabled && save.disabled && /Deleting/.test(del.textContent));
+    del.onclick();
+    save.onclick();
+    w.item('title').onkeydown({ key: 'Enter', repeat: true });
+    w.item('skip').click();
+    await w.run('openClipTrimEditor("42")');
+    assert.equal(w.item('overlay'), null, 'closing does not allow another edit during the write');
+    assert.equal(w.calls.length, 1);
+    assert.deepEqual(w.notices, []);
+    w.server.reply();
+    await tick();
+    w.server.finishTrim();
+    await tick();
+    assert.deepEqual(w.notices, ['Clip deleted'], 'late trim stays silent');
+    assert.equal(w.document.body.children.length, 1, 'matching link, row and player are gone');
+    assert.ok(w.document.querySelector('a[href$="/420"]'));
+
+    for (const [change, message] of [
+        [{ creatorMayDelete: false }, /Not authorized/],
+        [{ expired: true }, /Authentication required/],
+        [{ offline: true }, /No answer/],
+    ]) {
+        const w = await editor();
+        w.item('title').value = 'Keep my title';
+        w.adjust('start', '2.5');
+        w.adjust('end', '18');
+        Object.assign(w.server, change);
+        w.item('delete').click();
+        w.server.reply();
+        await tick();
+        assert.equal(w.calls.length, 1);
+        assert.equal(w.item('delete').disabled, false);
+        assert.equal(w.item('save').disabled, false);
+        assert.equal(w.item('delete').textContent.trim(), 'Delete');
+        assert.match(w.item('overlay').querySelector('[role="status"]').textContent, message);
+        assert.deepEqual(w.notices, []);
+        assert.ok(w.document.querySelector('[data-clip-id="42"]'));
+        Object.assign(w.server, { expired: false, offline: false, creatorMayDelete: true });
+        w.item('save').click();
+        w.item('delete').onclick();
+        assert.deepEqual(w.calls.slice(1), [{ method: 'POST', body: { title: 'Keep my title', start: 2.5, end: 18 } }]);
+        w.server.reply();
+        await tick();
     }
-    // the notice: a focused 44 px Undo; Undo sends nothing, says "Clip kept" and gives focus back
-    {
-        const w = world();
-        api(w)._cdMark(42);
-        await load(w);
-        const opener = w.document.getElementById('opener');
-        w.win.ovClipDelete(42, opener);
-        await flush();
-        const n = w.document.querySelector('.ov-clip-undo');
-        const undoBtn = n && n.querySelector('button');
-        assert.ok(undoBtn && undoBtn.textContent === 'Undo' && /min-height:\s*44px/.test(undoBtn.getAttribute('style')), 'a 44 px Undo in the notice');
-        assert.equal(w.active(), undoBtn, 'Undo takes focus');
-        undoBtn.click();
-        await flush();
-        assert.deepEqual(w.calls, [], 'Undo sends nothing');
-        assert.deepEqual(w.rows(), [], 'and forgets the delete');
-        assert.deepEqual(w.toasts, [['Clip kept', 'success']]);
-        assert.equal(w.active(), opener, 'focus goes back to what opened the editor');
-        await w.advance(6000);
-        assert.deepEqual(w.calls, [], 'nothing is sent later either');
+
+    const success = await editor();
+    success.item('delete').click();
+    success.server.reply();
+    await tick();
+    assert.equal(success.item('overlay'), null);
+    assert.deepEqual(success.notices, ['Clip deleted']);
+
+    const missing = await editor();
+    missing.server.exists = false;
+    missing.item('delete').click();
+    missing.server.reply();
+    await tick();
+    assert.equal(missing.item('overlay'), null);
+    assert.deepEqual(missing.notices, ['That clip is no longer there']);
+
+    for (const viewer of [null, 8]) {
+        const w = await editor(viewer);
+        assert.ok(w.item('save'));
+        assert.equal(w.item('delete'), null);
+        assert.deepEqual(w.calls, []);
     }
-    // the window ends: one DELETE; the answer decides what is said
-    for (const [answer, said, state] of [[200, ['Clip deleted', 'success'], 'deleted'], [404, ['That clip is no longer there', 'info'], 'gone'], [403, ['Could not delete the clip: it is still there', 'error'], 'refused']]) {
-        const w = world({ answers: { 'DELETE 42': answer } });
-        api(w)._cdMark(42);
-        await load(w);
-        w.win.ovClipDelete(42);
-        await w.advance(4999);
-        assert.deepEqual(w.calls, [], 'nothing before the 5 s are up');
-        await w.advance(1);
-        assert.deepEqual(w.calls, ['DELETE 42'], `one DELETE at 5 s (${answer})`);
-        assert.deepEqual(w.toasts, [said], `${answer}: ${said[0]}`);
-        assert.equal(w.rows()[0].state, state);
-        assert.equal(api(w)._cdHas(42, true), false, 'no longer open');
-        assert.equal(w.document.querySelector('.ov-clip-undo'), null, 'the Undo notice is gone');
-    }
-    // no answer: kept as sent, tried again on the next loads, then said once after three tries
-    {
-        const store = {};
-        const w1 = world({ answers: { 'DELETE 42': 'throw' }, store });
-        api(w1)._cdMark(42);
-        await load(w1);
-        w1.win.ovClipDelete(42);
-        await w1.advance(5000);
-        assert.deepEqual(w1.toasts, [], 'no answer: nothing said yet');
-        assert.equal(w1.rows()[0].state, 'sent');
-        const w2 = world({ answers: { 'DELETE 42': 'throw' }, store, now: 9000 });
-        await load(w2);
-        assert.deepEqual(w2.calls, ['DELETE 42'], 'the next load tries again');
-        const w3 = world({ answers: { 'DELETE 42': 'throw' }, store, now: 9500 });
-        await load(w3);
-        assert.deepEqual(w3.toasts, [['Could not reach the server: the clip may not be deleted', 'warning']], 'after three tries it says so');
-        const w4 = world({ answers: { 'DELETE 42': 200 }, store, now: 9900 });
-        await load(w4);
-        assert.deepEqual([w4.calls, w4.toasts], [[], []], 'said once, never again');
-    }
-    // leaving during the window sends it now with keepalive; a later load reads the answer and sends no second one
-    {
-        const store = {};
-        const w = world({ answers: { 'DELETE 42': 'hold' }, store });
-        api(w)._cdMark(42);
-        await load(w);
-        w.win.ovClipDelete(42);
-        await w.fire('pagehide');
-        assert.deepEqual(w.calls, ['DELETE 42 keepalive'], 'leaving sends the delete at once');
-        await w.fire('pageshow', { persisted: true });
-        assert.deepEqual(w.calls, ['DELETE 42 keepalive'], 'a page restored by Back sends no second DELETE while the first is unanswered');
-        const later = world({ answers: { 'DELETE 42': 404 }, store, now: 20000 });
-        await load(later);
-        assert.deepEqual(later.toasts, [['That clip is no longer there', 'info']], 'the next page says how it went (never a false "deleted")');
-    }
-    // navigated away before the module ever loaded: the next load past the window sends it
-    {
-        const store = {};
-        const w0 = world({ store });
-        api(w0)._cdMark(42);
-        const w = world({ store, now: 30000 });
-        await load(w);
-        assert.deepEqual([w.calls, w.toasts], [['DELETE 42'], [['Clip deleted', 'success']]], 'the delete is not lost');
-    }
-    // another account's delete is left for that account
-    {
-        const store = { [K]: JSON.stringify([{ id: 5, acct: 99, state: 'waiting', until: 0 }]) };
-        const w = world({ store });
-        await load(w);
-        assert.deepEqual([w.calls, w.rows().length], [[], 1], 'not sent, not forgotten');
-    }
-    // a late trim result about a deleted clip is silent; about a live clip it is said
-    {
-        const w = world();
-        const p = api(w);
-        p._cdMark(42);
-        p._clipTrimHandlers.onReady({ id: 42 });
-        p._clipTrimHandlers.onReady({ id: 43 });
-        assert.deepEqual(w.toasts, [['Clip trimmed & saved!', 'success']], 'only the live clip\'s trim is announced');
-    }
-    // the player wiring: Delete writes before it loads; Save and reopen check the record; no old key
-    assert.match(player, /if \(!_cdMark\(clipId\)\) \{ toast\('Could not delete the clip', 'error'\); return; \}\s*\n\s*deleted = true;/, 'Delete writes the record first');
-    assert.match(player, /if \(deleted \|\| _cdHas\(clipId, true\)\) return;/, 'Save refuses a clip with an open delete');
-    assert.match(player, /if \(_cdHas\(clipId, true\)\) \{ _clipDeleteSoon\(clipId, document\.activeElement\); return; \}/, 'reopen brings the notice back instead');
-    assert.ok(!/ov-clip-delete-pending/.test(player + moduleSrc), 'the old key is gone');
-    console.log('clip-trim-delete: written first, a focused 44 px Undo, one DELETE at 5 s, honest outcomes, retries, keepalive, per account, silent late trims');
-})().catch((e) => { console.error(e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e); process.exit(1); });
+    await checkLayout();
+    console.log('clip-trim-delete: immediate authorized deletion, exclusive writes, honest outcomes and silent late trims');
+})().catch(err => { console.error(err); process.exitCode = 1; });

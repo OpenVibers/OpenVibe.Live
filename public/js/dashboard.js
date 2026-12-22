@@ -1137,6 +1137,7 @@ async function dashDeleteClip(clipId, source) {
     if (!confirm('Delete this clip permanently?')) return;
     try {
         await api(`/clips/${clipId}`, { method: 'DELETE' });
+        document.dispatchEvent(new CustomEvent('ov-clip-delete', { detail: { id: clipId, state: 'deleted' } }));
         toast('Clip deleted', 'success');
         if (source === 'mine') loadDashMyClips();
         else if (source === 'ai') loadDashAiClips();

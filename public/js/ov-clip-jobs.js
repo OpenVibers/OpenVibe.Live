@@ -42,14 +42,16 @@
     function follow(clipId, jobId, h, kind) {
         h = h || {};
         if (!clipId || !jobId || followed[jobId]) return;
-        followed[jobId] = true;
+        followed[jobId] = String(clipId);
         remember(clipId, jobId, kind);
         var started = Date.now(), tries = 0, retried = 0;
         (function poll() {
+            if (!followed[jobId]) return;
             if (Date.now() - started > MAX_AGE_MS) { forget(jobId); return; }
             fetch('/api/clips/' + encodeURIComponent(clipId) + '/job?job=' + encodeURIComponent(jobId), { headers: headers(), credentials: 'same-origin' })
                 .then(function (r) { return r.status === 404 || r.status === 403 ? { gone: true } : (r.ok ? r.json() : null); })
                 .then(function (d) {
+                    if (!followed[jobId]) return;
                     if (d && d.gone) { forget(jobId); return; }
                     var job = d && d.job;
                     if (job && job.status === 'succeeded') { forget(jobId); if (h.onReady) h.onReady(d.clip || { id: clipId }); return; }
@@ -63,6 +65,15 @@
         })();
     }
 
+    function stop(clipId) {
+        Object.keys(followed).forEach(function (jobId) {
+            if (followed[jobId] === String(clipId)) delete followed[jobId];
+        });
+        var pending = load();
+        var keep = pending.filter(function (entry) { return String(entry.clipId) !== String(clipId); });
+        if (keep.length !== pending.length) save(keep);
+    }
+
     function resume(h, byKind) {
         load().forEach(function (e) {
             var own = e.kind && byKind && Object.prototype.hasOwnProperty.call(byKind, e.kind) ? byKind[e.kind] : null;
@@ -70,5 +81,5 @@
         });
     }
 
-    window.OVClipJobs = { follow: follow, resume: resume, pending: load };
+    window.OVClipJobs = { follow: follow, stop: stop, resume: resume, pending: load };
 })();

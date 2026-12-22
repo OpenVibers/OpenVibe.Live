@@ -1346,6 +1346,19 @@ function videoHref(kind, id, t = null) {
     return `${base}/${kind === 'clip' ? 'c' : 'v'}/${encodeURIComponent(String(id))}${at}`;
 }
 
+try {
+    if (localStorage.getItem('ov-clip-delete-v2') !== null) localStorage.removeItem('ov-clip-delete-v2');
+} catch { /* storage unavailable */ }
+document.addEventListener('ov-clip-delete', ({ detail: { id, state } }) => {
+    if (state !== 'deleted' && state !== 'gone') return;
+    id = Number(id);
+    const cards = document.querySelectorAll(`[data-clip-id="${id}"], [data-ov-view="media:clip:${id}"],
+        [data-sel-type="clip"][data-sel-id="${id}"], a[href="${videoHref('clip', id)}"]`);
+    cards.forEach(card => card.remove());
+    if (window._sel.clip.has(String(id))) _selToggle('clip', id, false);
+    window.OVClipJobs?.stop(id);
+});
+
 /** A paste's page on openvibe.community (the shell's ov-pastes-base meta names it). */
 function pasteHref(slug) {
     const meta = document.querySelector('meta[name="ov-pastes-base"]');
