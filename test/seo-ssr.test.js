@@ -85,6 +85,9 @@ const app = express();
 app.use('/api/rundown', require('../server/rundown/routes'));
 require('../server/web/video-handover').register(app);   // before SEO, as server/index.js mounts it
 seo.register(app);
+const agentApp = express();
+require('../server/agent-pages').mount(agentApp);
+app.use((req, res, next) => req.path.startsWith('/rundown') ? agentApp(req, res, next) : next());
 const sendShell = require('../server/web/shell').createSendShell({
     shellHtml: seo.shellHtml,
     sendDocument: async () => false,
@@ -474,7 +477,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         } finally { today.get = orig; }
     });
 
-    await check('a withdrawn highlight disappears from the warm Rundown HTML and day response', async () => {
+    await check('Rundown HTML, Markdown and day JSON withhold the Today card after withdrawal', async () => {
         const today = require('../server/rundown/today');
         const date = today.utcDay();
         const stream = (await db.run("INSERT INTO streams (user_id, title, protocol) VALUES (3, 'Workshop', 'rtmp') RETURNING id")).lastInsertRowid;
@@ -484,6 +487,31 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         const other = await addTake();   // the summary drew on it too, though it is no highlight
         await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date, take_ids: [take, other],
             headline: 'Workshop card', summary: 'Paint dried.', highlights: [{ take_id: take, stream_id: stream, line: 'Dry paint' }] }));
+        const twins = [
+            ['/rundown.md', {}],
+            ['/rundown?format=markdown', {}],
+            ['/rundown/', { accept: 'text/markdown' }],
+            ['/rundown/.md', {}],
+        ];
+        const tags = new Map();
+        for (const [path, headers] of twins) {
+            const live = await get(path, headers);
+            assert.equal(live.status, 200, path);
+            assert.match(live.headers['content-type'], /^text\/markdown/, path);
+            assert.match(live.body, /Workshop card/, path);
+            tags.set(path, live.headers.etag);
+            assert.equal(live.cache, 'no-store', path);
+            assert.ok(live.headers.etag, path);
+            const cached = await get(path, { ...headers, 'if-none-match': live.headers.etag });
+            assert.equal(cached.status, 304, path);
+            assert.equal(cached.cache, 'no-store', path);
+            for (const query of ['topic=paint', 'q=paint', 'page=2', 'topic=paint&topic=', 'topic[]=paint']) {
+                const filtered = await get(path + (path.includes('?') ? '&' : '?') + query, headers);
+                assert.equal(filtered.status, 200, path);
+                assert.match(filtered.headers['content-type'], /^text\/markdown/, path);
+                assert.ok(!filtered.body.includes('Workshop card'), path + ' with ' + query);
+            }
+        }
         assert.match((await get('/rundown')).body, /Workshop card/);
         require('../server/seo/pages')._clearCache();
         const aliases = ['/rundown/topics', '/rundown?page=2&topic=paint', '/rundown?page=2&sort=new'];
@@ -493,6 +521,12 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
             ['DELETE FROM rundown_segments WHERE id=?', null],
         ]) {
             await db.run(withdraw, [other]);
+            for (const [path, headers] of twins) {
+                const withdrawn = await get(path, { ...headers, 'if-none-match': tags.get(path) });
+                assert.equal(withdrawn.status, 200, path);
+                assert.match(withdrawn.headers['content-type'], /^text\/markdown/, path);
+                assert.doesNotMatch(withdrawn.body, /Workshop card/, path);
+            }
             assert.doesNotMatch((await get('/rundown')).body, /Workshop card/, 'a contributing take withdrawn or deleted: no server-rendered card');
             for (const path of aliases) assert.doesNotMatch((await get(path)).body, /Workshop card/, path);
             assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today, null, 'and none in the day JSON');
