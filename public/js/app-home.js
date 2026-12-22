@@ -176,7 +176,7 @@ function _fitHeroHeadline(copy) {
     line.style.blockSize = 'max-content';
     const style = getComputedStyle(line);
     let size = parseFloat(style.fontSize);
-    while (size > floor && line.offsetHeight > 2 * parseFloat(style.lineHeight) + 1) {
+    while (size > floor && line.offsetHeight > 2.6 * parseFloat(style.lineHeight)) {   // two lines and the padding, not a third line
         size = Math.max(floor, size - 2);
         line.style.fontSize = size + 'px';
     }
@@ -855,17 +855,20 @@ function _heroFloatFill(el, item) {
     el.classList.remove('hero-float--live', 'hero-float--vod', 'hero-float--clip', 'hero-float--paste');
     el.classList.add('hero-float', 'hero-float--' + (item.kind || 'vod'));
 }
-function _heroCollagePositions(n) {
+// Cards stay out of the copy: the middle of the hero, and beside the headline (its top quarter) the whole text column.
+function _heroCollagePositions(n, width) {
+    const card = 18200 / width, column = Math.min(40, 38000 / width);   // the widest card and half the column, in %
     const pos = [];
     let guard = 0;
     while (pos.length < n && guard++ < 500) {
         const left = Math.random() * 90 + 2;
         const top = Math.random() * 80 + 2;
-        if (left > 25 && left < 75 && top > 20 && top < 78) continue; // keep the center clear for the copy
+        if (left > 25 && left < 75 && top > 20 && top < 78) continue;
+        if (top < 26 && left + card > 50 - column && left < 50 + column) continue;
         if (pos.some(p => Math.hypot(p.left - left, (p.top - top) * 0.65) < 13)) continue;
         pos.push({ left, top });
     }
-    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: Math.random() * 82 + 2 });
+    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: 80 + Math.random() * 6 });
     return pos;
 }
 // One AI moment frame at a time as the full-bleed hero background, cross-fading (Ken Burns)
@@ -919,7 +922,7 @@ function renderHeroCollage(media) {
     const reduce = window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off');
     const w = window.innerWidth || 1200;
     const count = Math.min(media.length, w < 640 ? 5 : w < 1024 ? 8 : 12);
-    const positions = _heroCollagePositions(count);
+    const positions = _heroCollagePositions(count, w);
     const cards = [];
     for (let i = 0; i < count; i++) {
         const el = document.createElement('a');

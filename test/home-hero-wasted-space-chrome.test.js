@@ -49,9 +49,23 @@ function measure() {
         positions: [box('.hero-tagline').top, box('.hero-tagline').height, say.getBoundingClientRect().top, controls.top, go.top, grid.offsetTop, note.top],
         fill: style.backgroundColor, image: style.backgroundImage, border: style.borderWidth, shadow: style.boxShadow,
         lines: rows.size,
+        tails: box('#hero-tagline-generated').bottom - title.bottom,   // the font's descent inside the box that clips
         phrase: get('#hero-rotate').textContent, chips, viewport: document.documentElement.clientWidth, grid: getComputedStyle(grid).display,
         bottom: note.bottom, bar: get('.ovnav-appbar')?.getBoundingClientRect().top
     };
+}
+
+// 200 random layouts of the floating cards at their widest (182 px), against the headline where it really is.
+function cardsOverHeadline() {
+    const area = document.getElementById('hero-collage').getBoundingClientRect(), line = document.querySelector('.hero-tagline').getBoundingClientRect();
+    let over = 0;
+    for (let i = 0; i < 200; i++) {
+        for (const p of _heroCollagePositions(12, innerWidth)) {
+            const x = area.left + area.width * p.left / 100, y = area.top + area.height * p.top / 100;
+            if (x < line.right && x + 182 > line.left && y < line.bottom && y + 100 > line.top) over++;
+        }
+    }
+    return over;
 }
 
 (async () => {
@@ -88,6 +102,7 @@ function measure() {
                 assert.ok(m.gaps.every(g => g >= -1 && g <= 32), width + 'px visible gaps: ' + m.gaps);
                 assert.deepEqual([m.fill, m.image, m.border, m.shadow], ['rgba(0, 0, 0, 0)', 'none', '0px', 'none']);
                 assert.ok(m.lines <= 2, 'full headline fits in two lines: ' + m.phrase);
+                assert.ok(m.tails >= 0, 'the tails of g, p and y are not cut off: ' + m.tails);
                 assert.deepEqual(m.positions, positions || m.positions, 'rotating copy keeps its neighbours still');
                 positions = m.positions;
                 seen.add(m.phrase);
@@ -102,6 +117,7 @@ function measure() {
                 assert.ok(await page.evaluate('advanceFixtureTimer()'));
                 await afterPaint(page);
             }
+            if (width === 1280) assert.equal(await page.evaluate('(' + cardsOverHeadline.toString() + ')()'), 0, 'no floating card behind the headline');
             assert.deepEqual(await page.evaluate('window.heroShifts'), [], 'Chrome reports zero layout shift in the hero');
             assert.deepEqual(seen, new Set(audiences), 'all phrases including the longest rotated');
             await ctx.dispose();

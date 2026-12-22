@@ -1961,6 +1961,8 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
     block-size: 100%; align-content: center;
 }
+/* The clamp cuts at the padding edge: this much room keeps the tails of g, p and y, and moves nothing. */
+.hero-tagline > span { padding-block: .2em; margin-block: -.2em; block-size: calc(100% + .4em); }
 .hero-tagline > [hidden], .hero-tagline .is-standby { display: none; }
 .hero-rotate { color: var(--accent-light); }
 .hero-say {
@@ -1997,8 +1999,8 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hb-stream small { font-size: 13px; font-weight: 550; }
 .hb-stream:hover { filter: brightness(1.06); }
 .hero-methods {
-    position: relative; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;
-    width: min(100%, 32rem); margin: 12px auto 0;
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;
+    width: min(100%, 32rem); margin: 4px auto 0;
 }
 .hero-methods a {
     display: grid; justify-items: center; align-content: center; gap: 2px; min-height: 72px; padding: 8px 0;
@@ -2009,11 +2011,6 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-methods small { color: var(--text-secondary); font-size: 12px; }
 .hero-methods a:hover { border-color: var(--accent-light); background: var(--bg-hover); }
 .hero-methods a:active, .hb-stream:active { box-shadow: inset 0 0 0 2px currentColor; }
-.hero-realtime {
-    position: absolute; left: 10%; top: 0; transform: translate(-50%, -55%); padding: 0 6px;
-    color: var(--text-primary); background: var(--bg-tertiary); border-radius: var(--radius-pill);
-    font-size: 12px; font-weight: 650; white-space: nowrap; pointer-events: none;
-}
 .hero .hero-golive-note { margin: 0; font-size: 13px; color: var(--text-secondary); }
 .hero-golive-note a { position: relative; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
 .hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0; }
