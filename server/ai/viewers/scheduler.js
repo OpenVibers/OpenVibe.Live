@@ -5,16 +5,21 @@
  */
 'use strict';
 
-function rint(a, b) { return a + Math.floor(Math.random() * (b - a + 1)); }
+function rint(a, b, rand = Math.random) { return a + Math.floor(rand() * (b - a + 1)); }
 
 class Scheduler {
     constructor(worker, deps) {
         this.worker = worker;           // { streamId, settings, ... }
-        this.deps = deps;               // { post(line), now(), dropped?(line, reason), novelty? }
+        this.deps = deps || {};         // { post(line), now(), setTimeout(), clearTimeout(), rand(), dropped?(line, reason), novelty?, slowModeMs? }
+        // Deterministic clock/timers/random for replay tests (defaults are production behavior).
+        this.now = typeof this.deps.now === 'function' ? this.deps.now : Date.now;
+        this.setTimeoutFn = typeof this.deps.setTimeout === 'function' ? this.deps.setTimeout : setTimeout;
+        this.clearTimeoutFn = typeof this.deps.clearTimeout === 'function' ? this.deps.clearTimeout : clearTimeout;
+        this.rand = typeof this.deps.rand === 'function' ? this.deps.rand : Math.random;
         // Novelty (plan-ai-viewers-1219 point 2): repeated phrases, another bot's opener/emoji,
         // agree replies and fatigued topics never enter the queue. Accepted lines are noted here so
         // a burst spams neither itself nor the last 40 posted lines.
-        this.novelty = deps.novelty || require('./novelty').createNovelty();
+        this.novelty = this.deps.novelty || require('./novelty').createNovelty();
         this.queue = [];                // [{ bot, text, target, replyTo, threadId, postAt, prio, reason }]
         this.recent = [];               // [{ at, target, bot }] last 40 posted
         this.lastPostAt = 0;
@@ -27,7 +32,7 @@ class Scheduler {
 
     /** Queue planned lines (from a director pass). Returns the queued items accepted. */
     enqueue(lines, { basePrio = 1 } = {}) {
-        const now = Date.now();
+        const now = this.now();
         let accepted = [];
         for (const l of lines) {
             // Only a verified direct answer to the streamer (replyToId grounded in a real
@@ -40,7 +45,7 @@ class Scheduler {
                 if (!verdict.ok) { this.deps.dropped && this.deps.dropped(l, verdict.reason); continue; }
             }
             const noveltyId = this.novelty.notePending(l.text, l.bot);
-            const jitter = rint(0, 2500);
+            const jitter = rint(0, 2500, this.rand);
             const prio = verifiedStreamer ? 3 : basePrio;
             const item = { ...l, prio, noveltyId, postAt: now + (prio === 3 ? Math.min(l.delay_ms || 0, 4000) : (l.delay_ms || 0)) + jitter };
             this.queue.push(item);
@@ -62,7 +67,7 @@ class Scheduler {
     clear() {
         for (const q of this.queue) this.novelty.abandonPending(q.noveltyId);
         this.queue = [];
-        if (this.timer) { clearTimeout(this.timer); this.timer = null; }
+        if (this.timer) { this.clearTimeoutFn(this.timer); this.timer = null; }
     }
 
     stop() { this.stopped = true; this.clear(); }
@@ -75,23 +80,26 @@ class Scheduler {
         if (!last.length) return 0;
         return last.filter(r => r.target === 'bot').length / last.length;
     }
-    linesLastMinute() { const cut = Date.now() - 60000; return this.recent.filter(r => r.at > cut).length; }
+    linesLastMinute() { const cut = this.now() - 60000; return this.recent.filter(r => r.at > cut).length; }
 
     _slowModeMs() {
+        if (this.deps && typeof this.deps.slowModeMs === 'function') {
+            try { return this.deps.slowModeMs() || 0; } catch { return 0; }
+        }
         try { const cs = require('../../chat/chat-delivery'); return cs.slowModeByStream ? (cs.slowModeByStream.get(this.worker.streamId) || 0) : 0; } catch { return 0; }
     }
 
     _arm(delay = null) {
         if (this.stopped || this.timer || !this.queue.length) return;
         const next = Math.min(...this.queue.map(q => q.postAt));
-        const wait = delay != null ? delay : Math.max(250, next - Date.now());
-        this.timer = setTimeout(() => { this.timer = null; this._drain(); }, wait);
+        const wait = delay != null ? delay : Math.max(250, next - this.now());
+        this.timer = this.setTimeoutFn(() => { this.timer = null; this._drain(); }, wait);
     }
 
     _drain() {
         if (this.stopped || !this.queue.length) return;
         const s = this.settings();
-        const now = Date.now();
+        const now = this.now();
         const minGap = Math.max((s.min_gap_sec || 4) * 1000, this._slowModeMs());
         if (now - this.lastPostAt < minGap) return this._arm(minGap - (now - this.lastPostAt));
         const perMin = Math.max(0.5, s.lines_per_min || 3);
@@ -117,7 +125,7 @@ class Scheduler {
         // the pending record into posted history; a failed post abandons it.
         try { this.deps.post(pick); this.novelty.confirmPosted(pick.noveltyId); }
         catch (e) { console.warn('[AI-Viewers] post failed:', e.message); this.novelty.abandonPending(pick.noveltyId); }
-        this.lastPostAt = Date.now();
+        this.lastPostAt = this.now();
         this.lastBot = pick.bot;
         this.recent.push({ at: this.lastPostAt, target: pick.target, bot: pick.bot });
         if (this.recent.length > 40) this.recent.shift();
