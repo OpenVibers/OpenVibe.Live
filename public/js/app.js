@@ -32,16 +32,20 @@
 // Billing counts Vibes in units. At par (from 2026-12-11) its scale is 2 and 100 units read 1.00 Vibes, the dollar they
 // are worth; before, whole units. The scale is asked once a page (/api/payments/vibes-scale, cached five minutes);
 // until it answers, whole units. text() for reading, units() for what a person typed, input() for a field's value.
+// A scale learn()t from a balance (Billing's own answer, asked after the boot question) is the current one: the boot
+// answer, arriving after it, changes nothing (12-22 review of #1674: the balance's 2, then a late boot 0, made a typed 5
+// worth 5 units instead of 500), in either order.
 window.ovVibes = (function () {
     let scale = 0;
+    let learned = false;
     let asked = null;
     const ask = () => asked || (asked = fetch('/api/payments/vibes-scale').then((r) => (r.ok ? r.json() : null))
-        .then((d) => { if (d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
+        .then((d) => { if (!learned && d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
     return {
         ready: ask,
         get scale() { return scale; },
         get step() { return scale === 2 ? '0.01' : '1'; },
-        learn(v) { if (v === 0 || v === 2) scale = v; },
+        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; } },
         text(units) {
             const n = Math.round(Number(units) || 0);
             if (scale !== 2) return n.toLocaleString();
