@@ -29,8 +29,34 @@ function fn(name) {
 // The preview in the card shows the whole picture (it was cropped to fill the box); a tap on it opens the Preview.
 assert.match(css, /\.gl-preview video \{[^}]*object-fit: contain;/, 'the whole picture');
 assert.ok(/<video id="gl-preview-video"[^>]*onclick="_glPreviewOpen\(\)">/.test(ws), 'a tap opens the Preview');
-// Typing on a phone: the bar steps away while a text field has the keyboard (it rode up over the page).
-assert.match(css, /@media \(max-width: 899px\) and \(pointer: coarse\) \{\s*body:has\(#page-broadcast\.active :is\(input[^)]*\)[^{]*\):focus\) #page-broadcast \.gl-go-bar \{ display: none; \}/);
+// Typing on a phone: the bar steps away while a text field has the keyboard (it rode up over the page). 12-21: while the
+// keyboard is up (html.gl-kb-up), not while the field has the focus: the focus stays once the keyboard is put away.
+assert.match(css, /@media \(max-width: 899px\) and \(pointer: coarse\) \{\s*html\.gl-kb-up #page-broadcast\.active \.gl-go-bar \{ display: none; \}/);
+assert.ok(!/:focus\) #page-broadcast \.gl-go-bar \{ display: none; \}/.test(css), 'no rule hides the Go Live bar on the focus alone');
+{
+    const { window, document } = parseHTML('<!doctype html><html><body><section id="page-broadcast"><input id="t" type="text"><textarea id="a"></textarea><select id="s"><option>x</option></select><input id="c" type="checkbox"></section><input id="out" type="text"></body></html>');
+    const vv = { height: 375, scale: 1 };
+    let fits = 0;
+    const ctx = { window: Object.assign(window, { innerHeight: 375, visualViewport: vv }), document, _glPreviewFit: () => fits++ };
+    vm.createContext(ctx);
+    vm.runInContext(`${fn('_glKeyboardSync')}\nthis._glKeyboardSync = _glKeyboardSync;`.replace('function _glKeyboardSync', `const _GL_TYPING_FIELD = ${/^const _GL_TYPING_FIELD = ('[^\n]*');$/m.exec(ws)[1]};\nfunction _glKeyboardSync`), ctx);
+    const up = () => document.documentElement.classList.contains('gl-kb-up');
+    const $ = (id) => document.getElementById(id);
+    ctx._glKeyboardSync($('t'));
+    assert.strictEqual(up(), false, 'a focused field before its keyboard is up: the bar stays');
+    vv.height = 160; ctx._glKeyboardSync($('t'));
+    assert.strictEqual(up(), true, 'the keyboard up for a field: the bar steps aside');
+    assert.strictEqual(fits, 1, 'the preview is sized again when the bar goes');
+    vv.height = 375; ctx._glKeyboardSync($('t'));
+    assert.strictEqual(up(), false, 'the keyboard put away, the field still focused: the bar is back');
+    assert.strictEqual(fits, 2, 'the preview is sized again when the bar comes back');
+    vv.height = 160;
+    for (const id of ['s', 'c', 'out']) { ctx._glKeyboardSync($(id)); assert.strictEqual(up(), false, `#${id}: no keyboard of the page's own (a list, a box to tick, a field elsewhere)`); }
+    ctx._glKeyboardSync($('a')); assert.strictEqual(up(), true, 'a textarea with the keyboard up');
+    ctx._glKeyboardSync(null); assert.strictEqual(up(), false, 'the field left');
+    vv.height = 187.5; vv.scale = 2; ctx._glKeyboardSync($('t'));
+    assert.strictEqual(up(), false, 'a pinch zoom is no keyboard');
+}
 // Sideways on a phone: the card has the width, the picture left and the choices right in order.
 assert.match(css, /\.gl-card > \.gl-source \{ grid-column: 2; grid-row: 1; \}/);
 assert.match(css, /\.gl-card > \.bc-ws-golive-section \{ grid-row: 1 \/ -1; \}/);
