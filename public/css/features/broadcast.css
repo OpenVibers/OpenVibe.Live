@@ -3987,9 +3987,11 @@ body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-a
 
 /* ── Setting up on a phone, typing (12-15, the owner's shot: the title focused, the Test/Go Live bar over the page right
    under it, "messed up design position"). The bar followed the keyboard up (--gl-keyboard); while a text field has the
-   keyboard it steps away, and comes back when the keyboard goes. */
+   keyboard it steps away, and comes back when the keyboard goes. 12-21: the keyboard itself (html.gl-kb-up, set by
+   broadcast-workspace.js _glKeyboardSync), not the focus: a field keeps the focus after the keyboard is put away, and Go
+   Live and Preview stayed hidden with nothing over them. */
 @media (max-width: 899px) and (pointer: coarse) {
-    body:has(#page-broadcast.active :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), textarea, [contenteditable="true"]):focus) #page-broadcast .gl-go-bar { display: none; }
+    html.gl-kb-up #page-broadcast.active .gl-go-bar { display: none; }
 }
 
 /* ── A phone held sideways, setting up (12-15, the owner: "in horizontal landscape layout on phone this page sucks"): the
@@ -4192,6 +4194,9 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
     /* 12-21 second review: no picture (a camera not on yet, Audio before and after the microphone, an OBS slot): the card
        is one column, as upright. The older sideways rules above made it two (the title beside an empty left column) */
     .gl:not(:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio))) > .gl-card { display: block; }
+    /* 12-21 third review: and the page around the card too. From a 900 px column (1180x540) the studio's wide layout put
+       the folds beside the card (@container bcws, .gl): Audio and OBS were two columns there */
+    .gl:not(:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio))) { grid-template-columns: minmax(0, 1fr); }
     .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) #gl-preview {
         grid-column: 1;
         grid-row: 1 / span 40;
@@ -4239,8 +4244,10 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
     #page-broadcast .gl-go-bar .bc-ws-golive-btn { order: 2; min-height: 44px; border-radius: 14px; }
     /* typing in a field (the keyboard is up): the bar steps aside so it never covers the field being typed in. Only a field
        that types: a lens or microphone list (a select) opens no keyboard, and keeps focus after its list closes (12-21
-       second review: Go Live and Preview stayed hidden with nothing over them) */
-    body:has(#page-broadcast :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]), textarea, [contenteditable="true"]):focus) #page-broadcast .gl-go-bar { display: none; }
+       second review: Go Live and Preview stayed hidden with nothing over them). 12-21 third review: only while the
+       keyboard is up (html.gl-kb-up, broadcast-workspace.js _glKeyboardSync): a field keeps the focus after the keyboard
+       is put away, and the bar stayed hidden then too, at 1180x540 as well */
+    html.gl-kb-up #page-broadcast .gl-go-bar { display: none; }
     .gl { padding-bottom: 72px; }
 
     /* phone sizes in the setup: nothing under 12 px, 44 px targets */

@@ -2253,6 +2253,7 @@ function _glSyncGoLive() {
 function _glPreviewSync() {
     document.getElementById('gl-preview')?.classList.toggle('is-allowed', !!window._glCameraAllowed);
     _glPreviewFitWatch();
+    _glKeyboardSync();   // a field drawn away with the focus sends no focusout
     _glPreviewFit();
     _glSyncGoLive();
     const want = _glPreviewWant();
@@ -2302,21 +2303,61 @@ function _glPreviewFit() {
     pv.toggleAttribute('data-no-room', h < 48);
 }
 
-/** Size the preview again whenever the screen, the scroll or what sits above the preview (a Stream health card, the slot
- *  row) changes. The listeners go on once; the page's #bc-stream-manager is watched again if the page was drawn anew. */
+/** A field that types: the keyboard comes up for it (a list, a box to tick or a button opens none). */
+const _GL_TYPING_FIELD = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]), textarea, [contenteditable="true"], [contenteditable=""]';
+
+/** html.gl-kb-up while the keyboard is up for a field on the Go Live page: the Go Live bar steps aside so it never covers
+ *  the field (broadcast.css). 12-21 third review: that followed the focus alone, and a field keeps the focus after the
+ *  keyboard is put away (Android's back gesture, iOS's Done): Go Live and Preview stayed hidden with nothing over them.
+ *  Now the keyboard itself: the visible viewport shorter than the page's by more than 80 px (in screen pixels, so a pinch
+ *  zoom is no keyboard). A browser without visualViewport keeps the old rule (the focus). `field` is the element that has,
+ *  or is about to have, the focus (a focusout names the next one). */
+function _glKeyboardSync(field) {
+    const de = document.documentElement;
+    if (!de || !de.classList) return;
+    const f = field === undefined ? document.activeElement : field;
+    let up = !!(f && f.nodeType === 1 && typeof f.matches === 'function' && f.matches(_GL_TYPING_FIELD) && f.closest('#page-broadcast'));
+    const vv = window.visualViewport;
+    if (up && vv && vv.height > 0) up = window.innerHeight - vv.height * (vv.scale || 1) > 80;
+    if (de.classList.contains('gl-kb-up') === up) return;
+    de.classList.toggle('gl-kb-up', up);
+    _glPreviewFit();
+}
+
+/** Size the preview again whenever the screen, the scroll, what sits above the preview (a Stream health card, the slot
+ *  row) or what sits under it (the Go Live bar, the app bar it rests on) changes. 12-21 third review: the shared app bar
+ *  arrives after the page is drawn (html.ov-has-appbar), steps away while a field has the focus (html.ov-typing), and its
+ *  height is a variable on <html>: none of that resized the page or scrolled it, so the preview kept its old height
+ *  and the Go Live bar, moved up onto the bar, covered 76 px of it at 667x375 until the next scroll. <html>'s class and
+ *  style are watched, and the Go Live bar and the app bar themselves. The listeners go on once; what is watched is
+ *  looked up again on every render (the page, its Go Live bar and the app bar are drawn anew). */
 function _glPreviewFitWatch() {
     if (typeof window.addEventListener !== 'function') return;
-    const w = window._glPvFit || (window._glPvFit = { ro: null, seen: null });
+    const w = window._glPvFit || (window._glPvFit = { ro: null, seen: [] });
     if (!w.on) {
         w.on = true;
         const fit = () => _glPreviewFit();
-        window.addEventListener('resize', fit, { passive: true });
-        if (window.visualViewport) window.visualViewport.addEventListener('resize', fit, { passive: true });
-        if (typeof document.addEventListener === 'function') document.addEventListener('scroll', fit, { capture: true, passive: true });
+        const view = () => { _glKeyboardSync(); _glPreviewFit(); };
+        window.addEventListener('resize', view, { passive: true });
+        if (window.visualViewport) window.visualViewport.addEventListener('resize', view, { passive: true });
+        if (typeof document.addEventListener === 'function') {
+            document.addEventListener('scroll', fit, { capture: true, passive: true });
+            document.addEventListener('focusin', (e) => _glKeyboardSync(e.target), true);
+            document.addEventListener('focusout', (e) => _glKeyboardSync(e.relatedTarget || null), true);
+        }
         if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+            new MutationObserver(() => { _glPreviewFitWatch(); _glPreviewFit(); })
+                .observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+        }
     }
-    const man = document.getElementById('bc-stream-manager');
-    if (w.ro && man && man !== w.seen) { if (w.seen) w.ro.unobserve(w.seen); w.ro.observe(man); w.seen = man; }
+    if (!w.ro) return;
+    const now = ['bc-stream-manager', 'gl-go-bar'].map((id) => document.getElementById(id))
+        .concat([document.querySelector('.ovnav-appbar')]).filter(Boolean);
+    if (now.length === w.seen.length && now.every((el, i) => el === w.seen[i])) return;
+    for (const el of w.seen) w.ro.unobserve(el);
+    for (const el of now) w.ro.observe(el);
+    w.seen = now;
 }
 
 /** Start the watch (once); each panel render calls it. */
