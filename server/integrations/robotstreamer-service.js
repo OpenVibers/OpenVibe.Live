@@ -293,7 +293,9 @@ class RobotStreamerService {
         const seen = new Set();
         for (const owner of pageData?.robots || []) {
             for (const robot of owner?.robots || []) {
-                const robotId = String(robot.robot_id || '').trim();
+                let robotId = String(robot.robot_id || '').trim();
+                // One target per robot: 011, '11' and 11 are the same RobotStreamer ID.
+                if (/^\d+$/.test(robotId)) robotId = robotId.replace(/^0+(?=\d)/, '');
                 if (!robotId || seen.has(robotId)) continue;
                 seen.add(robotId);
                 robots.push({
@@ -551,8 +553,9 @@ class RobotStreamerService {
         if (currentToken !== previousToken) this.invalidateRobotsCache(currentToken);
     }
 
-    writeIntegration(userId, fields, slotId) {
+    writeIntegration(userId, fields, slotId, { ifUnchanged } = {}) {
         return db.upsertRobotStreamerIntegration(userId, fields, slotId, {
+            ifUnchanged,
             onCommit: (previousToken, currentToken) => this.invalidateCommittedRobots(previousToken, currentToken),
         });
     }
@@ -602,11 +605,15 @@ class RobotStreamerService {
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         if (!existing?.token || !existing?.robot_id) return existing;
         const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
-        return await this.writeIntegration(userId, {
-            ...validated.fields,
-            enabled: existing.enabled,
-            mirror_chat: existing.mirror_chat,
-        }, slotId);
+        // The provider wait can overlap a save, robot change, relink or removal. Write the
+        // endpoints only over the binding read above; otherwise return the slot's current row
+        // (null once removed) and let the caller decide again from it.
+        return await this.writeIntegration(userId, validated.fields, slotId, { ifUnchanged: existing });
+    }
+
+    // What a stream may still do with a row after a refresh: the slot may have changed meanwhile.
+    usableIntegration(integration) {
+        return !!(integration?.enabled && integration.token && integration.robot_id);
     }
 
     /**
@@ -671,6 +678,8 @@ class RobotStreamerService {
                 console.warn(`[RS] Failed refreshing integration for stream ${stream.id}:`, err.message);
                 return null;
             }
+            // A save or removal during the refresh: follow the slot as it is now.
+            if (!this.usableIntegration(integration) || integration.mirror_chat === 0 || !integration.chat_url) return null;
         }
 
         const bridge = {
@@ -991,6 +1000,11 @@ class RobotStreamerService {
             console.log('[RS Publish] Refreshing integration for user', ctx.user.id, '(last validated:', integration.last_validated_at || 'never', ', slot:', integration.managed_stream_id || 'default', ')');
             try {
                 integration = await this.refreshIntegration(ctx.user.id, integration.managed_stream_id || null);
+                if (!this.usableIntegration(integration)) {
+                    // Disabled or removed while the refresh waited: publish nothing.
+                    ws.close(1011, 'RobotStreamer settings changed');
+                    return;
+                }
                 console.log('[RS Publish] Refreshed integration:', {
                     robot_id: integration.robot_id,
                     rtc_sfu_url: integration.rtc_sfu_url,

@@ -2859,7 +2859,15 @@ async function deleteRobotStreamerIntegrationForSlot(userId, managedStreamId, { 
     });
 }
 
-async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = null, { onCommit } = {}) {
+// A background refresh writes only over the binding it read: the same row (a removal and
+// relink makes a new one), account, robot and switches. Anything committed meanwhile wins.
+const RS_BINDING_FIELDS = ['token', 'robot_id', 'enabled', 'mirror_chat'];
+function sameRobotStreamerBinding(row, expected) {
+    if (!row || !expected || String(row.id) !== String(expected.id)) return false;
+    return RS_BINDING_FIELDS.every((key) => String(row[key] ?? '') === String(expected[key] ?? ''));
+}
+
+async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = null, { onCommit, ifUnchanged } = {}) {
     const allowed = new Set([
         'enabled',
         'mirror_chat',
@@ -2882,6 +2890,8 @@ async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = 
     return database.tx(async () => {
         if (!await lockRobotStreamerSlot(userId, slotId)) throw new Error('RobotStreamer stream slot is no longer available');
         const existing = await getRobotStreamerIntegrationBySlot(userId, slotId);
+        // Superseded: write nothing and hand back what the slot holds now (null when removed).
+        if (ifUnchanged && !sameRobotStreamerBinding(existing, ifUnchanged)) return existing || null;
         let row;
         if (existing) {
             const updates = filtered.map(([key]) => key + ' = ?');
