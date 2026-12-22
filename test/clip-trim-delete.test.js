@@ -52,6 +52,14 @@ const bootstrap = `
     const item = name => document.querySelector('#clip-trim-' + name);
     const undo = () => [...document.querySelectorAll('button')].find(b => b.textContent === 'Undo');
     const openEditor = () => { document.querySelector('#opener').focus(); return openClipTrimEditor(42); };
+    // Whether Undo is focused, on top at its centre, and clear of the open editor's dialog.
+    const reach = () => {
+        const button = undo(), box = button.closest('.clip-undo').getBoundingClientRect(), r = button.getBoundingClientRect();
+        const dialog = document.querySelector('#clip-trim-overlay > div').getBoundingClientRect();
+        return { focused: document.activeElement === button,
+            top: button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+            clear: box.bottom <= dialog.top || box.top >= dialog.bottom || box.right <= dialog.left || box.left >= dialog.right };
+    };
 `;
 const waitFor = (page, expr) => browser.eventually(async () => assert.ok(await page.evaluate(expr), expr));
 const waitCount = (count, writes) => browser.eventually(() => assert.equal(writes.length, count));
@@ -81,7 +89,8 @@ async function main() {
             state.loading++;
             await state.load.promise;
         }
-        if (url === '/api/clips/42' && req.method === 'GET') return json(200, { clip: { id: 42, can_delete: actor === 7 && state.canDelete,
+        const loaded = /^\/api\/clips\/(42|420)$/.exec(url);
+        if (loaded && req.method === 'GET') return json(200, { clip: { id: Number(loaded[1]), can_delete: actor === 7 && state.canDelete,
             file_path: state.preview ? 'file' : null, vod_id: 1, duration_seconds: 30 } });
         if (url.startsWith('/api/clips/42/edits/')) {
             const row = state.receipts.get(url.split('/').pop());
@@ -347,6 +356,43 @@ async function main() {
                     await p.evaluate('undo().click()');
                     await waitFor(p, '!undo()');
                 }
+            });
+        }
+        for (const width of [360, 390, 1280]) {
+            await check('Opening another clip, here or in another tab, keeps Undo on top and focused at ' + width + 'px', async tab => {
+                const p = await tab('/channel', width);
+                const other = await tab('/channel', width);
+                for (const id of ['paper', 'vibe']) {
+                    const theme = BUILTIN_THEMES.find(t => t.id === id);
+                    for (const page of [p, other]) {
+                        await page.evaluate(`notices.length = 0; document.body.className = 'theme-${theme.mode}';
+                            for (const [k,v] of Object.entries(${JSON.stringify(theme.variables)})) document.documentElement.style.setProperty(k,v)`);
+                    }
+                    // Here: another clip's editor opens (a cut became ready) while Undo has the focus.
+                    await p.evaluate('openEditor()');
+                    await p.evaluate("item('delete').click()");
+                    await waitFor(p, 'undo() && document.activeElement === undo()');
+                    await p.evaluate('openClipTrimEditor(420)');
+                    await waitFor(p, "!!item('save')");
+                    assert.deepEqual(await p.evaluate('reach()'), { focused: true, top: true, clear: true }, id + ' here');
+                    await p.evaluate('undo().click()');
+                    await waitFor(p, "notices.includes('Clip kept') && !undo() && document.activeElement === item('title')");
+                    await p.evaluate("item('skip').click()");
+                    // Another tab queues the deletion while this tab edits another clip: its Undo shows above
+                    // that editor, clear of it, and the editor keeps the focus it had.
+                    await other.evaluate('openClipTrimEditor(420)');
+                    await waitFor(other, "!!item('save') && document.activeElement === item('title')");
+                    await p.evaluate('openEditor()');
+                    await p.evaluate("item('delete').click()");
+                    await waitFor(other, '!!undo()');
+                    assert.deepEqual(await other.evaluate('reach()'), { focused: false, top: true, clear: true }, id + ' other tab');
+                    assert.equal(await other.evaluate("document.activeElement === item('title')"), true);
+                    await other.evaluate('undo().click()');
+                    await waitFor(other, "notices.includes('Clip kept') && !undo()");
+                    await waitFor(p, '!undo()');
+                    await other.evaluate("item('skip').click()");
+                }
+                assert.equal(state.writes.length, 0);
             });
         }
     } finally {

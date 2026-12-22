@@ -34,6 +34,10 @@ const clipEdits = (() => {
     }
 
     function restoreFocus(opener) {
+        // An editor still open in this document takes the focus back before the page behind it.
+        const editor = [...openClipEditors.values()].reverse().find(e => e.overlay.isConnected);
+        const field = editor && (editor.overlay.querySelector('input[type=text]') || editor.overlay.querySelector('button'));
+        if (field) { field.focus({ preventScroll: true }); if (document.activeElement === field) return; }
         if (opener?.isConnected && opener !== document.body) {
             opener.focus({ preventScroll: true });
             if (document.activeElement === opener) return;
@@ -50,6 +54,7 @@ const clipEdits = (() => {
         const focused = notice.el.contains(document.activeElement);
         notice.el.remove();
         notices.delete(k);
+        fitClipUndo();
         if (focused) restoreFocus(notice.opener);
     }
 
@@ -90,6 +95,8 @@ const clipEdits = (() => {
             // An editor of this clip (another tab queued the deletion, or its load is still
             // running) would cover Undo and could not save anyway.
             openClipEditors.get(r.id)?.close();
+            // An editor of another clip stays, below Undo and clear of it.
+            fitClipUndo();
             if (opener || document.activeElement === document.body) undo.focus({ preventScroll: true });
         }
         later(k, () => resumeOne(k), Math.max(0, r.until - Date.now()));
@@ -245,6 +252,34 @@ const clipEdits = (() => {
 // One editor per clip in this document.
 const openClipEditors = new Map();
 
+// A pending Undo sits in the toast container. While one is there the container rises above
+// every clip editor (z-index 10000), and an editor it would overlap moves down clear of it:
+// opening any clip, here or in another tab, never covers Undo.
+function fitClipUndo() {
+    const box = document.getElementById('toast-container');
+    if (!box) return;
+    if (!fitClipUndo.watching && typeof ResizeObserver === 'function') {
+        fitClipUndo.watching = true;
+        new ResizeObserver(() => fitClipUndo()).observe(box);
+        window.addEventListener('resize', () => fitClipUndo());
+    }
+    const pending = !!box.querySelector('.clip-undo');
+    box.style.zIndex = pending ? '10001' : '';
+    const area = box.getBoundingClientRect();
+    for (const { overlay } of openClipEditors.values()) {
+        if (!overlay.isConnected) continue;   // still loading: fitted when it mounts
+        overlay.dataset.padTop ??= overlay.style.paddingTop;
+        overlay.style.paddingTop = overlay.dataset.padTop;
+        const modal = overlay.firstElementChild;
+        if (!pending || !modal) continue;
+        const m = modal.getBoundingClientRect();
+        if (area.left < m.right && area.right > m.left) overlay.style.paddingTop = Math.ceil(area.bottom + 8) + 'px';
+    }
+}
+
+// A pending Undo the person is on keeps the focus when an editor opens.
+const clipUndoFocused = () => !!document.activeElement?.closest?.('.clip-undo');
+
 async function showClipEditor(clipId, session, opener, draft) {
     if (!Number.isSafeInteger(clipId) || clipId <= 0 || openClipEditors.has(clipId) || !clipEdits.active(session)) return;
     const previous = clipEdits.record(session, clipId);
@@ -321,6 +356,7 @@ async function showClipEditor(clipId, session, opener, draft) {
             overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:10000;display:flex;align-items:center;justify-content:center';
             _buildClipTitleModal(overlay, edit);
         }
+        fitClipUndo();
     } catch (err) {
         close();
         if (clipEdits.active(session)) toast(err.message || 'Could not open the clip', 'error');
@@ -348,7 +384,7 @@ function _buildClipTitleModal(overlay, edit) {
     document.body.appendChild(overlay);
 
     const input = modal.querySelector('#live-clip-title-input');
-    input.focus();
+    if (!clipUndoFocused()) input.focus();
 
     const save = modal.querySelector('#live-clip-title-save');
     const skip = () => { edit.close(); toast('Skipped: the AI will name it', 'info'); };
@@ -375,7 +411,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, canDelete, edit) {
     overlay.id = 'clip-trim-overlay';
     overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
     const modal = document.createElement('div');
-    modal.style.cssText = 'background:var(--bg-card);border:1px solid var(--border,#333);border-radius:14px;padding:clamp(12px,3vw,22px);max-width:600px;width:100%;box-sizing:border-box;max-height:92vh;overflow:auto;';
+    modal.style.cssText = 'background:var(--bg-card);border:1px solid var(--border,#333);border-radius:14px;padding:clamp(12px,3vw,22px);max-width:600px;width:100%;box-sizing:border-box;max-height:min(92vh,100%);overflow:auto;';
     modal.innerHTML = `
         <h3 style="margin:0 0 4px 0"><i class="fa-solid fa-scissors"></i> Trim &amp; Name Your Clip</h3>
         <p style="margin:0 0 14px 0;opacity:0.7;font-size:0.88rem">Drag the handles to trim the start and end. Only the final cut is saved.</p>
@@ -460,5 +496,5 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, canDelete, edit) {
     overlay.addEventListener('keydown', e => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); });
     titleInput.onkeydown = e => { if (e.key === 'Enter' && !e.repeat) doSave(); if (e.key === 'Escape') edit.close(); };
     overlay.onclick = e => { if (e.target === overlay) edit.close(); };
-    titleInput.focus();
+    if (!clipUndoFocused()) titleInput.focus();
 }
