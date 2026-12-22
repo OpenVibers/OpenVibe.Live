@@ -4,9 +4,7 @@
 
 let player = null;
 let playerType = null;
-// Bumped on every destroyPlayer(); WebRTC session closures capture the value at
-// setup and bail if it changes, so a torn-down stream can't reconnect/clobber the
-// player that replaced it (fixes "stuck loading" on fast stream switches).
+// Bumped by destroyPlayer(); stale WebRTC/WebSocket closures bail when it changes.
 let _playerGen = 0;
 
 // mediasoup-client for SFU viewer consumption
@@ -1284,7 +1282,7 @@ function initPlayer(stream) {
             initJSMPEG(endpoint, stream);
             break;
         case 'webrtc':
-            initWebRTC(stream);
+            window.OVLiveStreamOffers?.start(stream) || initWebRTC(stream);
             break;
         case 'rtmp':
             initHLS(endpoint, stream);
@@ -5139,6 +5137,7 @@ function _renderLiveCaption(msg) {
 }
 
 function destroyPlayer() {
+    try { window.OVLiveStreamOffers?.stop(); } catch { /* the previous offers session is optional */ }
     if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
     { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }

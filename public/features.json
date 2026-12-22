@@ -120,7 +120,9 @@
         "/js/ov-mini-player.js",
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
+        "/shared/ov-stream-player.js",
         "/js/stream-player.js",
+        "/js/stream-offers.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"
