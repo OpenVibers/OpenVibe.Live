@@ -1882,6 +1882,10 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
         background: rgba(0, 0, 0, .45); color: #fff; border-color: rgba(255, 255, 255, .22);
     }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar :is(.emote-picker-btn, .chat-tts-toggle) { color: #fff; }
+    /* The goals too: whole rows, no fade mask over the video (12-14's lesson; the mask was still on them, 12-22). */
+    #page-channel.ch-is-live .stream-layout.has-vertical-video > .chat-sidebar .cgw-viewport { -webkit-mask-image: none; mask-image: none; }
+    /* A short phone: one goal at a time (they still go by), so the chat keeps more than two lines (12-22, 360 x 640). */
+    @media (max-height: 700px) { #page-channel.ch-is-live .stream-layout.has-vertical-video > .chat-sidebar .ch-goal-widget:not(.cgw-expanded) .cgw-viewport { max-height: 32px; } }
     /* Each line on its own soft shade, as in the streamer's studio, so it reads over a bright picture (12-14). */
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-msg {
         width: fit-content; max-width: 100%; margin: 2px 0; padding: 3px 9px; border-radius: 12px; background: rgba(0, 0, 0, .42);
@@ -2227,7 +2231,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
        chat's top right, where the picture is left clear. */
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-header { display: flex !important; position: absolute; z-index: 2; right: 8px; top: 30%; padding: 0; min-height: 0; background: none; border: 0; }
     #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-header > :not(.ch-chat-collapse) { display: none !important; }
-    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-header .ch-chat-collapse { width: 44px; height: 44px; margin: 0; border-radius: 50%; color: #fff; background: rgba(0, 0, 0, .45); border: 1px solid rgba(255, 255, 255, .22); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
+    #page-channel.ch-is-live .stream-layout:is(.has-vertical-video, .video-container.is-vertical) > .chat-sidebar .chat-header .ch-chat-collapse { width: 44px; height: 44px; margin: 0; border-radius: 50%; color: #fff; background: rgba(0, 0, 0, .6); border: 1px solid rgba(255, 255, 255, .22); }
     /* Folded: the picture keeps the whole screen (the layout does not shrink to nothing under an absolute player). */
     #page-channel.ch-is-live.chat-collapsed .stream-layout:is(.has-vertical-video, .video-container.is-vertical) { height: calc(100dvh - var(--navbar-h) - var(--live-tabs-h, 0px)); }
     /* The chat takes a little less of the picture, and its goal bar is a thin strip. */
@@ -2392,21 +2396,28 @@ html[data-ov-motion="off"] .ch-bot-tabs button > :is(i, svg) { animation: none; 
     #page-channel.ch-is-live .ch-bot-head { display: none !important; }
     #page-channel.ch-is-live:not(.ch-bot-panel):not(.ch-bot-compact) #ch-bot-section { display: none !important; }
     #page-channel.ch-is-live.ch-bot-compact #ch-bot-container { height: 120px; }
-    /* The Robot tab: the panel takes the sheet under the chat's header, and scrolls inside its frame. */
+    /* The Robot tab: the panel takes the sheet under the chat's header, and scrolls inside its frame.
+       Only where the tabs are: over an upright picture the header is the Hide button alone, so hiding the chat for the
+       robot's panel left a viewer nothing but "Hide", with no tab to go back by (2026-12-22, a viewer of @alex: one tap on
+       Robot while the picture was sideways, kept for the channel, and every upright stream after it had no chat).
+       Over an upright picture the sheet is always the chat; the robot is driven from the player's robot button.
+       test/watch-sheet-never-empty-chrome.test.js walks every combination. */
     #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > :is(.ch-info-bar, .ch-weather-widget) { display: none !important; }
     #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > #ch-bot-section { order: 4; flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; border: 0; }
     #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) #ch-bot-container { flex: 1 1 0; min-height: 0; height: auto !important; max-height: none; }
-    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed).page .stream-layout > .chat-sidebar { flex: none; min-height: 0; }
-    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout > .chat-sidebar > :not(.chat-header):not(.chat-settings-panel):not(.chat-users-panel) { display: none !important; }
+    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed).page .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar { flex: none; min-height: 0; }
+    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar > :not(.chat-header):not(.chat-settings-panel):not(.chat-users-panel) { display: none !important; }
     /* Its gear and people button still work (ask 371, 11-13: "the settings button … doesn't open"): their panels open
        over the robot's, under the header, instead of inside the chat that this tab hides. */
-    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout > .chat-sidebar { overflow: visible; z-index: 6; }
-    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout > .chat-sidebar > :is(.chat-settings-panel, .chat-users-panel) {
+    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar { overflow: visible; z-index: 6; }
+    #page-channel.ch-is-live.ch-bot-panel:not(.ch-bot-chat):not(.chat-collapsed) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar > :is(.chat-settings-panel, .chat-users-panel) {
         position: absolute; top: 100%; left: 0; right: 0; z-index: 20; max-height: min(70dvh, 520px); overflow-y: auto;
         border-bottom: 1px solid var(--border); box-shadow: 0 18px 40px -12px rgba(0, 0, 0, .6);
     }
     /* The Chat tab: the panel's frame waits, still loaded (a driver keeps their place). */
     #page-channel.ch-is-live.ch-bot-panel.ch-bot-chat:not(.chat-collapsed) #ch-bot-section { display: none !important; }
+    /* Under an upright picture the panel has no place: it lay behind the video, loaded and unseen. */
+    #page-channel.ch-is-live .stream-layout.has-vertical-video #ch-bot-section { display: none !important; }
 
     /* Folded: the round chat button in the corner brings the sheet back. */
     body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen:not([hidden]) { width: 56px; height: 56px; padding: 0; gap: 0; justify-content: center; border-radius: 50%; }
@@ -2604,12 +2615,16 @@ html[data-ov-motion="off"] #page-channel.ch-tabbed .ch-tab-panel.is-entering { a
 
 /* The Activity tab's pane (12-05): the robot's live activity feed fills the sheet under its tabs. */
 .ch-bot-activity { display: none; }
-#page-channel.ch-bot-activity .chat-sidebar > .ch-bot-activity { display: block; flex: 1 1 0; min-height: 0; animation: ch-pane-in .25s var(--ov-ease-out, ease-out); }
-#page-channel.ch-bot-activity .chat-sidebar > .ch-bot-activity > iframe { display: block; width: 100%; height: 100%; min-height: 220px; border: 0; background: transparent; }
-#page-channel.ch-bot-activity .chat-sidebar > :not(.chat-header):not(.ch-bot-activity):not(.chat-settings-panel):not(.chat-users-panel) { display: none !important; }
-#page-channel.ch-bot-activity #ch-bot-section { display: none !important; }
+/* Only while the tabs are on screen: an upright phone, the picture sideways. A phone turned on its side, or a picture that
+   turns upright, has no tabs, and the chat is what the sheet shows (12-22). */
+@media (max-width: 768px) and (orientation: portrait) {
+    #page-channel.ch-is-live.ch-bot-activity .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar > .ch-bot-activity { display: block; flex: 1 1 0; min-height: 0; animation: ch-pane-in .25s var(--ov-ease-out, ease-out); }
+    #page-channel.ch-bot-activity .chat-sidebar > .ch-bot-activity > iframe { display: block; width: 100%; height: 100%; min-height: 220px; border: 0; background: transparent; }
+    #page-channel.ch-is-live.ch-bot-activity .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar > :not(.chat-header):not(.ch-bot-activity):not(.chat-settings-panel):not(.chat-users-panel) { display: none !important; }
+    #page-channel.ch-is-live.ch-bot-activity .stream-layout:not(.has-vertical-video, .ov-never.ov-never) #ch-bot-section { display: none !important; }
+}
 @keyframes ch-pane-in { from { opacity: 0; transform: translateY(calc(6px * var(--ov-move, 1))); } to { opacity: 1; transform: none; } }
-html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot-activity { animation: none; }
+html[data-ov-motion="off"] #page-channel.ch-is-live.ch-bot-activity .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .chat-sidebar > .ch-bot-activity { animation: none; }
 
 /* The last stream leads the offline card (2026-12-06): a big picture with a play mark, what it was, how long, how many
    watched and when; the avatar and name stay in the header. One column on a phone, picture and words side by side from
