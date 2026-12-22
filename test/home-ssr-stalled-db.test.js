@@ -39,7 +39,7 @@ async function run() {
         assert.match(snapshot[1], /<main><h2>OpenVibe\.Live — go live from your browser, no OBS needed<\/h2>/, 'its real heading');
         assert.match(home.text, /Press Go Live and allow your camera and microphone/, 'the go-live steps');
         assert.match(home.text, /href="[^"]*\/docs\/go-live-in-your-browser"/, 'the docs link');
-        assert.match(home.text, /No one is streaming right now/, 'an empty Live now rail, not a missing page');
+        assert.doesNotMatch(snapshot[1], /No one is streaming right now/, 'a stalled live read is unknown, not "no one is streaming"');
         assert.match(home.text, /<link rel="canonical" href="[^"]*\/"/, 'the home keeps its canonical');
         assert.equal(home.headers['cache-control'], 'no-store', 'guest caching is unchanged');
 

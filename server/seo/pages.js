@@ -672,27 +672,42 @@ async function _homeMeta() {
 
     // Each read waits at most LIST_WAIT_MS, all at once: a slow upstream leaves its part out, never the page. Live's own
     // database counts as one (OPS-06): a stalled pool held the home's first byte for every read in turn, while the
-    // heading, the go-live steps and the docs links below need none of them.
+    // heading, the go-live steps and the docs links below need none of them. A read that timed out, failed or came back
+    // empty-handed is UNKNOWN, not "nothing there": it sets `partial` (the page is cached for SHORT_CACHE_MS, so it fills
+    // in soon) and the page makes no claim about it. Only a read that answered says there is nothing live.
     const track = { partial: false };
-    const settle = async (promise) => { const r = await _within(promise, LIST_WAIT_MS); if (r === _TIMED_OUT) { track.partial = true; return null; } return r; };
+    const settle = async (promise) => {
+        let failed = false;
+        const r = await _within(Promise.resolve(promise).catch(() => { failed = true; return null; }), LIST_WAIT_MS);
+        if (r === _TIMED_OUT || r == null || failed) { track.partial = true; return null; }
+        return r;
+    };
     // Pull the actual live content so the source has real, crawlable text. The home page is the owner's clean
     // page (L1): a stream labelled 18+ is never listed here, whatever a viewer's prefs say.
     const liveRead = settle((async () => require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12))());
     // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
-    const statsRead = settle((async () => {
-        const s = { ...await db.getHomeStats() };
-        try { s.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ }
-        return s;
-    })());
+    // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
+    const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
+    const viewersRead = settle((async () => await require('../streaming/viewer-totals').liveTotal())());
     const heroRead = settle(require('../home/routes').heroMoments());
-    const archiveRead = statsRead.then((s) => (s ? settle(require('../media-proxy/lookups').withArchiveStats(s)) : null));
-    let [live, homeStats, vods, clips, pastes, stats] = await Promise.all([liveRead, statsRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12)), archiveRead]);
+    let [live, homeStats, viewersNow, vods, clips, pastes] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12))]);
+    const liveKnown = Array.isArray(live);
     live = live || []; vods = vods || []; clips = clips || []; pastes = pastes || [];
-    const ownerName = async (row, id) => row.display_name || row.username || _nameOf(await settle(_channelOwner(id)));
+    if (homeStats && viewersNow != null) homeStats.viewersNow = viewersNow;
+    // The second round, all at once under one bound: the archive counts (they need the stats) and the names of the
+    // channels behind the VODs and clips. Reads here used to follow one another (5.76 s against a 4 s budget).
+    const named = (row) => row.display_name || row.username;
+    const ownerIds = [...new Set([...vods, ...clips].filter((row) => !named(row) && row.user_id != null && row.user_id !== '').map((row) => row.user_id))];
+    const [stats, owners] = await Promise.all([
+        homeStats ? settle(require('../media-proxy/lookups').withArchiveStats(homeStats)) : null,
+        Promise.all(ownerIds.map(async (id) => [id, _nameOf(await settle(_channelOwner(id)))])),
+    ]);
+    const ownerOf = new Map(owners);
+    const ownerName = (row, id) => named(row) || ownerOf.get(id) || null;
 
     const liveItems = live.map(s => ({ url: `/@${s.username}`, name: s.title || `${s.display_name || s.username} live`, by: s.display_name || s.username, meta: s.category || 'live' }));
-    const vodItems = (await Promise.all(vods.map(async v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: await ownerName(v, v.user_id), meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short }))));
-    const clipItems = (await Promise.all(clips.map(async c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: await ownerName(c, c.user_id), meta: _fmtDur(c.duration_seconds || c.duration) }))));
+    const vodItems = (vods.map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: ownerName(v, v.user_id), meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
+    const clipItems = (clips.map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: ownerName(c, c.user_id), meta: _fmtDur(c.duration_seconds || c.duration) })));
     const pasteItems = pastes.map(x => ({ url: pasteHref(x.slug), name: x.title || 'Paste', by: x.username || 'anon', meta: x.type === 'screenshot' ? 'image' : (x.language || 'text') }));
 
     const statLine = stats ? `<p>${SITE_NAME} hosts ${stats.streamers || 0} streamers, ${stats.vods || 0} VODs, ${stats.clips || 0} clips, ${stats.pastes || 0} pastes.</p>` : '';
@@ -708,7 +723,8 @@ async function _homeMeta() {
         `<a href="${abs('/docs/go-live-in-your-browser')}">How browser streaming works</a> · ` +
         `<a href="${abs('/docs/broadcasting')}">OBS, RTMP, WHIP and ffmpeg</a></p></section>` +
         statLine +
-        (liveItems.length ? _mediaSection('Live now', liveItems) : '<section><h2>Live now</h2><p>No one is streaming right now — be the first to go live.</p></section>') +
+        // Only a read that answered may say nobody is live; an unanswered one leaves the section out.
+        (liveItems.length ? _mediaSection('Live now', liveItems) : liveKnown ? '<section><h2>Live now</h2><p>No one is streaming right now — be the first to go live.</p></section>' : '') +
         _mediaSection('Recent VODs', vodItems) +
         _mediaSection('Recent clips', clipItems) +
         _mediaSection('Recent pastes', pasteItems);
@@ -751,7 +767,7 @@ async function _homeMeta() {
     // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
     let heroImage = null;
     try { const first = ((await heroRead) || [])[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
-    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
+    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: liveKnown ? live.length : null, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
