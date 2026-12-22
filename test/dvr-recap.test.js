@@ -99,7 +99,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 vm.runInContext(src, ctx);
-vm.runInContext('this.api = { _dvrRecapCollect, _dvrRecapSeconds, _dvrRecapPlay, _dvrRecapSkip, _dvrRecapHide, _dvrRecapLoadLast, _dvrRecapSaveLast, _dvrRecapStorageKey, _dvrRecapClockMs, _dvrRecapCheck, _dvrRecapRecordDeparture, _dvrRecapSessionKey, _dvrRecapPlayerKey, dvrRecapState, DVR_RECAP_LIMIT, DVR_RECAP_STEP_MS, DVR_RECAP_MIN_AWAY_MS };', ctx);
+vm.runInContext('this.api = { _dvrRecapCollect, _dvrRecapSeconds, _dvrRecapPlay, _dvrRecapSkip, _dvrRecapHide, _dvrRecapLoadLast, _dvrRecapSaveLast, _dvrRecapStorageKey, _dvrRecapClockMs, _dvrRecapWatchedMs, _dvrRecapCheck, _dvrRecapRecordDeparture, _dvrRecapSessionKey, _dvrRecapPlayerKey, dvrRecapState, DVR_RECAP_LIMIT, DVR_RECAP_STEP_MS, DVR_RECAP_MIN_AWAY_MS };', ctx);
 const api = ctx.api;
 const panel = box.children.find((c) => c.id === 'dvr-recap');
 assert.ok(panel, 'init creates the recap panel');
@@ -427,6 +427,82 @@ assert.deepStrictEqual(goCalls, [150], 'the cancelled queued seek does not run')
     assert.strictEqual(liveJumps, 1, 'the recap ends at live after the playable marker');
     unplayableStreamSecs.clear();
     recordingReady = true;
+}
+
+// The viewer's own position: leaving while rewound checkpoints the playhead (through the bar's model), not the live
+// edge, so the highlights between where they were watching and live are offered; a player still rewound on return
+// only owes what it played past while hidden.
+{
+    storage.clear();
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    Object.assign(dvrState, { active: true, markers: activeRows, streamStartTime: start, streamId: 's1', epoch: 1, serverNow: 0,
+        markerObjectId: 'rec1', markerRevision: 1, activeAt: start, vodId: 11, hlsUrl: 'https://media.local/hls/1.m3u8', isLive: true,
+        playingPart: null, markerFlight: null });
+    ctx.currentChannelUsername = 'Alex';
+    ctx.location.pathname = '/@Alex';
+    api.dvrRecapState.page = 'channel';
+    api._dvrRecapHide(false);
+    api.dvrRecapState.away = false;
+    const video = makeEl('video'); video.id = 'video-element'; video.currentTime = 100;
+    box.appendChild(video);
+    const plainModel = ctx._dvrModel;
+    const atCalls = [];
+    ctx._dvrModel = () => Object.assign(plainModel(), { at: (part, local) => { atCalls.push(part); return local + 10; } });
+
+    nowMs = start + 420 * 1000;
+    assert.strictEqual(Math.round(api._dvrRecapWatchedMs()), Math.round(nowMs), 'at live, the watched moment is the live edge');
+    dvrState.isLive = false;
+    assert.strictEqual(api._dvrRecapWatchedMs(), start + 110 * 1000, 'rewound, the watched moment is the playhead in stream time');
+    assert.strictEqual(atCalls[atCalls.length - 1], null, 'the recording part maps through the bar model');
+    video.currentTime = 9999;
+    assert.strictEqual(Math.round(api._dvrRecapWatchedMs()), Math.round(nowMs), 'never later than the verified live moment');
+    video.currentTime = NaN;
+    assert.strictEqual(Math.round(api._dvrRecapWatchedMs()), Math.round(nowMs), 'an unreadable playhead falls back to live');
+    video.currentTime = 100;
+
+    // Rewound, hide the tab, close it, come back later to a new player at live.
+    document.hidden = true;
+    fire('doc', 'visibilitychange');
+    assert.strictEqual(api._dvrRecapLoadLast(), start + 110 * 1000, 'the departure checkpoint is where the viewer was watching');
+    fire('win', 'pagehide');
+    assert.strictEqual(api._dvrRecapLoadLast(), start + 110 * 1000);
+    nowMs = start + 430 * 1000;
+    dvrState.isLive = true;
+    document.hidden = false;
+    fire('doc', 'visibilitychange');
+    assert.strictEqual(panel.hidden, false, 'a viewer who left while rewound is offered the catch-up');
+    assert.deepStrictEqual(Array.from(api.dvrRecapState.rows, (r) => r.streamSec), [280, 290, 320, 360, 400],
+        'the newest five highlights since their playhead, not only those after the live edge');
+    api._dvrRecapHide(false);
+
+    // Still rewound and paused on return: nothing was missed.
+    storage.clear();
+    dvrState.isLive = false;
+    video.currentTime = 100;
+    document.hidden = true;
+    fire('doc', 'visibilitychange');
+    nowMs += 300 * 1000;
+    document.hidden = false;
+    fire('doc', 'visibilitychange');
+    assert.strictEqual(panel.hidden, true, 'a paused rewound player missed nothing while hidden');
+
+    // Still rewound but kept playing while hidden: only the highlights it played past.
+    storage.clear();
+    api.dvrRecapState.away = false;
+    video.currentTime = 100;
+    document.hidden = true;
+    fire('doc', 'visibilitychange');
+    video.currentTime = 200;
+    document.hidden = false;
+    fire('doc', 'visibilitychange');
+    assert.strictEqual(panel.hidden, false, 'a rewound player that played on while hidden offers what it passed');
+    assert.deepStrictEqual(Array.from(api.dvrRecapState.rows, (r) => r.streamSec), [120, 150, 200],
+        'only the highlights between the departure playhead and the current playhead');
+    api._dvrRecapHide(false);
+
+    ctx._dvrModel = plainModel;
+    box.removeChild(video);
+    dvrState.isLive = true;
 }
 
 // Wiring: channel feature loads the module and its overlay CSS exists.

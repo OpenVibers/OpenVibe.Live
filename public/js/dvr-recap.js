@@ -3,7 +3,8 @@
  * "While you were away" return recap (plan-dvr §5, option): when a viewer comes back to a live channel after
  * actually leaving (tab hidden, page hidden/closed while visible) and the channel's verified DVR timeline has
  * highlights since their departure, offer a compact recap of up to five markers and play them as a short ≤30 s reel
- * before returning to live.
+ * before returning to live. Departure and return use the viewer's own position: a viewer who was rewound when they
+ * left is offered the highlights from their playhead on, not only those after the live edge.
  *
  * It reads only the verified marker rows dvr-markers.js already bound to the current recording part/revision
  * (`_dvrMarkerRows(_dvrModel())`), records departures against the verified server clock under the canonical channel
@@ -75,6 +76,28 @@ function _dvrRecapClockMs() {
     const live = Number(_dvrLiveEdge());
     if (!Number.isFinite(live) || live <= 0) return null;
     return start + live * 1000;
+}
+
+/**
+ * The moment the viewer is actually watching (epoch ms): the rewound playhead when they are behind live (through the
+ * bar's own model, so an earlier recording part maps to its stream second), else the live edge. Never later than the
+ * verified live moment; falls back to it when the playhead cannot be read. Null while the server clock is unknown.
+ */
+function _dvrRecapWatchedMs() {
+    const live = _dvrRecapClockMs();
+    if (live == null) return null;
+    if (dvrState.isLive !== false || typeof _dvrModel !== 'function') return live;
+    const video = typeof document !== 'undefined' && document && typeof document.getElementById === 'function'
+        ? document.getElementById('video-element') : null;
+    const local = video ? Number(video.currentTime) : NaN;
+    if (!Number.isFinite(local) || local < 0) return live;
+    let sec = NaN;
+    try {
+        const m = _dvrModel();
+        if (m && typeof m.at === 'function') sec = Number(m.at(dvrState.playingPart == null ? null : dvrState.playingPart, local));
+    } catch { return live; }
+    if (!Number.isFinite(sec) || sec < 0) return live;
+    return Math.min(live, Number(dvrState.streamStartTime) + sec * 1000);
 }
 
 function _dvrRecapLoadLast() {
@@ -239,7 +262,9 @@ function _dvrRecapRecordDeparture(kind = 'route') {
     dvrRecapState.departurePlayerKey = departingKey || null;
     dvrRecapState.arrivalPending = false;
     _dvrRecapHide(false);
-    return _dvrRecapSaveLast();
+    // Checkpoint where the viewer was watching, not the live edge: a rewound viewer has not seen the highlights
+    // between their playhead and live yet.
+    return _dvrRecapSaveLast(_dvrRecapWatchedMs());
 }
 
 /** A route departure waits for the departed mini-player to go away (a new player session) before rearming. */
@@ -365,7 +390,9 @@ function _dvrRecapCheck() {
     if (!dvrRecapState.arrivalPending) return false;
     if (dvrState.markerFlight) return false; // wait for the refreshed bound rows before deciding
     if (!_dvrRecapStorageKey()) return false;
-    const now = _dvrRecapClockMs();
+    // The viewer's current position: a player still rewound on return only owes the highlights it played past
+    // while hidden, not the ones still ahead of it.
+    const now = _dvrRecapWatchedMs();
     if (now == null) return false;
     const last = _dvrRecapLoadLast();
     if (!last) { dvrRecapState.arrivalPending = false; return false; }
