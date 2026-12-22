@@ -69,6 +69,7 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
             if (name === 'quiet') return { ok: true, json: async () => ({ profile: { username: 'quiet', display_name: 'Quiet', avatar_url: 'https://openvibe.network/avatar/quiet?s=160', private: true } }) };
             if (name === 'copies') return { ok: true, json: async () => ({ profile: { username: 'copies', display_name: 'Copies', private: false, items: { count: 400, more: true }, showcase: [{ instance_id: 'inv_10', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }], collection: [{ instance_id: 'inv_10', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }, { instance_id: 'inv_11', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }, { instance_id: 'inv_11', definition_id: 'itd_10', name: 'Cap', rarity: 'common', kind_name: 'Hat', art: { media_id: 'med_01ARZ3NDEKTSV4RRFFQ69G5FAV' }, url: 'https://inventory.openvibe.network/items/itd_10' }, { instance_id: 'inv_12', definition_id: 'itd_12', name: 'Scarf', rarity: 'rare', kind_name: 'Neck', art: { emoji: '🧣' }, url: 'https://inventory.openvibe.network/items/itd_12' }] } }) };
             if (name === 'legacy') return { ok: true, json: async () => ({ profile: { username: 'legacy', display_name: 'Legacy', private: false, items: { count: 2, more: false }, showcase: [{ definition_id: 'itd_20', name: 'Old Hat', rarity: 'common', kind_name: 'Hat', art: { emoji: '🎩' }, url: 'https://inventory.openvibe.network/items/itd_20' }], collection: [{ definition_id: 'itd_20', name: 'Old Hat', rarity: 'common', kind_name: 'Hat', art: { emoji: '🎩' }, url: 'https://inventory.openvibe.network/items/itd_20' }, { definition_id: 'itd_21', name: 'Old Scarf', rarity: 'common', kind_name: 'Neck', art: { emoji: '🧣' }, url: 'https://inventory.openvibe.network/items/itd_21' }] } }) };
+            if (name === 'composite') return { ok: true, json: async () => ({ profile: { username: 'composite', display_name: 'Composite', private: false, items: { count: 3, more: false }, showcase: [{ instance_id: 'inv_30', definition_id: 'itd_30', name: 'Family Heart', rarity: 'legendary', kind_name: 'Emote', art: { emoji: '👩🏽‍❤️‍💋‍👩🏾' }, url: 'https://inventory.openvibe.network/items/itd_30' }], collection: [{ instance_id: 'inv_31', definition_id: 'itd_31', name: 'Flag', rarity: 'rare', kind_name: 'Emote', art: { emoji: '🏳️‍🌈' }, url: 'https://inventory.openvibe.network/items/itd_31' }] } }) };
             return { ok: false, status: 404, json: async () => ({}) };
         };
         try {
@@ -92,6 +93,16 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
             const legacy = await pv(cleanLink({ kind: 'openvibe', handle: 'legacy' }));
             assert.deepStrictEqual(legacy.tiles.map((t) => t.name), ['Old Hat', 'Old Scarf']);
             assert.strictEqual(legacy.more, null);
+            // (review #1624 composite emoji) Whole grapheme clusters survive the tile cut, including ZWJ and
+            // skin-tone sequences that are longer than 8 code points.
+            const composite = await pv(cleanLink({ kind: 'openvibe', handle: 'composite' }));
+            await check('composite-emoji-survives-render', async () => {
+                assert.deepStrictEqual(composite.tiles.map((t) => t.emoji), ['👩🏽‍❤️‍💋‍👩🏾', '🏳️‍🌈']);
+                assert.ok([...composite.tiles[0].emoji].length > 8, 'the composite glyph is longer than 8 code points and kept whole');
+                const client = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'channel-socials.js'), 'utf8');
+                assert.match(client, /<span class="ch-social-tile-emoji"[^>]*>\$\{escH\(t\.emoji\)\}<\/span>/, 'the client renders the whole escaped emoji value');
+                assert.strictEqual(composite.tiles[0].emoji, '👩🏽‍❤️‍💋‍👩🏾');
+            });
             // (review #1624 (2)) OpenVibe previews revalidate every time: no server cache.
             const fetched = seen.length;
             await pv(cleanLink({ kind: 'openvibe', handle: 'Goosely' }));

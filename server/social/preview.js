@@ -180,12 +180,37 @@ const ADAPTERS = {
         const worn = showcase.filter(take);
         const extra = (Array.isArray(p.collection) ? p.collection : []).filter(take);
         const art = (s) => (s.art && /^med_[A-Za-z0-9]+$/.test(String(s.art.media_id || '')) ? `https://openvibe.media/o/${s.art.media_id}` : null);
+        // Emoji art is cut on grapheme boundaries, never inside a ZWJ/skin-tone/flag sequence: a whole
+        // admitted glyph such as 👩🏽‍❤️‍💋‍👩🏾 survives even though it is more than 8 code points. Keep up
+        // to 8 graphemes and 64 code points, always keeping each grapheme whole.
+        const emojiArt = (s) => {
+            const raw = s && s.art && s.art.emoji;
+            if (raw == null) return null;
+            const text = String(raw);
+            if (!text) return null;
+            let graphemes = null;
+            try {
+                if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+                    graphemes = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), (part) => part.segment);
+                }
+            } catch { graphemes = null; }
+            if (!graphemes) graphemes = [...text];
+            const out = [];
+            let points = 0;
+            for (const g of graphemes) {
+                const n = [...g].length;
+                if (out.length >= 8 || points + n > 64) break;
+                out.push(g);
+                points += n;
+            }
+            return out.length ? out.join('') : null;
+        };
         const tileOf = (s) => ({
             name: clip(String(s.name || 'Item'), 60),
             rarity: RARITY[s.rarity] ? s.rarity : 'common',
             kind: clip(String(s.kind_name || ''), 40),
             image: art(s),
-            emoji: s.art && s.art.emoji ? [...String(s.art.emoji)].slice(0, 8).join('') : null,
+            emoji: emojiArt(s),
             url: httpsOnly(s.url),
         });
         const tiles = [...worn.map(tileOf), ...extra.map(tileOf)].slice(0, 24);
