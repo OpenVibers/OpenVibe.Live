@@ -83,7 +83,7 @@ function _discardMomentFrame(frame) {
  * The memory row is inserted without the frame's URL; this transaction points the row at the
  * frame and renames the JPEG into place under the same locks, so a stored frame URL always
  * names bytes that exist. An unknown outcome is reconciled from the row itself: the JPEG is
- * kept exactly when the row names it.
+ * removed only when settled evidence shows the row names something else.
  */
 async function _publishMomentFrame(frame, stream, expected, memoryId) {
     if (!frame || !expected || memoryId == null) { _discardMomentFrame(frame); return false; }
@@ -108,10 +108,12 @@ async function _publishMomentFrame(frame, stream, expected, memoryId) {
         console.warn('[AI-See] moment frame handoff:', e.message);
     }
     if (renamed && !committed) {
-        // The transaction's outcome is unknown (rolled back, or committed with its reply lost).
-        let row = null, readable = true;
-        try { row = await db.get('SELECT thumbnail_url FROM stream_memories WHERE id = ?', [memoryId]); } catch { readable = false; }
-        if (!readable || (row && row.thumbnail_url === frame.url)) committed = true; // unreadable: keep bytes a committed row may name
+        // A plain read can see the previous URL while the earlier write is still settling.
+        // Wait on that row within the database's query deadline; errors and missing rows are not proof.
+        let row;
+        try { row = await db.get('SELECT thumbnail_url FROM stream_memories WHERE id = ? FOR SHARE', [memoryId]); } catch { /* keep if unknown */ }
+        const url = row?.thumbnail_url;
+        if (url === frame.url || (url !== null && typeof url !== 'string')) committed = true;
         else { try { fs.rmSync(publicPath, { force: true }); } catch { /* best effort */ } }
     }
     _discardMomentFrame(frame);

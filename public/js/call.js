@@ -1397,8 +1397,29 @@ function _attachPeerPc(peerId, peer) {
     if (peer.pc) return peer.pc;
     let pc;
     if (!_iceServers.length) { console.warn('[Call] No relay: this connection is not made (calls never connect people directly)'); return null; }
-    try { pc = new RTCPeerConnection({ iceServers: _iceServers, iceTransportPolicy: 'relay' }); }
-    catch (err) { console.warn('[Call] ICE config rejected: no connection without the relay', err.message); return null; }
+    try {
+        pc = new RTCPeerConnection({ iceServers: _iceServers, iceTransportPolicy: 'relay' });
+    } catch (err) {
+        // A browser refuses one unusable ICE entry by refusing the whole list, which would cost the call
+        // the plain TURN relay that still works: keep the entries this browser accepts, and never a
+        // connection without the relay.
+        const usable = [];
+        for (const server of _iceServers) {
+            const urls = [].concat(server.urls || []).filter((url) => {
+                try { new RTCPeerConnection({ iceServers: [{ urls: url, username: server.username, credential: server.credential }], iceTransportPolicy: 'relay' }).close(); return true; }
+                catch { return false; }
+            });
+            if (urls.length) usable.push({ ...server, urls: urls.length === 1 ? urls[0] : urls });
+        }
+        if (!usable.length) { console.warn('[Call] ICE config rejected: no connection without the relay', err.message); return null; }
+        try {
+            console.warn('[Call] The browser refused one ICE entry; the relay list keeps the ones it accepts');
+            pc = new RTCPeerConnection({ iceServers: usable, iceTransportPolicy: 'relay' });
+        } catch (err2) {
+            console.warn('[Call] ICE config rejected: no connection without the relay', err2.message);
+            return null;
+        }
+    }
     peer.pc = pc;
 
     // Add local tracks to the connection

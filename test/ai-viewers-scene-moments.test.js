@@ -987,6 +987,112 @@ test('a superseded consent denial or error cannot erase a newer baseline, before
     }
 });
 
+
+// Load the real handoff with only dummy references. No filesystem mutations or service calls are possible.
+function handoffFixture({ outcome = 'confirmed', pending = false, row, refusal = false } = {}) {
+    const { readFileSync } = require('node:fs');
+    const path = require('node:path');
+    const vm = require('node:vm');
+    const held = new Set(['private/ref-A']);
+    const read = deferred(), settleWrite = deferred();
+    const part = { id: 1, user_id: 2, broadcast_id: 3, ai_derivation_enabled: 1, ai_derivation_generation: 4 };
+    const reference = { staging: 'private', tempPath: 'private/ref-A', dir: 'published', file: 'ref-A', url: '/reference/A' };
+    let moves = 0, checks = 0;
+    const fakeFs = {
+        renameSync(from, to) {
+            assert.ok(held.delete(from), 'only the existing dummy reference can move');
+            held.add(to);
+            moves++;
+        },
+        rmSync(name) {
+            if (name === reference.staging) held.delete(reference.tempPath);
+            else held.delete(name);
+        },
+    };
+    const db = {
+        async tx(fn) {
+            await fn();
+            if (outcome !== 'confirmed') throw Error('dummy write acknowledgment unavailable');
+        },
+        async lockCurrentSceneStream() { return part; },
+        async setStreamMemoryThumbnail() { return { changes: refusal ? 0 : 1 }; },
+        async get(sql) {
+            checks++;
+            read.resolve();
+            if (pending) {
+                if (!/FOR SHARE\b/.test(sql)) return { thumbnail_url: null }; // old committed snapshot
+                await settleWrite.promise; // the row lock waits for the original write to settle
+            }
+            if (outcome === 'timeout') throw Error('dummy read deadline');
+            return row;
+        },
+    };
+    const fakeRequire = name => {
+        if (name === 'fs') return fakeFs;
+        if (name === 'path') return path.posix;
+        if (name === '../db/database') return db;
+        if (name === '../paths') return { dir: () => 'unused' };
+        if (name === '../utils/limit') return () => undefined;
+        if (['./ai-analysis', '../labels', '../streaming/auto-title-sources', './viewers/scene-moments', './stream-vision'].includes(name)) {
+            return Object.freeze({});
+        }
+        throw Error('Only dummy dependencies are allowed in this fixture');
+    };
+    const filename = require.resolve('../server/ai/stream-memory-job');
+    const publish = vm.runInNewContext(readFileSync(filename, 'utf8') + '\n_publishMomentFrame',
+        { require: fakeRequire, console: { warn() {} }, module: { exports: {} } }, { filename });
+    return {
+        read: read.promise, settle: settleWrite.resolve, moves: () => moves, checks: () => checks,
+        remains: () => held.has('published/ref-A'), staged: () => held.has(reference.tempPath),
+        run: () => publish(reference, part, part, 5),
+    };
+}
+
+test('thumbnail readback does not destroy an unsettled reference', async () => {
+    for (const [description, row, keeps] of [
+        ['commit after old-null snapshot', { thumbnail_url: '/reference/A' }, true],
+        ['rollback after old-null snapshot', { thumbnail_url: null }, false],
+    ]) {
+        const f = handoffFixture({ outcome: 'lost', pending: true, row });
+        const result = f.run();
+        await f.read;
+        await settle();
+        const keptWhilePending = f.remains();
+        f.settle();
+        assert.strictEqual(await result, keeps, description);
+        assert.strictEqual(keptWhilePending, true, description);
+        assert.strictEqual(f.remains(), keeps, description);
+        assert.strictEqual(f.moves(), 1, 'readback never moves another reference');
+        assert.strictEqual(f.staged(), false, 'private staging is always removed');
+    }
+});
+
+test('thumbnail readback retains unknown, removes only a definite different reference', async () => {
+    for (const [outcome, row, keeps] of [
+        ['lost', undefined, true],
+        ['lost', null, true],
+        ['lost', {}, true],
+        ['lost', { thumbnail_url: 42 }, true],
+        ['timeout', null, true],
+        ['lost', { thumbnail_url: '/reference/A' }, true],
+        ['lost', { thumbnail_url: '/older/reference' }, false],
+        ['lost', { thumbnail_url: null }, false],
+    ]) {
+        const f = handoffFixture({ outcome, row });
+        await f.run();
+        assert.strictEqual(f.remains(), keeps, String(outcome) + ' ' + JSON.stringify(row));
+        assert.strictEqual(f.moves(), 1);
+        assert.strictEqual(f.staged(), false);
+    }
+    for (const refusal of [false, true]) {
+        const f = handoffFixture({ refusal });
+        assert.strictEqual(await f.run(), !refusal);
+        assert.strictEqual(f.moves(), refusal ? 0 : 1);
+        assert.strictEqual(f.checks(), 0, 'settled normal reply needs no readback');
+        assert.strictEqual(f.staged(), false);
+    }
+});
+
 (async () => {
     for (const { name, fn } of tests) {
         try {
