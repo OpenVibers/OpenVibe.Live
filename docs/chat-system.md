@@ -224,8 +224,19 @@ overflow lines simply stay untranslated).
 
 Related surfaces: `GET /api/streams/channel/:username/bio-en` (bio in English),
 `GET /api/chat-ai/live-captions/:username` (English rendering of live speech — needs the AI
-timeline on and a multilingual whisper model, see `WHISPER_MODEL_MULTI`), and the home-page
+timeline on and a multilingual whisper model, see `WHISPER_MODEL_MULTI`; poll with `?after=<last id>`), and the home-page
 "Star of OpenVibe" spotlight (`GET /api/home/star`, `star_streamer` setting / `STAR_STREAMER` env).
+
+**Live captions in the viewer's language.** `GET /api/chat-ai/live-captions/:username?to=<lang>` adds
+`text_to` to each line in any language from the response's `languages` list (an unknown code, `auto` or a
+repeated `to` is a 400). A line already in that language reuses its words, `to=en` reuses the stored English,
+and the rest go through the same cached batch as chat auto-translate (`translateMany`, context `speech`), so a
+line is translated once for every viewer. A poll waits for the model up to `LIVE_CAPTION_DEADLINE_MS` (default
+4 s, under the panel's 6 s poll), then answers with `text_to: null` (never invented text; show the original). The
+model call goes on and fills the cache, and the next poll's `revised: [{ id, text_to }]` carries those late lines
+(the last 10 at or before `after`, read from the cache only): replace the line with that id. A batch whose answer
+has the wrong number of lines stays untranslated here instead of one model call per line, and a batch that
+produced nothing pauses model calls for that language for 5 s. Without `to`, the response is as before.
 
 
 ## Friendly global chat (2026-09-17)
