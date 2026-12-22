@@ -1,8 +1,9 @@
 'use strict';
 /**
- * TV mode (plan 178): on a TV the remote's arrows move focus to the nearest control that way, Back goes back, text
- * fields keep their arrows, and the text is larger. It is opt-in (?tv=1, remembered; ?tv=0 ends it): public/js/app.js
- * loads the "tv" feature only then, so phones and desktops get none of it.
+ * TV mode (plan 178): on a TV the remote's arrows move focus to the nearest control that way, Back goes back, fields
+ * keep the arrows they use and let go of the rest (Back lets go of a field), and the text is larger. It is opt-in
+ * (?tv=1, remembered; ?tv=0 ends it, on load or on an in-app move): public/js/app.js loads the "tv" feature only then,
+ * so phones and desktops get none of it.
  *
  *   node test/tv-mode.test.js
  */
@@ -45,15 +46,34 @@ check('straight ahead beats nearer but off to the side', () => {
     assert.strictEqual(tv.pick(from, cands, 'down'), 'straight-below');
 });
 
-check('text fields, lists, sliders and players keep their arrows; buttons and links do not', () => {
-    const el = (tagName, extra = {}) => Object.assign({ tagName, getAttribute: (k) => (extra.attrs || {})[k] || null }, extra);
-    for (const e of [el('TEXTAREA'), el('SELECT'), el('VIDEO'), el('INPUT'), el('INPUT', { type: 'search' }), el('INPUT', { type: 'range' }),
-        el('INPUT', { type: 'radio' }), el('DIV', { isContentEditable: true }), el('DIV', { attrs: { role: 'slider' } }), el('DIV', { attrs: { role: 'combobox' } })]) {
-        assert.strictEqual(tv.ownsArrows(e), true, `${e.tagName} ${e.type || ''} ${(e.attrs || {}).role || ''}`);
+const el = (tagName, extra = {}) => Object.assign({ tagName, getAttribute: (k) => (extra.attrs || {})[k] ?? null }, extra);
+const DIRS4 = ['left', 'right', 'up', 'down'];
+const kept = (e) => DIRS4.filter((d) => tv.keepsArrow(e, d));
+
+check('a field keeps only the arrows it uses; none keeps all four, so the remote can always leave it', () => {
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'range' })), ['left', 'right'], 'a slider keeps its own axis');
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'range', attrs: { orient: 'vertical' } })), ['up', 'down']);
+    assert.deepStrictEqual(kept(el('DIV', { attrs: { role: 'slider' } })), ['left', 'right']);
+    assert.deepStrictEqual(kept(el('DIV', { attrs: { role: 'slider', 'aria-orientation': 'vertical' } })), ['up', 'down']);
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'text', value: 'hello', selectionStart: 2, selectionEnd: 2 })), ['left', 'right'], 'caret in the middle');
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'text', value: 'hello', selectionStart: 0, selectionEnd: 0 })), ['right'], 'caret at the start');
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'search', value: 'hello', selectionStart: 5, selectionEnd: 5 })), ['left'], 'caret at the end');
+    assert.deepStrictEqual(kept(el('INPUT', { value: '', selectionStart: 0, selectionEnd: 0 })), [], 'an empty field');
+    assert.deepStrictEqual(kept(el('TEXTAREA', { value: 'one\ntwo', selectionStart: 1, selectionEnd: 1 })), ['left', 'right', 'down'], 'first line');
+    assert.deepStrictEqual(kept(el('TEXTAREA', { value: 'one\ntwo', selectionStart: 7, selectionEnd: 7 })), ['left', 'up'], 'end of the last line');
+    assert.deepStrictEqual(kept(el('TEXTAREA', { value: '', selectionStart: 0, selectionEnd: 0 })), [], 'an empty chat box');
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'number', value: '', selectionStart: null })), ['up', 'down']);
+    assert.deepStrictEqual(kept(el('SELECT')), [], 'a closed select: Enter opens its list');
+    assert.deepStrictEqual(kept(el('SELECT', { multiple: true })), ['up', 'down']);
+    assert.deepStrictEqual(kept(el('VIDEO', { controls: true })), ['left', 'right']);
+    for (const e of [el('A'), el('BUTTON'), el('SUMMARY'), el('VIDEO'), el('INPUT', { type: 'checkbox' }), el('INPUT', { type: 'radio' }),
+        el('INPUT', { type: 'submit' }), el('DIV', { attrs: { role: 'button' } }), el('DIV', { attrs: { role: 'combobox', 'aria-expanded': 'false' } })]) {
+        assert.deepStrictEqual(kept(e), [], `${e.tagName} ${e.type || ''}`);
     }
-    for (const e of [el('A'), el('BUTTON'), el('SUMMARY'), el('INPUT', { type: 'checkbox' }), el('INPUT', { type: 'submit' }), el('DIV', { attrs: { role: 'button' } })]) {
-        assert.strictEqual(tv.ownsArrows(e), false, `${e.tagName} ${e.type || ''}`);
+    for (const e of [el('INPUT', { type: 'date' }), el('INPUT', { type: 'range' }), el('TEXTAREA', { value: '' }), el('DIV', { isContentEditable: true, textContent: '' })]) {
+        assert.ok(tv.isEditor(e), `Back lets go of ${e.tagName} ${e.type || ''}`);
     }
+    assert.ok(!tv.isEditor(el('BUTTON')) && !tv.isEditor(el('SELECT')) && !tv.isEditor(el('INPUT', { type: 'checkbox' })));
 });
 
 check('a TV remote\'s Back button is known by name and by the webOS and Tizen codes; Escape and BrowserBack are not taken', () => {
@@ -65,18 +85,23 @@ check('a TV remote\'s Back button is known by name and by the webOS and Tizen co
 });
 
 // A small page for the key handler: elements with rects, focus, and a document that hands out the focusable ones.
-function page(rects, activeId) {
+// `props` gives an element its tag, type, value, caret or attributes; the page is in TV mode unless `tvOn` is false.
+function page(rects, activeId, props = {}, tvOn = true) {
     const els = {};
+    const classes = new Set(tvOn ? ['ov-tv'] : []);
     const doc = {
         body: { id: 'body' },
+        documentElement: { classList: { contains: (c) => classes.has(c), add: (c) => classes.add(c), remove: (c) => classes.delete(c) } },
         defaultView: { getComputedStyle: () => ({ visibility: 'visible' }), history: { length: 3, back() { doc.wentBack = true; } } },
         querySelectorAll: (sel) => (/dialog/.test(sel) ? [] : Object.values(els)),
     };
     for (const [id, r] of Object.entries(rects)) {
-        els[id] = {
-            id, tagName: 'BUTTON', getAttribute: () => null, contains: (x) => x === els[id], closest: () => null,
-            getBoundingClientRect: () => r, focus() { doc.activeElement = els[id]; },
-        };
+        const p = props[id] || {};
+        els[id] = Object.assign({
+            id, tagName: 'BUTTON', getAttribute: (k) => (p.attrs || {})[k] ?? null, contains: (x) => x === els[id], closest: () => null,
+            matches: (sel) => sel === ':disabled' && !!p.disabled,
+            getBoundingClientRect: () => r, focus() { doc.activeElement = els[id]; }, click() { doc.clicked = id; },
+        }, p);
     }
     doc.activeElement = activeId ? els[activeId] : doc.body;
     return doc;
@@ -105,10 +130,87 @@ check('a key a widget already handled, a modifier, or an edge leaves everything 
     assert.ok(doc.wentBack && back.prevented);
 });
 
+check('the remote leaves a slider by its other axis and an editor at the caret\'s edge, and the slider keeps its own', () => {
+    const doc = page(grid, 'r0c1', { r0c1: { tagName: 'INPUT', type: 'range' } });
+    let e = key('ArrowRight'); tv.onKey(e, doc);
+    assert.strictEqual(doc.activeElement.id, 'r0c1', 'right moves the slider'); assert.ok(!e.prevented);
+    tv.onKey(key('ArrowDown'), doc);
+    assert.strictEqual(doc.activeElement.id, 'r1c1', 'down leaves it');
+    const chat = page(grid, 'r0c1', { r0c1: { tagName: 'TEXTAREA', value: 'hi', selectionStart: 1, selectionEnd: 1 } });
+    e = key('ArrowLeft'); tv.onKey(e, chat);
+    assert.strictEqual(chat.activeElement.id, 'r0c1', 'the caret moves'); assert.ok(!e.prevented);
+    chat.activeElement.selectionStart = chat.activeElement.selectionEnd = 0;
+    tv.onKey(key('ArrowLeft'), chat);
+    assert.strictEqual(chat.activeElement.id, 'r0c0', 'at the start, left leaves');
+});
+
+check('Back in a field lets go of it (no page change); then the arrows move focus; Back again goes back', () => {
+    const doc = page(grid, 'r0c1', { r0c1: { tagName: 'INPUT', type: 'date' } });
+    tv.onKey(key('ArrowDown'), doc);
+    assert.strictEqual(doc.activeElement.id, 'r0c1', 'a date field steps with every arrow');
+    const back = key('GoBack'); tv.onKey(back, doc);
+    assert.ok(back.prevented && !doc.wentBack, 'Back let go of the field and did not leave the page');
+    tv.onKey(key('ArrowDown'), doc);
+    assert.strictEqual(doc.activeElement.id, 'r1c1');
+    tv.onKey(key('GoBack'), doc);
+    assert.ok(doc.wentBack, 'Back on a button goes back');
+    const again = page(grid, 'r0c1', { r0c1: { tagName: 'INPUT', type: 'date' } });
+    tv.onKey(key('GoBack'), again);
+    const enter = key('Enter'); tv.onKey(enter, again);
+    assert.ok(enter.prevented, 'Enter goes back into the field without sending anything');
+    tv.onKey(key('ArrowDown'), again);
+    assert.strictEqual(again.activeElement.id, 'r0c1', 'editing again: the field has its arrows back');
+});
+
+check('disabled controls, ones taken out of the Tab order and aria-disabled ones are skipped', () => {
+    for (const p of [{ disabled: true }, { attrs: { tabindex: '-1' } }, { attrs: { 'aria-disabled': 'true' } }]) {
+        const doc = page({ a: box(0, 0), b: box(120, 0), c: box(240, 0) }, 'a', { b: p });
+        tv.onKey(key('ArrowRight'), doc);
+        assert.strictEqual(doc.activeElement.id, 'c', JSON.stringify(p));
+    }
+});
+
+check('Enter ticks a checkbox or picks a radio (a remote has no Space bar)', () => {
+    const doc = page(grid, 'r0c0', { r0c0: { tagName: 'INPUT', type: 'radio' } });
+    const e = key('Enter'); tv.onKey(e, doc);
+    assert.ok(e.prevented && doc.clicked === 'r0c0');
+    const btn = page(grid, 'r0c0');
+    const e2 = key('Enter'); tv.onKey(e2, btn);
+    assert.ok(!e2.prevented && !btn.clicked, 'a button presses itself');
+});
+
+check('out of TV mode (?tv=0) the installed handler does nothing', () => {
+    const doc = page(grid, 'r0c0', {}, false);
+    const e = key('ArrowRight'); tv.onKey(e, doc);
+    tv.onKey(key('GoBack'), doc);
+    assert.strictEqual(doc.activeElement.id, 'r0c0'); assert.ok(!e.prevented && !doc.wentBack);
+});
+
 check('off by default: app.js loads the tv feature only after ?tv=1, and ?tv=0 ends it', () => {
     const app = fs.readFileSync(path.join(PUB, 'js', 'app.js'), 'utf8');
-    assert.match(app, /if \(tv === '1'\) localStorage\.setItem\('ov_tv', '1'\); else if \(tv === '0'\) localStorage\.removeItem\('ov_tv'\);/);
-    assert.match(app, /if \(localStorage\.getItem\('ov_tv'\) === '1' && window\.ov && ov\.load\) \{ document\.documentElement\.classList\.add\('ov-tv'\); ov\.load\('tv'\)/);
+    const src = app.match(/\nfunction ovTvSync\(\) \{[\s\S]*?\n\}\n/);
+    assert.ok(src, 'app.js has ovTvSync()');
+    const route = app.match(/\nfunction routeFromURL\(\) \{[\s\S]*?\n\}\n/)[0];
+    assert.match(route, /\n {4}ovTvSync\(\);/, 'every in-app move and Back (routeFromURL) re-reads ?tv');
+    const store = new Map(), classes = new Set(), loads = [];
+    const env = {
+        location: { search: '' }, URLSearchParams,
+        localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+        document: { documentElement: { classList: { toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) } } },
+        window: { ov: { load: (n) => { loads.push(n); return Promise.resolve(); } } },
+    };
+    env.ov = env.window.ov;
+    const sync = require('vm').runInNewContext(`${src[0]}; ovTvSync`, env);
+    sync();
+    assert.ok(!classes.has('ov-tv') && loads.length === 0, 'off by default: nothing loads');
+    env.location.search = '?tv=1'; sync();
+    assert.ok(classes.has('ov-tv') && store.get('ov_tv') === '1' && loads.join() === 'tv');
+    env.location.search = '?q=x'; sync();
+    assert.ok(classes.has('ov-tv'), 'remembered on the next page');
+    env.location.search = '?tv=0'; sync();
+    assert.ok(!classes.has('ov-tv') && !store.has('ov_tv'), 'an in-app ?tv=0 ends it without a reload');
+    env.location.search = ''; sync();
+    assert.ok(!classes.has('ov-tv'));
     const reg = JSON.parse(fs.readFileSync(path.join(PUB, 'features.json'), 'utf8'));
     assert.deepStrictEqual(reg.features.tv, { css: ['/css/tv.css'], js: ['/js/tv-nav.js'] });
     for (const r of reg.routes) assert.ok(!r.features.includes('tv'), `route ${r.path} must not load TV mode for everyone`);
@@ -124,6 +226,23 @@ check('the TV look: every rule scoped to :root.ov-tv, theme tokens only, text sc
     assert.ok(!/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i.test(css), 'colours come from theme tokens');
     assert.match(css, /font-size: calc\(\d+% \* var\(--ov-text-scale, 1\)\)/);
     assert.match(css, /:focus-visible \{[^}]*var\(--accent/);
+});
+
+check('the channel page\'s text is sized in rem, so TV mode (and Display text size) scales it; only icons keep px', () => {
+    const css = fs.readFileSync(path.join(PUB, 'css', 'features', 'channel.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    // Glyphs drawn to a fixed box: an icon (i, svg), an icon-only button or badge, and the invisible select over a picker.
+    const ICON = /(?:\b(?:i|svg)\b[^,{]*$|\.fa-|\.vc-btn|\.staff-badge|\.ch-bot-icon|\.ch-last-hero-play|\.ch-ib-pick select)/;
+    const fixed = [];
+    for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        if (!/font-size:\s*[\d.]+px/.test(m[2])) continue;
+        const sel = m[1].trim();
+        if (!sel.split(/,(?![^()]*\))/).every((part) => ICON.test(part.trim()))) fixed.push(sel);
+    }
+    assert.deepStrictEqual(fixed, [], 'text with a fixed px size does not grow in TV mode');
+    for (const sel of ['#page-channel .ch-more-item', '#page-channel .ch-more-heading', '#page-channel.ch-is-live .ch-info-bar-top h2']) {
+        const rule = css.slice(css.indexOf(`${sel} {`)).split('}')[0];
+        assert.match(rule, /font-size: [\d.]+rem/, sel);
+    }
 });
 
 console.log(`tv-mode: ${passed} passed`);

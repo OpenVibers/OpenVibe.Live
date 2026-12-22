@@ -1364,6 +1364,7 @@ function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
     try { document.getElementById('seo-prerender')?.remove(); } catch { /* */ }
+    ovTvSync(); // ?tv=1 / ?tv=0 on an in-app move or Back turns TV mode on or off (plan 178)
     setPageTitle(null); // reset to default; per-route loaders set it once content loads
     const path = window.location.pathname;
     const segments = path.split('/').filter(Boolean);
@@ -2859,13 +2860,21 @@ window.addEventListener('popstate', () => {
 // A device that confirmed 18+ before (Shared's ov-gate keeps it in ov_gates_v1) sees 18+ pictures clear from the first
 // paint; every other device sees them blurred until ov-gate asks (style.css, 12-12).
 try { const g = JSON.parse(localStorage.getItem('ov_gates_v1') || 'null'); if (g && g.adult) document.documentElement.classList.add('ov-adult-ok'); } catch { /* storage off: blurred until asked */ }
-// TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off. Only then does the "tv" feature
-// load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and desktops are unchanged.
-try {
+// TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off, on the first load and on every
+// in-app move too (routeFromURL calls this), so a ?tv=0 link or Back to one ends it without a reload. Only when it is
+// on does the "tv" feature load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and
+// desktops are unchanged; turning it off removes .ov-tv, which every TV rule and the arrow handler require.
+function ovTvSync() {
     const tv = new URLSearchParams(location.search).get('tv');
-    if (tv === '1') localStorage.setItem('ov_tv', '1'); else if (tv === '0') localStorage.removeItem('ov_tv');
-    if (localStorage.getItem('ov_tv') === '1' && window.ov && ov.load) { document.documentElement.classList.add('ov-tv'); ov.load('tv').catch(() => { /* in ov.diagnostics() */ }); }
-} catch { /* storage off: no TV mode */ }
+    let on = tv === '1';
+    try {
+        if (tv === '1') localStorage.setItem('ov_tv', '1'); else if (tv === '0') localStorage.removeItem('ov_tv');
+        else on = localStorage.getItem('ov_tv') === '1';
+    } catch { /* storage off: only this page's ?tv=1 turns it on */ }
+    document.documentElement.classList.toggle('ov-tv', on);
+    if (on && window.ov && ov.load) ov.load('tv').catch(() => { /* in ov.diagnostics() */ });
+}
+ovTvSync();
 const OV_LABEL_NAMES = { nudity: 'Nudity', language: 'Strong language', graphic: 'Graphic', '18+': '18+', flashing: 'Flashing lights', spoilers: 'Spoilers' };
 function ovLabelsOf(item) {
     let raw = item && item.content_labels;
