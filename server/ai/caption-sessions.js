@@ -181,7 +181,9 @@ function createCaptionSessions(opts) {
 }
 
 /** A cue from the studio (browser engines) made safe to relay: bounded text and stamps,
- *  a plain engine tag. Returns null for nothing worth showing. */
+ *  a plain engine tag, and its language when the tag is a plain BCP 47 shape (lower-cased;
+ *  anything else is left off, so viewers read it as unknown). Returns null for nothing
+ *  worth showing. */
 function sanitizeCue(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const text = String(raw.text || '').replace(/\s+/g, ' ').trim().slice(0, 500);
@@ -192,7 +194,8 @@ function sanitizeCue(raw) {
     if (!Number.isFinite(t1) || t1 <= t0) t1 = t0 + 4000;
     if (t1 - t0 > 30000) t1 = t0 + 30000;
     const engine = typeof raw.engine === 'string' && /^[a-z0-9_-]{1,32}$/i.test(raw.engine) ? raw.engine : 'browser';
-    return { text, final: true, engine, t0_ms: Math.round(t0), t1_ms: Math.round(t1) };
+    const lang = typeof raw.lang === 'string' && /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(raw.lang) ? raw.lang.toLowerCase() : null;
+    return { text, final: true, engine, t0_ms: Math.round(t0), t1_ms: Math.round(t1), ...(lang ? { lang } : {}) };
 }
 
 /** Fixed-window limiter for relayed cues (a stuck engine must not flood viewers). */

@@ -105,6 +105,12 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
     assert.deepEqual(sanitizeCue({ text: 'hi', t0_ms: -1, t1_ms: -1, engine: 'evil<script>' }),
         { text: 'hi', final: true, engine: 'browser', t0_ms: 0, t1_ms: 4000 }, 'bad stamps default, bad engine tag replaced');
     assert.strictEqual(sanitizeCue({ text: 'hi', t0_ms: 0, t1_ms: 999999 }).t1_ms, 30000, 'span capped at 30 s');
+    // Plan 67 (AI-MEDIA-01): a browser cue keeps its language, checked, so viewers know what they read.
+    assert.strictEqual(sanitizeCue({ text: 'hola', engine: 'webspeech', lang: 'ES-MX' }).lang, 'es-mx', 'a language tag is kept, lower-cased');
+    assert.strictEqual(sanitizeCue({ text: 'bonjour', lang: 'fr' }).lang, 'fr', 'a bare language is kept');
+    for (const junk of ['english', 'en_US', 'e', 'en-"><b', 'zh-hant-tw-x', 7, null]) {
+        assert.ok(!('lang' in sanitizeCue({ text: 'hi', lang: junk })), `a junk language is left off (${junk})`);
+    }
 
     // Rate limiter: fixed window, forget on disconnect.
     const allow = makeCueRateLimiter({ max: 3, windowMs: 1000 });

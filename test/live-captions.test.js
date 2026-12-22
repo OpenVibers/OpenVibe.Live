@@ -87,6 +87,7 @@ function makeCtx(extra) {
     const r1 = [{ transcript: 'hello there everyone' }]; r1.isFinal = true;
     rec.onresult({ resultIndex: 0, results: [r0, r1] });
     assert.deepEqual(cues.map((c) => [c.text, c.final, c.engine]), [['hello there', false, 'webspeech'], ['hello there everyone', true, 'webspeech']], 'interim and final cues');
+    assert.deepEqual(cues.map((c) => c.lang), ['en-gb', 'en-gb'], 'browser-voice cues say the language they listened in (plan 67)');
     assert.strictEqual(ws2.stats().cues, 2, 'the session counts cues');
     ws2.stop();
     assert.strictEqual(rec.stopped, true, 'stop reaches the recogniser');
@@ -155,8 +156,21 @@ function makeCtx(extra) {
     assert.strictEqual(devCues.length, 5, `five 100 ms segments recognised (${devCues.length})`);
     assert.deepEqual(modelCalls.map((c) => c[1]), [0, 100, 200, 300, 400], 'segments reach the model in order with their stamps');
     assert.ok(devCues.every((c) => c.engine === 'ondevice' && c.final && typeof c.engineMs === 'number'), 'cues carry the engine and measured latency');
+    assert.ok(devCues.every((c) => c.lang === 'en'), 'on-device cues say their language (English when none was given)');
     assert.strictEqual(typeof dev.stats().lastLatencyMs, 'number', 'stats expose the last recognition latency');
     dev.stop();
+
+    // captionLang (plan 67): the language a browser engine listened in, checked before it rides a cue.
+    assert.strictEqual(api.captionLang('pt-BR'), 'pt-br', 'a region tag is kept, lower-cased');
+    assert.strictEqual(api.captionLang(' fr '), 'fr', 'a bare language is kept');
+    assert.strictEqual(api.captionLang('zh-Hant-TW'), 'zh', 'a longer tag keeps its language');
+    for (const junk of ['', 'x', 'english', 'en_US', 'en-"><b', null, 42]) assert.strictEqual(api.captionLang(junk), null, `junk is no language (${junk})`);
+    const junkCues = [];
+    const ws3 = api.createSession({ engineId: 'webspeech', caps: srCaps, SpeechRecognition: FakeRec, optIn: true, lang: 'not a tag', onCue: (c) => junkCues.push(c) });
+    await ws3.start();
+    recs[recs.length - 1].onresult({ resultIndex: 0, results: [r1] });
+    assert.ok(junkCues.length === 1 && !('lang' in junkCues[0]), 'a junk browser language leaves lang off (unknown), never a guess');
+    ws3.stop();
 
     // A session whose engineId is forced but unavailable refuses with the engine's reason.
     const forced = api.createSession({ engineId: 'ondevice', caps: bareCaps, onCue: () => {} });
