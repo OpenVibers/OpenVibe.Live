@@ -57,6 +57,30 @@ const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers
     const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
     assert.ok(index.indexOf("'/@:username/:slot/popout'") > -1 && index.indexOf("'/@:username/:slot/popout'") < index.indexOf("app.get('*'"), 'the route comes before the page fallback');
 
+    // A clean overlay (plan 176): ?overlay=1 is the picture alone on a clear ground, ?controls=0 drops the volume
+    // control, each without the other, both off by default, and neither needs a session (these requests carry none).
+    assert.match(bySlug.body, /^<!doctype html><html lang="en"><head>/, 'off by default: no mode class');
+    const asOverlay = async (query) => { const r = response(); await embed.popout({ params: { username: 'alex', slot: 'adeept' }, query }, r); return r; };
+    const overlay = await asOverlay({ overlay: '1' });
+    assert.strictEqual(overlay.statusCode, 200);
+    assert.match(overlay.body, /<html lang="en" class="pv-overlay">/, 'overlay=1 on <html>, before the first paint');
+    assert.match(overlay.body, /html\.pv-overlay,\.pv-overlay body,\.pv-overlay #video-container\{background:transparent\}/, 'a clear ground');
+    for (const hidden of ['.video-placeholder', '#offline', '.unmute-overlay', '.unmute-pill', '.camera-paused-note', '.dvr-reconnecting', '#reconnecting-indicator']) {
+        assert.ok(new RegExp(`\\.pv-overlay ${hidden.replace(/[.#]/g, '\\$&')}[,{]`).test(overlay.body), `the overlay hides ${hidden}`);
+    }
+    assert.ok(!/\.pv-overlay #gate/.test(overlay.body) && overlay.body.includes('id="gate"'), 'the 18+ question is never hidden');
+    assert.ok(overlay.body.includes('id="pv-vol"') && !/class="[^"]*pv-bare/.test(overlay.body), 'the overlay keeps the controls unless asked');
+    const bare = await asOverlay({ controls: '0' });
+    assert.match(bare.body, /<html lang="en" class="pv-bare">/, 'controls=0 alone');
+    assert.match(bare.body, /\.pv-bare \.pv\{display:none!important\}/);
+    assert.match((await asOverlay({ overlay: '1', controls: '0' })).body, /<html lang="en" class="pv-overlay pv-bare">/, 'both');
+    for (const query of [{ overlay: 'yes' }, { overlay: '"><script>' }, { controls: '1' }, { overlay: ['0', '1'] }]) {
+        assert.match((await asOverlay(query)).body, /<html lang="en"><head>/, `ignored: ${JSON.stringify(query)}`);
+    }
+    assert.deepStrictEqual(embed.presentation({ overlay: ['1'], controls: ['0'] }), { overlay: true, controls: false });
+    const docs = fs.readFileSync(path.join(__dirname, '..', 'docs', 'dashboard.md'), 'utf8');
+    assert.ok(docs.includes('`overlay=1`') && docs.includes('`controls=0`'), 'documented in the dashboard guide');
+
     if (old) require.cache[dbPath] = old; else delete require.cache[dbPath];
     console.log('stream popout: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

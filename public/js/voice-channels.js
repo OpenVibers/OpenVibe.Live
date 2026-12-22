@@ -25,6 +25,7 @@ const vcState = {
     pollInterval: 30000,   // safety net; the server pushes the list on every change
     lastJoinedChannelId: null,
     joinSeq: 0,
+    leaving: false,   // vcLeave is ending the session (vcRenderUI leaves it to it)
     status: 'idle',
 };
 
@@ -61,7 +62,14 @@ function vcRenderChannelList() {
     const list = document.getElementById('vc-channel-list');
     if (!list) return;
     const joinedId = (callState.joined || callState.connecting) ? (callState.channelId || null) : null;
-    const have = new Map([...list.querySelectorAll(':scope > .vc-channel-item')].map((el) => [el.dataset.channelId, el]));
+    // A chip that is fading out is not reused: a room that comes back meanwhile gets a fresh chip, or the fade's timer
+    // would take the room off the list for good.
+    const live = [...list.querySelectorAll(':scope > .vc-channel-item:not(.is-leaving)')];
+    const have = new Map(live.map((el) => [el.dataset.channelId, el]));
+    // The chip with the keyboard focus. A browser drops the focus of a node that is redrawn or moved (a push or a poll
+    // that reorders the rooms), and of one that fades out: it is put back on the same room, or on its neighbour.
+    const focusedChip = live.includes(document.activeElement) ? document.activeElement : null;
+    const focusedAt = focusedChip ? live.indexOf(focusedChip) : -1;
     let cursor = null;
     for (const ch of vcState.channels) {
         const fresh = vcChannelItem(ch, joinedId);
@@ -83,6 +91,7 @@ function vcRenderChannelList() {
         el.style.pointerEvents = 'none';
         setTimeout(() => el.remove(), 220);
     }
+    if (focusedChip) vcFocusChip(focusedChip.dataset.channelId, focusedAt);
 }
 
 function vcChannelItem(ch, joinedId) {
@@ -219,6 +228,9 @@ async function vcJoinChannel(ch) {
 
     const channelLabel = document.getElementById('vc-connected-channel');
     if (channelLabel) channelLabel.textContent = ch.name;
+    // Leave names the room it leaves, so after a switch a screen reader hears the new one.
+    const leaveBtn = document.getElementById('vc-btn-leave');
+    if (leaveBtn) { leaveBtn.setAttribute('aria-label', `Leave ${ch.name}`); leaveBtn.title = `Leave ${ch.name}`; }
 
     // Show/hide camera button based on channel mode
     const camBtn = document.getElementById('vc-btn-camera');
@@ -237,12 +249,14 @@ async function vcJoinChannel(ch) {
         if (seq !== vcState.joinSeq) return;
         console.error('[VC] Join failed:', err);
         toast(`Failed to join voice channel: ${err.message || 'Unknown error'}`, 'error');
-        callState.channelId = null;
-        callState.vcMode = false;
-        if (connPanel) { connPanel.style.display = 'none'; connPanel.classList.remove('is-open'); }
+        // A full leave: the half-open call is closed (it stayed "connecting"), the chat leaves Voice mode, and a focus
+        // in the panel goes back to the room's Join.
+        vcLeave();
         return;
     }
-    if (seq !== vcState.joinSeq) return; // another channel was chosen meanwhile
+    // Another channel was chosen meanwhile, or the call ended before it started (the relay is down, or the server
+    // refused it): vcLeave or vcRenderUI has already put everything back.
+    if (seq !== vcState.joinSeq) return;
 
     // Device pickers, now that the microphone is open and labels are readable.
     vcEnumerateDevices(ch.mode).catch(() => {});
@@ -366,8 +380,29 @@ function vcOnVadChange(value) {
 /* ── Join / Leave ──────────────────────────────────────────── */
 
 function vcLeave(opts = {}) {
+    const leftId = callState.channelId;
+    const focusBack = vcFocusInCallPanel();
     vcState.joinSeq++;
-    leaveCall();
+    // leaveCall redraws the call (vcRenderUI), which must not end the session itself: this one does, knowing whether it
+    // is a switch.
+    vcState.leaving = true;
+    try { leaveCall(); } finally { vcState.leaving = false; }
+    vcEndSession(leftId, focusBack, opts);
+}
+
+/** Leave pressed from the keyboard hides its own panel: is the focus in it? */
+function vcFocusInCallPanel() {
+    const panel = document.getElementById('vc-connected-panel');
+    const active = document.activeElement;
+    return !!(panel && active && active !== document.body && panel.contains(active));
+}
+
+/**
+ * Everything a call that ended puts back, whoever ended it (Leave, a switch, a refusal, a relay that is down, a kick):
+ * the panel closes, the status is idle, the chat leaves Voice mode (not on a switch), and a focus that was in the
+ * panel goes back to the room's chip, where Join was.
+ */
+function vcEndSession(leftId, focusBack, opts = {}) {
     callState.channelId = null;
     callState.vcMode = false;
     vcState.lastJoinedChannelId = null;
@@ -387,12 +422,27 @@ function vcLeave(opts = {}) {
 
     vcState.selectedChannelId = null;
     vcRenderChannelList();
+    if (focusBack) vcFocusChip(leftId);
 
     // Switching channels keeps the chat where it is; a real leave goes back to global.
     if (!opts.switching && typeof updateChatModeVoiceOption === 'function') updateChatModeVoiceOption(false);
 
     // Hide mini VC bar
     vcUpdateMiniBar();
+}
+
+/**
+ * Focus a channel's chip. When that channel is gone (a private call that ended with you, a room that emptied), the chip
+ * now at its place in the list, or the last one, or the button that creates a room when the list is empty.
+ */
+function vcFocusChip(channelId, at = 0) {
+    const list = document.getElementById('vc-channel-list');
+    if (!list) return;
+    const chips = [...list.querySelectorAll(':scope > .vc-channel-item:not(.is-leaving)')];
+    const target = chips.find((el) => el.dataset.channelId === String(channelId))
+        || chips[Math.min(Math.max(at, 0), chips.length - 1)]
+        || document.querySelector('.vc-sidebar .vc-create-btn');
+    if (target && document.activeElement !== target) target.focus({ preventScroll: true });
 }
 
 /** Status pill: connecting / connected / reconnecting. */
@@ -652,15 +702,13 @@ function vcRenderUI() {
     if (!callState.joined) {
         // Still connecting — don't tear down the UI yet, just skip rendering
         if (callState.connecting) return;
-        // Disconnected (kicked, banned, call ended, etc.)
-        const connPanel = document.getElementById('vc-connected-panel');
-        if (connPanel) { connPanel.style.display = 'none'; connPanel.classList.remove('is-open'); }
-        // Reset VC state
-        callState.vcMode = false;
-        callState.channelId = null;
-        vcState.lastJoinedChannelId = null;
-        vcState.settingsOpen = false;
-        vcRenderChannelList();
+        if (vcState.leaving) return; // vcLeave ends the session itself
+        // Disconnected (kicked, banned, the relay is down, the call ended): the same end as Leave. The join that may
+        // still be waiting on joinCall() stops there, so it does not switch the chat to Voice for a call that never was.
+        const leftId = callState.channelId;
+        const focusBack = vcFocusInCallPanel();
+        vcState.joinSeq++;
+        vcEndSession(leftId, focusBack);
         return;
     }
 
