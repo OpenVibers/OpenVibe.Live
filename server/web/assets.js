@@ -34,6 +34,8 @@ const RECHECK_MS = 2000;
 const HASH_LEN = 12;
 // Directories whose files are versioned in documents and loadable through the manifest.
 const MANIFEST_DIRS = ['js', 'css', 'fragments'];
+// Files only a page of its own asks for, in its own markup (hashed there): the app's pages need not carry their hashes.
+const OWN_PAGE_ONLY = new Set(['/js/popout-guests.js', '/css/popout-guests.css']);
 /** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
     '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js'];
@@ -184,7 +186,7 @@ function manifest() {
                 if (e.isDirectory()) walk(childRel);
                 else if (/\.(js|css|html)$/.test(e.name)) {
                     const urlPath = '/' + childRel;
-                    const h = hashOf(urlPath);
+                    const h = OWN_PAGE_ONLY.has(urlPath) ? null : hashOf(urlPath);
                     if (h) out[urlPath] = h;
                 }
             }
