@@ -34,10 +34,13 @@ const RECHECK_MS = 2000;
 const HASH_LEN = 12;
 // Directories whose files are versioned in documents and loadable through the manifest.
 const MANIFEST_DIRS = ['js', 'css', 'fragments'];
+// Files only a page of its own asks for, in its own markup (hashed there): the app's pages need not carry their hashes.
+const OWN_PAGE_ONLY = new Set(['/js/popout-guests.js', '/css/popout-guests.css']);
 /** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
-    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js'];
+    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js', '/shared/ov-terms.js'];
 // The first-paint subset of style.css (server/web/critical-css.js): generated, not a file in public/.
+const homeAppRow = require('./home-app-row');
 const critical = require('./critical-css');
 const glyphHtml = require('./glyphs-html');
 const CORE_CSS = '/css/style.core.css';
@@ -184,7 +187,7 @@ function manifest() {
                 if (e.isDirectory()) walk(childRel);
                 else if (/\.(js|css|html)$/.test(e.name)) {
                     const urlPath = '/' + childRel;
-                    const h = hashOf(urlPath);
+                    const h = OWN_PAGE_ONLY.has(urlPath) ? null : hashOf(urlPath);
                     if (h) out[urlPath] = h;
                 }
             }
@@ -347,6 +350,13 @@ function renderRoute(html, urlPath) {
     const bootTag = `<script type="application/json" id="ov-route-features">${JSON.stringify(names)}</script>`;
     let out = html.replace(ROUTE_CSS_MARK, cssTags).replace(ROUTE_JS_MARK, `${bootTag}\n${jsTags}`);
     out = firstPaintCss(out, urlPath);
+    if (names.includes('home')) {
+        out = out.replace('<body>', '<body class="ov-nav-overlay">');
+        // The overlay must have its final height when the navigation mounts over the hero.
+        const navStyles = [['navbar.css', ' id="openvibe-navbar-styles"'], ['ov-mark.css', ' id="ov-mark-css"']];
+        out = out.replace('</head>', navStyles.map(([file, id]) =>
+            `<link rel="stylesheet"${id} href="${versioned('/shared/' + file)}">`).join('\n') + '\n</head>');
+    }
     if (lateTags) out = out.replace('</head>', `    ${lateTags}\n</head>`);
     // The route's page markup, inline: a direct visit renders without a second round trip, and
     // crawlers get the same content they did when every page shipped in index.html.
@@ -425,7 +435,8 @@ function fragment(name) {
     try { st = fs.statSync(file); } catch { return null; }
     const hit = _fragments.get(name);
     if (hit && hit.mtimeMs === st.mtimeMs) return hit.html;
-    const html = rewriteHtml(fs.readFileSync(file, 'utf8'));
+    const raw = fs.readFileSync(file, 'utf8');
+    const html = rewriteHtml(name === 'home' ? homeAppRow.fill(raw) : raw);
     _fragments.set(name, { html, mtimeMs: st.mtimeMs });
     return html;
 }
@@ -464,7 +475,7 @@ function document(relPath) {
  * by the hash of their exact contents instead of 'unsafe-inline'. The enforced policy (helmet in
  * server/index.js) still allows unsafe-inline; this runs alongside it so violations are reported to
  * /api/csp-report before anything is enforced. Inline event handlers (onclick=…) are still allowed
- * here — they are the next thing to remove (docs/security.md#csp).
+ * here — they are the next thing to remove (SECURITY_AUDIT.md#3-content-security-policy-status).
  */
 const _cspCache = new Map();
 function cspReportOnly(html) {

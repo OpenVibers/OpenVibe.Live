@@ -65,6 +65,7 @@ const CHAT_SETTINGS_DEFAULTS = {
     showDeletedMessages: false,   // Show <deleted> instead of hiding
     showSystemMessages: true,     // Join/part/system messages
     showStreamEvents: true,       // Broadcast timeline cards (device/orientation/source/reconnect)
+    chatTermChips: true,          // OpenVibe site names and features as light chips in live chat
     mentionHighlight: true,       // Highlight messages containing your @name
     autoScroll: true,             // Auto-scroll to bottom on new messages
     autoDeleteMinutes: 0,         // Auto-delete your own new messages after N minutes (0 = off)

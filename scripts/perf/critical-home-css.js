@@ -31,8 +31,15 @@ const WIDTHS = [[412, 900, true], [820, 1180, true], [1366, 900, false], [1920, 
 // shows only when no one is live (server/seo/pages.js _liveGrid), so a run while someone streams would drop it.
 const SERVER_DRAWN = { 'features/home.css': [
     '.empty-state .ovg-firstlive', '.empty-state .ovg-firstlive i', '.empty-state .ovg-firstlive > i:first-of-type', '.empty-state .ovg-firstlive > span', '.empty-state .ovg-firstlive-go',
+    // A sampled batch cannot exercise both the authored and generated copy, or every motion preference.
+    '.hero-tagline > [hidden]', '.hero-tagline .is-standby', '.hero-say:not(.is-ai) .hero-say-ai',
+    '.hero-slogan-timer[aria-hidden="true"]', '.hero-copy-pause[hidden]', 'html[data-ov-motion="off"] .hero-copy-pause',
+    '.hero-copy-controls:has([aria-hidden="true"].hero-slogan-timer):has(.hero-copy-pause[hidden])',
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
+    '.hero-apps',
+    // Only the generated headline has it, and a run may see the authored one.
+    '.hero-rotate',
     '#page-home .hero-stats.is-swapping',
     'html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home',
     'html[data-ov-contrast=more] #page-home',

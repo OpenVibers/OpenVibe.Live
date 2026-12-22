@@ -172,14 +172,17 @@ const server = http.createServer(app);
 // HTTP server still takes connections), a 4 s drain, then the close steps; past 5 s the process exits 1.
 // signals: false: shutdown() below installs the handlers, because a drill stops its own way.
 const { gracefulStop, telemetry } = require('openvibe-sdk/service');
+const { createAnalyticsCollector, withAnalyticsFlush } = require('./analytics-collect');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 let telemetryRetention = null;   // request telemetry's 14-day retention, started in start() (never under LIVE_DRILL)
+const SHUTDOWN_DEADLINE_MS = 5000;
+let shutdownDeadline;
 const stopper = gracefulStop({
     name: 'Live',
     server,
     signals: false,
     drainMs: 4000,
-    deadlineMs: 5000,
+    deadlineMs: SHUTDOWN_DEADLINE_MS,
     deadlineExitCode: 1,
     stop: [
         () => {
@@ -227,14 +230,14 @@ const stopper = gracefulStop({
         try { webrtcSFU.closeAll(); } catch { /* */ }
         try { rtmpServer.stop(); } catch { /* */ }
     },
-    close: [
+    close: withAnalyticsFlush(() => p1Analytics, [
         async () => { try { await analyticsStore.close(); } catch (err) { console.error('[Analytics] Shutdown:', err); } },
         async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },   // request telemetry flushes while the database is open
         async () => {
             await db.close();
             console.log('[Server] Goodbye — keep the vibe alive.');
         },
-    ],
+    ], { shutdownDeadline: () => shutdownDeadline }),
 });
 
 // What this server runs (ADR-016): GET /release.json below, and release_info in /metrics.
@@ -553,6 +556,9 @@ const analyticsStore = require('./analytics/store').createAnalyticsStore({ drill
 const analytics = analyticsStore.tracker;
 app.locals.analytics = analytics;
 if (!drill.enabled) app.use(analytics.middleware());
+// P1 shared counting (plan-analytics-1219): env-gated, alongside Live's own analytics above; null until turned on.
+const p1Analytics = createAnalyticsCollector({ config });
+if (p1Analytics) app.use(p1Analytics);
 
 app.use('/api/', apiLimiter);
 // Per-actor limits on writes, by the person behind the token (server/net/actor-limits.js; roadmap WS-R task 4).
@@ -716,6 +722,7 @@ app.use('/js', assets.versionedStatic('/js'), express.static(path.join(assets.PU
 for (const url of Object.keys(require('./web/critical-css').SUBSETS)) app.get(url, assets.serveCoreCss);
 app.use('/css', assets.versionedStatic('/css'), express.static(path.join(assets.PUBLIC_DIR, 'css'), assetOpts));
 // Page markup that is fetched when a route is first opened instead of shipping inside index.html.
+app.get('/fragments/home-app-row.html', require('./web/home-app-row').serve);
 app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.join(assets.PUBLIC_DIR, 'fragments'), { ...assetOpts, fallthrough: false }));
 // SEO: per-route <head> meta/OG/JSON-LD injection + dynamic sitemap. MUST be before the public
 // static below (so it can intercept "/") and before the SPA catch-all. Only touches the SPA
@@ -826,18 +833,7 @@ app.use('/internal/rundown', require('./rundown/status-routes').createStatusRout
 app.use('/internal', require('./internal/routes'));
 
 
-// Map file extensions to forced image MIME types
-const IMAGE_EXT_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml' };
-
-// Serve avatar files (force image Content-Type, prevent XSS via spoofed extensions)
-app.use('/data/avatars', express.static(paths.data('avatars'), {
-    setHeaders: (res, filePath) => {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Content-Disposition', 'inline');
-        const ext = path.extname(filePath).toLowerCase();
-        if (IMAGE_EXT_MIME[ext]) res.setHeader('Content-Type', IMAGE_EXT_MIME[ext]);
-    },
-}));
+app.use('/data/avatars', require('./media/avatar-files')(paths.data('avatars')));
 
 // Old relative paste URLs on THIS origin: screenshot bytes still live on the Media public host;
 // raw text is served by OpenVibe.Community, the paste's home.
@@ -1912,6 +1908,8 @@ function shutdown(signal) {
         setTimeout(() => process.exit(0), 3000).unref();
         return;
     }
+    // Repeated signals reuse the SDK's stop; they must not extend its optional budget.
+    if (!stopper.stopping()) shutdownDeadline = performance.now() + SHUTDOWN_DEADLINE_MS;
     stopper.stop(signal); // floating-ok: stop() never rejects
 }
 

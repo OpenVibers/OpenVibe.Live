@@ -11,6 +11,9 @@
  *   - FIX round 2: a go-live during the pending first listing is not ignored; saved local settings and a late
  *     account layout/sound survive polls; an owner mute edit does not silence Listen; Reset/Home use the
  *     current owner defaults and a rename reaches every accessible label.
+ *   - merged with main's pop-out window (#1630, review C4 12-22): P pops a box out where the browser has no
+ *     picture-in-picture, the live feed still renames and follows it while it is out without a session behind
+ *     the window, closing resumes exactly one session on the new stream, and Home uses the current defaults.
  * The harness stubs the shared float engine and the FLV player (presence, geometry calls and the stream
  * each box connected to are asserted, not decoded frames) and drives the poll list + push events.
  */
@@ -241,6 +244,45 @@ async function flow(p, width, url) {
         return { box: el.getAttribute('aria-label') || '', listen: el.querySelector('[data-act="listen"]').getAttribute('aria-label') || '',
                  mute: el.querySelector('[data-act="mute"]').title || '', tab: el.querySelector('[data-ov-float-tab]').getAttribute('aria-label') || '' }; })()`);
     for (const [k, v] of Object.entries(labels)) assert.ok(v.includes('StudioCam') && !v.includes('Cam2'), `${L}: renamed label reached ${k} (${JSON.stringify(v)})`);
+
+    // 12. Merged with main's pop-out window (#1630; review C4, 12-22): both passive intents on one box. Where the
+    // browser has no picture-in-picture, P pops the box into its own small player window; while it is out the
+    // live feed still renames it and follows its source (offline, then back as a NEW stream) without starting a
+    // session behind the window; closing the window resumes exactly one session, on the new stream, and Home
+    // still places it at the streamer's CURRENT default.
+    await fresh();
+    await ev(p, `localStorage.clear();
+        Object.defineProperty(document, 'pictureInPictureEnabled', { value: false, configurable: true });
+        window.__opens = [];
+        window.open = (url) => { const w = { url, closed: false, focus() {}, close() { this.closed = true; } }; window.__opens.push(w); return w; };
+        window.__pipsList = [window.__pip()];`);
+    await ev(p, `window.streamPip.attach({ id: 555, managed_stream_id: 111, pip_overlays: [window.__pip()] })`);
+    await waitBox(p, 'Cam2');
+    await ev(p, `(() => { const el = document.querySelector('.ov-pip'); el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', bubbles: true, cancelable: true })); })()`);
+    assert.strictEqual(await ev(p, `window.__opens.length`), 1, `${L}: P opened the small player window`);
+    assert.match(await ev(p, `window.__opens[0].url`), /^\/embed\/alex\?stream=900&source=222/, `${L}: the window plays this PiP's stream`);
+    assert.strictEqual(await ev(p, `document.querySelector('.ov-pip').classList.contains('is-popped')`), true, `${L}: the box stepped aside`);
+    const flvPopped = await ev(p, `window.__flvUrls.length`);
+    const moved = `{ x: .12, y: .14, w: .3 }`;
+    await push(p, 'pips-changed', { managed_id: 111 }, `[window.__pip({ title: 'DeskCam', defaults: ${moved} })]`);
+    await waitBox(p, 'DeskCam');
+    const pollsOff = await ev(p, `window.__polls`);
+    await push(p, 'stream-ended', { managed_id: 222, stream_id: 900 }, `[window.__pip({ title: 'DeskCam', defaults: ${moved}, live: false, stream_id: null })]`);
+    await h.eventually(async () => assert.ok(await ev(p, `window.__polls`) > pollsOff, 'the ended source was re-read'), { timeout: 9000, every: 50 });
+    await ev(p, `new Promise((r) => setTimeout(r, 150))`);   // the fetch resolves and syncs just after the counter moves
+    assert.ok(await boxTitle(p), `${L}: a popped box whose source is briefly offline stays (its window follows the slot)`);
+    assert.strictEqual(await ev(p, `window.__opens[0].closed`), false, `${L}: and its window stays open`);
+    const pollsBack = await ev(p, `window.__polls`);
+    await push(p, 'stream-live', { managed_id: 222, stream_id: 901 }, `[window.__pip({ title: 'DeskCam', defaults: ${moved}, stream_id: 901 })]`);
+    await h.eventually(async () => assert.ok(await ev(p, `window.__polls`) > pollsBack, 'the new stream was re-read'), { timeout: 9000, every: 50 });
+    await ev(p, `new Promise((r) => setTimeout(r, 150))`);
+    assert.strictEqual(await ev(p, `window.__flvUrls.length`), flvPopped, `${L}: no session starts behind the open window`);
+    await ev(p, `window.__opens[0].closed = true`);
+    await h.eventually(async () => assert.strictEqual(await ev(p, `document.querySelector('.ov-pip').classList.contains('is-popped')`), false, 'box back'), { timeout: 9000, every: 50 });
+    assert.deepStrictEqual(await ev(p, `window.__flvUrls.slice(${flvPopped})`).then((u) => u.map((x) => /(\d+)\.flv/.exec(x)[1])), ['901'], `${L}: closing the window resumes exactly one session, on the new stream`);
+    await ev(p, `window.__floatOpts.onChange({ x: .55, y: .55, w: .25, mode: 'dock', tuck: null, muted: true, at: Date.now() });
+        document.querySelector('.ov-pip').dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }))`);
+    assert.strictEqual(await ev(p, `window.__geomNow().x`), 0.12, `${L}: Home still uses the streamer's current place after a pop-out`);
 }
 
 (async () => {
@@ -260,7 +302,7 @@ async function flow(p, width, url) {
             await context.dispose();
             console.log(`ok ${width}px`);
         }
-        console.log('stream-pip-live-chrome: added appears, stale poll cannot resurrect, setup edit caught, untouched follows defaults / placed keeps theirs, restart+rename+remove+main-restart, pending-first-listing push, saved-local + late-account layers, Listen survives owner mute, Reset/Home current defaults + rename labels: passed at 1280 and 390');
+        console.log('stream-pip-live-chrome: added appears, stale poll cannot resurrect, setup edit caught, untouched follows defaults / placed keeps theirs, restart+rename+remove+main-restart, pending-first-listing push, saved-local + late-account layers, Listen survives owner mute, Reset/Home current defaults + rename labels, pop-out window follows the feed: passed at 1280 and 390');
     } finally {
         if (browser) await browser.close().catch(() => {});
         server.close();

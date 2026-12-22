@@ -43,12 +43,16 @@
     "home": {
       "ready": "loadHome", "fragment": "home",
       "css": [
+        "/shared/ov-icons.css",
+        "/shared/ov-app-row.css",
         "/css/features/home.css",
         "/css/home-fx.css",
         "/css/home-tour.css",
         "/css/i18n-star.css"
       ],
       "deferCss": [
+        "/shared/ov-icons.css",
+        "/shared/ov-app-row.css",
         "/css/home-tour.css",
         "/css/i18n-star.css"
       ],
@@ -57,10 +61,12 @@
         "/js/ov-rail.js",
         "/js/ov-live-realtime.js",
         "/js/card-preview.js",
+        "/js/home-hero-copy.js",
         "/js/app-home.js",
         "/js/ov-odometer.js",
         "/js/ov-density.js",
         "/js/home-fx.js",
+        "/shared/ov-app-row.js",
         "/shared/tooltip.js"
       ],
       "idle": [

@@ -514,6 +514,8 @@ function applyChatSettings() {
     });
     // ... and the room around it: the sheet's header, the goal bar and the channel line take less (ask 366).
     document.documentElement.classList.toggle('chat-compact', !!chatSettings.compactMode);
+    // Term chips: the user's setting turns the site/feature links on or off without re-rendering messages.
+    if (typeof _chatSyncTermChips === 'function') _chatSyncTermChips(document);
     // Sync all settings panel checkboxes/selects if any are open
     syncSettingsPanelUI();
     updateFullscreenChatOverlayState();
@@ -937,6 +939,7 @@ function renderFullscreenChatRecent() {
         const el = document.createElement('div');
         el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
         el.innerHTML = entry.html;
+        if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
         messages.appendChild(el);
         scheduleFullscreenChatFade(el);
     });
@@ -1037,6 +1040,7 @@ function queueFullscreenChatEntry(entry) {
     const el = document.createElement('div');
     el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
     el.innerHTML = entry.html;
+    if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
     // Upright: follow the newest unless the viewer scrolled up to read.
     const upright = _fsPortrait();
     const atEnd = !upright || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
@@ -1106,13 +1110,25 @@ let _chatHydrateGen = 0;
 let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
 let _fcwHistoryBuffer = null;
-function _renderHistoryOffscreen(chatEl, fill, widget = true) {
+function _renderHistoryOffscreen(chatEl, payload, widget = true) {
     const staging = document.createElement('div');
     _chatStaging = { ...chatEl, messages: staging };
     _fcwHistoryBuffer = [];
     const prevLoading = _loadingHistory;
     _loadingHistory = true;
-    try { fill(); } finally { _chatStaging = null; _loadingHistory = prevLoading; }
+    try { _renderHistoryPayload(payload); } finally { _chatStaging = null; _loadingHistory = prevLoading; }
+    if (chatEl.messages.id === 'bc-chat-messages') {
+        // Cached, fetched and paged-in rows use their original times, including rich cards.
+        const times = new Map();
+        for (const msg of [...(payload?.data?.messages || []), ...(payload?.globalMsgs || [])]) {
+            if (msg.id != null && msg.timestamp) times.set(String(msg.id), _parseMsgTime(msg.timestamp).getTime());
+        }
+        for (const row of staging.children) {
+            const id = row.dataset.msgId || row.dataset.deployId;
+            row._chatHistoryAt = times.get(id)
+                ?? Number(row.dataset.lastAt || row.dataset.evAt || 0);
+        }
+    }
     // The floating widget gets the same history, once, in the background (it is hidden on most
     // pages; mirroring 500 rows into it one by one cost as much as rendering the main chat).
     const forWidget = widget ? _fcwHistoryBuffer.slice(-200) : [];
@@ -1261,12 +1277,17 @@ async function _catchUpRejoinedStream(streamId, container) {
     try {
         for (const row of rows) {
             if (!current()) return;
+            const previous = container.lastElementChild;
             if (row.kind === 'event') {
                 if (container.querySelector(`[data-stream-ev-id="${CSS.escape(row.id)}"]`)) continue;
                 renderStreamEventCard(row.ev, { isGlobal: !!chatSettings.showTimestamps });
             } else {
                 if (container.querySelector(`[data-msg-id="${CSS.escape(row.id)}"]`)) continue;
                 _renderHistoryMainMsg(row.m);
+            }
+            if (container.id === 'bc-chat-messages' && container.lastElementChild !== previous) {
+                const stamp = (row.m || row.ev).timestamp;
+                container.lastElementChild._chatHistoryAt = stamp ? _parseMsgTime(stamp).getTime() : 0;
             }
         }
     } finally {
@@ -1310,7 +1331,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         const cached = _chatCacheRead(room);
         if (cached) {
             _chatPinned = true;
-            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, () => _renderHistoryPayload(_historyPieces(cached, 50)[0])));
+            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, _historyPieces(cached, 50)[0]));
             messages.dataset.room = room;
         } else if (clear || roomChanged) {
             messages.innerHTML = '<div class="chat-loading-history"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Loading history…</div>';
@@ -1344,7 +1365,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         // time, as many as fit in each idle moment, so no task blocks a phone (all 1000 rows at once took 2.7 s;
         // 25 rows were still ~75 ms), keeping the reader where they are.
         const pieces = _historyPieces(payload, 10, 50);
-        _swapChatHistory(messages, _renderHistoryOffscreen(now, () => _renderHistoryPayload(pieces[0])));
+        _swapChatHistory(messages, _renderHistoryOffscreen(now, pieces[0]));
         messages.dataset.room = room;
         _chatCacheWrite(room, payload);
         // 3. Live messages that raced the fetch.
@@ -1362,7 +1383,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
             const top = messages.scrollTop, h = messages.scrollHeight, stick = _chatPinned && h - top - messages.clientHeight < 80;
             let n = 0;
             do {
-                const rows = _renderHistoryOffscreen(getChatEl(), () => _renderHistoryPayload(pieces[i++]), false).childNodes;
+                const rows = _renderHistoryOffscreen(getChatEl(), pieces[i++], false).childNodes;
                 if (more) more.after(...rows); else messages.prepend(...rows);
             } while (i < pieces.length && ++n < max && (!dl || dl.timeRemaining() > 20));
             messages.scrollTop = stick ? messages.scrollHeight : top + messages.scrollHeight - h;
@@ -2180,6 +2201,8 @@ function _applyChatEdited(evt) {
         el.classList.toggle('chat-msg-tts-off', muted);
         const shown = muted ? raw.replace(/^\s*\.\s?/, '') : raw;
         text.innerHTML = typeof parseEmotes === 'function' ? parseEmotes(shown) : esc(shown);
+        text.removeAttribute('data-chat-terms');
+        _chatLinkTerms(text);
         _chatEditedMark(el, m.edited_at);
         el._ovRaw = raw;
         if (el._ovMsg) el._ovMsg.message = raw.slice(0, 100);
@@ -2639,6 +2662,127 @@ function _friendlyToggleInfo(btn) {
     btn.setAttribute('aria-expanded', String(!text.hidden));
 }
 
+/* ── Term chips (plan-link-graph-1218 piece 5): OpenVibe site names and features as light chips in live chat ──
+   The registry is Network's public GET /api/v1/terms. We keep only site and feature terms, compile the shared
+   ov-terms matcher once, and link each message's rendered .chat-text DOM (OVTerms.linkDom skips existing links,
+   code, quotes and headings). The user's "Site and feature chips" setting removes/restores the anchors' hrefs, so
+   off leaves plain text, not hidden words. Any failure leaves the chat text untouched. */
+const CHAT_TERM_KINDS = new Set(['site', 'feature']);
+const CHAT_TERM_DEFAULT_REGISTRY = 'https://openvibe.network/api/v1/terms';
+const _chatTermState = { matcher: null, pending: null, script: null, started: false, done: false, failedAt: 0 };
+
+function _chatTermRegistryUrl() {
+    const meta = document.querySelector ? document.querySelector('meta[name="ov-terms-url"]') : null;
+    return (meta && meta.content) || CHAT_TERM_DEFAULT_REGISTRY;
+}
+
+function _chatEnsureOVTerms() {
+    if (window.OVTerms && typeof window.OVTerms.compile === 'function') return Promise.resolve(window.OVTerms);
+    if (_chatTermState.script) return _chatTermState.script;
+    _chatTermState.script = new Promise((resolve) => {
+        const s = document.createElement('script');
+        s.src = (window.ov && ov.url) ? ov.url('/shared/ov-terms.js') : '/shared/ov-terms.js';
+        s.async = true;
+        s.onload = () => { _chatTermState.script = null; resolve(window.OVTerms || null); };
+        s.onerror = () => { _chatTermState.script = null; resolve(null); };
+        (document.head || document.documentElement).appendChild(s);
+    });
+    return _chatTermState.script;
+}
+
+function _chatLoadTermMatcher() {
+    if (_chatTermState.matcher) return Promise.resolve(_chatTermState.matcher);
+    if (_chatTermState.pending) return _chatTermState.pending;
+    if (_chatTermState.done || Date.now() - _chatTermState.failedAt < 60000) return Promise.resolve(null);
+    _chatTermState.pending = (async () => {
+        const terms = await _chatEnsureOVTerms();
+        if (!terms || typeof terms.compile !== 'function') return null;
+        const res = await fetch(_chatTermRegistryUrl(), {
+            credentials: 'omit',
+            headers: { Accept: 'application/json' },
+        });
+        if (!res || !res.ok) throw new Error('terms registry unavailable');
+        const body = await res.json();
+        if (!body || !Array.isArray(body.terms)) throw new Error('terms registry malformed');
+        const publicTerms = body.terms.filter((t) => t && CHAT_TERM_KINDS.has(String(t.kind || '')));
+        _chatTermState.done = true;
+        if (!publicTerms.length) return null;
+        const matcher = terms.compile(publicTerms, { version: typeof body.version === 'string' ? body.version : null });
+        _chatTermState.matcher = matcher && matcher.size ? matcher : null;
+        return _chatTermState.matcher;
+    })().catch(() => {
+        _chatTermState.failedAt = Date.now();
+        return null;
+    }).finally(() => { _chatTermState.pending = null; });
+    return _chatTermState.pending;
+}
+
+function _chatSyncTermChips(root) {
+    const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    const links = [];
+    if (scope.matches && scope.matches('a.ov-term')) links.push(scope);
+    for (const a of scope.querySelectorAll('a.ov-term')) links.push(a);
+    const on = chatSettings.chatTermChips !== false;
+    for (const a of links) {
+        if (!a.hasAttribute('data-ov-href')) {
+            const href = a.getAttribute('href');
+            if (!href) continue;
+            a.setAttribute('data-ov-href', href);
+        }
+        const href = a.getAttribute('data-ov-href');
+        if (!href) continue;
+        if (on) {
+            if (a.getAttribute('href') !== href) a.setAttribute('href', href);
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener noreferrer');
+        } else {
+            a.removeAttribute('href');
+            a.removeAttribute('target');
+            a.removeAttribute('rel');
+        }
+    }
+}
+
+function _chatApplyTermChips(scope, matcher) {
+    if (!scope || typeof scope.querySelectorAll !== 'function' || !matcher || !window.OVTerms ||
+        typeof window.OVTerms.linkDom !== 'function') return 0;
+    const targets = [];
+    if (scope.matches && scope.matches('.chat-text, .fullscreen-chat-text') && !scope.dataset.chatTerms) targets.push(scope);
+    for (const el of scope.querySelectorAll('.chat-text, .fullscreen-chat-text')) if (!el.dataset.chatTerms) targets.push(el);
+    let linked = 0;
+    for (const el of targets) {
+        if (!el.textContent || !el.textContent.trim()) continue;
+        el.dataset.chatTerms = '1';
+        try {
+            const mentions = window.OVTerms.linkDom(el, { matcher, density: 0 });
+            linked += Array.isArray(mentions) ? mentions.length : 0;
+        } catch { /* leave the message plain */ }
+    }
+    return linked;
+}
+
+/** Link the message text in `root` with the cached matcher, loading it once; safe to call per render. */
+function _chatLinkTerms(root) {
+    const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+    if (_chatTermState.matcher) {
+        _chatApplyTermChips(scope, _chatTermState.matcher);
+        _chatSyncTermChips(scope);
+        return;
+    }
+    if (_chatTermState.done || _chatTermState.started || Date.now() - _chatTermState.failedAt < 60000) return;
+    _chatTermState.started = true;
+    _chatLoadTermMatcher().then((matcher) => {
+        _chatTermState.started = false;
+        if (!matcher) return;
+        _chatApplyTermChips(document, matcher);
+        _chatSyncTermChips(document);
+    });
+}
+
+if (typeof document !== 'undefined') _chatLinkTerms(document);
+/* ── end term chips ── */
+
 /**
  * Build one chat row. Shared by every surface — the stream/channel chat, the global /chat page,
  * the popout, the broadcast desk and the floating widget (opts.widget: compact, no avatar,
@@ -2901,6 +3045,7 @@ function buildChatMessageEl(msg, opts = {}) {
     // tts-off messages drop the ":" so it reads "name 🔇 message" after the mute marker.
     const separator = (ttsOff || msg.message_type === 'soundboard' || msg.message_type === 'channel-sound') ? ' ' : ': ';
     el.innerHTML = `${replyHtml}${timestamp}${streamBadge}${voiceBadge}${gameBadge}${widget ? '' : `<span class="chat-avatar-wrap">${avatarHtml}</span>`}${badge}${_relayBadge}${_aiBadge}${hatHtml}${particleWrapOpen}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>${particleWrapClose}${separator}<span class="chat-text">${text}</span>`;
+    _chatLinkTerms(el);
     if (msg.edited_at) _chatEditedMark(el, msg.edited_at);
 
     // Auto-translation under the message (live 'chat_translation' event, or persisted
@@ -3088,6 +3233,7 @@ function addGottiMessage(msg) {
     el.className = 'chat-msg gotti';
 
     const badge = chatSettings.showBadges ? getBadgeHTML(msg.role) : '';
+    const _aiBadge = window.ovChatAiMark.html(msg);
     const avatarHtml = getChatAvatarHTML(msg);
     const nameAttrs = chatNameAttrs(msg);
     const nameMarked = !!nameAttrs;
@@ -3107,7 +3253,7 @@ function addGottiMessage(msg) {
     const sourceUrl = esc(msg.source_url || gifUrl);
     const caption = esc(msg.message || 'GOTTI!');
 
-    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span><span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
+    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span>${_aiBadge}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
 
     if (hasParticles) {
         const wrap = el.querySelector('.chat-particle-wrap');
@@ -3127,7 +3273,7 @@ function addGottiMessage(msg) {
 
     queueFullscreenChatEntry({
         kind: 'gotti',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_aiBadge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
     });
 }
 
@@ -3681,6 +3827,7 @@ function renderStreamEventCard(ev, opts = {}) {
         row.className = 'chat-stream-ev-row';
         row.setAttribute('role', 'listitem');
         if (id) row.dataset.streamEvId = id;
+        if (_loadingHistory) row._chatHistoryAt = ev.timestamp ? when.getTime() : 0;
         const ico = document.createElement('span'); ico.className = 'chat-stream-ev-ico'; ico.setAttribute('aria-hidden', 'true'); ico.textContent = view.icon;
         const txt = document.createElement('span'); txt.className = 'chat-stream-ev-text'; txt.textContent = view.text;
         row.append(ico, txt);
@@ -6126,6 +6273,7 @@ function _buildCrossfeedEl(msg) {
     const cfCore = msg.core_username || (isRelayMsg ? '' : (msg.username || ''));
     const cfNameAttrs = chatNameAttrs(msg);
     el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}"${cfNameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
+    _chatLinkTerms(el);
     if (msg.id && (!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
         el._ovMsg = { id: msg.id, username: msg.username, user_id: msg.user_id, message: rawText.slice(0, 100) };
         el._ovRaw = rawText;
@@ -6727,6 +6875,10 @@ function buildSettingsPanelHTML() {
                 <span>Show stream events</span>
                 <input type="checkbox" data-setting="showStreamEvents" onchange="onChatSettingChange(this)">
             </label>
+            <label class="csp-row" title="Show OpenVibe site names and features as light chips in chat. Off leaves the words as plain text.">
+                <span>Site and feature chips</span>
+                <input type="checkbox" data-setting="chatTermChips" onchange="onChatSettingChange(this)">
+            </label>
             <label class="csp-row">
                 <span>Highlight @Mentions</span>
                 <input type="checkbox" data-setting="mentionHighlight" onchange="onChatSettingChange(this)">
@@ -7065,10 +7217,10 @@ function toggleMobileChat() {
     if (siteFooter) siteFooter.hidden = _mobileChatOpen;
 
     if (fab) {
-        // The channel's sheet button turns through its glyphs and only marks itself open (12-15); an older button swaps
+        // The channel's sheet button turns through its own marks and only says it is open (12-15); a plain button swaps
         // its one icon for a close mark.
         fab.classList.toggle('is-open', _mobileChatOpen);
-        const icon = fab.querySelector('.ch-fab-icons') ? null : fab.querySelector('i');
+        const icon = fab.classList.contains('ch-fab') ? null : fab.querySelector('i');
         if (icon) icon.className = _mobileChatOpen ? 'fa-solid fa-xmark' : 'fa-solid fa-comment';
     }
 
@@ -7196,7 +7348,8 @@ const _origAddChatMessage = typeof addChatMessage === 'function' ? addChatMessag
             document.body.classList.remove('mobile-chat-visible');
             const fab = document.getElementById('mobile-chat-toggle');
             if (fab) {
-                const icon = fab.querySelector('i');
+                fab.classList.remove('is-open');
+                const icon = fab.classList.contains('ch-fab') ? null : fab.querySelector('i');
                 if (icon) icon.className = 'fa-solid fa-comment';
             }
         }
@@ -7662,7 +7815,7 @@ function toggleChatUsers(btn) {
 }
 
 /**
- * Render the users list into all open panels (and the popout users panel).
+ * Render the users list into all open panels, and hand it to the popout's own panel.
  */
 function renderChatUsersList(users) {
     if (!users) return;
@@ -7696,9 +7849,8 @@ function renderChatUsersList(users) {
         panel.innerHTML = `<div class="chat-users-header"><span>Users — ${total}</span><button class="chat-users-close" onclick="closeChatUsersPanel(this)" title="Close"><i class="fa-solid fa-xmark"></i></button></div>` + listHtml;
     }
 
-    // Popout users panel (its own header already lives in the popout markup).
-    const pcBody = document.getElementById('pc-users-body');
-    if (pcBody) pcBody.innerHTML = listHtml;
+    // The popout draws its own panel (popout-guests.js).
+    window.dispatchEvent(new CustomEvent('openvibe-chat-users', { detail: users }));
 }
 
 function closeChatUsersPanel(btn) {
