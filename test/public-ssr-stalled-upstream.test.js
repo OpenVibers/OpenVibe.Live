@@ -8,6 +8,12 @@
  * channel's overview, followers, live state and links for as long as they hung. Here those reads never answer: each
  * page must still come back fast, with its text and links, its Markdown twin, and a short cache so it fills in soon.
  *
+ * Then three cases the review asked for, each by name:
+ *   list-unavailable-vs-empty                  a list that failed or came back incomplete says so, apart from a list
+ *                                              that is really empty ("No content yet.");
+ *   unconfirmed-live-is-not-offline            a channel whose live state did not answer is not drawn offline;
+ *   independent-sections-keep-partial-status   The Rundown with its feed but without a sibling read is partial.
+ *
  *   node test/public-ssr-stalled-upstream.test.js
  */
 const assert = require('node:assert/strict');
@@ -23,6 +29,8 @@ const SEED = `(async () => {
     const u = await db.get('SELECT id FROM users WHERE username = ?', ['stallcaster']);
     await db.run('UPDATE users SET bio = ? WHERE id = ?', ['Slow builds and long talks about engines.', u.id]);
     await db.ensureChannel(u.id);
+    // An offline picture: the page draws it only for a channel known to be offline.
+    await db.run("UPDATE channels SET offline_screen_type = 'image', offline_screen_url = '/data/offline/stallcaster.webp' WHERE user_id = ?", [u.id]);
     return { id: Number(u.id) };
 })()`;
 
@@ -80,6 +88,95 @@ async function run() {
             // A page drawn without its upstream is kept briefly, so the real list fills in soon.
             const meta = await pages._pageMeta(path, {});
             assert.equal(meta.cacheTtlMs, 30_000, `${path}: a partial page is cached 30 s`);
+        }
+
+        const UNAVAILABLE = /We could not load the latest content just now/;
+        const EMPTY = /<p>No content yet\.<\/p>/;
+
+        // list-unavailable-vs-empty: a feed whose sources failed, a feed that threw, and a list Media refused are
+        // unavailable (the note, kept 30 s); a feed every source answered with nothing is empty (its own label, kept
+        // as long as usual). The two never read the same.
+        {
+            const feed = require('../server/content/feed');
+            const cases = [
+                ['sources failed', async () => ({ items: [], next: null, sources: { vods: 'error', clips: 'timeout', pastes: 'unavailable' }, partial: true })],
+                ['a source not answering', async () => ({ items: [], next: null, sources: { vods: 'ok', clips: 'unavailable', pastes: 'ok' }, partial: false })],
+                ['the feed threw', async () => { throw new Error('feed down'); }],
+            ];
+            for (const [why, fn] of cases) {
+                feed.page = fn;
+                const meta = await pages._pageMeta('/content', {});
+                assert.match(meta.snapshot, UNAVAILABLE, `list-unavailable-vs-empty (${why}): the page says it could not load the list`);
+                assert.doesNotMatch(meta.snapshot, EMPTY, `list-unavailable-vs-empty (${why}): not "No content yet."`);
+                assert.equal(meta.cacheTtlMs, 30_000, `list-unavailable-vs-empty (${why}): kept 30 s`);
+                assert.equal(meta.partial, true, `list-unavailable-vs-empty (${why}): partial`);
+            }
+            media.listVods = async () => { throw Object.assign(new Error('Media down'), { status: 503 }); };
+            const vods = await pages._pageMeta('/vods', {});
+            assert.match(vods.snapshot, /We could not load the latest VODs just now/, 'list-unavailable-vs-empty: a VOD list Media refused is unavailable');
+            assert.doesNotMatch(vods.snapshot, /No VODs yet/, 'list-unavailable-vs-empty: not "No VODs yet."');
+            media.listVods = async () => ({ vods: [], total: 0 });
+            const noVods = await pages._pageMeta('/vods', {});
+            assert.match(noVods.snapshot, /<p>No VODs yet\.<\/p>/, 'list-unavailable-vs-empty: an empty VOD list says so');
+
+            feed.page = async () => ({ items: [], next: null, sources: { vods: 'ok', clips: 'ok', pastes: 'ok' }, partial: false });
+            const empty = await pages._pageMeta('/content', {});
+            assert.match(empty.snapshot, EMPTY, 'list-unavailable-vs-empty: a confirmed empty list says "No content yet."');
+            assert.doesNotMatch(empty.snapshot, UNAVAILABLE, 'list-unavailable-vs-empty: a confirmed empty list is not unavailable');
+            assert.equal(empty.cacheTtlMs, undefined, 'list-unavailable-vs-empty: a confirmed list keeps the usual cache');
+            assert.notEqual(empty.partial, true, 'list-unavailable-vs-empty: a confirmed list is not partial');
+            feed.page = hang;
+        }
+
+        // unconfirmed-live-is-not-offline: the live read hung or failed, so the channel's state is unknown: no offline
+        // picture (alt="Offline"), and the page says it does not know. A read that answered "not live" is offline.
+        {
+            for (const [why, fn] of [['hung', hang], ['failed', async () => { throw new Error('db down'); }]]) {
+                db.getLiveStreamsByUserId = fn;
+                pages._clearCache();
+                const meta = await pages._pageMeta('/@stallcaster', {});
+                assert.equal(meta.heroImage, null, `unconfirmed-live-is-not-offline (${why}): no offline picture`);
+                assert.equal(meta.liveStatus, 'unknown', `unconfirmed-live-is-not-offline (${why}): the live state is unknown`);
+                assert.match(meta.snapshot, /Live status unknown just now/, `unconfirmed-live-is-not-offline (${why}): the page says so`);
+                assert.equal(meta.cacheTtlMs, 30_000, `unconfirmed-live-is-not-offline (${why}): kept 30 s`);
+                const r = await server.request('GET', '/@stallcaster', { headers: { Accept: 'text/html' }, timeoutMs: 6000 });
+                assert.equal(r.status, 200);
+                assert.doesNotMatch(r.text, /alt="Offline"|ch-offline-early/, `unconfirmed-live-is-not-offline (${why}): the HTML draws no offline screen`);
+            }
+            db.getLiveStreamsByUserId = async () => [];
+            pages._clearCache();
+            const offline = await pages._pageMeta('/@stallcaster', {});
+            assert.equal(offline.liveStatus, 'offline', 'unconfirmed-live-is-not-offline: a confirmed "not live" is offline');
+            assert.equal(offline.heroImage, '/data/offline/stallcaster.webp', 'unconfirmed-live-is-not-offline: an offline channel keeps its picture');
+            assert.doesNotMatch(offline.snapshot, /Live status unknown/);
+            db.getLiveStreamsByUserId = hang;
+        }
+
+        // independent-sections-keep-partial-status: The Rundown's feed answered but its home read (trending, episodes)
+        // or its Today card did not: the page is partial and kept 30 s, not claimed fresh for five minutes.
+        {
+            const read = require('../server/rundown/read');
+            const browse = require('../server/rundown/browse');
+            const today = require('../server/rundown/today');
+            browse.browse = async () => ({ takes: [{ id: 1, stream_id: 7, title: 'Engines are back', what: 'Why', user: { username: 'stallcaster' }, topic: { title: 'Engines' } }], episodes: [], next_page: null });
+            const cases = [
+                ['home hung', hang, async () => null],
+                ['home failed', async () => { throw new Error('db down'); }, async () => null],
+                ['Today hung', async () => ({ trending: [], streams: [] }), hang],
+            ];
+            for (const [why, home, card] of cases) {
+                read.home = home;
+                today.get = card;
+                const meta = await pages._pageMeta('/rundown', {});
+                assert.match(meta.rundownBody, /Engines are back/, `independent-sections-keep-partial-status (${why}): the healthy feed is drawn`);
+                assert.equal(meta.cacheTtlMs, 30_000, `independent-sections-keep-partial-status (${why}): kept 30 s`);
+                assert.equal(meta.partial, true, `independent-sections-keep-partial-status (${why}): partial`);
+            }
+            read.home = async () => ({ trending: [], streams: [] });
+            today.get = async () => null;
+            const whole = await pages._pageMeta('/rundown', {});
+            assert.notEqual(whole.partial, true, 'independent-sections-keep-partial-status: every read answered, not partial');
+            assert.equal(whole.cacheTtlMs, undefined, 'independent-sections-keep-partial-status: every read answered, the usual cache');
         }
 
         // A channel that does not exist is still not a page, nor a twin.
