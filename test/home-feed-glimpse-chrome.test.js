@@ -110,7 +110,20 @@ const server = http.createServer((req, res) => {
 });
 const pixels = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC';
 const count = (n) => 'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length === ' + n;
-const scroll = (page) => page.evaluate("document.getElementById('home-feed-glimpse').scrollIntoView({block:'start'})");
+async function scrollToGlimpse(page) {
+    // Returning to Home restores its layout after a hidden route collapsed the scroll range.
+    // Scroll the fixture into the viewport and wait for Chromium to report the intersection.
+    await page.evaluate(`new Promise(resolve => {
+        const section = document.getElementById('home-feed-glimpse');
+        const observer = new IntersectionObserver(entries => {
+            if (!entries.some(entry => entry.isIntersecting)) return;
+            observer.disconnect();
+            resolve();
+        });
+        observer.observe(section);
+        section.scrollIntoView({ block: 'start', behavior: 'instant' });
+    })`, 20000);
+}
 async function wait(page, js) {
     try {
         return await h.eventually(async () => {
@@ -176,7 +189,8 @@ async function checkCard(page, width) {
     assert.equal(info.rendered, width === 390 ? 3 : 6, 'settled glimpse renders exactly its slice');
     assert.deepEqual(info.titles.slice(0, width === 390 ? 3 : 6), expectedTitles.slice(0, width === 390 ? 3 : 6));
     assert.ok(info.templated && info.sharedMounted && info.photo, 'the actual Shared card and loaded picture');
-    assert.equal(info.columns, width === 390 ? 1 : 2);
+    // 12-20 (the owner: "make use of the full width available, no empty space"): three columns from 1100 px
+    assert.equal(info.columns, width === 390 ? 1 : 3);
     assert.equal(info.actualMark, 'live', 'actual Shared OpenVibe.Live mark variant');
     if (width === 1280) assert.deepEqual([info.visualBrand, info.longFits], ['OpenVibe.Live', true]);
     assert.deepEqual([info.author, info.level], ['Alex Example', 'Lv 23']);
@@ -197,7 +211,7 @@ async function checkCard(page, width) {
             await imageFixture(page);
             await page.goto(base + '/', { maxMs: 5500 });
             assert.deepEqual(await page.evaluate('[window.__feedRequests.length, !!window.OpenVibeHome]'), [0, false], 'below the first screen plus 800px, no requests or bundle');
-            await scroll(page);
+            await scrollToGlimpse(page);
             const n = width === 390 ? 3 : 6;
             await wait(page, count(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
             await checkCard(page, width);
@@ -240,7 +254,7 @@ async function checkCard(page, width) {
             assert.equal(await page.evaluate('document.getElementById("home-feed-glimpse-list").children.length'), 0, 'navigate away releases the active mount');
             await wait(page, '!document.querySelector(".ovfd-sheet-wrap")');
             await page.evaluate('enterHome();');
-            await scroll(page);
+            await scrollToGlimpse(page);
             await wait(page, count(n));
             assert.equal(await page.evaluate('window.__feedRequests.length'), before, 'same-width revisit reuses its one fresh Shared instance');
             if (width === 390) {
@@ -267,12 +281,12 @@ async function checkCard(page, width) {
         await imageFixture(held);
         await captureTimer(held, { kind: 'timeout', contains: 'finish(false)', period: 8000 });
         await held.goto(base + '/held', { maxMs: 5500 });
-        await scroll(held);
+        await scrollToGlimpse(held);
         await wait(held, '!!window.__held');
         assert.equal(await held.evaluate('advanceFixtureTimer()'), true);
         await wait(held, 'document.getElementById("home-feed-glimpse").hidden');
         await held.evaluate('leaveHome(); endHold(); enterHome();');
-        await scroll(held);
+        await scrollToGlimpse(held);
         await wait(held, count(3));
         assert.equal(await held.evaluate('document.getElementById("home-feed-glimpse-list").textContent.includes("Detached stale result")'), false);
         assert.deepEqual(await held.evaluate('window.__feedRequests'), ['', ''], 'retry after a real failure, not for ordinary revisits');
