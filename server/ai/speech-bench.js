@@ -26,6 +26,16 @@ const PARAKEET_BIN = process.env.PARAKEET_BIN || path.join(HOME, 'whisper.cpp/bu
 const PARAKEET_MODEL = process.env.PARAKEET_MODEL || path.join(HOME, 'whisper.cpp/models/ggml-parakeet-tdt-0.6b-v3-q8_0.bin');
 const WHISPER_BIN = process.env.WHISPER_BIN || path.join(HOME, 'whisper.cpp/build/bin/whisper-cli');
 const WHISPER_MODEL = process.env.WHISPER_MODEL || path.join(HOME, 'whisper.cpp/models/ggml-base.en.bin');
+// Non-English clips decode with the multilingual model, as production does (transcribe.js
+// _modelFor). Unlike production the bench never falls back to the English model: an
+// English-only model cannot decode Hindi, so that run would only measure a wrong setup.
+const WHISPER_MODEL_MULTI = process.env.WHISPER_MODEL_MULTI || path.join(HOME, 'whisper.cpp/models/ggml-base.bin');
+// whisper.cpp's English-only models are the *.en files (ggml-base.en.bin, ggml-small.en-q5_1.bin).
+const ENGLISH_ONLY_MODEL = /\.en(?:[._-][^/\\]*)?$/i;
+// setTimeout's ceiling: a larger delay fires at once, so it is no bound at all.
+const MAX_TIMEOUT_MS = 2147483647;
+// How long a killed engine gets to be reaped before the run settles anyway.
+const KILL_GRACE_MS = 2000;
 
 /**
  * Lowercase, punctuation stripped, whitespace collapsed — the text WER is computed over.
@@ -94,6 +104,22 @@ function customEngine(id) {
     };
 }
 
+const requestedLang = (lang) => String(lang || 'en').trim().toLowerCase() || 'en';
+
+/** The whisper model a clip in `lang` decodes with: English → WHISPER_MODEL, else WHISPER_MODEL_MULTI. */
+function whisperModelFor(lang) {
+    return requestedLang(lang) === 'en' ? WHISPER_MODEL : WHISPER_MODEL_MULTI;
+}
+
+/** Why a timeout is unusable, or null. Undefined means the default. */
+function timeoutProblem(timeoutMs) {
+    if (timeoutMs === undefined) return null;
+    return Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS ? null
+        : `invalid timeoutMs ${JSON.stringify(timeoutMs)}: a whole number of milliseconds from 1 to ${MAX_TIMEOUT_MS}`;
+}
+
+const positiveNumber = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
+
 /** Engine descriptors: how to spot availability and how a transcript comes back. */
 function engineFor(id) {
     if (id === 'parakeet') return {
@@ -106,9 +132,15 @@ function engineFor(id) {
     };
     if (id === 'whisper') return {
         id,
-        available: () => !exists(WHISPER_BIN) ? { ok: false, reason: `whisper-cli not found at ${WHISPER_BIN}` }
-            : !exists(WHISPER_MODEL) ? { ok: false, reason: `whisper model not found at ${WHISPER_MODEL}` } : { ok: true, reason: null },
-        args: (audio, lang, outBase) => ['-m', WHISPER_MODEL, '-f', audio, '-oj', '-of', outBase, '-t', '4', '-l', lang || 'en'],
+        available: (lang) => {
+            const model = whisperModelFor(lang);
+            const want = requestedLang(lang);
+            if (!exists(WHISPER_BIN)) return { ok: false, reason: `whisper-cli not found at ${WHISPER_BIN}` };
+            if (want !== 'en' && ENGLISH_ONLY_MODEL.test(model)) return { ok: false, reason: `whisper model ${model} is English-only; "${want}" needs a multilingual model (WHISPER_MODEL_MULTI)` };
+            if (!exists(model)) return { ok: false, reason: `whisper model not found at ${model}${want !== 'en' ? ` ("${want}" needs a multilingual model, WHISPER_MODEL_MULTI)` : ''}` };
+            return { ok: true, reason: null };
+        },
+        args: (audio, lang, outBase) => ['-m', whisperModelFor(lang), '-f', audio, '-oj', '-of', outBase, '-t', '4', '-l', requestedLang(lang)],
         bin: WHISPER_BIN,
         kind: 'whisper-json',
     };
@@ -137,23 +169,59 @@ function parseParakeetTokens(stderr) {
 function runProcess(bin, args, { timeoutMs = 600000 } = {}) {
     return new Promise((resolve) => {
         const started = Date.now();
-        const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let child;
+        try { child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
+        catch (e) { resolve({ ok: false, error: String(e.message || e), stdout: '', stderr: '', latencyMs: Date.now() - started }); return; }
         let stdout = '';
         let stderr = '';
         let settled = false;
-        const settle = (result) => { if (settled) return; settled = true; clearTimeout(timer); resolve(result); };
-        // Bound the cleanup: kill and settle at the timeout. Waiting for 'close' is unbounded —
-        // a grandchild holding the pipes delays it well past the limit (400 ms became 1.50 s).
+        let exited = false;
+        let timeoutRecord = null;
+        let grace = null;
+        const settle = (result) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(grace); resolve(result); };
+        // Decode as UTF-8 across chunk boundaries: `string += Buffer` decodes each chunk on its
+        // own, so a character split between two reads became two U+FFFD and a false error.
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        // Bound the cleanup of the child we own: at the timeout kill it, stop reading its pipes
+        // (a grandchild holding them would keep 'close' away, 400 ms became 1.50 s) and settle
+        // once it has exited and been reaped — never while it can still write its output — or,
+        // if the kernel has not reaped it within KILL_GRACE_MS, settle anyway and say so.
         const timer = setTimeout(() => {
+            timeoutRecord = { ok: false, timedOut: true, error: `timeout after ${timeoutMs}ms` };
             try { child.kill('SIGKILL'); } catch { /* */ }
             try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* */ }
-            settle({ ok: false, timedOut: true, error: `timeout after ${timeoutMs}ms`, stdout, stderr, latencyMs: Date.now() - started });
+            const done = (note) => settle({ ...timeoutRecord, error: timeoutRecord.error + (note || ''), stdout, stderr, latencyMs: Date.now() - started });
+            if (exited) done();
+            else grace = setTimeout(() => done(`; not reaped ${KILL_GRACE_MS}ms after SIGKILL`), KILL_GRACE_MS);
         }, timeoutMs);
         child.stdout.on('data', (d) => { stdout += d; });
         child.stderr.on('data', (d) => { stderr += d; });
+        child.on('exit', () => {
+            exited = true;
+            if (timeoutRecord) settle({ ...timeoutRecord, stdout, stderr, latencyMs: Date.now() - started });
+        });
         child.on('error', (e) => settle({ ok: false, error: String(e.message || e), stdout, stderr, latencyMs: Date.now() - started }));
-        child.on('close', (code) => settle({ ok: code === 0, error: code === 0 ? null : `exit ${code}: ${stderr.trim().slice(0, 300)}`, stdout, stderr, latencyMs: Date.now() - started }));
+        child.on('close', (code) => {
+            if (timeoutRecord) return;
+            settle({ ok: code === 0, error: code === 0 ? null : `exit ${code}: ${stderr.trim().slice(0, 300)}`, stdout, stderr, latencyMs: Date.now() - started });
+        });
     });
+}
+
+/** Whisper's -oj JSON, validated: every segment has text, and the model and the language it
+ *  actually decoded in are the ones asked for (an English-only model forces "en"). Returns
+ *  { transcript } or { error }; an empty transcription array is real silence. */
+function readWhisperJson(data, lang) {
+    if (!data || typeof data !== 'object' || !Array.isArray(data.transcription)) return { error: 'whisper produced no valid JSON transcript' };
+    const bad = data.transcription.findIndex((seg) => !seg || typeof seg !== 'object' || typeof seg.text !== 'string');
+    if (bad >= 0) return { error: `whisper JSON segment ${bad} is malformed (no text)` };
+    const want = requestedLang(lang);
+    const got = data.result && typeof data.result.language === 'string' ? data.result.language.toLowerCase() : null;
+    if (!got) return { error: 'whisper JSON has no resolved language' };
+    if (want !== 'en' && !(data.model && data.model.multilingual === true)) return { error: `whisper ran an English-only model for "${want}"` };
+    if (want !== 'auto' && got !== want) return { error: `whisper decoded "${got}", asked for "${want}"` };
+    return { transcript: data.transcription.map((seg) => seg.text).join(' ').trim() };
 }
 
 /** Run one engine over one clip. Never throws: unavailable/failed engines come back as records. */
@@ -161,36 +229,52 @@ async function runClip(engineId, clip, opts = {}) {
     const engine = engineFor(engineId);
     const base = { engine: engineId, audio: clip.audio, lang: clip.lang || 'en' };
     if (!engine) return { ...base, ok: false, skipped: true, reason: `unknown engine ${engineId} (set SPEECH_BENCH_ENGINE_${String(engineId).toUpperCase()})` };
-    const gate = engine.available();
+    const badTimeout = timeoutProblem(opts.timeoutMs);
+    if (badTimeout) return { ...base, ok: false, error: badTimeout };
+    const gate = engine.available(clip.lang);
     if (!gate.ok) return { ...base, ok: false, skipped: true, reason: gate.reason };
-    const outBase = path.join(os.tmpdir(), `speech-bench-${process.pid}-${Date.now()}`);
-    const args = engine.args(clip.audio, clip.lang, outBase);
-    const run = opts.spawnImpl ? await opts.spawnImpl(engine.bin, args, opts) : await runProcess(engine.bin, args, opts);
-    let transcript = run.stdout || '';
-    let ok = !!run.ok;
-    let error = run.error || null;
+    // Whisper writes into a directory of this run's own, removed whole afterwards: a late
+    // writer (a straggler the engine started) then finds no directory instead of recreating
+    // the output file next to every other run's.
+    let outDir = null;
+    if (engine.kind === 'whisper-json') {
+        try { outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'speech-bench-')); }
+        catch (e) { return { ...base, ok: false, error: `no output directory: ${e.message || e}` }; }
+    }
+    const outBase = outDir ? path.join(outDir, 'out') : null;
+    let transcript = '';
+    let ok = false;
+    let error = null;
+    let run = {};
     try {
+        const args = engine.args(clip.audio, clip.lang, outBase);
+        run = opts.spawnImpl ? await opts.spawnImpl(engine.bin, args, opts) : await runProcess(engine.bin, args, opts);
+        transcript = run.stdout || '';
+        ok = !!run.ok;
+        error = run.error || null;
         if (engine.kind === 'parakeet-tokens') {
             transcript = parseParakeetTokens(run.stderr || '');
         } else if (engine.kind === 'whisper-json') {
-            // Missing or invalid JSON is a failed run, never successful empty speech — and the
-            // output file never survives the clip, valid or not.
+            // Missing, invalid or malformed JSON, or a decode in the wrong language, is a failed
+            // run, never successful empty speech.
             let data = null;
             try { data = JSON.parse(fs.readFileSync(`${outBase}.json`, 'utf8')); } catch { data = null; }
-            if (data && Array.isArray(data.transcription)) {
-                transcript = data.transcription.map((seg) => (seg && seg.text) || '').join(' ').trim();
-            } else {
+            const read = readWhisperJson(data, clip.lang);
+            if (read.error) {
                 ok = false;
-                if (!error) error = 'whisper produced no valid JSON transcript';
+                transcript = '';
+                if (!error) error = read.error;
+            } else {
+                transcript = read.transcript;
             }
         }
     } finally {
-        if (engine.kind === 'whisper-json') { try { fs.rmSync(`${outBase}.json`, { force: true }); } catch { /* */ } }
+        if (outDir) { try { fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* */ } }
     }
     const score = wer(clip.ref, transcript);
     return {
         ...base, ok, error, timedOut: !!run.timedOut, transcript: transcript.trim(),
-        latencyMs: run.latencyMs, audioSec: clip.audioSec || null,
+        latencyMs: run.latencyMs, audioSec: positiveNumber(clip.audioSec) ? clip.audioSec : null,
         caseKind: score.refWords === 0 ? 'silence' : 'speech', ...score,
     };
 }
@@ -203,7 +287,7 @@ function clipProblems(clip) {
     if (!clip || typeof clip !== 'object') return ['row is not an object'];
     if (typeof clip.audio !== 'string' || !clip.audio.trim()) problems.push('audio is required');
     if (typeof clip.ref !== 'string') problems.push('ref is required (use "" for a silence case)');
-    if (!Number.isFinite(Number(clip.audioSec)) || Number(clip.audioSec) <= 0) problems.push('audioSec must be a positive number');
+    if (!positiveNumber(clip.audioSec)) problems.push('audioSec must be a positive number');
     if (clip.lang != null && typeof clip.lang !== 'string') problems.push('lang must be a string');
     return problems;
 }
@@ -221,7 +305,7 @@ async function bench({ clips = [], engines = [], ...opts } = {}) {
 function summarize(records = []) {
     const byEngine = new Map();
     for (const r of records) {
-        if (!byEngine.has(r.engine)) byEngine.set(r.engine, { engine: r.engine, clips: 0, skipped: 0, failed: 0, errors: 0, refWords: 0, latencyMs: 0, audioSec: 0, silenceCases: 0, silenceCorrect: 0, reasons: [] });
+        if (!byEngine.has(r.engine)) byEngine.set(r.engine, { engine: r.engine, clips: 0, skipped: 0, failed: 0, errors: 0, refWords: 0, latencyCases: 0, latencyMs: 0, rateCases: 0, rateLatencyMs: 0, audioSec: 0, silenceCases: 0, silenceCorrect: 0, reasons: [] });
         const g = byEngine.get(r.engine);
         if (r.skipped) { g.skipped++; if (r.reason) g.reasons.push(r.reason); continue; }
         if (!r.ok) { g.failed++; if (r.error) g.reasons.push(r.error); continue; }
@@ -234,18 +318,24 @@ function summarize(records = []) {
         g.clips++;
         g.errors += (r.subs || 0) + (r.dels || 0) + (r.ins || 0);
         g.refWords += r.refWords || 0;
-        g.latencyMs += r.latencyMs || 0;
-        g.audioSec += r.audioSec || 0;
+        // Latency and speed only over the cases that measured them, and speed over cases that
+        // measured both: a clip without a duration must not add its latency to the numerator.
+        if (typeof r.latencyMs === 'number' && Number.isFinite(r.latencyMs) && r.latencyMs >= 0) {
+            g.latencyCases++;
+            g.latencyMs += r.latencyMs;
+            if (positiveNumber(r.audioSec)) { g.rateCases++; g.rateLatencyMs += r.latencyMs; g.audioSec += r.audioSec; }
+        }
     }
     return [...byEngine.values()].map((g) => ({
         engine: g.engine,
         clips: g.clips, skipped: g.skipped, failed: g.failed,
         silence: { cases: g.silenceCases, correctSilent: g.silenceCorrect, falseSpeech: g.silenceCases - g.silenceCorrect },
         wer: g.refWords ? g.errors / g.refWords : null,
-        meanLatencyMs: g.clips ? Math.round(g.latencyMs / g.clips) : null,
-        secondsPerAudioSecond: g.audioSec ? Number((g.latencyMs / 1000 / g.audioSec).toFixed(3)) : null,
+        meanLatencyMs: g.latencyCases ? Math.round(g.latencyMs / g.latencyCases) : null,
+        secondsPerAudioSecond: g.rateCases ? Number((g.rateLatencyMs / 1000 / g.audioSec).toFixed(3)) : null,
+        speedCases: g.rateCases,
         reasons: [...new Set(g.reasons)],
     }));
 }
 
-module.exports = { normalizeWords, wer, engineFor, runClip, bench, summarize, parseParakeetTokens, clipProblems };
+module.exports = { normalizeWords, wer, engineFor, runClip, bench, summarize, parseParakeetTokens, clipProblems, timeoutProblem, MAX_TIMEOUT_MS };

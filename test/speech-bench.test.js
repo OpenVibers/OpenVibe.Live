@@ -6,6 +6,11 @@
 // separately from failures, incomplete corpus rows are rejected, and a missing engine is a
 // skipped record with a reason — simulated by pointing the env at absent paths, never by
 // invoking whatever Parakeet this machine happens to have installed.
+// Review round on 5c1c76c0, one block per point: (1) output split mid-character stays intact,
+// (2) Whisper's segments, model and resolved language are validated, (3) durations must be
+// positive numbers and speed is measured over matching cases, (4) silence-only runs complete
+// with exit 0 and their own report line, (5) a timed-out engine is reaped before the run
+// settles, its output cannot come back, and a bad timeout is refused before anything runs.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -17,24 +22,41 @@ const parakeetBin = path.join(dir, 'parakeet-cli');
 const parakeetModel = path.join(dir, 'parakeet-model.bin');
 const whisperBin = path.join(dir, 'whisper-cli');
 const whisperModel = path.join(dir, 'whisper-model.bin');
+const whisperMulti = path.join(dir, 'whisper-multi.bin');
+const whisperMark = path.join(dir, 'whisper-ran.log');
 // The module reads these env names once at load (the same names transcribe.js uses), so set
 // them before requiring it: absence below is simulated by not writing the files yet.
 process.env.PARAKEET_BIN = parakeetBin;
 process.env.PARAKEET_MODEL = parakeetModel;
 process.env.WHISPER_BIN = whisperBin;
 process.env.WHISPER_MODEL = whisperModel;
+process.env.WHISPER_MODEL_MULTI = whisperMulti;
+process.env.FAKE_WHISPER_MARK = whisperMark;
 process.env.TMPDIR = path.join(dir, 'tmp');
 fs.mkdirSync(process.env.TMPDIR, { recursive: true });
 fs.writeFileSync(whisperModel, 'fake model');
+fs.writeFileSync(whisperMulti, 'fake multilingual model');
 const executable = (p, body) => { fs.writeFileSync(p, `#!/usr/bin/env node\n${body}`); fs.chmodSync(p, 0o755); };
+// whisper.cpp's -oj shape: model.multilingual, params, result.language (what it decoded in;
+// an English-only model forces "en"), transcription[].text.
 executable(whisperBin, `
 const fs = require('fs');
-const at = process.argv.indexOf('-of');
-const base = at >= 0 ? process.argv[at + 1] : null;
+const val = (flag) => { const at = process.argv.indexOf(flag); return at >= 0 ? process.argv[at + 1] : null; };
+const base = val('-of'), lang = val('-l'), model = val('-m');
 const mode = process.env.FAKE_WHISPER_MODE || 'good';
+if (process.env.FAKE_WHISPER_MARK) fs.appendFileSync(process.env.FAKE_WHISPER_MARK, model + '\\n');
+const multilingual = !/\\.en\\.bin$/.test(model);
+const doc = (transcription, extra = {}) => JSON.stringify({ model: { type: 'base', multilingual }, params: { model, language: lang },
+    result: { language: multilingual ? lang : 'en' }, transcription, ...extra });
 if (mode === 'garbage' && base) fs.writeFileSync(base + '.json', 'not json at all');
-if (mode === 'good' && base) fs.writeFileSync(base + '.json', JSON.stringify({ transcription: [{ text: ' the quick brown fox' }] }));
+if (mode === 'good' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the quick brown fox' }]));
+if (mode === 'badseg' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the quick brown fox' }, { offsets: { from: 0, to: 10 } }]));
+if (mode === 'englishonly' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the quick brown fox' }], { model: { type: 'base', multilingual: false }, result: { language: 'en' } }));
+if (mode === 'nolang' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the quick brown fox' }], { result: undefined }));
+if (mode === 'hang') { fs.writeFileSync(process.env.FAKE_WHISPER_INFO, JSON.stringify({ pid: process.pid, base })); setInterval(() => {}, 1000); }
 `);
+const ran = () => (fs.existsSync(whisperMark) ? fs.readFileSync(whisperMark, 'utf8').split('\n').filter(Boolean) : []);
+const clearRan = () => fs.rmSync(whisperMark, { force: true });
 const { normalizeWords, wer, bench, summarize, runClip, parseParakeetTokens, clipProblems } = require('../server/ai/speech-bench');
 
 assert.deepStrictEqual(normalizeWords('Hello,  WORLD! It\'s 42.'), ['hello', 'world', 'it', 's', '42']);
@@ -70,10 +92,14 @@ assert.deepStrictEqual(clipProblems({ audio: 'a.wav', ref: '', audioSec: 2 }), [
 
         // Parakeet's transcript arrives as token lines on stderr, not on stdout.
         executable(parakeetBin, `
-process.stderr.write('t0=0 t1=10 word_start=true "\\u2581the"\\n');
-process.stderr.write('t0=10 t1=20 word_start=true "\\u2581quick"\\n');
-process.stderr.write('t0=20 t1=30 word_start=true "\\u2581red"\\n');
-process.stderr.write('t0=30 t1=40 word_start=true "\\u2581fox"\\n');
+if (process.env.FAKE_PARAKEET_WORDS) {
+    process.stderr.write(Array.from({ length: Number(process.env.FAKE_PARAKEET_WORDS) }, () => 't0=0 t1=10 word_start=true "\\u2581' + process.env.FAKE_PARAKEET_WORD + '"\\n').join(''));
+} else {
+    process.stderr.write('t0=0 t1=10 word_start=true "\\u2581the"\\n');
+    process.stderr.write('t0=10 t1=20 word_start=true "\\u2581quick"\\n');
+    process.stderr.write('t0=20 t1=30 word_start=true "\\u2581red"\\n');
+    process.stderr.write('t0=30 t1=40 word_start=true "\\u2581fox"\\n');
+}
 `);
         fs.writeFileSync(parakeetModel, 'fake model');
         const pk = await runClip('parakeet', clip);
@@ -87,7 +113,7 @@ process.stderr.write('t0=30 t1=40 word_start=true "\\u2581fox"\\n');
             const rec = await runClip('whisper', clip);
             assert.equal(rec.ok, false, `${mode}: ${JSON.stringify(rec)}`);
             assert.match(rec.error, /no valid JSON/, mode);
-            assert.deepStrictEqual(fs.readdirSync(process.env.TMPDIR).filter((f) => f.endsWith('.json')), [], `${mode}: no output file survives`);
+            assert.deepStrictEqual(fs.readdirSync(process.env.TMPDIR).filter((f) => f.endsWith('.json') || f.startsWith('speech-bench-')), [], `${mode}: no output file survives`);
         }
         process.env.FAKE_WHISPER_MODE = 'good';
         const wh = await runClip('whisper', clip);
@@ -146,6 +172,130 @@ process.stderr.write('t0=30 t1=40 word_start=true "\\u2581fox"\\n');
         const cliGood = spawnSync(process.execPath, [path.join(__dirname, '..', 'scripts', 'speech-bench.js'), '--manifest', good, '--engines', 'fake'], { encoding: 'utf8' });
         assert.equal(cliGood.status, 0, cliGood.stderr + cliGood.stdout);
 
-        console.log('speech-bench: normalization, parakeet tokens, whisper JSON, bounded timeout, silence vs failure, corpus rejection');
+        const cli = path.join(__dirname, '..', 'scripts', 'speech-bench.js');
+        const manifest = (name, rows) => { const p = path.join(dir, name); fs.writeFileSync(p, rows.map((r) => JSON.stringify(r)).join('\n') + '\n'); return p; };
+        const failures = [];
+        const point = async (name, fn) => { try { await fn(); } catch (e) { failures.push(`${name}: ${e.message}`); } };
+
+        await point('(1) UTF-8 split across reads', async () => {
+            // Far more than one 64 KiB pipe read: 19-byte words put read boundaries inside a
+            // 3-byte Devanagari character, which per-chunk decoding turned into U+FFFD.
+            const WORD = '\u0928\u092e\u0938\u094d\u0924\u0947';
+            const expected = Array.from({ length: 50000 }, () => WORD).join(' ');
+            const big = path.join(dir, 'big-engine.js');
+            fs.writeFileSync(big, `process.stdout.write(Array.from({ length: 50000 }, () => '${WORD}').join(' '));\n`);
+            process.env.SPEECH_BENCH_ENGINE_BIG = `${process.execPath} ${big} {audio}`;
+            const hiClip = { audio: wav, ref: WORD, lang: 'hi', audioSec: 2 };
+            const custom = await runClip('big', hiClip);
+            assert.equal(custom.ok, true, custom.error);
+            assert.ok(!custom.transcript.includes('\ufffd'), 'custom engine stdout has no replacement characters');
+            assert.ok(custom.transcript === expected, `custom engine stdout intact (${custom.transcript.length} of ${expected.length} chars)`);
+            assert.equal(custom.subs, 0);
+            process.env.FAKE_PARAKEET_WORDS = '50000';
+            process.env.FAKE_PARAKEET_WORD = WORD;
+            try {
+                const pkBig = await runClip('parakeet', hiClip);
+                assert.equal(pkBig.ok, true, pkBig.error);
+                assert.ok(!pkBig.transcript.includes('\ufffd'), 'parakeet stderr has no replacement characters');
+                assert.ok(pkBig.transcript === expected, `parakeet stderr tokens intact (${pkBig.transcript.length} of ${expected.length} chars)`);
+            } finally { delete process.env.FAKE_PARAKEET_WORDS; delete process.env.FAKE_PARAKEET_WORD; }
+        });
+
+        await point('(2) Whisper response shape, model and language', async () => {
+            const hiClip = { audio: wav, ref: 'the quick brown fox', lang: 'hi', audioSec: 2 };
+            for (const [mode, c, re] of [['badseg', clip, /segment 1 is malformed/], ['nolang', clip, /no resolved language/], ['englishonly', hiClip, /English-only model for "hi"/]]) {
+                process.env.FAKE_WHISPER_MODE = mode;
+                const rec = await runClip('whisper', c);
+                assert.equal(rec.ok, false, `${mode}: ${JSON.stringify(rec)}`);
+                assert.match(String(rec.error), re, mode);
+                assert.equal(rec.transcript, '', `${mode}: no transcript scored`);
+                assert.deepStrictEqual(summarize([rec])[0].silence.cases, 0, `${mode}: not counted as silence`);
+            }
+            // Hindi decodes with the multilingual model, as production does, and must come back as "hi".
+            process.env.FAKE_WHISPER_MODE = 'good';
+            clearRan();
+            const hi = await runClip('whisper', hiClip);
+            assert.equal(hi.ok, true, hi.error);
+            assert.deepStrictEqual(ran(), [whisperMulti], 'non-English clip runs WHISPER_MODEL_MULTI');
+            // An English-only multilingual setting is refused before dispatch, and the CLI reports it.
+            const enOnly = path.join(dir, 'ggml-tiny.en.bin');
+            fs.writeFileSync(enOnly, 'fake english-only model');
+            const out = path.join(dir, 'en-only-report.json');
+            clearRan();
+            const r = spawnSync(process.execPath, [cli, '--manifest', manifest('hi.jsonl', [{ audio: 'clip1.wav', ref: 'x', lang: 'hi', audioSec: 2 }]), '--engines', 'whisper', '--out', out],
+                { encoding: 'utf8', env: { ...process.env, WHISPER_MODEL_MULTI: enOnly } });
+            assert.equal(r.status, 2, r.stderr + r.stdout);
+            const [rec] = JSON.parse(fs.readFileSync(out, 'utf8')).records;
+            assert.equal(rec.skipped, true, JSON.stringify(rec));
+            assert.match(rec.reason, /English-only/);
+            assert.deepStrictEqual(ran(), [], 'the English-only model never ran on Hindi');
+        });
+
+        await point('(3) durations are positive numbers; speed over matching cases', async () => {
+            for (const audioSec of ['2', true, [3], Infinity, 0, -1, null]) {
+                assert.deepStrictEqual(clipProblems({ audio: 'a.wav', ref: 'x', audioSec }), ['audioSec must be a positive number'], `audioSec ${JSON.stringify(audioSec)}`);
+            }
+            const sp = (latencyMs, audioSec) => ({ engine: 'x', ok: true, caseKind: 'speech', refWords: 4, subs: 1, dels: 0, ins: 0, transcript: 'a b c d', latencyMs, audioSec });
+            const [mixed] = summarize([sp(1000, 2), sp(3000, null)]);
+            assert.equal(mixed.secondsPerAudioSecond, 0.5, 'latency without a duration stays out of the speed ratio');
+            assert.equal(mixed.meanLatencyMs, 2000);
+            assert.equal(mixed.speedCases, 1);
+            const [strings] = summarize([sp(1000, '2'), sp(1000, '3')]);
+            assert.equal(strings.secondsPerAudioSecond, null, 'string durations are not concatenated into a duration');
+            const [nanLatency] = summarize([sp(Number.NaN, 2), sp(1000, 2)]);
+            assert.equal(nanLatency.secondsPerAudioSecond, 0.5);
+            assert.equal(nanLatency.meanLatencyMs, 1000);
+            delete process.env.FAKE_TRANSCRIPT;
+            const rec = await runClip('fake', { ...clip, audioSec: '2' });
+            assert.equal(rec.audioSec, null, 'a non-number duration is not carried into the record');
+        });
+
+        await point('(4) silence-only runs complete and report correct vs false speech', async () => {
+            const silent = manifest('silence.jsonl', [{ audio: 'clip1.wav', ref: '', lang: 'en', audioSec: 2 }, { audio: 'clip1.wav', ref: '', lang: 'en', audioSec: 3 }]);
+            const quiet = spawnSync(process.execPath, [cli, '--manifest', silent, '--engines', 'fake'], { encoding: 'utf8', env: { ...process.env, FAKE_TRANSCRIPT: '' } });
+            assert.equal(quiet.status, 0, quiet.stderr + quiet.stdout);
+            assert.match(quiet.stdout, /fake: silence=2 correctSilent=2 falseSpeech=0/);
+            assert.doesNotMatch(quiet.stdout, /failed|skipped/);
+            const noisy = spawnSync(process.execPath, [cli, '--manifest', silent, '--engines', 'fake'], { encoding: 'utf8', env: { ...process.env, FAKE_TRANSCRIPT: 'hallucinated words' } });
+            assert.equal(noisy.status, 0, noisy.stderr + noisy.stdout);
+            assert.match(noisy.stdout, /fake: silence=2 correctSilent=0 falseSpeech=2/);
+            const none = spawnSync(process.execPath, [cli, '--manifest', silent, '--engines', 'nope'], { encoding: 'utf8' });
+            assert.equal(none.status, 2, 'nothing completed is still exit 2');
+            assert.match(none.stdout, /nope: failed=0 skipped=2/);
+        });
+
+        await point('(5) timeout cleanup is owned and bounded; bad timeouts refused', async () => {
+            const info = path.join(dir, 'hang.json');
+            process.env.FAKE_WHISPER_MODE = 'hang';
+            process.env.FAKE_WHISPER_INFO = info;
+            try {
+                const rec = await runClip('whisper', clip, { timeoutMs: 400 });
+                assert.equal(rec.timedOut, true, JSON.stringify(rec));
+                assert.ok(rec.latencyMs < 1500, `settled bounded, took ${rec.latencyMs}ms`);
+                const { pid, base } = JSON.parse(fs.readFileSync(info, 'utf8'));
+                assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the timed-out engine is dead and reaped when the run settles');
+                // A late writer (anything the engine left behind) cannot recreate the output.
+                assert.throws(() => fs.writeFileSync(`${base}.json`, '{"transcription":[]}'), { code: 'ENOENT' }, 'the output location is gone');
+                assert.deepStrictEqual(fs.readdirSync(process.env.TMPDIR), [], 'nothing left in the temp dir');
+            } finally { process.env.FAKE_WHISPER_MODE = 'good'; delete process.env.FAKE_WHISPER_INFO; }
+            clearRan();
+            for (const timeoutMs of [-5, 0, 1.5, Number.NaN, Infinity, '400', 2 ** 31]) {
+                const rec = await runClip('whisper', clip, { timeoutMs });
+                assert.equal(rec.ok, false, `timeoutMs ${String(timeoutMs)}`);
+                assert.match(String(rec.error), /invalid timeoutMs/, `timeoutMs ${String(timeoutMs)}`);
+            }
+            assert.deepStrictEqual(ran(), [], 'no engine dispatched with a bad timeout');
+            for (const flag of [['--timeout-ms', 'abc'], ['--timeout-ms', '-5'], ['--timeout-ms', '0'], ['--timeout-ms']]) {
+                const r = spawnSync(process.execPath, [cli, '--manifest', good, '--engines', 'whisper', ...flag], { encoding: 'utf8' });
+                assert.equal(r.status, 1, `${flag.join(' ')}: ${r.stderr}${r.stdout}`);
+                assert.match(r.stderr, /--timeout-ms .*nothing ran/, flag.join(' '));
+            }
+            assert.deepStrictEqual(ran(), [], 'the CLI dispatched nothing with a bad --timeout-ms');
+            const ok = spawnSync(process.execPath, [cli, '--manifest', good, '--engines', 'whisper', '--timeout-ms', '60000'], { encoding: 'utf8' });
+            assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+        });
+
+        if (failures.length) throw new Error(`review points failing:\n  ${failures.join('\n  ')}`);
+        console.log('speech-bench: normalization, parakeet tokens, whisper JSON, bounded timeout, silence vs failure, corpus rejection, review points 1-5');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });
