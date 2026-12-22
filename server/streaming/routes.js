@@ -2238,6 +2238,8 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
                 } catch { /* the history is not the save */ }
             }
         }
+        // A relayed !word on this slot's streams plays the robot it shows now, not the one cached before the save.
+        if (hasOwn(fields, 'bot_attach')) chatRelayService.forgetStageRobots({ managedStreamId: msId });
         // The one PIP an older page sets (pip_source_msid, pip_defaults) becomes the slot's whole PIP list (stream_pips).
         if (hasOwn(req.body, 'pip_source_msid')) {
             let d = {};
