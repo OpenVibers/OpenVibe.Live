@@ -714,6 +714,9 @@ let dvrState = {
                          // seconds; end: null or playable: false → nothing to play it with, it stays on the bar)
     activeAt: null,      // where the recording part starts, in stream seconds (null: no history, the bar is that part)
     playingPart: null,   // the earlier part playing while rewound, or null for the recording part
+    playingFrom: null,   // what the rewound video was attached to: { vodId, at, targetSec } (the recording's VOD and its
+                         // start, in stream seconds, when attached; targetSec: the stream second the seek asked for). A
+                         // recording that rolls to a new part keeps playing the old one, which the bar no longer maps.
     partEnds: {},        // a finished part's end, read from its own recording's length, by VOD id (the history may not carry it)
     recorded: null,      // seconds of the recording part its DVR playlist really has (null: not measured yet)
     serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
@@ -4071,6 +4074,12 @@ function switchToDVR(targetTime, part = null) {
     // its first segment arrives before the element is ready. The click is lost.
     if (leavingLive) video.srcObject = null;
     dvrState.playingPart = part;
+    const attachedAt = part ? Number(part.at) || 0 : (dvrState.activeAt != null ? Number(dvrState.activeAt) || 0 : 0);
+    dvrState.playingFrom = {
+        vodId: part ? (part.vodId != null ? part.vodId : null) : (dvrState.vodId != null ? dvrState.vodId : null),
+        at: attachedAt,
+        targetSec: attachedAt + (Number(targetTime) || 0),
+    };
     if (part) {
         if (part.hls) _playDvrHls(video, targetTime, part.src);
         else _playDvrFile(video, targetTime, part.src);
@@ -4223,6 +4232,7 @@ function jumpToLive() {
 
     dvrState.isLive = true;
     dvrState.playingPart = null;
+    dvrState.playingFrom = null;
 
     // Reset live button
     if (liveBtn) {
@@ -4253,6 +4263,7 @@ function destroyDVR() {
     dvrState.partEnds = {};
     dvrState.activeAt = null;
     dvrState.playingPart = null;
+    dvrState.playingFrom = null;
     dvrState.recorded = null;
     dvrState.serverNow = null;
     dvrState.serverNowAt = 0;
