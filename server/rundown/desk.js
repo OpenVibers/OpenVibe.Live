@@ -182,6 +182,8 @@ async function forgetVod(vodId) {
     const streams = [...new Set(segs.map((s) => Number(s.stream_id)))];
     const episodes = (await db.all('SELECT stream_id FROM rundown_episodes WHERE vod_id = ? OR stream_id = ANY(?)', [id, streams])).map((e) => Number(e.stream_id));
     if (!segIds.length && !episodes.length) return none;
+    // Their days owe a clean-up of their summaries before the rows go (today.js markWithdrawn), kept until it is done.
+    if (segs.length) await require('./today').markWithdrawn(segs);
     if (segIds.length) {
         await db.run("DELETE FROM rundown_reactions WHERE item_type = 'segment' AND item_id = ANY(?)", [segIds]);
         await db.run('DELETE FROM rundown_segments WHERE id = ANY(?)', [segIds]);
@@ -195,7 +197,9 @@ async function forgetVod(vodId) {
         await recountTopic(topicId);
         await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL WHERE id = ?', [topicId]);
     }
-    if (segs.length) await require('./today').forgetTakes(segs);
+    // A clean-up that fails leaves its marks for the next check (today.js retryPending); the write-up itself is gone.
+    try { await require('./today').forgetTakes(segs); }
+    catch (err) { console.warn(`[Rundown] the day summaries of deleted VOD ${id} are cleared at the next check:`, err.message); }
     return { segments: segIds.length, episodes: episodes.length, topics: topics.length };
 }
 

@@ -38,3 +38,60 @@ const rails = js.slice(js.indexOf('function _rdRails(d) {'), js.indexOf('// ─�
 assert.ok(rails.includes('<b class="rd-rank-n" aria-hidden="true">${i + 1}</b>') && rails.includes("${t.streamers} streamer") && rails.includes("${t.takes} take"), 'a ranked row says its place and what it rests on');
 assert.ok(css.includes('.rd-rank {') && /\.rd-rank \{[^}]*min-height: 52px/.test(css), 'and is a full touch target');
 console.log('rundown day on the front page: OK');
+
+// ── warm-deletion-visibility: a take deleted after the front page was drawn (and cached) leaves it at once ──
+// The server-rendered /rundown and GET /api/rundown/day/today, both warm, then the streamer deletes the take: neither
+// the page cache (server/seo/pages.js) nor the Today card (server/rundown/today.js) nor a stored HTTP copy keeps it.
+(async () => {
+    const http = require('http');
+    const express = require('express');
+    const quiet = console.log;
+    console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
+    console.warn = () => {};
+    const db = require('../server/db/database');
+    const authMod = require('../server/auth/auth');
+    authMod.optionalAuth = (req, res, next) => next();
+    const media = require('../server/media-client');
+    media.request = async () => { throw new media.MediaApiError('stubbed', 0, null); };
+    await db.initDb();
+    await db.createUser({ username: 'warmgoose', email: 'warmgoose@x', password_hash: 'x', display_name: 'warmgoose', stream_key: 'warmgoose'.padEnd(32, '0') });
+    const uid = Number((await db.get('SELECT id FROM users WHERE username = ?', ['warmgoose'])).id);
+    await db.ensureChannel(uid);
+    const sid = Number((await db.createStream({ user_id: uid, title: 'Warm', category: 'Just Chatting', protocol: 'rtmp' })).lastInsertRowid);
+    const now = Date.now();
+    const at = new Date(now - 60000).toISOString().replace('T', ' ').slice(0, 19);
+    const add = async (text) => Number((await db.get(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        VALUES (?, ?, NULL, 10, 60, ?, ?, ?, 4, '[]', NULL, ?, 'live') RETURNING id`, [sid, uid, text, `${text}.`, text, at])).id);
+    await add('A warm take that stays');
+    const secret = await add('WARMSECRET fridge code');
+    const today = require('../server/rundown/today');
+    const card = await today.refresh(today.utcDay(now), { now, force: true, ai: async (_w, input) => ({
+        headline: 'A warm day', summary: input.takes.map((t) => `${t.streamer} said ${t.take}.`).join(' '),
+        highlights: input.takes.map((t) => ({ take_id: t.take_id, line: t.take })),
+    }) });
+    assert.match(JSON.stringify(card), /WARMSECRET/);
+
+    const app = express();
+    app.use('/api/rundown', require('../server/rundown/routes'));
+    require('../server/seo').register(app);
+    const server = http.createServer(app).listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const get = async (p) => { const r = await fetch(base + p); return { cache: r.headers.get('cache-control') || '', body: await r.text() }; };
+    const unstored = (cache, what) => assert.ok(/no-store|no-cache/.test(cache) && !/stale-while-revalidate/.test(cache) && !/max-age=[1-9]/.test(cache), `${what}: no copy may be served without asking again (${cache})`);
+    try {
+        for (let i = 0; i < 2; i++) {   // the second read is the warm one, from the page cache
+            const page = await get('/rundown');
+            assert.match(page.body, /WARMSECRET/, 'the take and its card are on the page before the delete');
+            unstored(page.cache, '/rundown');
+            const dayRes = await get('/api/rundown/day/today?limit=100');
+            assert.match(dayRes.body, /WARMSECRET/);
+            unstored(dayRes.cache, 'the day');
+        }
+        await require('../server/rundown/delete').deleteTake(secret, { id: uid });
+        assert.doesNotMatch((await get('/rundown')).body, /WARMSECRET/, 'the warm page forgets the deleted take at once');
+        assert.doesNotMatch((await get('/api/rundown/day/today?limit=100')).body, /WARMSECRET/, 'and so does the day, its Today card included');
+    } finally { server.close(); }
+    quiet('rundown day front: a deleted take leaves the warm page and the day at once: OK');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

@@ -1303,6 +1303,16 @@ const _cache = new Map(); // path (with ?page=N) -> rendered page and its cache 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX = 500;
 function _cacheGet(key) { const e = _cache.get(key); return e && (Date.now() - e.at) < e.ttl ? e : null; }
+const _isRundown = (key) => key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?');
+let _rundownEpoch = 0;
+/**
+ * A Rundown take, episode or VOD was deleted (server/rundown/today.js forgetTakes): no cached Rundown page keeps its
+ * words. A render that began before it is sent once but never cached (the epoch it began in is gone).
+ */
+function invalidateRundown() {
+    _rundownEpoch++;
+    for (const key of _cache.keys()) if (_isRundown(key)) _cache.delete(key);
+}
 function _cacheSet(key, entry) {
     if (_cache.size >= CACHE_MAX) { const first = _cache.keys().next().value; _cache.delete(first); }
     _cache.set(key, entry);
@@ -1393,6 +1403,7 @@ async function middleware(req, res, next) {
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
     const noStore = req.liveIdentity || req.liveLocalProfile;
+    const epoch = _rundownEpoch;
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
@@ -1410,7 +1421,8 @@ async function middleware(req, res, next) {
         if (now >= registryExpiresAt) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        // A Rundown page may hold a take its streamer deletes the next moment: a stored copy is always checked first.
+        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : (_isRundown(p) ? 'public, no-cache' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`));
         res.set('Link', link);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', csp);
@@ -1435,7 +1447,7 @@ async function middleware(req, res, next) {
         const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
         const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt };
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
-            if (!noStore && ttl > 0) _cacheSet(key, entry);
+            if (!noStore && ttl > 0 && !(_isRundown(key) && epoch !== _rundownEpoch)) _cacheSet(key, entry);
             return;
         }
         // Only glossary metadata carries a hard deadline. If it expired during
@@ -1453,4 +1465,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, invalidateRundown, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

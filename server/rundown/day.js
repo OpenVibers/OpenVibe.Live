@@ -65,20 +65,69 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
 /** Where the day's cited summary is cached (deleting a take of that day drops it: server/rundown/today.js forgetTakes). */
 const summaryKey = (date) => `rundown_day_summary:${date}`;
 
+/**
+ * The takes a stored day summary (this file's cited summary, today.js's Today card) was written from, checked now:
+ * { exist, public }. exist: every one of them is still a row (a deleted take is gone; a hidden or private one is
+ * not). public: every one is still live and public, dayData's own rule for a reader with no account. A summary is
+ * stored and served only while its takes are public, and dropped once one of them is gone, so a deleted or
+ * withdrawn take takes its derived words with it whatever order the writer and the delete ran in. A summary that
+ * does not list its takes (one from before they did) cannot be checked: it is neither.
+ */
+async function sources(ids) {
+    const want = [...new Set((Array.isArray(ids) ? ids : []).map(Number))];
+    if (!want.length || want.some((id) => !Number.isSafeInteger(id) || id <= 0)) return { exist: false, public: false };
+    const row = await db.get(`SELECT COUNT(DISTINCT s.id) AS n,
+            COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'live' AND st.id IS NOT NULL AND u.id IS NOT NULL
+                AND COALESCE(sh.audience, 'public') = 'public' AND COALESCE(vis.vod_audience, 'public') = 'public') AS pub
+        FROM rundown_segments s LEFT JOIN streams st ON st.id = s.stream_id LEFT JOIN users u ON u.id = s.user_id
+        LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(s.stream_id AS text)
+        LEFT JOIN rundown_visibility vis ON vis.stream_id = s.stream_id
+        WHERE s.id = ANY(?)`, [want]);
+    return { exist: Number(row && row.n) === want.length, public: Number(row && row.pub) === want.length };
+}
+const sourcesPublic = async (ids) => (await sources(ids)).public;
+
+/** A stored summary's raw value, and its removal only if it is still that value (a newer one written meanwhile stays). */
+async function storedRaw(key) {
+    const row = await db.get('SELECT value FROM site_settings WHERE key = ?', [key]);
+    return row ? row.value : null;
+}
+async function dropIfUnchanged(key, raw) {
+    const r = await db.run('DELETE FROM site_settings WHERE key = ? AND value = ?', [key, raw]);
+    return Boolean(r && r.changes);
+}
+
+/**
+ * Store a summary written from the takes `ids`, bound to them: not stored when one of them is no longer public, and
+ * removed again when one went while it was being stored (a delete that ran its clean-up between this writer's read
+ * and its write finds nothing to drop; this check after the write is what catches it). → stored or not.
+ */
+async function storeBound(key, value, ids) {
+    if (!await sourcesPublic(ids)) return false;
+    const raw = JSON.stringify(value);
+    await db.setSetting(key, raw);
+    if (await sourcesPublic(ids)) return true;
+    await dropIfUnchanged(key, raw);
+    return false;
+}
+
 async function summary(date, takes) {
     if (takes.length < 3) return { status: 'too_few_takes', minimum: 3, takes: takes.length, sentences: [] };
     const ended = Date.parse(`${date}T23:59:59Z`) < Date.now();
     const key = summaryKey(date);
     let cached = null;
     try { cached = parseJson(await db.getSetting(key), null); } catch { /* cache is best effort */ }
-    if (cached && (ended || Date.now() - Number(cached.generated_at) < 3600000)) return cached;
+    // Served only while every take it was written from is still public (sources above).
+    if (cached && (ended || Date.now() - Number(cached.generated_at) < 3600000) && Array.isArray(cached.source_ids)
+        && await sourcesPublic(cached.source_ids)) return cached;
     const enabled = await db.getSetting('ai_rundown_day_summary_enabled');
     if (!['true', '1'].includes(String(enabled))) return { status: 'disabled', sentences: [] };
     const llm = require('../ai/llm');
     if (!await llm.isEnabled() || !await llm.bulkWithinBudget()) return { status: 'unavailable', sentences: [] };
     // Reuse the Rundown's existing structured writing task and AI client. Take ids are included in the source
     // labels; citations are accepted only when the model returns them verbatim as [takes: id,id].
-    const input = { topic: `AI Today's UTC day ${date}`, takes: takes.slice(0, 30).map((t) => ({
+    const fed = takes.slice(0, 30);
+    const input = { topic: `AI Today's UTC day ${date}`, takes: fed.map((t) => ({
         streamer: t.channel.username, when: t.time, what: `[take:${t.id}] ${t.what}`, take: t.take,
         quote: t.topic && t.topic.title ? `Topic: ${t.topic.title}` : null,
     })) };
@@ -97,8 +146,10 @@ async function summary(date, takes) {
     }).filter(Boolean).slice(0, 5);
     const channelByTake = new Map(takes.map((t) => [t.id, t.channel.id]));
     for (const sentence of sentences) sentence.channel_ids = [...new Set(sentence.take_ids.map((id) => channelByTake.get(id)).filter((id) => id != null))];
-    const result = { status: sentences.length ? 'ready' : 'unavailable', generated_at: Date.now(), sentences };
-    if (sentences.length) await db.setSetting(key, JSON.stringify(result));
+    // source_ids: every take the model read, so a delete can tell whether this summary used one (today.js forgetTakes).
+    const result = { status: sentences.length ? 'ready' : 'unavailable', generated_at: Date.now(), sentences, source_ids: fed.map((t) => Number(t.id)) };
+    // A take that went (or stopped being public) while this was written takes the summary with it.
+    if (sentences.length && !await storeBound(key, result, result.source_ids)) return { status: 'unavailable', sentences: [] };
     return result;
 }
 
@@ -107,9 +158,12 @@ async function getDay(date, opts = {}) {
     const offset = Math.max(0, parseInt(opts.offset, 10) || 0);
     const limit = Math.max(1, Math.min(100, parseInt(opts.limit, 10) || 50));
     const { all, total } = await dayData(date, { ...opts, offset, limit });
-    const summaryRows = offset === 0 && limit >= 100 ? all : (await dayData(date, { viewer: opts.viewer, offset: 0, limit: 100 })).all;
+    // The summary is stored once for everyone, so it is written from the public takes only: a signed-in streamer's own
+    // private takes are in their timeline, never in the shared summary.
+    const signedIn = Boolean(opts.viewer && opts.viewer.userId);
+    const summaryRows = offset === 0 && limit >= 100 && !signedIn ? all : (await dayData(date, { offset: 0, limit: 100 })).all;
     const summaryData = await summary(date, summaryRows);
     return { date, summary: summaryData, timeline: { items: all, total, offset, limit, next_offset: offset + all.length < total ? offset + all.length : null } };
 }
 
-module.exports = { getDay, dayData, summary, summaryKey, validDate, splitSentences, watchIdMap };
+module.exports = { getDay, dayData, summary, summaryKey, sources, sourcesPublic, storedRaw, dropIfUnchanged, storeBound, validDate, splitSentences, watchIdMap };

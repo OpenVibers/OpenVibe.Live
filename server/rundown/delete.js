@@ -20,9 +20,17 @@ function receipt(episodes, takes, days = 0) {
     return { episodes: e, takes: t, day_summaries: d, message: parts.length ? `Deleted ${parts.join(' and ')}${cleared}` : 'Nothing to delete' };
 }
 
-/** A summary written from deleted takes goes with them (server/rundown/today.js forgetTakes): the days it cleared. */
+/**
+ * A summary written from deleted takes goes with them (server/rundown/today.js): withdraw() marks their days before the
+ * rows go, forgetSummaries() clears them after. A clean-up that fails does not fail the delete: the marks stay, the
+ * cards are not served meanwhile (today.get checks their takes) and the next check finishes it. → the days cleared now.
+ */
+async function withdraw(segs) {
+    await require('./today').markWithdrawn(segs);
+}
 async function forgetSummaries(segs) {
-    return require('./today').forgetTakes(segs);
+    try { return await require('./today').forgetTakes(segs); }
+    catch (err) { console.warn('[Rundown] the day summaries of deleted takes are cleared at the next check:', err.message); return 0; }
 }
 
 /** The topics these takes were filed under, recounted; a topic left with nothing is removed. */
@@ -61,6 +69,7 @@ async function deleteTake(segmentId, user) {
     const seg = await db.get('SELECT id, stream_id, user_id, topic_id, said_at FROM rundown_segments WHERE id = ?', [Number(segmentId)]);
     if (!seg) throw Object.assign(new Error('No such take'), { status: 404 });
     if (Number(seg.user_id) !== Number(user.id)) throw Object.assign(new Error('Not your take'), { status: 403 });
+    await withdraw([seg]);
     await db.run("DELETE FROM rundown_reactions WHERE item_type = 'segment' AND item_id = ?", [seg.id]);
     await db.run('DELETE FROM rundown_segments WHERE id = ?', [seg.id]);
     await recountTopics(seg.topic_id ? [seg.topic_id] : []);
@@ -78,6 +87,7 @@ async function deleteEpisode(streamId, user) {
     if (Number(owner) !== Number(user.id)) throw Object.assign(new Error('Not your episode'), { status: 403 });
     const segs = await db.all('SELECT id, topic_id, said_at FROM rundown_segments WHERE stream_id = ?', [id]);
     const segIds = segs.map((s) => Number(s.id));
+    await withdraw(segs);
     if (segIds.length) await db.run("DELETE FROM rundown_reactions WHERE item_type = 'segment' AND item_id = ANY(?)", [segIds]);
     await db.run("DELETE FROM rundown_reactions WHERE item_type = 'episode' AND item_id = ?", [id]);
     if (segIds.length) await db.run('DELETE FROM rundown_segments WHERE id = ANY(?)', [segIds]);
@@ -95,6 +105,7 @@ async function deleteAll(user, { keepOut = false } = {}) {
     const eps = await db.all('SELECT stream_id FROM rundown_episodes WHERE user_id = ?', [user.id]);
     const segs = await db.all('SELECT id, topic_id, stream_id, said_at FROM rundown_segments WHERE user_id = ?', [user.id]);
     const segIds = segs.map((s) => Number(s.id));
+    await withdraw(segs);
     if (segIds.length) await db.run("DELETE FROM rundown_reactions WHERE item_type = 'segment' AND item_id = ANY(?)", [segIds]);
     const epIds = eps.map((e) => Number(e.stream_id));
     if (epIds.length) await db.run("DELETE FROM rundown_reactions WHERE item_type = 'episode' AND item_id = ANY(?)", [epIds]);

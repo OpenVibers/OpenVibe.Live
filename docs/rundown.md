@@ -142,10 +142,17 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 | **All my Rundown** | **Delete my Rundown** in Your Rundown | every take and episode of theirs, and the after-show reports, plus an offer to also "Keep me out" from now on (`keep_out`) |
 
 - **Deleted is deleted.** The rows are removed, not hidden. Topics recount and a topic left with nothing is removed, its page cleared. The sharing row goes with the episode.
-- **The day's summaries go too.** "Today's rundown" card and the day's cited summary are stored per day. A card
-  written from a deleted take is removed, and so is that day's cited summary (a card lists the takes it read; one
-  from before it did is removed whenever a take of its day goes). Today's card is written again at the next check from
-  what is left; a past day keeps no card. A deleted VOD does the same (`today.forgetTakes`).
+- **The day's summaries go too.** "Today's rundown" card and the day's cited summary are stored per day, and each
+  lists every take it was written from (`take_ids`, `source_ids`). One is stored and served only while all of those
+  takes are still public, so a take deleted (or made private) while the AI was writing leaves nothing behind,
+  whichever finished first. A delete marks each day of its takes before the rows go, then drops a summary that read a
+  deleted take (or one from before summaries listed their takes); one that never read it stays, and so does a clean
+  one written meanwhile. If that clean-up fails, the delete still succeeds, the summary is not served, and the day's
+  mark stays until the Today job's next check (every 5 minutes) finishes it; a deleted VOD whose write-up could not be
+  dropped is retried the same way. Today's card is written again at the next check from what is left; a past day keeps
+  no card (`server/rundown/today.js` `markWithdrawn`, `forgetTakes`, `retryPending`).
+- **No stale copies.** A delete empties the cached Rundown pages at once, and neither those pages nor
+  `GET /api/rundown/day/:date` let another cache keep a copy without asking again (`Cache-Control: public, no-cache`).
 - **The receipt:** "Deleted 1 episode and 12 takes", and "…, and cleared the summary of 1 day" when a summary went.
 - **The VOD stays.** Deleting a write-up never touches the recording.
 - **The desk does not write that stream up again** unless the streamer asks: `POST /api/rundown/restore` ("Write this stream up again") lets the desk read that stream once more.
@@ -185,11 +192,12 @@ workflow from up to 30 of the day's takes (sampled across the day when there are
 The job checks every 5 minutes, writes the first card once the day has a visible take, and after that rewrites
 it at most every 30 minutes and only when a take newer than the stored card has arrived; it starts nothing under
 `LIVE_DRILL`. The stored words go through the same public-text filter as the rest of the Rundown and a card that
-fails the explicit-content check is never stored or served. `null` means no card yet (too few takes, AI off, or the
-job has not run). The page's server render shows the same card (kit markup, `server/rundown/today.js:ssrHtml`).
+fails the explicit-content check is never stored or served, nor is one whose takes are not all still public (see
+Deleting). `null` means no card yet (too few takes, AI off, or the job has not run). The page's server render shows the same card (kit markup, `server/rundown/today.js:ssrHtml`).
 
 The older `summary` (sentences with citations) is owner-switch controlled by the owner-only site setting
-`ai_rundown_day_summary_enabled` (default off), is cached per UTC day, refreshes at most hourly while that day is
+`ai_rundown_day_summary_enabled` (default off), is written from the day's public takes only (it is cached once for
+everyone), is cached per UTC day while every take it read is still public, refreshes at most hourly while that day is
 live and remains fixed after it ends. Days with fewer than three visible takes return `summary.status:
 "too_few_takes"`. Each generated sentence carries `take_ids`; sentences without valid take citations or which fail
 the existing explicit-content check are omitted; each sentence also includes `channel_ids` for channel links. When

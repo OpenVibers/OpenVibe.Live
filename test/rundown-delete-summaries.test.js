@@ -6,6 +6,10 @@
  * cited summary; a card that never read it stays; a card from before cards listed their takes is dropped. This holds
  * for one take, one episode, all of a streamer's Rundown and a deleted VOD, and the receipt says what was cleared.
  *
+ * A stored summary is bound to the takes it was written from: it is stored and served only while they are all still
+ * public, whatever order a writer and a delete run in (writer-withdrawal-both-orders); a clean rewrite and a card that
+ * never read the take stay; a clean-up that fails is kept and finished at the next check (cleanup-failure-retry).
+ *
  *   node --import ./test/helpers/pg-preload.mjs test/rundown-delete-summaries.test.js
  */
 const assert = require('assert');
@@ -83,10 +87,10 @@ const db = require('../server/db/database');
     await take(gStream, goose, `${D5} 10:00:00`, 'One more fridge thought');
     const old = { status: 'ready', version: today.CARD_VERSION, written_by: 'ai', date: D5, headline: 'Old card', summary: 'delsumgoose talked fridges.', highlights: [], generated_at: 1, latest_take_id: 1, take_count: 1, take_sample: 1 };
     await db.setSetting(today.KEY(D5), JSON.stringify(old));
-    assert.ok(await today.get(D5), 'the old card is served before the delete');
+    assert.strictEqual(await today.get(D5), null, 'an old card cannot say what it read, so it is never served');
     const r3 = await del.deleteAll({ id: goose });
     assert.strictEqual(r3.day_summaries, 1);
-    assert.strictEqual(await today.get(D5), null, 'an old card on a day with a deleted take is dropped');
+    assert.strictEqual(await db.getSetting(today.KEY(D5)), null, 'an old card on a day with a deleted take is dropped');
     assert.ok(await today.get(D1), 'ann\'s rewritten day, which no longer read goose, stays');
     assert.deepStrictEqual(await today.get(D2), c2);
     assert.strictEqual(del.receipt(0, 0, 0).message, 'Nothing to delete');
@@ -100,6 +104,117 @@ const db = require('../server/db/database');
     await desk.forgetVod(4711);
     assert.strictEqual(await today.get(D6), null, 'the deleted VOD\'s takes leave the day\'s card');
     assert.strictEqual(await db.getSetting(day.summaryKey(D6)), null, 'and its cited summary');
+
+    // ── writer-withdrawal-both-orders: a card or a cited summary is bound to the takes it was written from ──
+    const D7 = '2026-11-17';
+    const wStream = await stream(ann, 'Writer race');
+    const wKeep = await take(wStream, ann, `${D7} 09:00:00`, 'A take that stays');
+    const wGone1 = await take(wStream, ann, `${D7} 10:00:00`, 'RACESECRET one');
+    // Order 1: the delete, its clean-up included, ends while the AI writes (after the writer read the takes).
+    const late = await today.refresh(D7, { now: Date.parse(`${D7}T12:00:00Z`), force: true, ai: async (_w, input) => {
+        await del.deleteTake(wGone1, { id: ann });
+        return { headline: 'Late', summary: input.takes.map((t) => `${t.streamer} said ${t.take}.`).join(' '), highlights: input.takes.map((t) => ({ take_id: t.take_id, line: t.take })) };
+    } });
+    assert.strictEqual(late, null, 'a card written from a take deleted meanwhile is not returned');
+    assert.strictEqual(await db.getSetting(today.KEY(D7)), null, 'nor stored: the deleted take\'s words are nowhere');
+    assert.strictEqual(await today.get(D7), null);
+    // Order 2: the delete lands right after the card is stored, before anything else.
+    const wGone2 = await take(wStream, ann, `${D7} 11:00:00`, 'RACESECRET two');
+    const realSet = db.setSetting;
+    db.setSetting = async (k, v) => {
+        const r = await realSet(k, v);
+        if (k === today.KEY(D7)) { db.setSetting = realSet; await del.deleteTake(wGone2, { id: ann }); }
+        return r;
+    };
+    const early = await cardFor(D7, Date.parse(`${D7}T13:00:00Z`));
+    db.setSetting = realSet;
+    assert.strictEqual(early, null);
+    assert.doesNotMatch(String(await db.getSetting(today.KEY(D7))), /RACESECRET/, 'stored, then withdrawn: nothing of it stays');
+    assert.strictEqual(await today.get(D7), null);
+    // Benign: the same writer run after the delete writes a clean card, and a late clean-up of that day keeps it.
+    const clean = await cardFor(D7, Date.parse(`${D7}T14:00:00Z`));
+    assert.deepStrictEqual(clean.take_ids, [wKeep], 'the rebuild reads only what is left');
+    await today.markWithdrawn([{ said_at: `${D7} 10:00:00` }]);
+    assert.strictEqual(await today.retryPending(), 0);
+    assert.deepStrictEqual(await today.get(D7), clean, 'a clean rebuild survives a late clean-up of its day');
+    assert.strictEqual(await db.getState(today.PENDING + D7), null, 'and the day owes nothing');
+    // A clean card a writer stores while the clean-up looks at the stale one is not lost with it.
+    const stale = { ...clean, headline: 'Stale', summary: 'RACESECRET again', take_ids: [wKeep, wGone1], generated_at: 1 };
+    await realSet(today.KEY(D7), JSON.stringify(stale));
+    const realGet = db.get, realGetSetting = db.getSetting;
+    let swapped = false;
+    const swap = async (out) => { if (!swapped) { swapped = true; await realSet(today.KEY(D7), JSON.stringify(clean)); } return out; };
+    db.get = async (sql, params) => { const out = await realGet(sql, params); return /site_settings/.test(sql) && Array.isArray(params) && params[0] === today.KEY(D7) ? swap(out) : out; };
+    db.getSetting = async (k) => { const out = await realGetSetting(k); return k === today.KEY(D7) ? swap(out) : out; };
+    try { await today.forgetTakes([{ id: wGone1, said_at: `${D7} 10:00:00` }]); } finally { db.get = realGet; db.getSetting = realGetSetting; }
+    assert.ok(swapped);
+    assert.deepStrictEqual(await today.get(D7), clean, 'the clean card written meanwhile stays');
+    // The cited summary: the same binding, through the day's own writer.
+    const sStream = await stream(ann, 'Summary race');
+    const sTakes = [];
+    for (const [i, text] of ['Sum one', 'Sum two', 'SUMSECRET three'].entries()) sTakes.push(await take(sStream, ann, `2026-11-19 0${i + 1}:00:00`, text));
+    const llm = require('../server/ai/llm');
+    const ais = require('../server/ai/ai-service');
+    const realLlm = { isEnabled: llm.isEnabled, bulkWithinBudget: llm.bulkWithinBudget }, realStructured = ais.structured;
+    llm.isEnabled = async () => true;
+    llm.bulkWithinBudget = async () => true;
+    await db.setSetting('ai_rundown_day_summary_enabled', 'true');
+    const said = (ids) => ({ summary: `Ann talked. [takes: ${ids[0]}] Then SUMSECRET came up. [takes: ${ids[2]}]` });
+    try {
+        ais.structured = async () => { await del.deleteTake(sTakes[2], { id: ann }); return said(sTakes); };
+        const racing = await day.summary('2026-11-19', (await day.dayData('2026-11-19', { limit: 100 })).all);
+        assert.deepStrictEqual(racing.sentences, [], 'a summary of a take deleted while it was written is not shown');
+        assert.strictEqual(await db.getSetting(day.summaryKey('2026-11-19')), null, 'nor stored');
+        sTakes[2] = await take(sStream, ann, '2026-11-19 04:00:00', 'Sum four');
+        ais.structured = async () => said(sTakes);
+        const fine = await day.summary('2026-11-19', (await day.dayData('2026-11-19', { limit: 100 })).all);
+        assert.strictEqual(fine.status, 'ready');
+        assert.deepStrictEqual(fine.source_ids, [sTakes[0], sTakes[1], sTakes[2]], 'a summary lists every take it read');
+        await today.forgetTakes([{ id: wGone1, said_at: '2026-11-19 00:00:00' }]);
+        assert.ok(await db.getSetting(day.summaryKey('2026-11-19')), 'a summary that never read a deleted take stays');
+        ais.structured = async () => { throw new Error('a cached summary is served without asking again'); };
+        assert.deepStrictEqual(await day.summary('2026-11-19', (await day.dayData('2026-11-19', { limit: 100 })).all), fine);
+        await db.run('DELETE FROM rundown_segments WHERE id = ?', [sTakes[1]]);
+        assert.deepStrictEqual((await day.summary('2026-11-19', (await day.dayData('2026-11-19', { limit: 100 })).all)).sentences, [], 'a cached summary whose take is gone is not served');
+    } finally { Object.assign(llm, realLlm); ais.structured = realStructured; await db.setSetting('ai_rundown_day_summary_enabled', 'false'); }
+
+    // ── cleanup-failure-retry: a clean-up that fails does not fail the delete, is kept, and is finished later ──
+    const D8 = '2026-11-18';
+    const fStream = await stream(ann, 'Flaky');
+    const fKeep = await take(fStream, ann, `${D8} 09:00:00`, 'Flaky stays');
+    const fGone = await take(fStream, ann, `${D8} 10:00:00`, 'FLAKYSECRET');
+    await cardFor(D8, Date.parse(`${D8}T12:00:00Z`));
+    await realSet(day.summaryKey(D8), JSON.stringify({ status: 'ready', generated_at: Date.now(), sentences: [{ text: 'FLAKYSECRET cited.', take_ids: [fGone] }], source_ids: [fKeep, fGone] }));
+    const realRun = db.run, realDeleteSetting = db.deleteSetting;
+    const broken = () => { throw new Error('the database went away'); };
+    db.run = async (sql, params) => (/DELETE FROM site_settings/.test(sql) ? broken() : realRun(sql, params));
+    db.deleteSetting = async (k) => (/^rundown_(today|day_summary):/.test(k) ? broken() : realDeleteSetting(k));
+    let r4;
+    try { r4 = await del.deleteTake(fGone, { id: ann }); } finally { db.run = realRun; db.deleteSetting = realDeleteSetting; }
+    assert.strictEqual(r4.takes, 1, 'the take is deleted even though its day\'s clean-up failed');
+    assert.strictEqual(await today.get(D8), null, 'the card that read it is not served meanwhile');
+    assert.ok(await db.getState(today.PENDING + D8), 'the day keeps owing its clean-up');
+    assert.strictEqual(await today.retryPending(), 1, 'the next check finishes it');
+    assert.strictEqual(await db.getSetting(today.KEY(D8)), null);
+    assert.strictEqual(await db.getSetting(day.summaryKey(D8)), null);
+    assert.strictEqual(await db.getState(today.PENDING + D8), null, 'and the day owes nothing more');
+    // A deleted VOD whose write-up could not be dropped at all is tried again too (media-proxy/purge.js).
+    const D9 = '2026-11-20';
+    const vStream2 = await stream(ann, 'Recorded again');
+    await take(vStream2, ann, `${D9} 15:00:00`, 'VODSECRET take', 4712);
+    await cardFor(D9, Date.parse(`${D9}T16:00:00Z`));
+    const purge = require('../server/media-proxy/purge');
+    const realForget = desk.forgetVod;
+    desk.forgetVod = async () => { throw new Error('the database went away'); };
+    try { await purge.afterDelete('vod', 4712); } finally { desk.forgetVod = realForget; }
+    assert.ok(await db.get('SELECT 1 FROM rundown_segments WHERE vod_id = 4712'), 'the failed purge left the take');
+    await today.retryPending();
+    assert.ok(!await db.get('SELECT 1 FROM rundown_segments WHERE vod_id = 4712'), 'the next check drops it');
+    assert.strictEqual(await db.getSetting(today.KEY(D9)), null, 'and the card written from it');
+    assert.strictEqual(await db.getState(`${today.PENDING_VOD}4712`), null);
+    // Unaffected siblings: cards of days no delete touched stay.
+    assert.deepStrictEqual(await today.get(D2), c2);
+    assert.deepStrictEqual(await today.get(D7), clean);
 
     // Nothing to forget changes nothing.
     assert.strictEqual(await today.forgetTakes([]), 0);
