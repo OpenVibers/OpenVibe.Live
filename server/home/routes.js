@@ -155,20 +155,22 @@ async function heroMedia() {
 async function publicMomentOwner(vodId, signal) {
     const id = Number(vodId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
-    let vod;
     try {
-        const result = await media.getVod(id, { signal });
-        vod = result?.vod || result;
-    } catch (err) {
-        return err.status === 404 || err.status === 410 ? null : undefined;
-    }
-    if (!vod || Number(vod.id) !== id || (vod.app_id != null && vod.app_id !== media.MEDIA_APP_ID)) return undefined;
-    if (vod.visibility == null && vod.is_public == null) return undefined;
-    if (!require('../media-proxy/lookups').isPublic(vod)) return null;
-    if (vod.is_public != null && ![1, '1', true].includes(vod.is_public)) return null;
-    if (vod.user_id === null) return null;
-    const owner = Number(vod.user_id);
-    return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
+        // Live owns the broadcaster binding. Media confirms only the current audience
+        // of this exact finalized recording part, without serializing its details.
+        const binding = await db.get(`SELECT MIN(s.id) AS stream_id, MIN(s.user_id) AS user_id
+            FROM stream_history h JOIN streams s ON s.id = h.stream_id
+            WHERE h.kind = 'part' AND h.vod_id = ?
+            HAVING MIN(s.id) = MAX(s.id) AND COUNT(h.end_sec) = COUNT(*)`, [id]);
+        if (!binding) return undefined;
+        const proof = await media.rundownSourceAuthority(Number(binding.stream_id), id, { signal });
+        if (proof?.exists === false && proof.visibility === null) return null;
+        if (proof?.exists !== true) return undefined;
+        if (['private', 'link', 'people'].includes(proof.visibility)) return null;
+        if (proof.visibility !== 'public') return undefined;
+        const owner = Number(binding.user_id);
+        return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
+    } catch { return undefined; }
 }
 
 async function heroMomentPicks() {

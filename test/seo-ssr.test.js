@@ -485,12 +485,16 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date, take_ids: [take, other],
             headline: 'Workshop card', summary: 'Paint dried.', highlights: [{ take_id: take, stream_id: stream, line: 'Dry paint' }] }));
         assert.match((await get('/rundown')).body, /Workshop card/);
+        require('../server/seo/pages')._clearCache();
+        const aliases = ['/rundown/topics', '/rundown?page=2&topic=paint', '/rundown?page=2&sort=new'];
+        for (const path of aliases) assert.equal((await get(path)).status, 200, path);
         for (const [withdraw, restore] of [
             ["UPDATE rundown_segments SET status='out' WHERE id=?", "UPDATE rundown_segments SET status='live' WHERE id=?"],
             ['DELETE FROM rundown_segments WHERE id=?', null],
         ]) {
             await db.run(withdraw, [other]);
             assert.doesNotMatch((await get('/rundown')).body, /Workshop card/, 'a contributing take withdrawn or deleted: no server-rendered card');
+            for (const path of aliases) assert.doesNotMatch((await get(path)).body, /Workshop card/, path);
             assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today, null, 'and none in the day JSON');
             if (restore) {
                 await db.run(restore, [other]);

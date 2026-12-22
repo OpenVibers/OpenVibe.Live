@@ -208,6 +208,40 @@ const settle = () => new Promise((r) => setImmediate(r));
         assert.strictEqual(s.row.firstElementChild, card, 'the pick card is the same node throughout (focus stays)');
         assert.ok(fed.parentNode === s.row && fed.querySelector('.moment-user').textContent === 'Tessy', 'feed cards and their own credit stay');
     }
+    // Exercise the real storage write as well as the mounted rail across an offline revisit.
+    {
+        const s = setup([{ next: null, items: [{ kind: 'paste', title: 'Appended', image_url: 'https://img.example/feed', href: '/p/feed' }] }]);
+        s.row.id = 'home-moments-row';
+        const pending = [];
+        const storage = new Map();
+        const pulse = (id) => ({ moments: [{ title: id, href: '/vod/' + id, thumbnail: 'https://img.example/pick' }] });
+        const render = s.ctx.api.homeMomentsPicks;
+        Object.assign(s.ctx, {
+            api: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+            _renderHomePulse: (p) => render(s.row, p.moments),
+            localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+        });
+        const swr = ['_swrKey', '_swrTrim', 'apiSWR', 'homeMomentsWithhold', 'loadHomePulse'].map(fn).join('\n');
+        vm.runInContext(`let _homePulseRequest = 0; const _SWR_SCHEMA = 2, _SWR_PREFIX = 'test:';\n${swr}`, s.ctx);
+        const older = s.ctx.loadHomePulse();
+        const newer = s.ctx.loadHomePulse();
+        pending[1].resolve(pulse('2'));
+        await newer;
+        s.observed.at(-1).fire();
+        await settle();
+        const nodes = [...s.row.children];
+        assert.ok(nodes.some(node => node.textContent.includes('Appended')));
+        pending[0].resolve(pulse('1'));
+        await older;
+        const [key, value] = [...storage][0];
+        assert.equal(JSON.parse(value).d.moments[0].href, '/vod/2', 'an older response cannot overwrite storage');
+        storage.set(key, JSON.stringify({ ...JSON.parse(value), d: pulse('1') }));
+        const offline = s.ctx.loadHomePulse();
+        pending[2].reject(new Error('offline'));
+        await offline;
+        assert.ok(nodes.length === s.row.children.length && nodes.every((node, i) => s.row.children[i] === node),
+            'cached picks cannot replace mounted cards, including the focused node and appended feed');
+    }
     // And a card is built from nodes, never from a markup string with the feed's words in it.
     assert.ok(!/innerHTML[^;\n]*\$\{[^}]*(title|image|href)/.test(fn('homeMomentCard')), 'no feed text through innerHTML');
     console.log('home moments: the picks, then the feed a page at a time, never twice, then "Every moment"');

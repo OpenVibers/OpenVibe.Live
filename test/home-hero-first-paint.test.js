@@ -40,7 +40,11 @@ async function run() {
             { vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg', userId: owner },
         ] }));
         let audience = 'public';
-        media.getVod = async (id) => ({ id, user_id: owner, visibility: 'public', audience });
+        const stream = (await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid;
+        await db.run("INSERT INTO stream_history (stream_id, vod_id, kind, at_sec, end_sec) VALUES (?, 22, 'part', 0, 10)", [stream]);
+        media.getVod = async () => { throw new Error('unexpected detail read'); };
+        media.rundownSourceAuthority = async (streamId, vodId) =>
+            streamId === Number(stream) && vodId === 22 ? { exists: true, visibility: audience } : null;
         const getMoment = async (path) => {
             const response = await server.request('GET', path, { timeoutMs: 15000 });
             assert.equal(response.status, 200);

@@ -34,7 +34,17 @@ const { parseHTML } = require('linkedom');
     const media = require('../server/media-client');
     let visibility = 'private';
     const ownerIds = [7701, 7702, 7703, 7701, null];
-    media.getVod = async (id) => ({ id, user_id: ownerIds[id - 11], visibility });
+    let details = 0;
+    media.getVod = async () => { details++; throw new Error('unexpected VOD detail read'); };
+    const streams = new Map();
+    for (const [index, owner] of ownerIds.entries()) {
+        if (!owner) continue;
+        const stream = (await db.run("INSERT INTO streams (user_id) VALUES (?) RETURNING id", [owner])).lastInsertRowid;
+        streams.set(index + 11, Number(stream));
+        await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, ?)", [stream, index + 11]);
+    }
+    media.rundownSourceAuthority = async (stream, vod) =>
+        streams.get(vod) === stream ? { exists: true, visibility } : null;
     await db.setState('home_hero_moments', JSON.stringify({ moments: [
         { vodId: 11, title: 'Kitchen Fog Apocalypse', thumbnail: 'https://img.example/a.jpg', username: 'ALEXDN', userId: 7701, offset: 40 },
         { vodId: 12, title: 'Laptop Tumble', thumbnail: 'https://img.example/b.jpg', username: 'plainbob', userId: 7702, offset: 5 },
@@ -44,6 +54,7 @@ const { parseHTML } = require('linkedom');
     ] }));
     const credits = async () => (await home.heroMoments()).map((m) => m.display_name);
     assert.deepEqual(await credits(), Array(5).fill(null), 'private VODs grant no current name for stored or legacy owners');
+    assert.equal(details, 0, 'public credits never call the VOD detail handler');
     visibility = 'public';
     const moments = await home.heroMoments();
     assert.deepEqual(moments.map((m) => [m.username, m.display_name]), [
@@ -54,26 +65,30 @@ const { parseHTML } = require('linkedom');
         [null, null],                       // owner unknown: nobody is credited (never the handle's current holder)
     ], 'every AI Moment names its owner as they set it');
 
-    for (const restrictions of [{ visibility: 'unlisted' }, { audience: 'people' }, { is_public: false }, { id: 999 }]) {
-        media.getVod = async (id) => ({ id, user_id: ownerIds[id - 11], visibility: 'public', ...restrictions });
-        assert.deepEqual(await credits(), Array(5).fill(null), 'a warm public answer requires fresh, matching proof');
+    const authority = media.rundownSourceAuthority;
+    for (const proof of [{ exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }, { visibility: 'public' }]) {
+        media.rundownSourceAuthority = async () => proof;
+        assert.deepEqual(await credits(), Array(5).fill(null), 'only a confirmed public recording names its owner');
     }
-    media.getVod = async () => { throw new media.MediaApiError('unavailable', 503); };
+    media.rundownSourceAuthority = async () => null;
     const outage = await home.heroMoments();
-    assert.ok(outage.every((m) => m.display_name === null && m.credit_status === 'unavailable'));
-    media.getVod = async () => { throw new media.MediaApiError('missing', 404); };
+    assert.ok(outage.slice(0, 4).every((m) => m.display_name === null && m.credit_status === 'unavailable'));
+    media.rundownSourceAuthority = async () => ({ exists: false, visibility: null });
     const absent = await home.heroMoments();
-    assert.ok(absent.every((m) => m.display_name === null && m.credit_status !== 'unavailable'));
-    media.getVod = async (id) => ({ id, user_id: ownerIds[id - 11], is_public: 1 });
-    assert.deepEqual(await credits(), moments.map((m) => m.display_name), 'the next read can confirm a public owner');
-
-    media.getVod = async (id) => ({ id, user_id: 7704, visibility: 'public' });
-    assert.deepEqual((await credits()).slice(0, 3), [null, null, null], 'a stored owner must match the recording');
+    assert.ok(absent.slice(0, 4).every((m) => m.display_name === null && m.credit_status !== 'unavailable'));
+    media.rundownSourceAuthority = authority;
+    assert.deepEqual(await credits(), moments.map((m) => m.display_name));
+    await db.run('UPDATE streams SET user_id = 7704 WHERE id = ?', [streams.get(11)]);
+    assert.equal((await credits())[0], null, 'a stored owner must match the recording');
     const lookup = db.getPeopleByIds;
     db.getPeopleByIds = async () => { throw new Error('database unavailable'); };
     try {
-        assert.ok((await home.heroMoments()).every((m) => m.display_name === null && m.credit_status === 'unavailable'));
+        assert.ok((await home.heroMoments()).slice(0, 4).every((m) => m.display_name === null && m.credit_status === 'unavailable'));
     } finally { db.getPeopleByIds = lookup; }
+
+    await db.run("UPDATE stream_history SET end_sec = NULL WHERE vod_id = 12");
+    await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, 13)", [streams.get(14)]);
+    assert.deepEqual((await credits()).slice(1, 3), [null, null], 'unfinished or conflicting recording bindings cannot grant a name');
 
     // The Rundown's day card
     const today = require('../server/rundown/today');

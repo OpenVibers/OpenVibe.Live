@@ -56,7 +56,7 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } = {}) {
+async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePath = path } = {}) {
     const key = _swrKey(cachePath);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
@@ -65,6 +65,7 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } 
     if (fresh) { try { onData(cached.d, true); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
     try {
         const live = await api(path);
+        if (isCurrent && !isCurrent()) return;
         const same = cached && JSON.stringify(cached.d) === JSON.stringify(live);
         try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: live })); _swrTrim(); } catch { /* quota or private mode */ }
         if (!fresh || !same) onData(live, false);
@@ -1946,11 +1947,12 @@ async function loadHomePulse() {
     // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
     const request = ++_homePulseRequest;
     const latest = () => request === _homePulseRequest;
-    homeMomentsWithhold(document.getElementById('home-moments-row'));
+    const row = document.getElementById('home-moments-row');
+    homeMomentsWithhold(row);
     try {
         await apiSWR('/home/pulse', (pulse, cached) => {
-            if (cached && latest()) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
-        }, { ttl: 10 * 60 * 1000, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
     } catch { /* keep the cached activity; the picks stay without a name */ }
 }
 function _renderHomePulse(p) {
