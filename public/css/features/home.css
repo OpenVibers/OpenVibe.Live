@@ -678,7 +678,7 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 /* One quiet line under the actions: "What is OpenVibe?" reads as a link like Terms, not a fourth kind of button. */
 #page-home .hero-philosophy-links { margin: 22px auto 14px; gap: 6px 12px; flex-wrap: wrap; justify-content: center; font-size: 0.8rem; }
 #page-home .hero-philosophy-btn { gap: 6px; padding: 0; border: 0; background: none; font-size: 0.8rem; color: var(--accent-light); }
-#page-home .hero-philosophy-btn:hover { background: none; color: #fff; transform: none; }
+#page-home .hero-philosophy-btn:hover { background: none; color: var(--text-primary); transform: none; }
 #page-home .hero-legal { display: inline-flex; align-items: center; gap: 12px; }
 #page-home .hero-philosophy-link { font-size: 0.8rem; }
 @media (max-width: 480px) {
@@ -1912,23 +1912,24 @@ html[data-ov-motion=off] .hero .hero-net *,html[data-ov-motion=off] .hero .hero-
 
 /* the five quick tiles: equal, aligned */
 .hero .hero-links{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px!important;max-width:560px;margin:16px auto 0!important}
-.hero .hero-links .hb{display:grid!important;justify-items:center;align-content:center;gap:7px;min-height:78px!important;padding:10px 4px!important;border-radius:18px!important;background:rgba(12,18,34,.55)!important;border:1px solid rgba(255,255,255,.09)!important;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:inset 0 1px 0 rgba(255,255,255,.06)!important;transition:transform .2s cubic-bezier(.2,.8,.2,1),border-color .2s,background .2s}
-.hero .hero-links .hb:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--hbc) 55%,transparent)!important;background:color-mix(in srgb,var(--hbc) 12%,rgba(12,18,34,.55))!important}
+.hero .hero-links .hb{display:grid!important;justify-items:center;align-content:center;gap:7px;min-height:78px!important;padding:10px 4px!important;border-radius:18px!important;background:var(--live-home-glass-fill)!important;border:1px solid var(--live-home-glass-edge)!important;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:inset 0 1px 0 rgba(255,255,255,.06)!important;transition:transform .2s cubic-bezier(.2,.8,.2,1),border-color .2s,background .2s}
+.hero .hero-links .hb:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--hbc) 55%,transparent)!important;background:var(--bg-hover)!important}
 .hero .hero-links .hb .hb-ico{width:36px!important;height:36px!important;border-radius:12px!important;display:grid;place-items:center;font-size:16px;color:var(--hbc)!important;background:color-mix(in srgb,var(--hbc) 16%,transparent)!important;border:1px solid color-mix(in srgb,var(--hbc) 30%,transparent)!important}
-.hero .hero-links .hb .hb-label{font:650 12.5px/1.1 var(--font-body,inherit)!important;color:#e2e8f0!important;text-align:center}
+.hero .hero-links .hb .hb-label{font:650 12.5px/1.1 var(--font-body,inherit)!important;color:var(--text-primary)!important;text-align:center}
 .hero .hero-links .hb .hb-label small,.hero .hero-links .hb .hb-amp,.hero .hero-links .hb .hb-go{display:none!important}
 .hero .hero-links .hb-tools{--hbc:#2dd4bf}.hero .hero-links .hb-game{--hbc:#4ade80}.hero .hero-links .hb-vibe{--hbc:#f472b6}.hero .hero-links .hb-github{--hbc:#cbd5e1}.hero .hero-links .hb-discord{--hbc:#818cf8}
+html[data-theme-mode=light] .hero .hero-links .hb{--hbc:var(--c)}
 /* the small links */
 .hero .hero-philosophy-links{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px 14px;margin:18px auto 14px;font-size:13px}
 .hero .hero-philosophy-links .hero-philosophy-sep,.hero .hero-legal>span[aria-hidden]{display:none}
 .hero .hero-legal{display:inline-flex;gap:14px}
-.hero .hero-philosophy-btn{color:#5eead4!important;font-weight:650}
-.hero .hero-philosophy-link{color:rgba(203,213,225,.7)!important}
+.hero .hero-philosophy-btn{color:var(--accent-light)!important;font-weight:650}
+.hero .hero-philosophy-link{color:var(--text-secondary)!important}
 /* stats: three groups stacked, three tiles a row, the key in symbols */
 .hero .hero-stat-strip{display:grid!important;grid-template-columns:minmax(0,1fr)!important;gap:14px!important;height:auto!important;min-height:0!important}
 .hero .hero-stat-group{display:grid;gap:7px;min-width:0}
-.hero .hero-stat-group>h3{margin:2px 2px 0;font:650 11px/1 var(--font-heading,inherit);letter-spacing:.14em;text-transform:uppercase;color:rgba(203,213,225,.6);display:flex;align-items:center;gap:8px}
-.hero .hero-stat-group>h3::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,rgba(255,255,255,.12),transparent)}
+.hero .hero-stat-group>h3{margin:2px 2px 0;font:650 11px/1 var(--font-heading,inherit);letter-spacing:.14em;text-transform:uppercase;color:var(--text-secondary);display:flex;align-items:center;gap:8px}
+.hero .hero-stat-group>h3::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--live-home-glass-edge),transparent)}
 .hero .hero-stat-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 /* Keep the grouped hero tile shape; Home glass below supplies its themed surface. */
 .hero .hero-stat{border-radius:16px!important;border-width:1px;border-style:solid}
@@ -2024,7 +2025,7 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 }
 /* light: the chips' names darken toward ink and their glass turns white */
 html[data-theme-mode="light"] .hero .hero-net a:not(.hn-more), html[data-theme-mode="light"] .hero .hero-net b:not(.hn-here) {
-    color: color-mix(in srgb, var(--c) 62%, #0f172a); background: color-mix(in srgb, var(--c) 10%, rgba(255, 255, 255, .78));
+    color: color-mix(in srgb, var(--c) 48%, #0f172a); background: color-mix(in srgb, var(--c) 10%, rgba(255, 255, 255, .78)); text-shadow: none;
     border-color: color-mix(in srgb, var(--c) 34%, transparent);
 }
 

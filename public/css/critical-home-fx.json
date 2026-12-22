@@ -32,11 +32,6 @@
   ".hb-discord",
   ".hb-game",
   ".hb-github",
-  "html[data-theme-mode=\"light\"] .hb-tools",
-  "html[data-theme-mode=\"light\"] .hb-game",
-  "html[data-theme-mode=\"light\"] .hb-github",
-  "html[data-theme-mode=\"light\"] .hb-discord",
-  "html[data-theme-mode=\"light\"] .hb-vibe",
   ".hb-go",
   ".hb-ico",
   ".hb-label",
@@ -76,6 +71,11 @@
   ".hfx-reveal.is-in",
   ".hfx-sparks",
   ".hfx-spot",
-  ".navbar"
+  ".navbar",
+  "html[data-theme-mode=\"light\"] .hb-discord",
+  "html[data-theme-mode=\"light\"] .hb-game",
+  "html[data-theme-mode=\"light\"] .hb-github",
+  "html[data-theme-mode=\"light\"] .hb-tools",
+  "html[data-theme-mode=\"light\"] .hb-vibe"
  ]
 }
