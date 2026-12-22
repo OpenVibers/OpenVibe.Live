@@ -102,9 +102,20 @@ const clipEdits = (() => {
         later(k, () => resumeOne(k), Math.max(0, r.until - Date.now()));
     }
 
-    function display(s, r) {
-        if (!active(s)) return;
+    // An outcome goes to the account that made the edit, signed in now with whatever token it
+    // holds (a refresh replaces the one the edit was sent with), once that token is verified as
+    // the account. Another account never sees it: that account's return delivers it then.
+    async function display(r) {
         const k = key(r.actor, r.id);
+        const s = session();
+        if (s.actor !== r.actor) return;
+        let ok = false, failed = false;
+        try { ok = await verify(s); } catch { failed = true; }
+        if (!ok) {
+            // A check that could not finish, or a token refreshed while it ran, is asked again.
+            if (session().actor === r.actor && (failed || session().token !== s.token)) later(k, () => resumeOne(k), 1500);
+            return;
+        }
         if (!observed.has(r.op)) {
             observed.add(r.op);
             if (r.state === 'deleted') {
@@ -129,7 +140,7 @@ const clipEdits = (() => {
         onRetry: job => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
     };
 
-    function finish(s, r, status, data = {}) {
+    async function finish(r, status, data = {}) {
         const ok = status >= 200 && status < 300;
         r.state = ok ? (r.kind === 'delete' ? 'deleted' : 'saved') : 'failed';
         r.status = status;
@@ -139,7 +150,7 @@ const clipEdits = (() => {
             ? 'Deletion could not be confirmed.' : 'The clip save could not be confirmed.';
         else r.message = data.error || 'The clip edit was refused.';
         write(r);
-        display(s, r);
+        await display(r);
         return ok;
     }
 
@@ -155,10 +166,10 @@ const clipEdits = (() => {
             const data = await request(s, '/clips/' + r.id + suffix, { method, body, keepalive: true, headers: { 'X-Clip-Operation': r.op } });
             const confirmed = r.kind === 'trim' ? Number(data.id) === r.id
                 : data.message === (r.kind === 'delete' ? 'Clip deleted' : 'Clip title updated');
-            if (confirmed) return finish(s, r, 200, data);
+            if (confirmed) return await finish(r, 200, data);
         } catch (err) {
             if (err.status && err.status < 500 && err.data?.code !== 'clip_edit_submitted') {
-                return finish(s, r, err.status, err.data);
+                return finish(r, err.status, err.data);
             }
         }
         // A broken response, including a transport retry of the same operation,
@@ -188,13 +199,13 @@ const clipEdits = (() => {
                 return;
             }
             clearNotice(k);
-            if (r.state !== 'sent') { if (await verify(s)) display(s, r); return; }
+            if (r.state !== 'sent') { await display(r); return; }
             // A destroyed page releases its browser lock while Live can still be
             // writing. A missing receipt during handoff is not a clip 404.
             let receipt;
             try { receipt = await request(s, '/clips/' + id + '/edits/' + r.op); } catch { /* retry the read */ }
-            if (receipt?.status && active(s)) finish(s, r, receipt.status, receipt);
-            else if (Date.now() - r.sent > 120000) finish(s, r, 0);
+            if (receipt?.status && active(s)) await finish(r, receipt.status, receipt);
+            else if (Date.now() - r.sent > 120000) await finish(r, 0);
             else later(k, () => resumeOne(k), 1500);
         });
     }
@@ -280,7 +291,9 @@ function fitClipUndo() {
 // A pending Undo the person is on keeps the focus when an editor opens.
 const clipUndoFocused = () => !!document.activeElement?.closest?.('.clip-undo');
 
-async function showClipEditor(clipId, session, opener, draft) {
+// `here` says whether the visitor is still on the route the editor was asked for on
+// (clipEditorRoute, captured before any load): leaving it during a load opens nothing there.
+async function showClipEditor(clipId, session, opener, draft, here = clipEditorRoute()) {
     if (!Number.isSafeInteger(clipId) || clipId <= 0 || openClipEditors.has(clipId) || !clipEdits.active(session)) return;
     const previous = clipEdits.record(session, clipId);
     if (clipEdits.busy(previous) || previous?.state === 'deleted') { clipEdits.resume(); return; }
@@ -341,6 +354,9 @@ async function showClipEditor(clipId, session, opener, draft) {
         // Undo or take the focus from it. Show that edit's state instead.
         const latest = clipEdits.record(session, clipId);
         if (clipEdits.busy(latest) || latest?.state === 'deleted') { close(); clipEdits.resume(); return; }
+        // The visitor left while this loaded: nothing opens on the page they are reading now,
+        // and the focus (a queued Undo's included) stays where it is.
+        if (!here()) { close(); return; }
         if (clip?.file_path && clip.vod_id && clip.duration_seconds > 0) {
             _buildClipTrimModal(clipId, Number(clip.duration_seconds), clip.title || '', clip.can_delete === true, edit);
             if (draft) {
@@ -359,7 +375,7 @@ async function showClipEditor(clipId, session, opener, draft) {
         fitClipUndo();
     } catch (err) {
         close();
-        if (clipEdits.active(session)) toast(err.message || 'Could not open the clip', 'error');
+        if (clipEdits.active(session) && here()) toast(err.message || 'Could not open the clip', 'error');
     }
 }
 

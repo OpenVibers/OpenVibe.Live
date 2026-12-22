@@ -38,7 +38,11 @@ const bootstrap = `
         const tag = document.createElement('script');
         tag.onload = resolve; tag.onerror = reject; tag.src = src; document.head.appendChild(tag);
     });
-    window.ov = { loadScript, load: name => { if (name !== 'clipJobs') throw Error(name); return loadScript('/js/ov-clip-jobs.js'); } };
+    // The shell's route generations (teardownRoute starts a new one on every move).
+    let generation = 1;
+    window.ov = { loadScript, load: name => { if (name !== 'clipJobs') throw Error(name); return loadScript('/js/ov-clip-jobs.js'); },
+        gen: () => generation, isCurrent: g => g === generation };
+    const leave = () => { history.pushState(null, '', '/elsewhere'); generation++; document.querySelector('#elsewhere').focus(); };
     // The fixture advances deadlines explicitly. Keep native browser/network scheduling.
     let now = 1800000000000;
     Date.now = () => now;
@@ -75,17 +79,18 @@ async function main() {
         const json = (status, data) => send(status, 'application/json', JSON.stringify(data));
         if (url === '/channel' || url === '/clips') {
             return send(200, 'text/html', `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-                <link rel="stylesheet" href="/style.css"><main id="app"><button id="opener">Clip</button>
+                <link rel="stylesheet" href="/style.css"><main id="app"><button id="opener">Clip</button><button id="elsewhere">Elsewhere</button>
                 <article data-clip-id="42">This clip</article><article data-clip-id="420">Other clip</article></main>
                 <div id="toast-container" class="toast-container"></div><script>${bootstrap}</script><script src="/shell.js"></script>
                 <script src="/glyphs.js"></script>${url === '/channel' ? '<script src="/player.js"></script>' : ''}`);
         }
         if (url === '/style.css') return send(200, 'text/css', read('css/style.css') + fs.readFileSync(shared.path('ov-glyphs.css'), 'utf8'));
         if (scripts[url]) return send(200, 'text/javascript', scripts[url]);
+        if (url === '/js/clip-editor.js' && state.module) { state.loading++; await state.module.promise; }
         if (['/js/clip-editor.js', '/js/ov-clip-jobs.js'].includes(url)) return send(200, 'text/javascript', read(url));
         const actor = Number(req.headers.authorization?.slice(7));
         if (url === '/api/auth/me') return json(200, { user: { id: actor } });
-        if (url === '/api/clips/42' && req.method === 'GET' && state.load) {
+        if (/^\/api\/clips\/(42|420)$/.test(url) && req.method === 'GET' && state.load) {
             state.loading++;
             await state.load.promise;
         }
@@ -115,7 +120,7 @@ async function main() {
                 res.write('{', () => res.destroy());
                 return;
             }
-            const result = req.method === 'POST' ? { id: 42, unchanged: true }
+            const result = req.method === 'POST' ? (state.jobId ? { id: 42, job_id: state.jobId } : { id: 42, unchanged: true })
                 : { message: req.method === 'PUT' ? 'Clip title updated' : 'Clip deleted' };
             return json(current.status, current.status === 200 ? result : { error: 'Clip edit refused' });
         }
@@ -138,6 +143,7 @@ async function main() {
         finally {
             state.pause?.resolve();
             state.load?.resolve();
+            state.module?.resolve();
             state.job.resolve();
             await context.dispose();
         }
@@ -206,6 +212,82 @@ async function main() {
                 JSON.parse(localStorage.getItem('ov.clip-edit.7.42')).state]`), [false, true, 'waiting']);
             await press('07');
             await waitFor(p, "notices.includes('Clip kept') && !undo() && !localStorage.getItem('ov.clip-edit.7.42')");
+            await p.evaluate('advance(6000)');
+            assert.equal(state.writes.length, 0);
+        });
+        await check('A token refresh during Save still confirms it and follows the trim, once', async tab => {
+            const p = await tab();
+            state.jobId = 'trimjob';
+            state.pause = defer();
+            await p.evaluate('openEditor()');
+            await p.evaluate("item('save').click()");
+            await waitCount(1, state.writes);
+            // The same account's token is refreshed while Live answers.
+            await p.evaluate("localStorage.setItem('token', '07')");
+            state.pause.resolve();
+            await waitFor(p, "notices.some(n => n.startsWith('Saving your trimmed clip'))");
+            assert.deepEqual(await p.evaluate('OVClipJobs.pending().map(j => j.jobId)'), ['trimjob']);
+            state.job.resolve();
+            await waitFor(p, "notices.includes('Clip trimmed & saved!')");
+            await p.evaluate("document.dispatchEvent(new Event('visibilitychange')); dispatchEvent(new Event('openvibe-auth-changed'))");
+            await p.evaluate("navigator.locks.request('ov.clip-edit.42', () => 0)");
+            assert.equal(await p.evaluate("notices.filter(n => n.startsWith('Saving your trimmed clip')).length"), 1);
+            assert.equal(state.writes.length, 1);
+        });
+        for (const change of ['refresh', 'switch']) {
+            await check('A token ' + change + ' during Delete: cards go for the initiating account only, once', async tab => {
+                const p = await tab();
+                await p.evaluate('openEditor()');
+                await p.evaluate("item('delete').click()");
+                await waitFor(p, '!!undo()');
+                state.pause = defer();
+                await p.evaluate('advance(5001)');
+                await waitCount(1, state.writes);
+                // The same account's token is refreshed, or another account signs in, while Live answers.
+                await p.evaluate(change === 'refresh' ? "localStorage.setItem('token', '07')" : 'switchTo(8)');
+                state.pause.resolve();
+                if (change === 'switch') {
+                    await waitFor(p, "JSON.parse(localStorage.getItem('ov.clip-edit.7.42')).state === 'deleted'");
+                    await p.evaluate("navigator.locks.request('ov.clip-edit.42', () => 0)");
+                    assert.deepEqual(await p.evaluate("[notices.includes('Clip deleted'), !!document.querySelector('[data-clip-id=\"42\"]')]"),
+                        [false, true], 'another account sees nothing');
+                    await p.evaluate('switchTo(7)');
+                }
+                await waitFor(p, "notices.includes('Clip deleted') && !document.querySelector('[data-clip-id=\"42\"]')");
+                assert.ok(await p.evaluate("!!document.querySelector('[data-clip-id=\"420\"]')"));
+                await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+                await p.evaluate("navigator.locks.request('ov.clip-edit.42', () => 0)");
+                assert.equal(await p.evaluate("notices.filter(n => n === 'Clip deleted').length"), 1);
+                assert.equal(state.writes.length, 1);
+            });
+        }
+        await check('Leaving the channel while the editor loads opens nothing there and keeps a queued Undo', async tab => {
+            const p = await tab();
+            // The editor's code is still loading when the visitor leaves.
+            state.module = defer();
+            await p.evaluate('window.opening = openEditor(); 0');
+            await browser.eventually(() => assert.equal(state.loading, 1));
+            await p.evaluate('leave()');
+            state.module.resolve();
+            await p.evaluate('opening');
+            assert.deepEqual(await p.evaluate("[!!document.querySelector('#clip-trim-overlay, #clip-title-overlay'), document.activeElement.id]"),
+                [false, 'elsewhere']);
+            // Back on a channel, a deletion is queued; another clip's details are still loading when the visitor leaves.
+            await gotoReady(p, base + '/channel');
+            await p.evaluate('openEditor()');
+            await p.evaluate("item('delete').click()");
+            await waitFor(p, 'undo() && document.activeElement === undo()');
+            state.load = defer();
+            state.loading = 0;
+            await p.evaluate('window.opening = openClipTrimEditor(420); 0');
+            await browser.eventually(() => assert.equal(state.loading, 1));
+            await p.evaluate("history.pushState(null, '', '/elsewhere'); generation++; undo().focus()");
+            state.load.resolve();
+            await p.evaluate('opening');
+            assert.deepEqual(await p.evaluate("[!!document.querySelector('#clip-trim-overlay, #clip-title-overlay'), document.activeElement === undo()]"),
+                [false, true]);
+            await p.evaluate('undo().click()');
+            await waitFor(p, "notices.includes('Clip kept') && !undo()");
             await p.evaluate('advance(6000)');
             assert.equal(state.writes.length, 0);
         });

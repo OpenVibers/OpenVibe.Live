@@ -1351,6 +1351,13 @@ function loadClipEdits() {
     return Promise.all([window.ov.load('clipJobs'), window.ov.loadScript('/js/clip-editor.js')]);
 }
 
+// The route a clip editor is asked for on: it opens only while the visitor is still there. A move
+// starts a new route generation (teardownRoute); without the runtime, the path stands in for it.
+function clipEditorRoute() {
+    const gen = typeof window.ov?.gen === 'function' ? window.ov.gen() : null, path = location.pathname;
+    return () => gen === null ? location.pathname === path : window.ov.isCurrent(gen);
+}
+
 // A pending edit can land on any route, including one without a player.
 function resumeClipEdits() {
     try {

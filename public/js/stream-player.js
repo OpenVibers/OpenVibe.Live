@@ -4787,9 +4787,12 @@ const _clipTrimHandlers = {
 async function openClipTrimEditor(clipId) {
     const session = { actor: currentUser?.id, token: getStoredAuthToken() };
     const opener = document.activeElement;
+    const here = clipEditorRoute();
     try {
         await loadClipEdits();
-        await showClipEditor(Number(clipId), session, opener);
+        // Left the channel while the editor's code loaded: open nothing on the new page.
+        if (!here()) return;
+        await showClipEditor(Number(clipId), session, opener, null, here);
     } catch { toast('Could not open the clip editor', 'error'); }
 }
 
