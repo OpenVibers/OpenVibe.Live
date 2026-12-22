@@ -23,18 +23,28 @@ async function buildSitemap(liveStreams = []) {
     const urls = [];
     const entry = (loc, lastmod, changefreq, priority) => urls.push({ loc: b + loc, lastmod: lastmod || undefined, changefreq, priority });
     const seenChannels = new Set();
-    // Media rows carry Live user ids, not names: a channel is named from Live's accounts (banned
-    // accounts are left out).
+    // Media rows carry Live user ids, not names: a channel is named from Live's current account and only while
+    // it is available (not banned, not deleted); a stale username Media once carried is never trusted.
     const names = new Map();
+    const usernames = new Map();
+    const available = (u) => !!(u && !(u.is_banned === 1 || u.is_banned === true) && !u.deleted_at);
     const channelOf = async (row, id) => {
-        if (row.username) return row.username;
-        if (id == null) return null;
-        if (!names.has(id)) {
-            let u = null;
-            try { u = await db.getUserById(Number(id)); } catch { u = null; }
-            names.set(id, u && !(u.is_banned === 1 || u.is_banned === true) ? u.username : null);
+        if (id != null) {
+            if (!names.has(id)) {
+                let u = null;
+                try { u = await db.getUserById(Number(id)); } catch { u = null; }
+                names.set(id, available(u) ? u.username : null);
+            }
+            return names.get(id);
         }
-        return names.get(id);
+        const asked = row && typeof row.username === 'string' ? row.username : '';
+        if (!asked) return null;
+        if (!usernames.has(asked)) {
+            let u = null;
+            try { u = await db.getUserByUsername(asked); } catch { u = null; }
+            usernames.set(asked, available(u) ? u.username : null);
+        }
+        return usernames.get(asked);
     };
     // 12-15 (the owner: "anything not offered to search engines is offered"): the Rundown's topic list, Go live and the
     // site's own policy and update pages were indexable but in no sitemap.
@@ -92,12 +102,14 @@ async function buildSitemap(liveStreams = []) {
         if (!stream || !stream.is_live || stream.is_nsfw || !stream.username || !stream.started_at) continue;
         const thumb = stream.thumbnail_url && (String(stream.thumbnail_url).startsWith('http') ? stream.thumbnail_url : `${b}${stream.thumbnail_url}`);
         if (!thumb) continue;
-        seenChannels.add(stream.username);
-        onAir.set(stream.username, {
-            thumbnail_loc: thumb, title: stream.title || `${stream.display_name || stream.username} is live`,
-            description: `${stream.display_name || stream.username} is live on ${SITE_NAME}.`,
-            player_loc: `${b}/@${stream.username}`, publication_date: isoTime(stream.started_at),
-            uploader: stream.display_name || stream.username, uploader_info: `${b}/@${stream.username}`, live: true,
+        const ch = await channelOf(stream, stream.user_id);
+        if (!ch) continue;
+        seenChannels.add(ch);
+        onAir.set(ch, {
+            thumbnail_loc: thumb, title: stream.title || `${stream.display_name || ch} is live`,
+            description: `${stream.display_name || ch} is live on ${SITE_NAME}.`,
+            player_loc: `${b}/@${ch}`, publication_date: isoTime(stream.started_at),
+            uploader: stream.display_name || ch, uploader_info: `${b}/@${ch}`, live: true,
         });
     }
     for (const u of seenChannels) if (u) {

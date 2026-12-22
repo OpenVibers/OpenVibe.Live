@@ -47,6 +47,9 @@ const day = (n) => new Date(Date.UTC(2026, 8, 1 + n)).toISOString().replace('T',
 const VODS = [];
 for (let i = 0; i < 30; i++) VODS.push({ id: 100 + i, user_id: 3, title: `Build night ${100 + i}`, visibility: 'public', is_public: true, status: 'ready', duration_seconds: 3600 + i, created_at: day(30 - i) });
 VODS.push({ id: 199, user_id: 3, title: 'SECRET VOD', visibility: 'private', is_public: false, status: 'ready', duration_seconds: 60, created_at: day(40) });
+// A stale Media username and a deleted account are never discovery channels; the Live id and account win.
+VODS.push({ id: 150, user_id: 3, username: 'alice-old', title: 'Older recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(0) });
+VODS.push({ id: 151, user_id: 9, title: 'Deleted account recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(0) });
 const CLIPS = [
     { id: 200, user_id: 4, channel_user_id: 3, vod_id: 100, title: 'Bob clipped the saw', visibility: 'public', is_public: true, status: 'ready', auto_generated: false, start_time: 61.2, end_time: 81.2, duration_seconds: 20 },
     { id: 201, user_id: 3, channel_user_id: 3, vod_id: 100, title: 'Chat lost it', visibility: 'public', is_public: true, status: 'ready', auto_generated: true, start_time: 125, end_time: 150, duration_seconds: 25 },
@@ -132,6 +135,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await addUser(3, 'alice', 'Alice', 'I stream woodworking.');
     await addUser(4, 'bob', 'Bob');
     await addUser(5, 'finditfixit', 'finditfixit', 'likes vintage video games');   // an account with no channel row
+    await addUser(9, 'deleted-9', 'Deleted account');
+    await db.run('UPDATE users SET deleted_at = ov_now() WHERE id = 9');
     await db.ensureChannel(3);
     base = `http://127.0.0.1:${server.address().port}`;
     quiet('Server-rendered pages');
@@ -437,6 +442,8 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(xml.includes('<loc>https://openvibe.live/@alice</loc>'), 'the channel with videos');
         assert.ok(!xml.includes('<loc>https://openvibe.live/vod/100</loc>'), 'recordings are listed by OpenVibe.Video, their canonical home');
         assert.ok(!xml.includes('/vod/199<'), 'no private VOD');
+        assert.ok(!xml.includes('@alice-old<'), 'a stale Media username is not listed; the Live account names the channel');
+        assert.ok(!xml.includes('@deleted-9<') && !xml.includes('/@deleted-9'), 'a deleted account is withdrawn from discovery');
         // An honest lastmod everywhere it can be known: list pages and channels their newest item, the rest the
         // release's commit time once server/index.js has set it.
         const newestVod = day(30).slice(0, 10);
