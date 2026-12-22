@@ -157,7 +157,54 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                 assert.ok(await until2(`((document.querySelector('.ovc-card') || {}).textContent || '').includes('stream B words')`), 'a cue for the current player renders after the switch');
             } finally { await p2.close().catch(() => {}); }
         }
-        console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button, real prefs off hides / on shows, queued cue drops on player switch');
+        // Each cue's language on its own card (reviews of Live #1711), in the real renderer at 390 and 1280 in Shared's
+        // Paper and Vibe: a Spanish line, then a Japanese one while the Spanish one is still shown as the previous card,
+        // then an untagged one. Every card keeps its own tag (the renderer repaints them untagged), the untagged one is
+        // lang="" so it never reads as the page's English, and the shared caption region carries no tag at all.
+        // Waits are on the page's own frames until a state holds, never a fixed delay.
+        {
+            const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
+            const themes = BUILTIN_THEMES.filter((t) => t.id === 'paper' || t.id === 'vibe');
+            assert.deepStrictEqual(themes.map((t) => t.id).sort(), ['paper', 'vibe'], 'Shared ships Paper and Vibe');
+            const until3 = (cond) => `new Promise((ok) => { const end = performance.now() + 8000; const f = () => { let v = false; try { v = !!(${cond}); } catch { /* not yet */ } if (v || performance.now() > end) ok(v); else requestAnimationFrame(f); }; f(); })`;
+            const cards = `[...document.querySelectorAll('.ovc-card')].map((c) => {
+                const r = c.getBoundingClientRect();
+                return { cls: c.classList.contains('is-prev') ? 'prev' : 'cur', text: c.textContent, lang: c.getAttribute('lang'),
+                    es: c.matches(':lang(es)'), ja: c.matches(':lang(ja)'), en: c.matches(':lang(en)'),
+                    inside: r.width > 0 && r.left >= 0 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5 };
+            })`;
+            const onlyPrev = (text) => `(() => { const c = document.querySelectorAll('.ovc-card'); return c.length === 1 && c[0].classList.contains('is-prev') && c[0].textContent === ${JSON.stringify(text)}; })()`;
+            for (const width of [390, 1280]) for (const { id, variables } of themes) {
+                const at = `${width} ${id}`;
+                const c3 = await browser.newContext();
+                const p3 = await h.openPage(browser, c3, { width, height: 844 });
+                try {
+                    await p3.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 8000 });
+                    assert.strictEqual(await p3.evaluate(until3('window.__ready')), true, `${at}: the player caption layer mounts`);
+                    await p3.evaluate(`(() => { const d = document.documentElement; d.lang = 'en'; d.dataset.theme = ${JSON.stringify(id)};
+                        for (const [k, v] of Object.entries(${JSON.stringify(variables)})) d.style.setProperty(k, v); })()`);
+                    await p3.evaluate(`_pushLiveCaption({ text: 'Hola a todos', t0_ms: 0, t1_ms: 1500, lang: 'es' })`);
+                    assert.strictEqual(await p3.evaluate(until3(onlyPrev('Hola a todos'))), true, `${at}: the Spanish cue shows, then becomes the previous line`);
+                    await p3.evaluate(`_pushLiveCaption({ text: 'こんにちは、みなさん', t0_ms: 1500, t1_ms: 3000, lang: 'ja' })`);
+                    let got = await p3.evaluate(cards);
+                    assert.deepStrictEqual(got.map((c) => [c.cls, c.text, c.lang, c.es, c.ja, c.en]), [
+                        ['prev', 'Hola a todos', 'es', true, false, false],
+                        ['cur', 'こんにちは、みなさん', 'ja', false, true, false],
+                    ], `${at}: mixed languages, each card its own (${JSON.stringify(got)})`);
+                    assert.ok(got.every((c) => c.inside), `${at}: both cards fit the player (${JSON.stringify(got)})`);
+                    assert.strictEqual(await p3.evaluate(until3(onlyPrev('こんにちは、みなさん'))), true, `${at}: the Japanese cue becomes the previous line`);
+                    await p3.evaluate(`_pushLiveCaption({ text: 'words with no language', t0_ms: 3000, t1_ms: 4500 })`);
+                    got = await p3.evaluate(cards);
+                    assert.deepStrictEqual(got.map((c) => [c.cls, c.text, c.lang, c.ja, c.en]), [
+                        ['prev', 'こんにちは、みなさん', 'ja', true, false],
+                        ['cur', 'words with no language', '', false, false],
+                    ], `${at}: an untagged cue is unknown (not the page's English) and the Japanese line keeps ja (${JSON.stringify(got)})`);
+                    assert.ok(got.every((c) => c.inside), `${at}: both cards fit the player`);
+                    assert.strictEqual(await p3.evaluate(`document.querySelector('.ovc-lines').getAttribute('lang')`), null, `${at}: the caption region itself carries no language`);
+                } finally { await p3.close().catch(() => {}); await c3.dispose().catch(() => {}); }
+            }
+        }
+        console.log('player-live-captions-chrome: real OVCaptions renders a pushed live cue with its CC button, real prefs off hides / on shows, queued cue drops on player switch, each cue\'s language on its own card (mixed/unknown) at 390/1280 in Paper/Vibe');
     } finally {
         await browser.close();
         server.close();

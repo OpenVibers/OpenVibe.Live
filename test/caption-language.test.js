@@ -6,14 +6,19 @@
  * the broadcaster socket passes its authenticated user as the owner.
  * Review of 4bc69000: a cue's `lang` is what the runner says it decoded in (a Spanish ask decoded in English
  * says `en`; a runner that says nothing leaves it off), and a lookup still pending when captions go off or
- * the feed is replaced decodes nothing, while an ended stream's flushed last window still decodes. */
+ * the feed is replaced decodes nothing, while an ended stream's flushed last window still decodes.
+ * Review of b9315873: a held lookup is bounded (English after the timeout, fired by hand here) and turning
+ * captions off cancels it at once with no scratch WAV left on disk (none is written before the lookup is
+ * back); an orderly end right after a full window (nothing partial to flush) still decodes that window,
+ * and an end with a partial window decodes both. No clock: waits are event-loop turns. */
 'use strict';
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const tick = (ms) => new Promise((r) => setTimeout(r, ms || 30));
+const turn = () => new Promise((r) => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 20; i++) await turn(); };
 const seg = (seq, owner) => ({ seq, t0_ms: (seq - 1) * 320, pcm16: Buffer.alloc(10240, 7), owner });   // 320 ms each
 const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7; i++) sessions.feed(key, seg(from + i, owner), onCue); };
 
@@ -36,9 +41,9 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
         const fr = [];
         windowOf(sessions, 'a', 1, 11, (c) => es.push(c));
         windowOf(sessions, 'b', 1, 22, (c) => fr.push(c));
-        await tick();
+        await settle();
         windowOf(sessions, 'a', 8, 11, (c) => es.push(c));   // a second window of the same session
-        await tick(60);
+        await settle();
         assert.deepEqual(asked.sort(), [11, 22], 'the language is asked once per session, for its owner');
         assert.ok(decoded.every((o) => o.live === true), 'the live lane still decodes captions');
         assert.deepEqual(decoded.map((o) => o.language).sort(), ['es', 'es', 'fr'], 'each window decodes in its channel language');
@@ -56,7 +61,7 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
             transcribeDetailed: async (file, t) => { langs.push(t && t.language); return { ok: true, language: t && t.language, segments: [{ start: 0, end: 1, text: 'words' }] }; },
         });
         windowOf(sessions, 'k', 1, owner, (c) => cues.push(c));
-        await tick();
+        await settle();
         return { langs, cueLang: cues[0] && cues[0].lang };
     };
     let calls = 0;
@@ -78,7 +83,7 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
             transcribeDetailed: async () => ({ ok: true, ...answer, segments: [{ start: 0, end: 1, text: 'words' }] }),
         });
         windowOf(sessions, 'k', 1, 5, (c) => cues.push(c));
-        await tick();
+        await settle();
         assert.strictEqual(cues.length, 1, 'one cue');
         return cues[0];
     };
@@ -88,17 +93,19 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
     assert.ok(!('lang' in await said({ language: 'x"><b' })), 'a junk answer from the runner is unknown too');
 
     // Fences: the lookup is awaited before the decode, so whatever happened meanwhile is checked again.
-    const turn = () => new Promise((r) => setImmediate(r));
-    const settle = async () => { for (let i = 0; i < 20; i++) await turn(); };
+    const scratch = (sub) => { try { return fs.readdirSync(sub).length; } catch { return 0; } };
     const fenced = () => {
         const lookups = [];
         const decodes = [];
+        const timers = [];
+        const sub = fs.mkdtempSync(path.join(dir, 'f-'));
         const sessions = createCaptionSessions({
-            dir, log: { warn() {} },
+            dir: sub, log: { warn() {} },
             languageFor: () => new Promise((resolve) => lookups.push(resolve)),
-            transcribeDetailed: async (file, t) => { decodes.push(t.language); return { ok: true, language: t.language, segments: [{ start: 0, end: 1, text: 'late words' }] }; },
+            after: (ms, fn) => { const t = { ms, fn, cancelled: false }; timers.push(t); return () => { t.cancelled = true; }; },
+            transcribeDetailed: async (file, t) => { decodes.push([t.language, fs.existsSync(file)]); return { ok: true, language: t.language, segments: [{ start: 0, end: 1, text: 'late words' }] }; },
         });
-        return { sessions, lookups, decodes };
+        return { sessions, lookups, decodes, timers, sub };
     };
     {   // Captions off (caption-segment-stop discards) while the lookup is pending: no decode, no cue.
         const { sessions, lookups, decodes } = fenced();
@@ -125,7 +132,7 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
         lookups[0]('es');
         lookups[1]('fr');
         await settle();
-        assert.deepEqual(decodes, ['fr'], 'only the current feed reaches the decoder');
+        assert.deepEqual(decodes.map((d) => d[0]), ['fr'], 'only the current feed reaches the decoder');
         assert.deepEqual([oldCues.length, newCues.map((c) => c.lang)], [0, ['fr']], 'and only its cue lands');
     }
     {   // A plain end (the socket closed) is a valid flush: the last partial window still decodes and lands.
@@ -137,8 +144,87 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
         assert.strictEqual(lookups.length, 1, 'the flush asks for the language');
         lookups[0]('es');
         await settle();
-        assert.deepEqual([decodes, cues.map((c) => c.lang)], [['es'], ['es']], 'the flushed window decodes in the channel language and lands');
+        assert.deepEqual([decodes, cues.map((c) => c.lang)], [[['es', true]], ['es']], 'the flushed window decodes in the channel language and lands');
         assert.strictEqual(sessions.stats('flush'), null, 'then the ended session is forgotten');
+    }
+
+    {   // Held lookup, captions off: the wait is cancelled at once, nothing was ever written, nothing decodes.
+        const { sessions, lookups, decodes, timers, sub } = fenced();
+        const cues = [];
+        windowOf(sessions, 'held', 1, 5, (c) => cues.push(c));
+        await settle();
+        assert.deepEqual([lookups.length, timers.length, timers[0].ms], [1, 1, 3000], 'the lookup is pending, bounded at 3 s');
+        assert.strictEqual(scratch(sub), 0, 'no audio is on disk while the lookup is pending');
+        sessions.end('held', { discard: true });
+        await settle();
+        assert.strictEqual(sessions.stats('held'), null, 'captions off forgets the session without waiting for the lookup');
+        assert.deepEqual([scratch(sub), decodes.length, cues.length], [0, 0, 0], 'no scratch WAV, no decode, no cue');
+        lookups[0]('es');
+        timers[0].fn();
+        await settle();
+        assert.deepEqual([scratch(sub), decodes.length, cues.length], [0, 0, 0], 'a lookup that answers later changes nothing');
+    }
+    {   // Held lookup, bound: no answer within the timeout decodes in English (and the cue says what the runner did).
+        const { sessions, lookups, decodes, timers } = fenced();
+        const cues = [];
+        windowOf(sessions, 'slow', 1, 5, (c) => cues.push(c));
+        await settle();
+        assert.deepEqual([lookups.length, decodes.length], [1, 0], 'waiting on the lookup');
+        timers[0].fn();
+        await settle();
+        assert.deepEqual([decodes, cues.map((c) => c.lang)], [[['en', true]], ['en']], 'the timeout decodes in English');
+        lookups[0]('es');
+        windowOf(sessions, 'slow', 8, 5, (c) => cues.push(c));
+        await settle();
+        assert.deepEqual([lookups.length, decodes.map((d) => d[0])], [1, ['en', 'en']], 'the late answer is ignored and never asked again');
+    }
+    {   // A lookup that answers in time disarms the bound.
+        const { sessions, lookups, timers } = fenced();
+        windowOf(sessions, 'quick', 1, 5, () => {});
+        await settle();
+        lookups[0]('es');
+        await settle();
+        assert.strictEqual(timers[0].cancelled, true, 'the timer is cleared');
+    }
+    {   // Full close: an orderly end right after a full window (nothing partial to flush) still decodes it.
+        const { sessions, lookups, decodes, sub } = fenced();
+        const cues = [];
+        windowOf(sessions, 'full', 1, 5, (c) => cues.push(c));   // 7 x 320 ms = one full window, queued
+        assert.strictEqual(sessions.stats('full').segments, 7);
+        sessions.end('full');
+        await settle();
+        assert.ok(sessions.stats('full'), 'the ended session stays until its valid window drains');
+        lookups[0]('es');
+        await settle();
+        assert.deepEqual([decodes, cues.map((c) => [c.text, c.lang])], [[['es', true]], [['late words', 'es']]], 'the full window decodes and its cue lands');
+        assert.deepEqual([sessions.stats('full'), scratch(sub)], [null, 0], 'then the session is forgotten and its scratch WAV removed');
+    }
+    {   // Partial close: a full window plus a partial one, both valid, both decode in order.
+        const { sessions, lookups, decodes, sub } = fenced();
+        const cues = [];
+        windowOf(sessions, 'part', 1, 5, (c) => cues.push(c));
+        for (let i = 8; i <= 10; i++) sessions.feed('part', seg(i, 5), (c) => cues.push(c));
+        sessions.end('part');
+        await settle();
+        lookups[0]('es');
+        await settle();
+        assert.deepEqual([decodes.map((d) => d[0]), cues.map((c) => c.t0_ms)], [['es', 'es'], [0, 7 * 320]], 'the full window and the flushed partial one both land');
+        assert.deepEqual([sessions.stats('part'), scratch(sub)], [null, 0], 'then the session is forgotten');
+    }
+    {   // An ended session restarted while its lookup is held: the old windows are dead, the wait is cancelled at once.
+        const { sessions, lookups, decodes, sub } = fenced();
+        const oldCues = [];
+        windowOf(sessions, 'again', 1, 5, (c) => oldCues.push(c));
+        sessions.end('again');
+        await settle();
+        windowOf(sessions, 'again', 1, 5, () => {});   // a new session for the same stream
+        await settle();
+        assert.deepEqual([scratch(sub), decodes.length], [0, 0], 'the replaced window never reached the disk or the decoder');
+        assert.strictEqual(lookups.length, 2, 'the new session asks for itself');
+        lookups[0]('es');
+        lookups[1]('es');
+        await settle();
+        assert.deepEqual([oldCues.length, decodes.length], [0, 1], 'only the new session decodes');
     }
 
     // The broadcaster socket names its authenticated user as the owner (never a payload claim).
@@ -147,5 +233,5 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
     assert.ok(!/owner: msg\./.test(src), 'the owner never comes from the message');
 
     fs.rmSync(dir, { recursive: true, force: true });
-    console.log('caption-language: per-channel decode language, one lookup per session, lang on cues, English fallbacks, owner from the socket');
+    console.log('caption-language: per-channel decode language, one bounded lookup per session, verified lang on cues, English fallbacks, held lookup cancelled by captions off with nothing on disk, full and partial close drain, owner from the socket');
 })().catch((e) => { console.error(e); process.exit(1); });

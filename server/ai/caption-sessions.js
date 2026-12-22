@@ -19,9 +19,11 @@
  * decodes in English as before. A cue's `lang` is the language the runner says it actually decoded
  * in (transcribe.js reports it: a Spanish channel with no Spanish model left decodes in English and
  * says `en`), never the one asked for; a runner that does not say leaves `lang` off (unknown).
- * The lookup is awaited before the decode, so the session is checked again after it: a session that
- * was discarded (captions off, a new broadcaster) or replaced meanwhile decodes nothing more, while an
- * ended one still decodes its flushed last window.
+ * The lookup is bounded (LOOKUP_TIMEOUT_MS, then English) and awaited before anything is written: a
+ * window's audio reaches its scratch WAV only once the lookup is back and the session is still wanted.
+ * Captions off (a discard), a new broadcaster or a restart cancel the wait at once, so that window is
+ * dropped with nothing on disk and nothing decoded. A plain end (the socket closed) drains what is
+ * valid: the flushed partial window and any full window still queued or waiting on the lookup.
  */
 'use strict';
 
@@ -35,6 +37,7 @@ const DEFAULT_WINDOW_MS = 2000;
 const DEFAULT_MAX_QUEUED = 2;           // windows allowed to wait behind the running one
 const MAX_T0_MS = 24 * 3600 * 1000;
 const LANG_TAG = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
+const LOOKUP_TIMEOUT_MS = 3000;         // a channel-language lookup that takes longer decodes in English
 
 /** A BCP 47-shaped language tag, lower-cased, or null for anything else. */
 function verifiedLang(l) { return typeof l === 'string' && LANG_TAG.test(l) ? l.toLowerCase() : null; }
@@ -64,6 +67,9 @@ function createCaptionSessions(opts) {
     const windowMs = o.windowMs > 0 ? o.windowMs : DEFAULT_WINDOW_MS;
     const windowSamples = Math.round(SAMPLE_RATE * windowMs / 1000);
     const maxQueued = o.maxQueued != null ? o.maxQueued : DEFAULT_MAX_QUEUED;
+    const lookupMs = o.lookupTimeoutMs > 0 ? o.lookupTimeoutMs : LOOKUP_TIMEOUT_MS;
+    // after(ms, fn) arms a timer and returns its cancel (tests fire it by hand, no clock).
+    const after = o.after || ((ms, fn) => { const t = setTimeout(fn, ms); if (t.unref) t.unref(); return () => clearTimeout(t); });
     const dir = o.dir || path.join(os.tmpdir(), 'ov-captions');
     const log = o.log || console;
     const sessions = new Map();
@@ -75,22 +81,29 @@ function createCaptionSessions(opts) {
     function sessionFor(key) {
         let s = sessions.get(key);
         if (!s || s.ended) {
+            if (s) s.cancel();   // a restart: the ended session's pending lookup is abandoned now
             s = {
                 id: ++sessionCounter, ended: false, owner: null, lang: null,
                 buf: [], samples: 0, baseMs: null, lastSeq: -1, queue: [], running: false, onCue: null,
                 stats: { segments: 0, windowsDone: 0, cues: 0, failures: 0, dropped: 0 },
             };
+            s.cancelled = new Promise((resolve) => { s.cancel = resolve; });
             sessions.set(key, s);
         }
         return s;
     }
 
-    /** The session's language, asked once (a slow or failing lookup costs one window, never each one). */
+    /** The session's language, asked once (a slow or failing lookup costs one window, never each one)
+     *  and bounded: no answer within lookupMs decodes in English. */
     function sessionLanguage(s) {
         if (!s.lang) {
-            s.lang = s.owner == null ? Promise.resolve('en') : Promise.resolve()
-                .then(() => languageFor(s.owner))
-                .then((l) => verifiedLang(l) || 'en', () => 'en');
+            s.lang = s.owner == null ? Promise.resolve('en') : new Promise((resolve) => {
+                const stop = after(lookupMs, () => resolve('en'));
+                Promise.resolve()
+                    .then(() => languageFor(s.owner))
+                    .then((l) => verifiedLang(l) || 'en', () => 'en')
+                    .then((l) => { stop(); resolve(l); });
+            });
         }
         return s.lang;
     }
@@ -105,13 +118,15 @@ function createCaptionSessions(opts) {
                 const began = Date.now();
                 let file = null;
                 try {
+                    // The lookup first, raced against captions off / replacement: until it is back
+                    // the window's audio is not on disk, and a cancelled wait ends here at once.
+                    const language = await Promise.race([sessionLanguage(s), s.cancelled]);
+                    // Fenced after the lookup: captions off or a replaced feed decodes nothing more; an
+                    // ended session that is still this stream's (its flush and queued windows) goes on.
+                    if (sessions.get(key) !== s || s.discarded || !language) { s.stats.dropped++; break; }
                     fs.mkdirSync(dir, { recursive: true });
                     file = path.join(dir, `${safeKey(key)}-s${s.id}-${job.n}.wav`);
                     fs.writeFileSync(file, wavBuffer(job.pcm));
-                    const language = await sessionLanguage(s);
-                    // Fenced after the lookup: captions off or a replaced feed decodes nothing more; an
-                    // ended session that is still this stream's (its flush) goes on.
-                    if (sessions.get(key) !== s || s.discarded) { s.stats.dropped++; break; }
                     const r = await transcribeDetailed(file, { language });
                     const said = r && verifiedLang(r.language);   // what the runner decoded in, not what was asked
                     const engineMs = Date.now() - began;
@@ -185,8 +200,9 @@ function createCaptionSessions(opts) {
             return true;
         },
         /** Flush the partial window and forget the stream (socket gone / captions off).
-         *  The session stays mapped until its flush drains, so the flush cue still lands;
-         *  a restart replaces it, and the old session's late callbacks are discarded. */
+         *  The session stays mapped until its flush and queued windows drain, so their cues
+         *  still land; a restart replaces it, and the old session's late callbacks are discarded.
+         *  A discard (captions off, a new broadcaster) drops all of it and cancels a pending lookup. */
         end(key, { discard = false } = {}) {
             const k = String(key);
             const s = sessions.get(k);
@@ -198,10 +214,12 @@ function createCaptionSessions(opts) {
                 // with it -- no flush cue from a broadcaster that no longer owns
                 // the stream may reach viewers after ownership changes.
                 s.buf = []; s.samples = 0; s.queue.length = 0; s.stats.dropped++;
+                s.cancel();
                 if (sessions.get(k) === s && !s.running) sessions.delete(k);
             }
             else if (s.samples) enqueue(k, s);
-            else if (sessions.get(k) === s) sessions.delete(k);
+            // A full window still queued or waiting on the lookup is valid: runQueue forgets the session once drained.
+            else if (sessions.get(k) === s && !s.running && !s.queue.length) sessions.delete(k);
         },
         stats(key) {
             const s = sessions.get(String(key));
