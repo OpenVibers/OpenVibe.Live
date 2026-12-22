@@ -968,7 +968,10 @@ async function addStreamMemory({ stream_id, user_id = null, offset_seconds = 0, 
     return await run(`INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description, tags, thumbnail_url, transcript_json, source, captured_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${hasCaptured ? '?' : 'ov_now()'}) ON CONFLICT DO NOTHING RETURNING id`, params);
 }
-async function setStreamMemoryThumbnail(memoryId, thumbnailUrl) {
+async function setStreamMemoryThumbnail(memoryId, thumbnailUrl, { streamId = null } = {}) {
+    if (streamId != null) {
+        return await run('UPDATE stream_memories SET thumbnail_url = ? WHERE id = ? AND stream_id = ?', [thumbnailUrl || null, memoryId, streamId]);
+    }
     return await run('UPDATE stream_memories SET thumbnail_url = ? WHERE id = ?', [thumbnailUrl || null, memoryId]);
 }
 async function getStreamMemories(streamId) {

@@ -78,28 +78,44 @@ function _discardMomentFrame(frame) {
     // Remove only this capture's private staging, never a valid published frame.
     if (frame) { try { require('fs').rmSync(frame.staging, { recursive: true, force: true }); } catch { /* best effort */ } }
 }
-/** Publish the prepared frame only if the exact active part/consent is still current at this handoff. */
-async function _publishMomentFrame(frame, stream, expected) {
-    if (!frame || !expected) { _discardMomentFrame(frame); return false; }
-    let published = false;
+/**
+ * Publish the prepared frame only if the exact active part/consent is still current at this handoff.
+ * The memory row is inserted without the frame's URL; this transaction points the row at the
+ * frame and renames the JPEG into place under the same locks, so a stored frame URL always
+ * names bytes that exist. An unknown outcome is reconciled from the row itself: the JPEG is
+ * kept exactly when the row names it.
+ */
+async function _publishMomentFrame(frame, stream, expected, memoryId) {
+    if (!frame || !expected || memoryId == null) { _discardMomentFrame(frame); return false; }
+    const fs = require('fs'), path = require('path');
+    const publicPath = path.join(frame.dir, frame.file);
+    let renamed = false, committed = false;
     try {
         await db.tx(async () => {
             const locked = await db.lockCurrentSceneStream(stream.id);
-            if (!locked) return false;
-            if (String(locked.user_id) !== String(stream.user_id)) return false;
-            if (!_sameScenePart(locked, expected) || !_sameSceneConsent(locked, expected)) return false;
-            if (Number(locked.ai_derivation_enabled) !== 1) return false;
-            const fs = require('fs'), path = require('path');
-            fs.renameSync(frame.tempPath, path.join(frame.dir, frame.file));
-            // This transaction only reads/locks. If its acknowledgement is lost after
-            // the rename, the already-committed memory still points to valid bytes.
-            published = true;
+            if (!locked) return;
+            if (String(locked.user_id) !== String(stream.user_id)) return;
+            if (!_sameScenePart(locked, expected) || !_sameSceneConsent(locked, expected)) return;
+            if (Number(locked.ai_derivation_enabled) !== 1) return;
+            const set = await db.setStreamMemoryThumbnail(memoryId, frame.url, { streamId: stream.id });
+            if (Number(set?.changes) !== 1) return;
+            // A failed rename throws and rolls the URL back with it.
+            fs.renameSync(frame.tempPath, publicPath);
+            renamed = true;
         });
+        committed = renamed;
     } catch (e) {
         console.warn('[AI-See] moment frame handoff:', e.message);
     }
+    if (renamed && !committed) {
+        // The transaction's outcome is unknown (rolled back, or committed with its reply lost).
+        let row = null, readable = true;
+        try { row = await db.get('SELECT thumbnail_url FROM stream_memories WHERE id = ?', [memoryId]); } catch { readable = false; }
+        if (!readable || (row && row.thumbnail_url === frame.url)) committed = true; // unreadable: keep bytes a committed row may name
+        else { try { fs.rmSync(publicPath, { force: true }); } catch { /* best effort */ } }
+    }
     _discardMomentFrame(frame);
-    return published;
+    return committed;
 }
 // A live thumbnail URL (/api/thumbnails/stream-…) is never worth storing — it will be gone
 // by the time anyone looks; Media-hosted VOD thumbnails are stable and fine.
@@ -216,7 +232,8 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     // Inference/audio work may finish after a stop, replacement broadcast or consent transition
     // (including opt-out followed by opt-in). The insert atomically fences the same active part
     // and consent generation again, covering a change between this check and the write; the
-    // frame is staged privately and published only after that commit, under a current-part check.
+    // frame is staged privately, and the row names it only once it is published after that commit,
+    // under a current-part check. An insert whose reply is lost thus never names missing bytes.
     const final = await db.getCurrentSceneStream(stream.id);
     if (!final || !_sameScenePart(final, current) || !_sameSceneConsent(final, current)) return false;
     const frame = await _prepareMomentFrame(image, stream.id, offset);
@@ -227,7 +244,8 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
         const liveObserved = frameObservedAt != null;
         stored = await db.addStreamMemory({
             stream_id: stream.id, user_id: stream.user_id, offset_seconds: offset,
-            description: memDesc, tags: r.tags, thumbnail_url: frame ? frame.url : _stableThumb(stream.thumbnail_url),
+            // Never the staged frame's URL here: it is attached only once its JPEG exists (_publishMomentFrame).
+            description: memDesc, tags: r.tags, thumbnail_url: _stableThumb(stream.thumbnail_url),
             transcript_json: heardSegments,
             source: liveObserved ? 'live' : 'cached',
             captured_at: liveObserved ? new Date(frameObservedAt).toISOString() : null,
@@ -241,12 +259,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     // A zero-row insert is a stale capture (stopped/replaced part, consent changed before commit)
     // or a duplicate moment: never publish its frame or feed it to titles, labels, summaries or live pastes.
     if (!stored?.changes) { _discardMomentFrame(frame); return false; }
-    if (frame) {
-        const published = await _publishMomentFrame(frame, stream, final);
-        if (!published) {
-            try { await db.setStreamMemoryThumbnail(stored.lastInsertRowid, _stableThumb(stream.thumbnail_url)); } catch { /* keep row */ }
-        }
-    }
+    if (frame) await _publishMomentFrame(frame, stream, final, stored.lastInsertRowid);
     try {
         if (frameObservedAt && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && titleSources.enabled()) {
             // No combined memory text: only the fresh vision observation is a frame source.

@@ -78,12 +78,17 @@ function deferred() {
 
         const framePath = url => path.join(temp, url.slice('/data/ai-moments/'.length));
         const folders = id => fs.existsSync(path.join(temp, String(id))) ? fs.readdirSync(path.join(temp, String(id))) : [];
-        let beforeAddHook = null, afterAddHook = null;
+        let beforeAddHook = null, afterAddHook = null, addFault = null;
         db.addStreamMemory = async (args) => {
             if (beforeAddHook && String(args.stream_id) === String(beforeAddHook.id)) {
                 const hook = beforeAddHook;
                 beforeAddHook = null;
                 await hook.run(args);
+            }
+            if (addFault && String(args.stream_id) === String(addFault.id)) {
+                const fault = addFault;
+                addFault = null;
+                return await fault.run(args);
             }
             const saved = await actualAddMemory(args);
             if (afterAddHook && String(args.stream_id) === String(afterAddHook.id)) {
@@ -237,8 +242,9 @@ function deferred() {
         output = { description: 'Ended before insert', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['late-tag'], worthy: true, title: 'Late paste' };
         downBefore = downstream();
         before = { captures, runs };
+        let endedInsertUrl;
         const endedTask = await withBeforeAdd(4422, async args => {
-            assert.ok(!fs.existsSync(framePath(args.thumbnail_url)), 'nothing appears at the public name before commit');
+            endedInsertUrl = args.thumbnail_url;
             const pending = folders(4422);
             assert.equal(pending.length, 1);
             assert.match(pending[0], /^\.frame-/);
@@ -247,6 +253,7 @@ function deferred() {
             await stop(4422);
         }, () => job.captureMemoryNow(stream(4422)));
         assert.equal(await endedTask, false);
+        assert.equal(endedInsertUrl, null, 'the insert never names a frame whose JPEG does not exist yet');
         assert.deepEqual({ captures, runs }, { captures: before.captures + 1, runs: before.runs + 1 });
         assert.equal(await memoryCount(4422), 0, 'end before INSERT leaves zero rows');
         assert.equal(await memoryNamed(4422, 'Ended before insert'), 0);
@@ -349,8 +356,8 @@ function deferred() {
             assert.equal(pasteCalls, 0);
         }
 
-        // The lock transaction has no DB writes. A lost acknowledgement after the
-        // atomic rename cannot invalidate a JPEG at the already-committed memory URL.
+        // The handoff names the frame and renames it in one transaction. A lost acknowledgement
+        // after it committed keeps the JPEG the row now names.
         now += 10000;
         const frameTx = db.tx;
         afterAddHook = { id: 4436, run: async () => {
@@ -366,6 +373,76 @@ function deferred() {
         assert.ok(arrived.thumbnail_url);
         assert.equal((await sharp(framePath(arrived.thumbnail_url)).metadata()).format, 'jpeg');
         assert.deepEqual(folders(4436), [path.basename(arrived.thumbnail_url)]);
+
+        // Every frame URL a stored memory returns (Home reads getLatestStreamMemory's thumbnail_url)
+        // resolves to a JPEG, and no other public file is left behind.
+        const assertFramesResolve = async (id, message) => {
+            const named = [];
+            for (const row of await db.getStreamMemories(id)) {
+                if (row.thumbnail_url == null) continue;
+                assert.ok(row.thumbnail_url.startsWith(`/data/ai-moments/${id}/`), `${message}: ${row.thumbnail_url}`);
+                assert.ok(fs.existsSync(framePath(row.thumbnail_url)), `${message}: ${row.thumbnail_url} has its JPEG`);
+                assert.equal((await sharp(framePath(row.thumbnail_url)).metadata()).format, 'jpeg', message);
+                named.push(path.basename(row.thumbnail_url));
+            }
+            assert.deepEqual(folders(id).sort(), named.sort(), `${message}: only named JPEGs are public`);
+            return named;
+        };
+
+        // The INSERT truly rolls back: nothing is stored, nothing is public, and a retry at the
+        // same offset stores the moment with its JPEG.
+        now += 10000;
+        output = { description: 'Insert rolled back', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['rollback-tag'] };
+        addFault = { id: 4437, run: async args => await db.tx(async () => {
+            assert.equal(Number((await actualAddMemory(args)).changes), 1);
+            throw new Error('fixture: insert rolled back');
+        }) };
+        assert.equal(await job.captureMemoryNow(stream(4437)), false, 'a rolled-back insert reports failure');
+        assert.equal(addFault, null, 'the rollback fault ran');
+        assert.equal(await memoryCount(4437), 0, 'the rollback stored nothing');
+        assert.deepEqual(await assertFramesResolve(4437, 'after a rolled-back insert'), []);
+        assert.equal(await job.captureMemoryNow(stream(4437)), true, 'the same-offset retry stores the moment');
+        assert.equal(await memoryCount(4437), 1);
+        assert.equal((await assertFramesResolve(4437, 'retry after a rolled-back insert')).length, 1, 'the retry publishes its JPEG');
+
+        // The INSERT commits but its acknowledgement is lost. The committed row must not name the
+        // discarded staged frame, and the same-offset retry (a duplicate) must not leave one either.
+        now += 10000;
+        output = { description: 'Insert reply lost', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: ['lost-tag'] };
+        downBefore = downstream();
+        addFault = { id: 4438, run: async args => {
+            assert.equal(Number((await actualAddMemory(args)).changes), 1);
+            throw new Error('fixture: insert acknowledgement lost');
+        } };
+        assert.equal(await job.captureMemoryNow(stream(4438)), false, 'an unacknowledged insert reports failure');
+        assert.equal(addFault, null, 'the lost-reply fault ran');
+        assert.equal(await memoryNamed(4438, 'Insert reply lost'), 1, 'the insert did commit');
+        await assertFramesResolve(4438, 'after an insert whose reply was lost');
+        assert.equal(await job.captureMemoryNow(stream(4438)), false, 'the same-offset retry is a duplicate');
+        assert.equal(await memoryCount(4438), 1);
+        await assertFramesResolve(4438, 'retry after an insert whose reply was lost');
+        const lostLatest = await db.getLatestStreamMemory(4438);
+        assert.equal(lostLatest.thumbnail_url, null, 'the committed moment keeps its fallback image, not a dead URL');
+        assertNoNewDownstream(downBefore, 'an unacknowledged insert and its duplicate retry invoke nothing downstream');
+
+        // The frame handoff truly rolls back after the rename: the row keeps its fallback and the
+        // renamed JPEG, which nothing names, is removed again.
+        now += 10000;
+        output = { description: 'Handoff rolled back', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: [] };
+        let handoffRolledBack = false;
+        afterAddHook = { id: 4439, run: async () => {
+            db.tx = async (fn, opts) => await frameTx(async (...a) => {
+                await fn(...a);
+                handoffRolledBack = true;
+                throw new Error('fixture: frame handoff rolled back');
+            }, opts);
+        } };
+        try {
+            assert.equal(await job.captureMemoryNow(stream(4439)), true, 'the committed memory still counts');
+        } finally { db.tx = frameTx; }
+        assert.ok(handoffRolledBack, 'the handoff fault ran');
+        assert.equal((await db.getLatestStreamMemory(4439)).thumbnail_url, null);
+        assert.deepEqual(await assertFramesResolve(4439, 'after a rolled-back handoff'), [], 'no orphaned public JPEG');
 
         // A worthy frame can still commit, but the former feature flag cannot resurrect
         // the unsafe automatic Paste send or retry under either consent state.
