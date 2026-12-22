@@ -70,8 +70,13 @@ function renamable(clip, sources) {
 /** Resolve the requested clip time into half-open windows on its playable VOD parts. */
 async function clipWindow(clip, stream, win, mayReadVod) {
     const start = Number(clip.start_time) || 0;
-    const a = win ? start + (Number(win.a) || 0) : start;
-    const b = win ? start + (Number(win.b) || 0)
+    // A requested window never reaches outside the clip itself: its own extent (end - start, and its
+    // duration when Media knows one), the smaller when both are known, nothing when neither is.
+    const extent = Math.min(...[Number(clip.end_time) - start, Number(clip.duration_seconds ?? clip.duration)]
+        .filter((n) => Number.isFinite(n) && n > 0));
+    const inClip = (v) => Math.min(Math.max(0, Number(v) || 0), Number.isFinite(extent) ? extent : 0);
+    const a = win ? start + inClip(win.a) : start;
+    const b = win ? start + inClip(win.b)
         : Number(clip.end_time) || a + (Number(clip.duration_seconds ?? clip.duration) || 30);
     const slices = [];
     const middle = (a + b) / 2;
@@ -317,6 +322,8 @@ const assistHits = new Map();
 function consumeTitleAssist(userId) {
     const key = String(userId);
     const t = Date.now();
+    // Forget everyone whose last ask has left the window, so the map holds only the past hour's askers.
+    for (const [k, hits] of assistHits) if (!hits.length || t - hits[hits.length - 1] >= ASSIST_WINDOW_MS) assistHits.delete(k);
     const arr = (assistHits.get(key) || []).filter((x) => t - x < ASSIST_WINDOW_MS);
     if (arr.length >= ASSIST_LIMIT) { assistHits.set(key, arr); return false; }
     arr.push(t);
@@ -324,6 +331,7 @@ function consumeTitleAssist(userId) {
     return true;
 }
 function resetTitleAssist() { assistHits.clear(); }
+function trackedTitleAssists() { return assistHits.size; }
 
 /** One dialog click: rewrite the maker's draft (or propose one) from the clip's context through
  *  OpenVibe.AI's live.clip.title template. Returns { title } (unchanged:true when the draft itself was
@@ -336,13 +344,14 @@ async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b =
     // spent answers resting, before any quota is burned or any run is dispatched.
     const aiAnalysis = require('./ai-analysis');
     if (!(await aiAnalysis.sharedKeyReady())) return null;
-    if (!consumeTitleAssist(userId)) {
-        const err = new Error('title assist rate limit'); err.status = 429; err.code = 'clip.title_assist_rate'; throw err;
-    }
     const { structured } = require('./ai-service');
     b ??= Number(clip.duration_seconds ?? clip.duration) || 0;
     const view = await clipWindow(clip, stream, { a, b }, mayReadVod);
+    // A source the person may not read is refused before it costs them one of their hourly asks.
     if (view.unavailable) return null;
+    if (!consumeTitleAssist(userId)) {
+        const err = new Error('title assist rate limit'); err.status = 429; err.code = 'clip.title_assist_rate'; throw err;
+    }
     const context = await buildAssistContext(clip, stream, a, b, view);
     const out = await structured('live.clip.title', { draft: String(draft || '').slice(0, 200), context },
         { meter: { kind: 'clip_title_assist', role: 'legacy', ownerUserId: userId } });
@@ -356,4 +365,4 @@ async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b =
     return { title };
 }
 
-module.exports = { isPlaceholder, renamable, sourceTitles, summaryOf, windowSummary, titleClips, soon, start, BATCH, buildAssistContext, canAssist, assistTitle, consumeTitleAssist, resetTitleAssist, ASSIST_LIMIT };
+module.exports = { isPlaceholder, renamable, sourceTitles, summaryOf, windowSummary, titleClips, soon, start, BATCH, buildAssistContext, canAssist, assistTitle, consumeTitleAssist, resetTitleAssist, trackedTitleAssists, ASSIST_LIMIT };

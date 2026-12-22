@@ -129,6 +129,17 @@ console.warn = () => {};
     assert.strictEqual(calls.length, gatedCalls, 'no dispatch behind the admission gate');
     aiReady = true;
 
+    // ── A requested window never reaches past the clip itself, even when Media reports no duration yet ──
+    transcripts.get(55).push({ start: 105, end: 110, text: 'words after the clip ends' });
+    const unsized = { ...clip, duration: 0, duration_seconds: 0 };
+    await titles.assistTitle({ clip: unsized, stream, userId: 7, draft: 'x', a: 0, b: 500 });
+    assert.match(calls[calls.length - 1].input.context, /mug just fell over/, 'the clip\'s own speech is read');
+    assert.doesNotMatch(calls[calls.length - 1].input.context, /words after the clip ends/, 'speech after end_time stays out');
+    await titles.assistTitle({ clip: { ...unsized, end_time: null }, stream, userId: 7, draft: 'x', a: 0, b: 500 });
+    assert.doesNotMatch(calls[calls.length - 1].input.context, /Said in the clip|On screen|Chat in the clip/,
+        'a clip of unknown extent lends no source context at all');
+    transcripts.get(55).pop();
+
     // Direct VOD-local seconds map through that part's nonzero stream offset.
     const direct = { ...clip, vod_id: 58, start_time: 10, duration: 10 };
     history.partForVod = async (id) => Number(id) === 58 ? { stream_id: 9, at: 40, end: 100 } : null;
@@ -252,6 +263,25 @@ console.warn = () => {};
     await assert.rejects(() => titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 0, b: 10 }),
         (e) => e.status === 429 && e.code === 'clip.title_assist_rate', 'the 13th ask in the hour is refused');
     await titles.assistTitle({ clip, stream, userId: 8, channelOwnerId: 8, draft: 'x', a: 0, b: 10 }); // the owner still can
+
+    // A refused source (the maker may no longer read it) costs none of the person's hourly asks.
+    titles.resetTitleAssist();
+    const hidden = calls.length;
+    for (let i = 0; i <= titles.ASSIST_LIMIT; i++) {
+        assert.strictEqual(await titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 0, b: 10, mayReadVod: () => false }), null);
+    }
+    assert.strictEqual(calls.length, hidden, 'no AI run for an unreadable source');
+    assert.strictEqual((await titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 0, b: 10, mayReadVod: () => true })).title, 'Fine Title',
+        'refusals did not use up the quota');
+
+    // Askers whose last ask left the hour are forgotten, so the limiter's memory stays bounded.
+    const realNow = Date.now;
+    try {
+        assert.strictEqual(titles.trackedTitleAssists(), 1);
+        Date.now = () => realNow() + 3600_000 + 1;
+        assert.strictEqual(titles.consumeTitleAssist(1234), true);
+        assert.strictEqual(titles.trackedTitleAssists(), 1, 'only the new asker is still tracked');
+    } finally { Date.now = realNow; }
 
     // Test the installed title-assist route and Save's real lineage resolver.
     db.get = async (sql, [id]) => {
