@@ -14,20 +14,10 @@
     <meta property="og:image" content="https://openvibe.live/shared/social/live.jpg">
     <meta name="twitter:card" content="summary_large_image">
     <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
+    <link rel="stylesheet" href="/css/legal-theme.css">
+    <script src="/shared/theme-loader.js" defer></script>
     <style>
         *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
-        :root {
-            --bg:      #0d0d0f;
-            --surface: #1a1a20;
-            --border:  #2a2a32;
-            --accent:  #8b5cf6;
-            --accent-l:#a78bfa;
-            --text:    #e8e6e3;
-            --muted:   #9a9a9a;
-            --dim:     #666;
-            --danger:  #e74c3c;
-        }
 
         html { scroll-behavior: smooth; }
         body {
@@ -41,7 +31,7 @@
 
         /* ── Top bar ── */
         .topbar {
-            background: #111118;
+            background: var(--legal-topbar);
             border-bottom: 1px solid var(--border);
             padding: 0 24px;
             display: flex;
@@ -52,6 +42,7 @@
         .topbar-brand {
             display: flex;
             align-items: center;
+            min-height: 44px;
             gap: 8px;
             text-decoration: none;
             font-weight: 700;
@@ -90,8 +81,8 @@
         .page-header .philosophy {
             margin-top: 16px;
             padding: 14px 18px;
-            background: rgba(139,92,246,0.07);
-            border: 1px solid rgba(139,92,246,0.18);
+            background: color-mix(in srgb, var(--accent-l) 7%, transparent);
+            border: 1px solid color-mix(in srgb, var(--accent-l) 18%, transparent);
             border-radius: 8px;
             font-size: 0.95rem;
             color: var(--muted);
@@ -115,7 +106,7 @@
         .section strong { color: var(--text); }
         /* Links at 6.4:1 on the cards (12-16, UI note #1359: --accent measured 4.09:1). */
         a { color: var(--accent-l); text-decoration: none; }
-        a:hover { color: #c4b5fd; }
+        a:hover { color: var(--text); }
 
         /* ── Rules list ── */
         .rule-list {
@@ -140,7 +131,7 @@
             line-height: 1.7;
         }
         .rule-list li.no .rule-icon { color: var(--danger-text, var(--danger)); }
-        .rule-list li.yes .rule-icon { color: #2ecc71; }
+        .rule-list li.yes .rule-icon { color: var(--success-text, #2ecc71); }
         .rule-list li strong { color: var(--text); }
 
         /* ── Divider ── */
@@ -152,8 +143,8 @@
 
         /* ── Info box ── */
         .info {
-            background: rgba(139,92,246,0.08);
-            border: 1px solid rgba(139,92,246,0.2);
+            background: color-mix(in srgb, var(--accent-l) 8%, transparent);
+            border: 1px solid color-mix(in srgb, var(--accent-l) 20%, transparent);
             border-radius: 8px;
             padding: 14px 18px;
             margin: 16px 0;
@@ -164,16 +155,16 @@
 
         /* ── Warn box ── */
         .warn {
-            background: rgba(231,76,60,0.08);
-            border: 1px solid rgba(231,76,60,0.25);
+            background: color-mix(in srgb, var(--danger) 8%, transparent);
+            border: 1px solid color-mix(in srgb, var(--danger) 25%, transparent);
             border-radius: 8px;
             padding: 14px 18px;
             margin: 16px 0;
             font-size: 0.9rem;
-            color: #e88;
+            color: var(--danger-text, #e88);
         }
         .warn i { margin-right: 6px; }
-        .warn strong { color: #f99; }
+        .warn strong { color: var(--danger-text, #f99); }
 
         ol {
             padding-left: 1.4em;
@@ -195,8 +186,8 @@
             align-items: center;
             gap: 6px 12px;
         }
-        .page-footer a { color: var(--accent-l); text-decoration: none; }
-        .page-footer a:hover { color: #c4b5fd; }
+        .page-footer a { color: var(--accent-l); text-decoration: none; display: inline-flex; align-items: center; min-height: 44px; }
+        .page-footer a:hover { color: var(--text); }
         .page-footer .sep { color: var(--border); }
     </style>
 <!-- The OpenVibe glyphs draw every fa- icon here (no Font Awesome since 2026-11-01). -->
