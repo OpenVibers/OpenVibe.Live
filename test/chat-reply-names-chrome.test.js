@@ -79,13 +79,25 @@ async function waitFor(p, expr) {
         // what the reply says, wherever it is drawn (the shared box's own bar, or the classic one)
         const said = `(() => { const b = document.querySelector('.ovc-reply, .chat-reply-bar:not(.chat-edit-bar)');
             return b ? b.textContent.replace(/\\s+/g, ' ').trim() : ''; })()`;
-        const cases = [[41, 'Alex D', 'alexdn'], [42, 'plainbob', null], [43, '[Twitch] OtherPerson', 'Not theirs']];
-        for (const [id, name, not] of cases) {
-            // quick Reply on the row
-            await p.evaluate(`(() => { const row = document.querySelector('.chat-msg[data-msg-id="${id}"]'); row.querySelector('.chat-reply-btn').click(); })()`);
-            await waitFor(p, `${said}.includes(${JSON.stringify(name)})`);
-            const quick = await p.evaluate(said);
-            if (not) assert.ok(!quick.includes(not) || name.includes(not), `quick reply to ${id} does not say "${not}": ${quick}`);
+        // 12-21 review: Global's copy of other people's lines (crossfeed rows) — a named person and a relayed one
+        await p.evaluate(`(() => { const box = getChatEl().messages;
+            box.appendChild(_buildCrossfeedEl({ id: 51, username: 'crossdn', display_name: 'Cross D', user_id: 12, message: 'from another stream', stream_channel: 'elsewhere', message_type: 'chat', timestamp: '2026-12-20T10:01:00Z' }));
+            box.appendChild(_buildCrossfeedEl({ id: 52, username: '[Kick] Relayer', display_name: 'Not theirs', role: 'external', source_platform: 'kick', message: 'relayed across', message_type: 'chat', timestamp: '2026-12-20T10:02:00Z' })); })()`);
+        // someone else's crossfeed row can be answered but never claims to be editable
+        const own = await p.evaluate(`[51, 52].map((id) => { const r = document.querySelector('.chat-msg[data-msg-id="' + id + '"]');
+            return [Boolean(r._ovMsg), Boolean(r.querySelector('.chat-edit-btn, .chat-delete-btn'))]; })`);
+        assert.deepStrictEqual(own, [[false, false], [false, false]], 'crossfeed rows of others grant no edit');
+        const cases = [[41, 'Alex D', 'alexdn', 'set name'], [42, 'plainbob', null, 'no name set'], [43, '[Twitch] OtherPerson', 'Not theirs', 'relayed'],
+            [51, 'Cross D', 'crossdn', 'from another stream', true], [52, '[Kick] Relayer', 'Not theirs', 'relayed across', true]];
+        for (const [id, name, not, quote, menuOnly] of cases) {
+            if (!menuOnly) {
+                // quick Reply on the row
+                await p.evaluate(`(() => { const row = document.querySelector('.chat-msg[data-msg-id="${id}"]'); row.querySelector('.chat-reply-btn').click(); })()`);
+                await waitFor(p, `${said}.includes(${JSON.stringify(name)})`);
+                const quick = await p.evaluate(said);
+                if (not) assert.ok(!quick.includes(not) || name.includes(not), `quick reply to ${id} does not say "${not}": ${quick}`);
+                assert.ok(quick.includes(quote), `quick reply to ${id} quotes "${quote}": ${quick}`);
+            }
             // Reply from the name's menu
             await p.evaluate(`(() => { if (typeof clearChatReply === 'function') clearChatReply();
                 const n = document.querySelector('.chat-msg[data-msg-id="${id}"] [data-username]');
@@ -96,9 +108,13 @@ async function waitFor(p, expr) {
             await waitFor(p, `${said}.includes(${JSON.stringify(name)})`);
             const menu = await p.evaluate(said);
             if (not) assert.ok(!menu.includes(not) || name.includes(not), `menu reply to ${id} does not say "${not}": ${menu}`);
+            assert.ok(menu.includes(quote), `menu reply to ${id} quotes "${quote}": ${menu}`);
+            const sent = await p.evaluate('({ ..._chatReplyTo })');
+            assert.strictEqual(sent.id, id, `menu reply answers message ${id}`);
+            assert.strictEqual(sent.message, quote, `menu reply carries the quote of ${id}`);
         }
         assert.deepStrictEqual(p.state.errors || [], [], 'no page errors');
-        console.log('chat-reply-names-chrome: passed (quick and menu Reply, set name, no name, relayed)');
+        console.log('chat-reply-names-chrome: passed (quick and menu Reply, set name, no name, relayed, crossfeed; quotes kept)');
     } finally {
         await browser.close();
         server.close();

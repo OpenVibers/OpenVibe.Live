@@ -2183,6 +2183,7 @@ function _applyChatEdited(evt) {
         _chatEditedMark(el, m.edited_at);
         el._ovRaw = raw;
         if (el._ovMsg) el._ovMsg.message = raw.slice(0, 100);
+        if (el._ovReply) el._ovReply.message = raw.slice(0, 100);
     });
     _chatCacheEdit(evt.id, m);
 }
@@ -4784,11 +4785,15 @@ function showChatContextMenu(event) {
     if (msgId) {
         menu.dataset.replyMsgId = msgId;
         menu.dataset.replyUsername = username;
-        // 12-20 (the owner: the set display name, throughout): the bar says who you answer as their name, not their handle
-        if (msgEl && msgEl._ovMsg) menu.dataset.replyName = chatPersonLabel(msgEl._ovMsg);
+        // 12-20 (the owner: the set display name, throughout): the bar says who you answer as their name, not their handle.
+        // 12-21 review: a crossfeed row of someone else carries the same facts as _ovReply (reply only, never _ovMsg,
+        // which is what Edit and Delete act on), and the quote is the message's own text: the row shows a display name
+        // or a relay name without its "[Twitch] " prefix, so splitting the row's text on the handle found nothing.
+        const person = msgEl && (msgEl._ovMsg || msgEl._ovReply);
+        if (person) menu.dataset.replyName = chatPersonLabel(person);
         menu.dataset.replyUserId = userId || '';
-        // Extract plain text of the message (everything after the username colon)
-        const msgText = msgEl?.textContent?.split(username + ':')?.slice(1)?.join(':')?.trim() || '';
+        const msgText = person && typeof person.message === 'string' ? person.message
+            : (msgEl?.querySelector('.chat-text')?.textContent || msgEl?.textContent?.split(username + ':')?.slice(1)?.join(':') || '').trim();
         menu.dataset.replyMessage = msgText.slice(0, 100);
     }
     // Store message and relay data for moderation actions
@@ -6139,6 +6144,10 @@ function _buildCrossfeedEl(msg) {
         _chatActions(el).appendChild(_chatActionBtn('chat-edit-btn', 'fa-pen', 'Edit your message'));
         _chatActions(el).appendChild(_chatActionBtn('chat-delete-btn', 'fa-trash-can', 'Delete your message'));
         el.classList.add('chat-msg-hoverable');
+    } else if (msg.id) {
+        // Someone else's line: what the name menu's Reply needs (who and what), with no claim to edit or delete it
+        el._ovReply = { id: msg.id, username: msg.username, display_name: msg.display_name || msg.displayName || null,
+            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id || null, message: rawText.slice(0, 100) };
     }
     return el;
 }

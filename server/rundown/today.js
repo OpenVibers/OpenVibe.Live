@@ -134,23 +134,25 @@ async function get(date) {
 }
 
 /**
- * 12-20 review: a card written before names were carried (or a person renamed since) still said "alexdn": at read time each
- * highlight gets the name its person set now, and the prose's own handles of those people become their names. No AI call.
+ * 12-20 review: a card written before names were carried (or a person renamed since) still said "alexdn". 12-21 review: a
+ * handle can change hands, so a highlight is credited to its take's owner by account id (rundown_segments.user_id), with
+ * the name they set now; a take that is gone keeps the credit the card was written with (never the handle's current
+ * holder). The summary and headline are the approved words as stored: they are not rewritten here and no AI is asked.
  */
 async function withNames(card) {
     const hs = Array.isArray(card.highlights) ? card.highlights : [];
-    const handles = hs.map((h) => h && h.username).filter(Boolean);
-    if (!handles.length) return card;
-    let names;
-    try { names = await db.getDisplayNames(handles); } catch { return card; }
-    const out = { ...card, highlights: hs.map((h) => (h && h.username ? { ...h, display_name: names.get(String(h.username).toLowerCase()) || h.display_name || h.username } : h)) };
-    let sum = String(card.summary || '');
-    for (const [handle, name] of names) {
-        if (!name || name.toLowerCase() === handle || handle.length < 3) continue;
-        sum = sum.replace(new RegExp(`(^|[^\\w@])@?${handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w])`, 'gi'), (m0, pre) => pre + name);
-    }
-    out.summary = sum;
-    return out;
+    const ids = [...new Set(hs.map((h) => Number(h && h.take_id)).filter((n) => Number.isInteger(n) && n > 0))];
+    if (!ids.length) return card;
+    let owners, people;
+    try {
+        const rows = await db.all(`SELECT id, user_id FROM rundown_segments WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+        owners = new Map(rows.map((r) => [Number(r.id), Number(r.user_id)]));
+        people = await db.getPeopleByIds([...owners.values()]);
+    } catch { return card; }
+    return { ...card, highlights: hs.map((h) => {
+        const who = h && people.get(owners.get(Number(h.take_id)));
+        return who ? { ...h, username: who.username, display_name: who.display_name } : h;
+    }) };
 }
 
 async function siteOn() {

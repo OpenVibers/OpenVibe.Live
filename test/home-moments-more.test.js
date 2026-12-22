@@ -46,8 +46,8 @@ function setup(pages) {
     vm.createContext(ctx);
     vm.runInContext(`const HOME_MOMENTS_PAGE = ${page[1]};
 const _homeMoments = { next: null, done: false, loading: false, seen: new Set(), io: null, row: null };
-${fn('_homeMomentKeys')}\n${fn('homeMomentCard')}\n${fn('_homeMomentFromFeed')}\n${fn('homeMomentsStart')}\n${fn('homeMomentsTail')}\n${fn('homeMomentsMore')}
-this.api = { homeMomentCard, homeMomentsStart, homeMomentsMore, state: _homeMoments };`, ctx);
+${fn('_homeMomentKeys')}\n${fn('homeMomentCard')}\n${fn('homeMomentWho')}\n${fn('homeMomentsPicks')}\n${fn('_homeMomentFromFeed')}\n${fn('homeMomentsStart')}\n${fn('homeMomentsTail')}\n${fn('homeMomentsMore')}
+this.api = { homeMomentCard, homeMomentsPicks, homeMomentsStart, homeMomentsMore, state: _homeMoments };`, ctx);
     return { ctx, document, observed, asked, row: document.getElementById('row') };
 }
 const settle = () => new Promise((r) => setImmediate(r));
@@ -122,8 +122,34 @@ const settle = () => new Promise((r) => setImmediate(r));
         assert.ok(s.row.lastElementChild.classList.contains('moment-end'), 'the end card still leads to /moments');
     }
 
-    // The pulse draws twice (kept copy, then fresh): the same picks keep the row and the cards it loaded since.
-    assert.match(src, /if \(momentsRow\.dataset\.picks !== picks \|\| !momentsRow\.childElementCount\) \{/);
+    // The pulse draws twice (kept copy, then fresh) and again on a warm visit: the same picks keep the row, the cards it
+    // loaded since and the focus, but each pick's credit follows the fresh answer (12-21 review: it kept the old line).
+    {
+        const s = setup([{ next: 'C2', items: [{ kind: 'paste', title: 'Feed one', image_url: 'https://openvibe.community/p/f1/screenshot', href: '/p/f1', moment_href: '/vod/9001?t=5' }] }]);
+        const pick = (who) => [{ title: 'Pick', thumbnail: 'https://openvibe.community/p/pk/screenshot', href: '/vod/9000?t=1', ...who }];
+        const credit = () => { const u = s.row.firstElementChild.querySelector('.moment-user'); return u ? u.textContent : null; };
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: null, display_name: null }));
+        assert.strictEqual(credit(), null, 'no owner known, no name');
+        s.observed[s.observed.length - 1].fire();
+        await settle();
+        const first = s.row.firstElementChild;
+        const fed = [...s.row.querySelectorAll('.moment-card')].find((a) => /Feed one/.test(a.textContent));
+        assert.ok(fed, 'a feed card was appended');
+        const askedBefore = s.asked.length;
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: 'alex', display_name: 'Alex' }));
+        assert.strictEqual(credit(), 'Alex', 'missing → known: the name appears');
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: 'alex', display_name: 'Alexander' }));
+        assert.strictEqual(credit(), 'Alexander', 'a rename follows');
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: null, display_name: null }));
+        assert.strictEqual(credit(), null, 'known → missing: the old name goes');
+        assert.strictEqual(s.row.firstElementChild, first, 'the pick card is the same node (focus stays)');
+        assert.ok(fed.parentNode === s.row, 'the appended feed card stays');
+        assert.strictEqual(s.asked.length, askedBefore, 'no feed restart');
+        // New picks still redraw.
+        s.ctx.api.homeMomentsPicks(s.row, [{ title: 'Other', thumbnail: 'https://openvibe.community/p/o/screenshot', href: '/vod/9002?t=1', username: 'b', display_name: 'B' }]);
+        assert.notStrictEqual(s.row.firstElementChild, first, 'other picks redraw the row');
+        assert.strictEqual(s.row.firstElementChild.querySelector('.moment-user').textContent, 'B');
+    }
     // And a card is built from nodes, never from a markup string with the feed's words in it.
     assert.ok(!/innerHTML[^;\n]*\$\{[^}]*(title|image|href)/.test(fn('homeMomentCard')), 'no feed text through innerHTML');
     console.log('home moments: the picks, then the feed a page at a time, never twice, then "Every moment"');

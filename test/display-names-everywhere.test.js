@@ -58,16 +58,38 @@ const { parseHTML } = require('linkedom');
     const input = today.cardInput('2026-12-20', takes);
     assert.deepEqual(input.takes.map((t) => t.streamer), ['Alex D', 'plainbob'], 'the AI is told the names people set');
     const card = today.fallbackCard('2026-12-20', takes, takes.length, Date.now(), 2);
-    // a card stored before names were carried: read back with names, its prose's handles of those people too, no AI call
-    const stale = { status: 'ready', version: today.CARD_VERSION, date: '2026-12-19', written_by: 'ai', headline: 'Bikes and fog',
-        summary: 'alexdn fixed the bike while plainbob cooked; @alexdn said it rides.',
-        highlights: [{ take_id: 1, line: 'it rides', stream_id: 5, username: 'alexdn', topic: 'Bikes', url: '/rundown/e/5#rd-take-1' }] };
+    // A stored card: each highlight is credited to its take's owner by account id, as they are named now; the prose is
+    // the approved words as stored (12-21 review: rewriting it touched ordinary words and quotes and left short and old
+    // names stale), and nothing asks the AI.
+    await user(7705, 'cy', 'Cy Short');               // a two-letter handle
+    await user(7706, 'bikeguy', 'Bike Guy');          // the take's owner, renamed since: was "oldbike"
+    await user(7707, 'oldbike', 'Not The Owner');     // the old handle, now someone else's
+    const stream = async (uid) => (await db.run("INSERT INTO streams (user_id, title, category, protocol, is_live, started_at) VALUES (?, 'x', 'irl', 'webrtc', 0, '2026-12-19 09:00:00') RETURNING id", [uid])).lastInsertRowid;
+    const take = async (sid, uid) => (await db.run(`INSERT INTO rundown_segments (stream_id, user_id, start_sec, end_sec, title, what, take, said_at)
+        VALUES (?, ?, 0, 10, 't', 'w', 'k', '2026-12-19 10:00:00') RETURNING id`, [sid, uid])).lastInsertRowid;
+    const t1 = await take(await stream(7701), 7701);
+    const t2 = await take(await stream(7706), 7706);
+    const t3 = await take(await stream(7705), 7705);
+    const prose = 'alexdn fixed the bike while oldbike said "plainbob is my cat"; cy laughed.';
+    const stale = { status: 'ready', version: today.CARD_VERSION, date: '2026-12-19', written_by: 'ai', headline: 'Bikes and fog', summary: prose,
+        highlights: [
+            { take_id: t1, line: 'it rides', stream_id: 5, username: 'alexdn', topic: 'Bikes', url: '/rundown/e/5#rd-take-1' },
+            { take_id: t2, line: 'old handle', stream_id: 6, username: 'oldbike', display_name: 'Old Bike', topic: null, url: '/x' },
+            { take_id: t3, line: 'short', stream_id: 7, username: 'cy', display_name: 'cy', topic: null, url: '/y' },
+            { take_id: 999999, line: 'gone', stream_id: 8, username: 'oldbike', display_name: 'Was Written', topic: null, url: '/z' },
+        ] };
     await db.setSetting(today.KEY('2026-12-19'), JSON.stringify(stale));
     const back = await today.get('2026-12-19');
-    assert.equal(back.highlights[0].display_name, 'Alex D', 'a stored highlight is named at read time');
-    assert.equal(back.summary, 'Alex D fixed the bike while plainbob cooked; Alex D said it rides.', 'the stored prose names people too');
+    assert.deepEqual(back.highlights.map((h) => [h.username, h.display_name]), [
+        ['alexdn', 'Alex D'],              // named at read time
+        ['bikeguy', 'Bike Guy'],           // the take's owner, renamed: never the old handle's new holder
+        ['cy', 'Cy Short'],                // a short handle is named too
+        ['oldbike', 'Was Written'],        // the take is gone: the credit the card was written with, not a lookup by handle
+    ], 'each highlight credits its take\'s owner');
+    assert.equal(back.summary, prose, 'the approved prose is kept word for word');
     assert.match(today.ssrHtml(back), /Alex D · Bikes/, 'the server-rendered highlight names the person');
-    assert.doesNotMatch(today.ssrHtml(back), /alexdn/, 'no handle left in the server-rendered card');
+    assert.match(today.ssrHtml(back), /Bike Guy/);
+    assert.doesNotMatch(today.ssrHtml(back), /Not The Owner/, 'a reused handle never takes the credit');
     assert.ok(card && /Alex D/.test(card.summary) && !/\balexdn\b/.test(card.summary), 'the plain card says "Alex D": ' + (card && card.summary));
     assert.ok(card.highlights.every((h) => h.display_name), 'each highlight carries the name');
     assert.equal(card.highlights.find((h) => h.username === 'alexdn').display_name, 'Alex D');
