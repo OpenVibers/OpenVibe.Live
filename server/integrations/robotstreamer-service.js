@@ -217,6 +217,7 @@ class RobotStreamerService {
                 managed_stream_id: null,
                 available_robots: [],
                 robots_refreshed: false,
+                robots_binding: '',
                 // Whether the server relays the video (a property of this server, not of a row):
                 // the broadcast page needs it even before a slot has a RobotStreamer row.
                 passthrough: this._passthroughEnabledFor(null),
@@ -242,8 +243,25 @@ class RobotStreamerService {
             // genuinely be empty); false means no refresh ran and the client keeps the list it
             // has. available_robots stays an array for older clients.
             robots_refreshed: extras.robots_refreshed === true,
+            // Which binding (slot, token, robot) this answer, and so its robot list, belongs to:
+            // a client keeps loaded choices across an unrefreshed answer only for the same one.
+            robots_binding: this.robotsBindingId(row),
             passthrough: this._passthroughEnabledFor(row),
         };
+    }
+
+    /**
+     * An opaque id of a row's binding (slot, token, robot), '' when it has none. It is an HMAC
+     * under a random key held only by this process, so it says nothing about the token; a
+     * restart changes every id, which makes clients drop a list, never keep one for another binding.
+     */
+    robotsBindingId(row) {
+        const robotId = this.normalizeRobotInput(row?.robot_id || '');
+        if (!row?.token || !robotId || !row?.managed_stream_id) return '';
+        this._robotsBindingKey ||= crypto.randomBytes(32);
+        return crypto.createHmac('sha256', this._robotsBindingKey)
+            .update(JSON.stringify([String(row.managed_stream_id), String(row.token), robotId]))
+            .digest('base64url').slice(0, 22);
     }
 
     /**

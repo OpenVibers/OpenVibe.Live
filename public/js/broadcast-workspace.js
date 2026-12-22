@@ -4459,16 +4459,31 @@ const _wsRestreamPlatforms = {
 let _wsRestreamDests = []; // cached for current slot
 let _wsSlotRsIntegration = null; // slot-specific RobotStreamer config (null = none for this slot)
 let _wsSlotRsFormRobots = []; // the robot choices loaded in the open RobotStreamer editor
+let _wsSlotRsFormBinding = ''; // the binding (slot, token, robot) those choices came from
+
+/**
+ * The binding (slot, token, robot) a RobotStreamer answer's robot choices belong to; '' for none.
+ * The server's opaque robots_binding names it; without one, every visible part of the binding
+ * counts, the validation time included (a replaced token is validated anew or left unvalidated).
+ */
+function _wsSlotRsBinding(integration) {
+    const slot = integration?.managed_stream_id;
+    if (!integration?.has_token || !integration?.robot_id || !slot) return '';
+    if (integration.robots_binding) return `id:${slot}:${integration.robots_binding}`;
+    return `fields:${JSON.stringify([String(slot), String(integration.robot_id), String(integration.owner_id || ''), integration.last_validated_at || null])}`;
+}
 
 /**
  * The robot choices to keep after a RobotStreamer answer: the server's list when it refreshed it
- * just now (robots_refreshed, even when genuinely empty), else the choices already loaded for the
- * same slot. A local save (Disable, Mirror chat off) checks nothing upstream and must not clear them.
+ * just now (robots_refreshed, even when genuinely empty), else the choices already loaded, but
+ * only when they came from this very binding. A local save (Disable, Mirror chat off) checks
+ * nothing upstream and must not clear them; a replaced binding never inherits the former one's.
  */
-function _wsSlotRsRobots(integration, previous) {
+function _wsSlotRsRobots(integration, previous, previousBinding) {
     const fresh = Array.isArray(integration?.available_robots) ? integration.available_robots : [];
     if (integration?.robots_refreshed) return fresh;
-    if (Array.isArray(previous) && previous.length) return previous;
+    const binding = _wsSlotRsBinding(integration);
+    if (binding && binding === previousBinding && Array.isArray(previous) && previous.length) return previous;
     return fresh;
 }
 
@@ -4485,8 +4500,8 @@ async function _wsLoadRestreamDests(managedStreamId) {
         _wsRestreamDests = data.destinations || [];
         const prevRs = _wsSlotRsIntegration;
         _wsSlotRsIntegration = (rsData && rsData.exists) ? rsData.integration : null;
-        if (_wsSlotRsIntegration && prevRs && Number(prevRs.managed_stream_id) === Number(_wsSlotRsIntegration.managed_stream_id)) {
-            _wsSlotRsIntegration.available_robots = _wsSlotRsRobots(_wsSlotRsIntegration, prevRs.available_robots);
+        if (_wsSlotRsIntegration) {
+            _wsSlotRsIntegration.available_robots = _wsSlotRsRobots(_wsSlotRsIntegration, prevRs?.available_robots, _wsSlotRsBinding(prevRs));
         }
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
@@ -4653,10 +4668,12 @@ function _wsApplySlotRsToLiveStreams(managedStreamId, integration) {
     if (typeof updateRsRestreamSlotUI === 'function') updateRsRestreamSlotUI();
 }
 
-function _wsPopulateSlotRsRobotSelect(robots = [], selectedRobotId = '') {
+/** Fill the editor's robot picker; `source` is the RobotStreamer answer the robots came with. */
+function _wsPopulateSlotRsRobotSelect(robots = [], selectedRobotId = '', source = null) {
     const select = document.getElementById('ws-rs-rs-robot-select');
     if (!select) return;
     _wsSlotRsFormRobots = Array.isArray(robots) ? robots : [];
+    _wsSlotRsFormBinding = _wsSlotRsBinding(source);
     select.innerHTML = '<option value="">Validate to load your robots</option>';
     (Array.isArray(robots) ? robots : []).forEach((robot) => {
         const option = document.createElement('option');
@@ -4702,7 +4719,7 @@ async function _wsRsLogin() {
             body: { user_name, password, managed_stream_id: _wsState.selectedId },
         });
         const integration = data.integration || {};
-        _wsPopulateSlotRsRobotSelect(data.available_robots || integration.available_robots || [], integration.robot_id || '');
+        _wsPopulateSlotRsRobotSelect(data.available_robots || integration.available_robots || [], integration.robot_id || '', integration);
         // Token is now stored server-side — clear the password and reflect it in the token field.
         const pw = document.getElementById('ws-rs-rs-password'); if (pw) pw.value = '';
         const tokenField = document.getElementById('ws-rs-rs-token');
@@ -4726,7 +4743,7 @@ async function _wsValidateSlotRs() {
     try {
         const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
         const integration = data.integration || {};
-        _wsPopulateSlotRsRobotSelect(integration.available_robots, integration.robot_id);
+        _wsPopulateSlotRsRobotSelect(integration.available_robots, integration.robot_id, integration);
         _wsSetSlotRsStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`} as ${integration.owner_name || integration.owner_id || 'unknown owner'}.`, 'success');
     } catch (err) {
         _wsSetSlotRsStatus(err?.message || 'RobotStreamer validation failed', 'error');
@@ -4747,8 +4764,9 @@ async function _wsSaveSlotRs(overlay) {
     try {
         const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
         const integration = data.integration || null;
-        // A save that refreshed nothing upstream keeps the choices loaded in this editor.
-        if (integration) integration.available_robots = _wsSlotRsRobots(integration, _wsSlotRsFormRobots);
+        // A save that refreshed nothing upstream keeps the choices loaded in this editor, if
+        // they came from the binding it saved.
+        if (integration) integration.available_robots = _wsSlotRsRobots(integration, _wsSlotRsFormRobots, _wsSlotRsFormBinding);
         _wsSlotRsIntegration = integration;
         _wsApplySlotRsToLiveStreams(_wsState.selectedId, _wsSlotRsIntegration);
         _wsRenderRestreamList();
@@ -5316,7 +5334,7 @@ function _wsRestreamPlatformChanged() {
         if (robotEl && rs?.robot_id && !robotEl.value) robotEl.value = rs.robot_id;
         if (enabledEl && rs) enabledEl.checked = !!rs.enabled;
         if (mirrorEl && rs) mirrorEl.checked = rs.mirror_chat !== false;
-        _wsPopulateSlotRsRobotSelect(rs?.available_robots || [], rs?.robot_id || '');
+        _wsPopulateSlotRsRobotSelect(rs?.available_robots || [], rs?.robot_id || '', rs);
         _wsSetSlotRsStatus(rs
             ? `Configured for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.`
             : 'This config applies only to the current stream slot.', 'info');

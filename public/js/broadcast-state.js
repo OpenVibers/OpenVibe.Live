@@ -435,6 +435,7 @@ let broadcastState = {
         streamName: '',
         ownerName: '',
         availableRobots: [],
+        robotsBinding: '',   // the binding (slot, token, robot) availableRobots came from
     },
 };
 

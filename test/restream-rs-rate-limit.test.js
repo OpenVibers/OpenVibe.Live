@@ -16,7 +16,9 @@
  *    and the next save checks it; an unchanged token is not re-checked;
  *  - a live save meters its chat-endpoint refresh only when the endpoint is missing;
  *  - the bucket is per person (8 and '8' alike), across slots, not per robot;
- *  - robots_refreshed tells a fresh robot list from a save that refreshed nothing.
+ *  - robots_refreshed tells a fresh robot list from a save that refreshed nothing;
+ *    robots_binding names the binding (slot, token, robot) the list belongs to,
+ *    opaque, equal for the same binding and different for a replaced one.
  *
  *   node test/restream-rs-rate-limit.test.js
  */
@@ -375,6 +377,25 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? 'â
         svc.robotPageLoad = realLoad;
         check('GET whose refresh failed answers "not refreshed", not an empty account',
             getDown.json?.integration?.robots_refreshed === false && Array.isArray(getDown.json.integration.available_robots));
+
+        // robots_binding: which binding (slot, token, robot) a list belongs to.
+        const b = (r) => r.json?.integration?.robots_binding;
+        const same = [v, changed, local, get, getDown].map(b);
+        check('the same binding answers one robots_binding, refreshed or not',
+            typeof same[0] === 'string' && same[0].length >= 16 && same.every((x) => x === same[0]));
+        check('robots_binding says nothing of the token', !same.some((x) => String(x).includes('tok-R')) && !JSON.stringify(local.json).includes('tok-R'));
+        const rotated = await call(40, SAVE, { managed_stream_id: s, token: 'tok-S', robot_input: '3' }, 'PUT');
+        const rotatedLocal = await call(40, SAVE, { managed_stream_id: s, robot_input: '3', mirror_chat: true }, 'PUT');
+        check('a replaced token is another binding; its local saves keep the new one',
+            rotated.status === 200 && b(rotated) && b(rotated) !== same[0] && b(rotatedLocal) === b(rotated) && rotatedLocal.json.integration.robots_refreshed === false);
+        const otherRobot = await call(40, SAVE, { managed_stream_id: s, robot_input: '4' }, 'PUT');
+        check('another robot is another binding', otherRobot.status === 200 && b(otherRobot) && b(otherRobot) !== b(rotated));
+        const s2 = await slot('lists2', 40);
+        const otherSlot = await call(40, VALIDATE, { managed_stream_id: s2, token: 'tok-R', robot_input: '3' });
+        check('another slot is another binding', otherSlot.status === 200 && b(otherSlot) && b(otherSlot) !== same[0]);
+        const s3 = await slot('lists3', 40);
+        const none = await call(40, `${SAVE}?managed_stream_id=${s3}`, null, 'GET');
+        check('no binding answers an empty robots_binding', none.status === 200 && none.json?.integration?.robots_binding === '');
     }
 
     server.close();

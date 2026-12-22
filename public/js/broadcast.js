@@ -715,15 +715,29 @@ function setRobotStreamerStatus(message, tone = 'info', targetId = 'bc-rsStatus'
 }
 
 /**
- * The robot choices to show after a RobotStreamer answer: the server's list when it refreshed
- * it just now (robots_refreshed, even when genuinely empty), else the choices already loaded for
- * the same slot. A local save (Disable, Mirror chat off) checks nothing upstream, so its empty
- * list means "not refreshed", never "no robots".
+ * The binding (slot, token, robot) a RobotStreamer answer's robot choices belong to; '' for none.
+ * The server's opaque robots_binding names it; without one, every visible part of the binding
+ * counts, the validation time included (a replaced token is validated anew or left unvalidated).
  */
-function rsRobotChoices(integration, previous, sameSlot) {
+function rsRobotBinding(integration, slotId = null) {
+    const slot = integration?.managed_stream_id || slotId;
+    if (!integration?.has_token || !integration?.robot_id || !slot) return '';
+    if (integration.robots_binding) return `id:${slot}:${integration.robots_binding}`;
+    return `fields:${JSON.stringify([String(slot), String(integration.robot_id), String(integration.owner_id || ''), integration.last_validated_at || null])}`;
+}
+
+/**
+ * The robot choices to show after a RobotStreamer answer: the server's list when it refreshed
+ * it just now (robots_refreshed, even when genuinely empty), else the choices already loaded,
+ * but only when they came from this very binding. A local save (Disable, Mirror chat off)
+ * checks nothing upstream, so its empty list means "not refreshed", never "no robots"; and a
+ * replaced binding never inherits the former one's choices.
+ */
+function rsRobotChoices(integration, previous, previousBinding, slotId = null) {
     const fresh = Array.isArray(integration?.available_robots) ? integration.available_robots : [];
     if (integration?.robots_refreshed) return fresh;
-    if (sameSlot && Array.isArray(previous) && previous.length) return previous;
+    const binding = rsRobotBinding(integration, slotId);
+    if (binding && binding === previousBinding && Array.isArray(previous) && previous.length) return previous;
     return fresh;
 }
 
@@ -801,7 +815,6 @@ async function loadRobotStreamerIntegration() {
             const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration');
             const integration = data.integration || {};
             const prev = broadcastState.robotStreamer || {};
-            const sameSlot = !!managedStreamId && !!prev.loaded && Number(prev.managedStreamId) === Number(managedStreamId);
             broadcastState.robotStreamer = {
                 loaded: true,
                 managedStreamId: managedStreamId || null,
@@ -812,7 +825,8 @@ async function loadRobotStreamerIntegration() {
                 ownerId: integration.owner_id || '',
                 streamName: integration.stream_name || '',
                 ownerName: integration.owner_name || '',
-                availableRobots: rsRobotChoices(integration, prev.availableRobots, sameSlot),
+                availableRobots: rsRobotChoices(integration, prev.availableRobots, prev.robotsBinding, managedStreamId),
+                robotsBinding: rsRobotBinding(integration, managedStreamId),
                 passthrough: !!integration.passthrough,
             };
             console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
@@ -861,6 +875,7 @@ async function validateRobotStreamerIntegration() {
             streamName: integration.stream_name || '',
             ownerName: integration.owner_name || '',
             availableRobots: integration.available_robots || [],
+            robotsBinding: rsRobotBinding(integration, payload.managed_stream_id),
         };
         syncRobotStreamerUI();
         setRobotStreamerStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`}.`, 'success');
@@ -889,7 +904,8 @@ async function saveRobotStreamerIntegration() {
             streamName: integration.stream_name || '',
             ownerName: integration.owner_name || '',
             availableRobots: rsRobotChoices(integration, broadcastState.robotStreamer.availableRobots,
-                !!payload.managed_stream_id && Number(broadcastState.robotStreamer.managedStreamId) === Number(payload.managed_stream_id)),
+                broadcastState.robotStreamer.robotsBinding, payload.managed_stream_id),
+            robotsBinding: rsRobotBinding(integration, payload.managed_stream_id),
         };
         const tokenEl = document.getElementById('bc-rsToken');
         if (tokenEl) tokenEl.value = '';
