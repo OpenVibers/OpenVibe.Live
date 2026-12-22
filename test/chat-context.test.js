@@ -1283,12 +1283,44 @@ const waitFor = async (pred, what, ms = 3000) => {
                 assert.deepStrictEqual(seen.slice(nLook).map((x) => [x.body.kind, x.body.value, x.body.ms]), [
                     ['actuator', { name: 'head', value: 1 }, undefined], ['actuator', { name: 'tilt', value: 1 }, undefined],
                     ['actuator', { name: 'pan', value: -1 }, undefined]]);
-                assert.strictEqual(stageSeen.length, sLook, 'a camera word is not a stage word');
+                // Recognition (review of 7e651443): a camera word that came as button:<word> asks the robot's stage first,
+                // like any button word, and a stage that takes the word moves no head; Chat's own head_up does not.
+                assert.deepStrictEqual(stageSeen.slice(sLook).map((x) => x.body.word), ['lookleft']);
+                stageAnswer = (b) => (b.word === 'lookcenter' ? { status: 200, body: { handled: true, ok: true, message: 'You picked the centre camera.' } } : { status: 200, body: { handled: false } });
+                await pause();
+                const nStage = seen.length;
+                assert.deepStrictEqual((await hw({ from_user_id: viewer, command: 'button:lookcenter' })).body, { ok: true, result: 'stage', message: 'You picked the centre camera.' });
+                assert.strictEqual(seen.length, nStage, 'the stage\'s word moves no head');
+                stageAnswer = () => ({ status: 200, body: { handled: false } });
+                // Only what Bot confirmed is a success: centre's pan acked and its tilt refused is that refusal, and a nack
+                // is a failure.
+                answer = (b) => (b.kind === 'actuator' && b.value.name === 'pan' ? { status: 200, body: { result: 'ack' } }
+                    : b.kind === 'actuator' && b.value.name === 'tilt' ? { status: 403, body: { code: 'bot.not_your_turn', detail: 'wait for your turn' } }
+                        : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : NOT_ALLOWED);
+                await pause();
+                const nCentre = seen.length;
+                const centre = await hw({ from_user_id: viewer, command: 'button:lookcenter' });
+                assert.deepStrictEqual([centre.body.ok, centre.body.reason, centre.body.message], [false, 'bot.not_your_turn', 'It is not your turn at the robot yet.']);
+                assert.deepStrictEqual(seen.slice(nCentre).map((x) => x.body.value), [{ name: 'head', value: 0 }, { name: 'pan', value: 0 }, { name: 'tilt', value: 0 }]);
+                answer = (b) => (b.kind === 'actuator' && b.value.name === 'pan' ? { status: 200, body: { result: 'nack' } } : { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } });
+                await pause();
+                const nacked = await hw({ from_user_id: viewer, command: 'button:lookright' });
+                assert.deepStrictEqual([nacked.body.ok, nacked.body.reason, nacked.body.result], [false, 'robot_nack', 'nack'], JSON.stringify(nacked.body));
+                answer = { status: 200, body: { result: 'expired' } };
+                await pause();
+                const expired = await hw({ from_user_id: viewer, command: 'forward' });
+                assert.deepStrictEqual([expired.body.ok, expired.body.reason, expired.body.message], [false, 'robot_expired', 'The robot did not answer in time.']);
                 answer = (b) => (b.kind === 'button' && b.value.name === 'lookleft' ? { status: 200, body: { result: 'ack' } } : NOT_ALLOWED);
                 await pause();
                 const nLook2 = seen.length;
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'button:lookleft' })).body.ok, true);
                 assert.deepStrictEqual(seen.slice(nLook2).map((x) => [x.body.kind, x.body.value]), [['actuator', { name: 'pan', value: -1 }], ['button', { name: 'lookleft' }]]);
+                // The look's refusal (here the role's allowlist) stands when the button of that name is refused too, not the
+                // button's own refusal (a plain press and a hold press of a button the robot does not have).
+                answer = (b) => (b.kind === 'button' ? { status: 422, body: { code: 'bot.invalid_input', detail: 'no such button' } } : NOT_ALLOWED);
+                await pause();
+                const policy = await hw({ from_user_id: viewer, command: 'button:lookup' });
+                assert.deepStrictEqual([policy.body.ok, policy.body.reason, policy.body.message], [false, 'bot.command_not_allowed', 'This robot does not do that.']);
                 // !drive / !join / !line / !turn get in the robot's line and !leave gets out (11-23): Bot's queue route as
                 // the viewer, its answer in chat words; on a robot that takes no turns the word is pressed as a button.
                 answer = (b) => ({ status: 200, body: { robot_id: ROBOT, queue: { active: false, position: 3, turn_ends_at: null } } });

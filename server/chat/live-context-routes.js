@@ -656,28 +656,41 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (hardwareLast.size > 5000) hardwareLast.delete(hardwareLast.keys().next().value);
     const bot = require('../bot/bot-client');
     const robotId = chatRobot;
+    const chatLook = require('../bot/chat-look');
     try {
         let out;
-        if (mapped.kind === 'button') {
+        if (mapped.kind === 'button' || (mapped.kind === 'look' && button)) {
             // The robot's stage first (12-03): !1 .. !6 or an answer's word votes in its poll, a stage button's chat word
-            // presses it. Bot answers in the viewer's words; a word that is not the stage's is the robot's own button.
-            // An unreachable stage never stops the button.
+            // presses it. Bot answers in the viewer's words; a word that is not the stage's is the robot's own button,
+            // or the camera's for a camera word (!lookleft …). An unreachable stage never stops the button.
             const stage = await bot.stageChat(robotId, subject, mapped.name, req.body.from_user).catch(() => null);
             if (stage && stage.handled) return res.json({ ok: stage.ok !== false, result: 'stage', ...(stage.message ? { message: stage.message } : {}) });
-            out = await pressButton(bot, robotId, subject, mapped.name);
         }
+        if (mapped.kind === 'button') out = await pressButton(bot, robotId, subject, mapped.name);
         else {
             try {
-                out = mapped.kind === 'look' ? await require('../bot/chat-look').look(bot, robotId, subject, mapped.where)
+                out = mapped.kind === 'look' ? await chatLook.look(bot, robotId, subject, mapped.where)
                     : await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
             } catch (err) {
                 if (!(err instanceof bot.BotRefusal) || err.code !== 'bot.command_not_allowed' || mapped.kind === 'say') throw err;
-                // No drive or actuator here: its button of the same name, if it has one; else the first refusal stands.
-                out = await pressButton(bot, robotId, subject, mapped.name || command).catch((again) => { throw again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed' ? err : again; });
+                // No drive or actuator here, or not for this viewer: its button of the same name, if it has one; else the
+                // first refusal stands. A look's refusal (the role's allowlist too) stands whenever the button is refused.
+                out = await pressButton(bot, robotId, subject, mapped.name || command).catch((again) => {
+                    throw mapped.kind === 'look' || (again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed') ? err : again;
+                });
             }
         }
-        return res.json({ ok: true, result: out.result || null });
+        // Only what the robot confirmed is a success: Bot's `nack` or `expired` is said as a failure (review of 7e651443).
+        if (!out || out.result !== 'ack') {
+            const result = (out && out.result) || null;
+            const message = out && out.code && Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, out.code) && ROBOT_REFUSALS[out.code] ? ROBOT_REFUSALS[out.code]
+                : result === 'expired' ? 'The robot did not answer in time.' : 'The robot did not do that.';
+            return res.json({ ok: false, reason: (out && out.code) || `robot_${result || 'unconfirmed'}`, result, message });
+        }
+        return res.json({ ok: true, result: out.result });
     } catch (err) {
+        // A newer camera word on the robot came first: this one is dropped, and the newer one says how it went.
+        if (err instanceof chatLook.LookSuperseded) return res.json({ ok: false, reason: err.code });
         if (err instanceof bot.BotRefusal) {
             const message = Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, err.code) ? ROBOT_REFUSALS[err.code] : (err.message || 'The robot refused that.');
             return res.json({ ok: false, reason: err.code, ...(message ? { message } : {}) });
