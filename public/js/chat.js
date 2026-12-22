@@ -6319,7 +6319,7 @@ function updateTabViewerCount(streamId, count) {
     const badge = tab.querySelector('.live-tab-viewers');
     if (badge) {
         // Update just the number, keep the icon
-        badge.innerHTML = `<i class="fa-solid fa-eye"></i> ${count}`;
+        badge.innerHTML = `<i class="fa-solid fa-user-group"></i> ${count}`;
     }
 }
 
@@ -7249,7 +7249,7 @@ function setUnreadBadge(el, n) {
 }
 
 (function guardUnreadBadges() {
-    const IDS = ['mobile-chat-badge', 'bc-mobile-chat-badge', 'fcw-unread-badge'];
+    const IDS = ['mobile-chat-badge', 'bc-mobile-chat-badge', 'fcw-unread-badge', 'ch-reopen-badge'];
     const isZero = (el) => {
         const t = (el.textContent || '').trim();
         return t === '' || t === '0';
@@ -7276,7 +7276,19 @@ function setUnreadBadge(el, n) {
     document.addEventListener('ov:fragment', start);
 })();
 
+/** A live channel with its chat folded away: the button that brings it back counts what was said since. */
+function countFoldedChat() {
+    const re = document.getElementById('ch-chat-reopen');
+    if (!re || re.hidden) return;
+    const now = performance.now();
+    if (!re._ovSince) re._ovSince = now;
+    if (now - re._ovSince < 4000) return;
+    re._ovUnread = (re._ovUnread || 0) + 1;
+    setUnreadBadge(document.getElementById('ch-reopen-badge'), re._ovUnread);
+}
+
 function incrementMobileChatUnread() {
+    countFoldedChat();
     if (!isMobileChatLayout() || _mobileChatOpen) return;
     _mobileChatUnread++;
     setUnreadBadge(document.getElementById('mobile-chat-badge'), _mobileChatUnread);

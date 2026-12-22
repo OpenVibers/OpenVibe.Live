@@ -574,7 +574,7 @@ function _renderHeroStats(stats) {
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -2833,7 +2833,7 @@ function _livePill(s) {
     const n = _liveWatching(s);
     const ai = _liveAi(s);
     const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
-    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
+    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><i class="fa-solid fa-user-group" aria-hidden="true"></i><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
 }
 
 /**
