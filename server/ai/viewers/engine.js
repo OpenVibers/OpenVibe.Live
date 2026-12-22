@@ -20,6 +20,8 @@ const poster = require('./poster');
 const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
+const aiService = require('../ai-service');
+const { createRefusalBackoff } = require('./refusal');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
@@ -316,6 +318,7 @@ class AiViewersEngineV3 {
                     mode: 'normal',
                     stats: { ticks: 0, lines: 0, skips: 0, cost: 0 },
                     startedAt: Date.now(), stopped: false,
+                    refusal: createRefusalBackoff(),    // wait after AI refuses a run (refusal.js)
                 };
                 worker.scheduler = new Scheduler(worker, {
                     post: (line) => this._post(worker, line),
@@ -680,8 +683,10 @@ class AiViewersEngineV3 {
         let ms = (active ? s.director_interval_sec : s.idle_interval_sec) * 1000;
         if (w.mode === 'economy') ms *= 1.5;
         if (w.mode === 'replies_only') ms *= 2;
-        return ms;
+        return Math.max(ms, this._refusal(w).remainingMs());
     }
+    /** The worker's wait after a refused AI run (created on first use for workers built elsewhere). */
+    _refusal(w) { return w.refusal || (w.refusal = createRefusalBackoff()); }
     // null = the site's AI; else the streamer's own key in AI, or { none } (quiet) — never the site's AI by accident.
     async _providerFor(w) { return w.cfg.use_shared_key ? null : (await budget.byoProvider(w.cfg) || { none: true }); }
 
@@ -698,6 +703,9 @@ class AiViewersEngineV3 {
             if (!this._isCurrent(w)) return;
             if (freshStream) w.stream = freshStream;
             if (!w.stream || !w.stream.is_live) { await this._stopOwn(w); return; }
+            // AI refused the last run: send it nothing (no vision, no director) until the wait is over; intents stay.
+            const refusedMs = this._refusal(w).remainingMs();
+            if (refusedMs > 0) { this._logSkip(w, `AI refused the last run, next try in ${Math.ceil(refusedMs / 1000)}s`); return; }
             const hardIntents = w.intents.filter(i => !i.soft);
             const st = await budget.status(w.userId);
             if (!await this._stillOwned(w)) return;
@@ -752,7 +760,13 @@ class AiViewersEngineV3 {
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
-            if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); w.intents.unshift(...consumed.filter(i => !i.soft)); return; }
+            if (!res) {
+                const waitMs = this._refusal(w).refused(aiService.lastProblem());
+                await poster.log(w, { event: 'error', reason: `director call failed or provider quiet, next try in ${Math.ceil(waitMs / 1000)}s` });
+                w.intents.unshift(...consumed.filter(i => !i.soft));
+                return;
+            }
+            this._refusal(w).succeeded();
             w.stats.cost += res.cost || 0;
             const accepted = await this._acceptPlan(w, res.plan, bots, consumed);
             if (!await this._stillOwned(w)) return;
@@ -857,6 +871,7 @@ class AiViewersEngineV3 {
         const waitMs = Math.max(0, (s.mention_fast_path_sec || 0) * 1000);
         const nextIn = w.nextTickAt ? w.nextTickAt - Date.now() : Infinity;
         if (nextIn <= waitMs + 1500) { this._scheduleTick(w, Math.min(nextIn, 1500)); return; }   // the director will handle it in time
+        if (this._refusal(w).remainingMs() > 0) return;   // AI refused the last run: the streamer intent waits for the tick
         const st = await budget.status(w.userId);
         if (!st.active || st.mode === 'silent' || w.paused) return;
         const muted = new Set(((s.runtime && s.runtime.muted) || []).map(x => String(x).toLowerCase()));
@@ -875,7 +890,9 @@ class AiViewersEngineV3 {
         const provider = await this._providerFor(w);
         if (!await allowed()) return;
         const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
-        if (!r || !r.text || !await allowed()) return;
+        if (!r) { if (await allowed()) this._refusal(w).refused(aiService.lastProblem()); return; }
+        this._refusal(w).succeeded();
+        if (!r.text || !await allowed()) return;
         const text = poster.clean(r.text, s.max_words);
         const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
         if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
@@ -951,6 +968,7 @@ class AiViewersEngineV3 {
         const seen = await context.seenBlock(w.stream);
         const heard = await context.heardBlock(w.stream, w.settings);
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
+            ai_refused_wait_ms: this._refusal(w).remainingMs(),
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
