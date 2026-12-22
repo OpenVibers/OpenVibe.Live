@@ -48,7 +48,8 @@ function measure() {
             go.top - controls.bottom, grid.getBoundingClientRect().top - go.bottom, note.top - grid.getBoundingClientRect().bottom],
         positions: [box('.hero-tagline').top, box('.hero-tagline').height, say.getBoundingClientRect().top, controls.top, go.top, grid.offsetTop, note.top],
         fill: style.backgroundColor, image: style.backgroundImage, border: style.borderWidth, shadow: style.boxShadow,
-        lines: rows.size,
+        lines: rows.size, size: parseFloat(getComputedStyle(get('#hero-tagline-generated')).fontSize),
+        floor: parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05,
         cut: ['#hero-tagline-generated', '#hero-quip'].filter(s => {   // a box that hides part of its words
             const el = document.querySelector(s);
             return getComputedStyle(el).overflowY !== 'visible' && el.scrollHeight > el.clientHeight;
@@ -104,7 +105,8 @@ function cardsOverHeadline() {
                 const m = await page.evaluate('(' + measure.toString() + ')()');
                 assert.ok(m.gaps.every(g => g >= -1 && g <= 32), width + 'px visible gaps: ' + m.gaps);
                 assert.deepEqual([m.fill, m.image, m.border, m.shadow], ['rgba(0, 0, 0, 0)', 'none', '0px', 'none']);
-                assert.ok(m.lines <= 2, 'full headline fits in two lines: ' + m.phrase);
+                // A wide font (another computer's) may need a third line, and only at the smallest readable size.
+                assert.ok(m.lines <= 2 || (m.lines === 3 && m.size <= m.floor + .01), `${width}px: the headline fits in two lines: ${m.phrase} (${m.lines} at ${m.size}px)`);
                 assert.deepEqual(m.cut, [], 'no word and no tail of g, p or y is cut off');
                 assert.deepEqual(m.positions, positions || m.positions, 'rotating copy keeps its neighbours still');
                 positions = m.positions;

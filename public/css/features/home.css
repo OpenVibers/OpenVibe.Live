@@ -1979,7 +1979,7 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-say:not(.is-ai) .hero-say-ai, .hero-slogan-timer[aria-hidden="true"],
 .hero-copy-pause[hidden], html[data-ov-motion="off"] .hero-copy-pause,
 .hero-copy-controls:has([aria-hidden="true"].hero-slogan-timer):has(.hero-copy-pause[hidden]) { display: none; }
-.hero-slogan-timer { white-space: nowrap; }
+.hero-slogan-timer { color: var(--text-secondary); white-space: nowrap; }
 .hero-slogan-timer b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .hero-copy-pause {
     display: grid; place-items: center; width: 44px; height: 44px; padding: 15px; margin: -10px -12px -10px -8px;
