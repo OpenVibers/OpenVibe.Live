@@ -44,7 +44,7 @@ async function billingProviders() {
     if (_providers.value && age < PROVIDERS_FRESH_MS) return _providers.value;
     _providers.pending ||= billing.api.rates()
         .then((r) => { _providers = { at: Date.now(), value: (r && r.providers) || {}, pending: null }; _closed = closedWords(r); _subPriceUsd = Number(r && r.subscription && r.subscription.price_cents) / 100 || null; _bitsPerUsd = Number(r && r.bits_per_usd) || null; })
-        .catch(() => { _providers.pending = null; });
+        .catch(() => { _providers.pending = null; _providers.failed = true; });
     await _providers.pending;
     if (_providers.value && Date.now() - _providers.at < PROVIDERS_MAX_STALE_MS) return _providers.value;
     return {};
@@ -53,7 +53,8 @@ async function billingProviders() {
 /** The closed words for a screen: null while things can be bought (Billing said so, within the times above). */
 async function closed() {
     await billingProviders();
-    return _providers.value && Date.now() - _providers.at < PROVIDERS_MAX_STALE_MS ? _closed : UNKNOWN;
+    if (!_providers.value || Date.now() - _providers.at >= PROVIDERS_MAX_STALE_MS) return UNKNOWN;
+    return _closed || (_providers.failed ? UNKNOWN : null);   // an "open" Billing could not repeat just now is not a yes
 }
 
 /** Card, PayPal and crypto rails Live offers: master switch, the provider's switch, and Billing holds its keys. */

@@ -46,7 +46,8 @@ async function _initSubscribe() {
     if (!box) return;
     const username = box.dataset.streamer;
     let cfg, info;
-    try { [cfg, info] = await Promise.all([api('/payments/config'), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
+    // The config only says what can be bought: without it a membership someone has still shows, and nothing is for sale.
+    try { [cfg, info] = await Promise.all([api('/payments/config').catch(() => ({})), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
     catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
     box.dataset.subject = info.subject_id || '';
     const priceLine = document.getElementById('sub-price-line');
@@ -159,7 +160,7 @@ function openvibeBucksDonateModal() {
         <button class="btn btn-primary btn-lg" id="modal-donate-send" onclick="doDonate()" style="width:100%;margin-top:4px">
             <i class="fa-solid fa-coins"></i> Donate Vibes
         </button>
-        <button class="btn btn-outline" id="modal-donate-buy" onclick="window.OpenVibeNavbar.openWallet()" style="width:100%;margin-top:8px">
+        <button class="btn btn-outline" id="modal-donate-buy" onclick="window.OpenVibeNavbar.openWallet()" style="display:none;width:100%;margin-top:8px">
             <i class="fa-solid fa-cart-plus"></i> Buy Vibes
         </button>
         <!-- Only shown when THIS streamer has their own PowerChat (money goes to them
@@ -192,6 +193,7 @@ async function _initDonateModal() {
     const box = document.getElementById('donate-powerchat-direct');
     const buy = document.getElementById('modal-donate-buy');
     if (closed && buy) buy.replaceWith(_paymentsClosedNote(closed));
+    else if (buy) buy.style.display = '';   // only once Billing said that payments are open
     if (box && directAvailable) box.style.display = '';
     if (typeof _appendSupport === 'function') _appendSupport(document.getElementById('donate-elsewhere'), _channelUsername());   // channel-support.js
     const line = document.getElementById('donate-balance-line');

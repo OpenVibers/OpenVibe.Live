@@ -400,6 +400,22 @@ async function check(name, fn) {
         const away = await send(0, 'before');
         assert.strictEqual(away.status, 503, away.text); assert.ok(!('url' in away.json));
         billing.state.fail500 = false;
+        // A minute-old "open" that Billing could not repeat is not a yes; "closed" keeps its words through the same trouble.
+        const { api } = require('../server/monetization/billing-client'), rates = api.rates, now = Date.now;
+        for (const [payments, want] of [[undefined, { open: false, unknown: true }], [{ open: false, ...WORDS }, { open: false, unknown: undefined }]]) {
+            if (payments) billing.state.payments = payments; else delete billing.state.payments;
+            pay._resetProviders();
+            assert.strictEqual((await pay.publicConfig()).payments.open, !payments);
+            try {
+                api.rates = async () => { throw new Error('away'); };
+                Date.now = () => now() + 61_000;
+                const got = await pay.publicConfig();
+                assert.deepStrictEqual([{ open: got.payments.open, unknown: got.payments.unknown }, got.enabled, got.providers.powerchat], [want, false, false]);
+                if (payments) assert.strictEqual(got.payments.title, WORDS.title);
+            } finally { api.rates = rates; Date.now = now; }
+        }
+        delete billing.state.payments;
+        pay._resetProviders();
         // A Billing that answers without saying so is not a yes: no link, nothing sold, and the screens say they do not know.
         billing.state.payments = null;
         assert.strictEqual((await send(0, 'before')).status, 503);

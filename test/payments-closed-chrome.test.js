@@ -68,7 +68,7 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 document.getElementById('modal-content').innerHTML = openvibeSubscribeModal('mia');
                 await _initSubscribe();
                 const box = document.getElementById('subscribe-options');
-                return { pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
+                return { subscribed: /subscribed/.test(box.textContent), pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
                     title: (box.querySelector('.payments-closed h4') || {}).textContent || '', off: box.querySelectorAll('.payments-closed-off li').length,
                     price: !document.getElementById('sub-price-line').hidden, wide: document.documentElement.scrollWidth };
             })()`);
@@ -76,8 +76,10 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 said.length = 0; Object.assign(S, ${JSON.stringify(state)});
                 window._donateStreamerId = () => 7; window._channelUsername = () => 'mia';
                 document.getElementById('modal-content').innerHTML = openvibeBucksDonateModal();
+                const shown = () => { const b = document.getElementById('modal-donate-buy'); return !!b && b.getClientRects().length > 0; };
+                const early = shown();
                 await _initDonateModal();
-                return { buy: !!document.getElementById('modal-donate-buy'), send: !!document.getElementById('modal-donate-send'), note: (document.querySelector('.payments-closed h4') || {}).textContent || '',
+                return { early, buy: shown(), send: !!document.getElementById('modal-donate-send'), note: (document.querySelector('.payments-closed h4') || {}).textContent || '',
                     tip: document.getElementById('donate-powerchat-direct').style.display !== 'none', wallet: said.some((x) => x[0] === 'wallet'), line: document.getElementById('donate-balance-line').innerText };
             })()`);
 
@@ -94,13 +96,16 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 const own = await subscribe({ config, channel: CHANNEL, balance: 500 });
                 assert.deepStrictEqual([own.pays, own.title], [['bucks'], title], at + 'Vibes a person has still subscribe: ' + JSON.stringify(own));
             }
+            // A membership someone has shows without the config, and nothing beside it sells.
+            const mine = await subscribe({ config: null, channel: { ...CHANNEL, subscribed: true }, balance: 0 });
+            assert.deepStrictEqual([mine.pays, mine.subscribed], [[], true], at + JSON.stringify(mine));
             // $4.99 at 137 Vibes a dollar costs 684: 683 is not enough.
             const rate = { config: { ...SELLS, vibesPerUsd: 137, payments: CLOSED }, channel: { ...CHANNEL, priceUsd: 4.99 } };
             assert.deepStrictEqual([(await subscribe({ ...rate, balance: 683 })).pays, (await subscribe({ ...rate, balance: 684 })).pays], [[], ['bucks']], at + 'Billing’s rate');
 
             // Donate: no Buy button and no wallet when closed or unknown; the form and a creator's own PowerChat stay.
             const buys = await donate({ config: { ...SELLS, payments: { open: true } }, balance: 0, direct: false });
-            assert.deepStrictEqual([buys.buy, buys.wallet, buys.note], [true, true, ''], at + 'open');
+            assert.deepStrictEqual([buys.early, buys.buy, buys.wallet, buys.note], [false, true, true, ''], at + 'Buy Vibes shows once Billing said open, not before');
             for (const [config, title] of [[{ ...SELLS, payments: CLOSED }, CLOSED.title], [null, DUNNO]]) {
                 const x = await donate({ config, balance: 0, direct: true });
                 assert.deepStrictEqual([x.buy, x.wallet, x.note, x.send, x.tip, /buy some/.test(x.line)], [false, false, title, true, true, false], at + JSON.stringify(x));
