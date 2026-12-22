@@ -12,6 +12,12 @@ jobs:
     with:
       syntax-dirs: server scripts public/js
       contracts-service: live
+      # This mounted regression must run rather than skip missing tools.
+      extra: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends ffmpeg
+        OV_REQUIRE_DVR_BROWSER=1 node test/controls-wake-chrome.test.js
+        OV_DVR_WAKE_ONLY=1 OV_REQUIRE_DVR_BROWSER=1 node test/dvr-seek-chrome.test.js
   # The PiP style proof in real Chrome (review round on #1629): the shared lane above has no
   # Playwright driver for Live's browser tests, so this lane installs playwright-core (no
   # browser download; drives the runner's system Chrome) and runs it with OV_REQUIRE_BROWSER=1
