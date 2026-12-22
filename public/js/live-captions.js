@@ -13,20 +13,31 @@
  * where t0_ms/t1_ms are ms from engine start (the transport stamps broadcast times in
  * step 4) and engineMs, when an engine knows it, is how long recognition took — the
  * latency measurement surface the brief asks for, per engine. lang (plan 67, AI-MEDIA-01) is
- * the language a browser engine was told to listen in (the studio passes navigator.language),
- * checked by captionLang: lower-case, or left off when the tag is junk. Server cues say theirs.
+ * the language the engine's result says it recognised in, checked by captionLang, never the
+ * one it was asked for (the studio passes navigator.language, and the speaker may talk in
+ * another): the on-device model's result `language`, when it says one. Browser voices report
+ * no language in their results, so their cues leave lang off (unknown); so does a missing or
+ * malformed tag. Server cues follow the same rule (the runner's decoded language).
  */
 (function (global) {
     'use strict';
 
-    /** A language tag fit to put on a cue: 'pt-BR' → 'pt-br', 'zh-Hant-TW' → 'zh' (the
-     *  language, when the full tag is longer than the cue shape allows), junk → null. */
+    /* A well-formed BCP 47 tag (RFC 5646 langtag): language (+ extlangs), script, region,
+     * variants, extensions, private use. Only a tag that passes whole may be shortened. */
+    const LANGTAG = /^[a-z]{2,3}(?:-[a-z]{3}){0,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?(?:-(?:[a-z0-9]{5,8}|\d[a-z0-9]{3}))*(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*(?:-x(?:-[a-z0-9]{1,8})+)?$/i;
+    /* The cue shape: a language and at most one more subtag (what viewers and the server keep). */
+    const CUE_LANG = /^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i;
+
+    /** A language tag fit to put on a cue: 'pt-BR' → 'pt-br', 'zh-Hant-TW' → 'zh' (a valid
+     *  tag longer than the cue shape allows keeps its language), and null for anything that is
+     *  not a well-formed tag as a whole ('en-US-x', 'en--us', 'en_US'): unreported, never a
+     *  label made from a fragment of junk. */
     function captionLang(tag) {
         if (typeof tag !== 'string') return null;
         const t = tag.trim();
-        if (/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(t)) return t.toLowerCase();
-        const m = /^([a-z]{2,3})-[a-z0-9-]{2,32}$/i.exec(t);
-        return m ? m[1].toLowerCase() : null;
+        if (t.length > 64 || !LANGTAG.test(t)) return null;
+        if (CUE_LANG.test(t)) return t.toLowerCase();
+        return t.split('-')[0].toLowerCase();
     }
 
     /* ── Pure audio helpers (unit-tested without a browser) ── */
@@ -212,7 +223,6 @@
             let stopped = false;
             let chain = Promise.resolve();
             let lastMs = null;
-            const lang = captionLang(opts.lang || 'en');
             opts.capture((pcm, t0_ms, t1_ms) => {
                 const began = Date.now();
                 chain = chain.then(async () => {
@@ -220,6 +230,8 @@
                     const r = await model.transcribe(pcm, { sampleRate: opts.sampleRate || 16000, lang: opts.lang || 'en', t0_ms });
                     lastMs = Date.now() - began;
                     const text = r && typeof r === 'object' ? String(r.text || '').trim() : String(r || '').trim();
+                    // lang: what the model says it recognised in, never the language it was asked for.
+                    const lang = r && typeof r === 'object' ? captionLang(r.language) : null;
                     if (text) opts.onCue({ text, final: true, engine: 'ondevice', t0_ms, t1_ms, engineMs: lastMs, ...(lang ? { lang } : {}) });
                 }).catch((e) => { if (!stopped && opts.onError) opts.onError(e); });
             });
@@ -280,7 +292,6 @@
             rec.continuous = true;
             rec.interimResults = true;
             rec.lang = opts.lang || 'en-US';
-            const lang = captionLang(rec.lang);
             const began = Date.now();
             let stopped = false;
             rec.onresult = (ev) => {
@@ -290,7 +301,9 @@
                     const text = r && r[0] ? String(r[0].transcript || '').trim() : '';
                     if (!text) continue;
                     const now = Date.now() - began;
-                    opts.onCue({ text, final: !!r.isFinal, engine: 'webspeech', t0_ms: now, t1_ms: now, ...(lang ? { lang } : {}) });
+                    // No lang: a browser-voice result does not say what language it heard, and the
+                    // one asked for (rec.lang) is not a confirmed label, so viewers read unknown.
+                    opts.onCue({ text, final: !!r.isFinal, engine: 'webspeech', t0_ms: now, t1_ms: now });
                 }
             };
             rec.onerror = (ev) => { if (!stopped && opts.onError) opts.onError(new Error(`Browser voices stopped (${(ev && ev.error) || 'unknown error'})`)); };

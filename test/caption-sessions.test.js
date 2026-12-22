@@ -108,7 +108,8 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
     // Plan 67 (AI-MEDIA-01): a browser cue keeps its language, checked, so viewers know what they read.
     assert.strictEqual(sanitizeCue({ text: 'hola', engine: 'webspeech', lang: 'ES-MX' }).lang, 'es-mx', 'a language tag is kept, lower-cased');
     assert.strictEqual(sanitizeCue({ text: 'bonjour', lang: 'fr' }).lang, 'fr', 'a bare language is kept');
-    for (const junk of ['english', 'en_US', 'e', 'en-"><b', 'zh-hant-tw-x', 7, null]) {
+    for (const ok of ['zh-Hant', 'es-419', 'de-1996', 'yue-HK']) assert.strictEqual(sanitizeCue({ text: 'hi', lang: ok }).lang, ok.toLowerCase(), `a well-formed two-part tag is kept (${ok})`);
+    for (const junk of ['english', 'en_US', 'e', 'en-"><b', 'zh-hant-tw-x', 'en-12', 'en-1x', 7, null]) {
         assert.ok(!('lang' in sanitizeCue({ text: 'hi', lang: junk })), `a junk language is left off (${junk})`);
     }
 
