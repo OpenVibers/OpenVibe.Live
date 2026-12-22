@@ -4,7 +4,7 @@
 
 let player = null;
 let playerType = null;
-// Bumped by destroyPlayer(); stale WebRTC/WebSocket closures bail when it changes.
+// _playerGen guard
 let _playerGen = 0;
 
 // mediasoup-client for SFU viewer consumption
@@ -1512,13 +1512,6 @@ function _attachJsmpegLife(jp) {
 }
 
 /* ── WebRTC (Browser Broadcast via Signaling Relay) ───────────── */
-/**
- * The WebRTC viewer session: signaling, the SFU consume and every recovery (a moved source, the stream's end, the
- * source's status, the network, the page coming back). `options.signalingUrl` is an offered address (stream-offers.js,
- * streaming.offer@1) used instead of Live's default for this session and its reconnects; `options.socket` is that
- * address's socket, already open, with what the server said so far ({ url, ws, buf, openAt, watchAt }, the early
- * socket's shape): the session takes it over as it takes the page head's.
- */
 async function initWebRTC(stream, options = {}) {
     const video = document.getElementById('video-element');
     const placeholder = document.querySelector('.video-placeholder');
@@ -1567,12 +1560,10 @@ async function initWebRTC(stream, options = {}) {
         // viewer signaling: the same sfu-viewer-* messages, and Live's token never travels there.
         const openreSignal = stream.endpoint && /^wss:\/\/[a-z0-9.-]+(:\d+)?\/w\/ses_[0-9A-Z]{26}$/.test(String(stream.endpoint.signalingUrl || ''))
             ? stream.endpoint.signalingUrl : null;
-        const offeredUrl = options && typeof options.signalingUrl === 'string' ? options.signalingUrl : null;
+        const offeredUrl = typeof options.signalingUrl === 'string' ? options.signalingUrl : null;
         const wsUrl = offeredUrl || openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
 
-        // The page's head may have opened this very socket already (_takeEarlySocket), or the offered path did: the
-        // session takes it, with what the server said meanwhile (below, once the handlers are on).
-        const handed = offeredUrl && options.socket && options.socket.ws && options.socket.url === wsUrl ? options.socket : null;
+        const handed = offeredUrl && options.socket?.ws && options.socket.url === wsUrl ? options.socket : null;
         const early = handed || _takeEarlySocket(wsUrl);
         const ws = _guardSocket(early ? early.ws : new WebSocket(wsUrl));
         player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _offeredUrl: offeredUrl, _serverIceServers: null, _viewerRestarts: 0 };
@@ -2458,7 +2449,7 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     try { player?._viewerHealth?.stop(); } catch { /* */ }
                     try { if (player?.ws) player.ws.close(); } catch { /* */ }
                     try { if (player?._sfuRecvTransport) player._sfuRecvTransport.close(); } catch { /* */ }
-                    const offeredUrl = player?._offeredUrl || null;   // an offered session is rebuilt on its own address
+                    const offeredUrl = player?._offeredUrl || null;
                     player = null;
                     _playerGen++;          // the old session's callbacks must not act any more
                     _sfuViewerSetupInProgress = false;
@@ -5147,7 +5138,7 @@ function _renderLiveCaption(msg) {
 }
 
 function destroyPlayer() {
-    try { window.OVLiveStreamOffers?.stop(); } catch { /* the previous offers session is optional */ }
+    try { window.OVLiveStreamOffers?.stop(); } catch {}
     if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
     { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }
