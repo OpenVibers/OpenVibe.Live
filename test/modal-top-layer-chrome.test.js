@@ -33,6 +33,13 @@
 //   (5b) with another Wallet on the page under the dialog, mounted before or after Donate's, the keyboard is Donate's
 //       Wallet's: focus is in it (and goes back to it when anything gives it to the other), and Escape closes it, not the
 //       hidden one, which stays.
+// 12-22 review of #1674 on 8327841d:
+//   (10) a cold Wallet's script that fails after its Donate closed, was replaced by Sign Up or was opened again sends the
+//        page nowhere; only the Donate still open falls back to the network's Wallet page, as the navbar does;
+//   (11) two native <dialog> Wallets, in both mount orders: the one on top takes Escape, and Donate's, closed, gives focus
+//        back inside Donate, never to the competing Wallet (an older one is closed as Donate's arrives);
+//   (12) the balance's scale counts the moment the balance answers: boot scale 0, the balance's 2, the optional PowerChat
+//        lookup still out, a typed 5 is sent as 500 units.
 //   node test/modal-top-layer-chrome.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -79,13 +86,19 @@ const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 var currentUser = { id: 1, username: 'alice' }, currentStreamData = null;
 // the balance answers 0 (or window.__balance); with window.__hold the test answers each ask itself, in the order it picks
 var __replies = [];
-var api = async (url) => {
+// window.__holdLink keeps the PowerChat lookup out until __releaseLink(); a donation's amount goes into __sent;
+// __balanceAsk is the last balance ask
+var api = async (url, opts) => {
     if (url.startsWith('/funds/balance')) {
         if (window.__hold) return new Promise((ok) => __replies.push(ok));
         return { balance: window.__balance || 0, scale: 2 };
     }
+    if (url.startsWith('/powerchat/donate-link') && window.__holdLink) return new Promise((ok) => { window.__releaseLink = () => ok({}); });
+    if (url === '/funds/donate') { (window.__sent = window.__sent || []).push(opts.body.amount); return {}; }
     return url.startsWith('/funds/goals') ? { goals: [] } : {};
 };
+var __api = api;
+api = (url, opts) => { const r = __api(url, opts); if (url.startsWith('/funds/balance')) window.__balanceAsk = r; return r; };
 var streamKeyModal = () => '', addGoalModal = () => '', createManagedStreamModal = () => '';
 ${code}
 window.showModal = showModal; window.closeModal = closeModal;
@@ -98,8 +111,9 @@ window.showModal = showModal; window.closeModal = closeModal;
 
 // The window's stylesheet answers late the first time (the cold Wallet arrives before its CSS: review round 3)
 const slowOnce = new Set(['ov-window.css']);
+let bootScale = 2;   // what /api/payments/vibes-scale says at boot
 // The Wallet's script waits while the test holds it (a cold Wallet still on its way), and goes once it lets go
-let holdWallet = false;
+let holdWallet = false, failWallet = false;   // failWallet: the held script answers 404 when let go
 const parked = [];
 const releaseWallet = () => { holdWallet = false; parked.splice(0).forEach((go) => go()); };
 // The window's script (ov-window.js, which ov-wallet.js loads before it mounts) waits while the test holds it, and with
@@ -112,7 +126,7 @@ const server = http.createServer((req, res) => {
     const send = (type, body, status = 200) => { res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
     if (url === '/style.css') return send('text/css', fs.readFileSync(path.join(root, 'public/css/style.css')));
     if (url === '/vibes.js') return send('text/javascript', fs.readFileSync(path.join(root, 'public/js/vibes.js')));
-    if (url === '/api/payments/vibes-scale') return send('application/json', '{"scale":2}');
+    if (url === '/api/payments/vibes-scale') return send('application/json', JSON.stringify({ scale: bootScale }));
     if (url.startsWith('/api/frame/')) return send('application/json', '{"error":"unavailable"}', 503);
     if (url.startsWith('/shared/')) {
         const file = path.resolve(sharedDir, url.slice('/shared/'.length));
@@ -120,7 +134,7 @@ const server = http.createServer((req, res) => {
         const type = file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'application/octet-stream';
         const name = path.basename(file);
         if (slowOnce.delete(name)) { setTimeout(() => send(type, fs.readFileSync(file)), 500); return; }
-        if (holdWallet && /^ov-wallet.*\.js$/.test(name)) { parked.push(() => send(type, fs.readFileSync(file))); return; }
+        if (holdWallet && /^ov-wallet.*\.js$/.test(name)) { parked.push(() => (failWallet ? send('text/plain', '', 404) : send(type, fs.readFileSync(file)))); return; }
         if (/^ov-window.*\.js$/.test(name) && (holdWindow || failWindow)) {
             const answer = () => (failWindow ? send('text/plain', '', 404) : send(type, fs.readFileSync(file)));
             if (holdWindow) parkedWindow.push(answer); else answer();
@@ -492,8 +506,8 @@ const server = http.createServer((req, res) => {
                         if (held === 'wallet script') holdWallet = true; else holdWindow = true;
                         await q.evaluate(`(() => {
                             ${BUY}.id = 'donate-buy';
-                            window.__asks = []; const ow = OpenVibeNavbar.openWallet;
-                            OpenVibeNavbar.openWallet = function () { const r = ow.apply(this, arguments);
+                            window.__asks = []; const ow = _openWalletFromDonate;
+                            window._openWalletFromDonate = function () { const r = ow.apply(this, arguments);
                                 __asks.push(Promise.resolve(r).then((v) => (v === null ? 'cancelled' : 'opened'), (e) => 'failed: ' + (e && e.message))); return r; };
                             window.__mounts = 0;
                             new MutationObserver((rs) => rs.forEach((r) => r.addedNodes.forEach((n) => { if (n.nodeType === 1 && n.matches(${WALLETS})) __mounts++; })))
@@ -558,8 +572,107 @@ const server = http.createServer((req, res) => {
             assert.equal(await q.evaluate(`window.__clicked`), 'signup-go', `${w} native: Sign Up takes the click`);
             failWindow = false;
             await q.close();
+
+            // ── (10) a cold Wallet's script that fails: the Donate that asked for it is gone (closed, replaced by Sign Up,
+            // opened again) → the page goes nowhere; the Donate still open → the network's Wallet page, as the navbar does
+            for (const [what, next] of [['closed', `closeModal()`], ['replaced by Sign Up', `showModal('register')`],
+                ['opened again', `(closeModal(), showModal('donate'))`], ['still open', ``]]) {
+                const label = `${w} cold Wallet script fails, Donate ${what}`;
+                q = await fresh();
+                holdWallet = true; failWallet = true;
+                await q.evaluate(`(() => {
+                    ${BUY}.id = 'donate-buy';
+                    window.__nav = [];
+                    navigation.addEventListener('navigate', (e) => { __nav.push(e.destination.url); e.preventDefault(); });
+                    window.__asks = []; const ow = _openWalletFromDonate;
+                    window._openWalletFromDonate = function () { const r = ow.apply(this, arguments);
+                        __asks.push(Promise.resolve(r).then(() => 'settled', (e) => 'failed: ' + (e && e.message))); return r; };
+                })()`);
+                await clickOn(q, '#donate-buy');
+                await h.eventually(async () => assert.ok(parked.length > 0, `${label}: the Wallet's script is on its way`), { timeout: 8000 });
+                await q.evaluate(`(() => { ${next}; })()`);
+                releaseWallet();
+                const s = await q.evaluate(`(async () => ({ asks: await Promise.all(__asks), nav: __nav, here: location.href === ${JSON.stringify(base + '/')} }))()`);
+                assert.deepEqual(s, { asks: ['settled'], nav: what === 'still open' ? ['https://openvibe.network/wallet'] : [], here: true },
+                    `${label}: ${what === 'still open' ? 'the open Donate falls back to the network\'s Wallet page' : 'no stale navigation'}`);
+                failWallet = false;
+                await q.close();
+            }
+
+            // ── (11) two native <dialog> Wallets (ov-window.js cannot load), mounted in either order: the one on top takes
+            // Escape, and Donate's, closed, gives focus back inside Donate (Buy Vibes), never to the competing Wallet
+            failWindow = true;
+            for (const order of ['other first', 'Donate first']) {
+                const label = `${w} native, ${order}`;
+                q = await fresh();
+                // both opens wait at the window's script, each on its own request (Chromium would share one between them and
+                // let both go in either order), answered 404 one at a time: the order they mount in is the test's
+                holdWindow = true;
+                await q.evaluate(`(() => {
+                    ${BUY}.id = 'donate-buy';
+                    let n = 0; const add = Node.prototype.appendChild;
+                    Node.prototype.appendChild = function (c) { if (c && c.tagName === 'SCRIPT' && /\\/ov-window\\.js/.test(c.src)) c.src += '&ask=' + (++n); return add.call(this, c); };
+                })()`);
+                const other = `OpenVibeNavbar.openWallet()`;   // the #vibes link's, the menu's: no note
+                const donate = `_openWalletFromDonate(document.getElementById('donate-buy'), { note: 'From Donate' })`;
+                for (const [i, call] of (order === 'other first' ? [other, donate] : [donate, other]).entries()) {
+                    await q.evaluate(`(() => { ${call}; })()`);
+                    await h.eventually(async () => assert.equal(parkedWindow.length, i + 1, `${label}: Wallet ${i + 1} waits for its window`), { timeout: 8000 });
+                }
+                const NATIVE = `(() => {
+                    const open = [...document.querySelectorAll('dialog.ov-wallet[open]')];
+                    const mine = open.find((d) => d.querySelector('#ov-wallet-reason'));
+                    const a = document.activeElement;
+                    return { open: open.length, mine: !!mine, focus: mine && mine.contains(a) ? "Donate's Wallet" : a && a.closest('dialog.ov-wallet') ? 'other Wallet'
+                        : document.getElementById('modal-overlay').contains(a) ? (a.id || 'Donate') : 'page' };
+                })()`;
+                holdWindow = false;
+                parkedWindow.shift()();
+                await h.eventually(async () => assert.equal(await q.evaluate(`document.querySelectorAll('dialog.ov-wallet').length`), 1, `${label}: the first Wallet is up`), { timeout: 8000 });
+                parkedWindow.shift()();
+                // Donate's Wallet arrived last: it is the only one (the older one closed as it came), and has the keyboard;
+                // the other arrived last: it is on top of Donate's, and has the keyboard
+                const up = order === 'other first' ? { open: 1, mine: true, focus: "Donate's Wallet" } : { open: 2, mine: true, focus: 'other Wallet' };
+                await h.eventually(async () => assert.deepEqual(await q.evaluate(NATIVE), up,
+                    `${label}: the Wallets are up`), { timeout: 8000 });
+                await key('Escape', 'Escape', 27);
+                if (order === 'Donate first') {
+                    // Escape closed the one on top, not Donate's under it, and the keyboard is back in Donate's
+                    await h.eventually(async () => assert.deepEqual(await q.evaluate(NATIVE), { open: 1, mine: true, focus: "Donate's Wallet" },
+                        `${label}: Escape closes the Wallet on top (the other), Donate's stays with the keyboard`), { timeout: 4000 });
+                    await key('Escape', 'Escape', 27);
+                }
+                await h.eventually(async () => assert.deepEqual(await q.evaluate(NATIVE), { open: 0, mine: false, focus: 'donate-buy' },
+                    `${label}: Donate's Wallet closed and focus is back on Buy Vibes, inside Donate`), { timeout: 4000 });
+                await q.evaluate(`document.getElementById('donate-buy').addEventListener('click', () => { window.__clicked = 'donate-buy'; }, { capture: true, once: true })`);
+                await q.evaluate(`window._openWalletFromDonate = () => null`);
+                await clickOn(q, '#donate-buy');
+                assert.equal(await q.evaluate(`window.__clicked`), 'donate-buy', `${label}: Donate takes the click (nothing modal is left over it)`);
+                await q.close();
+            }
+            failWindow = false;
+
+            // ── (12) boot scale 0, the balance says 2 while the optional PowerChat lookup is still out: a typed 5 is 500 units
+            bootScale = 0;
+            q = await h.openPage(browser, await browser.newContext(), { width: w, height: ht, block: ['*://openvibe.network/*', '*://*.openvibe.network/*'] });
+            await q.goto(base, { maxMs: 8000 });
+            const scaled = await q.evaluate(`(async () => {
+                const boot = await ovVibes.ready();
+                currentStreamData = { user_id: 7 }; window.__holdLink = true; window.__balance = 500;
+                showModal('donate');
+                await __balanceAsk;   // the balance has answered; the PowerChat lookup has not
+                document.getElementById('modal-donate-amount').value = '5';
+                window.__sent = [];
+                await doDonate();
+                const out = { boot, scale: ovVibes.scale, sent: __sent };
+                window.__releaseLink();
+                return out;
+            })()`);
+            assert.deepEqual(scaled, { boot: 0, scale: 2, sent: [500] }, `${w}: a typed 5 is sent at the balance's scale (500 units) while the PowerChat lookup is out`);
+            bootScale = 2;
+            await q.close();
         }
-        console.log('modal-top-layer-chrome: passed (the dialog over any layer, late layers stay below, the real Wallet over Donate gives focus back inside it, only the Wallet takes its claim, a late balance belongs to its Donate, a Wallet is the one its Donate’s call opened and goes with that Donate, a stale Wallet never mounts in either renderer, the keyboard is the visible Wallet’s)');
+        console.log('modal-top-layer-chrome: passed (the dialog over any layer, late layers stay below, the real Wallet over Donate gives focus back inside it, only the Wallet takes its claim, a late balance belongs to its Donate, a Wallet is the one its Donate’s call opened and goes with that Donate, a stale Wallet never mounts in either renderer, the keyboard is the visible Wallet’s, a failed cold Wallet navigates only for the Donate open now, the native Wallet on top takes Escape, a typed amount uses the balance’s scale)');
     } finally {
         await browser.close();
         server.close();

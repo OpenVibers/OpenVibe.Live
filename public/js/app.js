@@ -912,6 +912,10 @@ function _ovRaiseToasts() {
             const up = upNow();
             const v = up && kids.get(up);
             if (!v || !v.claim || typeof v.claim.dismiss !== 'function') return;
+            // a modal <dialog> (ov-wallet.js's own, where the window cannot load) is not the window stack's: the browser
+            // gives Escape to the topmost modal dialog, the one that is visible and holds the keyboard. Taking it here
+            // closed Donate's Wallet while another opened after it was the one on top (12-22 review on 8327841d)
+            if (up.tagName === 'DIALOG') return;
             e.preventDefault(); e.stopPropagation();
             try { v.claim.dismiss(); } catch { /* */ }
         }, true);
