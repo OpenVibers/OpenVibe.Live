@@ -89,6 +89,23 @@ assert.strictEqual((html.match(/ch-about-parts/g) || []).length, 4, 'multi-part 
 for (const id of [501, 502, 503, 504, 505, 661, 662, 663, 671, 672]) assert.ok(html.includes(`/watch/vod/${id}`), `part ${id} linked inside its group (none hidden)`);
 assert.ok(html.includes('5 parts') && html.includes('14 parts') && html.includes('3 parts'), 'group meta counts verified parts (summary count when unenriched)');
 assert.ok(html.includes('140:00'), 'group cover carries the whole recording duration');
+assert.ok(html.includes('ch-about-card-thumbwrap" href="/watch/vod/501"'), 'whole-recording cover links to first_vod_id, not the newest part');
+assert.ok(html.includes('src="https://img.test/1.jpg"'), 'cover thumbnail comes from the first part');
+{
+    const partial = JSON.parse(vm.runInContext(`JSON.stringify(__group(${JSON.stringify([
+        { id: 811, stream_id: 111, title: 'Partial Show', duration_seconds: 8400, part_duration_seconds: 1800, views: 2, created_at: '2026-12-05T20:00:00Z',
+          recording: { recording_id: 955, parts: 5, duration_ms: 9000000, first_vod_id: 811 }, recording_parts_partial: true,
+          recording_parts: [{ id: 811, stream_id: 111, title: 'Partial Show', duration_seconds: 8400, part_duration_seconds: 1800, created_at: '2026-12-05T20:00:00Z' }, { id: 812, stream_id: 111, title: 'Partial Show (Part 2)', duration_seconds: 1800, part_duration_seconds: 1800, created_at: '2026-12-06T20:00:00Z' }] },
+    ])}))`, ctx));
+    assert.strictEqual(partial[0].partial, true, 'partial enrichment is explicit');
+    assert.strictEqual(partial[0].first.id, 811);
+    vm.runInContext(`var _aboutRecent = { username: 'ana', vods: __group(${JSON.stringify([
+        { id: 811, stream_id: 111, title: 'Partial Show', duration_seconds: 8400, part_duration_seconds: 1800, views: 2, created_at: '2026-12-05T20:00:00Z',
+          recording: { recording_id: 955, parts: 5, duration_ms: 9000000, first_vod_id: 811 }, recording_parts_partial: true,
+          recording_parts: [{ id: 811, stream_id: 111, title: 'Partial Show', duration_seconds: 8400, part_duration_seconds: 1800, created_at: '2026-12-05T20:00:00Z' }, { id: 812, stream_id: 111, title: 'Partial Show (Part 2)', duration_seconds: 1800, part_duration_seconds: 1800, created_at: '2026-12-06T20:00:00Z' }] },
+    ])}), clips: [] }; _renderAboutRecent()`, ctx);
+    assert.ok(host.innerHTML.includes('5 parts (2 of 5 shown)'), 'partial count is stated in the card');
+}
 assert.ok(!html.includes('(Part 5)'), 'no part is shown as a separate card title');
 assert.ok(html.includes('Solo Stream') && html.includes('/watch/vod/601'), 'a single VOD still renders as its own card');
 assert.ok(html.includes('Cooking (Part 2)') && html.includes('Cooking'), 'unidentified rows render separately, never title-merged');

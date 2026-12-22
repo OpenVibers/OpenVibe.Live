@@ -407,11 +407,21 @@ async function channelPage(req, res) {
             vods.forEach((v) => media.wholeVideo(v));
             const multiPart = vods.filter((v) => v && v.recording && Number(v.recording.parts) > 1 && v.stream_id != null).slice(0, 12);
             await Promise.all(multiPart.map(async (v) => {
+                const rec = v.recording || {};
+                const recId = Number(rec.recording_id != null ? rec.recording_id : rec.id);
+                const advertised = Number(rec.parts) || 0;
                 try {
                     const r = await media.listVods({ stream_id: v.stream_id, user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, order: 'oldest', include_parts: 1, limit: 200, ...ownerReal }, { timeoutMs: 4000 });
-                    const rows = _rows(r, 'vods').filter((pp) => pp && Number(pp.stream_id) === Number(v.stream_id));
+                    const rows = _rows(r, 'vods').filter((pp) => {
+                        if (!pp || Number(pp.stream_id) !== Number(v.stream_id)) return false;
+                        if (!Number.isFinite(recId)) return true;
+                        const pr = pp.recording || {};
+                        const rid = Number(pr.recording_id != null ? pr.recording_id : pr.id);
+                        return Number.isFinite(rid) && rid === recId;
+                    });
                     if (rows.length > 1) v.recording_parts = rows.map((pp) => ({ ...pp }));
-                } catch { /* summary only */ }
+                    if (advertised > rows.length) { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
+                } catch { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
             }));
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
             clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
