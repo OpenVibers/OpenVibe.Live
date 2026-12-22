@@ -234,24 +234,80 @@
             destroy,
         };
     }
+    // 12-22 (plan 68): JSMpeg reopened a closed relay socket by itself every 5 s and never said so, and an open socket can
+    // bring no picture: either way the card stayed a black canvas, with an Unmute that had no sound, for good. Like
+    // attemptHls, the canvas is now not drawn until its first decoded frame (the still stays the picture), JSMpeg's own
+    // reconnect is off, and a closed socket (noticed within 2 s) or 10 s without a new frame is a failure: before the first
+    // frame startPlayer retries over the still, after it scheduleRetry does. Time paused (hidden tab, scrolled away) is
+    // not counted.
+    const RELAY_TICK_MS = 2000;
+    const RELAY_QUIET_TICKS = 5;
     async function playJsmpeg(endpoint, media, signal) {
         if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
         signal.throwIfAborted();
         const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
         const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
         const canvas = document.createElement('canvas');
-        media.appendChild(canvas);
-        const player = new JSMpeg.Player(url, { canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
-        if (player.audioOut) player.audioOut.volume = 0;
-        return {
-            pause() { try { player.pause(); } catch { /* */ } },
-            resume() { try { player.play(); } catch { /* */ } },
-            setMuted: player.audioOut && (m => {
-                player.audioOut.volume = m ? 0 : 1;
-                if (!m) player.audioOut.unlock?.();
-            }),
-            destroy() { try { player.destroy(); } catch { /* */ } canvas.remove(); },
+        canvas.className = 'hf-pending';
+        let player = null;
+        let frames = 0;
+        let seen = 0;
+        let quiet = 0;
+        let watch = 0;
+        let paused = false;
+        let playing = false;
+        let done = false;
+        let fail = () => {};
+        function destroy() {
+            done = true;
+            clearTimeout(watch);
+            watch = 0;
+            try { player?.destroy(); } catch { /* */ }
+            canvas.remove();
+        }
+        function tick() {
+            watch = 0;
+            if (done || signal.aborted) return;
+            if (Number(player?.source?.socket?.readyState) > 1) { fail('the relay socket closed'); return; }
+            if (frames !== seen || paused) { seen = frames; quiet = 0; }
+            else if (++quiet >= RELAY_QUIET_TICKS) { fail(playing ? 'the relay stopped sending a picture' : 'no first frame from the relay'); return; }
+            watch = setTimeout(tick, RELAY_TICK_MS);
+        }
+        const handle = {
+            pause() { paused = true; try { player.pause(); } catch { /* */ } },
+            resume() { paused = false; quiet = 0; try { player.play(); } catch { /* */ } },
+            setMuted: null,
+            destroy,
         };
+        try {
+            await new Promise((resolve, reject) => {
+                fail = (why) => reject(new Error('jsmpeg: ' + why));
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                media.appendChild(canvas);
+                player = new JSMpeg.Player(url, {
+                    canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024, reconnectInterval: 0,
+                    onVideoDecode: () => { if (done || signal.aborted) return; frames++; resolve(); },
+                });
+                if (player.audioOut) player.audioOut.volume = 0;
+                watch = setTimeout(tick, RELAY_TICK_MS);
+            });
+        } catch (err) {
+            destroy();
+            throw err;
+        }
+        playing = true;
+        fail = (why) => {
+            if (done || signal.aborted) return;
+            console.warn('[Featured] The live relay failed:', why);
+            if (st.player === handle) scheduleRetry();
+            else destroy();
+        };
+        canvas.classList.remove('hf-pending');
+        if (player.audioOut) handle.setMuted = (m) => {
+            player.audioOut.volume = m ? 0 : 1;
+            if (!m) player.audioOut.unlock?.();
+        };
+        return handle;
     }
     function playFrames(stream, media) {
         const img = document.createElement('img');
