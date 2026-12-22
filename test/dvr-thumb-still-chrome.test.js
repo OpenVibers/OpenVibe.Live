@@ -99,6 +99,16 @@ const POLL_FWD = `(() => { dvrState.serverNow = 655; dvrState.serverNowAt = Date
         assert.ok(maxStep <= 0.35, `thumb never jumps (max 250 ms step ${maxStep.toFixed(3)}% at sample ${maxAt})`);
         const last = widths[widths.length - 1];
         assert.ok(last > 40 && last < 50, `paused thumb ends where the grown bar puts 300 s (got ${last}%)`);
+        // Part join (pre-review Muse 9): the epoch (the tracker's part key) rolls while the bar
+        // keeps growing; the thumb must glide across the join under the same step bound.
+        await p.evaluate(`(() => { dvrState.epoch = 4; dvrState.serverNow = 657; dvrState.serverNowAt = Date.now(); dvrState.recorded = 602; return true; })()`);
+        const joinWidths = [];
+        const jt0 = Date.now();
+        while (Date.now() - jt0 < 8000) { joinWidths.push(await p.evaluate(SAMPLE)); await pause(250); }
+        let joinMax = 0;
+        for (let i = 1; i < joinWidths.length; i++) joinMax = Math.max(joinMax, Math.abs(joinWidths[i] - joinWidths[i - 1]));
+        assert.ok(Math.abs(joinWidths[0] - last) <= 0.35, `no snap in the first sample after the join (was ${last}%, became ${joinWidths[0]}%)`);
+        assert.ok(joinMax <= 0.35, `thumb glides across the part join (max step ${joinMax.toFixed(3)}%)`);
         console.log(`dvr-thumb-still-chrome: ok (${widths.length} samples over 60 s, max step ${maxStep.toFixed(3)}%)`);
     } finally {
         await browser.close();

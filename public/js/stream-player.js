@@ -3319,7 +3319,7 @@ function _dvrModel() {
         recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0,
         recorded: _dvrRecorded(),
         liveEdge: _dvrLiveEdge(),
-        displayEdge: (dvrState._edgeTracker ||= OVDvrTime.edgeTracker())(_dvrLiveEdge(), { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, now: dvrState.serverNowAt }).smooth,
+        displayEdge: (dvrState._edgeTracker ||= OVDvrTime.edgeTracker())(_dvrLiveEdge(), { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, now: dvrState.serverNowAt, t: Date.now() }).smooth,
     });
 }
 

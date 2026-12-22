@@ -272,5 +272,35 @@ assert.deepStrictEqual(T.playlist('#EXTINF:abc,\nx.m4s\n#EXTINF:,\ny.m4s\n#EXTIN
     assert.strictEqual(edge3(85, { key: 'k', server: true, now: 21000 }).smooth, 109, 'growth 20 s minus at most 1 s correction... expect 110, diff -25 -> 109');
     assert.strictEqual(edge3(85, { key: 'k', server: true, now: 21000 }).raw, 85, 'but the raw edge is the truth for policy');
 }
+// Wall-clock mode (pre-review Muse 9 #1623): with oo.t (real now, ms) the smooth edge advances
+// with elapsed time between polls — growth never lands in one step at the next poll — corrections
+// slew ≤1 s per new poll, a part-key change carries the edge by the candidate offset, first server
+// adoption clamps instead of snapping, and only a discontinuity beyond growth (>60 s) adopts.
+{
+    const edge = T.edgeTracker(); const key = '3:3413';
+    let t = 100000;
+    assert.strictEqual(edge(600, { key, server: true, now: 0, t }).smooth, 600);
+    let prev = 600;
+    for (let i = 1; i <= 40; i++) {
+        t += 250;
+        const r = edge(600 + i * 0.25, { key, server: true, now: 0, t });
+        assert.ok(Math.abs(r.smooth - prev) <= 0.25 + 1e-9, 'no step bigger than real growth between polls (read ' + i + ')');
+        assert.strictEqual(r.smooth, 600 + i * 0.25);
+        prev = r.smooth;
+    }
+    t += 250;
+    let r = edge(602.25, { key, server: true, now: 10250, t });
+    assert.strictEqual(r.smooth, 609.25, 'poll re-anchor -8 s slews 1 s beyond growth, no snap');
+    t += 250;
+    r = edge(602.5, { key: '4:3413', server: true, now: 10250, t });
+    assert.strictEqual(r.smooth, 609.5, 'edge carries across the part key by the candidate offset');
+    r = edge(5, { key: '5:999', server: true, now: 10250, t: t + 250 });
+    assert.strictEqual(r.smooth, 5, 'a discontinuity beyond growth is a reset, adopted');
+    const e2 = T.edgeTracker();
+    assert.strictEqual(e2(100, { key: 'k', t: 0 }).smooth, 100);
+    assert.strictEqual(e2(100.25, { key: 'k', t: 250 }).smooth, 100.25);
+    const adopted = e2(130, { key: 'k', server: true, now: 5000, t: 500 });
+    assert.ok(adopted.smooth <= 101.5, 'first server candidate slews in, no snap: ' + adopted.smooth);
+}
 
 console.log('dvr time: the bar shows what can be watched, a part with nothing to play stays on it, the part not in the recording is not landable, a seek lands where it was aimed — all checks passed');
