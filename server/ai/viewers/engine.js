@@ -20,7 +20,6 @@ const poster = require('./poster');
 const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
-const aiService = require('../ai-service');
 const { createRefusalBackoff } = require('./refusal');
 
 const ACTIVE_WINDOW_MS = 45000;
@@ -687,6 +686,26 @@ class AiViewersEngineV3 {
     }
     /** The worker's wait after a refused AI run (created on first use for workers built elsewhere). */
     _refusal(w) { return w.refusal || (w.refusal = createRefusalBackoff()); }
+    /**
+     * The admission fence for an AI request: no wait after a refused run, then `guard` (stop/Pause/Kill), then the
+     * wait again (another run of this worker may have been refused while the guard's reads were in flight). Used as
+     * the final check before the request leaves (ai-service rechecks it after the token); never after a run, so a
+     * line AI already wrote is not thrown away.
+     */
+    _aiAdmit(w, guard) {
+        return async () => this._refusal(w).remainingMs() === 0 && await guard() && this._refusal(w).remainingMs() === 0;
+    }
+    /**
+     * Book one run's typed answer (ai-run.js viewerAttempt()) against the ticket it took when admitted. Recorded even
+     * when the worker was paused or stopped meanwhile: AI's refusal holds after a resume. → the wait now in force.
+     */
+    _settleRun(w, ticket, attempt) {
+        const b = this._refusal(w);
+        if (!attempt) return b.remainingMs();
+        if (attempt.kind === 'refused') return b.refused(ticket, attempt);
+        if (attempt.kind === 'ok' || attempt.kind === 'quiet') b.succeeded(ticket);
+        return b.remainingMs();   // skipped: nothing was sent, nothing learned
+    }
     // null = the site's AI; else the streamer's own key in AI, or { none } (quiet) — never the site's AI by accident.
     async _providerFor(w) { return w.cfg.use_shared_key ? null : (await budget.byoProvider(w.cfg) || { none: true }); }
 
@@ -751,22 +770,31 @@ class AiViewersEngineV3 {
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
             const allowed = this._aiGuard(w);
-            if (!await allowed()) return;
+            const admit = this._aiAdmit(w, allowed);
+            const requeueHard = () => { if (this._isCurrent(w)) w.intents.unshift(...consumed.filter(i => !i.soft)); };
+            if (!await admit()) {
+                // Another run of this worker was refused while this pass was building: the streamer still gets an answer later.
+                if (this._refusal(w).remainingMs() > 0) requeueHard();
+                return;
+            }
+            const ticket = this._refusal(w).begin();
+            let attempt = null;
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
-                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
+                provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; },
             });
+            const waitMs = this._settleRun(w, ticket, attempt);
             if (!await this._stillOwned(w) || !await allowed()) return;
             w.lastTickAt = Date.now();
             w.lastChatId = Math.max(w.lastChatId, tail.chatMaxId || 0);
             w.stats.ticks++;
             if (!res) {
-                const waitMs = this._refusal(w).refused(aiService.lastProblem());
-                await poster.log(w, { event: 'error', reason: `director call failed or provider quiet, next try in ${Math.ceil(waitMs / 1000)}s` });
-                w.intents.unshift(...consumed.filter(i => !i.soft));
+                const refused = attempt && attempt.kind === 'refused';
+                await poster.log(w, { event: 'error', reason: refused ? `AI refused the director run (${attempt.code}), next try in ${Math.ceil(waitMs / 1000)}s`
+                    : waitMs > 0 ? `director run held: AI refused another run, next try in ${Math.ceil(waitMs / 1000)}s` : 'director call failed or provider quiet' });
+                requeueHard();
                 return;
             }
-            this._refusal(w).succeeded();
             w.stats.cost += res.cost || 0;
             const accepted = await this._acceptPlan(w, res.plan, bots, consumed);
             if (!await this._stillOwned(w)) return;
@@ -871,7 +899,7 @@ class AiViewersEngineV3 {
         const waitMs = Math.max(0, (s.mention_fast_path_sec || 0) * 1000);
         const nextIn = w.nextTickAt ? w.nextTickAt - Date.now() : Infinity;
         if (nextIn <= waitMs + 1500) { this._scheduleTick(w, Math.min(nextIn, 1500)); return; }   // the director will handle it in time
-        if (this._refusal(w).remainingMs() > 0) return;   // AI refused the last run: the streamer intent waits for the tick
+        if (this._refusal(w).remainingMs() > 0) return;   // AI refused the last run: the streamer intent stays queued for the tick
         const st = await budget.status(w.userId);
         if (!st.active || st.mode === 'silent' || w.paused) return;
         const muted = new Set(((s.runtime && s.runtime.muted) || []).map(x => String(x).toLowerCase()));
@@ -887,12 +915,14 @@ class AiViewersEngineV3 {
             seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
         ].filter(Boolean).join('\n\n');
         const allowed = this._aiGuard(w);
+        const admit = this._aiAdmit(w, allowed);
         const provider = await this._providerFor(w);
-        if (!await allowed()) return;
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
-        if (!r) { if (await allowed()) this._refusal(w).refused(aiService.lastProblem()); return; }
-        this._refusal(w).succeeded();
-        if (!r.text || !await allowed()) return;
+        if (!await admit()) return;
+        const ticket = this._refusal(w).begin();
+        let attempt = null;
+        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; } });
+        this._settleRun(w, ticket, attempt);
+        if (!r || !r.text || !await allowed()) return;
         const text = poster.clean(r.text, s.max_words);
         const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
         if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); return; }
@@ -907,12 +937,14 @@ class AiViewersEngineV3 {
     async _maybeVision(w, addressed) {
         const s = w.settings;
         if (s.vision_policy === 'off') return;
+        if (this._refusal(w).remainingMs() > 0) return;   // AI refused a run of this worker: no vision look either
         const seen = await context.seenBlock(w.stream);
         const stale = seen.ageMs == null || seen.ageMs > (s.vision_max_age_sec || 180) * 1000;
         const periodicDue = s.vision_policy === 'periodic' && (Date.now() - w.lastPeriodicVisionAt) > (s.vision_periodic_sec || 300) * 1000 && (Date.now() - w.lastRealInputAt) < 5 * 60000;
         if (!stale && !periodicDue) return;
         const allowFfmpeg = s.vision_policy !== 'thumbnail';
         if (addressed || periodicDue) {
+            if (this._refusal(w).remainingMs() > 0) return;   // refused while the memory was being read
             if (periodicDue) w.lastPeriodicVisionAt = Date.now();
             const p = await context.wantFreshFrame(w.stream, { maxAgeSec: s.vision_max_age_sec, allowFfmpeg });
             // Addressed: wait up to 12s so the answer can reference the screen; otherwise fire and forget.
@@ -938,10 +970,15 @@ class AiViewersEngineV3 {
             return true;
         };
         try {
+            // AI refused a run of this worker: the fold waits too (its lines stay in botLines for the next fold).
+            if (this._refusal(w).remainingMs() > 0) return;
             if (!await allowed()) return;
             const provider = await this._providerFor(w);
             if (!await allowed()) return;
-            const r = await fold.foldAll(w, { provider, guard: allowed });
+            const ticket = this._refusal(w).begin();
+            let attempt = null;
+            const r = await fold.foldAll(w, { provider, guard: allowed, admit: async () => this._refusal(w).remainingMs() === 0, onOutcome: (a) => { attempt = a; } });
+            this._settleRun(w, ticket, attempt);
             if (r) {
                 if (!await allowed()) return;
                 w.stats.cost += r.cost || 0;
