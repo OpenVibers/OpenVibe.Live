@@ -29,6 +29,27 @@ const config = require('../config');
 const CURRENCY_KEY = 'openvibe_points';
 const TIP_CURRENCY_KEY = 'openvibe_vibes';
 
+// Every scope this module sends (or reads back) under. A grant only carries the scopes the site
+// REQUESTS (powerchat_scopes, seeded in migrations/0002_live.sql, fallback in powerchat-oauth.js),
+// so a request list without one of these turns that feature off for every streamer, silently.
+const PLATFORM_SCOPES = Object.freeze(['chat:write', 'chat:read', 'viewcount:write', 'follows:write',
+    'subscriptions:write', 'currency:write', 'tips:write', 'alerts:trigger']);
+/** The platform scopes a request list (string or array) leaves out. */
+function siteScopeGap(requested) {
+    const have = new Set(Array.isArray(requested) ? requested.map(String) : String(requested || '').split(/[\s,]+/));
+    return PLATFORM_SCOPES.filter((s) => !have.has(s));
+}
+
+// PowerChat's POST /chat requires a messageId and dedupes on it. A stored OpenVibe chat line
+// keeps ONE id for its life ("ov-<chat message id>"), so a repeated delivery of the same line is
+// one overlay message and the /chat/history read-back matches what was sent. No stored id →
+// undefined, and forwardChat falls back to a one-shot UUID.
+function chatMessageId(id) {
+    if (id == null) return undefined;
+    const v = String(id).trim();
+    return v && v !== '0' ? `ov-${v}` : undefined;
+}
+
 // PowerChat's /chat avatarUrl only renders when it's a full absolute http(s) URL — relative
 // paths, data:/blob:, or bare values are silently treated as "no avatar" (an initial-letter
 // placeholder shows instead). OpenVibe.Live stores avatars as site-relative paths
@@ -600,7 +621,7 @@ async function sendCustomAlert(streamerUserId, { actorName, message, amountCents
 
 module.exports = {
     slotRelayEnabled, channelRelayEnabled, destRelayEnabled, totalViewersForStream,
-    CURRENCY_KEY, TIP_CURRENCY_KEY,
+    CURRENCY_KEY, TIP_CURRENCY_KEY, PLATFORM_SCOPES, siteScopeGap, chatMessageId,
     forwardChat, forwardFollow, forwardSubscription, forwardTip,
     sendViewCount, startViewerCountSweeper,
     sendCurrencyRedemption, queueCurrencyEarn, startCurrencyEarnFlusher, sendCustomAlert,

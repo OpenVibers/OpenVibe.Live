@@ -137,7 +137,18 @@ router.get('/status', requireAuth, async (req, res) => {
                     'Those features fail with 403 until you reconnect (one click, same account) so the grant is re-minted with them.',
                 scopes: missing_scopes,
             });
-        } else if (live) {
+        }
+        // The site's own request list: a platform scope it never asks for can't be on any grant, so
+        // reconnecting changes nothing; only an admin widening powerchat_scopes does.
+        const site_missing_scopes = require('./powerchat-platform').siteScopeGap(wanted);
+        if (site_missing_scopes.length) {
+            diagnosis.push({
+                level: 'warn', code: 'site_scopes',
+                message: `This site doesn't ask PowerChat for ${site_missing_scopes.join(', ')}, so those parts of your overlay stay off. ` +
+                    'A site admin adds them to the PowerChat scopes setting, then you reconnect.',
+                scopes: site_missing_scopes,
+            });
+        } else if (live && !missing_scopes.length) {
             diagnosis.push({ level: 'ok', code: 'scopes_ok', message: `Verified live with PowerChat: all ${wanted.length} permissions are granted to @${live.username}.` });
         }
         // Fixed-price checkouts: are intents available on this PowerChat deployment?
@@ -165,6 +176,7 @@ router.get('/status', requireAuth, async (req, res) => {
             scopes,
             wanted_scopes: wanted,
             missing_scopes,
+            site_missing_scopes,
             extra_scopes: connected ? diff.extra : [],
             live: live ? { username: live.username, id: live.id, app_id: live.appId, verified_at: new Date().toISOString() } : null,
             live_error,

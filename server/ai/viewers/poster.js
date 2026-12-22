@@ -68,7 +68,7 @@ async function forwardToPowerChat(worker, bot, message, id) {
                     chatterName: bot.username,
                     externalChatterId: `ai:${bot.username.toLowerCase()}`,
                     message,
-                    messageId: id ? `ov-${id}` : undefined,
+                    messageId: pc.chatMessageId(id),
                     avatarFallback: '🤖',
                 });
             }
