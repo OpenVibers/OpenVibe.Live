@@ -6,10 +6,10 @@
     "test/helpers/no-db-guard.js"
   ],
   "paths": {
-    "package.json": "6dcd2b4348ccc16ac0b7a7da1df245aa36ce1ca216f102839bdc607d0e02e22d",
+    "package.json": "69d6b80c9221d5eacc9a8907627fd268ebfd3a697fea9ea9dbfd48fd7deb2a0e",
     "public/css/features/home.css": "e4a225d908f51cf29b5a2f8484edb6f0fc35e81366b5ac259263acaa38352dab",
     "public/css/home-fx.css": "f913b8b6ae567cc9334adb4734091d4f6af1a2fa6679addd0c12598cd940f571",
-    "public/css/style.css": "94c5e9c74ed10b7167aa5fb2d88b4b770c9a1eeec95bb93f51e9d9a91f8ec44c",
+    "public/css/style.css": "1f2dc357c3c08bfe323dab6c297e6782c2935ce5534ab545df6ed070efdea1c4",
     "public/features.json": "8ec2d2fbb193e0dcf184434565367e4c524b41075db61ce65a82ef9b49cfc079",
     "public/fragments/home.html": "eed1a2db9b0e52cb65fa031ca278bd4959167864fff551ca00ae2e2eba02fc8c",
     "public/index.html": "11b63e7c5ab7d3c609677ed1619c044b38c9382efe8ff699978ff4fdc4c3a6ff",
