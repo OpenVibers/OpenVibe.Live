@@ -3,7 +3,8 @@
  * R1220-0803-3: the 30-day merge dry run's analyzer (scripts/broadcast-merge-dryrun.js). A month of
  * restart parts must merge into one broadcast per chain before automatic joins are enabled: a clean
  * chain (gaps only) passes; an orphan, a cycle, a link across people/slots, overlapping parts, a
- * negative duration or an over-deep chain fails the run. Pure rows in, report out — no database.
+ * negative duration, an over-deep chain or a part whose stored broadcast disagrees with Live's proof fails
+ * the run. Pure rows in, report out — no database.
  */
 const assert = require('node:assert/strict');
 const { analyzeRows, MAX_HOPS } = require('../scripts/broadcast-merge-dryrun');
@@ -31,7 +32,7 @@ assert.deepStrictEqual(types(r), ['orphan'], `a part whose parent is missing fai
 assert.strictEqual(r.ok, false);
 
 r = analyzeRows([row(1, { broadcast_id: 2 }), row(2, { broadcast_id: 1 })]);
-assert.ok(types(r).includes('cycle'), `a two-stream loop is a cycle (${JSON.stringify(types(r))})`);
+assert.deepStrictEqual(r.anomalies.filter((a) => a.type === 'cycle').map((a) => a.streamId), [1, 2], `a two-stream loop is a cycle (${JSON.stringify(types(r))})`);
 assert.strictEqual(r.ok, false);
 
 r = analyzeRows([row(1), row(2, { broadcast_id: 1, user_id: 8 })]);
@@ -52,29 +53,36 @@ r = analyzeRows(deep);
 assert.ok(types(r).includes('depth-capped'), `past the ${MAX_HOPS}-hop walker cap fails (${JSON.stringify(types(r))})`);
 assert.ok(!r.anomalies.some((a) => a.type === 'cycle'), `an over-cap acyclic tail is capped, never relabelled a closed loop (${JSON.stringify(r.anomalies.filter((a) => a.type === 'cycle'))})`);
 
-// Candidate ancestry (review round on #1643): two unlinked restarts the proof walker would join
-// are not two clean chains.
-r = analyzeRows([
-    row(1, { started_at: T(100), ended_at: T(150) }),
-    row(2, { started_at: T(160), ended_at: T(210) }),
-]);
-assert.deepStrictEqual(types(r), ['unlinked-restart'], `unlinked restart inside the join grace fails (${JSON.stringify(r.anomalies)})`);
+// Live's ancestry proof decides joins (second review round on #1643): the analyzer compares each
+// part's stored broadcast with the proof's root, it no longer guesses candidates from local times.
+// The database side (previewBroadcastProof on real native and OpenRestream rows) is
+// test/broadcast-merge-dryrun-db.test.js.
+const proof = (id, predecessorId, rootId, extra = {}) => [String(id), { id, predecessorId, rootId, path: predecessorId == null ? [id] : [id, predecessorId], awaiting: false, capped: false, ...extra }];
+const unlinked = [row(1, { started_at: T(100), ended_at: T(150) }), row(2, { started_at: T(160), ended_at: T(210) })];
+r = analyzeRows(unlinked);
+assert.strictEqual(r.ok, true, 'without a proof a pair of unlinked parts is never guessed into one broadcast');
+r = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, 1, 1)]));
+assert.deepStrictEqual(types(r), ['unlinked-restart'], `an unlinked part the proof joins fails (${JSON.stringify(r.anomalies)})`);
+r = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, null, 2)]));
+assert.strictEqual(r.ok, true, 'an unlinked part the proof does not join is a genuinely new chain');
+r = analyzeRows([row(1), row(2, { broadcast_id: 1, started_at: T(160), ended_at: T(210) })], new Map([proof(1, null, 1), proof(2, null, 2)]));
+assert.deepStrictEqual(types(r), ['unproved-join'], `a stored join the proof cannot make fails (${JSON.stringify(r.anomalies)})`);
+r = analyzeRows([row(1, { broadcast_id: 1 }), row(2, { broadcast_id: 2, started_at: T(160), ended_at: T(210) })], { 1: proof(1, null, 1)[1], 2: proof(2, 1, 1)[1] });
+assert.deepStrictEqual(types(r), ['missed-join'], `a part stored as new that the proof continues fails (${JSON.stringify(r.anomalies)})`);
+r = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, 1, 1, { awaiting: true })]));
+assert.deepStrictEqual(types(r), ['awaiting-proof'], 'a part waiting on an unresolved session cannot be certified');
+// Overlap on local receipt times is not an overlap when the proof (session clocks) proved the edge.
+const mirrored = [row(1), row(2, { broadcast_id: 1, started_at: T(140), ended_at: T(190) })];
+assert.deepStrictEqual(types(analyzeRows(mirrored)), ['overlap']);
+assert.strictEqual(analyzeRows(mirrored, new Map([proof(1, null, 1), proof(2, 1, 1)])).ok, true, 'a proved edge is not an overlap');
+
+// Cycles name their members only; a part that links into a loop is acyclic (noted, not marked).
+r = analyzeRows([row(1, { broadcast_id: 2 }), row(2, { broadcast_id: 1 }), row(3, { broadcast_id: 1 }), row(4, { broadcast_id: 3 })]);
+assert.deepStrictEqual(r.anomalies.filter((a) => a.type === 'cycle').map((a) => a.streamId).sort(), [1, 2], `only the loop's members are the cycle (${JSON.stringify(r.anomalies)})`);
+assert.deepStrictEqual(r.notes.filter((n) => n.type === 'cycle-descendant').map((n) => n.streamId).sort(), [3, 4], 'the acyclic parts hanging off it are noted');
 assert.strictEqual(r.ok, false);
-r = analyzeRows([
-    row(1, { started_at: T(100), ended_at: T(150) }),
-    row(2, { started_at: T(300), ended_at: T(350) }),
-]);
-assert.strictEqual(r.ok, true, 'a restart after the grace window is a genuinely new chain');
-r = analyzeRows([
-    row(1, { started_at: T(100), ended_at: T(150), end_reason: 'streamer' }),
-    row(2, { started_at: T(160), ended_at: T(210) }),
-]);
-assert.strictEqual(r.ok, true, 'a deliberate streamer end starts a new chain, candidate or not');
-r = analyzeRows([
-    row(1, { started_at: T(100), ended_at: T(150), deliberate_end: 1 }),
-    row(2, { started_at: T(160), ended_at: T(210) }),
-]);
-assert.strictEqual(r.ok, true, 'a deliberate_end part is not a join candidate');
+r = analyzeRows([row(5, { broadcast_id: 7 }), row(6, { broadcast_id: 5 }), row(7, { broadcast_id: 6 }), row(8, { broadcast_id: 6 })]);
+assert.deepStrictEqual(r.anomalies.filter((a) => a.type === 'cycle').map((a) => a.streamId).sort(), [5, 6, 7], 'a three-part loop names all three');
 
 // Forward links certify nonsense as clean today: a part linking to a later stream fails.
 r = analyzeRows([
@@ -105,4 +113,4 @@ r = analyzeRows([row(1), row(2, { broadcast_id: 1 }), row(3, { broadcast_id: 1 }
 assert.strictEqual(r.ok, true);
 assert.ok(r.notes.some((n) => n.type === 'fan-out'), 'two parts on one parent is noted');
 
-console.log('broadcast-merge-dryrun: clean chain merges with gaps; orphan/cycle/cross-link/overlap/negative/depth fail; open-part and fan-out noted; empty window clean: passed');
+console.log('broadcast-merge-dryrun: clean chain merges with gaps; orphan/cycle members/cross-link/overlap/negative/depth/proof disagreements fail; open-part and fan-out noted; empty window clean: passed');

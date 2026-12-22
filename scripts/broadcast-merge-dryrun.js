@@ -3,17 +3,21 @@
 /**
  * The 30-day merge dry run (R1220-0803-3, "One broadcast, however many restarts"): before automatic
  * joins are enabled, prove that a month of real restart parts merges cleanly into one broadcast per
- * chain. Read-only: it walks the explicit broadcast_id links over the window (plus their parents,
- * so chains are closed), and reports per chain the parts, gaps and span, flagging anything that
- * would mis-merge — an orphan part, a cycle, a link across people or slots, a forward link,
- * overlapping parts, a negative duration, a chain deeper than the walker's cap, or an unlinked
- * restart the proof walker would join anyway (candidate ancestry, evaluated not assumed away).
+ * chain. Read-only. The window is every part created, started or ended since the UTC cutoff, every
+ * part still open, and every part whose OpenRestream session is unresolved or moved since; it is
+ * closed under stored broadcast_id links, the predecessors Live's proof infers, and the parts that
+ * sit between two linked or proved parts of one slot (the proof fences on those). Per chain it
+ * reports the parts, gaps and span, and flags anything that would mis-merge: an orphan part, a
+ * cycle, a link across people or slots, a forward link, overlapping parts, a negative duration, a
+ * chain deeper than the walker's cap, and every part whose stored broadcast disagrees with what
+ * Live's own ancestry proof (previewBroadcastProof in server/db/database.js, the read-only twin of
+ * resolveStreamBroadcastId) derives: an unlinked restart it would join, a stored join it cannot
+ * prove, a join it proves but the store missed, or a part still waiting on an unresolved session.
  * Exit 0 only when the window is clean.
  *
  *   node scripts/broadcast-merge-dryrun.js [--days 30] [--json]
  *
- * The pure core (analyzeRows) is exported for tests; the explicit-link walk here complements the
- * runtime proof walker in server/db/database.js (which also resolves unlinked predecessors).
+ * analyzeRows (pure) and collectRows (the database reads) are exported for tests.
  */
 const MAX_HOPS = 64; // mirrors BROADCAST_MAX_HOPS in server/db/database.js
 
@@ -30,15 +34,17 @@ const msOf = (v) => {
     const t = Date.parse(s);
     return Number.isFinite(t) ? t : null;
 };
-const CANDIDATE_GRACE_MS = 30 * 60000; // mirrors the proof walker's predecessor window
 
 /**
  * rows: [{ id, user_id, managed_stream_id, broadcast_id, started_at, ended_at, created_at }]
  * (times as ms or ISO strings), closed under broadcast_id (every parent present).
+ * proofs (optional): Map or object, stream id -> previewBroadcastProof(id)
+ * ({ predecessorId, rootId, path, awaiting, capped }). Without one a part is checked structurally only.
  * Returns { chains: [{rootId, parts:[ids], minutes, spanMinutes, gapsMinutes}],
  *           anomalies: [{type, streamId, detail}], notes: [{type, streamId, detail}], ok }.
  */
-function analyzeRows(rows) {
+function analyzeRows(rows, proofs = null) {
+    const proofOf = (id) => (proofs instanceof Map ? proofs.get(String(id)) ?? proofs.get(Number(id)) : proofs?.[id]) || null;
     const anomalies = [];
     const notes = [];
     const byId = new Map();
@@ -47,6 +53,7 @@ function analyzeRows(rows) {
             id: r.id,
             userId: r.user_id != null ? String(r.user_id) : null,
             slot: r.managed_stream_id != null ? String(r.managed_stream_id) : null,
+            stored: r.broadcast_id != null ? r.broadcast_id : null,
             parent: r.broadcast_id != null && String(r.broadcast_id) !== String(r.id) ? r.broadcast_id : null,
             start: msOf(r.started_at) ?? msOf(r.created_at),
             end: msOf(r.ended_at),
@@ -130,7 +137,10 @@ function analyzeRows(rows) {
                 if (prev.end != null && p.start != null) {
                     const gap = (p.start - prev.end) / 60000;
                     gapsMinutes.push(Math.round(gap * 10) / 10);
-                    if (gap < 0) anomalies.push({ type: 'overlap', streamId: p.id, detail: `part ${p.id} starts ${-gap} min before part ${prev.id} ends` });
+                    // Live's proof decides overlap on its own clocks (an OpenRestream session's
+                    // occurrence times, not the local rows' receipt times): an edge it proved is not one.
+                    const proved = proofOf(p.id)?.predecessorId != null && String(proofOf(p.id).predecessorId) === String(prev.id);
+                    if (gap < 0 && !proved) anomalies.push({ type: 'overlap', streamId: p.id, detail: `part ${p.id} starts ${-gap} min before part ${prev.id} ends` });
                 } else if (prev.end == null && p.start != null) {
                     notes.push({ type: 'open-part', streamId: prev.id, detail: `part ${prev.id} has no ended_at but part ${p.id} follows it` });
                 }
@@ -145,33 +155,111 @@ function analyzeRows(rows) {
             gapsMinutes,
         });
     }
-    // Candidate ancestry: an unlinked root whose immediate predecessor the runtime proof walker
-    // (broadcastPath in database.js) would join — same user/slot, lower id, ended within the
-    // 30-minute grace before this part starts, not a deliberate end — is NOT a clean new chain:
-    // automatic joins would merge it, linked or not. Evaluate it before certifying the window.
+    // Live's own ancestry proof, per part: what resolveStreamBroadcastId would issue (or has issued)
+    // against what is stored. Its clocks, end markers, intervening fences and pending sessions are
+    // the runtime's, not an approximation of them.
     for (const o of norm) {
-        if (o.parent != null || o.start == null) continue;
-        let best = null;
-        for (const p of norm) {
-            if (p === o || String(p.userId) !== String(o.userId) || p.slot !== o.slot) continue;
-            if (!(Number(p.id) < Number(o.id)) || p.end == null) continue;
-            if (p.end > o.start || p.end <= o.start - CANDIDATE_GRACE_MS) continue;
-            if (p.endReason === 'streamer' || p.endReason === 'staff' || p.deliberateEnd === 1) continue;
-            if (!best || p.end > best.end || (p.end === best.end && Number(p.id) > Number(best.id))) best = p;
-        }
-        if (best) {
-            anomalies.push({ type: 'unlinked-restart', streamId: o.id, detail: `unlinked part ${o.id} follows ${best.id} (ended ${new Date(best.end).toISOString()}) within the join grace — automatic joins would merge them` });
+        const proof = proofOf(o.id);
+        if (!proof) continue;
+        const root = proof.rootId != null ? String(proof.rootId) : null;
+        const via = proof.predecessorId != null ? ` (proved predecessor ${proof.predecessorId})` : '';
+        if (proof.awaiting) {
+            anomalies.push({ type: 'awaiting-proof', streamId: o.id, detail: `part ${o.id} waits on part ${proof.path[proof.path.length - 1]}, whose OpenRestream session is unresolved: the proof cannot settle its broadcast yet` });
+        } else if (proof.capped) {
+            if (!anomalies.some((a) => a.type === 'depth-capped' && String(a.streamId) === String(o.id))) {
+                anomalies.push({ type: 'depth-capped', streamId: o.id, detail: `the proof walk from part ${o.id} reaches the ${MAX_HOPS}-hop cap without a root` });
+            }
+        } else if (o.stored == null) {
+            if (root !== String(o.id)) anomalies.push({ type: 'unlinked-restart', streamId: o.id, detail: `unlinked part ${o.id} is proved to continue broadcast ${root}${via}: automatic joins would merge it` });
+        } else if (String(o.stored) !== root) {
+            if (root === String(o.id)) anomalies.push({ type: 'unproved-join', streamId: o.id, detail: `part ${o.id} stores broadcast ${o.stored}, but Live's proof finds no predecessor for it` });
+            else if (String(o.stored) === String(o.id)) anomalies.push({ type: 'missed-join', streamId: o.id, detail: `part ${o.id} stores itself as a new broadcast, but Live's proof continues broadcast ${root}${via}` });
+            else anomalies.push({ type: 'proof-mismatch', streamId: o.id, detail: `part ${o.id} stores broadcast ${o.stored}, Live's proof derives ${root}${via}` });
         }
     }
-    // Anything still unvisited sits on a cycle with no root in the set.
-    for (const o of norm) {
-        if (state.get(String(o.id)) !== 'done') {
-            anomalies.push({ type: 'cycle', streamId: o.id, detail: `stream ${o.id} is in a closed loop with no root` });
-            state.set(String(o.id), 'done');
+    // Anything still unvisited hangs off a closed loop (no root in the set). Only the loop's own
+    // members are the cycle; a part that merely links into it is acyclic and is noted, not marked.
+    const onCycle = new Set();
+    const settled = new Set();
+    const leftovers = norm.filter((o) => state.get(String(o.id)) !== 'done');
+    for (const start of leftovers) {
+        const trail = [];
+        const at = new Map();
+        let cur = start;
+        while (cur && !settled.has(String(cur.id)) && !at.has(String(cur.id)) && state.get(String(cur.id)) !== 'done') {
+            at.set(String(cur.id), trail.length);
+            trail.push(cur);
+            cur = cur.parent == null ? null : byId.get(String(cur.parent));
         }
+        if (cur && at.has(String(cur.id))) {
+            const loop = trail.slice(at.get(String(cur.id)));
+            const members = loop.map((m) => m.id).join(' -> ');
+            for (const m of loop) {
+                onCycle.add(String(m.id));
+                anomalies.push({ type: 'cycle', streamId: m.id, detail: `stream ${m.id} is in a closed loop with no root (${members})` });
+            }
+        }
+        for (const t of trail) settled.add(String(t.id));
+    }
+    for (const o of leftovers) {
+        if (!onCycle.has(String(o.id))) notes.push({ type: 'cycle-descendant', streamId: o.id, detail: `part ${o.id} links into a closed loop; it is not in the loop itself` });
+        state.set(String(o.id), 'done');
     }
     anomalies.sort((a, b) => String(a.type).localeCompare(String(b.type)) || String(a.streamId).localeCompare(String(b.streamId)));
     return { chains, anomalies, notes, ok: anomalies.length === 0 };
+}
+
+const CLOSE_ROUNDS = MAX_HOPS * 2;
+/**
+ * Every part that bears on the window, read-only, with Live's proof for each: the window itself
+ * (UTC cutoff, still-open parts and unresolved sessions included), closed under stored parents,
+ * the proof's inferred predecessors and roots, and the parts between two linked or proved parts of
+ * one person and slot. `db` is server/db/database.js (opened). since: ISO instant.
+ */
+async function collectRows(db, since) {
+    const byId = new Map();
+    const proofs = new Map();
+    const add = (list) => {
+        let added = 0;
+        for (const r of list || []) if (!byId.has(String(r.id))) { byId.set(String(r.id), r); added++; }
+        return added;
+    };
+    add(await db.broadcastMergeWindowRows(since));
+    const spans = new Map(); // "user|slot" -> [lo, hi] already read between
+    let closed = false;
+    for (let round = 0; round < CLOSE_ROUNDS; round++) {
+        for (const r of byId.values()) {
+            if (!proofs.has(String(r.id))) proofs.set(String(r.id), await db.previewBroadcastProof(r.id));
+        }
+        const want = new Set();
+        const edges = [];
+        for (const r of byId.values()) {
+            if (r.broadcast_id != null && String(r.broadcast_id) !== String(r.id)) {
+                want.add(String(r.broadcast_id));
+                edges.push([r.broadcast_id, r]);
+            }
+            const proof = proofs.get(String(r.id));
+            if (!proof) continue;
+            for (const id of proof.path) want.add(String(id));
+            if (proof.rootId != null) want.add(String(proof.rootId));
+            if (proof.predecessorId != null) edges.push([proof.predecessorId, r]);
+        }
+        let added = add(await db.broadcastMergeRowsByIds([...want].filter((id) => !byId.has(id))));
+        for (const [fromId, to] of edges) {
+            const from = byId.get(String(fromId));
+            if (!from || String(from.user_id) !== String(to.user_id) || String(from.managed_stream_id) !== String(to.managed_stream_id)) continue;
+            const key = `${to.user_id}|${to.managed_stream_id}`;
+            const lo = Math.min(Number(from.id), Number(to.id)), hi = Math.max(Number(from.id), Number(to.id));
+            const span = spans.get(key);
+            if (span && span[0] <= lo && span[1] >= hi) continue;
+            const next = span ? [Math.min(span[0], lo), Math.max(span[1], hi)] : [lo, hi];
+            spans.set(key, next);
+            added += add(await db.broadcastMergeRowsBetween(to.user_id, to.managed_stream_id, next[0], next[1]));
+        }
+        if (!added && [...byId.keys()].every((id) => proofs.has(id))) { closed = true; break; }
+    }
+    const rows = [...byId.values()].sort((x, y) => Number(x.id) - Number(y.id));
+    return { rows, proofs, closed };
 }
 
 async function main() {
@@ -189,23 +277,13 @@ async function main() {
     }
     const silent = { log() {}, warn() {}, error() {}, info() {}, debug() {} };
     await db.initDb({ script: true, log: silent });
-    const conn = db.getDb();
     const since = new Date(Date.now() - days * 86400000).toISOString();
-    const cols = 'id, user_id, managed_stream_id, broadcast_id, started_at, ended_at, created_at, end_reason, deliberate_end';
-    // Parts overlapping the cutoff are in scope even when created before it.
-    let rows = await conn.prepare(`SELECT ${cols} FROM streams WHERE created_at >= ? OR started_at >= ? OR ended_at >= ? ORDER BY id`).all(since, since, since);
-    // Close the set under parents (bounded by the walker cap), so a chain root just
-    // before the window still reads whole instead of orphaning its in-window parts.
-    const seen = new Set(rows.map((r) => String(r.id)));
-    for (let hop = 0; hop < MAX_HOPS; hop++) {
-        const want = [...new Set(rows.map((r) => r.broadcast_id).filter((id) => id != null && !seen.has(String(id))))];
-        if (!want.length) break;
-        const parents = await conn.prepare(`SELECT ${cols} FROM streams WHERE id IN (${want.map(() => '?').join(',')})`).all(...want);
-        if (!parents.length) break;
-        for (const p of parents) seen.add(String(p.id));
-        rows = rows.concat(parents);
+    const { rows, proofs, closed } = await collectRows(db, since);
+    const report = analyzeRows(rows, proofs);
+    if (!closed) {
+        report.anomalies.push({ type: 'window-unclosed', streamId: null, detail: `the window's ancestry did not close within ${CLOSE_ROUNDS} rounds: parts are missing from this report` });
+        report.ok = false;
     }
-    const report = analyzeRows(rows);
     report.window = { days, since, rows: rows.length };
     if (asJson) console.log(JSON.stringify(report, null, 1));
     else {
@@ -222,5 +300,5 @@ async function main() {
 if (require.main === module) {
     main().catch((e) => { console.error(e); process.exit(2); });
 } else {
-    module.exports = { analyzeRows, MAX_HOPS };
+    module.exports = { analyzeRows, collectRows, MAX_HOPS };
 }
