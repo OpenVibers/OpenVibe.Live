@@ -5,6 +5,9 @@
 //     "Save style" and says Auto title is still off when it is; history rows from old data never show "null",
 //     "Invalid Date" or a 1970 date; the select and Save are 44 px targets; no sideways scroll;
 //   - v2: the live card in Lock mode does not claim it updates, and saving "Your style" while off keeps it off;
+//   - toggle-save-refusal: with "Your style" open, turning Auto title on or off, a refused save, and a save the server
+//     answers with the old state all leave the words saying the state the server confirmed;
+//   - focus-repaint: a focused Undo keeps its focus through an unchanged repaint (the poll) and a changed one;
 //   - server: the legacy start prompt says past titles are examples, not titles to reuse.
 // The API is stubbed in the page: nothing here touches real settings.
 const assert = require('assert');
@@ -62,7 +65,8 @@ const data = async (p, opts = {}) => {
   if (p === '/streams/managed/7/profile') return { managed_stream: MS, broadcast_settings: {}, stream_key: MS.stream_key };
   if (p === '/streams/managed/7/auto-title' && method === 'GET') return JSON.parse(JSON.stringify(window.__auto));
   if (p === '/streams/managed/7/auto-title' && method === 'PUT') {
-    for (const k of Object.keys(body || {})) window.__auto[k] = body[k];
+    if (window.__refuse) { const e = new Error('Could not save auto title'); e.status = 500; throw e; }
+    for (const k of Object.keys(body || {})) { if (k === 'enabled' && window.__keepEnabled) continue; window.__auto[k] = body[k]; }
     const a = window.__auto;
     return window.__v2 ? JSON.parse(JSON.stringify(a)) : { enabled: a.enabled, instructions: a.instructions, every_minutes: a.every_minutes };
   }
@@ -177,6 +181,74 @@ async function open(browser, base, query, width) {
             assert.ok(await p.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1'), `${width}: no sideways scroll`);
             await p.close(); await context.dispose();
         }
+        // toggle-save-refusal: the words follow the confirmed state, not the one asked for or shown when the panel opened.
+        for (const width of [1280, 390]) {
+            const tag = `toggle-save-refusal ${width}`;
+            const { p, context } = await open(browser, base, 'theme=dark', width);
+            const last = () => p.evaluate('window.__toasts[window.__toasts.length - 1] || null');
+            const offNote = () => p.evaluate('!document.querySelector("#gl-ideas .gl-auto-off-note").hidden');
+            const chip = () => p.evaluate('document.getElementById("gl-auto-state").textContent');
+            const idle = () => h.eventually(async () => assert.strictEqual(await p.evaluate('document.getElementById("gl-auto-title").getAttribute("aria-busy")'), null), { timeout: 3000 });
+            await p.evaluate('document.getElementById("gl-auto-how").click()');
+            assert.ok(await offNote(), `${tag}: off, the panel says so`);
+            await p.evaluate('document.getElementById("gl-auto-title").click()');
+            await h.eventually(async () => {
+                assert.strictEqual(await chip(), 'on');
+                assert.strictEqual(await offNote(), false, `${tag}: turned on with the panel open, it no longer says off`);
+                assert.ok(/^Auto title is on/.test((await last())[1]), `${tag}: the toast says on`);
+            }, { timeout: 3000 });
+            await idle();
+            // A refused save: an error, and the panel still says what is true (on).
+            await p.evaluate('window.__refuse = true; document.querySelector(".gl-auto-legacy-save").click()');
+            await h.eventually(async () => assert.deepStrictEqual(await last(), ['error', 'Could not save auto title']), { timeout: 3000 });
+            assert.strictEqual(await offNote(), false, `${tag}: a refused save changes nothing on screen`);
+            assert.strictEqual(await chip(), 'on');
+            // The server keeps it on when asked to turn it off: the chip and the toast say it is still on.
+            await p.evaluate('window.__refuse = false; window.__keepEnabled = true; document.getElementById("gl-auto-title").click()');
+            await h.eventually(async () => assert.deepStrictEqual(await last(), ['error', 'Auto title is still on: it did not change.'], `${tag}: never "off" when it stayed on`), { timeout: 3000 });
+            assert.strictEqual(await chip(), 'on');
+            assert.strictEqual(await offNote(), false);
+            await idle();
+            await p.evaluate('window.__keepEnabled = false; document.getElementById("gl-auto-title").click()');
+            await h.eventually(async () => {
+                assert.strictEqual(await chip(), 'off');
+                assert.strictEqual(await offNote(), true, `${tag}: turned off with the panel open, it says off again`);
+            }, { timeout: 3000 });
+            await p.close(); await context.dispose();
+
+            // v2: the start sheet asks for on; the server answers off: the toast says it is still off.
+            const v = await open(browser, base, 'v2=1', width);
+            await v.p.evaluate('window.__keepEnabled = true; document.getElementById("gl-auto-title").click()');
+            await h.eventually(async () => assert.ok(await v.p.evaluate('!!document.querySelector("dialog#gl-auto-sheet[open]")')), { timeout: 3000 });
+            await v.p.evaluate('document.querySelector(".gl-auto-save").click()');
+            await h.eventually(async () => {
+                const puts = await v.p.evaluate('window.__calls.filter((c) => c.method === "PUT")');
+                assert.strictEqual(puts.length, 1);
+                assert.strictEqual(puts[0].body.enabled, true);
+                assert.deepStrictEqual(await v.p.evaluate('window.__toasts[window.__toasts.length - 1]'), ['success', 'Saved. Auto title is still off.'], `${tag} v2: the confirmed state, not the asked one`);
+            }, { timeout: 3000 });
+            assert.strictEqual(await v.p.evaluate('document.getElementById("gl-auto-state").textContent'), 'off');
+            await v.p.close(); await v.context.dispose();
+        }
+
+        // focus-repaint: the live card's Undo keeps the keyboard focus through the poll's repaints.
+        for (const width of [1280, 390]) {
+            const tag = `focus-repaint ${width}`;
+            const { p, context } = await open(browser, base, 'v2=1', width);
+            await p.evaluate(`(() => { _glAuto.enabled = true; _glAuto.mode = 'auto'; _glAuto.history = [
+                { title: 'Ferris wheel at dusk', source: 'auto', at: '2026-12-17T05:00:00Z', reason: 'new scene: ferris wheel' },
+                { title: 'Sunday robot repair', source: 'streamer', at: '2026-12-17T04:00:00Z' }];
+                window._bcMyLive.push({ managed_stream_id: 7 }); _glAutoTitlePaint(); })()`);
+            await p.evaluate('window.__undo = document.querySelectorAll("#gl-auto-live .gl-auto-undo")[1]; window.__undo.focus()');
+            assert.ok(await p.evaluate('document.activeElement === window.__undo'), `${tag}: Undo is focused`);
+            await p.evaluate('_glAuto.history = JSON.parse(JSON.stringify(_glAuto.history)); _glAutoTitlePaint(); _glAutoTitlePaint()');
+            assert.ok(await p.evaluate('document.activeElement === window.__undo && window.__undo.isConnected'), `${tag}: an unchanged repaint keeps the same focused Undo`);
+            await p.evaluate(`(() => { _glAuto.history = [{ title: 'Night market walk', source: 'auto', at: '2026-12-17T06:00:00Z', reason: 'new scene: market' }, ..._glAuto.history]; _glAutoTitlePaint(); })()`);
+            assert.strictEqual(await p.evaluate('document.activeElement && document.activeElement.classList.contains("gl-auto-undo") ? document.activeElement.dataset.title : null'), 'Sunday robot repair', `${tag}: a changed repaint puts the focus back on the same title's Undo`);
+            assert.strictEqual(await p.evaluate('document.querySelectorAll("#gl-auto-live .gl-auto-live-hint").length'), 1, `${tag}: one card`);
+            await p.close(); await context.dispose();
+        }
+        console.log('auto-title-truth-chrome: toggle-save-refusal and focus-repaint hold;');
         console.log('auto-title-truth-chrome: legacy cadence is a check, style is examples, Save keeps off, no null history, Lock hint honest, 390/1280 dark/light');
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });

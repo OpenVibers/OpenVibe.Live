@@ -1204,6 +1204,9 @@ function _glAutoTitlePaint() {
     if (row) row.classList.toggle('is-auto', !!_glAuto.enabled);
     const field = document.getElementById('bc-title');
     if (field) field.disabled = !!_glAuto.enabled;
+    // An open "Your style" panel follows the state too (turned on or off while it is open, or a save the server refused).
+    const offNote = document.querySelector('#gl-ideas .gl-auto-off-note');
+    if (offNote) offNote.hidden = !!_glAuto.enabled;
     _glAutoLivePaint();
 }
 
@@ -1284,16 +1287,23 @@ function _glAutoLivePaint() {
     const box = document.getElementById('gl-auto-live');
     if (!box) return;
     const live = !!(_glAuto && _glAuto.v2 === true && _glAuto.msId && _wsState.selectedMs && _wsState.selectedMs.id === _glAuto.msId && _wsIsManagedStreamLive(_glAuto.msId));
-    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); return; }
+    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); delete box.dataset.paintKey; return; }
+    const hist0 = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    // A repaint with nothing new (the 15 s poll) leaves the card as it is, so a focused Undo keeps its focus.
+    const key = JSON.stringify([_glAutoCurrentTitle(), _glAuto.mode, hist0.slice(0, 8).map((h) => (h ? [h.title, h.source, h.at, h.reason] : null))]);
+    if (!box.hidden && box.dataset.paintKey === key && box.childNodes.length) return;
+    const had = document.activeElement && box.contains(document.activeElement) && document.activeElement.classList.contains('gl-auto-undo')
+        ? document.activeElement.dataset.title : null;
     box.hidden = false;
     box.replaceChildren();   // a repaint (the 15 s poll, a mode change) replaces the card, never stacks a second copy
+    box.dataset.paintKey = key;
     const make = (tag, cls, text) => {
         const n = document.createElement(tag);
         if (cls) n.className = cls;
         if (text != null) n.textContent = text;
         return n;
     };
-    const hist = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    const hist = hist0;
     const title = _glAutoCurrentTitle() || 'Untitled stream';
     const latest = hist[0] || null;
     const aiSet = !!(latest && latest.title === title && (latest.source === 'auto' || latest.source === 'start'));
@@ -1338,11 +1348,17 @@ function _glAutoLivePaint() {
             const ic = document.createElement('i');
             ic.className = 'ovk-i'; ic.setAttribute('data-ov-icon', 'undo'); ic.setAttribute('aria-hidden', 'true');
             undo.append(ic, document.createTextNode('Undo'));
+            undo.dataset.title = String(h.title);
             undo.addEventListener('click', () => _glAutoTitleUndo(h.title));
             li.appendChild(undo);
             list.appendChild(li);
         });
         if (list.childNodes.length) box.appendChild(list);
+    }
+    // A changed card: the focus goes back to the same title's Undo when it is still listed.
+    if (had != null) {
+        const again = [...box.querySelectorAll('.gl-auto-undo')].find((b) => b.dataset.title === had);
+        if (again) again.focus({ preventScroll: true });
     }
 }
 
@@ -1427,11 +1443,14 @@ function _glAutoTitleLegacyHow() {
     every.addEventListener('change', () => { checkLine.textContent = _glAutoLegacyCheckLine(Number(every.value) || cur); });
     const offLine = el('p', { className: 'gl-ideas-note gl-auto-off-note', textContent: 'Auto title is off. Save keeps these for when you turn it on.', hidden: !!_glAuto.enabled });
     const save = el('button', { type: 'button', className: 'ovk-btn gl-auto-legacy-save', textContent: 'Save style' });
+    const slotId = _glAuto.msId;
     save.onclick = async () => {
         try {
-            await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) });
-            offLine.hidden = !!(_glAuto && _glAuto.enabled);
-            toast(_glAuto && _glAuto.enabled ? 'Saved: the next check uses this style.' : 'Saved. Auto title is still off.', 'success');
+            const r = await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            // The words follow what the server confirmed, not what this panel last showed.
+            offLine.hidden = !!r.enabled;
+            toast(r.enabled ? 'Saved: the next check uses this style.' : 'Saved. Auto title is still off.', 'success');
         } catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
     };
     const words = { streamer: 'you', start: 'Auto title, at the start', auto: 'Auto title' };
@@ -1456,10 +1475,14 @@ async function _glAutoTitleToggle(btn) {
     if (!_glAuto || !_glAuto.msId || (btn && btn.getAttribute('aria-busy') === 'true')) return;
     if (_glAuto.v2 !== true) {
         if (btn) btn.setAttribute('aria-busy', 'true');
+        const slotId = _glAuto.msId;
+        const want = !_glAuto.enabled;
         try {
-            await _glAutoTitleSave({ enabled: !_glAuto.enabled });
-            toast(_glAuto.enabled
-                ? `Auto title is on: it names your stream when you go live, then checks every ${_glAuto.every_minutes || 10} min and changes the title only when the stream moved on.`
+            const r = await _glAutoTitleSave({ enabled: want });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            if (!!r.enabled !== want) toast(`Auto title is still ${r.enabled ? 'on' : 'off'}: it did not change.`, 'error');
+            else toast(r.enabled
+                ? `Auto title is on: it names your stream when you go live, then checks every ${r.every_minutes || 10} min and changes the title only when the stream moved on.`
                 : 'Auto title is off: write your own title.', 'info');
         } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
         finally { if (btn) btn.removeAttribute('aria-busy'); }
@@ -1481,7 +1504,7 @@ async function _glAutoTitleToggle(btn) {
             || !_wsState.selectedMs || _wsState.selectedMs.id !== slotId) return;
         _glAutoMerge(r);
         _glAutoTitlePaint();
-        toast('Auto title is off: write your own title.', 'info');
+        toast(_glAuto.enabled ? 'Auto title is still on: it did not change.' : 'Auto title is off: write your own title.', _glAuto.enabled ? 'error' : 'info');
     } catch (err) {
         if (seq === _glAutoLoadSeq && _glAuto === owner && _wsState.selectedMs && _wsState.selectedMs.id === slotId) {
             toast((err && err.message) || 'Could not change Auto title', 'error');
@@ -1720,8 +1743,9 @@ async function _glAutoSaveSheet(state) {
         _glAutoMerge(r);
         _glAutoTitlePaint();
         state.close();
-        toast(!state.enabledOnSave ? 'Saved. Auto title is still off.'
-            : (mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.'), 'success');
+        // The words follow the state the server confirmed (merged above), not the one this sheet asked for.
+        toast(!_glAuto.enabled ? 'Saved. Auto title is still off.'
+            : (_glAuto.mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.'), 'success');
     } catch (err) {
         state.errBox.hidden = false;
         state.errBox.textContent = err && err.status === 409
