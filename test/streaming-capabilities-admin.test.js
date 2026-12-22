@@ -118,4 +118,11 @@ const banAt = index.indexOf('const ipBan = await db.getIpBan');
 assert.ok(limiterAt > 0 && banAt > 0, 'rate limiter and network ban found in index.js');
 assert.ok(adm > limiterAt && adm > banAt, 'admin mount sits with the other admin routes, behind the CORS allowlist, rate limits and the network ban');
 
+// The docs say the operator view answers during a drill on purpose (and that the public route does not).
+const streamsApi = fs.readFileSync(path.join(__dirname, '..', 'docs', 'streams-api.md'), 'utf8');
+const adminDoc = streamsApi.slice(streamsApi.indexOf('**Admin diagnostic:**'));
+assert.ok(streamsApi.includes('**Admin diagnostic:** `GET /api/admin/streaming-capabilities`'), 'streams-api.md documents the admin view');
+assert.match(adminDoc.slice(0, 900), /still answers during a restore drill, on purpose/, 'the doc says a drill still answers the admin view');
+assert.match(adminDoc.slice(0, 900), /"drill": true/, 'the doc names the drill flag in the answer');
+
 console.log('streaming-capabilities-admin: all checks passed');

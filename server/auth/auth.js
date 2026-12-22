@@ -214,28 +214,36 @@ const TOKEN_WRITE_SCOPES = [
     ['/api/streams', ['stream']], ['/api/restream', ['stream']], ['/api/robotstreamer', ['stream']], ['/api/thumbnails', ['stream']],
     ['/api/vods', ['stream']], ['/api/clips', ['stream']], ['/api/media', ['stream', 'chat']],
 ];
-/** Every path spelling the router accepts gates alike: case folds (Express routes are case-insensitive by default),
- * percent-encoding decodes once, doubled slashes collapse and dot segments resolve, so an API token cannot spell
- * its way past the staff/credential prefixes below. */
-function tokenGatePath(raw) {
-    let p = String(raw || '').split('?')[0].replace(/\\/g, '/');
-    try { p = decodeURIComponent(p); } catch { /* undecodable spelling: the raw path still faces the same checks */ }
+/** The spellings of one request path the token gate weighs, all lowercased (Express routes are case-insensitive):
+ *  - raw: the path as sent, which is what nginx passes on and what Express routes by;
+ *  - segments: split on literal `/` first, then each segment decoded on its own, so an encoded `%2F` stays inside its
+ *    segment (a route parameter) and `..` is kept as it is, because Express does not resolve it;
+ *  - resolved: decoded, doubled slashes collapsed and dot segments resolved, the way a client or proxy might.
+ * A refused prefix in ANY spelling refuses the token, and a write needs its scope in every decoded spelling, so an
+ * encoded `..` cannot carry a staff route (e.g. /api/admin/ai/explorer/42%2F..%2F..%2F..%2F..%2Fx) out of its prefix. */
+function tokenGatePaths(raw) {
+    const path = String(raw || '').split('?')[0].toLowerCase();
+    const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+    const segments = '/' + path.split('/').filter(Boolean).map(decode).join('/');
     const parts = [];
-    for (const seg of p.toLowerCase().split('/')) {
+    for (const seg of decode(path).replace(/\\/g, '/').split('/')) {
         if (!seg || seg === '.') continue;
         if (seg === '..') { parts.pop(); continue; }
         parts.push(seg);
     }
-    return '/' + parts.join('/');
+    return { raw: path, segments, resolved: '/' + parts.join('/') };
 }
 function apiTokenAllows(req, scopes) {
-    const path = tokenGatePath(req.originalUrl || req.url || '');
-    const under = (prefix) => path === prefix || path.startsWith(prefix + '/');
-    if (TOKEN_DENIED_PREFIXES.some(under)) return false;
+    const { raw, segments, resolved } = tokenGatePaths(req.originalUrl || req.url || '');
+    const under = (path, prefix) => path === prefix || path.startsWith(prefix + '/');
+    if ([raw, segments, resolved].some((path) => TOKEN_DENIED_PREFIXES.some((prefix) => under(path, prefix)))) return false;
     const list = Array.isArray(scopes) ? scopes : [];
     if (req.method === 'GET' || req.method === 'HEAD') return list.length > 0;
-    const rule = TOKEN_WRITE_SCOPES.find(([prefix]) => under(prefix));
-    return !!rule && rule[1].some((sc) => list.includes(sc));
+    const granted = (path) => {
+        const rule = TOKEN_WRITE_SCOPES.find(([prefix]) => under(path, prefix));
+        return !!rule && rule[1].some((sc) => list.includes(sc));
+    };
+    return granted(segments) && granted(resolved);
 }
 
 /**
