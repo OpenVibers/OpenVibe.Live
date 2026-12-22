@@ -51,6 +51,17 @@ process.env.NODE_ENV = 'test';
         assert.strictEqual(user.avatar_url, '/old.png', 'read-only lookup does not sync profile fields');
         assert.strictEqual(writes, 0, 'no user/linked_account write happens for a direct person read');
         assert.ok(statements.every((sql) => !/^\s*(?:INSERT|UPDATE|DELETE)\b/i.test(sql)));
+        // The incoming token subject is checked for a conflict even when the stored link has a null subject.
+        let seen = null;
+        db.get = async (sql, args) => { statements.push(sql); seen = args; return /linked_accounts/.test(sql) ? { user_id: 7, subject_id: null, ambiguous: true } : null; };
+        assert.strictEqual(await auth.resolveNetworkUserReadOnly({ sub: '100', subject_id: subject }), null,
+            'a subject held by another linked account is refused even for a legacy null-subject link');
+        assert.deepStrictEqual(seen, [subject, '100'], 'the conflict lookup checks the incoming subject as well as the stored one');
+        // A banned row is preserved for callers to enforce (/banned sets its cookie from it; optionalAuthReadOnly drops it).
+        db.get = async (sql) => { statements.push(sql); return /linked_accounts/.test(sql) ? { user_id: 7, subject_id: null, ambiguous: false } : null; };
+        db.getUserById = async (id) => ({ id, username: 'alice', is_banned: 1, ban_reason: 'test' });
+        const banned = await auth.resolveNetworkUserReadOnly({ sub: '100', subject_id: subject });
+        assert.ok(banned && banned.id === 7 && banned.is_banned === 1, 'the read-only lookup preserves a banned local row');
         db.get = async (sql) => { statements.push(sql); return null; };
         assert.strictEqual(await auth.resolveNetworkUserReadOnly({ sub: '999', subject_id: subject }), null,
             'an unlinked person is not created by a read');
@@ -121,6 +132,17 @@ process.env.NODE_ENV = 'test';
             db.getVodAiState = async () => ({ ai_transcript_json: '[{"start":0,"end":1,"text":5}]' });
             rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
             assert.strictEqual(rr.status, 503, 'a non-text stored segment is 503');
+
+            db.getVodAiState = async () => ({ ai_transcript_json: '[{"start":0,"end":1}]' });
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 503, 'a stored speech segment without string text is 503');
+
+            db.getVodAiState = async () => ({ ai_transcript_json: '[]', ai_overview_short: null });
+            db.getTimelineByVod = async () => [];
+            rr = await fetch(`${base}/api/chat-ai/vod-transcripts?ids=5`);
+            assert.strictEqual(rr.status, 200, 'an explicit empty stored transcript is valid silence');
+            const emptyBody = await rr.json();
+            assert.deepStrictEqual(emptyBody.transcripts['5'].segments, []);
 
             db.getVodAiState = async () => ({ ai_transcript_json: null, ai_overview_short: null });
             db.getTimelineByVod = async () => [];

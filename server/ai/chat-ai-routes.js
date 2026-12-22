@@ -303,10 +303,11 @@ router.get('/vod-transcripts', optionalAuthReadOnly, async (req, res) => {
                 try {
                     const parsed = JSON.parse(state.ai_transcript_json);
                     if (!Array.isArray(parsed)) throw new Error('malformed stored transcript');
-                    // Validate every stored segment before touching its fields: a null/primitive or non-text
-                    // entry is corrupt stored state, answered as retryable 503 (never a 500 mid-render).
+                    // Validate every stored speech segment before touching its fields: a null/primitive or
+                    // segment without string text is corrupt stored state, answered as retryable 503 (never a
+                    // 500 mid-render). An empty array is the valid stored answer for silence.
                     if (!parsed.every((s) => s && typeof s === 'object' && !Array.isArray(s)
-                        && (s.text == null || typeof s.text === 'string')
+                        && typeof s.text === 'string'
                         && (s.start == null || Number.isFinite(Number(s.start)))
                         && (s.end == null || Number.isFinite(Number(s.end))))) {
                         throw new Error('malformed stored transcript segment');

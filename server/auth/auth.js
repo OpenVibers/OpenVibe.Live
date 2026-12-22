@@ -129,14 +129,19 @@ async function resolveNetworkUserReadOnly(decoded) {
     if (!id || (decoded.id != null && String(decoded.id) !== id) || (sid != null && !SUBJECT_RE.test(String(sid)))) return null;
     let row;
     try {
+        // Check conflicts against both the stored subject and the incoming token subject: a legacy link with a
+        // null subject must not let a token claim a subject another linked account already holds.
         row = await db.get(`SELECT l.user_id, l.subject_id,
             EXISTS(SELECT 1 FROM linked_accounts other WHERE other.service = 'network'
-            AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id)) AS ambiguous
-            FROM linked_accounts l WHERE l.service = 'network' AND l.service_user_id = ?`, [id]);
+            AND other.id != l.id AND (other.user_id = l.user_id OR other.subject_id = l.subject_id
+            OR other.subject_id = ?)) AS ambiguous
+            FROM linked_accounts l WHERE l.service = 'network' AND l.service_user_id = ?`, [sid || null, id]);
     } catch { return null; }
     if (!row || row.ambiguous || (row.subject_id && sid && row.subject_id !== sid)) return null;
     const user = await db.getUserById(row.user_id);
-    if (!user || user.is_banned) return null;
+    // Preserve the banned row: each caller enforces its own rule (/banned needs the row to set the cookie;
+    // optionalAuthReadOnly refuses to attach it; ban-request keeps it for /banned and /banned/continue).
+    if (!user) return null;
     if (sid || row.subject_id) user.subject_id = sid || row.subject_id;
     return user;
 }
