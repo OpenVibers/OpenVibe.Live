@@ -52,7 +52,7 @@ function makeWorld(prefsState, embedForce = false) {
         window: { OVPlayerPrefs: P, OVChannelEmbedForceMuted: embedForce || undefined },
     };
     vm.createContext(ctx);
-    vm.runInContext(['setVolume', 'getSavedVolume', 'getSavedMuted', '_prefsAudioApply'].map(extract).join('\n'), ctx);
+    vm.runInContext(['setVolume', 'getSavedVolume', 'getSavedMuted', 'getSavedPlayerAudioState', '_prefsAudioApply'].map(extract).join('\n'), ctx);
     return { ctx, ls, sets, video, slider, volBtn, run: (c) => vm.runInContext(c, ctx) };
 }
 
@@ -97,6 +97,27 @@ function makeWorld(prefsState, embedForce = false) {
     w.run('_prefsAudioApply()');
     assert.strictEqual(w.video.muted, true, 'an embed stays muted even when the synced choice is unmuted');
     assert.strictEqual(w.run('getSavedMuted()'), true, 'getSavedMuted agrees in an embed');
+}
+
+// Direct fallback popup Listen survives both versions of a saved mute and prefs arriving mid-session.
+// A user or autoplay fallback mute only changes this small player, never the browser/account setting.
+for (const prefs of [null, { mute: true, volume: 0 }]) {
+    const w = makeWorld(prefs);
+    w.ls.set('openvibe_player_muted', '1');
+    w.ls.set('openvibe_player_volume', '0');
+    w.ctx.window.OVChannelEmbedMuted = false;
+    assert.strictEqual(w.run('getSavedMuted()'), false, 'popup Listen wins over saved mute at startup');
+    assert.strictEqual(w.run('getSavedPlayerAudioState().volume'), 0.75, 'active Listen is not silent at an old zero volume');
+    if (prefs) {
+        w.run('_prefsAudioApply()');
+        assert.strictEqual(w.video.muted, false, 'the loaded prefs cannot mute explicit popup sound');
+        assert.strictEqual(w.video.volume, 0.75);
+    }
+    w.ctx.window.OVChannelEmbedMuted = true;
+    w.run('setVolume(0.35, { muted: true })');
+    assert.strictEqual(w.video.muted, true);
+    assert.deepStrictEqual([...w.ls], [['openvibe_player_volume', '0'], ['openvibe_player_muted', '1']]);
+    assert.deepStrictEqual(w.sets, [], 'embed actions do not save preferences elsewhere');
 }
 
 console.log('player-prefs-live: synced volume/mute win, user changes mirror, programmatic applies don\u2019t, partial prefs are partial');
