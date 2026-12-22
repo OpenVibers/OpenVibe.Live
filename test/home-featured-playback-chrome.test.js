@@ -196,6 +196,13 @@ async function exercise() {
             await settle();
             fire(10000);
             await settle();
+            if (!native) {
+                // hls.js stalled: the browser's own HLS gets its turn with a deadline of its own.
+                const fallback = video();
+                check(fallback && fallback !== pending && !fallback.engine, 'a stalled hls.js start falls back to native HLS');
+                fire(10000);
+                await settle();
+            }
             still();
             await frame(pending);
             still();
@@ -210,6 +217,88 @@ async function exercise() {
             still();
         });
     }
+    // 12-21 review (1): a device with both engines tries native HLS when hls.js stalls or fails before a frame.
+    await run('hls.js stall falls back to native HLS', async () => {
+        await mount(playlist);
+        const first = video();
+        check(first?.engine, 'hls.js goes first');
+        fire(10000);
+        await settle();
+        check(!first.isConnected && first.engine.destroyed, 'the stalled hls.js player is released');
+        const fallback = video();
+        check(fallback && !fallback.engine && fallback.src === playlist, 'native HLS plays the same playlist');
+        await playable();
+    });
+    await run('hls.js fatal error before a frame falls back to native HLS', async () => {
+        await mount(playlist);
+        video().engine.dispatchEvent(new CustomEvent('error', { detail: { fatal: true } }));
+        await settle();
+        const fallback = video();
+        check(fallback && !fallback.engine && fallback.src === playlist, 'native HLS after a fatal hls.js error');
+        await playable();
+    });
+    // 12-21 review (2): a transient failure before the first frame is retried; a cancelled card is not revived.
+    for (const native of [false, true]) {
+        await run((native ? 'native HLS' : 'hls.js') + ' pre-frame failure retries', async () => {
+            await mount(playlist, '', native);
+            if (!native) {
+                video().engine.dispatchEvent(new CustomEvent('error', { detail: { fatal: true } }));
+                await settle();
+            }
+            video().dispatchEvent(new Event('error'));
+            await settle();
+            still();
+            fire(4000);
+            await settle();
+            check(video() && one('.hf-frame'), 'the playlist is tried again over the still');
+            await playable();
+        });
+    }
+    for (const cause of ['withdrawal', 'Next', 'Hide', 'page exit', 'hidden tab', 'offscreen']) {
+        await run('failed start then ' + cause, async () => {
+            await mount(playlist, '', true);
+            video().dispatchEvent(new Event('error'));
+            await settle();
+            still();
+            if (cause === 'withdrawal') await refresh(null);
+            if (cause === 'Next') {
+                window.nextRequest = new Promise(() => {});
+                one('.hf-next').click();
+            }
+            if (cause === 'Hide') one('.hf-hide').click();
+            if (cause === 'page exit') document.dispatchEvent(new CustomEvent('ov:page', { detail: { page: 'watch' } }));
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(false);
+            await settle();
+            fire(4000);
+            await settle();
+            check(!video(), 'a cancelled card started a player again');
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(true);
+            if (['hidden tab', 'offscreen'].includes(cause)) {
+                await settle();
+                check(video(), 'back in view, the broken preview is tried again');
+                await playable();
+            }
+        });
+    }
+    // 12-21 review (3): a late playlist leaves the still as the picture until the video has a frame.
+    await run('late playlist keeps the still until the first frame', async () => {
+        await mount(null);
+        still();
+        const img = one('.hf-frame');
+        await refresh(playlist);
+        const pending = video();
+        check(img.isConnected && pending && getComputedStyle(pending).visibility === 'hidden', 'the still stays the picture while the playlist starts');
+        await frame(pending);
+        check(!img.isConnected && getComputedStyle(pending).visibility === 'visible', 'the first frame replaces the still');
+    });
     for (const cause of ['withdrawal', 'replacement', 'Next', 'Hide', 'page exit', 'hidden tab', 'offscreen']) {
         await run('pending ' + cause, async () => {
             await mount();
@@ -265,7 +354,7 @@ async function exercise() {
             }
         }
         assert.equal(failures.length, 0, [...new Set(failures.map(f => f.slice(f.indexOf(' ') + 1)))].join('\n'));
-        console.log('home-featured-playback-chrome: label, sound, first-frame and cancellation matrix at 390/1280 in Paper/Vibe');
+        console.log('home-featured-playback-chrome: label, sound, first-frame, fallback, retry, still and cancellation matrix at 390/1280 in Paper/Vibe');
     } finally {
         await browser?.close();
         server.closeAllConnections();

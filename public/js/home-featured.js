@@ -69,23 +69,32 @@
     }
 
     // ── Players ────────────────────────────────────────────────────────────────
-    function destroyPlayer() {
+    // keepStill: a restart of the same card keeps its live frames on screen until the new player has a picture
+    // (startPlayer drops them then); everything else takes them down with the player.
+    function destroyPlayer(keepStill = false) {
         st.playback?.abort();
         st.playback = null;
         clearTimeout(st.retryTimer);
         st.retryTimer = 0;
         st.broken = false;
-        const p = st.player;
+        let p = st.player;
         st.player = null;
         st.unmuted = false;
         syncSound();
+        if (keepStill && p?.frames && p.el.isConnected && !st.still) { st.still = p; p = null; }
+        if (!keepStill || !st.still?.el.isConnected) dropStill();
         if (!p) return;
         try { p.destroy(); } catch { /* */ }
+    }
+    function dropStill() {
+        const still = st.still;
+        st.still = null;
+        try { still?.destroy(); } catch { /* */ }
     }
     async function playFlv(url, media, signal) {
         if (typeof flvjs === 'undefined') await loadScript('/js/vendor/flv-1.6.2.min.js', signal);
         signal.throwIfAborted();
-        if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw new Error('flv unsupported');
+        if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw Object.assign(new Error('flv unsupported'), { permanent: true });
         const video = document.createElement('video');
         video.muted = !st.unmuted; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
         media.appendChild(video);
@@ -113,7 +122,7 @@
     // thumbnail preview only while others show the actual video feed?"): a browser (WebRTC) stream has no FLV or JSMPEG
     // relay, so it got frames. Media already serves its recording as an EVENT HLS playlist at the live edge (the same
     // preview_url the hover previews play): play that, muted like the rest. A playlist that never answers (a private or
-    // WebM recording: Media says 404) throws here, and startPlayer shows the frames instead.
+    // WebM recording: Media says 404) throws here, and startPlayer shows the frames instead and tries again a few times.
     const HLS_SRC = '/js/vendor/hls-1.7.4.min.js';
     // 12-20 review: a card whose content labels this viewer blurs or hides (openvibe-shared ov-labels.js) plays no live
     // media, only its frames, until they open it; opening it starts the player.
@@ -137,11 +146,28 @@
         st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
     }
     const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
+    // 12-21 review: hls.js goes first and the browser's own HLS is the fallback, so a device that has both (Safari, iOS
+    // 17.1+) still plays when hls.js stalls or fails before its first frame. A failure that is not "this browser cannot play
+    // HLS at all" goes to startPlayer as a retryable one.
     async function playHls(url, media, signal) {
+        let failure = Object.assign(new Error('hls unsupported'), { permanent: true });
+        for (const native of [false, true]) {
+            try {
+                return await attemptHls(url, media, signal, native);
+            } catch (err) {
+                if (signal.aborted) throw err;
+                if (!err?.permanent) failure = err;
+            }
+        }
+        throw failure;
+    }
+    async function attemptHls(url, media, signal, native) {
         const video = document.createElement('video');
         video.muted = true;
         video.autoplay = true;
         video.playsInline = true;
+        // Not drawn until its first frame: the still under it stays the picture (featured.css .hf-pending).
+        video.className = 'hf-pending';
         let hls = null;
         function destroy() {
             hls?.destroy();
@@ -153,6 +179,7 @@
             const r = video.seekable;
             if (r.length && r.end(r.length - 1) - video.currentTime > 12) video.currentTime = Math.max(0, r.end(r.length - 1) - 6);
         }
+        const unsupported = () => Object.assign(new Error('hls unsupported'), { permanent: true });
         let deadline;
         try {
             await new Promise((resolve, reject) => {
@@ -171,19 +198,22 @@
                 video.addEventListener('canplay', frameReady, { signal });
                 video.addEventListener('resize', frameReady, { signal });
                 async function attach() {
-                    if (typeof Hls === 'undefined') await loadScript(HLS_SRC, signal).catch(() => {});
-                    // The script may finish after the card or its first-frame deadline is gone.
-                    if (!deadline || signal.aborted) return;
-                    media.appendChild(video);
-                    if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+                    if (native) {
+                        if (!video.canPlayType('application/vnd.apple.mpegurl')) throw unsupported();
+                        media.appendChild(video);
+                        video.addEventListener('loadedmetadata', seekLiveEdge, { once: true, signal });
+                        video.src = url;
+                    } else {
+                        if (typeof Hls === 'undefined') await loadScript(HLS_SRC, signal).catch(() => {});
+                        // The script may finish after the card or its first-frame deadline is gone.
+                        if (!deadline || signal.aborted) return;
+                        if (typeof Hls === 'undefined' || !Hls.isSupported()) throw unsupported();
+                        media.appendChild(video);
                         hls = new Hls({ maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 2, startLevel: 0, capLevelToPlayerSize: true });
                         hls.on(Hls.Events.ERROR, (_e, data) => { if (data?.fatal) fail(); });
                         hls.loadSource(url);
                         hls.attachMedia(video);
-                    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-                        video.addEventListener('loadedmetadata', seekLiveEdge, { once: true, signal });
-                        video.src = url;
-                    } else throw new Error('hls unsupported');
+                    }
                     video.play().catch(fail);
                 }
                 attach().catch(reject);
@@ -195,6 +225,7 @@
             clearTimeout(deadline);
             deadline = 0;
         }
+        video.classList.remove('hf-pending');
         return {
             video,
             pause() { video.pause(); },
@@ -235,8 +266,8 @@
             next.onload = () => { img.style.opacity = '0'; setTimeout(() => { img.src = src; img.style.opacity = '1'; }, 250); };
             next.src = src;
         };
-        st.frame = setInterval(tick, FRAME_MS);
-        return { pause() { }, resume() { }, destroy() { clearInterval(st.frame); st.frame = 0; img.remove(); } };
+        const timer = st.frame = setInterval(tick, FRAME_MS);
+        return { frames: true, el: img, pause() { }, resume() { }, destroy() { clearInterval(timer); if (st.frame === timer) st.frame = 0; img.remove(); } };
     }
 
     // ── Live chat preview ─────────────────────────────────────────────────────
@@ -820,9 +851,9 @@
     }
 
     async function startPlayer(s) {
-        destroyPlayer();
+        destroyPlayer(true);
         const media = $('.hf-media');
-        if (!media || !canStart()) return;
+        if (!media || !canStart()) { dropStill(); return; }
         st.playback = new AbortController();
         const { signal } = st.playback;
         let p;
@@ -833,15 +864,22 @@
             else if (relay) p = await playJsmpeg(relay, media, signal);
             else if (playableHls(s)) p = await playHls(s.preview_url, media, signal);
             else p = playFrames(s, media);
-        } catch {
+        } catch (err) {
             if (signal.aborted) return;
-            st.playback.abort();
-            st.playback = null;
+            // 12-21 review: a failure before the first frame (a playlist not written yet, a dropped request) is retried
+            // like a failure during playback; only a browser that cannot play the kind at all keeps the frames for good.
+            // Any cancellation (destroyPlayer) clears the retry timer.
+            if (!err?.permanent && st.current === s) {
+                scheduleRetry();
+                if (st.player) return;
+            }
+            destroyPlayer();
             st.player = playFrames(s, media);
             return;
         }
         if (signal.aborted) { p.destroy(); return; }
         st.player = p;
+        dropStill();
         syncSound();
     }
 
@@ -963,7 +1001,7 @@
                 st.rotLast = Date.now();
                 if (document.hidden || !st.visible) {
                     if (st.player) st.player.pause();
-                    else destroyPlayer();
+                    else destroyPlayer(true);
                 } else if (st.current && canStart()) {
                     if ((!st.player && !st.playback) || (st.broken && !st.retryTimer && st.retries < 4)) startPlayer(st.current);
                     else st.player?.resume();
