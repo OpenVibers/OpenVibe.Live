@@ -9,6 +9,7 @@
  * Nothing runs when nothing changed. Spend degrades gracefully toward the streamer's cap.
  */
 'use strict';
+const { performance } = require('node:perf_hooks');
 const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
 const chatClient = require('../../chat/chat-client');
@@ -991,6 +992,8 @@ class AiViewersEngineV3 {
             if (current.style_allowed !== true || !retainedViewers.size) return text;
             // Chat can withdraw a retained line while the Live guards are awaiting. Refresh
             // at handoff and count only the same eligible authors/rows.
+            // Bound the whole confirming read and final Live checks, not only time after the response.
+            const confirmationStarted = performance.now();
             const confirmed = await readScoped();
             const readAt = Date.now();
             if (!live() || (guard && !await guard())) return null;
@@ -1000,9 +1003,11 @@ class AiViewersEngineV3 {
             const final = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
             if (!live() || !sameBroadcast(final)) return null;
             const now = Date.now();
-            // Not a cross-service transaction: Chat's answer must still be fresh at dispatch,
-            // and expiry and the recency window are judged at dispatch time.
-            if (final.style_allowed !== true || !(now - readAt >= 0 && now - readAt <= STYLE_CHAT_FRESH_MS)) return text;
+            // Use monotonic time for the elapsed bound. Keep the wall-clock check as well, because
+            // the sample's recency and expiry depend on the wall clock at dispatch.
+            if (final.style_allowed !== true
+                || !styleGuide.withinFreshInterval(confirmationStarted, performance.now(), STYLE_CHAT_FRESH_MS)
+                || !styleGuide.withinFreshInterval(readAt, now, STYLE_CHAT_FRESH_MS)) return text;
             const lines = styleGuide.styleGuidance(styleGuide.aggregate(confirmed, { ...scope, retainedViewers, now }));
             return lines.length ? text + '\n\nChannel style (from real chat):\n' + lines.join('\n') : text;
         } catch { return null; } // no billable plan for a broadcast we cannot confirm still exists

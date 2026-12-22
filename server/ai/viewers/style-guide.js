@@ -102,4 +102,10 @@ function aggregate(lines, scope) {
     };
 }
 
-module.exports = { styleGuidance, aggregate, retainViewers };
+// A missing, invalid or backwards clock reading is not freshness evidence.
+function withinFreshInterval(start, end, limit) {
+    return Number.isFinite(start) && start >= 0 && Number.isFinite(end) && end >= start
+        && Number.isFinite(limit) && limit >= 0 && end - start <= limit;
+}
+
+module.exports = { styleGuidance, aggregate, retainViewers, withinFreshInterval };

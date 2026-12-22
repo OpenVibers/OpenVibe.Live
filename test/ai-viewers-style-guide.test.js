@@ -1,7 +1,28 @@
 'use strict';
 require('./helpers/no-db-guard.js');
 const assert = require('node:assert/strict');
-const { styleGuidance } = require('../server/ai/viewers/style-guide');
+const { styleGuidance, withinFreshInterval } = require('../server/ai/viewers/style-guide');
+
+// Synthetic timing metadata only: the confirmation budget starts before its read and ends at handoff.
+for (const [start, end, limit, expected, label] of [
+    [0, 0, 2000, true, 'instant confirmation'],
+    [100, 1400, 2000, true, 'prompt confirmation and final check'],
+    [100, 2100, 2000, true, 'inclusive freshness boundary'],
+    [100, 2100.01, 2000, false, 'past the freshness boundary'],
+    [100, 4200, 2000, false, 'slow confirmation, even with no later delay'],
+    [100, 99, 2000, false, 'clock reading went backwards'],
+    [undefined, 250, 2000, false, 'unknown start'],
+    [100, undefined, 2000, false, 'unknown finish'],
+    [null, 250, 2000, false, 'missing start'],
+    [NaN, 250, 2000, false, 'nonfinite start'],
+    [100, Infinity, 2000, false, 'nonfinite finish'],
+    [-10, 250, 2000, false, 'negative clock input'],
+    ['100', 250, 2000, false, 'non-number clock input'],
+    [100, 250, undefined, false, 'unknown allowed interval'],
+    [100, 250, Infinity, false, 'unbounded interval is not confirmation'],
+    [100, 100, -1, false, 'negative allowed interval'],
+]) assert.equal(withinFreshInterval(start, end, limit), expected, label);
+console.log('ai-viewers-style-guide: 16 synthetic confirmation freshness cases');
 
 assert.deepStrictEqual(styleGuidance(null), []);
 assert.deepStrictEqual(styleGuidance({}), []);
