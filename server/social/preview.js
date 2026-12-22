@@ -219,22 +219,26 @@ function remember(key, value, ttl) {
 
 
 /**
- * The Kick card's picture when Kick itself has none (M3-1220-A): Kick answers a restream it has not
- * snapshotted with `livestream.thumbnail: null`, so a card can say LIVE with only the bio. The fallback is
- * the picture of the OpenVibe stream VERIFIED to be outputting to this Kick channel right now - never just
- * any live stream of theirs. `outputs` is that proof, built by the preview route: a local restream session
- * the manager has live-acked (its snapshot destination is the output actually running, so an edited or
- * re-keyed destination binds by the snapshot, and unstarted/failed/stopped ones never appear), or an
- * OpenRestream active destination sampled inside this broadcast. A stream qualifies only when an output
- * names THIS stream and THIS channel URL (the reviewer's rules, 12-20):
- *   1. verified Kick output for this stream to this channel (different slot, another stream of the same
- *      owner, or a destination that merely exists do not count);
- *   2. the sensitive/visibility gate the live cards use: owner not banned, channel not force-nsfw, stream
- *      and slot not nsfw, no chosen 18+/nudity label (suggestions never gate), and an agent stream only
- *      when its visibility is public and it is not curtained;
- *   3. anything missing or malformed gives null, and the card still renders live without a picture.
- * The returned URL is our own live capture (/api/thumbnails/stream-<id>-<ts>.jpg); the preview route sets
- * it after forPage with a short private cache, so it never enters the 24h image proxy (rule 4, routes.js).
+ * The Kick card's picture when Kick itself has none (M3-1220-A): Kick answers a restream it has not snapshotted with
+ * `livestream.thumbnail: null`, so a card can say LIVE with only the bio. The fallback is the live frame of the
+ * OpenVibe stream PROVEN to be outputting to this very Kick channel right now, never just any live stream of theirs.
+ *
+ * `rows` is one read (routes.js KICK_COVER_SQL): each live stream of the owner joined to each enabled Kick destination
+ * of that stream's own slot (a destination of another slot, or of no slot when the stream has one, never joins).
+ * `sessions` is the restream manager's map, read after that read with no await in between (review round 3, 12-21),
+ * so a stop, an edit or a reassignment that landed while the database answered is seen. A row proves output only when
+ *   1. the manager's CURRENT session for exactly that stream and destination (`<stream id>:<destination id>`) is
+ *      live-acked, and its snapshot - the output actually running - is that destination as the row stands now:
+ *      same owner, same channel, same server and key (an edited, re-keyed or reassigned destination proves nothing
+ *      until its session restarts on the new row), and the channel is this card's channel;
+ *   2. the stream passes the gate the live cards use: owner not banned, channel not force-nsfw, stream and slot not
+ *      nsfw, no chosen 18+/nudity label (suggestions never gate), an agent stream only when public and uncurtained;
+ *   3. its picture is its own local live capture. The URL carries `?live=1`, which the thumbnail route answers only
+ *      with the stream's current live frame while it is live: never a recording's or the owner's picture
+ *      (media-proxy/thumbnails.js), so an ended stream's cover goes away instead of turning into an archive.
+ * OpenRestream's per-destination viewer rows name a platform, never the channel or destination they feed (its
+ * GET /streams/:id/destination-viewers answers {platform, viewers, at}), so they prove nothing here and are not read.
+ * Anything missing or malformed gives null, and the card still renders live without a picture.
  */
 function kickUrlKey(u) {
     try {
@@ -249,24 +253,31 @@ function sensitiveChosen(raw) {
         return chosen.includes('18+') || chosen.includes('nudity');
     } catch { return false; }
 }
-function kickFallbackThumbnail({ url, streams, outputs } = {}) {
+const same = (a, b) => a != null && b != null && String(a) === String(b);
+const keyDigest = (k) => (k ? require('crypto').createHash('sha256').update(String(k), 'utf8').digest('hex') : null);
+function kickFallbackThumbnail({ url, rows, sessions } = {}) {
     const want = kickUrlKey(url);
-    if (!want) return null;
-    for (const s of streams || []) {
-        if (!s || !Number(s.is_live)) continue;
+    if (!want || !sessions || typeof sessions.get !== 'function') return null;
+    for (const r of rows || []) {
+        if (!r || !Number(r.is_live) || r.dest_id == null) continue;
+        // Rule 1: the current, live-acked session of this stream to this destination, running this row as it is now.
+        if (!Number(r.dest_enabled) || String(r.dest_platform || '').toLowerCase() !== 'kick' || !same(r.dest_user_id, r.user_id)) continue;
+        if (kickUrlKey(r.dest_channel_url) !== want) continue;
+        const sess = sessions.get(`${Number(r.id)}:${Number(r.dest_id)}`);
+        if (!sess || sess.status !== 'live' || !same(sess.streamId, r.id) || !same(sess.destId, r.dest_id)) continue;
+        const snap = sess.destination;
+        if (!snap || String(snap.platform || '').toLowerCase() !== 'kick' || !same(snap.id, r.dest_id) || !same(snap.user_id, r.user_id)) continue;
+        if (kickUrlKey(snap.channel_url) !== want || !same(snap.server_url, r.dest_server_url) || !same(keyDigest(snap.stream_key), r.dest_key_sha256)) continue;
         // Rule 2: bans, channel force-nsfw, nsfw stream/slot, chosen 18+/nudity, agent visibility.
-        if (Number(s.owner_banned) || Number(s.channel_force_nsfw)) continue;
-        if (Number(s.is_nsfw) || Number(s.managed_nsfw)) continue;
-        if (s.agent_visibility != null && (s.agent_visibility !== 'public' || Number(s.agent_curtain_up))) continue;
-        if (sensitiveChosen(s.content_labels) || sensitiveChosen(s.managed_labels)) continue;
-        const thumb = String(s.thumbnail_url || '');
+        if (Number(r.owner_banned) || Number(r.channel_force_nsfw)) continue;
+        if (Number(r.is_nsfw) || Number(r.managed_nsfw)) continue;
+        if (r.agent_visibility != null && (r.agent_visibility !== 'public' || Number(r.agent_curtain_up))) continue;
+        if (sensitiveChosen(r.content_labels) || sensitiveChosen(r.managed_labels)) continue;
+        // Rule 3: its own local live capture only.
+        const thumb = String(r.thumbnail_url || '');
         const tm = /^\/api\/thumbnails\/stream-(\d+)-\d+\.jpg$/.exec(thumb);
-        if (!tm || Number(tm[1]) !== Number(s.id)) continue;
-        // Rule 1: a verified output naming this very stream and this very channel.
-        const verified = (outputs || []).some((o) => o && Number(o.streamId) === Number(s.id)
-            && Number(o.userId) === Number(s.user_id) && kickUrlKey(o.url) === want);
-        if (!verified) continue;
-        return thumb;
+        if (!tm || Number(tm[1]) !== Number(r.id)) continue;
+        return `${thumb}?live=1`;
     }
     return null;
 }
