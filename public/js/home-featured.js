@@ -736,19 +736,55 @@
         if (refreshDecoration && typeof homeDecorateNames === 'function') homeDecorateNames(st.el);
     }
 
+    // ── Two counts, two pictures (the owner, 12-22: "Why 2 view counters use same icon"; no tooltip under a finger) ──
+    // People and "watching" = right now, on every site it goes out to. The eye and "views" = opened on OpenVibe since
+    // it started; on a phone that one is only in the panel a tap on the first opens.
+    const streamViews = s => (typeof cardViews === 'function' ? cardViews(s) : null);
+    const viewsText = n => `${n.toLocaleString()} view${n === 1 ? '' : 's'}`;
+    function watchPlaces() {
+        const s = st.counted || {}, c = s.viewer_counts || {};
+        const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0), ai = Math.max(0, Number(s.ai_viewer_count) || 0);
+        const external = Math.max(0, Number(c.external ?? s.external_viewer_count) || 0);
+        const places = [{ key: 'openvibe', name: 'On OpenVibe', count: Math.max(0, Number(c.native ?? total - external - (s.ai_counted === false ? 0 : ai)) || 0) }];
+        if (external) places.push({ key: 'custom', name: 'Twitch, Kick and other sites', count: external });
+        if (ai) places.push({ key: 'ai', name: 'AI viewers', count: ai, counted: s.ai_counted !== false });
+        return places;
+    }
+    function watchExtra() {
+        const n = streamViews(st.counted || {});
+        return n == null ? null : { title: 'Since it started', rows: [{ name: 'Views on OpenVibe', state: 'idle', text: n.toLocaleString() }] };
+    }
+    function updateCounts(s) {
+        st.counted = s;
+        const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0), ai = Math.max(0, Number(s.ai_viewer_count) || 0);
+        const b = $('.hf-viewers');
+        if (b) {
+            b.innerHTML = `<i data-ov-icon="members" aria-hidden="true"></i> ${total.toLocaleString()} watching${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
+            b.title = `Watching now${ai > 0 ? (s.ai_counted === false ? ` · ${ai} AI viewers not counted` : ` · includes ${ai} AI viewers`) : ''}`;
+            b.setAttribute('aria-label', `${total.toLocaleString()} watching now. Show where`);
+        }
+        const v = $('.hf-views'), n = streamViews(s);
+        if (v) {
+            v.hidden = n == null;
+            if (n != null) { v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${viewsText(n)}`; v.title = 'Opened on OpenVibe since it started'; }
+        }
+        if (window.OVViewerPlaces) OVViewerPlaces.update();
+    }
+    function toggleCounts(anchor) {
+        const open = () => { if (anchor.isConnected && window.OVViewerPlaces) OVViewerPlaces.toggle(anchor, watchPlaces, { below: true, extra: watchExtra }); };
+        if (window.OVViewerPlaces) open(); else if (window.ov) ov.load('viewerPlaces').then(open, () => {});
+    }
+
     // ── Render ─────────────────────────────────────────────────────────────────
     const labelsAttr = s => typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
     function render(d) {
         const s = d.stream;
-        const viewers = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
-        const aiViewers = Math.max(0, Number(s.ai_viewer_count) || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
         const inferred = s.ai_category && s.ai_category === s.category;
         const labelAttr = st.labelAttr = labelsAttr(s);
         const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';
-        const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
         st.lastData = d;
         st.el.innerHTML = `
@@ -758,8 +794,7 @@
                     <a class="hf-media-link"></a>
                     <div class="hf-top">
                         <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
-                        <span class="hf-viewers" title="Watching now${aiViewers > 0 ? (s.ai_counted === false ? ` · ${aiViewers} AI viewers not counted` : ` · includes ${aiViewers} AI viewers`) : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
-                        ${viewsBadge}
+                        <button type="button" class="hf-viewers" aria-haspopup="dialog" aria-expanded="false"></button>
                         ${!constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
                             <button type="button" class="hf-auto" hidden></button>
@@ -785,6 +820,7 @@
                             ${typeof _avatarSpan === 'function' ? _avatarSpan(s.avatar_url, s.username, s.profile_color) : ''}
                             <b class="hf-name"><span id="hf-featured-name"></span></b>
                             ${s.category ? `<span class="hf-tag">${escText(s.category)}</span>` : ''}
+                            <span class="hf-views" hidden></span>
                             ${up ? `<span class="hf-up"><i data-ov-icon="clock" aria-hidden="true"></i> ${escText(up)}</span>` : ''}
                         </a>
                         ${labelChips}
@@ -806,6 +842,8 @@
                 if (typeof handleLinkClick === 'function') handleLinkClick(event, event.currentTarget.getAttribute('href'));
             });
         }
+        updateCounts(s);
+        $('.hf-viewers').addEventListener('click', (event) => toggleCounts(event.currentTarget));
         $('.hf-hide').addEventListener('click', () => setOff(true));
         const sound = $('.hf-sound');
         sound.addEventListener('click', () => {
@@ -920,22 +958,7 @@
             }
         }
         syncRotateControls(d);
-        const v = $('.hf-viewers');
-        if (v) {
-            const total = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
-            const ai = Math.max(0, Number(s.ai_viewer_count) || 0);
-            v.innerHTML = `<i data-ov-icon="eye" aria-hidden="true"></i> ${total.toLocaleString()}${ai > 0 ? ` <span class="hf-ai">· ${ai} AI</span>` : ''}`;
-            v.title = `Watching now${ai > 0 ? (s.ai_counted === false ? ` · ${ai} AI viewers not counted` : ` · includes ${ai} AI viewers`) : ''}`;
-        }
-        const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
-        if (viewsBadge) {
-            const badge = st.el.querySelector('.hf-top .stream-card-viewers');
-            if (badge) { if (badge.outerHTML !== viewsBadge) badge.outerHTML = viewsBadge; }
-            else {
-                const viewersEl = $('.hf-viewers');
-                if (viewersEl) viewersEl.insertAdjacentHTML('afterend', viewsBadge);
-            }
-        }
+        updateCounts(s);
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
         updateIdentity(s);
         updateNowLine(d);

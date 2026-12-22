@@ -928,7 +928,11 @@ function toggleChannelChat(hide) {
     page.classList.toggle('chat-collapsed', next);
     if (was && !next) { page.classList.add('chat-revealing'); setTimeout(() => page.classList.remove('chat-revealing'), 400); }
     const re = document.getElementById('ch-chat-reopen');
-    if (re) re.hidden = !next;
+    if (re) {
+        re.hidden = !next;
+        re._ovSince = -1e9; re._ovUnread = 0;   // folded by hand: every message from now on is new (chat.js counts them)
+        if (typeof setUnreadBadge === 'function') setUnreadBadge(document.getElementById('ch-reopen-badge'), 0);
+    }
     try { localStorage.setItem('ov_ch_chat_hidden', next ? '1' : '0'); } catch { /* private mode */ }
     if (was !== next) window.dispatchEvent(new Event('resize'));   // the player and the diagrams re-measure
 }
@@ -936,6 +940,8 @@ function _restoreChannelChat() {
     let hidden = false;
     try { hidden = localStorage.getItem('ov_ch_chat_hidden') === '1'; } catch { /* */ }
     toggleChannelChat(hidden);
+    const re = document.getElementById('ch-chat-reopen');
+    if (re) re._ovSince = 0;   // folded since the page opened: the history coming in is not new
 }
 
 /** Fade the tab row's right edge while more tabs are hidden past it. */
@@ -1743,13 +1749,13 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
             <span class="live-tab-dot"></span>
             <span class="live-tab-title">${esc(title)}</span>
             ${badgeSpan}
-            <span class="live-tab-viewers"><i class="fa-solid fa-eye"></i> ${viewers}${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
+            <span class="live-tab-viewers"><i class="fa-solid fa-user-group"></i> ${viewers}${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
             ${uptimeTag}
         </button>`;
     }).join('') +
     `<span class="live-tabs-summary" title="${totalViewers} viewers across ${filtered.length} streams">
         <i class="fa-solid fa-tower-broadcast"></i> <strong>${filtered.length}</strong> streams &middot;
-        <i class="fa-solid fa-eye"></i> <strong>${totalViewers}</strong> total
+        <i class="fa-solid fa-user-group"></i> <strong>${totalViewers}</strong> total
     </span>`;
 
     // Auto-scroll the active tab into view, but only when it actually changed. This render runs
@@ -2037,14 +2043,14 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
     if (liveStreams.length > 0) {
         const ovTotal = hsNative + hsAiCounted;
         const aiNote = hsAi <= 0 ? '' : hsAiCounted === hsAi ? ` · includes ${hsAi} AI viewer${hsAi === 1 ? '' : 's'}` : ` · ${hsAi} AI viewer${hsAi === 1 ? '' : 's'} not counted`;
-        html += `<span class="ch-restream-badge" style="color:var(--accent)" title="Watching live on OpenVibe.Live${aiNote}${streamCount > 1 ? ` (across ${streamCount} streams)` : ''}"><span class="ov-mark" data-size="14" data-static="1"></span> OV <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${ovTotal}${hsAi > 0 ? ` <small class="ch-ai-count">· ${hsAi} AI</small>` : ''}</span>`;
+        html += `<span class="ch-restream-badge" style="color:var(--accent)" title="Watching live on OpenVibe.Live${aiNote}${streamCount > 1 ? ` (across ${streamCount} streams)` : ''}"><span class="ov-mark" data-size="14" data-static="1"></span> OV <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${ovTotal}${hsAi > 0 ? ` <small class="ch-ai-count">· ${hsAi} AI</small>` : ''}</span>`;
     }
 
     // RS restream badge — reflect the WATCHED slot's robot only (not the first slot's).
     const rsWatched = (watched && rsRestream[watched.id] && rsRestream[watched.id].active) ? rsRestream[watched.id] : null;
     if (rsWatched) {
         const rsViewers = rsWatched.viewer_count || 0;
-        const viewerStr = rsViewers > 0 ? ` · <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${rsViewers}` : '';
+        const viewerStr = rsViewers > 0 ? ` · <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${rsViewers}` : '';
         if (rsWatched.robot_id) {
             const rsUrl = `https://robotstreamer.com/robot/${esc(rsWatched.robot_id)}`;
             html += `<a href="${rsUrl}" target="_blank" rel="noopener" class="ch-rs-badge" title="Also live on RobotStreamer${rsWatched.robot_name ? ': ' + esc(rsWatched.robot_name) : ''}${rsViewers ? ' (' + rsViewers + ' viewers)' : ''}"><i class="fa-solid fa-robot"></i> RS${viewerStr}</a>`;
@@ -2068,7 +2074,7 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
             const name = esc(link.name || link.platform);
             // Show viewer count: real count when available, 0 when live but no data, hidden when offline
             const vc = link.viewer_count != null ? link.viewer_count : (link.is_live ? 0 : null);
-            const viewerStr = vc != null ? ` · <i class="fa-solid fa-eye" style="font-size:0.75em"></i> ${vc}` : '';
+            const viewerStr = vc != null ? ` · <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${vc}` : '';
             // YouTube: link straight to the live stream (channel/@handle + /live).
             let href = link.channel_url || '';
             if (link.platform === 'youtube' && href && !/\/live\/?$/.test(href) && !/[?&]v=/.test(href)) {
@@ -2888,7 +2894,7 @@ function _aiTimelineSessionHTML(s) {
     if (aiTitle && _vodHref) meta.push(`<a class="ai-tl-session-vodlink" href="${_vodHref}" onclick="return handleLinkClick(event, '${_vodHref}')"><i class="fa-solid fa-film"></i> ${esc(s.title || 'stream')}</a>`);
     if (dateStr) meta.push(`<i class="fa-solid fa-calendar-day"></i> ${dateStr}`);
     if (s.duration_seconds) meta.push(`<i class="fa-solid fa-hourglass-half"></i> ${_aiTimeFmt(s.duration_seconds)}`);
-    if (s.peak_viewers) meta.push(`<i class="fa-solid fa-eye"></i> ${s.peak_viewers} peak`);
+    if (s.peak_viewers) meta.push(`<i class="fa-solid fa-user-group"></i> ${s.peak_viewers} peak`);
     // Stash moments for lazy DOM build on expand — keeps thousands of moments OUT of the DOM.
     if (_aiTl && Array.isArray(s.memories)) { _aiTl.moments[s.id] = s.memories; _aiTl.vodBySid[s.id] = s.vod_id || null; }
     const momentsBtn = memCount
