@@ -11,6 +11,13 @@
 --                   what each piece of work cost, once per idempotency key, when it was paid: the month's cap counts
 --                   these, so a paid picture whose storing failed, or a row later remade or deleted, still counts.
 --                   No foreign key: the money stays counted after the stream is gone.
+--                   Live's own cap has no other authority (OpenVibe.AI binds max_cost_usd only to a Balance hold, and
+--                   a Live service run has no payer), so every ask is booked here before it is sent, under one lock:
+--     basis         'open'        sent, its outcome not known yet: counted at ceiling_usd; one at a time under a cap
+--                   'measured'    its outcome known, cost_usd is what OpenVibe.AI reported (0 for an ask it refused
+--                                 or failed without a charge)
+--                   'unmeasured'  ended or given up on with no reported cost: counted at its ceiling for good
+--     ceiling_usd   what was left of the cap when it was sent (its max_cost_usd; replays send the same)
 ALTER TABLE rundown_pictures ADD COLUMN claim_token text COLLATE "C";
 ALTER TABLE rundown_pictures ADD COLUMN inflight_since text COLLATE "C";
 
@@ -19,8 +26,11 @@ CREATE TABLE IF NOT EXISTS rundown_picture_charges (
     stream_id   bigint NOT NULL,
     run_id      text COLLATE "C",
     cost_usd    double precision NOT NULL,
+    ceiling_usd double precision,
+    basis       text COLLATE "C" NOT NULL DEFAULT 'measured' CHECK (basis IN ('open', 'measured', 'unmeasured')),
     charged_at  text COLLATE "C" NOT NULL DEFAULT ov_now()
 );
 
 CREATE INDEX IF NOT EXISTS idx_rundown_picture_charges_month ON rundown_picture_charges (charged_at);
 CREATE INDEX IF NOT EXISTS idx_rundown_picture_charges_stream ON rundown_picture_charges (stream_id);
+CREATE INDEX IF NOT EXISTS idx_rundown_picture_charges_open ON rundown_picture_charges (basis) WHERE basis = 'open';

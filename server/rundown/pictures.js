@@ -25,6 +25,19 @@
  * (cap, allowance, work still running) is never a try; a key is kept only while its work is not over; a claim token
  * fences every write.
  *
+ * The money (AI-ROUTE-02 review C1–C3). Live's cap is its own: OpenVibe.AI binds max_cost_usd only to a Balance hold,
+ * and a Live service run has no payer, so nothing on AI's side stops a run at what was left. So, in Live:
+ *   C3  every ask is booked in rundown_picture_charges as 'open' at what is left of the cap before it is sent, under one
+ *       lock (book()), and under a cap only one ask is open at a time: no two workers or processes spend the same
+ *       remainder, and the cap can be passed only by the one ask that was open when it was reached.
+ *   C1  an ask whose end is not known (no answer, a timeout or broken connection, a gateway 5xx, a run still running,
+ *       a 2xx that cannot be read, an exception after it was sent) is 'in flight': its key is kept and only ever asked
+ *       again, never replaced by a new paid ask, also after an hour; it stays booked at its ceiling until it ends, and
+ *       work given up on (the row failed, remade or deleted) stays counted at its ceiling ('unmeasured').
+ *   C2  what is counted is what AI reported: a picture's cost_usd, a run that ended without a picture but reported a
+ *       cost, 0 for an ask AI refused or failed (its routes charge no failed run). A picture made with no cost reported
+ *       is never free: it stays counted at its ceiling.
+ *
  * Nothing runs under LIVE_DRILL: start() is called from the same boot block as the other jobs, after the drill returns.
  */
 const crypto = require('crypto');
@@ -62,7 +75,9 @@ const MAX_SOURCE = 4000;
 const MODEL_RE = /^@?[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$/;
 const isAuto = (m) => !m || m === 'auto' || m === 'openvibe/auto';
 const SIZE_RE = /^[0-9]{3,4}x[0-9]{3,4}$/;
-const CAP_CODES = new Set(['choice.cost_ceiling', 'insufficient_balance', 'image.price_required', 'balance.insufficient', 'quota.exceeded', 'ai.max_price_exceeded']);
+// The month's cap or a price over what is left of it. (Not quota.exceeded: AI's windowed quota answers 429 with
+// Retry-After, a minute to a month, and is waited out by it.)
+const CAP_CODES = new Set(['choice.cost_ceiling', 'insufficient_balance', 'image.price_required', 'balance.insufficient', 'ai.max_price_exceeded']);
 // AI-ROUTE-02: a refusal by its code is final whatever its words say (OpenVibe.AI's floor, OpenAI's image moderation).
 const REFUSAL_CODES = new Set(['policy.floor_refused', 'policy.adult_required', 'policy.uncensored_refused', 'content_policy_violation', 'moderation_blocked']);
 const REFUSAL_RE = /safety|content[\s_-]*polic|moderation|rejected|blocked|not\s+allowed|violat/i;
@@ -76,7 +91,8 @@ const INFLIGHT_MAX_MS = 60 * 60 * 1000;
 // 12-13: Workers AI's free 10,000 neurons a day (about 58 pictures at 1024 px) ran out early in the UTC day, and each
 // refusal spent one of a picture's six tries: 60 a day ended "failed". A daily allowance is waited out, not tried against:
 // the picture comes back ten minutes into the next UTC day (when it resets) and the try is not counted.
-const DAILY_RE = /daily free allocation|daily (?:limit|quota|allowance|allocation)|image_budget|task_budget/i;
+// image.daily_cap: AI's made pictures per UTC day (429).
+const DAILY_RE = /daily free allocation|daily (?:limit|quota|allowance|allocation)|daily_cap|image_budget|task_budget/i;
 // The job on OpenVibe.AI (12-13): its preference (best first), most a picture, day budget and size are set on Exchange's Images page.
 const TASK = 'live.rundown.cover';
 const nextUtcDay = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 10)).toISOString().replace('T', ' ').slice(0, 19); };
@@ -110,29 +126,108 @@ async function settings() {
 }
 
 /**
- * What the month has spent so far, in USD: every piece of work paid for this month, once (rundown_picture_charges), done
- * or not (AI-ROUTE-02: a paid picture whose storing failed counted nothing). A done row with a cost and no charge at all
- * (one an older release finished during a deploy) still counts by its own cost.
+ * What the month has spent so far, in USD (rundown_picture_charges): what AI measured, plus every ask still open and
+ * every one that ended or was given up on without a reported cost, each at its ceiling (AI-ROUTE-02, C2/C3). A done
+ * row with a cost and no charge at all (one an older release finished during a deploy) still counts by its own cost.
  */
 async function spend(month = new Date().toISOString().slice(0, 7)) {
     const from = `${month}-01 00:00:00`;
     const row = await db.get(`SELECT
-            COALESCE((SELECT SUM(cost_usd) FROM rundown_picture_charges WHERE charged_at >= ?), 0) AS charged,
+            COALESCE((SELECT SUM(cost_usd) FROM rundown_picture_charges WHERE charged_at >= ? AND basis = 'measured'), 0) AS measured,
+            COALESCE((SELECT SUM(cost_usd) FROM rundown_picture_charges WHERE charged_at >= ? AND basis = 'open'), 0) AS open,
+            COALESCE((SELECT SUM(cost_usd) FROM rundown_picture_charges WHERE charged_at >= ? AND basis = 'unmeasured'), 0) AS unmeasured,
             COALESCE((SELECT SUM(p.cost_usd) FROM rundown_pictures p WHERE p.status = 'done' AND p.done_at >= ?
                 AND NOT EXISTS (SELECT 1 FROM rundown_picture_charges c WHERE c.stream_id = p.stream_id)), 0) AS unledgered,
-            (SELECT COUNT(*) FROM rundown_pictures WHERE status = 'done' AND done_at >= ?) AS n`, [from, from, from]);
-    return { month, usd: (Number(row && row.charged) || 0) + (Number(row && row.unledgered) || 0), pictures: Number(row && row.n) || 0 };
+            (SELECT COUNT(*) FROM rundown_pictures WHERE status = 'done' AND done_at >= ?) AS n`, [from, from, from, from, from]);
+    const n = (k) => Number(row && row[k]) || 0;
+    return {
+        month, usd: n('measured') + n('open') + n('unmeasured') + n('unledgered'), pictures: n('n'),
+        measured_usd: n('measured') + n('unledgered'), open_usd: n('open'), unmeasured_usd: n('unmeasured'),
+    };
 }
 
-/** Paid work is counted once, by its idempotency key, the moment it is paid: the cap's ledger and the row's own cost. */
+/** One piece of work's ledger key: the named ask (K) and the network route's (K-default) are one booking. */
+const baseKey = (k) => (k ? String(k).replace(/-default$/, '').slice(0, 220) : null);
+const BUDGET_LOCK = 'live.rundown.pictures.budget';
+const FENCED = Symbol('fenced');
+
+/**
+ * An open booking whose row will never ask its key again (the row failed, was refused, remade, deleted or rewritten, or
+ * its art is out of tries) has no end to wait for: it is closed 'unmeasured' and stays counted at its ceiling.
+ */
+async function closeAbandoned() {
+    await db.run(`UPDATE rundown_picture_charges c SET basis = 'unmeasured' WHERE c.basis = 'open' AND NOT EXISTS (
+        SELECT 1 FROM rundown_pictures p WHERE p.stream_id = c.stream_id AND p.idem_key IS NOT NULL
+            AND (p.idem_key = c.idem_key OR p.idem_key = c.idem_key || '-default')
+            AND (p.status IN ('pending', 'working') OR (p.status = 'done' AND p.error LIKE 'art: %' AND p.attempts < ?)))`, [MAX_ART_ATTEMPTS]);
+}
+
+/**
+ * Book an ask before it is sent (AI-ROUTE-02, C3: Live is the cap's only authority). Under one lock: the row's own
+ * work (open, or paid and not yet stored) is asked again under its key with the ceiling it was first sent with, never
+ * booked twice and never held back by the cap; new work under a cap waits while another ask is open, waits for the
+ * next month when the ledger has reached the cap, and is otherwise booked 'open' at what is left before it goes out.
+ * Answers { key, since, ceiling } | { wait, note } | { fenced: true }.
+ */
+async function book(row, write, { cap, promptHash, model, size }) {
+    try {
+        return await db.tx(async () => {
+            await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', [BUDGET_LOCK]);
+            await closeAbandoned();
+            const own = row.idem_key ? String(row.idem_key) : null;
+            const prior = own ? await db.get('SELECT basis, ceiling_usd FROM rundown_picture_charges WHERE idem_key = ?', [baseKey(own)]) : null;
+            let key = own;
+            let ceiling = null;
+            let since = (own && row.inflight_since) || sqlNow();
+            if (prior) {
+                ceiling = prior.ceiling_usd == null ? null : Number(prior.ceiling_usd);
+            } else {
+                if (cap != null) {
+                    const open = await db.get("SELECT COUNT(*) AS n FROM rundown_picture_charges WHERE basis = 'open'");
+                    if (Number(open && open.n) > 0) return { wait: { kind: 'budget', until: plus(INFLIGHT_WAIT_MS) }, note: 'another picture\'s ask is still open: the cap\'s remainder is its until it ends' };
+                    const month = await spend();
+                    if (month.usd >= cap) return { wait: { kind: 'cap', until: nextMonthStart() }, note: 'the month cap is reached' };
+                    ceiling = Math.max(0, cap - month.usd);
+                }
+                key = own || mintKey(row.stream_id);
+                since = sqlNow();
+                await db.run("INSERT INTO rundown_picture_charges (idem_key, stream_id, run_id, cost_usd, ceiling_usd, basis) VALUES (?, ?, NULL, ?, ?, 'open')",
+                    [baseKey(key), Number(row.stream_id), ceiling == null ? 0 : ceiling, ceiling]);
+            }
+            if (!await write('UPDATE rundown_pictures SET idem_key = ?, inflight_since = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',
+                [key, since, promptHash, model, size, row.stream_id])) throw FENCED;
+            return { key, since, ceiling };
+        });
+    } catch (e) {
+        if (e === FENCED) return { fenced: true };
+        throw e;
+    }
+}
+
+/**
+ * An ask's end, counted once by its key (AI-ROUTE-02, C2): a measured cost (a picture's, a run that ended without one
+ * but reported a cost, or 0 for an ask AI refused or failed) closes its booking at that cost and adds it to the row; a
+ * picture with no reported cost closes it 'unmeasured' at its ceiling. A booking already measured is never counted again.
+ */
 async function settle(streamId, result) {
-    const cost = Number(result && result.cost_usd) || 0;
-    if (!(cost > 0) || !result.key) return false;
+    const key = baseKey(result && result.key);
+    if (!key) return false;
+    const runId = result.run_id ? String(result.run_id).slice(0, 120) : null;
+    const raw = result.cost_usd;
+    const measured = result.cost_measured !== false && raw !== null && raw !== undefined && raw !== '' && Number.isFinite(Number(raw)) && Number(raw) >= 0;
     return await db.tx(async () => {
-        const ins = await db.run('INSERT INTO rundown_picture_charges (idem_key, stream_id, run_id, cost_usd) VALUES (?, ?, ?, ?) ON CONFLICT (idem_key) DO NOTHING',
-            [String(result.key).slice(0, 220), Number(streamId), result.run_id ? String(result.run_id).slice(0, 120) : null, cost]);
+        if (!measured) {
+            await db.run(`INSERT INTO rundown_picture_charges (idem_key, stream_id, run_id, cost_usd, ceiling_usd, basis) VALUES (?, ?, ?, 0, NULL, 'unmeasured')
+                ON CONFLICT (idem_key) DO UPDATE SET basis = 'unmeasured', run_id = COALESCE(excluded.run_id, rundown_picture_charges.run_id)
+                WHERE rundown_picture_charges.basis = 'open'`, [key, Number(streamId), runId]);
+            return false;
+        }
+        const cost = Number(raw);
+        const ins = await db.run(`INSERT INTO rundown_picture_charges (idem_key, stream_id, run_id, cost_usd, ceiling_usd, basis) VALUES (?, ?, ?, ?, NULL, 'measured')
+            ON CONFLICT (idem_key) DO UPDATE SET cost_usd = excluded.cost_usd, basis = 'measured', run_id = COALESCE(excluded.run_id, rundown_picture_charges.run_id)
+            WHERE rundown_picture_charges.basis <> 'measured'`, [key, Number(streamId), runId, cost]);
         if (!Number(ins && ins.changes)) return false;
-        await db.run('UPDATE rundown_pictures SET cost_usd = COALESCE(cost_usd, 0) + ? WHERE stream_id = ?', [cost, Number(streamId)]);
+        if (cost > 0) await db.run('UPDATE rundown_pictures SET cost_usd = COALESCE(cost_usd, 0) + ? WHERE stream_id = ?', [cost, Number(streamId)]);
         return true;
     });
 }
@@ -236,7 +331,7 @@ function kindOf({ status = 0, code = '', detail = '', in_flight = false, answere
 }
 
 /** A failed ask: its HTTP status (0: none came back), AI's code and words as they were, the key it was asked under. */
-function failure({ status = 0, code = '', detail = '', retry_after_seconds = null, in_flight = false, answered = false, key = null, prefix = '' }) {
+function failure({ status = 0, code = '', detail = '', retry_after_seconds = null, in_flight = false, answered = false, key = null, prefix = '', cost_usd = null, run_id = null, ran = false }) {
     const c = String(code || 'ai.image_failed').slice(0, 80);
     const d = String(detail || c).replace(/\s+/g, ' ').trim().slice(0, 300);
     const st = Number(status) || 0;
@@ -244,6 +339,9 @@ function failure({ status = 0, code = '', detail = '', retry_after_seconds = nul
     return {
         ok: false, status: st, code: c, reason: d, kind, key, in_flight: kind === 'in_flight', answered: !!answered,
         retry_after_seconds: Number(retry_after_seconds) || null,
+        // What AI measured the ended work cost, or null when it reported nothing.
+        // ran: the run succeeded without a usable picture (a stub or blank answer): with no cost reported it is not free.
+        cost_usd: cost_usd == null ? null : Number(cost_usd), run_id: run_id || null, ran: !!ran,
         // The receipt keeps the status and code whatever the words say.
         detail: `${prefix}${d} [${c}${st ? ` ${st}` : ''}]`.slice(0, 400),
     };
@@ -266,12 +364,13 @@ async function make(prompt, settingsNow, capLeft, key) {
             idempotencyKey: key, timeoutMs: 150000,
         });
         if (got && got.ok) return { ...got, fallback: false, key };
-        first = failure({ ...(got || { code: 'ai.image_failed', detail: 'AI did not answer' }), answered: !!got && Number(got.status) > 0, key });
+        first = failure({ ...(got || { code: 'ai.image_failed', detail: 'AI did not answer', in_flight: true }), answered: !!got && Number(got.status) > 0, key });
         // The network has the default image route but not the named model (or no free capacity for it): ask the
         // workflow. Never after a refusal, a cap or allowance, or while the named ask may still be running.
         const transient = first.kind === 'retry' && [404, 503, 0].includes(first.status)
             && /model|provider|route|choice|unavailable|not found/i.test(`${first.code} ${first.reason}`);
-        if (!transient) return first;
+        // Never a second paid ask in one turn: a named ask that reported a cost ends the turn here.
+        if (!transient || first.cost_usd > 0 || first.ran) return first;
     }
     // What is left of the month's cap goes along here too (it was only on the named ask).
     const r = await ai.run('ai.image', { prompt, ...(size ? { size } : {}), n: 1, ...(capLeft != null ? { max_cost_usd: capLeft } : {}) },
@@ -279,11 +378,12 @@ async function make(prompt, settingsNow, capLeft, key) {
     const out = r && !r.synthetic ? ai.usable(r) : null;
     const img = out && Array.isArray(out.images) && out.images.find((i) => i && (i.b64 || i.url));
     if (!img) return routeFailure(r, first, routeKey);
+    const cost = ai.reportedCost(r.usage && r.usage.cost_usd);
     return {
         ok: true, b64: img.b64 || null, url: img.url || null, fallback: true, key: routeKey,
         // The route's own model, or "auto": never the pinned model that just failed (AI-ROUTE-02).
         model: (r.provenance && r.provenance.model) || 'auto (the network route)',
-        cost_usd: Number(r.usage && r.usage.cost_usd) || 0, run_id: r.id || null,
+        cost_usd: cost === null ? 0 : cost, cost_measured: cost !== null, run_id: r.id || null,
     };
 }
 
@@ -295,7 +395,9 @@ const RUN_IN_FLIGHT = new Set(['queued', 'pending', 'running', 'waiting']);
  */
 function routeFailure(r, first, key) {
     const prefix = first ? `${first.reason} [${first.code}${first.status ? ` ${first.status}` : ''}]; then the network route: ` : '';
-    const f = (o) => failure({ ...o, key, prefix });
+    // A run that ended keeps what AI measured it cost (a blank, stub or failed run may still have been paid for).
+    const cost = r && r.status !== 'unanswered' ? require('../ai/ai-service').reportedCost(r.usage && r.usage.cost_usd) : null;
+    const f = (o) => failure({ ...o, key, prefix, cost_usd: cost, run_id: (r && r.id) || null, ran: !!r && ['succeeded', 'cached'].includes(r.status) });
     if (!r) return f({ code: 'ai.unreachable', detail: 'the network route did not answer' });
     if (r.status === 'unanswered') {
         const e = r.error || {};
@@ -380,39 +482,47 @@ async function process(row, { upgrade = false } = {}) {
     // finished ask (refused, failed, unanswered) never lends its key to the next, which would only replay it.
     let keep = { key: null, since: null };
     let asked = false;
-    const monthSpend = await spend();
     const cap = st.monthly_cap_usd;
     if (!v.art) { artNote = `frames only: ${v.reason}`; artRetry = false; }
     else if (!await aiReady()) artNote = 'AI is off or past its budget';
-    else if (cap != null && monthSpend.usd >= cap) { artNote = 'the month cap is reached'; wait = { kind: 'cap', until: nextMonthStart() }; }
     else {
-        const capLeft = cap == null ? null : Math.max(0, cap - monthSpend.usd);
-        // The row's key while its work is not over (running, or paid and not stored); otherwise a new one (v3, 12-21:
-        // AI keeps a run per Idempotency-Key for good, failed ones too, so a key that ended is never asked again).
-        const key = row.idem_key || mintKey(row.stream_id);
-        const since = (row.idem_key && row.inflight_since) || sqlNow();
         const prompt = promptFor(source, st.style);
         const promptHash = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 32);
-        if (!await write('UPDATE rundown_pictures SET idem_key = ?, inflight_since = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',
-            [key, since, promptHash, st.model, st.size, row.stream_id])) return fenced;
-        asked = true;
-        result = await make(prompt, st, capLeft, key).catch((e) => failure({ code: 'ai.image_failed', detail: e && e.message, key }));
-        if (result && result.ok) {
-            // Paid: counted now, once, whatever happens to the picture or the row next.
-            await settle(row.stream_id, result);
-            keep = { key: result.key, since: null };
-            try { artBuf = await pictureBytes(result); } catch (e) { artNote = String(e && e.message || e).slice(0, 300); result = null; }
-        } else {
-            const r = result || failure({ key });
-            result = null;
-            artNote = r.detail;
-            if (r.kind === 'in_flight') {
-                if (Date.now() - sqlMs(since) < INFLIGHT_MAX_MS) { wait = { kind: 'in_flight', until: plus(INFLIGHT_WAIT_MS) }; keep = { key: r.key || key, since }; artNote = `still running: ${r.detail}`; }
-                else artNote = `still running after ${Math.round(INFLIGHT_MAX_MS / 60000)} minutes: ${r.detail}`;
-            } else if (r.kind === 'refused') { artNote = `refused: ${r.detail}`; artRetry = false; }
-            else if (r.kind === 'cap') { artNote = `cap: ${r.detail}`; wait = { kind: 'cap', until: nextMonthStart() }; }
-            else if (r.kind === 'daily') { artNote = `daily allowance: ${r.detail}`; wait = { kind: 'daily', until: nextUtcDay() }; }
-            else if (r.kind === 'quota') { artNote = `allowance: ${r.detail}`; wait = { kind: 'quota', until: plus(Math.max(QUOTA_WAIT_MS, (Number(r.retry_after_seconds) || 0) * 1000)) }; }
+        // Booked before it is sent (C3): the row's own work under its key and ceiling, or new work within the cap.
+        const ask = await book(row, write, { cap, promptHash, model: st.model, size: st.size });
+        if (ask.fenced) return fenced;
+        if (ask.wait) { artNote = ask.note; wait = ask.wait; }
+        else {
+            const { key, since } = ask;
+            asked = true;
+            // An exception once the ask may have gone out is not an answer: the work is in flight under its key (C1).
+            result = await make(prompt, st, ask.ceiling, key).catch((e) => failure({ code: 'ai.image_failed', detail: e && e.message, key, in_flight: true }));
+            if (result && result.ok) {
+                // Made: counted now, once, at what AI measured (or its ceiling when it reported nothing), whatever happens next.
+                await settle(row.stream_id, result);
+                keep = { key: result.key, since: null };
+                try { artBuf = await pictureBytes(result); } catch (e) { artNote = String(e && e.message || e).slice(0, 300); result = null; }
+            } else {
+                const r = result || failure({ key, in_flight: true });
+                result = null;
+                artNote = r.detail;
+                // Ended: what AI measured; 0 for an ask it refused or failed (AI's routes charge no failed run); a run
+                // that succeeded without a usable picture and reported no cost stays at its ceiling (C2). In flight:
+                // still booked open.
+                if (r.kind !== 'in_flight') {
+                    await settle(row.stream_id, { key: r.key || key, cost_usd: r.cost_usd == null ? 0 : r.cost_usd, cost_measured: r.cost_usd != null || !r.ran, run_id: r.run_id });
+                }
+                if (r.kind === 'in_flight') {
+                    keep = { key: r.key || key, since };
+                    if (Date.now() - sqlMs(since) < INFLIGHT_MAX_MS) { wait = { kind: 'in_flight', until: plus(INFLIGHT_WAIT_MS) }; artNote = `still running: ${r.detail}`; }
+                    // Still not known after an hour: a counted try now, but the same key on the next one (C1): one
+                    // run per key, so asking again can only find the work, never buy it twice.
+                    else artNote = `still running after ${Math.round(INFLIGHT_MAX_MS / 60000)} minutes: ${r.detail}`;
+                } else if (r.kind === 'refused') { artNote = `refused: ${r.detail}`; artRetry = false; }
+                else if (r.kind === 'cap') { artNote = `cap: ${r.detail}`; wait = { kind: 'cap', until: nextMonthStart() }; }
+                else if (r.kind === 'daily') { artNote = `daily allowance: ${r.detail}`; wait = { kind: 'daily', until: nextUtcDay() }; }
+                else if (r.kind === 'quota') { artNote = `allowance: ${r.detail}`; wait = { kind: 'quota', until: plus(Math.max(QUOTA_WAIT_MS, (Number(r.retry_after_seconds) || 0) * 1000)) }; }
+            }
         }
     }
     // The key columns this turn writes (none when AI was not asked).
@@ -474,7 +584,7 @@ async function process(row, { upgrade = false } = {}) {
  * A wait, not a try (AI-ROUTE-02): the month's cap, a day's or other allowance, or work still running under its key.
  * The attempts stay as they are. A done picture (an art upgrade) stays done and shown; a pending one stays pending.
  */
-const WAIT_STATUS = { cap: 'cap', daily: 'tomorrow', quota: 'wait', in_flight: 'in_flight' };
+const WAIT_STATUS = { cap: 'cap', daily: 'tomorrow', quota: 'wait', in_flight: 'in_flight', budget: 'budget' };
 async function waitFor(row, write, wait, why, keepStatus, keySql = '', keyVals = []) {
     const label = wait.kind === 'daily' ? 'the daily allowance is used up' : wait.kind === 'cap' ? 'the month cap is reached' : 'waiting';
     const text = String(why || label);
@@ -543,6 +653,7 @@ async function tick({ force = false, streamId = null } = {}) {
 /** The admin view: settings, this month's spend and the recent rows. */
 async function status({ limit = 20 } = {}) {
     const st = await settings();
+    await closeAbandoned();
     const spent = await spend();
     const counts = await db.get(`SELECT
         COUNT(*) FILTER (WHERE status = 'done') AS done,
@@ -556,7 +667,11 @@ async function status({ limit = 20 } = {}) {
         ORDER BY p.updated_at DESC, p.stream_id DESC LIMIT ?`, [Math.max(1, Math.min(100, Number(limit) || 20))]);
     return {
         settings: st,
-        spend: { month: spent.month, usd: spent.usd, cap_usd: st.monthly_cap_usd, remaining_usd: st.monthly_cap_usd == null ? null : Math.max(0, st.monthly_cap_usd - spent.usd), pictures: spent.pictures },
+        spend: {
+            month: spent.month, usd: spent.usd, cap_usd: st.monthly_cap_usd, remaining_usd: st.monthly_cap_usd == null ? null : Math.max(0, st.monthly_cap_usd - spent.usd), pictures: spent.pictures,
+            // Of usd: what AI measured, asks still open at their ceiling, and work that ended with no cost reported at its ceiling.
+            measured_usd: spent.measured_usd, open_usd: spent.open_usd, unmeasured_usd: spent.unmeasured_usd,
+        },
         counts: {
             done: Number(counts && counts.done) || 0, pending: Number(counts && counts.pending) || 0,
             refused: Number(counts && counts.refused) || 0, failed: Number(counts && counts.failed) || 0,
@@ -580,5 +695,5 @@ function stop() { if (typeof _job === 'function') _job(); _job = null; }
 module.exports = {
     settings, SETTINGS, ensure, remake, tick, status, spend, sourceOf, promptFor, verdict,
     start, stop, MODEL_RE, SIZE_RE, OUT_W, OUT_H,
-    _test: { reset() { _busy = false; _warned = 0; }, process, make, pictureBytes, kindOf, MAX_ART_ATTEMPTS, INFLIGHT_MAX_MS },
+    _test: { reset() { _busy = false; _warned = 0; }, process, make, pictureBytes, kindOf, settle, book, closeAbandoned, MAX_ART_ATTEMPTS, INFLIGHT_MAX_MS },
 };
