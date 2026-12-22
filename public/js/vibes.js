@@ -59,6 +59,13 @@ async function _initSubscribe() {
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:${pc.direct ? 'var(--bg-tertiary)' : '#8b5cf6'};color:${pc.direct ? 'var(--text-primary)' : '#fff'};border:1px solid var(--border)" onclick="doSubscribe('${username}','powerchat_site')"><i class="fa-solid fa-bolt"></i> Subscribe via OpenVibe’s PowerChat — $${total.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px">Includes a ${Number(pc.feePct || 0)}% platform fee${pc.direct ? ` — subscribe through ${name}’s own PowerChat above to avoid it` : ''}.</div>`;
     }
+    // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them (100 Vibes = $1).
+    const bal = closed && currentUser ? await api('/funds/balance').catch(() => null) : null;
+    if (closed && !(bal && Number(bal.balance) >= Math.round(price * 100))) {
+        box.replaceChildren(_paymentsClosedNote(closed));
+        if (typeof _appendTiers === 'function') _appendTiers(box, username);
+        return;
+    }
     html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes</button>`;
     // Non-card methods can't be re-charged by the processor, so renewal draws from the
     // Vibes balance — this toggle covers the Vibes and PowerChat buttons.
