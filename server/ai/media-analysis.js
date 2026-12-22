@@ -362,11 +362,12 @@ async function analyzeMedia(src, { streamId = null, userId = null, numFrames = n
 
     let overview = null;
     if ((frames.length || transcript) && await ai.isEnabled() && await ai.bulkWithinBudget()) {
-        // The prompt lives in OpenVibe.AI (workflow live.media.overview). A summary the hard floor refused goes to the
-        // moderators' queue (reason 'summary') rather than vanishing; nothing is published for it.
+        // The prompt lives in OpenVibe.AI (workflow live.media.overview). A summary the hard floor refused is held for
+        // the moderators (reason 'summary', on the VOD's or clip's AI state row, so the overview sweeps leave it)
+        // rather than vanishing; nothing is published for it.
         const o = await require('./ai-service').structured('live.media.overview', { frames: frames.map(f => String(f.description || '').slice(0, 1000)).filter(Boolean).slice(0, 60), transcript: String(transcript || '').slice(0, 200000) }, {
             meter: { kind: 'media_overview', role: 'legacy', ownerUserId: userId },
-            onRefused: (rule) => require('../admin/transcript-flags').recordSummary({ rule, src, ref }),
+            onRefused: (rule) => require('../admin/transcript-flags').holdSummary({ kind: ref && ref.kind, id: ref ? ref.id : null, userId: ref ? ref.userId : null, rule, src }),
         });
         overview = o && o.overview ? String(o.overview).slice(0, 2000) : null;
     }

@@ -451,17 +451,27 @@ async function publishDueRetries(kind) {
 }
 
 /**
- * The hard-floor line media.analyze's overview was refused under, or null. A model that refuses leaves a gap naming
- * policy.floor_refused and AI falls back to an extractive overview built from transcript quotes; an overview a model
- * did write (the paid route after a local refusal) passed the floor and is not held. → 'minors' | … | 'floor' | null
+ * The summary step's verdict on a media.analyze run: the hard-floor line its overview was refused under, or null.
+ * Read before anything checks the run is complete, so a refusal is a moderator review whatever else the run lacks:
+ *  - the whole run refused (failed, typed policy.floor_refused): there is no output at all;
+ *  - the overview names its line (overview.floor.rule), its text blank or not;
+ *  - the summary step's own gap: a model asked for the overview refused (AI's "The local model did not answer
+ *    (policy.floor_refused)" / "The paid provider did not answer (…)"), and no model wrote one after it: AI then falls
+ *    back to an extractive overview that quotes the transcript.
+ * A refusal elsewhere (speech-to-text's or the picture's windows) is not the summary's: the speech path handles it.
+ * An overview a model did write (the paid route after a local refusal) passed the floor. → 'minors' | … | 'floor' | null
  */
-function refusedSummary(out) {
+const SUMMARY_REFUSED_GAP = /^The (?:local model|paid provider) did not answer \(policy\.floor_refused\b/;
+const lineOf = (rule) => String(rule || '').replace(/[^a-z_]/g, '').slice(0, 32) || 'floor';
+function refusedSummary(out, run = null) {
+    if (run && run.status === 'failed') {
+        const whole = aiService.refusalRule(run);
+        if (whole) return lineOf(whole);
+    }
     const ov = out && out.overview;
-    if (!ov) return null;
-    const named = ov.floor && ov.floor.rule;
-    if (named) return String(named).replace(/[^a-z_]/g, '').slice(0, 32) || 'floor';
-    if (ov.source === 'local_model' || ov.source === 'paid') return null;
-    return Array.isArray(out.gaps) && out.gaps.some(g => /policy\.floor_refused/.test(String(g))) ? 'floor' : null;
+    if (ov && ov.floor && ov.floor.rule) return lineOf(ov.floor.rule);
+    if (ov && (ov.source === 'local_model' || ov.source === 'paid') && typeof ov.text === 'string' && ov.text.trim()) return null;
+    return out && Array.isArray(out.gaps) && out.gaps.some(g => SUMMARY_REFUSED_GAP.test(String(g))) ? 'floor' : null;
 }
 
 async function analyze(kind, item) {
@@ -544,10 +554,22 @@ async function analyze(kind, item) {
             return null;
         }
         const out = aiService.usable(run);
-        if (!out || !out.overview || typeof out.overview.text !== 'string' || !out.overview.text.trim() || !out.transcript || !Array.isArray(out.transcript.segments)) {
+        // The summary step's verdict first: a refused summary (the whole run, a blank overview, or the summary's own
+        // gap) is a moderator review, not an incomplete run to retry for ever.
+        const refusedRule = refusedSummary(out, run);
+        const hasTranscript = !!(out && out.transcript && Array.isArray(out.transcript.segments));
+        if (!refusedRule && (!out || !out.overview || typeof out.overview.text !== 'string' || !out.overview.text.trim() || !hasTranscript)) {
             throw new Error((run && run.error && (run.error.code || run.error.detail)) || (run && run.status) || 'no usable media.analyze result');
         }
         if (await superseded()) return null;
+        if (refusedRule) {
+            // Held on the state row by this generation (a stale result holds nothing and stores nothing); the queue row
+            // follows, and a failed queue write is repaired from the hold. A failed hold throws: nothing is published.
+            const held = await require('../admin/transcript-flags').holdSummary({ kind, id: item.id, userId: item.user_id,
+                rule: refusedRule, src: mediaUrl, attempt: attemptNo, token: vodGeneration ? vodGeneration.token : null });
+            if (!held) return null;
+            console.warn(`[AI media] ${kind} ${item.id}: the model refused to summarise it (${refusedRule}); overview held for moderator review${held.fresh ? '' : ' (already held)'}`);
+        }
         // The state setters derive ai_overview_short and store segments in the
         // existing [{start,end,text}] JSON format. AI signals/highlights have no
         // corresponding state columns; keep all other Live state untouched.
@@ -557,17 +579,13 @@ async function analyze(kind, item) {
         const analyzedHash = !streamedFallback && expectIngestHash &&
             validAnalyzedHash(out.media_sha256) === expectIngestHash ? expectIngestHash : null;
         const completedVodProof = vodProof && analyzedHash === vodProof.hash ? vodProof : null;
-        const overview = out.overview.text.trim();
-        const segments = out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text }));
-        // The model refused to summarise it (the hard floor): AI's fallback quotes the transcript, so it is not
-        // published. Staff review the recording instead; the transcript and its tracks go on as usual.
-        const refusedRule = refusedSummary(out);
-        if (refusedRule) {
-            await require('../admin/transcript-flags').recordSummary({ rule: refusedRule, src: mediaUrl, ref: { kind, id: item.id, userId: item.user_id } });
-            console.warn(`[AI media] ${kind} ${item.id}: the model refused to summarise it (${refusedRule}); overview held for moderator review`);
-        }
+        const overview = out && out.overview && typeof out.overview.text === 'string' ? out.overview.text.trim() : '';
+        const segments = hasTranscript ? out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text })) : [];
+        // A refused summary is not published (AI's fallback quotes the transcript), nor is any overview of content whose
+        // summary is held for review: staff decide. The transcript and its tracks go on as usual.
+        const overviewHeld = !!refusedRule || !!(state && state.ai_overview_review);
         // An overview Live already has (a model's, or a person's edit) is kept: AI's fills only a missing one.
-        if (!refusedRule && (!state || !String(state.ai_overview || '').trim())) {
+        if (!overviewHeld && overview && (!state || !String(state.ai_overview || '').trim())) {
             if (kind === 'vod') await db.setVodAiOverview(item.id, overview);
             else {
                 await db.setClipAiOverview(item.id, { overview });
@@ -575,8 +593,10 @@ async function analyze(kind, item) {
                 require('./clip-title').soon(item.id);
             }
         }
-        const partialSpeech = Array.isArray(out.gaps) && out.gaps.some(g => /^Speech-to-text failed/i.test(String(g)));
-        if (out.transcript.available && !partialSpeech) {
+        const partialSpeech = !!out && Array.isArray(out.gaps) && out.gaps.some(g => /^Speech-to-text failed/i.test(String(g)));
+        // Speech is settled on its own: a refused summary with no (or a partial) transcript still retries speech-to-text
+        // on the transcript's schedule.
+        if (hasTranscript && out.transcript.available && !partialSpeech) {
             const hasSpeech = !!(segments.length || String(out.transcript.text || '').trim());
             if (hasSpeech || !state || !state.ai_transcript_json) {
                 if (kind === 'vod') {
@@ -599,7 +619,7 @@ async function analyze(kind, item) {
             await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
             if (kind === 'clip' && publishOutcome !== 'retry') clipGenerations.delete(clipGenerationKey(item.id, attemptNo));
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
-        } else if (out.streams && out.streams.audio === false) {
+        } else if (out && out.streams && out.streams.audio === false) {
             if (!state || !state.ai_transcript_json) {
                 if (kind === 'vod') {
                     const stored = await db.setVodTranscriptWithProof(item.id, ' ', [], attemptNo, vodGeneration.token, null);
@@ -610,9 +630,9 @@ async function analyze(kind, item) {
             await status(item.id, state && state.ai_transcript_json ? 'done' : 'empty', 'no audio stream');
         } else if (!state || !state.ai_transcript_json) {
             const attempt = await bump(item.id);
-            await status(item.id, 'retry', partialSpeech ? 'AI speech-to-text incomplete' : 'AI speech-to-text unavailable', retryMinutes(attempt));
+            await status(item.id, 'retry', partialSpeech ? 'AI speech-to-text incomplete' : (out ? 'AI speech-to-text unavailable' : 'the analysis was refused; speech-to-text retried'), retryMinutes(attempt));
         }
-        return out;
+        return out || { refused: refusedRule };
     } catch (e) {
         if (await superseded().catch(() => false)) return null;
         const attempt = await bump(item.id);
