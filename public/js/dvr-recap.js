@@ -5,8 +5,10 @@
  * highlights since their departure, offer a compact recap of up to five markers and play them as a short ≤30 s reel
  * before returning to live. Departure and return use the viewer's own position: a viewer who was rewound when they
  * left is offered the highlights from their playhead on, not only those after the live edge. That playhead is read only
- * once it is verified (the source attached and loaded, no seek under way) and through the recording actually attached,
- * which after a rollover to a new part is still the old one; a return waits for it rather than guess the live edge.
+ * once it is verified (the element on the source the player gave it, loaded, no seek under way) and mapped through the
+ * history's own row for that source's recording, which after a rollover to a new part is still the old one; a return
+ * waits for it rather than guess the live edge. How long the viewer was away is wall-clock time; which highlights they
+ * missed runs from their playhead when they left to their playhead now.
  *
  * It reads only the verified marker rows dvr-markers.js already bound to the current recording part/revision
  * (`_dvrMarkerRows(_dvrModel())`), records departures against the verified server clock under the canonical channel
@@ -82,35 +84,49 @@ function _dvrRecapClockMs() {
 }
 
 /**
- * The stream second the rewound video is verifiably at, or null while it cannot be read. Verified means a DVR source
- * is attached (dvrState.playingFrom/dvrSrc) and loaded: a frame at the playhead (readyState ≥ HAVE_CURRENT_DATA) and no
- * seek under way, so a source still loading (its currentTime 0, or the live picture's own clock) is never taken for a
- * position. It maps through the recording actually attached: an earlier part by its own start; the recording part
- * through the bar's model while it is still the bar's recording, and by the old recording's own start once the stream
- * has rolled to a new part (the video keeps playing the old one; the bar's recording part now starts later).
+ * A recording's own start in stream seconds, from the history's row for that VOD: the recording part's (activeAt with
+ * the activeVod the same answer gave) or an earlier part's. Null while the history does not list it yet, as between a
+ * rollover's new VOD and the history that places it: nothing is mapped through another recording's start.
+ */
+function _dvrRecapVodAt(vodId) {
+    if (vodId == null) return null;
+    const id = String(vodId);
+    if (dvrState.activeVod != null && String(dvrState.activeVod) === id && dvrState.activeAt != null) {
+        const at = Number(dvrState.activeAt);
+        return Number.isFinite(at) ? at : null;
+    }
+    const earlier = Array.isArray(dvrState.earlier) ? dvrState.earlier : [];
+    const row = earlier.find((p) => p && p.vodId != null && String(p.vodId) === id);
+    const at = row ? Number(row.at) : NaN;
+    return Number.isFinite(at) ? at : null;
+}
+
+/** Whether the video element is actually on the given source (not the one before it while the new one is set up). */
+function _dvrRecapOnSource(video, src) {
+    const hls = dvrState.dvrHls;
+    if (hls) return hls.media === video;
+    const cur = String(video.currentSrc || video.src || '');
+    return !!cur && cur.indexOf(String(src)) >= 0;
+}
+
+/**
+ * The stream second the rewound video is verifiably at, or null while it cannot be read. Verified means the source the
+ * player last gave the video (dvrState.playingFrom) is still the attached one (dvrSrc), the element is on it (a playlist
+ * still loading its player leaves the previous source on the element), it has a frame at the playhead
+ * (readyState ≥ HAVE_CURRENT_DATA) and no seek is under way. It maps by that source's own recording, through the
+ * history's row for its VOD: after a rollover the video still plays the old recording, which starts earlier than the
+ * bar's new recording part.
  */
 function _dvrRecapPlayheadSec() {
     const from = dvrState.playingFrom;
-    if (!from || !dvrState.dvrSrc) return null;
+    if (!from || !from.src || from.src !== dvrState.dvrSrc) return null;
     const video = typeof document !== 'undefined' && document && typeof document.getElementById === 'function'
         ? document.getElementById('video-element') : null;
-    if (!video || video.seeking || !(Number(video.readyState) >= 2)) return null;
+    if (!video || video.seeking || !(Number(video.readyState) >= 2) || !_dvrRecapOnSource(video, from.src)) return null;
     const local = Number(video.currentTime);
-    if (!Number.isFinite(local) || local < 0) return null;
-    let sec = NaN;
-    const part = dvrState.playingPart;
-    if (part) sec = Number(part.at) + local;
-    else if (from.vodId != null && dvrState.vodId != null && String(from.vodId) !== String(dvrState.vodId)) {
-        const earlier = Array.isArray(dvrState.earlier) ? dvrState.earlier : [];
-        const old = earlier.find((p) => p && p.vodId != null && String(p.vodId) === String(from.vodId));
-        sec = Number(old ? old.at : from.at) + local;
-    } else {
-        if (typeof _dvrModel !== 'function') return null;
-        try {
-            const m = _dvrModel();
-            if (m && typeof m.at === 'function') sec = Number(m.at(null, local));
-        } catch { return null; }
-    }
+    const at = _dvrRecapVodAt(from.vodId);
+    if (at == null || !Number.isFinite(local) || local < 0) return null;
+    const sec = at + local;
     return Number.isFinite(sec) && sec >= 0 ? sec : null;
 }
 
@@ -132,8 +148,8 @@ function _dvrRecapWatchedMs() {
 
 /**
  * Where a departure is checkpointed (it cannot wait): the verified watched moment; while a rewound playhead cannot be
- * read, the later of the last verified reading for the same attached source and the moment its seek asked for (both
- * reached or not yet passed, so nothing unseen is skipped); the live edge only when there is nothing attached at all.
+ * read, the later of the last verified reading for the same attached source and the moment its seek asked for (when its
+ * recording is placed by the history); the live edge only when neither is known.
  */
 function _dvrRecapDepartureMs() {
     const watched = _dvrRecapWatchedMs();
@@ -142,23 +158,42 @@ function _dvrRecapDepartureMs() {
     if (live == null) return null;
     const from = dvrState.isLive === false ? dvrState.playingFrom : null;
     if (!from) return live;
-    const start = Number(dvrState.streamStartTime);
-    let ms = Number.isFinite(from.targetSec) && from.targetSec >= 0 ? start + from.targetSec * 1000 : NaN;
+    const at = _dvrRecapVodAt(from.vodId);
+    const t = Number(from.t);
+    let ms = at != null && Number.isFinite(t) && t >= 0 ? Number(dvrState.streamStartTime) + (at + t) * 1000 : NaN;
     const last = dvrRecapState.lastPlayhead;
     if (last && last.from === from && Number.isFinite(last.ms) && !(last.ms <= ms)) ms = last.ms;
     return Number.isFinite(ms) ? Math.min(live, ms) : live;
 }
 
-function _dvrRecapLoadLast() {
+/**
+ * The departure checkpoint: { wall, seen } — the verified live moment the viewer left at (how long they were away is
+ * measured from it, on the wall clock) and the moment they were watching then (the highlights after it are the missed
+ * ones). Stored as "wall,seen", or one number when they are the same moment (a viewer at live, or an older checkpoint).
+ */
+function _dvrRecapLoad() {
     const key = _dvrRecapStorageKey();
-    if (!key) return 0;
-    try { return Number(localStorage.getItem(key)) || 0; } catch { return 0; }
+    if (!key) return null;
+    let raw = null;
+    try { raw = localStorage.getItem(key); } catch { return null; }
+    const [wall, seen] = String(raw == null ? '' : raw).split(',').map(Number);
+    if (!(wall > 0)) return null;
+    return { wall, seen: seen > 0 ? Math.min(seen, wall) : wall };
 }
 
-function _dvrRecapSaveLast(ms = _dvrRecapClockMs()) {
+/** The watched moment of the departure checkpoint (0: none). */
+function _dvrRecapLoadLast() {
+    const cp = _dvrRecapLoad();
+    return cp ? cp.seen : 0;
+}
+
+/** Save the checkpoint: the watched moment `ms`, left at the verified live moment `wall` (the same moment at live). */
+function _dvrRecapSaveLast(ms = _dvrRecapClockMs(), wall = ms) {
     const key = _dvrRecapStorageKey();
     if (!key || !Number.isFinite(ms) || ms <= 0) return false;
-    try { localStorage.setItem(key, String(Math.round(ms))); return true; } catch { return false; }
+    const seen = Math.round(ms);
+    const left = Number.isFinite(wall) ? Math.round(wall) : seen;
+    try { localStorage.setItem(key, left > seen ? `${left},${seen}` : String(seen)); return true; } catch { return false; }
 }
 
 /** Identity of the original live player (stream session), stable across marker-feed refreshes. */
@@ -195,10 +230,15 @@ function _dvrRecapSessionKey() {
     ]);
 }
 
-/** Up to five validated highlight rows missed since lastSeenMs, oldest first; empty until away long enough. */
-function _dvrRecapCollect(lastSeenMs, nowMs) {
+/**
+ * Up to five validated highlight rows between the watched moments lastSeenMs and nowMs, oldest first; empty until away
+ * long enough. How long the viewer was away is wall-clock time (awayMs; by default the span itself): a rewound viewer
+ * who comes back after 5 s is not "away" because their playhead was far behind, and one away for 45 s whose playhead
+ * moved 20 s still missed what it passed.
+ */
+function _dvrRecapCollect(lastSeenMs, nowMs, awayMs = nowMs - lastSeenMs) {
     if (typeof dvrState === 'undefined' || !dvrState || !Array.isArray(dvrState.markers)) return [];
-    if (!Number.isFinite(lastSeenMs) || !Number.isFinite(nowMs) || nowMs - lastSeenMs < DVR_RECAP_MIN_AWAY_MS) return [];
+    if (!Number.isFinite(lastSeenMs) || !Number.isFinite(nowMs) || !(awayMs >= DVR_RECAP_MIN_AWAY_MS)) return [];
     const start = Number(dvrState.streamStartTime) || 0;
     if (!start || typeof _dvrModel !== 'function' || typeof _dvrMarkerRows !== 'function') return [];
     let rows = [];
@@ -313,7 +353,7 @@ function _dvrRecapRecordDeparture(kind = 'route') {
     _dvrRecapHide(false);
     // Checkpoint where the viewer was watching, not the live edge: a rewound viewer has not seen the highlights
     // between their playhead and live yet.
-    return _dvrRecapSaveLast(_dvrRecapDepartureMs());
+    return _dvrRecapSaveLast(_dvrRecapDepartureMs(), _dvrRecapClockMs());
 }
 
 /** A route departure waits for the departed mini-player to go away (a new player session) before rearming. */
@@ -444,11 +484,12 @@ function _dvrRecapCheck() {
     // (the arrival stays pending and the 3 s poll asks again) rather than consume the arrival or guess live.
     const now = _dvrRecapWatchedMs();
     if (now == null) return false;
-    const last = _dvrRecapLoadLast();
+    const last = _dvrRecapLoad();
     if (!last) { dvrRecapState.arrivalPending = false; return false; }
     // Wait for the verified marker feed to resolve for this session before deciding.
     if (!Array.isArray(dvrState.markers)) return false;
-    const rows = _dvrRecapCollect(last, now);
+    // Away: wall clock to wall clock. Missed: playhead to playhead.
+    const rows = _dvrRecapCollect(last.seen, now, _dvrRecapClockMs() - last.wall);
     dvrRecapState.arrivalPending = false;
     if (!rows.length) return false;
     return _dvrRecapShow(rows);

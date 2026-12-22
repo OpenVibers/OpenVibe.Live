@@ -713,10 +713,10 @@ let dvrState = {
     earlier: [],         // every part before the recording one: [{ vodId, at, end, src, hls, playable }] (at/end: stream
                          // seconds; end: null or playable: false → nothing to play it with, it stays on the bar)
     activeAt: null,      // where the recording part starts, in stream seconds (null: no history, the bar is that part)
+    activeVod: null,     // the recording part's VOD id, as the same history gave it with activeAt
+    hlsVod: null, fileVod: null,   // the VOD each of hlsUrl and vodFile was set for
     playingPart: null,   // the earlier part playing while rewound, or null for the recording part
-    playingFrom: null,   // what the rewound video was attached to: { vodId, at, targetSec } (the recording's VOD and its
-                         // start, in stream seconds, when attached; targetSec: the stream second the seek asked for). A
-                         // recording that rolls to a new part keeps playing the old one, which the bar no longer maps.
+    playingFrom: null,   // what the rewound video was given: { src, vodId, t } (the source, its VOD, the seek's own time)
     partEnds: {},        // a finished part's end, read from its own recording's length, by VOD id (the history may not carry it)
     recorded: null,      // seconds of the recording part its DVR playlist really has (null: not measured yet)
     serverNow: null,     // the stream's elapsed time as the server told it (history now_sec), and when it said so
@@ -3187,6 +3187,7 @@ async function pollDVR(streamId) {
             dvrState.vodId = vod.id;
             if (vod.file_path) {
                 dvrState.vodFile = `/api/vods/${Number(vod.id)}/file`;
+                dvrState.fileVod = vod.id;
             }
 
             // Fetch live-info for seekable status and duration
@@ -3198,6 +3199,7 @@ async function pollDVR(streamId) {
                 const hlsUrl = typeof info.dvr_hls === 'string' && /^https:\/\//.test(info.dvr_hls) ? info.dvr_hls : null;
                 if (hlsUrl !== dvrState.hlsUrl) dvrState.recorded = null;   // another recording part: its playlist starts again
                 dvrState.hlsUrl = hlsUrl;
+                dvrState.hlsVod = vod.id;
                 // The bar may only offer what the playlist really has (its own total), not the recording's wall clock.
                 if (hlsUrl) await _probeDvrPlaylist();
                 if (!alive()) return;
@@ -3278,6 +3280,7 @@ async function _pollDvrParts(streamId) {
     if (h && Number.isFinite(h.now_sec)) { dvrState.serverNow = h.now_sec; dvrState.serverNowAt = Date.now(); }
     const rec = parts.find((p) => p.recording) || null;
     dvrState.activeAt = rec ? rec.at : null;
+    dvrState.activeVod = rec ? rec.vod_id : null;
     const before = rec ? parts.filter((p) => !p.recording && p.at < rec.at) : [];
     const earlier = await Promise.all(before.map(async (p) => {
         const src = typeof p.src === 'string' && /^https:\/\//.test(p.src) ? p.src : null;
@@ -4108,12 +4111,6 @@ function switchToDVR(targetTime, part = null) {
     // its first segment arrives before the element is ready. The click is lost.
     if (leavingLive) video.srcObject = null;
     dvrState.playingPart = part;
-    const attachedAt = part ? Number(part.at) || 0 : (dvrState.activeAt != null ? Number(dvrState.activeAt) || 0 : 0);
-    dvrState.playingFrom = {
-        vodId: part ? (part.vodId != null ? part.vodId : null) : (dvrState.vodId != null ? dvrState.vodId : null),
-        at: attachedAt,
-        targetSec: attachedAt + (Number(targetTime) || 0),
-    };
     if (part) {
         if (part.hls) _playDvrHls(video, targetTime, part.src);
         else _playDvrFile(video, targetTime, part.src);
@@ -4136,12 +4133,19 @@ function _dvrPartEnded() {
     _dvrSeekBar(at - _dvrSpan().start + 0.01);
 }
 
+/** Record the source the rewound video is given and its VOD (the part's, or the recording's as paired with that URL). */
+function _dvrGave(src, t) {
+    const p = dvrState.playingPart;
+    dvrState.playingFrom = { src, t, vodId: p ? p.vodId : src === dvrState.hlsUrl ? dvrState.hlsVod : dvrState.fileVod };
+}
+
 /** The recording's HTTP file (Media serves a seekable copy of it while it records). */
 function _playDvrFile(video, targetTime, src = null) {
     const file = src || dvrState.vodFile;
     if (!file) return;
     _destroyDvrHls();
     dvrState.dvrSrc = file;
+    _dvrGave(file, targetTime);
     video.src = src ? src : `${file}?t=${Date.now()}`;
     if (src) video.addEventListener('ended', _dvrPartEnded, { once: true });
     video.addEventListener('loadedmetadata', function _seekOnLoad() {
@@ -4159,6 +4163,7 @@ function _playDvrFile(video, targetTime, src = null) {
  */
 function _playDvrHls(video, targetTime, src = null) {
     const url = src || dvrState.hlsUrl;
+    _dvrGave(url, targetTime);
     if ((dvrState.dvrHls || dvrState.dvrNative) && dvrState.dvrSrc === url) { video.currentTime = targetTime; video.play().catch(() => {}); return; }
     _destroyDvrHls();
     dvrState.dvrSrc = url;
@@ -4297,7 +4302,7 @@ function destroyDVR() {
     dvrState.partEnds = {};
     dvrState.activeAt = null;
     dvrState.playingPart = null;
-    dvrState.playingFrom = null;
+    dvrState.playingFrom = dvrState.activeVod = dvrState.hlsVod = dvrState.fileVod = null;
     dvrState.recorded = null;
     dvrState.serverNow = null;
     dvrState.serverNowAt = 0;
