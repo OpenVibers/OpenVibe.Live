@@ -85,8 +85,27 @@ function fixture() {
 
 const app = express();
 app.get('/featured.js', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/js/home-featured.js')));
-// flv.js's script request never answers: a stalled load is the start deadline's to end.
-app.get('/js/vendor/flv-1.6.2.min.js', () => {});
+// flv.js's script request never answers: a stalled load is the start deadline's to end. Each request that reaches the
+// server is logged, so the page can tell a fresh request from a retry that rejoined the hung one.
+const flvAsked = [];
+const flvWaiters = new Set();
+app.get('/js/vendor/flv-1.6.2.min.js', (req) => {
+    flvAsked.push(req.originalUrl);
+    for (const wake of flvWaiters) wake();
+});
+// The requests so far (then forgotten), answered once `min` have arrived or after 3 s with what there is.
+app.get('/flv-asked', (req, res) => {
+    const min = Number(req.query.min) || 0;
+    const answer = () => {
+        flvWaiters.delete(check);
+        clearTimeout(timer);
+        res.json(flvAsked.splice(0));
+    };
+    const check = () => { if (flvAsked.length >= min) answer(); };
+    const timer = setTimeout(answer, 3000);
+    flvWaiters.add(check);
+    check();
+});
 app.get('/featured.css', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/css/features/featured.css')));
 for (const file of ['ov-labels.js', 'ov-labels.css']) {
     app.get('/' + file, (_req, res) => res.sendFile(path.join(path.dirname(require.resolve('openvibe-shared')), file)));
@@ -383,28 +402,117 @@ async function exercise() {
         });
     }
     // 12-22 review (2): flv.js's script load is part of the start, so a load that stalls ends at the 10 s deadline.
-    await run('FLV stalled script load obeys the start deadline', async () => {
+    // 12-22 second review (2): the deadline retires the stalled script, and the retry asks the server again under a URL
+    // of its own (a new element for the same URL would rejoin the hung request); the retired load arriving late starts
+    // nothing.
+    await run('FLV stalled script load is retired and asked for again', async () => {
         const flv = window.flvjs;
+        const sel = 'script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]';
+        const asked = async (min) => (await fetch('/flv-asked?min=' + min)).json();
         try {
             delete window.flvjs;
+            await asked(0);
             await mount(null, '', false, 'rtmp');
-            const script = one('script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]');
-            check(script && !video(), 'the relay waits for flv.js');
+            const first = one(sel);
+            check(first && !video(), 'the relay waits for flv.js');
             fire(10000);
             await settle();
+            check(!first.isConnected, 'the start deadline retires the stalled script');
             still();
             fire(4000);
             await settle();
-            check(document.querySelectorAll('script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]').length === 1 && !video(), 'the retry waits on the same script');
+            const retry = one(sel);
+            check(retry && retry !== first && document.querySelectorAll(sel).length === 1 && !video(), 'the retry loads a fresh script element');
+            const urls = await asked(2);
+            check(urls.length === 2 && urls[0] !== urls[1], 'the retry makes a request of its own, got: ' + urls.join(' '));
             window.flvjs = flv;
-            script.dispatchEvent(new Event('load'));
+            first.dispatchEvent(new Event('load'));
+            await settle();
+            check(!video() && one('.hf-frame'), 'the retired load arriving late started nothing');
+            retry.dispatchEvent(new Event('load'));
             await settle();
             await playable();
         } finally {
             window.flvjs = flv;
-            one('script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]')?.remove();
+            document.querySelectorAll(sel).forEach(s => s.remove());
         }
     });
+    // 12-22 second review (1): a start is a frame and an accepted play(), in either order; a refusal that lands with the
+    // frame (the same checkpoint, before the card could promote it) fails the start instead of being lost.
+    const showFrame = v => {
+        Object.defineProperties(v, {
+            readyState: { configurable: true, value: 2 }, videoWidth: { configurable: true, value: 320 },
+            videoHeight: { configurable: true, value: 180 },
+        });
+        v.dispatchEvent(new Event('loadeddata'));
+    };
+    const realPlay = HTMLMediaElement.prototype.play;
+    const deferPlays = () => {
+        const plays = new Map();
+        HTMLMediaElement.prototype.play = function () { return new Promise((resolve, reject) => plays.set(this, { resolve, reject })); };
+        return plays;
+    };
+    const pending = (v, why) => check(v?.isConnected && getComputedStyle(v).visibility === 'hidden' && !sound(), why);
+    for (const kind of ['FLV', 'hls.js']) {
+        const start = () => (kind === 'FLV' ? mount(null, '', false, 'rtmp') : mount(playlist));
+        await run(kind + ' frame, then play accepted', async () => {
+            try {
+                const plays = deferPlays();
+                await start();
+                const v = video();
+                check(plays.has(v), 'the player asked to play');
+                showFrame(v);
+                await settle();
+                pending(v, 'a frame while play() is unsettled is not a start');
+                plays.get(v).resolve();
+                await settle();
+                check(video() === v && getComputedStyle(v).visibility === 'visible' && sound() === 'Unmute', 'frame and accepted play promote the player');
+            } finally {
+                HTMLMediaElement.prototype.play = realPlay;
+            }
+        });
+        await run(kind + ' play accepted, then frame', async () => {
+            try {
+                const plays = deferPlays();
+                await start();
+                const v = video();
+                plays.get(v).resolve();
+                await settle();
+                pending(v, 'an accepted play() without a frame is not a start');
+                showFrame(v);
+                await settle();
+                check(video() === v && getComputedStyle(v).visibility === 'visible' && sound() === 'Unmute', 'accepted play and frame promote the player');
+            } finally {
+                HTMLMediaElement.prototype.play = realPlay;
+            }
+        });
+        await run(kind + ' play refused with the frame', async () => {
+            try {
+                const plays = deferPlays();
+                await start();
+                const v = video();
+                showFrame(v);
+                plays.get(v).reject(new DOMException('autoplay refused', 'NotAllowedError'));
+                await settle();
+                check(!v.isConnected && v.engine.destroyed && !sound(), 'a refusal with the frame releases the start, no sound control');
+                if (kind === 'FLV') {
+                    still();
+                    HTMLMediaElement.prototype.play = realPlay;
+                    fire(4000);
+                    await settle();
+                } else {
+                    // hls.js refused: the browser's own HLS gets its turn, still a start of its own.
+                    const fallback = video();
+                    pending(fallback, 'the native HLS fallback waits for its own start');
+                    plays.get(fallback).resolve();
+                    HTMLMediaElement.prototype.play = realPlay;
+                }
+                await playable();
+            } finally {
+                HTMLMediaElement.prototype.play = realPlay;
+            }
+        });
+    }
     // 12-22 review (3): a refused play() keeps the still (no paused frame with a sound control) and the card retries.
     await run('FLV autoplay refusal keeps the still', async () => {
         const proto = HTMLMediaElement.prototype;
