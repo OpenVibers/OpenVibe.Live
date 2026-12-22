@@ -24,6 +24,15 @@
 //       opened again, leaves the top layer and closes; one that arrives after Sign Up replaced Donate is closed and never
 //       takes Sign Up's focus (3b);
 //   (7) a stale balance reply changes neither the balance nor the page's Vibes scale (what a typed amount is worth).
+// 12-21 review of #1674 on f2cd69d8:
+//   (8) a Wallet Donate asked for, whose Donate closed, was replaced by Sign Up or was opened again before it could mount
+//       (its script, or the window's script, still on the way), never mounts: in the shared window and in ov-wallet.js's
+//       own <dialog> (where ov-window.js cannot load), it takes no focus, and the native one never leaves Sign Up inert;
+//   (9) the native <dialog> Wallet over Donate: above it, Escape gives focus back inside Donate, and when Sign Up replaces
+//       Donate it closes and Sign Up takes the click;
+//   (5b) with another Wallet on the page under the dialog, mounted before or after Donate's, the keyboard is Donate's
+//       Wallet's: focus is in it (and goes back to it when anything gives it to the other), and Escape closes it, not the
+//       hidden one, which stays.
 //   node test/modal-top-layer-chrome.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -93,6 +102,11 @@ const slowOnce = new Set(['ov-window.css']);
 let holdWallet = false;
 const parked = [];
 const releaseWallet = () => { holdWallet = false; parked.splice(0).forEach((go) => go()); };
+// The window's script (ov-window.js, which ov-wallet.js loads before it mounts) waits while the test holds it, and with
+// failWindow answers 404: ov-wallet.js then mounts in its own modal <dialog>
+let holdWindow = false, failWindow = false;
+const parkedWindow = [];
+const releaseWindow = () => { holdWindow = false; parkedWindow.splice(0).forEach((go) => go()); };
 const server = http.createServer((req, res) => {
     const url = req.url.split('?')[0];
     const send = (type, body, status = 200) => { res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
@@ -107,6 +121,11 @@ const server = http.createServer((req, res) => {
         const name = path.basename(file);
         if (slowOnce.delete(name)) { setTimeout(() => send(type, fs.readFileSync(file)), 500); return; }
         if (holdWallet && /^ov-wallet.*\.js$/.test(name)) { parked.push(() => send(type, fs.readFileSync(file))); return; }
+        if (/^ov-window.*\.js$/.test(name) && (holdWindow || failWindow)) {
+            const answer = () => (failWindow ? send('text/plain', '', 404) : send(type, fs.readFileSync(file)));
+            if (holdWindow) parkedWindow.push(answer); else answer();
+            return;
+        }
         return send(type, fs.readFileSync(file));
     }
     if (url === '/') return send('text/html', page);
@@ -122,9 +141,11 @@ const server = http.createServer((req, res) => {
             slowOnce.add('ov-window.css');
             const p = await h.openPage(browser, await browser.newContext(), { width: w, height: ht, block: ['*://openvibe.network/*', '*://*.openvibe.network/*'] });
             await p.goto(base, { maxMs: 8000 });
+            let keyPage = null;   // the page the key goes to (the first page, then each fresh one)
             const key = async (k, code, vk) => {
-                await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code, windowsVirtualKeyCode: vk });
-                await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: vk });
+                const on = keyPage || p;
+                await on.send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code, windowsVirtualKeyCode: vk });
+                await on.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: vk });
             };
             const click = async (selector) => {
                 const r = await p.evaluate(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
@@ -278,6 +299,7 @@ const server = http.createServer((req, res) => {
                 const q = await h.openPage(browser, await browser.newContext(), { width: w, height: ht, block: ['*://openvibe.network/*', '*://*.openvibe.network/*'] });
                 await q.goto(base, { maxMs: 8000 });
                 // Donate with Vibes (no Wallet of its own), its balance painted; every _initDonateModal run is kept to wait on
+                keyPage = q;
                 await q.evaluate(`(async () => {
                     window.__inits = []; const init = _initDonateModal;
                     _initDonateModal = function () { const r = init.apply(this, arguments); __inits.push(r); return r; };
@@ -376,21 +398,13 @@ const server = http.createServer((req, res) => {
             await q.evaluate(`showModal('register'); document.querySelector('#modal-content a.btn').id = 'signup-go'; document.getElementById('signup-go').focus()`);
             const lateOverSignUp = await q.evaluate(LATE(`document.querySelector('#modal-content a.btn')`));
             assert.deepEqual(lateOverSignUp, { lifted: false, hit: true }, `${w}: a layer that turns up after Sign Up replaced Donate stays under Sign Up`);
-            await q.evaluate(`document.getElementById('late-layer').remove(); window.__focusLog = []; document.addEventListener('focusin', (e) => __focusLog.push(e.target.closest('.ovw') ? 'wallet' : (e.target.id || e.target.tagName)), true)`);
+            // the Wallet Donate asked for, let go now, never mounts over Sign Up: (8), in both renderers
             releaseWallet();
-            // the Wallet Donate asked for arrives (its window is mounted, so it came) and is closed: Sign Up keeps its button
-            // and its focus
-            await h.eventually(async () => {
-                const s = await q.evaluate(`(() => { const a = document.getElementById('signup-go').getBoundingClientRect();
-                    return { came: __focusLog.includes('wallet'), wallet: document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]').length,
-                        signUpHit: !!document.elementFromPoint(a.left + a.width / 2, a.top + a.height / 2)?.closest('#signup-go'), focus: document.activeElement.id }; })()`);
-                assert.deepEqual(s, { came: true, wallet: 0, signUpHit: true, focus: 'signup-go' }, `${w}: the Wallet Donate asked for arrives after Sign Up replaced it, is closed, and Sign Up keeps its button and focus`);
-            }, { timeout: 8000 });
             await q.close();
 
             // ── (5) another Wallet on its way, before Donate's and after it: Donate's own (told apart here by its note) is
             // the one above Donate, the other is not lifted, and Donate's Close gives focus back inside Donate
-            for (const order of ['other first', 'Donate first']) {
+            for (const [order, how] of [['other first', 'Escape'], ['Donate first', 'Escape'], ['other first', 'Close'], ['Donate first', 'Close']]) {
                 q = await fresh();
                 holdWallet = true;
                 await q.evaluate(`(() => {
@@ -415,10 +429,24 @@ const server = http.createServer((req, res) => {
                     return s;
                 }, { timeout: 8000 });
                 assert.ok(both);
-                await clickOn(q, '#wallet-donate .ovw-x');
+                // (5b) the keyboard is Donate's Wallet's, whichever Wallet mounted last: focus is in it, and goes back to it
+                // when anything gives it to the hidden one
                 await h.eventually(async () => {
-                    const s = await q.evaluate(`({ gone: !document.getElementById('wallet-donate'), inDonate: document.getElementById('modal-overlay').contains(document.activeElement) && !!document.getElementById('donate-balance-line') })`);
-                    assert.deepEqual(s, { gone: true, inDonate: true }, `${w} ${order}: Donate's Wallet closed and focus is back inside Donate`);
+                    assert.equal(await q.evaluate(`document.getElementById('wallet-donate').contains(document.activeElement)`), true,
+                        `${w} ${order}: focus is in Donate's Wallet, the one that is up, not the hidden one`);
+                }, { timeout: 4000 });
+                const pulled = await q.evaluate(`(() => {
+                    const other = [...document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]')].find((x) => x.id !== 'wallet-donate');
+                    other.querySelector('.ovw-x').focus();
+                    return { inMine: document.getElementById('wallet-donate').contains(document.activeElement), inOther: other.contains(document.activeElement) };
+                })()`);
+                assert.deepEqual(pulled, { inMine: true, inOther: false }, `${w} ${order}: focus given to the hidden Wallet goes back to Donate's`);
+                if (how === 'Escape') await key('Escape', 'Escape', 27); else await clickOn(q, '#wallet-donate .ovw-x');
+                await h.eventually(async () => {
+                    const s = await q.evaluate(`({ gone: !document.getElementById('wallet-donate'),
+                        other: [...document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]')].filter((x) => !x.classList.contains('is-out')).map((x) => x.matches(':popover-open')),
+                        inDonate: document.getElementById('modal-overlay').contains(document.activeElement) && !!document.getElementById('donate-balance-line') })`);
+                    assert.deepEqual(s, { gone: true, other: [false], inDonate: true }, `${w} ${order}, ${how}: Donate's Wallet closed (the hidden one stays, under the dialog) and focus is back inside Donate`);
                 }, { timeout: 4000 });
                 await q.close();
             }
@@ -448,8 +476,90 @@ const server = http.createServer((req, res) => {
                 }, { timeout: 4000 });
                 await q.close();
             }
+
+            // ── (8) a Wallet Donate asked for never mounts once its Donate is gone (closed, replaced by Sign Up, opened again)
+            // while its script, or the window's script, is still on the way: in the shared window and in ov-wallet.js's own
+            // modal <dialog>. Nothing of it reaches the page, it takes no focus, and Sign Up is never left inert.
+            const WALLETS = `'.ovw[data-ov-window="ov-wallet"], dialog.ov-wallet'`;
+            for (const renderer of ['window', 'native']) {
+                for (const held of ['wallet script', 'window script']) {
+                    for (const [what, next] of [['closed', `(closeModal(), document.getElementById('page-donate'))`],
+                        ['replaced by Sign Up', `(showModal('register'), document.querySelector('#modal-content a.btn'))`],
+                        ['opened again', `(closeModal(), showModal('donate'), document.querySelector('#modal-content button[data-vibes-units="100"]'))`]]) {
+                        const label = `${w} ${renderer}, ${held} held, Donate ${what}`;
+                        q = await fresh();
+                        failWindow = renderer === 'native';
+                        if (held === 'wallet script') holdWallet = true; else holdWindow = true;
+                        await q.evaluate(`(() => {
+                            ${BUY}.id = 'donate-buy';
+                            window.__asks = []; const ow = OpenVibeNavbar.openWallet;
+                            OpenVibeNavbar.openWallet = function () { const r = ow.apply(this, arguments);
+                                __asks.push(Promise.resolve(r).then((v) => (v === null ? 'cancelled' : 'opened'), (e) => 'failed: ' + (e && e.message))); return r; };
+                            window.__mounts = 0;
+                            new MutationObserver((rs) => rs.forEach((r) => r.addedNodes.forEach((n) => { if (n.nodeType === 1 && n.matches(${WALLETS})) __mounts++; })))
+                                .observe(document.body, { childList: true });
+                            window.__focusLog = [];
+                            document.addEventListener('focusin', (e) => __focusLog.push(e.target.closest(${WALLETS}) ? 'wallet' : (e.target.id || e.target.tagName)), true);
+                        })()`);
+                        await clickOn(q, '#donate-buy');
+                        // the call is on its way: its Wallet's script, or (that loaded and the Wallet asked for) the window's, waits
+                        await h.eventually(async () => assert.ok(held === 'wallet script' ? parked.length > 0 : parkedWindow.length > 0, `${label}: the Wallet is on its way`), { timeout: 8000 });
+                        const focusId = await q.evaluate(`(() => { const f = ${next}; if (!f.id) f.id = 'focus-me';
+                            f.addEventListener('click', (e) => { e.preventDefault(); window.__clicked = f.id; }); f.focus(); __focusLog.length = 0; return f.id; })()`);
+                        if (held === 'wallet script') releaseWallet(); else releaseWindow();
+                        const s = await q.evaluate(`(async () => {
+                            const asks = await Promise.all(__asks);
+                            for (let i = 0; i < 3; i++) await new Promise((r) => requestAnimationFrame(() => r()));
+                            return { asks, mounts: __mounts, stolen: __focusLog.includes('wallet'), focus: document.activeElement.id,
+                                wallets: document.querySelectorAll(${WALLETS}).length, open: document.getElementById('modal-overlay').classList.contains('show') };
+                        })()`);
+                        assert.deepEqual(s, { asks: ['cancelled'], mounts: 0, stolen: false, focus: focusId, wallets: 0, open: what !== 'closed' },
+                            `${label}: the Wallet never mounts, takes no focus, and what had focus keeps it`);
+                        if (what !== 'closed') {
+                            // the dialog open now takes a real click (never inert under a stale native Wallet)
+                            await clickOn(q, '#' + focusId);
+                            assert.equal(await q.evaluate(`window.__clicked`), focusId, `${label}: the dialog open now takes the click`);
+                        }
+                        // held at the window's script, the Wallet's own open was under way and stopped just before it mounted
+                        if (held === 'window script') assert.equal(await q.evaluate(`!!window.OVWindow`), renderer === 'window', `${label}: the ${renderer} renderer was the one on the way`);
+                        failWindow = false;
+                        await q.close();
+                    }
+                }
+            }
+
+            // ── (9) the native <dialog> Wallet (ov-window.js cannot load): over Donate, its Escape gives focus back inside
+            // Donate; when Sign Up replaces Donate it closes, and Sign Up takes the click
+            failWindow = true;
+            q = await fresh();
+            await q.evaluate(`${BUY}.id = 'donate-buy'`);
+            const nativeUp = async (what) => h.eventually(async () => {
+                const s = await q.evaluate(`(() => { const d = document.querySelector('dialog.ov-wallet[open]'); if (!d) return null;
+                    const x = d.querySelector('.ov-wallet-close').getBoundingClientRect();
+                    return { xHit: !!document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2)?.closest('.ov-wallet-close'), inWallet: d.contains(document.activeElement) }; })()`);
+                assert.deepEqual(s, { xHit: true, inWallet: true }, `${w} native, ${what}: the Wallet's <dialog> is above Donate with focus in it`);
+            }, { timeout: 8000 });
+            await clickOn(q, '#donate-buy');
+            await nativeUp('from Buy Vibes');
+            await key('Escape', 'Escape', 27);
+            await h.eventually(async () => {
+                const s = await q.evaluate(`({ gone: !document.querySelector('dialog.ov-wallet'), focus: document.activeElement.id })`);
+                assert.deepEqual(s, { gone: true, focus: 'donate-buy' }, `${w} native: Escape closes the Wallet and focus is back on Buy Vibes, inside Donate`);
+            }, { timeout: 4000 });
+            await clickOn(q, '#donate-buy');
+            await nativeUp('again');
+            await q.evaluate(`(() => { showModal('register'); const a = document.querySelector('#modal-content a.btn'); a.id = 'signup-go';
+                a.addEventListener('click', (e) => { e.preventDefault(); window.__clicked = a.id; }); })()`);
+            await h.eventually(async () => {
+                const s = await q.evaluate(`({ wallets: document.querySelectorAll('dialog.ov-wallet').length, inDialog: document.getElementById('modal-overlay').contains(document.activeElement) })`);
+                assert.deepEqual(s, { wallets: 0, inDialog: true }, `${w} native: Donate's Wallet closes when Sign Up replaces Donate, focus inside Sign Up`);
+            }, { timeout: 4000 });
+            await clickOn(q, '#signup-go');
+            assert.equal(await q.evaluate(`window.__clicked`), 'signup-go', `${w} native: Sign Up takes the click`);
+            failWindow = false;
+            await q.close();
         }
-        console.log('modal-top-layer-chrome: passed (the dialog over any layer, late layers stay below, the real Wallet over Donate gives focus back inside it, only the Wallet takes its claim, a late balance belongs to its Donate, a Wallet is the one its Donate’s call opened and goes with that Donate)');
+        console.log('modal-top-layer-chrome: passed (the dialog over any layer, late layers stay below, the real Wallet over Donate gives focus back inside it, only the Wallet takes its claim, a late balance belongs to its Donate, a Wallet is the one its Donate’s call opened and goes with that Donate, a stale Wallet never mounts in either renderer, the keyboard is the visible Wallet’s)');
     } finally {
         await browser.close();
         server.close();

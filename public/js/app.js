@@ -765,6 +765,10 @@ function _ovRaiseToasts() {
         if (!isLayer(n)) return;
         if (!n.hasAttribute('popover')) { n.setAttribute('popover', 'manual'); n.setAttribute('data-ov-top', ''); }
         try { if (!n.matches(':popover-open')) { n.showPopover(); _ovRaiseToasts(); } } catch { /* */ }
+        // lifted (a cold Wallet only once its stylesheet is in), it takes the keyboard from whatever took it meanwhile:
+        // another Wallet mounted after it, under the dialog (12-21 review on f2cd69d8)
+        const a = document.activeElement;
+        if (upNow() === n && !n.contains(a) && (behind(a) || inside(a))) intoSurface(n);
         // the layer may still be sliding in: place the toasts again once it has settled
         setTimeout(_ovRaiseToasts, 250); setTimeout(_ovRaiseToasts, 800);
     };
@@ -789,6 +793,22 @@ function _ovRaiseToasts() {
         if (to && document.activeElement !== to) { try { to.focus({ preventScroll: true }); } catch { /* */ } }
     };
     const lastBack = () => { let b = null; kids.forEach((v) => { if (v.back && ovDialogIsCurrent(v.token)) b = v.back; }); return b; };
+    // 12-21 review on f2cd69d8: the dialog's surface that is up now (the newest one of the dialog open now that is in the
+    // top layer, not closing). Another Wallet can still be on the page under the dialog (the #vibes link's, mounted before
+    // or after Donate's): while Donate's is up, the keyboard is Donate's Wallet's, whichever of the two arrived last.
+    const upNow = () => {
+        let up = null;
+        kids.forEach((v, n) => {
+            if (!n.isConnected || n.classList.contains('ovw-scrim') || n.classList.contains('is-out') || !ovDialogIsCurrent(v.token)) return;
+            try { if (n.matches(':popover-open, dialog[open]')) up = n; } catch { /* */ }
+        });
+        return up;
+    };
+    const intoSurface = (up) => {
+        const v = kids.get(up);
+        const to = v && v.last && v.last.isConnected && up.contains(v.last) ? v.last : (up.querySelector(FOCUSABLE) || up);
+        if (to && document.activeElement !== to) { try { to.focus({ preventScroll: true }); } catch { /* */ } }
+    };
     // The dialog a claim was made for is gone (closed, replaced, reopened): its surfaces leave the top layer at once and
     // its opener closes them; focus left in one of them (or behind the dialog) goes into the dialog open now.
     const dismiss = (stale, nodes) => {
@@ -856,7 +876,9 @@ function _ovRaiseToasts() {
                         got.add(claim);
                         // its dialog is gone: never lifted over (or focused away from) the one open now, and closed
                         if (!_ovTopOpen() || !ovDialogIsCurrent(claim.token)) { stale.add(claim); staleNodes.push(n); continue; }
-                        kids.set(n, { back: claim.back, token: claim.token, claim });
+                        // where focus is in it now (the window puts it on its first control as it mounts): where it returns
+                        const a = document.activeElement;
+                        kids.set(n, { back: claim.back, token: claim.token, claim, last: a && n.contains(a) ? a : null });
                         consider(n);
                         for (const ms of [60, 250, 800, 2000, 5000]) setTimeout(() => consider(n), ms);
                     }
@@ -871,8 +893,27 @@ function _ovRaiseToasts() {
             if (stale.size) dismiss(stale, staleNodes);
         }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
         document.addEventListener('focusin', (e) => {
-            if (!kids.size || !_ovTopOpen() || !behind(e.target)) return;
-            backInto(lastBack());
+            if (!kids.size || !_ovTopOpen()) return;
+            const up = upNow();
+            if (up) {
+                if (up.contains(e.target)) { kids.get(up).last = e.target; return; }
+                // focus that lands under the surface that is up (a Wallet mounted after it, the dialog, the page) goes back
+                // into that surface, where it was
+                if (behind(e.target) || inside(e.target)) intoSurface(up);
+                return;
+            }
+            if (behind(e.target)) backInto(lastBack());
+        }, true);
+        // Escape closes the surface that is up, not the window the shared window's stack has last (12-21 review on
+        // f2cd69d8: with another Wallet mounted after Donate's, Escape closed that hidden one and left Donate's up).
+        // Before every other listener (window, capture), as the surface's own Close does it.
+        window.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape' || e.defaultPrevented || !kids.size || !_ovTopOpen()) return;
+            const up = upNow();
+            const v = up && kids.get(up);
+            if (!v || !v.claim || typeof v.claim.dismiss !== 'function') return;
+            e.preventDefault(); e.stopPropagation();
+            try { v.claim.dismiss(); } catch { /* */ }
         }, true);
         // a stylesheet that arrives later (the wallet's own CSS) can turn a claimed surface into a layer
         document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'LINK' && kids.size) recheck(); }, true);

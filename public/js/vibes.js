@@ -216,7 +216,11 @@ function _openWalletFromDonate(from, opts) {
     // 12-21 review on cfd201fb: the surface is the window THIS call opens, not any Wallet-shaped window: another Wallet
     // already on its way (the #vibes link's, the menu's) is not Donate's and is never lifted in its place, whichever
     // arrives first; and Donate's own Wallet, arriving after Donate closed, was replaced or reopened, is closed
-    const call = { win: null };
+    // 12-21 review on f2cd69d8: better, it never opens at all. The call belongs to the dialog open now; once that dialog
+    // is gone the call stops before the Wallet is on the page, in either renderer (the shared window, or ov-wallet.js's
+    // own <dialog> where the window cannot load, which is modal and would leave a Sign Up that replaced Donate inert)
+    const token = typeof ovDialogToken === 'function' ? ovDialogToken() : null;
+    const call = { win: null, stale: () => !!token && typeof ovDialogIsCurrent === 'function' && !ovDialogIsCurrent(token) };
     const open = () => {
         _hookWalletOpen();
         // the navbar reads the note while it builds its call to OpenVibeWallet.open, so the open that follows is this one
@@ -229,14 +233,18 @@ function _openWalletFromDonate(from, opts) {
     // closed the way its own Close closes it (ov-window: the window, its scrim, the Wallet's session, focus to its opener)
     const dismiss = () => {
         const w = call.win;
-        const x = w && w.isConnected && !w.classList.contains('is-out') ? w.querySelector('.ovw-x') : null;
+        const x = w && w.isConnected && !w.classList.contains('is-out') ? w.querySelector('.ovw-x, .ov-wallet-close') : null;
         if (x) x.click();
     };
     return window.ovOverDialog(open, from, isSurface, dismiss);
 }
-/** The shared Wallet's windows on the page (ov-window.js, data-ov-window="ov-wallet"), in the order they were added. */
-function _walletWindows() { return [...document.querySelectorAll('body > .ovw[data-ov-window="ov-wallet"]')]; }
+/**
+ * The shared Wallet's windows on the page, in the order they were added: in the shared window (ov-window.js,
+ * data-ov-window="ov-wallet"), or ov-wallet.js's own modal <dialog> where the window could not load.
+ */
+function _walletWindows() { return [...document.querySelectorAll('body > .ovw[data-ov-window="ov-wallet"], body > dialog.ov-wallet')]; }
 let _walletCallNow = null;   // the Donate call the navbar is building into OpenVibeWallet.open right now
+const _WALLET_STALE = new Error('The Donate dialog that asked for the Wallet is gone');
 /**
  * OpenVibeWallet.open, watched for Donate's calls (installed when it loads, or at once if it has): the window a call
  * mounts is there before that call next asks for the sign-in (ov-wallet.js mounts it, then checks who is signed in,
@@ -251,14 +259,22 @@ function _hookWalletOpen() {
             const call = _walletCallNow;
             _walletCallNow = null;
             if (!call || !options || typeof options.getToken !== 'function') return open.apply(this, arguments);
+            // its Donate went while the Wallet's script loaded: nothing opens (and no other Wallet is closed for it)
+            if (call.stale && call.stale()) return Promise.resolve(null);
             const before = new Set(_walletWindows());
-            const getToken = options.getToken;
-            return open.call(this, Object.assign({}, options, {
+            const getToken = options.getToken, note = options.note;
+            const asked = Object.assign({}, options, {
                 getToken() {
                     if (!call.win) call.win = _walletWindows().filter((w) => !before.has(w)).pop() || null;
                     return getToken.apply(this, arguments);
                 },
-            }));
+            });
+            // ov-wallet.js reads the note once its renderer is ready (ov-window.js, loaded cold, or its own <dialog>) and
+            // mounts right after, nothing awaited between: a Donate gone by then stops the open there, before anything is
+            // on the page, holds focus or makes Sign Up inert (12-21 review on f2cd69d8)
+            Object.defineProperty(asked, 'note', { enumerable: true, configurable: true,
+                get() { if (call.stale && call.stale()) throw _WALLET_STALE; return note; } });
+            return Promise.resolve(open.call(this, asked)).catch((e) => { if (e === _WALLET_STALE) return null; throw e; });
         };
         watched._ovDonate = true;
         W.open = watched;
