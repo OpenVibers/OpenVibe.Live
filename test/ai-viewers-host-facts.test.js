@@ -5,8 +5,8 @@
 //   - the host's facts: the site, the streamer's page, and only the verified, whole channel links of THIS stream: an
 //     enabled destination of the stream's slot, linked by the platform's sign-in, at the address the platform gave;
 //     never a hand-typed or edited address, another slot's channel, a key, an ingest address, or a cut-short link
-//   - the seeing default resolves 'periodic' for channels that never chose (the legacy vision_enabled column is 0 on
-//     every row); a saved policy and a legacy opt-in are kept
+//   - the seeing default resolves 'periodic' for channels that never chose (the legacy vision_enabled column is NULL on
+//     a row that never set it, since migration 0075); a saved policy and a legacy opt-in are kept
 //   - a periodic look never blocks or breaks the director pass; an addressed look's 12 s wait starts with the capture
 //     and logs success only when a frame was analyzed
 //   - a look is the viewers' spend: metered to the streamer as ai_viewers (their daily cap counts it), on their own key
@@ -52,7 +52,7 @@ async function until(cond, what) {
     await dest({ managed_stream_id: slotB, platform: 'twitch', connection_id: tw.id, channel_url: 'https://twitch.tv/hostfacts_tw' }); // another slot
     await dest({ managed_stream_id: slotB, platform: 'twitch', connection_id: tw.id, channel_url: 'https://twitch.tv/hostfacts_tw', enabled: 0 });
 
-    // Channel configs: a row that never chose (vision_enabled is the column's default 0), a legacy opt-in, saved policies.
+    // Channel configs: a row that never chose (vision_enabled NULL), a legacy opt-in, saved policies.
     await db.upsertChannelAiConfig(U, { enabled: 1, use_shared_key: 1, daily_budget_cents: 20 });
     await db.upsertChannelAiConfig(962, { enabled: 1, vision_enabled: 1 });
     await db.upsertChannelAiConfig(963, { enabled: 1, vision_enabled: 1, settings_json: { vision_policy: 'off' } });
@@ -198,6 +198,8 @@ async function until(cond, what) {
 
     // ── Who pays: the streamer's own key; no payer; the budget down to replies ──
     runs.length = 0; logs.length = 0;
+    // The look's admission reads the channel's stored payer (ai-viewers-look-admission.test.js), so the row says so too.
+    await db.upsertChannelAiConfig(U, { use_shared_key: 0, byo_in_ai: 1 });
     const byoCfg = { ...cfg, use_shared_key: 0, byo_in_ai: 1 };
     await engine._maybeVision(await worker(B, { cfg: byoCfg }), false, { mode: 'normal' });
     await capturesDone();
@@ -211,6 +213,7 @@ async function until(cond, what) {
     runs.length = 0;
     await engine._maybeVision(await worker(B, { cfg: { ...cfg, use_shared_key: 0, byo_in_ai: 0 } }), true, { mode: 'normal' });
     assert.strictEqual(runs.length, 0, 'a key that is not in OpenVibe.AI: no look, never the site\'s AI instead');
+    await db.upsertChannelAiConfig(U, { use_shared_key: 1, byo_in_ai: 0 });
     mode = 'replies_only';
     await engine._maybeVision(await worker(B), false, { mode });
     assert.strictEqual(runs.length, 0, 'no periodic look once the budget is down to replies');

@@ -895,6 +895,9 @@ class AiViewersEngineV3 {
     // the viewers' spend: on the site's AI it is metered to the streamer under their daily cap, on their own key it
     // runs there, and with neither (a key not in OpenVibe.AI) there is no look. A periodic look is ambient, so it
     // stops once the budget is down to replies.
+    // 12-21: the look runs in the background, so it carries its own admission (_lookGuard), asked before the frame
+    // grab and before each run it pays for: a look that was pending when the streamer paused, the worker stopped,
+    // Kill was turned on, the channel turned its viewers or seeing off, or the budget ran out never starts or bills.
     async _maybeVision(w, addressed, { mode = 'normal' } = {}) {
         const s = w.settings;
         const policy = s.vision_policy;
@@ -910,8 +913,9 @@ class AiViewersEngineV3 {
         if (seen.ageMs != null && seen.ageMs < bar * 1000) return;
         const provider = await this._providerFor(w);
         if (provider && !provider.credentialSubject) return;            // no usable payer: never the site's AI by accident
-        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject: provider ? provider.credentialSubject : null };
         const allowFfmpeg = policy !== 'thumbnail';
+        const credentialSubject = provider ? provider.credentialSubject : null;
+        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard: this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject }) };
         if (periodicDue) w.lastPeriodicVisionAt = now;
         const p = Promise.resolve().then(() => context.wantFreshFrame(w.stream, { maxAgeSec: bar, allowFfmpeg, meter })).catch(() => false);
         if (!addressed) {
@@ -923,6 +927,42 @@ class AiViewersEngineV3 {
         const analyzed = await Promise.race([p, t]);
         clearTimeout(timer);
         if (analyzed === true) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' });
+    }
+
+    /**
+     * Admission for one look the AI viewers pay for, asked right before its frame grab and before each run it bills
+     * (the frame, and the overview it may roll up). It reads the current state, never the look's start:
+     *   - this worker still owns its stream, is not paused, and Kill is off (the same fence as every viewer run)
+     *   - the channel still has its AI viewers on, for this slot, and its seeing policy still allows this look
+     *     (a periodic look needs 'periodic'; a fresh frame grab is not allowed once the policy is 'thumbnail')
+     *   - the payer is the one the look started with (the site's AI, or the same own key in OpenVibe.AI)
+     *   - the streamer's budget still admits it: not silent (their daily cap, the global viewers cap, the site's AI
+     *     switch), and a periodic look only while the budget is normal or economy. OpenVibe.AI's per-streamer cap
+     *     covers only live.viewers.* workflows, and a look runs live.stream.*: this is where the cap holds it.
+     */
+    _lookGuard(w, { addressed = false, allowFfmpeg = true, credentialSubject = null } = {}) {
+        const fence = this._aiGuard(w);
+        return async () => {
+            try {
+                if (!await fence()) return false;
+                const cfg = await db.getChannelAiConfig(w.userId);
+                if (!cfg || Number(cfg.enabled) !== 1) return false;
+                const s = await settingsMod.getSettings(w.userId, cfg);
+                const slot = w.stream && w.stream.managed_stream_id;
+                if (slot && s.slots && s.slots[String(slot)] === false) return false;
+                const policy = s.vision_policy;
+                if (!policy || policy === 'off') return false;
+                if (!addressed && policy !== 'periodic') return false;
+                if (allowFfmpeg && policy === 'thumbnail') return false;
+                const provider = cfg.use_shared_key ? null : await budget.byoProvider(cfg);
+                if (!cfg.use_shared_key && !(provider && provider.credentialSubject)) return false;
+                if ((provider ? provider.credentialSubject : null) !== (credentialSubject || null)) return false;
+                const st = await budget.status(w.userId);
+                if (!st || !st.active || st.mode === 'silent') return false;
+                if (!addressed && st.mode !== 'normal' && st.mode !== 'economy') return false;
+                return await fence();
+            } catch { return false; }
+        };
     }
 
     // ── Memory fold ──────────────────────────────────────────

@@ -3537,7 +3537,8 @@ async function upsertAiChatbotConfig(userId, fields) {
 // ── AI Chat Viewers 2.0: config + roster ─────────────────────
 const CHANNEL_AI_CONFIG_DEFAULTS = {
     enabled: 0, num_ambient_bots: 3, pacing_seconds: 45, persona: '',
-    transcribe_enabled: 0, vision_enabled: 0, use_shared_key: 1,
+    // vision_enabled: null = never chose (the seeing default applies); 0 is the legacy Off, 1 the legacy opt-in.
+    transcribe_enabled: 0, vision_enabled: null, use_shared_key: 1,
     daily_budget_cents: 20, byo_key: '', byo_base_url: '', byo_model: 'gpt-4o-mini',
     settings_json: '{}',
 };

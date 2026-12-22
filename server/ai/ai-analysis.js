@@ -64,16 +64,20 @@ async function analyzeTextPaste(content, title) {
 
 /**
  * Who pays for a stream-memory run: the site's stream-memory budget (no payer), or a payer such as the AI viewers
- * ({ ownerUserId, source, credentialSubject }): on the site's AI it is metered to that owner and source (so their
+ * ({ ownerUserId, source, credentialSubject, guard }): on the site's AI it is metered to that owner and source (so their
  * daily cap counts it); with a credentialSubject it runs on that person's own key in OpenVibe.AI (metered 'byo').
+ * A payer's guard is its admission (12-21: OpenVibe.AI's per-streamer cap covers only live.viewers.* workflows, so a
+ * look's live.stream.* runs are held to the streamer's cap here): it is asked before the run is built and again by
+ * ai-service right before the run is sent, and a payer without one is refused.
  */
 function _payer(payer) {
     if (!payer || typeof payer !== 'object') return { ready: bulkKeyReady, opts: (kind, role) => ({ meter: { kind, role } }) };
     const own = payer.credentialSubject ? String(payer.credentialSubject) : null;
+    const guard = typeof payer.guard === 'function' ? payer.guard : async () => false;
     const meter = (kind, role) => ({ kind, role, ownerUserId: payer.ownerUserId || null, source: payer.source || null, provider: own ? 'byo' : 'openvibe-ai' });
     return {
-        ready: own ? async () => aiService.enabled() : sharedKeyReady,
-        opts: (kind, role) => ({ meter: meter(kind, role), credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId) }),
+        ready: async () => (own ? aiService.enabled() : await sharedKeyReady()) && await guard(),
+        opts: (kind, role) => ({ meter: meter(kind, role), credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId), guard }),
     };
 }
 

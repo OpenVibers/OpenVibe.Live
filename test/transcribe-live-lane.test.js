@@ -10,6 +10,8 @@
 //     one at a time, and never holds up a live decode
 //   - segments the shared node (OpenVibe.Run) decodes take no local slot: four streams decode there at once, one per
 //     stream; when the node fails, the segment decodes here at normal priority
+//   - with the timeline off, the stream-memory job's own audio chunk is live audio too (12-21): it decodes on the live
+//     lane while a backfill runs, and takes its stream's turn, so never beside that stream's Studio captions
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -50,6 +52,7 @@ function streamOf(file) {
     const b = path.basename(String(file || ''));
     let m = /^tl-(\d+)-(\d+)\.wav$/.exec(b); if (m) return { stream: m[1], n: Number(m[2]), kind: 'timeline' };
     m = /^(\d+)-s\d+-(\d+)\.wav$/.exec(b); if (m) return { stream: m[1], n: Number(m[2]), kind: 'caption' };
+    m = /^mem-(\d+)-(\d+)\.wav$/.exec(b); if (m) return { stream: m[1], n: Number(m[2]), kind: 'memory' };
     if (/^openvibe-tx-/.test(b)) return { stream: 'backfill', n: 0, kind: 'backfill' };
     return { stream: '?', n: 0, kind: '?' };
 }
@@ -107,14 +110,28 @@ require.cache[asrRunPath].exports = { ...realAsrRun, asrRun: () => fakeRun };
 
 // ── The timeline job's collaborators (its decoder is the real transcribe.js) ─
 const stub = (rel, exports) => { const id = require.resolve(rel); require.cache[id] = { id, filename: id, loaded: true, exports }; };
-const world = { live: [], spool: new Map(), lang: 'en' };    // spool: stream id → [{ name, path, offsetSec }]
+const world = { live: [], spool: new Map(), lang: 'en', timeline: true };    // spool: stream id → [{ name, path, offsetSec }]
 stub('../server/db/database', {
-    async getSetting(k) { return k === 'ai_timeline_enabled' ? 'true' : undefined; },
+    async getSetting(k) { return k === 'ai_timeline_enabled' ? String(world.timeline) : undefined; },
     async getLiveStreams() { return world.live; },
     async getTimelineVodId() { return null; },
     async addTimelineEvents(rows) { return rows.length; },
+    // The stream-memory job's writes (case 8).
+    async addStreamMemory() { return { changes: 1, lastInsertRowid: 1 }; },
+    async getStreamMemories() { return []; },
+    async updateStreamAiOverview() {},
+    async inferStreamContentLabels() {},
+    getDb() { return null; },
 });
-stub('../server/ai/ai-analysis', { async transcriptionEnabled() { return true; } });
+stub('../server/ai/ai-analysis', {
+    async transcriptionEnabled() { return true; },
+    async streamMemoryEnabled() { return true; },
+    async captureIntervalSec() { return 120; },
+    async analyzeStreamFrame() { return { description: 'a kitchen', tags: [] }; },
+    async summarizeStreamMemories() { return null; },
+});
+stub('../server/ai/stream-vision', { async captureFrame() { return null; } });
+stub('../server/media-proxy/live-thumbs', { async getStreamThumbnailState() { return { filePath: touch('thumb.jpg') }; } });
 stub('../server/ai/stream-audio', {
     isCapturing() { return true; },
     async startContinuousCapture() {},
@@ -124,6 +141,7 @@ stub('../server/ai/stream-audio', {
     discardSegment(id, name) { const l = world.spool.get(id); if (l) { const i = l.findIndex((s) => s.name === name); if (i >= 0) l.splice(i, 1); } },
     purgeSpool(id) { world.spool.delete(id); },
     async stopAllCaptures() { return 0; },
+    async captureAudioChunk(stream) { return touch(`mem-${stream.id}-1.wav`, TONE); },
 });
 stub('../server/streaming/auto-title-sources', { enabled() { return false; } });
 stub('../server/i18n/translate', { async channelLanguage() { return world.lang; }, async translateLines(l) { return l; } });
@@ -251,6 +269,31 @@ const { createCaptionSessions } = require('../server/ai/caption-sessions');
     await settleTimeline();
     assert.deepStrictEqual(log.map((r) => [r.on, r.nice]), [['node', null], ['local', '0']], 'node first, then a local decode at nice 0');
     node.on = false; node.fail = false;
+
+    // 8. Timeline off: the stream-memory job transcribes its own 12 s chunk. It is live audio: the live lane (a backfill
+    //    running does not hold it up) and its stream's turn (it waits for that stream's Studio captions, never beside).
+    resetStats();
+    world.timeline = false;
+    world.live = [];
+    const backfill8 = transcribe.transcribeMediaDetailed(touch('vod8.mp4'), { timeoutMs: 60000 });
+    const captions8 = createCaptionSessions({ dir: path.join(dir, 'cap8'), log: { warn() {} } });
+    assert.ok(captions8.feed('81', { seq: 1, t0_ms: 0, pcm16: TONE.subarray(44) }, () => {}), 'stream 81 caption window accepted');
+    for (let k = 0; k < 25; k++) await turn();
+    assert.ok([...open].some((r) => r.kind === 'backfill') && [...open].some((r) => r.kind === 'caption' && r.stream === '81'), 'a backfill and stream 81\'s captions are decoding');
+    const memoryJob = require('../server/ai/stream-memory-job');
+    const started = new Date(Date.now() - 600000).toISOString().replace('T', ' ').slice(0, 19);
+    const memory8 = memoryJob.captureMemoryNow({ id: 81, user_id: 8, is_live: 1, started_at: started }, { reason: 'periodic' });
+    for (let k = 0; k < 25; k++) await turn();
+    assert.ok(![...open].some((r) => r.kind === 'memory'), 'the memory chunk waits for its stream\'s caption decode');
+    for (const rec of [...open]) if (rec.kind === 'caption') rec.finish();
+    for (let k = 0; k < 25; k++) await turn();
+    const mem = [...open].find((r) => r.kind === 'memory');
+    assert.ok(mem && [...open].some((r) => r.kind === 'backfill'), 'the memory chunk decodes while the backfill is still running (the live lane)');
+    assert.deepStrictEqual([mem.stream, mem.nice], ['81', '0'], 'on its stream\'s turn, at normal priority');
+    const captions8Done = (async () => { while ((() => { const st = captions8.stats('81'); return st && (st.running || st.queued); })()) await turn(); })();
+    await runUntil(Promise.all([backfill8, memory8, captions8Done]));
+    assert.strictEqual(maxPer.get('81'), 1, 'stream 81 never held two decodes at once');
+    world.timeline = true;
 
     const lanes = transcribe.laneStatus();
     assert.deepStrictEqual([lanes.live.running, lanes.live.queued, lanes.live.streams, lanes.batch.running], [0, 0, 0, 0], 'every slot and turn was released');

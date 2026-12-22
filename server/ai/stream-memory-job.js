@@ -36,6 +36,13 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
     if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
     const existing = _inflight.get(stream.id);
     if (existing) return existing;
+    // A payer's guard is its admission (12-21: a look the AI viewers asked for went on after Pause, Stop or Kill): it
+    // is asked here, before the frame grab, and again before each run it pays for (ai-analysis.js _payer).
+    if (meter) {
+        if (typeof meter.guard !== 'function' || !await meter.guard()) return false;
+        const joined = _inflight.get(stream.id);
+        if (joined) return joined;
+    }
     const p = _analyzeOne(stream, { allowFfmpeg, reason, meter }).then((ok) => ok === true).catch(() => false).finally(() => _inflight.delete(stream.id));
     _inflight.set(stream.id, p);
     _last.set(stream.id, Date.now());
@@ -129,7 +136,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', me
             const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC) : null;
             if (audio) {
                 const transcribe = require('./transcribe');
-                const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), language: await transcribe.speechLanguage(stream.user_id) });
+                // Live audio: the live lane and this stream's turn (12-21: it took the batch slot and waited behind VOD
+                // backfill, and could decode beside this stream's Studio captions).
+                const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), live: true, streamKey: stream.id, language: await transcribe.speechLanguage(stream.user_id) });
                 heard = tx.text || '';
                 heardSegments = (tx.segments && tx.segments.length) ? tx.segments : null;
                 try { require('fs').unlinkSync(audio); } catch { /* */ }

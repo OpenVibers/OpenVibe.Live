@@ -1,0 +1,166 @@
+'use strict';
+// 12-21 (review of #1612 on 33f70190): a look the AI viewers pay for, through the real engine fences, the real memory
+// pipeline (stream-memory-job, ai-analysis) and the real ai-service, on the real test database. Only the edges leave
+// the process: the frame grab and OpenVibe.AI's POST /api/v1/runs are fakes the test holds open or answers.
+//   1. a legacy Off (vision_enabled 0) stays Off; only a row that never chose (NULL, migration 0075) takes the
+//      periodic default; a legacy opt-in and a saved policy keep their meaning
+//   2. the streamer's daily cap holds the look's frame AND overview runs (OpenVibe.AI's per-streamer cap covers only
+//      live.viewers.*): no run once the cap is spent, and no overview after the frame run spent it
+//   3. a look pending when the streamer pauses, the worker stops, Kill turns on, or the channel turns its viewers or
+//      seeing off never grabs a frame (before the grab) or sends a billable run (during the grab)
+const assert = require('assert');
+
+const turn = () => new Promise((r) => setImmediate(r));
+async function until(cond, what) {
+    for (let i = 0; i < 5000; i++) { if (cond()) return; await turn(); }
+    throw new Error(`never happened: ${what}`);
+}
+
+(async () => {
+    const db = require('../server/db/database');
+    await db.initDb();
+    const raw = db.getDb();
+    const users = { fresh: 971, legacyOff: 972, legacyOn: 973, settingsOnly: 976, cap: 974, pause: 975 };
+    for (const [name, id] of Object.entries(users)) {
+        await raw.prepare('INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)')
+            .run(id, `look${name.toLowerCase()}`, name, `look${name}`.padEnd(32, 'k'));
+        await db.ensureChannel(id);
+    }
+
+    // ── 1. The legacy column ────────────────────────────────────
+    const settingsMod = require('../server/ai/viewers/settings');
+    await db.upsertChannelAiConfig(users.fresh, { enabled: 1 });                        // never chose
+    await db.upsertChannelAiConfig(users.legacyOff, { enabled: 1, vision_enabled: 0 }); // the old switch, off (PUT /config)
+    await db.upsertChannelAiConfig(users.legacyOn, { enabled: 1, vision_enabled: 1 });  // the old switch, on
+    await settingsMod.updateSettings(users.settingsOnly, { tone: 'cozy' });              // a row made by a settings save
+    assert.strictEqual((await settingsMod.getSettings(users.legacyOff)).vision_policy, 'off', 'a legacy Off stays Off (never a paid look)');
+    assert.strictEqual((await settingsMod.getSettings(users.fresh)).vision_policy, 'periodic', 'a row that never chose takes the default');
+    assert.strictEqual((await settingsMod.getSettings(users.settingsOnly)).vision_policy, 'periodic', 'a settings-only row never chose either');
+    assert.strictEqual((await settingsMod.getSettings(users.legacyOn)).vision_policy, 'when_addressed', 'a legacy opt-in keeps its meaning');
+    await settingsMod.updateSettings(users.legacyOff, { vision_policy: 'periodic' });
+    assert.strictEqual((await settingsMod.getSettings(users.legacyOff)).vision_policy, 'periodic', 'a saved policy wins over the legacy column');
+
+    // ── The edges: OpenVibe.AI and the frame grab ───────────────
+    await db.setSetting('ai_enabled', 'true');
+    require('../server/ai/transcribe').available = () => false;
+    require('../server/net/network-principal').serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+    require('../server/ai/byo-credentials').subjectOf = async () => null;
+    const runs = [];
+    let frameCost = 0.001;
+    const realFetch = global.fetch;
+    global.fetch = async (url, init = {}) => {
+        if (!/\/api\/v1\/runs\?/.test(String(url))) return realFetch(url, init);
+        const body = JSON.parse(init.body);
+        runs.push(body);
+        const frame = body.workflow === 'live.stream.describe_frame';
+        const run = {
+            id: `run_${runs.length}`, status: 'succeeded', workflow: { key: body.workflow }, provenance: { model: 'test' },
+            usage: { cost_usd: frame ? frameCost : 0.001, tokens_in: 10, tokens_out: 10 },
+            output: frame ? { description: 'a cutting board with garlic', tags: ['cooking'], worthy: false } : { overview: 'cooking pork bowls', category: 'irl', tags: [] },
+        };
+        return new Response(JSON.stringify({ run }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    const workflows = () => runs.map((r) => r.workflow);
+    let grabs = 0;
+    let frame = async () => 'data:image/jpeg;base64,AAAA';
+    require('../server/ai/stream-vision').captureFrame = (...a) => { grabs++; return frame(...a); };
+    const ai = require('../server/ai/ai-analysis');
+    ai.streamMemoryEnabled = async () => true;
+    ai.transcriptionEnabled = async () => false;
+    require('../server/ai/viewers/poster').log = async () => {};
+
+    const memoryJob = require('../server/ai/stream-memory-job');
+    const realCapture = memoryJob.captureMemoryNow;
+    const captures = [];
+    memoryJob.captureMemoryNow = (...a) => { const p = realCapture(...a); captures.push(p); return p; };
+    const capturesDone = async () => { for (let i = 0; i < 20; i++) await turn(); while (captures.length) await captures.shift(); };
+
+    const engine = require('../server/ai/viewers/engine');
+    const hourAgo = new Date(Date.now() - 3600000).toISOString().replace('T', ' ').slice(0, 19);
+    const liveStream = async (uid) => {
+        const id = (await db.run('INSERT INTO streams (user_id, is_live, title, started_at) VALUES (?, 1, ?, ?) RETURNING id', [uid, 'cooking', hourAgo])).lastInsertRowid;
+        await db.addStreamMemory({ stream_id: id, user_id: uid, offset_seconds: 0, description: 'an empty kitchen', tags: [] });
+        return id;
+    };
+    const resetLooks = async (streamId) => { await db.run('DELETE FROM stream_memories WHERE stream_id = ? AND offset_seconds > 0', [streamId]); runs.length = 0; grabs = 0; };
+    const worker = async (uid, streamId) => {
+        const w = {
+            streamId, userId: uid, stream: await db.getStreamById(streamId), cfg: await db.getChannelAiConfig(uid), settings: await settingsMod.getSettings(uid),
+            bots: [], intents: [], paused: false, stopped: false, lastPeriodicVisionAt: 0, lastRealInputAt: Date.now(), mode: 'normal',
+            scheduler: { clear() {}, stop() {} },
+        };
+        engine.workers.set(streamId, w);
+        return w;
+    };
+
+    // ── 2. The streamer's daily cap holds the frame and the overview ─────
+    await db.upsertChannelAiConfig(users.cap, { enabled: 1, use_shared_key: 1, daily_budget_cents: 1 });   // $0.01 a day
+    const capStream = await liveStream(users.cap);
+    frameCost = 0.012;                                   // this one frame run spends the whole cap
+    await resetLooks(capStream);
+    await engine._maybeVision(await worker(users.cap, capStream), true, { mode: 'normal' });
+    await capturesDone();
+    assert.deepStrictEqual(workflows(), ['live.stream.describe_frame'], 'the frame ran; the overview after it spent the cap did not');
+    assert.ok(Math.abs(await db.getAiCostTodayForUser(users.cap, 'ai_viewers') - 0.012) < 1e-9, 'only the frame was billed to the streamer');
+    await resetLooks(capStream);
+    await engine._maybeVision(await worker(users.cap, capStream), true, { mode: 'normal' });
+    await capturesDone();
+    assert.deepStrictEqual([grabs, workflows()], [0, []], 'over the daily cap: no frame grab and no run, even for an addressed look');
+    engine.workers.delete(capStream);
+    frameCost = 0.001;
+
+    // ── 3. A pending look rechecks Pause, Stop, Kill and consent ─────────
+    await db.upsertChannelAiConfig(users.pause, { enabled: 1, use_shared_key: 1, daily_budget_cents: 500 });
+    const S = await liveStream(users.pause);
+    const periodicLook = async (w) => { await engine._maybeVision(w, false, { mode: 'normal' }); };
+
+    // Control: nothing changes, so the look runs and bills the streamer.
+    await resetLooks(S);
+    await periodicLook(await worker(users.pause, S));
+    await capturesDone();
+    assert.deepStrictEqual([grabs, workflows()], [1, ['live.stream.describe_frame', 'live.stream.summarize']], 'control: an undisturbed look runs (its frame, then the first overview)');
+    assert.deepStrictEqual(runs[0].attribution, { service: 'live', type: 'user', id: String(users.pause) }, 'billed to the streamer');
+
+    // Paused right after the look was started: no frame grab at all.
+    await resetLooks(S);
+    let w = await worker(users.pause, S);
+    await periodicLook(w);
+    w.paused = true; engine.channelControl.set(users.pause, { paused: true, seq: 1, pending: 0 });
+    await capturesDone();
+    assert.deepStrictEqual([grabs, workflows()], [0, []], 'paused before the grab: no grab, no run');
+    engine.channelControl.delete(users.pause);
+
+    // Changes that land while the frame is being grabbed: no billable run.
+    const during = [
+        ['Pause', (x) => { x.paused = true; engine.channelControl.set(users.pause, { paused: true, seq: 2, pending: 0 }); }, () => { engine.channelControl.delete(users.pause); }],
+        ['Stop', (x) => { x.stopped = true; engine.workers.delete(S); }, () => {}],
+        ['Kill', async () => { await db.setSetting('ai_viewers_enabled', 'false'); }, async () => { await db.setSetting('ai_viewers_enabled', 'true'); }],
+        ['viewers off', async () => { await db.upsertChannelAiConfig(users.pause, { enabled: 0 }); }, async () => { await db.upsertChannelAiConfig(users.pause, { enabled: 1 }); }],
+        ['seeing off', async () => { await settingsMod.updateSettings(users.pause, { vision_policy: 'off' }); }, async () => { await settingsMod.updateSettings(users.pause, { vision_policy: 'periodic' }); }],
+        ['own key gone', async () => { await db.upsertChannelAiConfig(users.pause, { use_shared_key: 0 }); }, async () => { await db.upsertChannelAiConfig(users.pause, { use_shared_key: 1 }); }],
+    ];
+    for (const [what, change, undo] of during) {
+        await resetLooks(S);
+        w = await worker(users.pause, S);
+        let release, grabbing = false;
+        frame = () => { grabbing = true; return new Promise((r) => { release = r; }); };
+        await periodicLook(w);
+        await until(() => grabbing, `${what}: the frame grab started`);
+        await change(w);
+        release('data:image/jpeg;base64,AAAA');
+        await capturesDone();
+        assert.deepStrictEqual(workflows(), [], `${what} during the grab: no billable run`);
+        await undo(w);
+        frame = async () => 'data:image/jpeg;base64,AAAA';
+    }
+
+    // Undone, the same look runs again (the fences read the current state, not a sticky one).
+    await resetLooks(S);
+    await periodicLook(await worker(users.pause, S));
+    await capturesDone();
+    assert.deepStrictEqual(workflows(), ['live.stream.describe_frame'], 'after every change is undone, a look runs again');
+
+    global.fetch = realFetch;
+    console.log('ai-viewers-look-admission: legacy Off stays Off; the daily cap holds frame and overview runs; a pending look rechecks Pause, Stop, Kill, consent and payer before the grab and before billing');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

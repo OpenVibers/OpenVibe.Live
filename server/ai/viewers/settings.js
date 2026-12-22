@@ -137,11 +137,11 @@ async function getSettings(userId, cfgRow = null) {
     if (row.roster_size == null && cfg.num_ambient_bots != null) s.roster_size = Math.min(limits.maxRoster, Math.max(0, cfg.num_ambient_bots));
     if (row.channel_personality == null && cfg.persona) s.channel_personality = String(cfg.persona).slice(0, 4000);
     if (row.hear_enabled == null && cfg.transcribe_enabled != null) s.hear_enabled = !!cfg.transcribe_enabled;
-    // The legacy vision_enabled column is 0 on every row that never set it (the column's default), so 0 says nothing:
-    // a row without a saved vision_policy takes the default (admin's, else the built-in one; 12-19: it resolved 'off'
-    // for every channel, so the periodic default never applied). A saved policy always wins; a legacy opt-in (1) keeps
-    // meaning a fresh frame when the streamer addresses chat.
-    if (row.vision_policy == null && Number(cfg.vision_enabled) === 1) s.vision_policy = 'when_addressed';
+    // The legacy vision_enabled column: 1 is the old opt-in (a fresh frame when the streamer addresses chat) and 0 the
+    // old Off, which stays Off (12-21: a stored 0 cannot be told apart from the column's old default, and the dashboard
+    // showed both as "Never", so neither may become a paid look). NULL, a row created since migration 0075 that never
+    // set it, takes the default (admin's, else the built-in one). A saved vision_policy always wins.
+    if (row.vision_policy == null && cfg.vision_enabled != null) s.vision_policy = Number(cfg.vision_enabled) === 1 ? 'when_addressed' : 'off';
     if (s.activity !== 'custom' && ACTIVITY_PRESETS[s.activity]) s.lines_per_min = Math.min(limits.maxLinesPerMin, ACTIVITY_PRESETS[s.activity]);
     s.lines_per_min = Math.min(s.lines_per_min, limits.maxLinesPerMin);
     s.roster_size = Math.min(s.roster_size, limits.maxRoster);
