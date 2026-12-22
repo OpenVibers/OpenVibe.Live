@@ -1027,7 +1027,11 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .off-top-card:hover { border-color: var(--accent); transform: translateY(-2px); box-shadow: var(--shadow, 0 6px 20px rgba(0,0,0,.3)); }
 .off-top-info { padding: 10px 12px; }
 .off-top-title { font-size: 0.9rem; font-weight: 700; color: var(--text-primary); line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 2.6em; }
-.off-top-meta { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 0.75rem; color: var(--text-muted); }
+/* Views and age on one line, never broken inside a part; on a person's own cards "78 watched" has the next line (12-21: the
+   three in one line of a small card broke into three columns of two lines each). */
+.off-top-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; margin-top: 5px; font-size: 0.75rem; color: var(--text-muted); }
+.off-top-meta > * { white-space: nowrap; }
+.off-top-meta > .ov-watched { flex-basis: 100%; min-height: 1.35em; }   /* its own line, there before the number comes */
 .off-top-dot { opacity: 0.6; }
 @media (max-width: 560px) {
 }
@@ -1750,7 +1754,8 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     #page-channel #video-canvas { max-height: none; }
     body:is(.on-channel, #page-channel.active) .chat-sidebar { top: 0; height: 100vh; height: 100dvh; }
     /* The player's controls run along the bottom edge: the chat button moves to the top right corner. */
-    #page-channel .mobile-chat-toggle { top: 10px; bottom: auto; right: 10px; width: 42px; height: 42px; font-size: 0.95rem; }
+    #page-channel .mobile-chat-toggle { --fab: 44px; top: 10px; bottom: auto; right: 10px; width: 44px; height: 44px; font-size: 0.95rem; }
+    #page-channel .mobile-chat-toggle.ch-fab .mobile-chat-badge { top: -7px; right: -7px; min-width: 20px; height: 20px; }   /* whole, 3 px from the edge */
 }
 
 /* The next scheduled stream, from OpenVibe.Today (offline header). */
@@ -2734,40 +2739,57 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
 #page-channel .ch-analytics-more a { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); color: var(--text-primary); font-size: .86rem; font-weight: 600; text-decoration: none; }
 #page-channel .ch-analytics-more a:hover { background: var(--bg-hover); border-color: var(--accent); }
 
-/* The channel's sheet button on a phone (12-15, the owner: "change icon and redesign a bit to better represent the multi
-   purpose and multi panel and multi use case feature … maybe even have it scroll thru icons with anim/effect"): a soft
-   square (a stack of panels, not a speech bubble) whose face rises through what the sheet holds (chat, people, rewards,
-   the rest) every 2.5 s, with four dots for the four. Transform and opacity only (the compositor draws it); Calm moves
-   less, Off shows the chat glyph still. */
-#page-channel .mobile-chat-toggle.ch-fab { border-radius: 17px; isolation: isolate;
-    background: linear-gradient(145deg, var(--accent), var(--accent-dark, var(--accent)));
-    box-shadow: 0 6px 18px rgba(0, 0, 0, .45), inset 0 1px 0 rgba(255, 255, 255, .22); }
-#page-channel .ch-fab-icons { position: relative; width: 1.3em; height: 1.3em; display: block; overflow: hidden; }
-#page-channel .ch-fab-icons > i { position: absolute; inset: 0; display: grid; place-items: center; opacity: 0;
-    animation: chFabFace 10s var(--ov-ease-in-out, ease-in-out) infinite; }
-/* Shifted 0.6 s back, so the first turn opens on chat already in place (a face fading in from nothing read as a blank button). */
-#page-channel .ch-fab-icons > i:first-child { animation-delay: -.6s; }
-#page-channel .ch-fab-icons > i:nth-child(2) { animation-delay: 1.9s; }
-#page-channel .ch-fab-icons > i:nth-child(3) { animation-delay: 4.4s; }
-#page-channel .ch-fab-icons > i:nth-child(4) { animation-delay: 6.9s; }
+/* The channel's sheet button on a phone (12-21, the owner: "the icons look meh, the little indicator at the bottom isn't
+   perfect, and most of the time it's just blank … redesign it"). The button is the speech bubble: a solid shape with one
+   tight corner, and a second bubble leaning out behind it, because the sheet holds more than chat. Inside, one bold mark
+   at a time: typing dots, people, a gift, a spark. The bubble never moves away and no mark ever leaves it. The dots are
+   CSS alone and stand there from the first paint; the marks only start taking turns once all three glyphs are drawn, and
+   each stays solid until the next one is in. So there is no moment (nor a paused one) without a face. */
+#page-channel .mobile-chat-toggle.ch-fab { --fab: 58px; width: var(--fab); height: var(--fab); padding: 0; border-radius: 0; background: none; box-shadow: none; isolation: isolate;
+    -webkit-tap-highlight-color: transparent; animation: chFabIn .5s cubic-bezier(.2, 1.5, .4, 1); }
+#page-channel .ch-fab-back, #page-channel .ch-fab-bubble { position: absolute; inset: 0; border-radius: 42% 42% 14% 42%; }
+#page-channel .ch-fab-back { z-index: -1; background: color-mix(in srgb, var(--accent) 58%, var(--bg-secondary)); border-radius: 42% 42% 42% 14%;
+    transform: translate(-21%, -14%) rotate(-10deg) scale(.8); transition: transform var(--ov-dur-2, .25s) cubic-bezier(.3, 1.4, .4, 1); }
+#page-channel .ch-fab-bubble { display: grid; place-items: center; color: var(--on-accent, #fff);
+    background: linear-gradient(160deg, var(--accent-light, var(--accent)), var(--accent) 55%);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, .42), 0 0 0 2.5px var(--bg-primary), inset 0 1.5px 0 rgba(255, 255, 255, .35);
+    transition: transform var(--ov-dur-2, .25s) cubic-bezier(.3, 1.4, .4, 1); }
+#page-channel .ch-fab-face { grid-area: 1 / 1; display: grid; place-items: center; width: 58%; height: 58%; opacity: 0; }
+#page-channel .ch-fab-bubble:has(:nth-child(2) > i > svg):has(:nth-child(3) > i > svg):has(:nth-child(4) > i > svg) > .ch-fab-face { animation: chFabFace 12s linear -.4s infinite; }
+#page-channel .ch-fab-face > i { width: 100%; height: 100%; display: block; }
+#page-channel .ch-fab-face > i > svg { width: 100%; height: 100%; display: block; }
+#page-channel .ch-fab-bubble > .ch-fab-face:nth-child(2) { animation-delay: -9.4s !important; }
+#page-channel .ch-fab-bubble > .ch-fab-face:nth-child(3) { animation-delay: -6.4s !important; }
+#page-channel .ch-fab-bubble > .ch-fab-face:nth-child(4) { animation-delay: -3.4s !important; }
+/* The typing dots are the mark at rest: they show without any animation, and first (the loop starts past their entrance). */
+#page-channel .ch-fab-talk { opacity: 1; display: flex; align-items: center; justify-content: center; gap: 13%; }
+#page-channel .ch-fab-talk > b { width: 24%; aspect-ratio: 1; border-radius: 50%; background: currentColor; animation: chFabType 1.5s ease-in-out infinite; }
+#page-channel .ch-fab-talk > b:nth-child(2) { animation-delay: .16s; }
+#page-channel .ch-fab-talk > b:nth-child(3) { animation-delay: .32s; }
+/* Each mark has its three seconds. At a change the next one rises from below while the last one still stands, solid, and
+   shrinks away upwards: a third of a second in which one of the two is always fully there. */
 @keyframes chFabFace {
-    0% { opacity: 0; transform: translateY(calc(100% * var(--ov-move, 1))) scale(.85); }
-    5%, 22% { opacity: 1; transform: none; }
-    27%, 100% { opacity: 0; transform: translateY(calc(-100% * var(--ov-move, 1))) scale(.85); }
+    0% { opacity: 0; transform: translateY(calc(46% * var(--ov-move, 1))) scale(.45); }
+    .8% { opacity: 1; }
+    3% { transform: translateY(0) scale(1.06); }
+    4.2%, 25% { opacity: 1; transform: none; }
+    26.4% { opacity: 1; transform: translateY(calc(-44% * var(--ov-move, 1))) scale(.45); }
+    27.2%, 100% { opacity: 0; transform: translateY(calc(-50% * var(--ov-move, 1))) scale(.35); }
 }
-#page-channel .ch-fab-dots { position: absolute; left: 0; right: 0; bottom: 6px; display: flex; justify-content: center; gap: 3px; pointer-events: none; }
-#page-channel .ch-fab-dots > i { width: 3px; height: 3px; border-radius: 50%; background: currentColor; opacity: .35; animation: chFabDot 10s steps(1, end) infinite; }
-#page-channel .ch-fab-dots > i:first-child { animation-delay: -.6s; }
-#page-channel .ch-fab-dots > i:nth-child(2) { animation-delay: 1.9s; }
-#page-channel .ch-fab-dots > i:nth-child(3) { animation-delay: 4.4s; }
-#page-channel .ch-fab-dots > i:nth-child(4) { animation-delay: 6.9s; }
-@keyframes chFabDot { 0% { opacity: 1; } 25%, 100% { opacity: .35; } }
-/* With motion off (below) the chat glyph shows alone. */
-#page-channel .ch-fab .mobile-chat-badge { z-index: 1; }
-html[data-ov-motion=off] #page-channel .ch-fab-icons > i, html[data-ov-motion=off] #page-channel .ch-fab-dots > i { animation: none; }
-html[data-ov-motion=off] #page-channel .ch-fab-icons > i:first-child { opacity: 1; }
-html[data-ov-motion=off] #page-channel .ch-fab-dots > i:first-child { opacity: 1; }
-.rs-lite #page-channel .ch-fab-icons > i { animation: none; } .rs-lite #page-channel .ch-fab-icons > i:first-child { opacity: 1; }
+@keyframes chFabType { 0%, 55%, 100% { transform: none; } 25% { transform: translateY(calc(-62% * var(--ov-move, 1))); } }
+@keyframes chFabIn { from { transform: translateY(calc(18px * var(--ov-move, 1))) scale(.7); } }
+@media (hover: hover) { #page-channel .ch-fab:hover .ch-fab-back { transform: translate(-27%, -18%) rotate(-16deg) scale(.8); } }
+#page-channel .mobile-chat-toggle.ch-fab:hover { background: none; }
+/* Pressed, the two bubbles close up. */
+#page-channel .mobile-chat-toggle.ch-fab:active { transform: none; }
+#page-channel .ch-fab:active .ch-fab-bubble { transform: scale(.92); }
+#page-channel .ch-fab:active .ch-fab-back { transform: scale(.86); }
+#page-channel .ch-fab:focus-visible { outline: none; }
+#page-channel .ch-fab:focus-visible .ch-fab-bubble { box-shadow: 0 0 0 3px var(--bg-primary), 0 0 0 6px var(--accent); }
+#page-channel .ch-fab .mobile-chat-badge { z-index: 1; top: -12px; right: -9px; min-width: 24px; height: 24px; border-radius: 12px; padding: 0 6px; font-size: .8rem; font-weight: 800;
+    border: 3px solid var(--bg-primary); box-sizing: content-box; animation: chFabIn .4s cubic-bezier(.2, 1.6, .4, 1); }
+html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-fab-face, .ch-fab-talk > b, .ch-fab .mobile-chat-badge) { animation: none; }
+.rs-lite #page-channel :is(.ch-fab-face, .ch-fab-talk > b) { animation: none; }
 
 /* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights. */
 .dvr-recap {
