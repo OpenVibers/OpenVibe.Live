@@ -158,7 +158,7 @@ function openvibeBucksDonateModal() {
         <button class="btn btn-primary btn-lg" id="modal-donate-send" onclick="doDonate()" style="width:100%;margin-top:4px">
             <i class="fa-solid fa-coins"></i> Donate Vibes
         </button>
-        <button class="btn btn-outline" id="modal-donate-buy" onclick="window.OpenVibeNavbar.openWallet()" style="display:none;width:100%;margin-top:8px">
+        <button class="btn btn-outline" id="modal-donate-buy" onclick="_openWalletFromDonate(this)" style="display:none;width:100%;margin-top:8px">
             <i class="fa-solid fa-cart-plus"></i> Buy Vibes
         </button>
         <!-- Only shown when THIS streamer has their own PowerChat (money goes to them
@@ -179,19 +179,28 @@ function openvibeBucksDonateModal() {
 //    directly (no Vibes needed) or go buy Vibes first.
 //  - Balance 0 + no direct route: straight to Buy Vibes (any channel, all rails).
 async function _initDonateModal() {
-    window.ovVibes.ready().then(_paintDonateScale);
-    // This opening of the sheet: what is read below never paints a later one, or one that has been closed.
+    // The replies below belong to this Donate dialog: one that comes back after it closed, was replaced (Sign Up) or was
+    // opened again opens nothing and paints nothing (12-21 review of #1674: a late zero balance opened the Wallet over the
+    // page, or wrote over a reopened Donate's newer balance)
+    const shown = typeof ovDialogToken === 'function' ? ovDialogToken() : null;
     const mine = document.getElementById('modal-donate-send'), overlay = document.getElementById('modal-overlay');
-    const gone = () => !mine || !mine.isConnected || !!(overlay && !overlay.classList.contains('show'));
+    const current = () => (typeof ovDialogIsCurrent !== 'function' || ovDialogIsCurrent(shown))
+        && !!mine && mine.isConnected && !(overlay && !overlay.classList.contains('show'));
+    window.ovVibes.ready().then(() => { if (current()) _paintDonateScale(); });
     const streamerId = _donateStreamerId();
-    const [bal, directAvailable, closed] = await Promise.all([
-        currentUser ? api('/funds/balance').then(d => { _learnVibesScale(d); return Math.round(d.balance || 0); }).catch(() => null) : null,
+    const [reply, directAvailable, closed] = await Promise.all([
+        // the scale goes in the moment the balance answers, for the Donate open now only: a typed amount is worth what the
+        // balance says even while the optional PowerChat lookup is still out (12-22 review on 8327841d: boot scale 0, the
+        // balance's 2, the lookup pending, a typed 5 sent 5 units where main sent 500)
+        currentUser ? api('/funds/balance').then((d) => { if (d && current()) { _learnVibesScale(d); _paintDonateScale(); } return d; }).catch(() => null) : null,
         streamerId
             ? api(`/powerchat/donate-link?streamer_id=${streamerId}`).then(d => !!(d && d.mode === 'direct')).catch(() => false)
             : Promise.resolve(false),
         api('/payments/config').catch(() => null).then(_paymentsClosed),
     ]);
-    if (gone()) return;
+    // 12-21 review on cfd201fb: the reply's scale is the page's one currency (what doDonate turns a typed amount into),
+    // so a reply for a Donate that is gone changes nothing at all: checked first, then scale and balance go in together
+    if (!current()) return;
     const box = document.getElementById('donate-powerchat-direct');
     const buy = document.getElementById('modal-donate-buy');
     if (closed && buy) buy.replaceWith(_paymentsClosedNote(closed));
@@ -199,13 +208,15 @@ async function _initDonateModal() {
     if (box && directAvailable) box.style.display = '';
     if (typeof _appendSupport === 'function') _appendSupport(document.getElementById('donate-elsewhere'), _channelUsername());   // channel-support.js
     const line = document.getElementById('donate-balance-line');
-    if (bal === null) return; // not logged in / balance unavailable — leave the form as-is
+    if (!reply) return; // not logged in / balance unavailable — leave the form as-is
+    const bal = Math.round(reply.balance || 0);
     _paintDonateScale();
-    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 && !closed ? ' — <a href="#" onclick="window.OpenVibeNavbar.openWallet();return false">buy some</a> to donate Vibes' : ''}`;
+    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 && !closed ? ' — <a href="#" onclick="_openWalletFromDonate(this);return false">buy some</a> to donate Vibes' : ''}`;
     if (closed) return;   // nothing to buy: the note says why, and a creator's own PowerChat stays above
     if (bal < 1 && !directAvailable) {
-        toast('You don’t have any Vibes yet — grab some first, then come back to donate! 🛒', 'info');
-        window.OpenVibeNavbar.openWallet();
+        // 12-21 review of #1674: the reason goes into the Wallet itself (Shared #968's note: shown at its top and read with
+        // its name), not a toast or a line left behind the sheet; closed, the Wallet gives focus to "buy some" in the dialog
+        _openWalletFromDonate(line && line.querySelector('a'), { note: `Donating needs Vibes. Your balance is ${vibesText(bal)}: add Vibes here, then donate.` });
     } else if (bal < 1 && directAvailable) {
         toast('No Vibes yet — tip this channel directly via PowerChat below, or buy Vibes first. ⚡', 'info');
     }
@@ -240,6 +251,141 @@ try {
         setTimeout(() => { window.OpenVibeNavbar.refreshWallet(); }, 2500);
     };
 } catch { /* BroadcastChannel unsupported — balance updates on next reload */ }
+
+/**
+ * The Wallet from the Donate dialog: one of the dialog's own surfaces, so it opens above the dialog (app.js ovOverDialog;
+ * nothing else that appears while a dialog is up is lifted over it), and its Close and Escape give focus back to `from`
+ * in the dialog, never to the page behind it (12-21 review of #1674).
+ */
+function _openWalletFromDonate(from, opts) {
+    if (typeof window.ovOverDialog !== 'function') return window.OpenVibeNavbar.openWallet(opts);
+    // 12-21 review on cfd201fb: the surface is the window THIS call opens, not any Wallet-shaped window: another Wallet
+    // already on its way (the #vibes link's, the menu's) is not Donate's and is never lifted in its place, whichever
+    // arrives first; and Donate's own Wallet, arriving after Donate closed, was replaced or reopened, is closed
+    // 12-21 review on f2cd69d8: better, it never opens at all. The call belongs to the dialog open now; once that dialog
+    // is gone the call stops before the Wallet is on the page, in either renderer (the shared window, or ov-wallet.js's
+    // own <dialog> where the window cannot load, which is modal and would leave a Sign Up that replaced Donate inert)
+    const token = typeof ovDialogToken === 'function' ? ovDialogToken() : null;
+    const call = { win: null, stale: () => !!token && typeof ovDialogIsCurrent === 'function' && !ovDialogIsCurrent(token) };
+    const open = async () => {
+        // 12-22 review on 8327841d: the navbar's own loader sends the page to openvibe.network/wallet when the Wallet's
+        // script fails, whoever is waiting; for a Donate that closed, was replaced or reopened meanwhile that is a stale
+        // navigation. Live loads the script for Donate's call, so a failure goes to the Donate open now only.
+        if (!window.OpenVibeWallet && typeof currentUser !== 'undefined' && currentUser) {
+            const loaded = await _loadWalletScript();
+            if (call.stale()) return null;
+            if (!loaded) { location.assign(_WALLET_PAGE); return null; }
+        }
+        _hookWalletOpen();
+        // the navbar reads the note while it builds its call to OpenVibeWallet.open, so the open that follows is this one
+        const tagged = {};
+        Object.defineProperty(tagged, 'note', { enumerable: true, get() { _walletCallNow = call; queueMicrotask(() => { if (_walletCallNow === call) _walletCallNow = null; }); return opts && opts.note; } });
+        return window.OpenVibeNavbar.openWallet(tagged);
+    };
+    const isSurface = (n) => !!(call.win && n && n.nodeType === 1
+        && (n === call.win || (n.classList.contains('ovw-scrim') && n.nextElementSibling === call.win)));
+    // closed the way its own Close closes it (ov-window: the window, its scrim, the Wallet's session, focus to its opener)
+    const dismiss = () => {
+        const w = call.win;
+        const x = w && w.isConnected && !w.classList.contains('is-out') ? w.querySelector('.ovw-x, .ov-wallet-close') : null;
+        if (x) x.click();
+    };
+    return window.ovOverDialog(open, from, isSurface, dismiss);
+}
+/**
+ * The shared Wallet's windows on the page, in the order they were added: in the shared window (ov-window.js,
+ * data-ov-window="ov-wallet"), or ov-wallet.js's own modal <dialog> where the window could not load.
+ */
+function _walletWindows() { return [...document.querySelectorAll('body > .ovw[data-ov-window="ov-wallet"], body > dialog.ov-wallet')]; }
+/**
+ * In ov-wallet.js's own <dialog> (where ov-window.js cannot load) a Wallet is a modal dialog: one that was open before
+ * Donate's mounted sits between Donate and Donate's Wallet, and once Donate's closes it would hold the keyboard and leave
+ * Donate inert, so focus went to that competing Wallet (12-22 review on 8327841d). It is closed through its own Close as
+ * Donate's arrives: one Wallet at a time, as ov-wallet.js's own open() closes the one before it. A Wallet that opens after
+ * Donate's is the one on top: it keeps the keyboard and its Escape (the browser's, on the topmost dialog) closes it.
+ */
+function _closeOlderNativeWallets(mine) {
+    if (!mine || mine.tagName !== 'DIALOG') return;
+    _walletWindows().forEach((w) => {
+        if (w === mine || w.tagName !== 'DIALOG' || !w.open || !(w.compareDocumentPosition(mine) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
+        const x = w.querySelector('.ov-wallet-close');
+        if (x) x.click();
+    });
+}
+/** Where the navbar sends someone whose Wallet cannot load (navbar.js openWallet), and so does Donate's call. */
+const _WALLET_PAGE = 'https://openvibe.network/wallet';
+let _walletLoad = null;
+/**
+ * The shared Wallet's script and stylesheet, from beside the navbar's (as the navbar loads them), or the one already on
+ * its way. Resolves true once window.OpenVibeWallet is there, false when it cannot load; it never navigates.
+ */
+function _loadWalletScript() {
+    if (window.OpenVibeWallet) return Promise.resolve(true);
+    if (_walletLoad) return _walletLoad;
+    _walletLoad = new Promise((resolve) => {
+        const done = (ok) => { _walletLoad = null; resolve(ok && !!window.OpenVibeWallet); };
+        const pending = [...document.querySelectorAll('script[src*="/ov-wallet.js"]')].pop();
+        if (pending) {   // the navbar's, still loading for another caller: wait for it rather than load it twice
+            pending.addEventListener('load', () => done(true), { once: true });
+            pending.addEventListener('error', () => done(false), { once: true });
+            return;
+        }
+        const nav = [...document.querySelectorAll('script[src]')].map((x) => /^(https?:\/\/[^?#]*\/)navbar\.js(?:[?#]|$)/.exec(x.src)).find(Boolean);
+        const base = nav ? nav[1] : 'https://openvibe.network/shared/';
+        const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = base + 'ov-wallet.css';
+        const js = document.createElement('script'); js.src = base + 'ov-wallet.js';
+        js.onload = () => done(true);
+        js.onerror = () => { css.remove(); js.remove(); done(false); };
+        document.head.append(css, js);
+    });
+    return _walletLoad;
+}
+let _walletCallNow = null;   // the Donate call the navbar is building into OpenVibeWallet.open right now
+const _WALLET_STALE = new Error('The Donate dialog that asked for the Wallet is gone');
+/**
+ * OpenVibeWallet.open, watched for Donate's calls (installed when it loads, or at once if it has): the window a call
+ * mounts is there before that call next asks for the sign-in (ov-wallet.js mounts it, then checks who is signed in,
+ * in the same run), so the newest Wallet window that was not on the page when the call began is that call's. Every
+ * other call is passed straight through.
+ */
+function _hookWalletOpen() {
+    const wrap = (W) => {
+        if (!W || typeof W.open !== 'function' || W.open._ovDonate) return W;
+        const open = W.open;
+        const watched = function (options) {
+            const call = _walletCallNow;
+            _walletCallNow = null;
+            if (!call || !options || typeof options.getToken !== 'function') return open.apply(this, arguments);
+            // its Donate went while the Wallet's script loaded: nothing opens (and no other Wallet is closed for it)
+            if (call.stale && call.stale()) return Promise.resolve(null);
+            const before = new Set(_walletWindows());
+            const getToken = options.getToken, note = options.note;
+            const asked = Object.assign({}, options, {
+                getToken() {
+                    if (!call.win) {
+                        call.win = _walletWindows().filter((w) => !before.has(w)).pop() || null;
+                        if (call.win) _closeOlderNativeWallets(call.win);
+                    }
+                    return getToken.apply(this, arguments);
+                },
+            });
+            // ov-wallet.js reads the note once its renderer is ready (ov-window.js, loaded cold, or its own <dialog>) and
+            // mounts right after, nothing awaited between: a Donate gone by then stops the open there, before anything is
+            // on the page, holds focus or makes Sign Up inert (12-21 review on f2cd69d8)
+            Object.defineProperty(asked, 'note', { enumerable: true, configurable: true,
+                get() { if (call.stale && call.stale()) throw _WALLET_STALE; return note; } });
+            return Promise.resolve(open.call(this, asked)).catch((e) => { if (e === _WALLET_STALE) return null; throw e; });
+        };
+        watched._ovDonate = true;
+        W.open = watched;
+        return W;
+    };
+    if (window.OpenVibeWallet) { wrap(window.OpenVibeWallet); return; }
+    const d = Object.getOwnPropertyDescriptor(window, 'OpenVibeWallet');
+    if (d && (d.get || d.configurable === false)) return;
+    let held;
+    Object.defineProperty(window, 'OpenVibeWallet', { configurable: true, enumerable: true, get: () => held, set: (v) => { held = wrap(v); } });
+}
 
 // Resolve the streamer being viewed (live stream data, else the channel page owner).
 function _donateStreamerId() {
