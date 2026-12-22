@@ -42,6 +42,17 @@ preview with sample content; pick the look on the card, and the look is in the l
   bottom. Size it 1920 × 1080. The card's test buttons send yourself a sample (only you see it, nothing is charged).
 - **Starting, break and ending screens** (`/obs/scene/<starting|brb|ending>/<you>`): full-screen pages for when
   you're off camera, with a countdown on Starting soon. Size them 1920 × 1080.
+- **Your stream as a source** (`/@<you>/popout`, or `/@<you>/<slot>/popout` for one slot): just your picture and
+  sound, filling the source, for a scene that shows your stream over other things. Link options:
+  - `overlay=1`: a clean overlay. Only the picture shows, on a clear ground: no black frame, no loading card, no
+    "Tap for sound" note and no "offline" line. Nothing shows while you are offline.
+  - `controls=0`: no volume control, even when the mouse moves (the arrow keys and M still work). Use it with or
+    without `overlay=1`.
+  - `fit=cover` fills the frame by cropping; `bg=transparent` clears only the bars beside the picture; `muted=1`
+    starts with no sound.
+
+  No sign-in is needed, and none of these change your stream. An 18+ stream still asks once: answer it with
+  **Interact** in OBS.
 
 **Arrange** (off until `LIVE_ARRANGE_OVERLAYS=1`): a button above the tab's cards opens OpenVibe's Arrange editor on
 them. Move a card with the mouse or a finger, or one place up or down with the arrow keys (no card ever covers another),

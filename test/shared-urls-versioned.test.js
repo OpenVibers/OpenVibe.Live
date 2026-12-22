@@ -29,6 +29,7 @@ fs.writeFileSync(path.join(pub, 'index.html'), '<script src="/js/app.js"></scrip
 fs.writeFileSync(path.join(shared, 'ov-home.js'), 'window.OpenVibeHome = { v: 2 };');
 fs.writeFileSync(path.join(shared, 'shipped.js'), 'window.OVShipped = {};');
 fs.writeFileSync(path.join(shared, 'ov-arrange.js'), 'window.OVArrange = {};');
+fs.writeFileSync(path.join(shared, 'ov-terms.js'), 'window.OVTerms = {};');
 
 process.env.OV_PUBLIC_DIR = pub;
 const assets = require('../server/web/assets');
@@ -41,6 +42,7 @@ assert.strictEqual(m['/shared/ov-home.js'], sha('window.OpenVibeHome = { v: 2 };
 assert.strictEqual(m['/shared/shipped.js'], sha('window.OVShipped = {};'));
 // The dashboard's Arrange editor (Overlays tab), loaded on its button: CI refused it bare (PR #1708's review).
 assert.strictEqual(m['/shared/ov-arrange.js'], sha('window.OVArrange = {};'), 'ov-arrange.js is in the manifest by its hash');
+assert.strictEqual(m['/shared/ov-terms.js'], sha('window.OVTerms = {};'), 'ov-terms.js is in the manifest by its hash');
 assert.ok(!('/shared/ov-window.js' in m), 'a Shared file that is not there is not named');
 const html = assets.rewriteHtml(fs.readFileSync(path.join(pub, 'index.html'), 'utf8'));
 const block = JSON.parse(/<script type="application\/json" id="ov-assets">([\s\S]*?)<\/script>/.exec(html)[1]);
