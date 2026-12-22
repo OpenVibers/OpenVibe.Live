@@ -52,11 +52,31 @@ function slugify(text, used) {
     return slug;
 }
 
-/** The text a reader sees for rendered inline HTML: tags dropped, the escapes undone. */
-function labelOf(html) {
-    return String(html).replace(/<[^>]+>/g, '')
-        .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+const unescapeHtml = (text) => String(text)
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+
+// A character reference written in the Markdown (&amp;, &#38;, &#x26;) is the character it names, as on GitHub; any
+// other named one is dropped, as the slug always did. So "VODs &amp; Clips" stays "vods--clips", not "vods-amp-clips".
+const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+function decodeEntities(text) {
+    return text.replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z][a-zA-Z0-9]*));/g, (_, dec, hex, name) => {
+        if (name) return NAMED_ENTITIES[name] || '';
+        const code = dec ? Number(dec) : parseInt(hex, 16);
+        return code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF) ? String.fromCodePoint(code) : '\uFFFD';
+    });
 }
+
+/** The text a reader sees for rendered inline HTML: tags dropped, the escapes undone, references decoded outside code. */
+function labelOf(html) {
+    return String(html).split(/(<code>[\s\S]*?<\/code>)/).map((part, i) => {
+        const text = unescapeHtml(part.replace(/<[^>]+>/g, ''));
+        return i % 2 ? text : decodeEntities(text);
+    }).join('');
+}
+
+// Targets that stay as written: absolute URLs, site paths, and same-document links (#x, and ?q or ?q#x, which a browser
+// resolves against the document it is on: /docs/<name> on a page, /docs/<name>.md on a twin).
+const AS_WRITTEN = /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#|\?)/i;
 
 // A relative link to another doc: name.md, ./name.md or ../docs/name.md, with any query and anchor after it.
 const LOCAL_DOC = /^(?:\.\/|\.\.\/docs\/)?([a-z0-9-]+)\.md((?:\?[^#]*)?(?:#.*)?)$/i;
@@ -66,10 +86,10 @@ const LOCAL_DOC = /^(?:\.\/|\.\.\/docs\/)?([a-z0-9-]+)\.md((?:\?[^#]*)?(?:#.*)?)
  *   other-doc.md#x     → /docs/other-doc#x   (served here; also ./other-doc.md, ../docs/other-doc.md, ?query)
  *   ../public/x.html   → /x.html             (served from the web root)
  *   ../SETUP.md, hardware/README.md, …       → the GitHub blob URL
- * Absolute URLs and same-page anchors pass through untouched.
+ * Absolute URLs and same-document links (#x, ?q#x) pass through untouched.
  */
 function rewriteHref(href) {
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(href)) return href;
+    if (AS_WRITTEN.test(href)) return href;
     const docMatch = href.match(LOCAL_DOC);
     if (docMatch) return `/docs/${docMatch[1]}${docMatch[2]}`;
     const [target, hash] = href.split('#');
@@ -359,7 +379,7 @@ function sendDoc(req, res, name) {
 
 /** A relative link in a doc's Markdown as its twin serves it: another doc is that doc's twin (whip.md → /docs/whip.md). */
 function twinHref(href) {
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(href)) return href;
+    if (AS_WRITTEN.test(href)) return href;
     const doc = href.match(LOCAL_DOC);
     return doc ? `${pagePath(doc[1])}.md${doc[2]}` : rewriteHref(href);
 }

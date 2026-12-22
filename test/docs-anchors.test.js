@@ -51,7 +51,8 @@ function destination(href, base) {
     return null;
 }
 
-/** A heading's label as GitHub renders it: code by its characters, a link or image by its text, emphasis dropped. */
+/** A heading's label as GitHub renders it: code by its characters, a link or image by its text, emphasis dropped,
+ *  a character reference (&amp;, &#38;) outside code as the character it names. */
 function markdownLabel(src) {
     const codes = [];
     return String(src)
@@ -59,6 +60,9 @@ function markdownLabel(src) {
         .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
         .replace(/<(https?:\/\/[^>\s]+)>/g, '$1')
         .replace(/<[^>]+>/g, '')
+        .replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z][a-zA-Z0-9]*));/g, (_, dec, hex, name) => (name
+            ? ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name] || ''
+            : String.fromCodePoint(dec ? Number(dec) : parseInt(hex, 16))))
         .replace(/(\*\*|__)(.+?)\1/g, '$2')
         .replace(/(^|[^\w*])[*_]([^*_\s][^*_]*?)[*_](?=[^\w*]|$)/g, '$1$2')
         .replace(/\\([!-/:-@[-`{-~])/g, '$1')
@@ -187,7 +191,41 @@ function deadAnchors(docs) {
         '/docs/a: /docs/b.md#set-maxbitrate → twin b#set-maxbitrate (no heading)',
         '/docs/a: /docs/c#x → page c#x (no doc c)',
     ].sort());
-    console.log(`✅ docs-anchors::destination-matrix-and-renamed-target: ${FORMS.length} link forms land where a browser takes them`);
+    // A same-document link with a query (?ref=x#here) stays on the document it is written in: the page on the page,
+    // the twin on the twin. It is served as written, never sent to GitHub's docs/ folder.
+    const same = '# A\n\n## Here\n\nSee [q](?ref=x#here) and [r](?ref=x&y=2#here).\n';
+    assert.deepStrictEqual([...render(same).html.matchAll(/<p>[\s\S]*?<\/p>/g)].flatMap(p => [...p[0].matchAll(/href="([^"]+)"/g)].map(m => m[1])),
+        ['?ref=x#here', '?ref=x&amp;y=2#here'], 'the page serves a same-document query link as written');
+    assert.strictEqual(twin(same), same, 'the twin serves a same-document query link as written');
+    assert.deepStrictEqual(deadAnchors({ README, a: same }).dead, [], 'a same-document query link to a real heading is live');
+    assert.deepStrictEqual(deadAnchors({ README, a: same.replace('## Here', '## There') }).dead.sort(), [
+        '/docs/a.md: ?ref=x#here → twin a#here (no heading)',
+        '/docs/a.md: ?ref=x&y=2#here → twin a#here (no heading)',
+        '/docs/a: ?ref=x#here → page a#here (no heading)',
+        '/docs/a: ?ref=x&amp;y=2#here → page a#here (no heading)',
+    ].sort(), 'a same-document query link is judged on the document it is written in');
+    console.log(`✅ docs-anchors::destination-matrix-and-renamed-target: ${FORMS.length + 1} link forms land where a browser takes them`);
+}
+
+// ── docs-anchors::entity-labels-and-renamed-target ──
+// A character reference in a heading is the character it names, as on GitHub, so the id main served stays:
+// "VODs &amp; Clips" is "vods--clips" (not "vods-amp-clips"); inside code it is text, as GitHub shows it.
+{
+    const docB = (heading) => `# B\n\n## ${heading}\n\n## Tips &#38; tricks &#x26; more\n\n## Use \`&amp;\` in a query\n`;
+    const b = docB('VODs &amp; Clips');
+    const want = ['b', 'vods--clips', 'tips--tricks--more', 'use-amp-in-a-query'];
+    assert.deepStrictEqual(headingIdsOf(render(b).html), want, 'page ids decode character references outside code');
+    assert.deepStrictEqual(githubIds(b), want, 'GitHub ids decode character references outside code');
+    const a = '# A\n\n[v](b.md#vods--clips) [t](./b.md#tips--tricks--more) [c](/docs/b#use-amp-in-a-query) [m](/docs/b.md#vods--clips)\n';
+    const README = '# Docs\n';
+    assert.deepStrictEqual(deadAnchors({ README, a, b }).dead, [], 'links to entity headings are live');
+    assert.deepStrictEqual(deadAnchors({ README, a, b: docB('VODs &amp; Recordings') }).dead.sort(), [
+        '/docs/a.md: /docs/b.md#vods--clips → twin b#vods--clips (no heading)',
+        '/docs/a.md: /docs/b.md#vods--clips → twin b#vods--clips (no heading)',
+        '/docs/a: /docs/b#vods--clips → page b#vods--clips (no heading)',
+        '/docs/a: /docs/b.md#vods--clips → twin b#vods--clips (no heading)',
+    ].sort(), 'a renamed entity heading is reported on the page and the twin');
+    console.log('✅ docs-anchors::entity-labels-and-renamed-target: character references slug as the characters they name');
 }
 
 // ── Every shipped doc: page and twin ──
