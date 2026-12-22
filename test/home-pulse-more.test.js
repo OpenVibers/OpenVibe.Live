@@ -53,20 +53,39 @@ const H = 3600_000, D = 24 * H;
     await raw.prepare(`UPDATE users SET created_at = ? WHERE id IN (932, 933)`).run(ago(1 * H));
     await raw.prepare(`UPDATE users SET created_at = ? WHERE id NOT BETWEEN 930 AND 935`).run(ago(60 * D));
     const sample = (whenAgo, viewers) => raw.prepare('INSERT INTO viewer_samples (sampled_at, viewers, live_streams) VALUES (?, ?, 1)').run(ago(whenAgo), viewers);
+    // A sampled week: the sampler's five-minute rows, `n` of them back from `fromMin` minutes ago, each with `viewers`.
+    const WEEK = 7 * 24 * 12, WEEK_MIN = 7 * 24 * 60;
+    const grid = (fromMin, n, viewers) => raw.prepare(`INSERT INTO viewer_samples (sampled_at, viewers, live_streams)
+        SELECT to_char(timezone('UTC', now()) - make_interval(mins => g * 5 + ${fromMin}), 'YYYY-MM-DD HH24:MI:SS'), ${viewers}, 1
+        FROM generate_series(0, ${n - 1}) g`).run();
+    const watchedWith = async (now, before) => {
+        await raw.prepare('DELETE FROM viewer_samples').run();
+        await grid(1, now, 1);
+        await grid(WEEK_MIN + 1, before.n, before.viewers);
+        return (await db.getHomePulse()).watchedWeek;
+    };
+    // W3-USAGE-02 review (1): the weeks compare only when the sampler covered each. A day's outage this week with the
+    // same viewers is fewer samples, not "down 14%"; two weeks of one sampled hour each are not compared either.
+    let w = await watchedWith(WEEK - 288, { n: WEEK, viewers: 1 });
+    assert.equal(w.hours, 144, 'six sampled days of one viewer');
+    assert.equal(w.before, null, 'a week missing a day is not compared with a full one');
+    w = await watchedWith(12, { n: 12, viewers: 1 });
+    assert.equal(w.hours, 1);
+    assert.equal(w.before, null, 'one sampled hour in each week is not a comparison');
+    w = await watchedWith(WEEK, { n: WEEK, viewers: 0 });
+    assert.deepEqual(w, { hours: 168, before: 0 }, 'a fully sampled week with nobody watching is a measured zero');
+    w = await watchedWith(WEEK, { n: WEEK, viewers: 2 });
+    assert.deepEqual(w, { hours: 168, before: 336 }, 'two fully sampled weeks compare');
+
     await raw.prepare('DELETE FROM viewer_samples').run();
+    await grid(1, WEEK, 0);
+    await grid(WEEK_MIN + 1, WEEK, 0);
     for (const [w, v] of [[1 * H, 12], [25 * H, 12], [2 * D, 6], [8 * D, 6]]) await sample(w, v);
     await stream(9306, 930, 3 * D, 3 * D - H, 900, 1);        // Ann on a second day this week
     await follow(935, 931, 2 * D);                              // Ben: three new followers this week (Eve, Faye, Ann);
     await follow(930, 931, 4 * D);                              // Ann has two (Eve, Faye)
     await stream(9307, 930, 10 * D, 10 * D - H, 1800, 5);       // Ann ten days ago: peak 5 beat her old best of 4 (the week before)
 
-    // W3-USAGE-02: the week before is compared only when the sampler covered it like this week. One sample in it
-    // against three this week is a week the sampler was mostly down: before is null, never a smaller number.
-    const unmatched = await db.getHomePulse();
-    assert.equal(unmatched.watchedWeek.hours, 2.5);
-    assert.equal(unmatched.watchedWeek.before, null, 'a week the sampler mostly missed is not compared');
-    await sample(9 * D, 0);
-    await sample(10 * D, 0);
     const p = await db.getHomePulse();
     assert.equal(p.newPeople.count, 2, 'Eve and Faye joined this week; the test and banned accounts are not counted');
     assert.equal(p.newPeople.newest.username, 'fayepulse', 'the newest person');
@@ -102,6 +121,7 @@ const H = 3600_000, D = 24 * H;
     const context = { document, window: {}, Intl, Number, String, Math, Date, encodeURIComponent, timeAgo: () => '2h ago' };
     vm.runInNewContext(source.slice(start, end) + '\nthis.render = _renderHomePulse;', context);
     context.render({
+        priorsVerified: true,
         justWrapped: { ...p.justWrapped }, streamsDay: p.streamsDay, followsDay: p.followsDay,
         newChannels: { count: 1, newest: { username: 'benpulse', display_name: 'Benpulse' } },
         chatDay: { messages: 1234, chatters: 17 }, newestFollow: { streamer_username: 'annpulse' },
@@ -139,6 +159,7 @@ const H = 3600_000, D = 24 * H;
     }
     // W3-USAGE-02: a week is compared only when both are known; a known zero says so; a partial live total is a floor.
     context.render({
+        priorsVerified: true,
         liveNow: { username: 'annpulse', display_name: 'Annpulse', total_viewer_count: 4, viewer_count_complete: false },
         watchedWeek: { hours: 2.5, before: null }, clipsWeek: { count: 5, before: 0 },
         firstChattersWeek: { count: 4 }, returningViewers: { count: 5, before: null, fresh: 0 },
@@ -152,31 +173,133 @@ const H = 3600_000, D = 24 * H;
     assert.match(text2('RETURNING VIEWERS THIS WEEK'), /came back within 30 days$/);
     context.render({ liveNow: { username: 'annpulse', total_viewer_count: 4, viewer_count_complete: true } });
     assert.match(document.querySelector('.pulse-fact-card').textContent, /4.*viewers watching/, 'a complete total reads as the count');
+    // W3-USAGE-02 review (4): the totals read failing leaves the stored native count with no complete mark: a floor.
+    context.render({ liveNow: { username: 'annpulse', viewer_count: 7 } });
+    assert.match(document.querySelector('.pulse-fact-card').textContent, /7.*at least this many watching/, 'an unconfirmed count is a floor');
+    // (2) A pulse stored before priors were verified (the page's localStorage copy, a cached response) may carry an
+    // unknown week before as 0: none of its weeks is compared, cold, warm or offline.
+    context.render({ clipsWeek: { count: 5, before: 0 }, returningViewers: { count: 5, before: 4, fresh: 0 }, firstChattersWeek: { count: 4, before: 0 } });
+    const legacy = [...document.querySelectorAll('.pulse-fact-card')].map((c) => c.textContent.replace(/\s+/g, ' '));
+    assert.equal(legacy.length, 3);
+    assert.ok(legacy.every((t) => !/last week/.test(t)), 'an unverified before is never "none last week" or a percentage: ' + legacy.join(' | '));
+    // (3) Eight messages in the last hour is a chat, not a rate rounded to zero.
+    context.render({ busiestChat: { username: 'annpulse', display_name: 'Annpulse', messages: 8, messages_per_minute: 0, window: 'last hour' } });
+    assert.match(document.querySelector('.pulse-fact-card').textContent.replace(/\s+/g, ' '), /BUSIEST CHAT.*8.*messages in the last hour/);
+    context.render({ busiestChat: { username: 'annpulse', messages: 0, messages_per_minute: 0, window: 'last hour' } });
+    assert.equal(document.querySelectorAll('.pulse-fact-card').length, 0, 'a quiet chat (an old cached zero) is no card');
 
-    // The server side (buildPulse): Chat not answering reads as zero messages, so zero is no BUSIEST CHAT card; a week
-    // before that Chat or Media did not answer is null, and the week's own count still shows.
+    // The server side (buildPulse): only counts their source answered are shown or compared; unknown is never a zero.
     const routes = require('../server/home/routes');
     const reads = require('../server/chat/chat-reads');
+    const chatClient = require('../server/chat/chat-client');
     const media = require('../server/media-client');
-    db.getHomePulse = async () => ({ liveChannels: [{ stream_id: 9301, viewer_count: 3, username: 'annpulse', display_name: 'Annpulse' }], newChannels: [] });
-    require('../server/streaming/viewer-totals').totalsInfoById = async () => new Map();
-    reads.windowStats = async () => ({ messages: 0, chatters: 0 });
+    const totals = require('../server/streaming/viewer-totals');
+    const realFirstChats = reads.firstChats;
+    const realKnownWindowStats = reads.knownWindowStats;
+    const ann = { stream_id: 9301, viewer_count: 3, username: 'annpulse', display_name: 'Annpulse' };
+    const ben = { stream_id: 9303, viewer_count: 2, username: 'benpulse', display_name: 'Benpulse' };
+    let liveChannels = [ann];
+    db.getHomePulse = async () => ({ liveChannels: liveChannels.map((c) => ({ ...c })), newChannels: [] });
+    totals.totalsInfoById = async () => new Map();
+    // Chat's per-stream answers: `minute` and `hour` per stream id, a number or null (no answer).
+    let chat = {};
+    reads.knownWindowStats = async ({ since, streamId }) => {
+        const v = (chat[streamId] || {})[Date.now() - since > 120_000 ? 'hour' : 'minute'];
+        return v == null ? null : { messages: v, chatters: 1 };
+    };
     reads.firstChats = async ({ until }) => { if (until < Date.now() - 6 * D) throw new Error('Chat down'); return { firsts: 3 }; };
     media.request = async () => ({ total: 4 });
     media.viewLiveNow = async () => null;
     media.viewNetworkPeople = async ({ offsetDays }) => (offsetDays ? null : { total: 3, new: 1, returning: 2 });
     require('../server/home/daily-quest').readDailyQuest = async () => null;
     require('../server/auth/identity-sync').attachSubjects = async () => {};
+    chat = { 9301: { minute: 0, hour: 0 } };
     const built = await routes._buildPulse();
-    assert.equal(built.busiestChat, null, 'zero messages is not a known count: no card');
+    assert.equal(built.busiestChat, null, 'a quiet chat is no card');
+    assert.equal(built.priorsVerified, true, 'the pulse says its weeks before are verified');
     assert.deepEqual(built.firstChattersWeek, { count: 3, before: null }, 'the week before unanswered: null, not zero');
     assert.deepEqual(built.clipsWeek, { count: 4, before: null }, 'no prev_total from Media: null, not zero');
     assert.deepEqual(built.returningViewers, { count: 2, before: null, fresh: 1 });
-    reads.windowStats = async () => ({ messages: 6, chatters: 2 });
+    chat = { 9301: { minute: 6, hour: 40 } };
     media.request = async () => ({ total: 4, prev_total: 0 });
     const live = await routes._buildPulse();
     assert.equal(live.busiestChat.messages_per_minute, 6);
+    assert.equal(live.busiestChat.window, 'now');
     assert.deepEqual(live.clipsWeek, { count: 4, before: 0 }, 'a known zero before stays zero');
+
+    // W3-USAGE-02 review (3): positive, zero and unknown are three answers. Eight confirmed messages in the last hour
+    // is a card (it rounds to 0 a minute); Chat not answering is none; nor is a busiest named past a channel it did
+    // not answer for.
+    chat = { 9301: { minute: 0, hour: 8 } };
+    let b = (await routes._buildPulse()).busiestChat;
+    assert.equal(b && b.username, 'annpulse', 'eight messages last hour is a busy chat');
+    assert.equal(b.messages, 8);
+    assert.equal(b.window, 'last hour');
+    chat = { 9301: { minute: null, hour: null } };
+    assert.equal((await routes._buildPulse()).busiestChat, null, 'Chat not answering is no card');
+    liveChannels = [ann, ben];
+    chat = { 9301: { minute: 0, hour: 8 }, 9303: { minute: null, hour: null } };
+    assert.equal((await routes._buildPulse()).busiestChat, null, 'a channel Chat did not answer for might be the busiest');
+    chat = { 9301: { minute: 0, hour: 8 }, 9303: { minute: 0, hour: 20 } };
+    b = (await routes._buildPulse()).busiestChat;
+    assert.equal(b.username, 'benpulse', 'the busier of two quiet hours');
+    assert.equal(b.messages, 20);
+    liveChannels = [ann];
+    // Through chat-reads, against Chat's client: its whole-number answer, zero included, is a count; no answer, a
+    // failure, or a null/missing count is null. windowStats still fills zeros in for its other callers, and what it
+    // cached is never read back as Chat's.
+    const realAvailable = chatClient.available, realReadStats = chatClient.readStats, realReadFirstChats = chatClient.readFirstChats;
+    let statsReply, firstsReply;
+    chatClient.available = () => true;
+    chatClient.readStats = async () => { if (statsReply instanceof Error) throw statsReply; return statsReply; };
+    chatClient.readFirstChats = async ({ until }) => (until < Date.now() - 6 * D ? firstsReply : { firsts: 3 });
+    const win = { since: Date.now() - 3600_000, streamId: 9301 };
+    const knownWith = async (reply) => { statsReply = reply; reads._reset(); return realKnownWindowStats(win); };
+    assert.deepEqual(await knownWith({ messages: 8, chatters: 3 }), { messages: 8, chatters: 3 });
+    assert.deepEqual(await knownWith({ messages: 0, chatters: 0 }), { messages: 0, chatters: 0 }, 'a measured zero stays zero');
+    assert.equal(await knownWith({ messages: null, chatters: 0 }), null, 'a null count is no answer');
+    assert.equal(await knownWith({}), null, 'a missing count is no answer');
+    assert.equal(await knownWith(new Error('Chat down')), null, 'Chat down with nothing kept is no answer');
+    statsReply = { messages: null }; reads._reset();
+    assert.deepEqual(await reads.windowStats(win), { messages: 0, chatters: 0 }, 'windowStats still answers zero for its callers');
+    assert.equal(await realKnownWindowStats(win), null, 'and its zero is not read back as Chat\'s');
+    chatClient.available = () => false; reads._reset();
+    assert.equal(await realKnownWindowStats(win), null, 'outside chat mode there is no answer');
+    chatClient.available = () => true;
+    // (2) A null or missing first-chats count the week before is no answer: the card has no comparison.
+    reads.firstChats = realFirstChats;
+    for (const reply of [{ firsts: null }, {}, { firsts: '' }]) {
+        firstsReply = reply; reads._reset();
+        assert.equal(await reads.firstChats({ since: Date.now() - 14 * D, until: Date.now() - 7 * D }), null, `first-chats ${JSON.stringify(reply)} is no answer`);
+        assert.deepEqual((await routes._buildPulse()).firstChattersWeek, { count: 3, before: null }, `the week before ${JSON.stringify(reply)}: null, not zero`);
+    }
+    firstsReply = { firsts: 0 }; reads._reset();
+    assert.deepEqual((await routes._buildPulse()).firstChattersWeek, { count: 3, before: 0 }, 'a measured zero the week before stays zero');
+    // Warm, then an answer with no count, then offline: the kept count is Chat's own, never replaced by a zero.
+    chatClient.readFirstChats = async ({ until }) => { if (until >= Date.now() - 6 * D) return { firsts: 3 }; if (firstsReply instanceof Error) throw firstsReply; return firstsReply; };
+    firstsReply = { firsts: 2 }; reads._reset();
+    assert.equal((await routes._buildPulse()).firstChattersWeek.before, 2, 'warm: Chat\'s answer');
+    reads._age(20_000);
+    firstsReply = { firsts: null };
+    assert.equal((await routes._buildPulse()).firstChattersWeek.before, 2, 'an answer with no count: the last good answer, never a zero');
+    reads._age(20_000);
+    firstsReply = new Error('Chat down');
+    assert.equal((await routes._buildPulse()).firstChattersWeek.before, 2, 'offline: the last good answer, not a zero');
+    reads._reset();
+    assert.equal((await routes._buildPulse()).firstChattersWeek.before, null, 'cold and offline: no answer, no comparison');
+    firstsReply = { firsts: 5 };
+    reads._reset();
+    assert.equal((await routes._buildPulse()).firstChattersWeek.before, 5, 'recovered: Chat\'s answer again');
+    chatClient.available = realAvailable; chatClient.readStats = realReadStats; chatClient.readFirstChats = realReadFirstChats;
+    reads._reset();
+
+    // (4) The totals read failing: the stored native count is a floor, not the exact number.
+    totals.totalsInfoById = async () => { throw new Error('totals down'); };
+    const failed = await routes._buildPulse();
+    assert.equal(failed.liveNow.viewer_count, 3);
+    assert.equal(failed.liveNow.viewer_count_complete, false, 'no place confirmed: a floor');
+    totals.totalsInfoById = async () => new Map([[9301, { native: 3, external: 0, ai: 0, total: 3, complete: true }]]);
+    assert.equal((await routes._buildPulse()).liveNow.viewer_count_complete, true, 'every place reported: the count');
 
     console.log('home pulse more: the day\'s streams, the last wrap, chat, new channels and follows, each a card');
     process.exit(0);

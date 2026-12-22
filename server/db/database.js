@@ -2292,10 +2292,12 @@ async function getHomePulse() {
     ]);
     return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels,
         newPeople: newPeople && Number(newPeople.week) > 0 ? { count: Number(newPeople.week), before: Number(newPeople.before) || 0, newest: newestPerson || null } : null,
-        // The week before is compared only when the sampler covered it about as fully as this week (a week it was mostly
-        // down is not a known smaller number); otherwise before is null, never a zero.
+        // The two weeks are compared only when the sampler covered each of them (W3-USAGE-02 review): an outage in either
+        // week is fewer samples, not fewer viewers, so a day missing would read as "down 14%" and two weeks of one
+        // sampled hour each would still compare. Otherwise before is null, never a guess; a fully sampled week with
+        // nobody watching is a measured zero and stays 0.
         watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours),
-            before: Number(watched.samples_before) >= 0.9 * Number(watched.samples) ? Number(watched.before) || 0 : null } : null,
+            before: sampledWeek(watched.samples) && sampledWeek(watched.samples_before) ? Number(watched.before) || 0 : null } : null,
         busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,
@@ -2303,6 +2305,11 @@ async function getHomePulse() {
         mostFollowedNewChannel: newChannelStar && Number(newChannelStar.follows) > 0 ? { ...newChannelStar, follows: Number(newChannelStar.follows) } : null,
         newPeaks: peakCounts && Number(peakCounts.week) > 0 ? { count: Number(peakCounts.week), before: Number(peakCounts.before) || 0, best: peakBest || null } : null };
 }
+
+// The viewer sampler writes one row every five minutes, 2016 a week; a week with fewer than 98 % of them (about 40
+// minutes missing) is not covered well enough to compare with another (getHomePulse's watchedWeek).
+const WEEK_SAMPLES = 7 * 24 * 12;
+const sampledWeek = (n) => Number(n) >= 0.98 * WEEK_SAMPLES;
 
 // Nearest active goal per streamer (for Recently Online cards) — one query.
 async function getActiveGoalsForUsers(userIds) {
