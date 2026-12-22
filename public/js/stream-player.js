@@ -4902,8 +4902,9 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
         <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
                maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
         <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
-            <button id="clip-trim-skip" class="btn" style="opacity:0.7">Skip</button>
-            <button id="clip-trim-save" class="btn btn-primary"><i class="fa-solid fa-check"></i> Save Clip</button>
+            <button id="clip-trim-delete" type="button" class="btn btn-outline" style="min-height:44px;margin-right:auto;color:var(--live-red,#ef4444)"><i class="fa-solid fa-trash"></i> Delete</button>
+            <button id="clip-trim-skip" class="btn btn-outline" style="min-height:44px">Skip</button>
+            <button id="clip-trim-save" class="btn btn-primary" style="min-height:44px"><i class="fa-solid fa-check"></i> Save Clip</button>
         </div>
     `;
     overlay.appendChild(modal);
@@ -4919,6 +4920,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     const titleInput = modal.querySelector('#clip-trim-title');
     const saveBtn = modal.querySelector('#clip-trim-save');
     const skipBtn = modal.querySelector('#clip-trim-skip');
+    const deleteBtn = modal.querySelector('#clip-trim-delete');
     // A default name (a Clip button's, or "Clip: <stream title>") stays out of the box: empty means the AI names it.
     if (defaultTitle && !/^(clip from stream|untitled clip|clip: .*)$/i.test(defaultTitle.trim())) titleInput.value = defaultTitle;
 
@@ -4959,7 +4961,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
         // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again.
         if (saveBtn.disabled) return;
         const title = titleInput.value.trim();
-        saveBtn.disabled = true;
+        saveBtn.disabled = deleteBtn.disabled = true;
         saveBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Saving...';
         try {
             const token = localStorage.getItem('token');
@@ -4980,12 +4982,30 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
             }
         } catch (err) {
             toast('Failed to save clip: ' + (err.message || 'error'), 'error');
-            saveBtn.disabled = false;
+            saveBtn.disabled = deleteBtn.disabled = false;
             saveBtn.innerHTML = '<i class="fa-solid fa-check"></i> Save Clip';
         }
     };
 
+    // One press deletes, no question asked (the owner). A clip that is already gone ends the same way.
+    const doDelete = async () => {
+        if (saveBtn.disabled) return;
+        saveBtn.disabled = deleteBtn.disabled = true;
+        try {
+            await api(`/clips/${clipId}`, { method: 'DELETE' });
+        } catch (err) {
+            if (err?.status !== 404) {
+                toast(err?.message || 'Could not delete the clip', 'error');
+                saveBtn.disabled = deleteBtn.disabled = false;
+                return;
+            }
+        }
+        close();
+        toast('Clip deleted', 'success');
+    };
+
     saveBtn.onclick = doSave;
+    deleteBtn.onclick = doDelete;
     skipBtn.onclick = close;
     titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
