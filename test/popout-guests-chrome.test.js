@@ -112,6 +112,26 @@ const FACTS = `(() => {
         assert.ok(f.panel.w > was.w + 50 && f.panel.h > was.h + 40, 'the corner resizes both ways');
         await w.shot('wide-float');
 
+        // However far it is dragged or stretched, the message box stays free and a column of messages stays readable.
+        const clear = async (why) => {
+            const g = await w.facts();
+            assert.ok(g.panel.y + g.panel.h <= g.input.y, `${why}: the list ends at ${g.panel.y + g.panel.h}, the message box starts at ${g.input.y}`);
+            assert.ok(1100 - g.panel.w >= 230, `${why}: ${1100 - g.panel.w}px of messages beside it`);
+            assert.ok(await w.p.evaluate(`(() => { const r = document.getElementById('pc-input').getBoundingClientRect(); return [.1, .5, .9].every((k) => !document.elementFromPoint(r.left + r.width * k, r.top + r.height / 2).closest('.pg')); })()`), `${why}: the message box takes the press`);
+        };
+        const kept = f.panel;
+        await w.drag('.pg-corner', 1095, 715, { at: [kept.x + kept.w - 8, kept.y + kept.h - 8] });
+        await clear('stretched to the corner of the window');
+        await w.drag('.pg-count', 760, 560);
+        assert.strictEqual((await w.facts()).dock, 'float');
+        await clear('dragged down');
+        await w.load();
+        await clear('after a reload');
+        await w.p.evaluate(`document.getElementById('pc-input').style.height = '160px'`); await w.settle();
+        await clear('while a long message is written');
+        await w.p.evaluate(`document.getElementById('pc-input').style.height = ''`); await w.settle();
+        f = await w.facts();
+
         // A reload keeps it.
         await w.load();
         const again = await w.facts();

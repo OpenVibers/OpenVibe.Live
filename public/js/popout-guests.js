@@ -11,7 +11,7 @@
      layout  it follows its own width: pictures only when it is a thin rail, one column of names, several when it is wide
 
    Until somebody moves it, it sits on the right of a wide window and on top of a narrow one. The chat always keeps enough
-   room to read. Place, sizes and whether it is open are remembered in this browser (localStorage).
+   room to read: a floating list stays above the message box and leaves a column of messages beside it. Place, sizes and whether it is open are remembered in this browser (localStorage).
 
    chat.js hands over the people: the "openvibe-chat-users" event carries what the chat server sent.
 */
@@ -66,7 +66,12 @@
     button.setAttribute('aria-controls', 'pc-guests');
 
     const room = () => ({ w: host.clientWidth, h: host.clientHeight });
-    const canFloat = (r) => r.w >= 420 && r.h >= 320;
+    /** Where the messages end and the message box begins: a floating list never goes below it. */
+    function floor() {
+        const log = document.getElementById('pc-msgs');
+        return log ? clamp(log.getBoundingClientRect().bottom - host.getBoundingClientRect().top, 0, host.clientHeight) : host.clientHeight;
+    }
+    const canFloat = (r) => r.w >= 420 && floor() >= 250;
     const canSide = (r) => r.w >= CHAT.w + MIN.w;
     const canStack = (r) => r.h >= CHAT.h + MIN.h;
     /** Where it goes in this window: the chosen place when it fits, else the nearest that does. The choice itself stays. */
@@ -78,7 +83,7 @@
     }
     const limits = (dock) => {
         const r = room();
-        return dock === 'float' ? { w: r.w - 16, h: r.h - 16 } : { w: Math.min(r.w - CHAT.w, r.w * .6), h: Math.min(r.h - CHAT.h, r.h * .6) };
+        return dock === 'float' ? { w: Math.min(r.w - CHAT.w - 16, r.w * .6), h: floor() - 16 } : { w: Math.min(r.w - CHAT.w, r.w * .6), h: Math.min(r.h - CHAT.h, r.h * .6) };
     };
 
     /** Draws the panel where the state says. The chat stays at its newest message when it was there. */
@@ -93,7 +98,7 @@
         button.setAttribute('aria-expanded', String(state.open));
         if (dock === 'float') {
             const w = clamp(state.fw, MIN.fw, max.w), h = clamp(state.fh, MIN.fh, max.h);
-            const x = clamp(state.x ?? r.w - w - 14, 8, r.w - w - 8), y = clamp(state.y ?? 14, 8, r.h - h - 8);
+            const x = clamp(state.x ?? r.w - w - 14, 8, r.w - w - 8), y = clamp(state.y ?? 14, 8, floor() - h - 8);
             Object.assign(panel.style, { width: `${w}px`, height: `${h}px`, left: `${x}px`, top: `${y}px` });
         } else {
             const side = dock === 'left' || dock === 'right';
@@ -279,6 +284,11 @@
     find.addEventListener('keydown', (e) => { if (e.key === 'Escape' && find.value) { e.stopPropagation(); find.value = ''; draw(); } });
     window.addEventListener('openvibe-chat-users', (e) => draw(e.detail));
 
-    if (window.ResizeObserver) new ResizeObserver(() => { if (!panel.classList.contains('moving')) apply(); }).observe(host); else window.addEventListener('resize', apply);
+    // The window, and the message box growing under a floating list.
+    const again = () => { if (!panel.classList.contains('moving')) apply(); };
+    if (window.ResizeObserver) {
+        const seen = new ResizeObserver(again); seen.observe(host);
+        const log = document.getElementById('pc-msgs'); if (log) seen.observe(log);
+    } else window.addEventListener('resize', again);
     apply();
 })();
