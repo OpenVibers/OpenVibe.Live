@@ -294,6 +294,45 @@ setRun();
     await settings({ enabled: true, model: 'openai/gpt-image-1-mini', size: '1536x1024', style: 'thick ink lines and flat colour', monthly_cap_usd: 5 });
 }
 
+// ── AI-ROUTE-02: the network route's own outcome is the receipt, never "the network route" or the pinned model ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    const auto = async (word, runAnswer) => {
+        await settings({ model: 'auto' });
+        const id = await stream(`Route ${word}`);
+        await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, word), []);
+        setRun(async () => runAnswer);
+        const o = await pictures.tick({ force: true, streamId: id });
+        return { o, row: await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]) };
+    };
+    // A provider refusal on the route is final and says so (it was retried four times as "the network route").
+    let t = await auto('refusal', { id: 'run_ref', status: 'failed', error: { code: 'provider.http', detail: 'Your request was rejected by the safety system.' } });
+    assert.strictEqual(t.o.status, 'refused', 'a refusal on the route is final');
+    assert.ok(/safety system/.test(t.row.error) && !/the network route/.test(t.row.error), 'the refusal itself is the receipt: ' + t.row.error);
+    // The route's daily allowance waits for tomorrow and spends no try.
+    t = await auto('allowance', { id: 'run_day', status: 'failed', error: { code: 'provider.http', detail: 'you have used up your daily free allocation of 10,000 neurons' } });
+    assert.deepStrictEqual([t.o.status, Number(t.row.attempts)], ['tomorrow', 0], 'a daily allowance is waited out');
+    // The stub provider and a blank answer are not pictures, and say which they were.
+    t = await auto('stub', { id: 'run_stub', status: 'succeeded', synthetic: true, output: { images: [{ b64: fixtures.PNG_1X1 }] } });
+    assert.deepStrictEqual([t.o.status, /stub/.test(t.row.error)], ['retry', true], 'a test-only answer is no picture: ' + t.row.error);
+    t = await auto('blank', { id: 'run_blank', status: 'succeeded', output: { images: [] } });
+    assert.deepStrictEqual([t.o.status, /no image/.test(t.row.error)], ['retry', true], 'a blank answer is no picture: ' + t.row.error);
+    t = await auto('silence', null);
+    assert.ok(/did not answer/.test(t.row.error), 'no answer at all says so: ' + t.row.error);
+    // A pinned model that is gone, and a route that does not name its model: the row never claims the pinned one.
+    await settings({ model: 'openai/gpt-image-1-mini' });
+    const id = await stream('Route pinned');
+    await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, 'pinned'), []);
+    setImage(async () => ({ ok: false, status: 404, code: 'ai.model_not_found', detail: 'model not found' }));
+    setRun(async () => ({ id: 'run_np', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0 } }));
+    t = { o: await pictures.tick({ force: true, streamId: id }), row: await db.get('SELECT * FROM rundown_pictures WHERE stream_id = ?', [id]) };
+    assert.strictEqual(t.o.status, 'done');
+    assert.ok(!/gpt-image-1-mini/.test(t.row.model), 'the pinned model did not make it: ' + t.row.model);
+    assert.ok(/^auto/.test(t.row.model), 'the network route did: ' + t.row.model);
+    setRun();
+    art.framesOf = realFramesOf;
+}
+
 // ── Frames and art together, frames alone, and the art later ─
 {
     const meta = async (buf) => { const m = await sharp(buf).metadata(); return [m.width, m.height, m.format]; };

@@ -190,14 +190,32 @@ async function make(prompt, settingsNow, capLeft, idemKey) {
     if (!transient) return first || { ok: false, status: 0, code: 'ai.image_failed', detail: 'AI did not answer' };
     // The network has the default image route but not the named model (or no free capacity for it): ask the workflow.
     const r = await ai.run('ai.image', { prompt, ...(size ? { size } : {}), n: 1 }, { idempotencyKey: `${idemKey}-default`, waitMs: 120000, task: TASK });
-    const out = ai.usable(r);
+    const out = r && !r.synthetic ? ai.usable(r) : null;
     const img = out && Array.isArray(out.images) && out.images.find((i) => i && (i.b64 || i.url));
-    if (!img) return first;
+    if (!img) return routeFailure(r, first);
     return {
         ok: true, b64: img.b64 || null, url: img.url || null, fallback: true,
-        model: (r.provenance && r.provenance.model) || settingsNow.model,
+        // The route's own model, or "auto": never the pinned model that just failed (AI-ROUTE-02).
+        model: (r.provenance && r.provenance.model) || 'auto (the network route)',
         cost_usd: Number(r.usage && r.usage.cost_usd) || 0, run_id: r.id || null,
     };
+}
+
+/**
+ * Why the network route made no picture, in the route's own words (AI-ROUTE-02): a refusal is final, a daily allowance
+ * or cap is waited out, the stub provider and a blank answer are no picture. It used to be "the network route", always.
+ */
+function routeFailure(r, first) {
+    const pinned = first && first.code !== 'model.auto' ? `${first.detail || first.code}; then the network route: ` : '';
+    const fail = (status, code, detail) => ({ ok: false, status, code, detail: `${pinned}${detail}`.slice(0, 400), fallback: true });
+    if (!r) return fail(0, 'ai.unreachable', 'the network route did not answer');
+    if (r.synthetic) return fail(502, 'output.synthetic', 'the network route answered from the test stub, not a real model');
+    if (['succeeded', 'cached'].includes(r.status)) return fail(502, 'output.invalid', 'the network route returned no image');
+    const err = r.error || {};
+    const code = String(err.code || `run.${r.status || 'failed'}`).slice(0, 80);
+    const detail = String(err.detail || err.message || `the run ended ${r.status || 'failed'}`).slice(0, 300);
+    const refused = code === 'policy.floor_refused' || REFUSAL_RE.test(detail);
+    return fail(refused ? 422 : 503, code, detail);
 }
 
 /** The bytes of the provider's answer, resized and cropped to the feed's 1200×630. */

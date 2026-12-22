@@ -82,7 +82,10 @@ the feed; until it exists (or when it is refused) the stream's own thumbnail is 
 - **AI and Media.** The image is asked for through OpenVibe.AI's Exchange-compatible `POST /v1/images/generations`
   (model, size, `Idempotency-Key`), which routes the model the owner chose. When that route is not configured on the
   network yet, the job falls back once to the ordinary `ai.image` workflow; a later `AI_IMAGE_MODEL` turns it on
-  without a Live deploy. The answer is resized and cropped to 1200×630 and uploaded through Live's Media client as the
+  without a Live deploy. A picture that route did not make has the route's own reason as its error: a refusal is final,
+  a daily allowance or cap is waited out, and an answer from the test stub or with no image is not a picture. A picture
+  made after the chosen model failed records the route's model, or `auto (the network route)`, never the chosen model.
+  The answer is resized and cropped to 1200×630 and uploaded through Live's Media client as the
   streamer's file. `GET /api/rundown/streams` carries the result as `episode.picture_url` (null until it exists).
 
 The owner's controls are in the admin panel (OpenVibe.Network `/admin#ai`, "The Rundown's episode pictures") and in
