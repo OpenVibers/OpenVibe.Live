@@ -219,6 +219,14 @@
         st.micOff = !st.micOff; applyTracks(); refresh();
     }
     function toggleCamera() { st.camOff = !st.camOff; applyTracks(); refresh(); }
+    /** The private test's Mic and Camera choices, carried into the stream it goes live as (plan 71); null forgets them. */
+    function carry(choice) { st.micOff = !!(choice && choice.micOff); st.camOff = !!(choice && choice.camOff); }
+    /** The switches on a stream that is not the active one yet (going live: set before anything is sent). */
+    function keep(stream) {
+        if (!stream) return;
+        for (const t of stream.getAudioTracks()) t.enabled = !st.micOff;
+        for (const t of stream.getVideoTracks()) t.enabled = !st.camOff;
+    }
     async function toggleLight() {
         const t = videoTrack();
         if (!t || !torchCapable()) return;
@@ -1403,7 +1411,7 @@
     if (NARROW.addEventListener) NARROW.addEventListener('change', tick);
     ensureReturn();
 
-    window.bcStudio = { toggleMic, toggleCamera, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
+    window.bcStudio = { toggleMic, toggleCamera, carry, keep, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
         // The full page's Full screen: the studio on any screen, controls hidden (12-13, Maticus).
         fullscreen: () => { st.forced = true; st.dismissedFor = null; tick(); if (st.root) setClean(true); },
         _state: st };

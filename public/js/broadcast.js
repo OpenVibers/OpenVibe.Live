@@ -1696,6 +1696,9 @@ async function createNewStream(accept = null) {
         // Camera and microphone were both asked for and the microphone is not there: the picture goes out, and says so.
         const mic = pending.localStream && pending.localStream.getAudioTracks()[0];
         if (mode === 'camera' && !(mic && mic.readyState === 'live')) toast('Your microphone did not start, so the stream goes out without sound', 'warning');
+        // The studio's Mic and Camera switches hold from the first frame sent, before the stream exists (plan 71: a mic
+        // turned off in the private test stays off when it goes live; the studio's next second used to turn it back on).
+        if (window.bcStudio && typeof bcStudio.keep === 'function') bcStudio.keep(pending.localStream);
         if (typeof _glShowFix === 'function') _glShowFix(null, { box: 'gl-golive-fix' });   // the picture is there: an old warning goes
     }
 

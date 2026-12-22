@@ -2544,6 +2544,19 @@ async function _glTestGoLive() {
         if (c.width && c.height) { c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); v.poster = c.toDataURL('image/jpeg', 0.72); }
     } catch { /* the frame could not be kept: the screen goes dark for a moment */ }
     v.srcObject = null;
+    // The test's Mic and Camera choices go live with it (plan 71): one turned off here stays off in the studio from the
+    // first frame sent. Only when nothing from this browser is live yet (the studio's switches would be that stream's).
+    // The tracks come back on here, on this device only, so the readiness check sees the real camera (a disabled one
+    // reads as giving nothing); going live turns them off again before the stream exists (broadcast.js bcStudio.keep).
+    const studio = window.bcStudio;
+    const carry = !!(studio && typeof studio.carry === 'function')
+        && !(typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0);
+    if (carry) {
+        const mic = _glPv.stream ? _glPv.stream.getAudioTracks()[0] : null;
+        const cam = _glPv.stream ? _glPv.stream.getVideoTracks()[0] : null;
+        studio.carry({ micOff: !!mic && mic.enabled === false, camOff: !!cam && cam.enabled === false });
+        [mic, cam].forEach((t) => { if (t) t.enabled = true; });
+    }
     const pill = ts.root.querySelector('.bcs-test-pill');
     if (pill) pill.replaceChildren(Object.assign(document.createElement('span'), { className: 'bcs-live-dot' }), document.createTextNode('Going live'));
     const button = ts.root.querySelector('.bcs-test-go');
@@ -2563,10 +2576,13 @@ async function _glTestGoLive() {
     try {
         await goLiveFromWorkspace();
     } catch (err) {
+        if (carry) studio.carry(null);
         done();
         throw err;
     }
     const started = typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0;
+    // Nothing started (a refusal, no slot): back to the card as it was, and the next Go Live starts with both on.
+    if (!started && carry) studio.carry(null);
     if (studioOn() || !started) done();
 }
 
