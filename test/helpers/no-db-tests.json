@@ -6,11 +6,11 @@
     "test/helpers/no-db-guard.js"
   ],
   "paths": {
-    "package.json": "a1437e5ab0b6e26a9b3fe71d3276b699e1d8052a585e32861fd2fa53dced40ef",
-    "public/css/features/home.css": "8f0763f7aa766a9f0243721758bf9cdbcfd0b16fd211e114eca8e049bca3fd26",
+    "package.json": "b65aebff56967bad9590f949efefcc96911354d3bacdfe81c9b0059749abaaa6",
+    "public/css/features/home.css": "e3225be5e2a660f27a2d64bbe55bedd8287950177e718bcd9fac3d04358f0c0b",
     "public/css/home-fx.css": "9806b28cd9cc037484c8c227e38b27452e7867f3d3e014368c5da999be3b3bec",
     "public/css/style.css": "9214abfe7e3ec51badd759192299da48917050ef23b4e829e87c6a465790a052",
-    "public/features.json": "9444304b3acfceda8bd561735d44f6fec7e007c284e380b8fbaefaec63db080b",
+    "public/features.json": "1652674c5c0353083d1d27d5ce73a14e85631ed2f36e51cd4186f4d03ccf5711",
     "public/fragments/home.html": "011e7d02956057d0fdf6a33e7027562d7ced3ec4058e6811e1030d1a41ecadec",
     "public/index.html": "11b63e7c5ab7d3c609677ed1619c044b38c9382efe8ff699978ff4fdc4c3a6ff",
     "public/js/app-home.js": "27066637235049586b055bc989a58400ea24dff2056ebfbd1a4e956b761db560",

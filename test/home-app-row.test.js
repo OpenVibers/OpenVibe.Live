@@ -34,6 +34,11 @@ assert.match(head['Cache-Control'], /^public, max-age=/);
 const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
 assert.ok(js.includes("fetch('/fragments/home-app-row.html')") && js.includes('window.OVAppRow?.mount('), 'and the page mounts it');
 const f = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'public', 'features.json'), 'utf8')).features.home;
-for (const a of ['/shared/ov-app-row.css', '/shared/ov-icons.css']) assert.ok(f.css.includes(a) && !(f.deferCss || []).includes(a), `${a} is there before the first paint`);
+// Its styles come inside the home page's one first-paint file; the two full files follow without holding the page up.
+const first = require('../server/web/critical-css').subset('/css/features/home.core.css').css;
+for (const [a, sel] of [['/shared/ov-app-row.css', '.ov-row-tile'], ['/shared/ov-icons.css', '.ov-appicon']]) {
+    assert.ok(first.includes(sel), `${sel} is styled in the first paint`);
+    assert.ok(f.css.includes(a) && f.deferCss.includes(a), `${a} follows without blocking`);
+}
 assert.ok(f.js.includes('/shared/ov-app-row.js'));
 console.log(`home-app-row: ${names.length} apps, in the page and by request`);
