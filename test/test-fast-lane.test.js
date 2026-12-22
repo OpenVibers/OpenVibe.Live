@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { planFast, useFast } = require('./helpers/fast-tests');
+const { createHash } = require('node:crypto');
+const { useFast } = require('./helpers/fast-tests');
 
 const source = path.join(__dirname, '..');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'live-test-lane-'));
@@ -31,6 +32,17 @@ try {
         'test/helpers/no-db-guard.js', `test/${selected}`, `test/${another}`, ...manifest.tests[selected], ...manifest.tests[another]]) {
         if (manifest.paths[file] !== null) copy(file);
     }
+    // The mechanism is what is tested, on this copy's own fingerprints. The checked-in ones may be older than the files: such a
+    // test simply runs the ordinary way. Until 12-22 this test wanted them current, so every Shared pin (package.json) and
+    // every change of style.css turned main red, and pull requests collided on the generated lines.
+    const own = { ...manifest, paths: { ...manifest.paths } };
+    for (const file of Object.keys(own.paths)) {
+        if (own.paths[file] !== null && fs.existsSync(path.join(root, file))) own.paths[file] = createHash('sha256').update(fs.readFileSync(path.join(root, file))).digest('hex');
+    }
+    const { name, type, exports: exp, imports, main } = JSON.parse(fs.readFileSync(path.join(root, 'package.json')));
+    own.packageScope = createHash('sha256').update(JSON.stringify([name, type, exp, imports, main])).digest('hex');
+    put('test/helpers/no-db-tests.json', JSON.stringify(own));
+    const { planFast } = require(path.join(root, 'test/helpers/fast-tests.js'));   // reads the list beside it
     fs.mkdirSync(path.join(root, 'node_modules'));
     fs.symlinkSync(path.dirname(require.resolve('openvibe-shared/test-runner')), path.join(root, 'node_modules', 'openvibe-shared'), 'junction');
     put('test/helpers/pg-preload.mjs', `
