@@ -1,8 +1,10 @@
 'use strict';
 // Real Chromium, 390 and 1280 px: the OBS chat overlay loads openvibe-shared items.css/items.js +
 // ov-glyphs, draws names through the shared renderer (no inlined name effects, no old emoji
-// hatChar), keeps the latest confirmed decor across cold/warm reads and reconnect, redraws existing
-// and new rows on equip/swap/clear, and falls back to the hat glyph when art is missing or fails.
+// hatChar), keeps the newest decor across cold/warm reads (a decor-updated holds against older messages
+// in flight until a message agrees, the socket reconnects or the hold times out; otherwise every
+// message's own decor wins, so an equip/unequip with no announcement shows on the next row), redraws
+// existing and new rows on equip/swap/clear, and falls back to the hat glyph when art is missing or fails.
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
@@ -20,6 +22,7 @@ const root = path.join(__dirname, '../public');
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 const SUBJ = 'usr_01JQ8Z6K6M0V8Y2Q3R4S5T6V7W';
+const SUBJ_BEN = 'usr_01JQ8Z6K6M0V8Y2Q3R4S5T6V8X';
 const med = (suffix) => `med_${suffix}`;
 const HAT_INITIAL = med('01JZ0000000000000000000HAT');
 const HAT_CROWN = med('01JZ0000000000000000000CRW');
@@ -34,6 +37,14 @@ let inventoryRequests = 0;
 let connectCount = 0;
 let nextMessageId = 22;
 const STALE_MESSAGE_HAT = { itemId: 'hat_initial', hatChar: '🎩', mediaId: HAT_INITIAL, animated: 'float' };
+// The decor fields Chat puts on a message (from its decor cache when the message is sent).
+const MESSAGE_DECOR = {
+    stale: { hatFX: STALE_MESSAGE_HAT },
+    crown: { nameFX: { itemId: 'fx_rainbow', cssClass: 'name-fx-rainbow' }, hatFX: { itemId: 'hat_crown', mediaId: HAT_CROWN, animated: 'pulse' }, badgeFX: { mediaId: BADGE } },
+    wizard: { hatFX: { itemId: 'hat_wizard', mediaId: HAT_WIZARD, animated: 'float' } },
+    none: {},
+};
+const PEOPLE = { 7: { username: 'Ann', core_username: 'ann', subject: SUBJ }, 8: { username: 'Ben', core_username: 'ben', subject: SUBJ_BEN } };
 const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://test');
     const p = u.pathname;
@@ -78,10 +89,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/__new') {
         const id = nextMessageId++;
-        const frame = JSON.stringify({ type: 'chat', id, user_id: 7, username: 'Ann', core_username: 'ann', subject: SUBJ,
-            message: `Live overlay row ${id}`, message_type: 'chat', role: 'user', timestamp: '2026-12-18T10:00:01Z',
-            // Stale fields, as an old cache/message could carry: the latest confirmed decor must win.
-            hatFX: STALE_MESSAGE_HAT });
+        const userId = Number(u.searchParams.get('user') || 7);
+        // Default: stale fields, as a message built before the latest announcement could carry.
+        const decor = MESSAGE_DECOR[u.searchParams.get('decor') || 'stale'];
+        const frame = JSON.stringify({ type: 'chat', id, user_id: userId, ...PEOPLE[userId],
+            message: `Live overlay row ${id}`, message_type: 'chat', role: 'user', timestamp: '2026-12-18T10:00:01Z', ...decor });
         for (const ws of socket.clients) if (ws.readyState === 1) ws.send(frame);
         return json(res, { id, sent: socket.clients.size });
     }
@@ -115,17 +127,17 @@ async function waitFor(p, expr, what, ms = 8000) {
 }
 const base = () => `http://127.0.0.1:${server.address().port}`;
 const trigger = (step) => fetch(`${base()}/__decor?step=${step}`);
-const pushNew = async () => {
-    const r = await fetch(`${base()}/__new`);
+const pushNew = async (decor = 'stale', user = 7) => {
+    const r = await fetch(`${base()}/__new?decor=${decor}&user=${user}`);
     return await r.json();
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Per-message selector by visible text is safer (fade timers may remove old rows after 30s; test is faster).
 const rowText = (text) => `[...document.querySelectorAll('.msg')].find((m) => m.textContent.includes(${JSON.stringify(text)}))`;
-const stateExpr = (text) => `(() => {
+const stateExpr = (text, userId = 7) => `(() => {
     const row = ${rowText(text)};
     if (!row) return { found: false };
-    const u = row.querySelector('.username[data-user-id="7"]');
+    const u = row.querySelector('.username[data-user-id="${userId}"]');
     if (!u) return { found: true, named: false };
     const hats = [...row.querySelectorAll('.ov-hat')];
     const hat = hats[0];
@@ -168,6 +180,11 @@ function assertRow(s, width, text, expect) {
         assert.ok(s.hatVisible, `${label}: hat visible`);
         assert.strictEqual(s.badge, true, `${label}: badge present`);
         assert.strictEqual(s.badgeCount, 1, `${label}: one badge`);
+    } else if (expect === 'initial') {
+        assert.deepStrictEqual(s.fx, [], `${label}: no name effect`);
+        assert.strictEqual(s.hatCount, 1, `${label}: one hat`);
+        assert.ok(s.hatTag === 'IMG' && s.hatSrc.includes(HAT_INITIAL), `${label}: the message's hat art (${s.hatTag} ${s.hatSrc})`);
+        assert.strictEqual(s.badge, false, `${label}: no badge`);
     } else if (expect === 'wizard') {
         assert.deepStrictEqual(s.fx, [], `${label}: wizard replaces an old effect`);
         assert.strictEqual(s.hatCount, 1, `${label}: one hat`);
@@ -240,16 +257,17 @@ let browser;
             assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `row ${pushed.id}`, 'crown');
         }
 
-        // Reconnect: the latest confirmed decor survives a dropped socket and new messages use it.
+        // Reconnect: announcements may have been missed while the socket was down, so the hold is
+        // dropped and the first message after it (built from Chat's current decor) is drawn as sent.
         const beforeConnections = (await (await fetch(base() + '/__stats')).json()).connections;
         await fetch(base() + '/__drop');
         const reconnectEnd = Date.now() + 8000;
         while ((await (await fetch(base() + '/__stats')).json()).connections < beforeConnections + pages.length && Date.now() < reconnectEnd) await sleep(100);
         assert.ok((await (await fetch(base() + '/__stats')).json()).connections >= beforeConnections + pages.length, 'both overlays reconnected');
-        pushed = await pushNew();
+        pushed = await pushNew('stale');
         for (const { p, width } of pages) {
             await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `post-reconnect new row at ${width}`);
-            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `post-reconnect row ${pushed.id}`, 'crown');
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `post-reconnect row ${pushed.id}`, 'initial');
         }
 
         // 2. Swap to wizard art; existing and new rows follow.
@@ -295,13 +313,50 @@ let browser;
             assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `row ${pushed.id}`, 'clear');
         }
 
+        // A message that agrees with the announcement releases the hold; the next equip (no
+        // decor-updated sent) then shows on the next row from the message's own fields.
+        pushed = await pushNew('none');
+        for (const { p, width } of pages) {
+            await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `agreeing row at ${width}`);
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `agreeing row ${pushed.id}`, 'clear');
+        }
+        pushed = await pushNew('wizard');
+        for (const { p, width } of pages) {
+            await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `unannounced equip row at ${width}`);
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `unannounced equip row ${pushed.id}`, 'wizard');
+        }
+
+        // A hold never outlives Chat's decor cache: once it times out, a message's newer decor wins.
+        assert.strictEqual((await trigger(5)).status, 200);
+        pushed = await pushNew('wizard');
+        for (const { p, width } of pages) {
+            await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `held row at ${width}`);
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `held row ${pushed.id}`, 'clear');
+            await p.evaluate('(() => { const real = Date.now.bind(Date); Date.now = () => real() + 121000; return true; })()');
+        }
+        pushed = await pushNew('wizard');
+        for (const { p, width } of pages) {
+            await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `hold timed out row at ${width}`);
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `hold timed out row ${pushed.id}`, 'wizard');
+        }
+
+        // No decor-updated at all (main today: no sender until Chat #1007 and Live #1700 land): each
+        // message's own decor is the newest, so an equip, a swap and an unequip show on the next row.
+        for (const [decor, expect] of [['crown', 'crown'], ['wizard', 'wizard'], ['none', 'clear']]) {
+            pushed = await pushNew(decor, 8);
+            for (const { p, width } of pages) {
+                await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`, 8)}).named`, `Ben ${decor} row at ${width}`);
+                assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`, 8)), width, `Ben row ${pushed.id}`, expect);
+            }
+        }
+
         for (const { p, width, text } of pages) {
             assertRow(await p.evaluate(stateExpr(text)), width, text, 'clear');
             const bad = (p.state.errors || []).filter((e) => e.source === 'exception');
             assert.deepStrictEqual(bad, [], `no page exceptions at ${width}`);
             assert.deepStrictEqual((p.state.errors || []).filter((e) => !/openvibe\.network|favicon|404|Failed to load resource/.test(String(e.text || ''))), [], `no unexpected page errors at ${width}`);
         }
-        console.log('obs-decor-chrome: 390/1280 overlay uses shared items/glyphs, preserves latest decor across cold/delayed reads and reconnect, redraws existing/new rows on equip/swap/missing-art/failed-art/clear');
+        console.log('obs-decor-chrome: 390/1280 overlay uses shared items/glyphs, keeps the newest decor across cold/delayed reads, holds, reconnect and unannounced equips, redraws existing/new rows on equip/swap/missing-art/failed-art/clear');
     } finally {
         try { if (browser) await browser.close(); } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
     }

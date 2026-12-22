@@ -388,9 +388,28 @@ body.no-shadow .msg { text-shadow: none; }
         if (typeof u === 'string' && OV_NAME_USER.test(u)) return ` data-ov-user="${esc(u)}"`;
         return '';
     }
-    // Latest confirmed display decor by user id: seeded by message/history cosmetics and replaced by
-    // decor-updated announcements; kept across reconnect, and re-applied after delayed shared-item reads.
+    // Latest display decor by user id, re-applied after delayed shared-item reads. Every message that
+    // carries a person's decor replaces it (Chat builds each message from its current decor cache, so
+    // an equip, swap or removal mid-stream shows on the next row, as when each row drew its own
+    // fields). A decor-updated frame replaces it too and holds it against older messages still in
+    // flight (Chat's cache can lag the announcement) until a message agrees with it, the socket
+    // reconnects (frames may have been missed meanwhile) or DECOR_HOLD_MS passes (Chat's decor
+    // cache lives 60 s), so a missed or skipped announcement never pins an old decor.
     const confirmedDecor = new Map();
+    const announcedDecor = new Map();
+    const DECOR_HOLD_MS = 120000;
+    const decorKey = (d) => JSON.stringify(d);
+    function noteMessageDecor(uid, msg) {
+        const seed = displayDecor(msg);
+        const held = announcedDecor.get(uid);
+        if (held) {
+            if (held.key !== decorKey(seed) && Date.now() - held.at < DECOR_HOLD_MS) return;
+            announcedDecor.delete(uid);
+        }
+        // No decor fields on a person never seen with any is unknown (the shared read decides);
+        // after we have seen theirs, an empty message means they took it all off.
+        if (Object.keys(seed).length || confirmedDecor.has(uid)) confirmedDecor.set(uid, seed);
+    }
     function displayDecor(value) {
         const d = value && typeof value === 'object' ? value : {};
         const out = {};
@@ -461,7 +480,9 @@ body.no-shadow .msg { text-shadow: none; }
         if (!msg || msg.user_id == null) return;
         const id = Number(msg.user_id);
         if (!id) return;
-        confirmedDecor.set(id, displayDecor(msg.decor));
+        const decor = displayDecor(msg.decor);
+        confirmedDecor.set(id, decor);
+        announcedDecor.set(id, { key: decorKey(decor), at: Date.now() });
         applyConfirmedDecor(document);
     }
     function decorateOnReady() {
@@ -578,10 +599,7 @@ body.no-shadow .msg { text-shadow: none; }
         const nameAttrs = chatNameAttrs(msg);
         const nameMarked = !!nameAttrs;
         const uid = Number(msg.user_id || 0);
-        if (uid && nameAttrs && !confirmedDecor.has(uid)) {
-            const seed = displayDecor(msg);
-            if (Object.keys(seed).length) confirmedDecor.set(uid, seed);
-        }
+        if (uid && nameAttrs) noteMessageDecor(uid, msg);
         const nameFXClass = !nameMarked && msg.nameFX?.cssClass && /^name-fx-[a-z]{2,24}$/.test(String(msg.nameFX.cssClass))
             ? ` ov-fx ${esc(msg.nameFX.cssClass)}` : '';
         const badgeFallback = !nameMarked && msg.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(msg.badgeFX.mediaId || ''))
@@ -713,6 +731,7 @@ body.no-shadow .msg { text-shadow: none; }
 
     // ── WebSocket connection ───────────────────────────────────
     function connectChat() {
+        announcedDecor.clear();
         if (ws) {
             intentionalClose = true;
             ws.close();
