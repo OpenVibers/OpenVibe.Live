@@ -1346,9 +1346,6 @@ function videoHref(kind, id, t = null) {
     return `${base}/${kind === 'clip' ? 'c' : 'v'}/${encodeURIComponent(String(id))}${at}`;
 }
 
-try {
-    if (localStorage.getItem('ov-clip-delete-v2') !== null) localStorage.removeItem('ov-clip-delete-v2');
-} catch { /* storage unavailable */ }
 document.addEventListener('ov-clip-delete', ({ detail: { id, state } }) => {
     if (state !== 'deleted' && state !== 'gone') return;
     id = Number(id);

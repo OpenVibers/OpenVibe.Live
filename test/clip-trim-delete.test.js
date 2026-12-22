@@ -25,7 +25,7 @@ async function editor(user = 7) {
     media.play = async () => {};
     media.pause = () => {};
     document.cookie = '';
-    const store = new Map([['ov-clip-delete-v2', 'left over']]);
+    const store = new Map();
     if (user) store.set('token', String(user));
     const calls = [], notices = [];
     const server = { creatorMayDelete: true, exists: true };
@@ -122,7 +122,6 @@ async function checkLayout() {
     assert.ok(del, 'the signed-in clip creator with permission sees Delete');
     assert.equal(del.type, 'button');
     assert.ok(del.querySelector('[data-ov-icon="trash"]'));
-    assert.ok(!w.store.has('ov-clip-delete-v2'));
     w.run("window.OVClipJobs.follow(42, 'trim', _clipTrimHandlers, 'trim')");
     del.click();
     assert.deepEqual(w.calls.map(c => c.method), ['DELETE'], 'the first press sends immediately');
