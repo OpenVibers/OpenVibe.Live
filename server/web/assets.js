@@ -34,6 +34,8 @@ const RECHECK_MS = 2000;
 const HASH_LEN = 12;
 // Directories whose files are versioned in documents and loadable through the manifest.
 const MANIFEST_DIRS = ['js', 'css', 'fragments'];
+// Files only a page of its own asks for, in its own markup (hashed there): the app's pages need not carry their hashes.
+const OWN_PAGE_ONLY = new Set(['/js/popout-guests.js', '/css/popout-guests.css']);
 /** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
     '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js'];
@@ -184,7 +186,7 @@ function manifest() {
                 if (e.isDirectory()) walk(childRel);
                 else if (/\.(js|css|html)$/.test(e.name)) {
                     const urlPath = '/' + childRel;
-                    const h = hashOf(urlPath);
+                    const h = OWN_PAGE_ONLY.has(urlPath) ? null : hashOf(urlPath);
                     if (h) out[urlPath] = h;
                 }
             }
@@ -347,6 +349,13 @@ function renderRoute(html, urlPath) {
     const bootTag = `<script type="application/json" id="ov-route-features">${JSON.stringify(names)}</script>`;
     let out = html.replace(ROUTE_CSS_MARK, cssTags).replace(ROUTE_JS_MARK, `${bootTag}\n${jsTags}`);
     out = firstPaintCss(out, urlPath);
+    if (names.includes('home')) {
+        out = out.replace('<body>', '<body class="ov-nav-overlay">');
+        // The overlay must have its final height when the navigation mounts over the hero.
+        const navStyles = [['navbar.css', ' id="openvibe-navbar-styles"'], ['ov-mark.css', ' id="ov-mark-css"']];
+        out = out.replace('</head>', navStyles.map(([file, id]) =>
+            `<link rel="stylesheet"${id} href="${versioned('/shared/' + file)}">`).join('\n') + '\n</head>');
+    }
     if (lateTags) out = out.replace('</head>', `    ${lateTags}\n</head>`);
     // The route's page markup, inline: a direct visit renders without a second round trip, and
     // crawlers get the same content they did when every page shipped in index.html.
