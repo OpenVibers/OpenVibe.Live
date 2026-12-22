@@ -86,7 +86,10 @@ async function _connFor(userId, scopeNeeded) {
             // The grant was minted without this scope (classic "registered but not
             // requested"). Surface it once so the dashboard can prompt a reconnect —
             // silently skipping here is exactly how "0 viewers on the overlay" happens.
-            await _noteScopeGap(userId, scopeNeeded);
+            // A scope the site never requests can't be on any grant: say so, not "reconnect".
+            let siteAsks = true;
+            try { siteAsks = !siteScopeGap((await oauth.getConfig()).scopes).includes(scopeNeeded); } catch { /* */ }
+            await _noteScopeGap(userId, scopeNeeded, siteAsks);
             return null;
         }
         return conn;
@@ -96,11 +99,16 @@ async function _connFor(userId, scopeNeeded) {
 // Record a missing-scope condition on the connection at most once per hour per scope,
 // so /status can say "reconnect to grant X" instead of the relay failing invisibly.
 const _scopeGapNoted = new Map(); // `${userId}:${scope}` → notedAt
-async function _noteScopeGap(userId, scope) {
+async function _noteScopeGap(userId, scope, siteAsks = true) {
     const key = `${userId}:${scope}`;
     const now = Date.now();
     if ((_scopeGapNoted.get(key) || 0) > now - 3600000) return;
     _scopeGapNoted.set(key, now);
+    if (!siteAsks) {
+        console.warn(`[PowerChat] user ${userId}'s grant is missing scope ${scope}, which the site's powerchat_scopes never requests — a site admin must add it`);
+        try { await db.setPowerchatConnectionError(userId, `This site doesn't request the "${scope}" permission from PowerChat, so that part of your overlay stays off until a site admin adds it`); } catch { /* */ }
+        return;
+    }
     console.warn(`[PowerChat] user ${userId}'s grant is missing scope ${scope} — reconnect (re-consent) required for that feature`);
     try { await db.setPowerchatConnectionError(userId, `Reconnect needed: your PowerChat grant is missing the "${scope}" permission`); } catch { /* */ }
 }
@@ -226,20 +234,33 @@ const VERIFY_DELAY_MS = 2500;      // let moderation + the history ring settle
 const VERIFY_TICK_MS = 5000;       // ≤12 history reads / min / streamer, only while pending
 const VERIFY_MAX_AGE_MS = 45000;   // not in history by then → dropped
 const VERIFY_MAX_PENDING = 200;    // per streamer; beyond that, oldest are marked unverified
+const VERIFY_SETTLED_MAX = 2000;   // per streamer: ids already settled, so a replay of one is not counted again
 const HISTORY_LIMIT = 100;
 let _now = () => Date.now();
-const _verify = new Map(); // userId → { pending: Map(messageId → sentAt), lastCheckAt, stats }
+// userId → { pending: Map(messageId → sentAt), settled: Map(messageId → outcome), lastCheckAt, stats }
+const _verify = new Map();
 function _verifyState(userId) {
     let v = _verify.get(userId);
-    if (!v) { v = { pending: new Map(), lastCheckAt: 0, stats: { accepted: 0, displayed: 0, dropped: 0, unverified: 0, lastDroppedAt: null, lastDroppedId: null, lastCheckAt: null } }; _verify.set(userId, v); }
+    if (!v) { v = { pending: new Map(), settled: new Map(), lastCheckAt: 0, stats: { accepted: 0, displayed: 0, dropped: 0, unverified: 0, lastDroppedAt: null, lastDroppedId: null, lastCheckAt: null } }; _verify.set(userId, v); }
     return v;
+}
+// One outcome per message id: displayed, dropped or unverified. Remembered (bounded, oldest
+// first out) so a replay of a stored line's stable id ("ov-<id>") after its read-back, or after
+// the history ring has rolled past it, is not a second message nor a late "dropped".
+function _settle(v, messageId, outcome) {
+    v.pending.delete(messageId);
+    v.settled.delete(messageId);
+    v.settled.set(messageId, outcome);
+    if (v.settled.size > VERIFY_SETTLED_MAX) v.settled.delete(v.settled.keys().next().value);
 }
 function _trackAccepted(userId, messageId) {
     const v = _verifyState(userId);
+    // A replay of an id already pending keeps its original send time (its age is the first
+    // send's); one already settled keeps its outcome. Neither counts as a new acceptance.
+    if (v.pending.has(messageId) || v.settled.has(messageId)) return;
     v.stats.accepted++;
     if (v.pending.size >= VERIFY_MAX_PENDING) {
-        const oldest = v.pending.keys().next().value;
-        v.pending.delete(oldest); v.stats.unverified++;
+        _settle(v, v.pending.keys().next().value, 'unverified'); v.stats.unverified++;
     }
     v.pending.set(messageId, _now());
 }
@@ -284,7 +305,8 @@ async function _verifyTick() {
         const conn = await _quietConn(userId, 'chat:read');
         if (!conn) {
             // Can't verify without chat:read — count as unverified, don't pretend.
-            v.stats.unverified += v.pending.size; v.pending.clear();
+            v.stats.unverified += v.pending.size;
+            for (const id of [...v.pending.keys()]) _settle(v, id, 'unverified');
             continue;
         }
         v.lastCheckAt = now;
@@ -299,9 +321,9 @@ async function _verifyTick() {
         }
         for (const [id, sentAt] of v.pending) {
             if (now - sentAt < VERIFY_DELAY_MS) continue;
-            if (_historyHas(ids, id)) { v.pending.delete(id); v.stats.displayed++; continue; }
+            if (_historyHas(ids, id)) { _settle(v, id, 'displayed'); v.stats.displayed++; continue; }
             if (now - sentAt >= VERIFY_MAX_AGE_MS) {
-                v.pending.delete(id); v.stats.dropped++;
+                _settle(v, id, 'dropped'); v.stats.dropped++;
                 v.stats.lastDroppedAt = new Date(now).toISOString(); v.stats.lastDroppedId = id;
                 if ((_dropWarned.get(userId) || 0) < now - 60000) {
                     _dropWarned.set(userId, now);

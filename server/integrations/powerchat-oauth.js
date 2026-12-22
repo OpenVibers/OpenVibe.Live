@@ -323,7 +323,7 @@ async function fetchProfile(userId, username) {
 
 // ── Self-diagnosis: GET /me ──────────────────────────────────────────────────
 // Needs no scope. Returns the streamer the token belongs to and the scopes ACTUALLY
-// granted — the grant is the truth; the dashboard's registered-scope list is only the
+// granted (null when the answer carries no scope list at all, which is not an empty grant) — the grant is the truth; the dashboard's registered-scope list is only the
 // ceiling. The #1 integration failure ("registered a scope but never REQUESTED it in
 // /oauth/authorize", or a streamer switching a capability off later) shows up only
 // here — every intake call just 403s.
@@ -337,7 +337,8 @@ async function fetchMe(userId) {
         displayName: d.displayName || null,
         tipPageUrl: d.tipPageUrl || null,
         appId: d.appId || null,
-        scopes: _scopeList(d.scopes),
+        // null = PowerChat named no scope list (unknown); [] = it named an empty grant.
+        scopes: d.scopes == null ? null : _scopeList(d.scopes),
     };
 }
 // Normalize a scope set from a space/comma-delimited string or an array.

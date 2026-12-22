@@ -105,7 +105,7 @@ router.get('/status', requireAuth, async (req, res) => {
                 live = await oauth.fetchMe(req.user.id);
                 if (live) {
                     const patch = {};
-                    const liveScope = live.scopes.join(' ');
+                    const liveScope = (live.scopes || []).join(' ');
                     if (liveScope && liveScope !== String(conn.scope || '')) patch.scope = liveScope;
                     if (live.id && String(live.id) !== String(conn.powerchat_user_id || '')) patch.powerchat_user_id = live.id;
                     if (live.tipPageUrl && live.tipPageUrl !== conn.tip_page_url) patch.tip_page_url = live.tipPageUrl;
@@ -125,11 +125,22 @@ router.get('/status', requireAuth, async (req, res) => {
             }
         }
 
-        const scopes = live ? live.scopes : (conn && conn.scope ? String(conn.scope).split(/\s+/).filter(Boolean) : []);
+        const saved = conn && conn.scope ? String(conn.scope).split(/\s+/).filter(Boolean) : [];
+        const scopes = live && live.scopes ? live.scopes : saved;
+        // Where the grant's scope list comes from. 'live': PowerChat's /me just named it, and an
+        // empty list there is a CONFIRMED empty grant (everything wanted is missing). 'saved': the
+        // token response at connect time. 'unknown': no list at all (nothing saved, or the live
+        // check was asked for and refused): nothing is reported missing, and nothing as granted.
+        const grant_source = !connected ? null
+            : (live && live.scopes) ? 'live'
+                : (!live_error && saved.length) ? 'saved' : 'unknown';
+        if (grant_source === 'unknown' && !live_error) {
+            diagnosis.push({ level: 'info', code: 'grant_unknown', message: 'PowerChat didn\'t say which permissions this connection carries, so none can be checked yet. Reconnect if a feature stays off.' });
+        }
         // Scopes the app now requests that this grant was minted WITHOUT. Grants never
         // gain scopes retroactively — the fix is a reconnect (re-consent).
         const diff = oauth.scopeDiff(scopes, wanted);
-        const missing_scopes = (connected && scopes.length) ? diff.missing : [];
+        const missing_scopes = (grant_source === 'live' || grant_source === 'saved') ? diff.missing : [];
         if (missing_scopes.length) {
             diagnosis.push({
                 level: 'warn', code: 'missing_scopes',
@@ -139,16 +150,17 @@ router.get('/status', requireAuth, async (req, res) => {
             });
         }
         // The site's own request list: a platform scope it never asks for can't be on any grant, so
-        // reconnecting changes nothing; only an admin widening powerchat_scopes does.
+        // reconnecting changes nothing; only an admin widening powerchat_scopes does. Independent
+        // of missing_scopes above (those are requested, so a reconnect does fix them).
         const site_missing_scopes = require('./powerchat-platform').siteScopeGap(wanted);
         if (site_missing_scopes.length) {
             diagnosis.push({
                 level: 'warn', code: 'site_scopes',
                 message: `This site doesn't ask PowerChat for ${site_missing_scopes.join(', ')}, so those parts of your overlay stay off. ` +
-                    'A site admin adds them to the PowerChat scopes setting, then you reconnect.',
+                    'Reconnecting doesn\'t change that: a site admin has to add them to the PowerChat scopes setting first.',
                 scopes: site_missing_scopes,
             });
-        } else if (live && !missing_scopes.length) {
+        } else if (grant_source === 'live' && !missing_scopes.length) {
             diagnosis.push({ level: 'ok', code: 'scopes_ok', message: `Verified live with PowerChat: all ${wanted.length} permissions are granted to @${live.username}.` });
         }
         // Fixed-price checkouts: are intents available on this PowerChat deployment?
@@ -176,6 +188,7 @@ router.get('/status', requireAuth, async (req, res) => {
             scopes,
             wanted_scopes: wanted,
             missing_scopes,
+            grant_source,
             site_missing_scopes,
             extra_scopes: connected ? diff.extra : [],
             live: live ? { username: live.username, id: live.id, app_id: live.appId, verified_at: new Date().toISOString() } : null,
