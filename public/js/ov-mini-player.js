@@ -266,15 +266,37 @@
     // opens on other sites; one room, every surface).
     const chatBase = () => String(window.OpenVibeChatBase || 'https://openvibe.chat').replace(/\/+$/, '');
     const chatToken = () => { try { return typeof getStoredAuthToken === 'function' ? getStoredAuthToken() : null; } catch { return null; } };
-    let chatEmbedLoading = null;
+    const CHAT_TIMEOUT_MS = 12000;
+    const installedChatEmbed = () => (typeof window.OpenVibeChatEmbed?.mount === 'function' ? window.OpenVibeChatEmbed : null);
+    let chatEmbedLoading = null, chatEmbedRetries = 0;
     function loadChatEmbed() {
-        if (window.OpenVibeChatEmbed) return Promise.resolve(window.OpenVibeChatEmbed);
+        const installed = installedChatEmbed();
+        if (installed) return Promise.resolve(installed);
         if (!chatEmbedLoading) chatEmbedLoading = new Promise((ok) => {
             const sc = document.createElement('script');
+            let finished = false;
+            const end = (api) => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                sc.onload = sc.onerror = null;
+                if (!api) sc.remove();
+                ok(api);
+            };
+            const timer = setTimeout(() => end(null), CHAT_TIMEOUT_MS);
             sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-chat-embed.js') : '/shared/ov-chat-embed.js';
-            sc.onload = () => ok(window.OpenVibeChatEmbed || null);
-            sc.onerror = () => ok(null);
-            document.head.appendChild(sc);
+            // A removed script can still be downloading; an identical retry would join that request.
+            if (chatEmbedRetries) {
+                const retry = new URL(sc.src);
+                retry.searchParams.set('mp_retry', chatEmbedRetries);
+                sc.src = retry.href;
+            }
+            sc.onload = () => end(installedChatEmbed());
+            sc.onerror = () => end(null);
+            try { document.head.appendChild(sc); } catch { end(null); }
+        }).then((api) => {
+            if (!api) { chatEmbedLoading = null; chatEmbedRetries++; }
+            return api;
         });
         return chatEmbedLoading;
     }
@@ -289,30 +311,63 @@
         p.appendChild(a);
         holder.appendChild(p);
     }
-    async function openChannelChat(holder) {
-        const api = await loadChatEmbed();
-        if (!st.chat || st.chat.querySelector('.ov-mp-chat-embed') !== holder) return;   // closed while loading
-        if (!api || typeof api.mount !== 'function') { chatFallback(holder); return; }
-        try {
-            st.chatEmbed = api.mount(holder, {
-                base: chatBase(),
-                path: `/channel/${encodeURIComponent(st.user)}`,
-                shell: 'channel',
-                title: `${st.title} chat`,
-                token: chatToken,
-                // Chat's "Sign in" pressed inside the frame: the host signs the person in (the navbar's
-                // login button runs this site's own onLogin — the same wiring ov-home.js uses).
-                onSignin: () => { const b = document.getElementById('openvibe-login-btn'); if (b && typeof b.click === 'function') b.click(); },
-                onFallback: () => { if (st.chatEmbed) { try { st.chatEmbed.destroy(); } catch { /* */ } st.chatEmbed = null; } if (st.chat && st.chat.querySelector('.ov-mp-chat-embed') === holder) chatFallback(holder); },
-            });
-        } catch { chatFallback(holder); }
+    function closeChannelChat() {
+        const opening = st.chatEmbed;
+        st.chatEmbed = null;
+        if (!opening) return;
+        clearTimeout(opening.timer);
+        try { opening.handle?.destroy(); } catch { /* already gone */ }
     }
+    async function openChannelChat(holder, guest = false) {
+        closeChannelChat();
+        const opening = st.chatEmbed = { handle: null, timer: 0 };
+        const current = () => st.chatEmbed === opening && st.chat?.querySelector('.ov-mp-chat-embed') === holder;
+        const fail = () => {
+            if (!current()) return;
+            closeChannelChat();
+            chatFallback(holder);
+        };
+        try {
+            const api = await loadChatEmbed();
+            if (!current()) return;
+            if (!api) { fail(); return; }
+            const base = chatBase();
+            const path = `/channel/${encodeURIComponent(st.user)}`;
+            opening.timer = setTimeout(fail, CHAT_TIMEOUT_MS);
+            opening.handle = api.mount(holder, {
+                base, path, shell: 'channel', title: `${st.title} chat`,
+                token: guest ? () => null : chatToken,
+                onReady: () => { if (current()) clearTimeout(opening.timer); },
+                onSignin: () => {
+                    if (!current()) return;
+                    const b = document.getElementById('openvibe-login-btn');
+                    if (b && typeof b.click === 'function') b.click();
+                    else if (typeof doLogin === 'function') doLogin();
+                },
+                onFallback: (why) => {
+                    if (!current()) return;
+                    if (why === 'not signed in' && !guest) return void openChannelChat(holder, true);
+                    fail();
+                },
+            });
+            if (!opening.handle?.frame) { fail(); return; }
+            if (guest) {
+                const room = new URL(path, base);
+                room.searchParams.set('oc_from', location.origin);
+                opening.handle.frame.src = room.href;
+            }
+        } catch { fail(); }
+    }
+    window.addEventListener('openvibe-auth-changed', (event) => {
+        const holder = st.chat?.querySelector('.ov-mp-chat-embed');
+        if (holder) openChannelChat(holder, event.detail?.user === null);
+    });
     function toggleChat(force) {
         const open = force != null ? force : !st.chat;
         const btn = st.box && st.box.querySelector('[data-mp="chat"]');
         if (!open) {
             const c = st.chat; st.chat = null;
-            if (st.chatEmbed) { try { st.chatEmbed.destroy(); } catch { /* */ } st.chatEmbed = null; }
+            closeChannelChat();
             if (btn) btn.setAttribute('aria-pressed', 'false');
             if (c) { c.classList.remove('is-open'); setTimeout(() => c.remove(), reduced() ? 0 : 260); }
             if (c && st.box) settle(st.corner, st.w);      // back to its corner from above the sheet

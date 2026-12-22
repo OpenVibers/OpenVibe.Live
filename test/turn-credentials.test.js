@@ -29,4 +29,17 @@ assert.strictEqual(tag, 'u7');
 assert.ok(Number(expiry) > Date.now() / 1000 + 3000 && Number(expiry) < Date.now() / 1000 + 3700, 'expires in about an hour');
 assert.strictEqual(e[0].credential, crypto.createHmac('sha1', 'top-secret').update(e[0].username).digest('base64'));
 assert.strictEqual(turn.turnEntries(config.turn.url, 'bad tag/;').at(-1).username.split(':')[1], 'badtag');
+
+// TURN over TLS on 443: one explicit TCP URL, not a duplicated transport parameter.
+config.turn.url = 'turns:turn.example.org:443?transport=tcp';
+e = turn.turnEntries(config.turn.url, 'u7');
+assert.strictEqual(e.length, 1, 'one TLS 443 entry');
+assert.strictEqual(e[0].urls, 'turns:turn.example.org:443?transport=tcp');
+assert.ok(!e[0].urls.includes('transport=tcp&transport=tcp'));
+config.turn.url = 'turn:turn.example.org:3478?transport=tcp';
+assert.strictEqual(turn.turnEntries(config.turn.url, 'u7').length, 1, 'already-TCP turn URL stays one entry');
+config.turn.url = 'turn:turn.example.org:3478?token=abc';
+e = turn.turnEntries(config.turn.url, 'u7');
+assert.strictEqual(e.length, 2);
+assert.strictEqual(e[1].urls, 'turn:turn.example.org:3478?token=abc&transport=tcp');
 console.log('turn credentials: all checks passed');
