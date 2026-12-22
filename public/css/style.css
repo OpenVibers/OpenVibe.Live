@@ -163,13 +163,13 @@ input, select, textarea { font-family: inherit; }
    :focus-visible wins; `scale` composes with any transform. Opt in with .ov-press / .ov-press-card. */
 html { -webkit-tap-highlight-color: transparent; }
 :root { --press-scale: 0.97; --press-scale-card: 0.985; }
-:where(button):not(:disabled, [aria-disabled="true"]):active, :where([role="button"]):not(:disabled, [aria-disabled="true"]):active, :where(.btn):not(:disabled, [aria-disabled="true"]):active, :where(.ov-press):not(:disabled, [aria-disabled="true"]):active, :where(a.badge):not(:disabled, [aria-disabled="true"]):active, :where(.hb):not(:disabled, [aria-disabled="true"]):active, :where(.section-action):not(:disabled, [aria-disabled="true"]):active, :where(.digest-chip):not(:disabled, [aria-disabled="true"]):active, :where(.digest-recap):not(:disabled, [aria-disabled="true"]):active { scale: var(--press-scale); }
+:where(button):not(:disabled, [aria-disabled="true"]):active, :where([role="button"]):not(:disabled, [aria-disabled="true"]):active, :where(.btn):not(:disabled, [aria-disabled="true"]):active, :where(.ov-press):not(:disabled, [aria-disabled="true"]):active, :where(a.badge):not(:disabled, [aria-disabled="true"]):active, :where(.section-action):not(:disabled, [aria-disabled="true"]):active, :where(.digest-chip):not(:disabled, [aria-disabled="true"]):active, :where(.digest-recap):not(:disabled, [aria-disabled="true"]):active { scale: var(--press-scale); }
 :where(a.stream-card):active, :where(a.moment-card):active, :where(a.pulse-card):active, :where(a.home-paste-card):active, :where(a.streamer-group-stream):active, :where(.ov-press-card):active { scale: var(--press-scale-card); }
 :where(a):focus-visible, :where(button):focus-visible, :where(summary):focus-visible, :where([role="button"]):focus-visible, :where([tabindex]:not([tabindex="-1"])):focus-visible, :where(input[type="checkbox"]):focus-visible, :where(input[type="radio"]):focus-visible, :where(input[type="range"]):focus-visible {
     outline: 2px solid var(--accent-light, var(--accent)); outline-offset: 2px;
 }
 /* Motion off: no movement, the press is a brief dim instead. */
-html[data-ov-motion=off]{--press-scale: 1;--press-scale-card: 1}html[data-ov-motion=off] :where(button):not(:disabled):active, html[data-ov-motion=off] :where([role="button"]):not(:disabled):active, html[data-ov-motion=off] :where(.btn):not(:disabled):active, html[data-ov-motion=off] :where(.ov-press):not(:disabled):active, html[data-ov-motion=off] :where(a.badge):not(:disabled):active, html[data-ov-motion=off] :where(.hb):not(:disabled):active, html[data-ov-motion=off] :where(.section-action):not(:disabled):active, html[data-ov-motion=off] :where(.digest-chip):not(:disabled):active, html[data-ov-motion=off] :where(.digest-recap):not(:disabled):active, html[data-ov-motion=off] :where(a.stream-card):not(:disabled):active, html[data-ov-motion=off] :where(a.moment-card):not(:disabled):active, html[data-ov-motion=off] :where(a.pulse-card):not(:disabled):active, html[data-ov-motion=off] :where(a.home-paste-card):not(:disabled):active, html[data-ov-motion=off] :where(a.streamer-group-stream):not(:disabled):active, html[data-ov-motion=off] :where(.ov-press-card):not(:disabled):active{opacity: 0.82}
+html[data-ov-motion=off]{--press-scale: 1;--press-scale-card: 1}html[data-ov-motion=off] :where(button):not(:disabled):active, html[data-ov-motion=off] :where([role="button"]):not(:disabled):active, html[data-ov-motion=off] :where(.btn):not(:disabled):active, html[data-ov-motion=off] :where(.ov-press):not(:disabled):active, html[data-ov-motion=off] :where(a.badge):not(:disabled):active, html[data-ov-motion=off] :where(.section-action):not(:disabled):active, html[data-ov-motion=off] :where(.digest-chip):not(:disabled):active, html[data-ov-motion=off] :where(.digest-recap):not(:disabled):active, html[data-ov-motion=off] :where(a.stream-card):not(:disabled):active, html[data-ov-motion=off] :where(a.moment-card):not(:disabled):active, html[data-ov-motion=off] :where(a.pulse-card):not(:disabled):active, html[data-ov-motion=off] :where(a.home-paste-card):not(:disabled):active, html[data-ov-motion=off] :where(a.streamer-group-stream):not(:disabled):active, html[data-ov-motion=off] :where(.ov-press-card):not(:disabled):active {opacity: 0.82}
 
 /* ═══════════════════════════════════════════════════════════════
    NAVBAR
@@ -2999,7 +2999,6 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
     white-space: nowrap; pointer-events: none;
     opacity: 0; z-index: 60;
     box-shadow: 0 8px 22px rgba(0,0,0,0.4);
-    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
     transition: opacity var(--ov-dur-2, 0.18s) var(--ov-ease-out, ease), transform var(--ov-dur-2, 0.2s) var(--ov-ease-out, cubic-bezier(.2,.9,.3,1.25));
 }
 .chat-badge[data-tip]::before {
@@ -3009,7 +3008,8 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
     opacity: 0; pointer-events: none; z-index: 60;
     transition: opacity var(--ov-dur-2, 0.18s) var(--ov-ease-out, ease), transform var(--ov-dur-2, 0.2s) var(--ov-ease-out, cubic-bezier(.2,.9,.3,1.25));
 }
-.chat-badge[data-tip]:hover::after  { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+/* The blur only while it shows: unseen, it was a layer of its own on every badge, redrawn over a playing video (12-22). */
+.chat-badge[data-tip]:hover::after  { opacity: 1; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); transform: translateX(-50%) translateY(0) scale(1); }
 .chat-badge[data-tip]:hover::before { opacity: 1; transform: translateX(-50%) translateY(0); }
 
 /* Staff badge for channel pages / general use (Staff · Admin / Staff · Mod) */
