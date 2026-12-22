@@ -1,34 +1,36 @@
 'use strict';
 (() => {
     const user = decodeURIComponent(location.pathname.split('/').pop()).replace(/^@/, '');
+    const embedParam = (k) => { const m = new RegExp('[?&]' + k + '=([^&]*)').exec(location.search || ''); try { return m ? decodeURIComponent(m[1]) : ''; } catch { return m ? m[1] : ''; } };
+    const wantStream = Number(embedParam('stream')) || 0;
+    const wantSource = embedParam('source');
+    const wantSlot = embedParam('slot');
     const video = document.getElementById('video-element');
     const box = document.getElementById('video-container');
     let origins;
     try { origins = JSON.parse(box.getAttribute('data-ov-embed-origins')); } catch { /* malformed data cannot grant an origin */ }
     const safeOrigins = new Set(Array.isArray(origins) ? origins : []);
-    window.OVChannelEmbedForceMuted = true;
     const allowedOrigin = (origin) => safeOrigins.has(origin) || /^https:\/\/(?:[a-z0-9-]+\.)+openvibe\.website$/.test(origin);
     let state = { live: false, muted: true, playing: false, title: '', username: user, viewers: 0, aiViewers: 0 };
     let currentStreamId = null;
     let playerRejected = false;
-    let requestedSound = false;
+    let soundChange = 0;
+    window.OVChannelEmbedMuted = parent !== window || embedParam('sound') !== '1';
     let pausedByParent = false;
     const approved18 = new Set();
+    const continueButton = document.getElementById('continue');
     const send = () => { if (parent !== window) parent.postMessage({ type: 'ov-embed', event: 'state', ...state }, '*'); };
     const paint = () => { document.getElementById('live').hidden = !state.live; send(); };
     const setMuted = (muted) => {
         const wanted = !!muted;
-        requestedSound = !wanted;
-        if (state.muted !== wanted) document.getElementById('btn-volume')?.click();
-        window.OVChannelEmbedForceMuted = wanted;
+        window.OVChannelEmbedMuted = wanted;
+        const change = ++soundChange;
+        const streamId = currentStreamId;
+        if (typeof setVolume === 'function') setVolume((getSavedVolume() || 75) / 100, { muted: wanted });
         video.muted = wanted;
-        if (!wanted && (video.srcObject || video.currentSrc)) video.play().catch(() => {
-            // A newly loaded cross-site document may need another tap for sound.
-            requestedSound = false;
-            window.OVChannelEmbedForceMuted = true;
-            video.muted = true;
-            state.muted = true;
-            send();
+        if (!wanted && !pausedByParent && (video.srcObject || video.currentSrc)) video.play().catch(() => {
+            if (change !== soundChange || streamId !== currentStreamId || pausedByParent) return;
+            setMuted(true);
             video.play().catch(() => {});
         });
         state.muted = wanted;
@@ -54,35 +56,41 @@
     video.addEventListener('pause', () => { state.playing = false; send(); });
     video.addEventListener('canplay', () => {
         const streamId = currentStreamId;
+        const change = soundChange;
         setTimeout(() => {
-            if (streamId === null || currentStreamId !== streamId || pausedByParent || !video.paused || video.muted || video.readyState < 2) return;
-            // An unmuted handoff may be blocked by autoplay. Keep the picture moving until the next tap for sound.
-            requestedSound = false;
-            window.OVChannelEmbedForceMuted = true;
-            video.muted = true;
-            state.muted = true;
-            send();
+            if (streamId === null || currentStreamId !== streamId || change !== soundChange || pausedByParent || !video.paused || video.muted || video.readyState < 2) return;
+            setMuted(true);
             video.play().catch(() => {});
         }, 1500);
     });
     box.addEventListener('click', (event) => {
-        if (state.live && !event.target.closest('#gate')) setMuted(!state.muted);
+        if (!state.live || event.target.closest('#gate')) return;
+        if (typeof unlockSound === 'function' && unlockSound()) return;
+        setMuted(!state.muted);
     });
     const start = (stream) => {
         currentStreamId = stream.id;
-        state.muted = !requestedSound;
-        window.OVChannelEmbedForceMuted = !requestedSound;
-        video.muted = !requestedSound;
+        video.muted = state.muted = window.OVChannelEmbedMuted;
         document.getElementById('offline').style.display = 'none';
         playerRejected = initPlayer(stream) === false;
         state.playing = !playerRejected;
     };
+    let asked = 0, shown = 0;
     const load = async () => {
+        const n = ++asked;
         try {
             const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
-            const stream = (data.liveStreams || data.streams || []).find((s) => s.is_live) || data.liveStream;
+            if (n < shown) return;
+            shown = n;
+            const all = (data.liveStreams || data.streams || []).filter((s) => s.is_live);
+            const exact = wantStream && all.find((s) => Number(s.id) === wantStream);
+            // The channel API returns newest first. A stable slot never falls back to another camera.
+            const stream = wantSource ? all.find((s) => String(s.managed_stream_id) === wantSource)
+                : wantSlot ? exact || all.find((s) => s.managed_stream_slug === wantSlot || s.slug === wantSlot)
+                : wantStream ? exact : all[0] || data.liveStream;
+            continueButton.onclick = null;
             const channel = data.channel || data;
             state.username = channel.username || user; state.title = stream?.title || '';
             state.viewers = Number(stream?.total_viewer_count ?? stream?.viewer_count ?? 0);
@@ -96,13 +104,17 @@
             } else if ((stream.is_nsfw || data.channel?.force_nsfw || data.channel?.is_nsfw) && !approved18.has(String(stream.id))) {
                 document.getElementById('gate').style.display = 'grid';
                 if (currentStreamId !== null) { destroyPlayer(); currentStreamId = null; state.playing = false; }
-                document.getElementById('continue').onclick = () => { approved18.add(String(stream.id)); document.getElementById('gate').style.display = 'none'; start(stream); };
+                continueButton.onclick = () => { approved18.add(String(stream.id)); document.getElementById('gate').style.display = 'none'; start(stream); };
             } else {
                 document.getElementById('gate').style.display = 'none';
                 if (String(currentStreamId) !== String(stream.id)) start(stream);
             }
             paint();
         } catch {
+            if (n < shown) return;
+            shown = n;
+            continueButton.onclick = null;
+            document.getElementById('gate').style.display = 'none';
             if (currentStreamId !== null) { destroyPlayer(); currentStreamId = null; state.playing = false; }
             document.getElementById('offline').textContent = `${user} is offline`; document.getElementById('offline').style.display = 'block'; state.live = false; paint();
         }
