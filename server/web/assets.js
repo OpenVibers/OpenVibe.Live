@@ -38,7 +38,7 @@ const MANIFEST_DIRS = ['js', 'css', 'fragments'];
 const OWN_PAGE_ONLY = new Set(['/js/popout-guests.js', '/css/popout-guests.css']);
 /** Shared files public/js loads with ov.url() (test/shared-urls-versioned.test.js keeps this list and the code in step). */
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
-    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js'];
+    '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js', '/shared/ov-terms.js'];
 // The first-paint subset of style.css (server/web/critical-css.js): generated, not a file in public/.
 const critical = require('./critical-css');
 const glyphHtml = require('./glyphs-html');
@@ -473,7 +473,7 @@ function document(relPath) {
  * by the hash of their exact contents instead of 'unsafe-inline'. The enforced policy (helmet in
  * server/index.js) still allows unsafe-inline; this runs alongside it so violations are reported to
  * /api/csp-report before anything is enforced. Inline event handlers (onclick=…) are still allowed
- * here — they are the next thing to remove (docs/security.md#csp).
+ * here — they are the next thing to remove (SECURITY_AUDIT.md#3-content-security-policy-status).
  */
 const _cspCache = new Map();
 function cspReportOnly(html) {
