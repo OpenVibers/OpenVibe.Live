@@ -499,13 +499,17 @@ router.get('/status', requireAuth, async (req, res) => {
         const liveStreams = await db.getLiveStreamsByUserId(req.user.id) || [];
         const allStatuses = {};
         const robotstreamer = {};
+        // Each live stream's slot, so a destination's row shows only its own slot's attempt (never one borrowed from
+        // a second slot or an unbound older row), and the server's clock, so retry countdowns use the same clock.
+        const slots = {};
         for (const stream of liveStreams) {
             allStatuses[stream.id] = restreamManager.getStreamStatus(stream.id);
+            slots[stream.id] = stream.managed_stream_id || null;
             // Server-side RobotStreamer passthrough state for the same streams (null = no session).
             try { robotstreamer[stream.id] = require('../integrations/rs-passthrough-relay').status(stream.id); } catch { robotstreamer[stream.id] = null; }
         }
         res.set('Cache-Control', 'no-store');
-        res.json({ statuses: allStatuses, robotstreamer });
+        res.json({ statuses: allStatuses, robotstreamer, slots, serverTime: Date.now() });
     } catch (err) {
         console.error('[Restream] Status error:', err.message);
         res.status(500).json({ error: 'Failed to get restream status' });

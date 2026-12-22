@@ -4476,10 +4476,22 @@ async function stopRestreamDest(destId) {
 let _lastRestreamStatuses = {};
 /** streamId → server-side RobotStreamer passthrough status (null when no relay session). */
 let _lastRsServerStatuses = {};
+/** streamId → its slot (null for none), from the same answer; null when the server sent none. */
+let _lastRestreamSlots = null;
+/** Server clock minus this browser's, so retry countdowns follow the server's clock. */
+let _restreamClockSkewMs = 0;
+let _restreamPollSent = 0, _restreamPollShown = 0;
 async function pollRestreamStatus() {
+    const sent = ++_restreamPollSent;
     try {
         const data = await api('/restream/status');
+        // An answer to an older request that lands after a newer one (a slow poll overtaken by the one a Start or
+        // Stop sends) would put an earlier attempt back on screen: it is dropped.
+        if (sent < _restreamPollShown) return;
+        _restreamPollShown = sent;
         _lastRestreamStatuses = data.statuses || {};
+        _lastRestreamSlots = data.slots && typeof data.slots === 'object' ? data.slots : null;
+        _restreamClockSkewMs = Number.isFinite(data.serverTime) ? data.serverTime - Date.now() : 0;
         _lastRsServerStatuses = data.robotstreamer || {};
         updateRestreamControlPanel();
         updateRsRestreamSlotUI();
@@ -4517,7 +4529,7 @@ function fmtUptime(ms) {
 function restreamDetailLine(st) {
     if (!st) return '';
     const bits = [];
-    const now = Date.now();
+    const now = Date.now() + _restreamClockSkewMs;
     // 12-18: a problem is one plain issue with its one button (restream-issue.js), not the platform's raw text.
     if (st.issue && st.status !== 'live' && st.status !== 'starting' && window.ovRestreamIssue) {
         const retryInSec = st.issue.retry === 'auto' && st.nextRestartAt > now ? Math.max(1, Math.ceil((st.nextRestartAt - now) / 1000)) : null;
@@ -4582,6 +4594,26 @@ function rsBadgeFor(rs, clientFallback) {
     return clientFallback;
 }
 
+/**
+ * destId → the status of its current attempt. A destination bound to a slot takes it only from that slot's stream,
+ * an unbound one only from a stream with no slot, so a second slot or older unbound settings never lend a row their
+ * badge, link or buttons. When several still answer, the newest attempt wins.
+ */
+function restreamStatusMap(dests, statuses, slots) {
+    const slotOf = new Map((dests || []).map((d) => [Number(d.id), Number(d.managed_stream_id) || null]));
+    const map = {};
+    for (const [streamId, list] of Object.entries(statuses || {})) {
+        for (const s of (list || [])) {
+            const id = Number(s.destId);
+            if (!slotOf.has(id)) continue;
+            if (slots && (Number(slots[streamId]) || null) !== slotOf.get(id)) continue;
+            const prev = map[id];
+            if (!prev || (Number(s.attempt) || 0) > (Number(prev.attempt) || 0)) map[id] = s;
+        }
+    }
+    return map;
+}
+
 /** Start polling restream status (called when going live) */
 function startRestreamStatusPolling() {
     stopRestreamStatusPolling();
@@ -4613,13 +4645,7 @@ function updateRestreamControlPanel() {
         return;
     }
 
-    // Flatten all stream statuses into a destId → status map
-    const statusMap = {};
-    for (const streamStatuses of Object.values(_lastRestreamStatuses)) {
-        for (const s of (streamStatuses || [])) {
-            statusMap[s.destId] = s;
-        }
-    }
+    const statusMap = restreamStatusMap(enabledDests, _lastRestreamStatuses, _lastRestreamSlots);
 
     let html = '';
 

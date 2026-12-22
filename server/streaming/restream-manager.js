@@ -179,6 +179,18 @@ class RestreamManager extends EventEmitter {
         };
         /** @type {Map<string, any>} roomId → the pending "look again in a moment" timer */
         this._roomCheckTimers = new Map();
+        /** The last attempt number handed out: every start, restart and FFmpeg run gets a newer one. */
+        this._attempts = 0;
+    }
+
+    /**
+     * A newer attempt for this session. The status poll and every status-change carry it, so an answer about an
+     * earlier run (a callback, a refresh in flight) can never be read as the current one, and Stop → Start is a
+     * new attempt even on the same destination.
+     */
+    _newAttempt(session) {
+        session.attempt = ++this._attempts;
+        return session.attempt;
     }
 
     /**
@@ -538,8 +550,9 @@ class RestreamManager extends EventEmitter {
             lastError: null,
             dataTapCleanup: null,
         };
+        this._newAttempt(session);
         this.sessions.set(key, session);
-        this.emit('status-change', { streamId, destId: destination.id, status: 'starting' });
+        this.emit('status-change', { streamId, destId: destination.id, status: 'starting', attempt: session.attempt });
 
         if (protocol === 'rtmp') {
             // Delay to let NMS HTTP-FLV endpoint be ready
@@ -1123,6 +1136,7 @@ class RestreamManager extends EventEmitter {
         });
 
         session.process = proc;
+        this._newAttempt(session);
         session.startedAt = Date.now();
         session.liveAt = null;
         session.liveConfirmedThisRun = false; // reset per ffmpeg run; set true once this run reaches 'live'
@@ -1151,7 +1165,7 @@ class RestreamManager extends EventEmitter {
             session.liveAt = Date.now();
             session.lastError = null;
             this.emit('status-change', {
-                streamId: session.streamId, destId: session.destId, status: 'live',
+                streamId: session.streamId, destId: session.destId, status: 'live', attempt: session.attempt,
             });
 
             // Reset backoff after stable period
@@ -1210,7 +1224,7 @@ class RestreamManager extends EventEmitter {
             session.status = 'error';
             this.emit('status-change', {
                 streamId: session.streamId, destId: session.destId,
-                status: 'error', error: restreamIssues.safeText(restreamIssues.fromStored(err.message, session.destination?.platform)),
+                status: 'error', error: restreamIssues.safeText(restreamIssues.fromStored(err.message, session.destination?.platform)), attempt: session.attempt,
             });
             this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
         });
@@ -1236,7 +1250,7 @@ class RestreamManager extends EventEmitter {
             if (code === 0 && !ackTimedOut) {
                 session.status = 'idle';
                 this.emit('status-change', {
-                    streamId: session.streamId, destId: session.destId, status: 'idle',
+                    streamId: session.streamId, destId: session.destId, status: 'idle', attempt: session.attempt,
                 });
             } else {
                 // A run killed because the ingest never took its data exits 0, like a clean end. That is a failure,
@@ -1249,7 +1263,7 @@ class RestreamManager extends EventEmitter {
                 session.status = 'error';
                 this.emit('status-change', {
                     streamId: session.streamId, destId: session.destId,
-                    status: 'error', error: restreamIssues.safeText(restreamIssues.fromStored(session.lastError, session.destination?.platform)),
+                    status: 'error', error: restreamIssues.safeText(restreamIssues.fromStored(session.lastError, session.destination?.platform)), attempt: session.attempt,
                 });
                 this._scheduleRestart(session).catch((e) => console.warn('[Restream] restart scheduling failed:', e && e.message));
             }
@@ -1419,8 +1433,9 @@ class RestreamManager extends EventEmitter {
         if (!this._isCurrent(session)) return;
 
         session.status = 'starting';
+        this._newAttempt(session);
         this.emit('status-change', {
-            streamId: session.streamId, destId: session.destId, status: 'starting',
+            streamId: session.streamId, destId: session.destId, status: 'starting', attempt: session.attempt,
         });
 
         if (session.streamInfo.protocol === 'rtmp') {
@@ -2128,6 +2143,7 @@ class RestreamManager extends EventEmitter {
                 statuses.push({
                     destId: session.destId,
                     platform: session.destination?.platform || null,
+                    attempt: session.attempt || null,
                     status: effectiveStatus,
                     issue,
                     startedAt: session.startedAt,
