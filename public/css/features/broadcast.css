@@ -4174,6 +4174,10 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
        review: stretched, not fit-content (above 680 px the sidebar is align-self: flex-start), or long slot titles widen
        it past the margin and New slot slides under Streamer setup */
     .bc-ws-sidebar.gl-slots { align-self: stretch; width: auto; margin-right: 188px; min-width: 0; }
+    /* 12-22: one scrolling row here too when the screen is 640 px wide or less. The upright phone's wrapping stacked long
+       titles four rows high, and New slot sat under the bottom bar (first seen where the text is wider). */
+    #page-broadcast .gl-slots .bc-ws-list { flex-wrap: nowrap; overflow-x: auto; }
+    #page-broadcast .gl-slots .gl-slot--add { position: sticky; margin-left: auto; }
 
     .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) {
         display: grid;
