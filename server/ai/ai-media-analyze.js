@@ -450,6 +450,20 @@ async function publishDueRetries(kind) {
     return tried;
 }
 
+/**
+ * The hard-floor line media.analyze's overview was refused under, or null. A model that refuses leaves a gap naming
+ * policy.floor_refused and AI falls back to an extractive overview built from transcript quotes; an overview a model
+ * did write (the paid route after a local refusal) passed the floor and is not held. → 'minors' | … | 'floor' | null
+ */
+function refusedSummary(out) {
+    const ov = out && out.overview;
+    if (!ov) return null;
+    const named = ov.floor && ov.floor.rule;
+    if (named) return String(named).replace(/[^a-z_]/g, '').slice(0, 32) || 'floor';
+    if (ov.source === 'local_model' || ov.source === 'paid') return null;
+    return Array.isArray(out.gaps) && out.gaps.some(g => /policy\.floor_refused/.test(String(g))) ? 'floor' : null;
+}
+
 async function analyze(kind, item) {
     if (!item || !item.id || !['vod', 'clip'].includes(kind)) return null;
     const key = `${kind}:${item.id}`;
@@ -545,8 +559,15 @@ async function analyze(kind, item) {
         const completedVodProof = vodProof && analyzedHash === vodProof.hash ? vodProof : null;
         const overview = out.overview.text.trim();
         const segments = out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text }));
+        // The model refused to summarise it (the hard floor): AI's fallback quotes the transcript, so it is not
+        // published. Staff review the recording instead; the transcript and its tracks go on as usual.
+        const refusedRule = refusedSummary(out);
+        if (refusedRule) {
+            await require('../admin/transcript-flags').recordSummary({ rule: refusedRule, src: mediaUrl, ref: { kind, id: item.id, userId: item.user_id } });
+            console.warn(`[AI media] ${kind} ${item.id}: the model refused to summarise it (${refusedRule}); overview held for moderator review`);
+        }
         // An overview Live already has (a model's, or a person's edit) is kept: AI's fills only a missing one.
-        if (!state || !String(state.ai_overview || '').trim()) {
+        if (!refusedRule && (!state || !String(state.ai_overview || '').trim())) {
             if (kind === 'vod') await db.setVodAiOverview(item.id, overview);
             else {
                 await db.setClipAiOverview(item.id, { overview });
@@ -605,4 +626,4 @@ async function analyze(kind, item) {
     }
 }
 
-module.exports = { enabled, analyze, publishSourceCaptions, publishDescriptions, publishTracks, recordCaptionPublish, publishDueRetries, resolveObjectId, registerMetrics, stats: () => ({ failures }) };
+module.exports = { enabled, analyze, refusedSummary, publishSourceCaptions, publishDescriptions, publishTracks, recordCaptionPublish, publishDueRetries, resolveObjectId, registerMetrics, stats: () => ({ failures }) };

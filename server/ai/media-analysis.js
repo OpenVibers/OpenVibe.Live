@@ -362,8 +362,12 @@ async function analyzeMedia(src, { streamId = null, userId = null, numFrames = n
 
     let overview = null;
     if ((frames.length || transcript) && await ai.isEnabled() && await ai.bulkWithinBudget()) {
-        // The prompt lives in OpenVibe.AI (workflow live.media.overview).
-        const o = await require('./ai-service').structured('live.media.overview', { frames: frames.map(f => String(f.description || '').slice(0, 1000)).filter(Boolean).slice(0, 60), transcript: String(transcript || '').slice(0, 200000) }, { meter: { kind: 'media_overview', role: 'legacy', ownerUserId: userId } });
+        // The prompt lives in OpenVibe.AI (workflow live.media.overview). A summary the hard floor refused goes to the
+        // moderators' queue (reason 'summary') rather than vanishing; nothing is published for it.
+        const o = await require('./ai-service').structured('live.media.overview', { frames: frames.map(f => String(f.description || '').slice(0, 1000)).filter(Boolean).slice(0, 60), transcript: String(transcript || '').slice(0, 200000) }, {
+            meter: { kind: 'media_overview', role: 'legacy', ownerUserId: userId },
+            onRefused: (rule) => require('../admin/transcript-flags').recordSummary({ rule, src, ref }),
+        });
         overview = o && o.overview ? String(o.overview).slice(0, 2000) : null;
     }
     // transcriptOk: speech-to-text heard the media (an empty transcript then means no speech, not a failure).

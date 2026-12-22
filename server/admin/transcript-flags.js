@@ -3,7 +3,9 @@
  * Flagged speech (plan §AD.11 item 3): a transcribed window whose words read as one of OpenVibe.AI's hard-floor lines.
  * AI delivers the window flagged (output.floor { rule }) instead of dropping it; media-analysis.js records it here and
  * staff review the queue (migration 0043, transcript_flags). Never the words: the recording and the second, so staff
- * open it there and judge what they hear.
+ * open it there and judge what they hear. Each row says why it is there (migration 0075, reason): 'speech' for such a
+ * window, 'summary' when the model refused to summarise the recording (recordSummary; no second, start_sec -1): Live
+ * holds that overview back from the public pages and staff decide.
  *
  *   GET  /api/mod/transcript-flags?status=open|cleared|handled|all&limit=   the queue, newest first (global mod+)
  *   POST /api/mod/transcript-flags/:id { status: 'cleared'|'handled'|'open' }   staff looked (global mod+)
@@ -26,31 +28,48 @@ function placeOf(src, ref) {
     return { source, kind, item_id: itemId, user_id: userId, path };
 }
 
-/** Keep one flagged window (a retried window is the same row). Never throws: the transcript goes on either way. */
-async function record({ rule, src, startSec, ref = null }) {
+// A summary row's start_sec: no window starts there, so it never meets a window's row under the unique index.
+const SUMMARY_SEC = -1;
+
+async function keep({ rule, src, at, reason, ref }) {
     const name = String(rule || '').replace(/[^a-z_]/g, '').slice(0, 32) || 'unknown';
-    const at = Math.max(0, Math.round(Number(startSec) || 0));
     const p = placeOf(src, ref);
     try {
-        await db.run(`INSERT INTO transcript_flags (source, kind, item_id, user_id, path, start_sec, rule)
-            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (source, start_sec, rule) DO NOTHING`,
-        [p.source, p.kind, p.item_id, p.user_id, p.path, at, name]);
+        await db.run(`INSERT INTO transcript_flags (source, kind, item_id, user_id, path, start_sec, rule, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (source, start_sec, rule) DO NOTHING`,
+        [p.source, p.kind, p.item_id, p.user_id, p.path, at, name, reason]);
         return true;
     } catch (e) {
-        console.warn(`[transcript-flags] could not keep a flagged window of ${p.source}: ${e.message}`);
+        console.warn(`[transcript-flags] could not keep a flagged ${reason === 'summary' ? 'summary' : 'window'} of ${p.source}: ${e.message}`);
         return false;
     }
 }
 
+/** Keep one flagged window (a retried window is the same row). Never throws: the transcript goes on either way. */
+async function record({ rule, src, startSec, ref = null }) {
+    return keep({ rule, src, at: Math.max(0, Math.round(Number(startSec) || 0)), reason: 'speech', ref });
+}
+
+/**
+ * The model refused to summarise a recording (OpenVibe.AI's hard floor): one row per recording and line, so staff
+ * judge it; the caller publishes no overview of it. Never throws.
+ */
+async function recordSummary({ rule = 'floor', src, ref = null }) {
+    return keep({ rule, src, at: SUMMARY_SEC, reason: 'summary', ref });
+}
+
+const isSummary = (r) => r.reason === 'summary';
+
 const linkOf = (r) => {
-    const t = Number(r.start_sec) > 0 ? `?t=${Number(r.start_sec)}` : '';
+    const t = !isSummary(r) && Number(r.start_sec) > 0 ? `?t=${Number(r.start_sec)}` : '';
     if (r.kind === 'vod' && r.item_id) return `/vod/${encodeURIComponent(r.item_id)}${t}`;
     if (r.kind === 'clip' && r.item_id) return `/clip/${encodeURIComponent(r.item_id)}${t}`;
     return null;
 };
 
 const view = (r) => ({
-    id: Number(r.id), kind: r.kind, item_id: r.item_id || null, start_sec: Number(r.start_sec) || 0, rule: r.rule,
+    id: Number(r.id), kind: r.kind, item_id: r.item_id || null, rule: r.rule,
+    reason: isSummary(r) ? 'summary' : 'speech', start_sec: isSummary(r) ? null : (Number(r.start_sec) || 0),
     status: r.status, created_at: r.created_at, reviewed_at: r.reviewed_at || null,
     channel: r.username ? { id: Number(r.user_id), username: r.username } : (r.user_id ? { id: Number(r.user_id), username: null } : null),
     reviewed_by: r.reviewer || null,
@@ -82,4 +101,4 @@ async function review(id, status, reviewerId) {
     return r ? view(r) : null;
 }
 
-module.exports = { record, list, review, placeOf };
+module.exports = { record, recordSummary, list, review, placeOf };
