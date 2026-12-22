@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const test = require('node:test');
 const src = fs.readFileSync(path.join(__dirname, '../public/js/broadcast.js'), 'utf8');
 const start = src.indexOf('function _bcLumaStats(');
 const end = src.indexOf('/* What the camera did while live', start);
@@ -50,9 +51,6 @@ assert.strictEqual(ctx.lightOf(2), 'dark', 'a coarse average cannot prove black'
 assert.strictEqual(ctx.lightOf({ mean: 2, p95: 4 }), 'dark', 'no confirmed brightest-pixel data');
 assert.strictEqual(ctx.lightOf(18), 'ok', 'an average of 18 is a picture (12-20)');
 assert.strictEqual(ctx.lightOf(null), 'ok', 'nothing known is never dark');
-// Firefox and Safari (no ImageCapture) read the frame from the page's own video of the camera, not the average alone;
-// a frame that said fine is believed for a minute.
-assert.ok(/if \(typeof ImageCapture === 'undefined'\) \{[\s\S]{0,400}getVideoTracks\(\)\.includes\(track\)[\s\S]{0,700}_bcLumaStats/.test(src), 'no ImageCapture: the page\'s own video of the camera');
 // 12-20 review of #1626: the frame's own word decides (a dark frame is never said as black), an unknown frame clears a
 // standing note instead of keeping it, a note put away comes back once its time is up, and the pre-live check says
 // nothing without a frame.
@@ -70,7 +68,7 @@ const pv = ws.slice(ws.indexOf('function _glPvLight('), ws.indexOf("/** The prev
 const TRUE_BLACK = { mean: 1, p90: 1, p95: 1, p99: 1 };
 const DARK = { mean: 4, p90: 7, p95: 7, p99: 7 };
 const DIM_FACE = { mean: 7, p90: 10, p95: 11, p99: 14 };
-function fixture(screen) {
+function fixture(screen, video, usePreview = false) {
     let now = 100000, callback, seen, reads = 0, note = '', mutedUntil = 0;
     const documentEvents = new EventTarget(), trackEvents = new EventTarget(), timers = new Map();
     let serial = 0;
@@ -84,12 +82,24 @@ function fixture(screen) {
         setTimeout(fn, ms) { timers.set(++serial, { fn, at: now + ms }); return serial; },
         clearTimeout(id) { timers.delete(id); },
         document: { hidden: false, addEventListener: documentEvents.addEventListener.bind(documentEvents),
-            removeEventListener: documentEvents.removeEventListener.bind(documentEvents), getElementById: id => id === 'gl-pv-light' ? hint : id === 'bc-light-note' && note ? {} : null },
-        getActiveStreamState: () => ss, _bcLightPreview: () => null, _bcCamDiag() {},
+            removeEventListener: documentEvents.removeEventListener.bind(documentEvents), getElementById: id => id === 'gl-preview-video' && usePreview ? video : id === 'gl-pv-light' ? hint : id === 'bc-light-note' && note ? {} : null },
+        getActiveStreamState: () => ss, _bcLightPreview: () => usePreview ? video : null, _bcCamDiag() {},
+        _bcOpenFrameProbe: () => video, _bcCloseFrameProbe() {},
         _bcCameraLuma: () => { reads++; return seen; },
         _showBroadcastLightNote(state, type) { note = state === 'black' && now >= mutedUntil ? (type ? 'screen' : 'camera') : state === 'dark' ? 'dark' : ''; },
     };
-    vm.runInNewContext([src.slice(start, end), live, stop, pv, 'this.live = _watchBroadcastLight; this.preview = _glPvLight;'].join('\n'), c);
+    let sampler = '';
+    if (video) {
+        video.srcObject = stream;
+        c.document.querySelectorAll = () => [video];
+        // A browser can keep handing out a bitmap of its last frame after playback stops.
+        if (usePreview) c.ImageCapture = class { async grabFrame() { return { width: 64, close() {} }; } };
+        const data = new Uint8ClampedArray(64 * 36 * 4).fill(1);
+        c.document.createElement = () => ({ getContext: () => ({ drawImage() {}, getImageData: () => ({ data }) }) });
+        sampler = src.slice(src.indexOf('async function _bcCameraLuma('), start)
+            + src.slice(src.indexOf('function _bcProbeHasFrame('), src.indexOf('function _bcCloseFrameProbe('));
+    }
+    vm.runInNewContext([src.slice(start, end), live, sampler, stop, pv, 'this.live = _watchBroadcastLight; this.preview = _glPvLight;'].join('\n'), c);
     return { sent, hint, live: () => c.live(ss), preview: () => c.preview(stream),
         get reads() { return reads; }, get note() { return note; },
         silence(ms) {
@@ -103,6 +113,81 @@ function fixture(screen) {
         tick(state, frame, elapsed = 16000) { now += elapsed; seen = frame; return callback({ state, luma: 2 }); },
     };
 }
+test('repeated reads of a frozen decoded frame cannot renew a black warning', async () => {
+    for (const screen of [false, true]) {
+        for (const mode of ['live', 'preview']) {
+            let frames = 1;
+            const video = { readyState: 4, videoWidth: 64, videoHeight: 36,
+                getVideoPlaybackQuality: () => ({ totalVideoFrames: frames, droppedVideoFrames: 0 }) };
+            const f = fixture(screen, video, mode === 'preview');
+            f[mode]();
+            const warned = () => mode === 'live' ? !!f.note : !f.hint.hidden;
+            await f.tick('black', null, 0);
+            frames++;
+            await f.tick('black', null, 1000);
+            assert.ok(warned(), mode + ' sees fresh black frames');
+            for (let i = 0; i < 53; i++) {
+                f.silence(1000);
+                await f.tick('black', null, 0);
+                if (i >= 8) assert.ok(!warned(), mode + ' expires despite repeated reads');
+            }
+            if (mode === 'live') assert.equal(f.sent.at(-1).state, 'ok');
+            frames++;
+            await f.tick('black', null, 1000);
+            assert.ok(warned(), mode + ' sees a new frame with identical pixels');
+        }
+    }
+});
+
+test('video frame callbacks confirm only a new presentation from the watched track', async () => {
+    for (const screen of [false, true]) {
+        for (const mode of ['live', 'preview']) {
+            let present;
+            const video = { readyState: 4, videoWidth: 64, videoHeight: 36,
+                requestVideoFrameCallback(fn) { present = fn; return 1; },
+                cancelVideoFrameCallback() { present = null; } };
+            const f = fixture(screen, video, mode === 'preview');
+            f[mode]();
+            const warned = () => mode === 'live' ? !!f.note : !f.hint.hidden;
+            const first = f.tick('black', null, 0);
+            present();
+            await first;
+            assert.ok(warned());
+            const frozen = f.tick('black', null, 2500);
+            f.silence(1500);
+            await frozen;
+            assert.ok(!warned(), 'no next presentation');
+            assert.equal(present, null);
+            const rebound = f.tick('black', null, 0);
+            video.srcObject = { getVideoTracks: () => [] };
+            present();
+            await rebound;
+            assert.ok(!warned(), 'the playback sink now shows a different track');
+        }
+    }
+});
+
+test('only a bright recovery starts the ten-minute dark cooldown', async () => {
+    for (const screen of [false, true]) {
+        const f = fixture(screen);
+        f.live();
+        await f.tick('dark', DARK);
+        f.hidden(true);
+        assert.equal(f.note, '');
+        f.hidden(false);
+        await f.tick('dark', DARK);
+        assert.equal(f.note, 'dark', 'fresh dark after visibility loss');
+        await f.tick('dark', null);
+        await f.tick('dark', DARK);
+        assert.equal(f.note, 'dark', 'fresh dark after an unknown reading');
+        await f.tick('ok', DIM_FACE);
+        await f.tick('dark', DARK, 61000);
+        assert.equal(f.note, '', 'a bright recovery keeps the note quiet past one minute');
+        await f.tick('dark', DARK, 540000);
+        assert.equal(f.note, 'dark', 'the bright recovery cooldown ends');
+    }
+});
+
 (async () => {
     for (const screen of [false, true]) {
         for (const mode of ['live', 'preview']) {

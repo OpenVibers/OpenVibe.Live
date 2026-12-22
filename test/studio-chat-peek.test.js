@@ -43,6 +43,7 @@ const tap = () => c.peek({ clientX: 112, clientY: 100 });
 (async () => {
     c.bind(list);
     const old = append('1');
+    append('6');
     advance(19999); assert.ok(!aged(old));
     advance(20000); assert.ok(aged(old));
     // A reconnect paints the cache, then swaps in fresh history. Stub the fetch and the row markup.
@@ -72,13 +73,19 @@ const tap = () => c.peek({ clientX: 112, clientY: 100 });
     vm.runInNewContext(history + hydrate + '\nthis.hydrate = hydrateActiveChatHistory;', c);
     const pending = c.hydrate(1, { clear: true });
     const cachedRows = list.children;
-    assert.ok(aged(cachedRows[0]), 'replacing a live row preserves its receipt');
-    assert.ok(aged(cachedRows[1]), 'expired cached history is hidden at first paint');
+    const byId = id => list.children.find(row => row.dataset.msgId === id);
+    assert.ok(aged(byId('1')), 'replacing a live row preserves its receipt');
+    assert.ok(aged(byId('2')), 'expired cached history is hidden at first paint');
     advance(20500);
-    fetched(payload);
+    assert.ok(!byId('6'), 'the cache omits the expired live row');
+    // The server clock is ahead of the original receipt. The timestamp alone would buy 15 more seconds.
+    fetched({ data: { messages: [...payload.data.messages,
+        { id: '6', timestamp: new Date(epoch + 15000).toISOString() }] } });
     await pending;
     assert.notEqual(list.children[0], cachedRows[0], 'the fetched history creates new nodes');
-    assert.ok(aged(list.children[0]) && aged(list.children[1]) && !aged(list.children[2]), 'fresh history preserves deadlines');
+    assert.ok(aged(byId('1')) && aged(byId('2')) && !aged(byId('3')), 'fresh history preserves deadlines');
+    assert.ok(aged(byId('6')),
+        'a cache miss cannot reset an expired receipt to the server clock');
     c.peek({ clientX: 404, clientY: 15 }); assert.ok(!peeking());
     tap(); assert.ok(peeking());
     advance(21000); const early = append('4');

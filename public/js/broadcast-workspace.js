@@ -2146,16 +2146,17 @@ function _glPvLight(stream) {
     const track = stream && stream.getVideoTracks()[0];
     if (!window.OVCapture || typeof OVCapture.light !== 'function' || !track || typeof _bcLightEvidence !== 'function') return;
     const options = { everyMs: 1600, holdMs: 3000 };
-    const watch = _glPv.lightWatch = _bcLightEvidence(track, options.everyMs, clearHint);
+    const preview = document.getElementById('gl-preview-video');
+    const watch = _glPv.lightWatch = _bcLightEvidence(track, options.everyMs, clearHint, preview);
     const current = () => _glPv.lightWatch === watch && _glPv.stream === stream
         && stream.getVideoTracks()[0] === track && track.readyState === 'live';
     try {
-        const stop = OVCapture.light(stream, async (d) => {
+        const stop = OVCapture.light(watch.video, async (d) => {
             if (!current()) return;
             const reading = ++watch.reading;
             let state = 'ok';
             if (watch.available() && (d.state === 'black' || d.state === 'dark')) {
-                const seen = await _bcCameraLuma(track);
+                const seen = await _bcCameraLuma(track, watch);
                 if (!current() || watch.reading !== reading) return;
                 if (watch.available()) state = _bcLightOf(seen);
             }

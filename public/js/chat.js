@@ -1106,7 +1106,7 @@ let _chatHydrateGen = 0;
 let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
 let _fcwHistoryBuffer = null;
-function _renderHistoryOffscreen(chatEl, payload, widget = true) {
+function _renderHistoryOffscreen(chatEl, payload, widget = true, receipts) {
     const staging = document.createElement('div');
     _chatStaging = { ...chatEl, messages: staging };
     _fcwHistoryBuffer = [];
@@ -1120,7 +1120,9 @@ function _renderHistoryOffscreen(chatEl, payload, widget = true) {
             if (msg.id != null && msg.timestamp) times.set(String(msg.id), _parseMsgTime(msg.timestamp).getTime());
         }
         for (const row of staging.children) {
-            row._chatHistoryAt = times.get(row.dataset.msgId || row.dataset.deployId)
+            const id = row.dataset.msgId || row.dataset.deployId;
+            if (receipts?.has(id)) row._bcsReceipt = receipts.get(id);
+            row._chatHistoryAt = times.get(id)
                 ?? Number(row.dataset.lastAt || row.dataset.evAt || 0);
         }
     }
@@ -1322,11 +1324,26 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
 
     // 1. Instant paint from this browser's last copy of the room.
     const roomChanged = messages.dataset.room !== room;
+    // The cache, the network response and older pages can each contain different rows.
+    // Carry observed studio times through the whole swap, including a superseding fetch for this room.
+    const receipts = messages.id === 'bc-chat-messages'
+        ? (!roomChanged && messages._studioSwapReceipts) || new Map() : null;
+    function saveReceipts() {
+        if (!receipts) return;
+        for (const row of messages.children) {
+            const id = row.dataset.msgId || row.dataset.deployId;
+            if (id && row._bcsReceipt != null) receipts.set(id, row._bcsReceipt);
+        }
+    }
+    if (receipts) {
+        if (!roomChanged) saveReceipts();
+        messages._studioSwapReceipts = receipts;
+    }
     if (roomChanged || clear || !messages.querySelector('.chat-msg')) {
         const cached = _chatCacheRead(room);
         if (cached) {
             _chatPinned = true;
-            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, _historyPieces(cached, 50)[0]));
+            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, _historyPieces(cached, 50)[0], true, receipts));
             messages.dataset.room = room;
         } else if (clear || roomChanged) {
             messages.innerHTML = '<div class="chat-loading-history"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Loading history…</div>';
@@ -1360,7 +1377,9 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         // time, as many as fit in each idle moment, so no task blocks a phone (all 1000 rows at once took 2.7 s;
         // 25 rows were still ~75 ms), keeping the reader where they are.
         const pieces = _historyPieces(payload, 10, 50);
-        _swapChatHistory(messages, _renderHistoryOffscreen(now, pieces[0]));
+        saveReceipts();
+        _swapChatHistory(messages, _renderHistoryOffscreen(now, pieces[0], true, receipts));
+        if (receipts) delete messages._studioSwapReceipts;
         messages.dataset.room = room;
         _chatCacheWrite(room, payload);
         // 3. Live messages that raced the fetch.
@@ -1378,7 +1397,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
             const top = messages.scrollTop, h = messages.scrollHeight, stick = _chatPinned && h - top - messages.clientHeight < 80;
             let n = 0;
             do {
-                const rows = _renderHistoryOffscreen(getChatEl(), pieces[i++], false).childNodes;
+                const rows = _renderHistoryOffscreen(getChatEl(), pieces[i++], false, receipts).childNodes;
                 if (more) more.after(...rows); else messages.prepend(...rows);
             } while (i < pieces.length && ++n < max && (!dl || dl.timeRemaining() > 20));
             messages.scrollTop = stick ? messages.scrollHeight : top + messages.scrollHeight - h;

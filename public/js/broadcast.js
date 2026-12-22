@@ -2563,9 +2563,12 @@ function _bcLightIsScreen(track) {
 }
 // Shared skips readings while hidden, muted or waiting for a decoded frame. A warning lasts
 // at most three sample intervals without fresh evidence. Losing the picture also retires pending grabs.
-function _bcLightEvidence(track, everyMs, onUnknown) {
+function _bcLightEvidence(track, everyMs, onUnknown, preview) {
+    // Shared and the confirming read use one playback sink, even for a slot without an on-screen preview.
+    const usesPreview = preview?.srcObject?.getVideoTracks?.()[0] === track;
     let timer, stopped = false;
     const watch = {
+        video: usesPreview ? preview : _bcOpenFrameProbe(track),
         reading: 0,
         available: () => !document.hidden && track.readyState === 'live' && !track.muted && track.enabled !== false,
         confirmed(state) {
@@ -2579,6 +2582,7 @@ function _bcLightEvidence(track, everyMs, onUnknown) {
             document.removeEventListener('visibilitychange', visibility);
             track.removeEventListener('mute', unknown);
             track.removeEventListener('ended', unknown);
+            if (!usesPreview) _bcCloseFrameProbe(watch.video);
         },
     };
     function unknown() {
@@ -2604,7 +2608,7 @@ function _watchBroadcastLight(ss) {
     // 12-14 (the owner: "my gf's phone got so hot"): the watch read its own hidden copy of the camera, a second video
     // pipeline for the whole stream. When the studio's preview shows this camera, it reads that instead; and it reads
     // every 2.5 s (a full frame copied off the GPU each time), saying a change once it has held 5 s.
-    const source = _bcLightPreview(track) || stream;
+    const source = _bcLightPreview(track);
     if (ss._lightStream === stream && ss._lightTrack === track && ss._lightSource === source && track.readyState === 'live') return;
     _stopBroadcastLight(ss);
     ss._lightStream = stream;
@@ -2613,9 +2617,9 @@ function _watchBroadcastLight(ss) {
     const screen = _bcLightIsScreen(track);
     const watch = ss._lightWatch = _bcLightEvidence(track, BC_LIGHT_READ.everyMs, () => {
         if (ss._lightState === 'black' || ss._lightState === 'dark') _bcReportLight(ss, 'ok', screen);
-    });
+    }, source);
     try {
-        ss._stopLight = OVCapture.light(source, async (d) => {
+        ss._stopLight = OVCapture.light(watch.video, async (d) => {
             if (ss._lightWatch !== watch) return;
             const reading = ++watch.reading;
             // 12-13: with its tab hidden the studio may not see its own picture (a page in the background can stop drawing
@@ -2629,13 +2633,13 @@ function _watchBroadcastLight(ss) {
             // A frame from the camera said fine a moment ago: the watch is not asked again for a minute (12-15: stream 3364
             // checked and dropped the same "dark" every 5-10 s for an hour).
             if (state === 'dark' && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
-            // 12-20: a dark note that went away is not said again for 10 minutes (a night walk flipped it every 20-100 s)
+            // 12-20: a dark note cleared by a bright frame is not said again for 10 minutes (a night walk flipped it every 20-100 s)
             if (state === 'dark' && Date.now() < (ss._lightQuietUntil || 0)) state = 'ok';
-            // Black or dark is checked against a frame taken from the camera itself before anyone is told (12-14: five of
-            // the owner's streams said "only black" a few minutes in while his studio showed the picture). The watch reads
-            // its own unseen video element, and an element that has no frame to give reads as black.
-            if (state === 'black' || state === 'dark') {
-                const seen = await _bcCameraLuma(track);
+            // Shared can still read the last frame of a stalled track. Confirm warnings and dark recovery
+            // against a new presentation before reporting the change.
+            const wasDark = ss._lightState === 'dark';
+            if (state === 'black' || state === 'dark' || (wasDark && d.state === 'ok' && watch.available())) {
+                const seen = await _bcCameraLuma(track, watch);
                 if (ss._lightWatch !== watch || watch.reading !== reading || track.readyState !== 'live'
                     || ss.localStream?.getVideoTracks()[0] !== track) return;
                 // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
@@ -2646,11 +2650,12 @@ function _watchBroadcastLight(ss) {
                     if (!standing) return;
                     state = 'ok';
                 } else if (_bcLightOf(seen) === 'ok') {
-                    _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
+                    if (wasDark) ss._lightQuietUntil = Date.now() + 600000;
+                    if (state !== 'ok') _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
                     ss._lightOkUntil = Date.now() + 60000;
                     if (!standing && state === 'dark') { _stopBroadcastLight(ss); return; }
                     state = 'ok';   // a visible picture clears a standing note
-                } else {
+                } else if (state !== 'ok') {
                     // the frame's own word: a dark frame is said as dark, never as black (review of #1626)
                     state = _bcLightOf(seen);
                     if (document.hidden || (state === 'dark' && Date.now() < Math.max(ss._lightOkUntil || 0, ss._lightQuietUntil || 0))) state = 'ok';
@@ -2672,7 +2677,6 @@ function _bcReportLight(ss, state, screen) {
         _showBroadcastLightNote(state, screen);
     }
     if (changed) {
-        if (ss._lightState === 'dark' && state === 'ok') ss._lightQuietUntil = now + 600000;
         ss._lightState = state;
         if (ss === getActiveStreamState()) _showBroadcastLightNote(state, screen);
     } else if (now - (ss._lightSentAt || 0) < 15000) return;
@@ -2687,31 +2691,27 @@ function _bcLightPreview(track) {
     return pv;
 }
 
-/** How bright the camera's current frame is, taken from the track itself (ImageCapture): { mean, p90, p95 } on 0-255 (its
- *  average and how bright its brightest tenth and twentieth are), or null where the browser cannot say (no ImageCapture,
- *  as on iPhones; a frame that will not come within 1.5 s). */
-async function _bcCameraLuma(track) {
-    if (!track || track.readyState !== 'live') return null;
-    // 12-15: Firefox and Safari have no ImageCapture, so their warnings went out on the shared watch's average alone (the
-    // owner's laptop in Firefox: "very dark" over his face, averages 14-27). There the frame is read from the page's own
-    // video that shows this camera (a stream from this browser: the canvas can read it).
-    if (typeof ImageCapture === 'undefined') {
-        const v = Array.from(document.querySelectorAll('video')).find((x) => {
-            const so = x.srcObject;
-            return so && typeof so.getVideoTracks === 'function' && so.getVideoTracks().includes(track) && x.readyState >= 2 && x.videoWidth > 0;
+// A pixel read (including ImageCapture.grabFrame) can succeed on a frozen picture.
+// Only sample a newly presented frame from this watcher's playback sink.
+async function _bcCameraLuma(track, watch) {
+    const video = watch.video;
+    const showsTrack = () => track.readyState === 'live' && video?.srcObject?.getVideoTracks?.()[0] === track;
+    if (!showsTrack()) return null;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+        return new Promise((resolve) => {
+            const id = video.requestVideoFrameCallback(() => {
+                clearTimeout(timer);
+                resolve(showsTrack() ? _bcVideoLuma(video) : null);
+            });
+            const timer = setTimeout(() => { video.cancelVideoFrameCallback(id); resolve(null); }, 1500);
         });
-        return _bcVideoLuma(v);
     }
-    try {
-        const grab = new ImageCapture(track).grabFrame();
-        const bmp = await Promise.race([grab, new Promise((r) => setTimeout(() => r(null), 1500))]);
-        if (!bmp || !bmp.width) return null;
-        const c = document.createElement('canvas'); c.width = 64; c.height = 36;
-        const g = c.getContext('2d', { willReadFrequently: true });
-        g.drawImage(bmp, 0, 0, 64, 36);
-        try { bmp.close(); } catch { /* */ }
-        return _bcLumaStats(g.getImageData(0, 0, 64, 36).data);
-    } catch { return null; }
+    // Older playback sinks can prove progress by their displayed-frame count.
+    const quality = video.getVideoPlaybackQuality?.();
+    const count = quality && quality.totalVideoFrames - quality.droppedVideoFrames;
+    const advanced = Number.isFinite(watch.frames) && count > watch.frames;
+    watch.frames = count;
+    return advanced ? _bcVideoLuma(video) : null;
 }
 /** Read pixels from the same already-decoded frame used for the readiness check. */
 function _bcVideoLuma(video) {

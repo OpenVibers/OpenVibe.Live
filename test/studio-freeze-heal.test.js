@@ -78,9 +78,9 @@ const tick = async (camAdvance, encoded) => { now += 1000; if (camAdvance) track
     assert.ok(bjs.includes("if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) {"), 'a watch that outlived a switch says nothing');
     // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give)
     // 12-20 (review of #1626): an unknown is never black or dark, and it clears a standing note rather than keeping it
-    assert.ok(/const seen = await _bcCameraLuma\(track\);/.test(bjs) && /_bcLightOf\(seen\) === 'ok'/.test(bjs), 'black is checked against a frame from the camera');
+    assert.ok(/const seen = await _bcCameraLuma\(track, watch\);/.test(bjs) && /_bcLightOf\(seen\) === 'ok'/.test(bjs), 'black is checked against a frame from the camera');
     assert.ok(/_stopBroadcastLight\(ss\);[^\n]*\n\s*videoTrack\.stop\(\);/.test(bjs), 'a switch stops the light watch before it stops the camera');
-    assert.ok(/await _bcCameraLuma\(track\)/.test(ws), 'the Go live preview checks its black the same way');
+    assert.ok(/await _bcCameraLuma\(track, watch\)/.test(ws), 'the Go live preview checks its black the same way');
 
     // ── What the camera did, in the server's log ──
     for (const ev of ['video-ended', 'video-mute', 'video-unmute', 'cam-reopen', 'cam-switch', 'cam-switched', 'cam-switch-failed', 'recovery', 'sfu-replace-failed', 'light-false', 'camera-stuck', 'encoder-stuck', 'encoder-still-stuck', 'heal-failed']) {
