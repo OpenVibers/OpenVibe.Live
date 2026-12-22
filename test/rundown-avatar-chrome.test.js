@@ -146,6 +146,7 @@ async function stubMediaAvatars(page) {
             try {
                 await stubMediaAvatars(page);
                 const themes = BUILTIN_THEMES.filter(({ id }) => id === 'paper' || id === 'vibe');
+                assert.deepEqual(themes.map(({ id }) => id).sort(), ['paper', 'vibe'], 'both review themes are available');
                 for (const { id: theme, mode, variables } of themes) {
                     const label = width + 'px ' + theme;
                     await page.goto(base + '/rundown?ov-try=' + theme);
