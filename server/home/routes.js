@@ -581,6 +581,8 @@ router.get('/pulse', async (req, res) => {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
 });
+// A count an upstream answered (a number, zero included), else null: unknown is never turned into zero.
+const known = (v) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
@@ -610,7 +612,9 @@ async function buildPulse() {
             const hour = await reads.windowStats({ since: Date.now() - 3600_000, streamId: c.stream_id }).catch(() => null);
             return { ...c, messages_per_minute: Math.round(Number(hour && hour.messages || 0) / 60), window: 'last hour' };
         }));
-        pulse.busiestChat = recent.sort((a, b) => b.messages_per_minute - a.messages_per_minute)[0] || null;
+        // A zero is no card: Chat not answering reads as zero here, so zero is never shown as a known count.
+        const top = recent.sort((a, b) => b.messages_per_minute - a.messages_per_minute)[0];
+        pulse.busiestChat = top && top.messages_per_minute > 0 ? top : null;
     }
     delete pulse.liveChannels;
     // The last day's chat across the site (Chat's own numbers; outside chat mode they are zero and there is no card).
@@ -624,7 +628,8 @@ async function buildPulse() {
         require('../chat/chat-reads').firstChats({ since: chattersNow - 7 * 86400000, until: chattersNow }).catch(() => null),
         require('../chat/chat-reads').firstChats({ since: chattersNow - 14 * 86400000, until: chattersNow - 7 * 86400000 }).catch(() => null),
     ]);
-    pulse.firstChattersWeek = firstsWeek && firstsBefore ? { count: Number(firstsWeek.firsts) || 0, before: Number(firstsBefore.firsts) || 0 } : null;
+    // The week before unanswered keeps the card with before null: no comparison, never a zero.
+    pulse.firstChattersWeek = firstsWeek ? { count: Number(firstsWeek.firsts) || 0, before: known(firstsBefore && firstsBefore.firsts) } : null;
     // Clips made this week (12-16, the owner: "more cool metrics to this"): Media's daily clip series for this app,
     // the last seven days beside the seven before it. Media not answering is no card, never a zero (frozen tables
     // are never read; test/frozen-tables.test.js).
@@ -632,7 +637,7 @@ async function buildPulse() {
     if (!require('../drill').enabled) {
         try {
             const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
-            if (series && Number.isFinite(Number(series.total))) pulse.clipsWeek = { count: Number(series.total), before: Number(series.prev_total) || 0 };
+            if (series && known(series.total) != null) pulse.clipsWeek = { count: Number(series.total), before: known(series.prev_total) };
         } catch { /* no card */ }
     }
     // Watching now (12-16, the owner: people watching now across all sites): Media's liveNow total over the last
@@ -661,7 +666,7 @@ async function buildPulse() {
             media.viewNetworkPeople({ days: 7, offsetDays: 0 }).catch(() => null),
             media.viewNetworkPeople({ days: 7, offsetDays: 7 }).catch(() => null),
         ]);
-        if (peopleWeek && peopleBefore) pulse.returningViewers = { count: peopleWeek.returning, before: peopleBefore.returning, fresh: peopleWeek.new };
+        if (peopleWeek) pulse.returningViewers = { count: peopleWeek.returning, before: peopleBefore ? known(peopleBefore.returning) : null, fresh: peopleWeek.new };
     }
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
@@ -948,6 +953,7 @@ async function startViewerSampler() {
 module.exports = router;
 module.exports.startViewerSampler = startViewerSampler;
 module.exports.FALLBACK_AUDIENCES = FALLBACK_AUDIENCES;
+module.exports._buildPulse = buildPulse;
 module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;

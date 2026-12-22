@@ -2238,7 +2238,9 @@ async function getHomePulse() {
         // Watch hours and the busiest hour count people, not AI: viewer_samples.viewers is the total (people + AI)
         // and ai_viewers its AI part, so the human part is viewers - ai_viewers (Task CO review).
         safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS hours,
-                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before
+                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before,
+                COUNT(*) FILTER (WHERE sampled_at >= datetime('now','-7 days')) AS samples,
+                COUNT(*) FILTER (WHERE sampled_at < datetime('now','-7 days')) AS samples_before
             FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
         safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0))::numeric, 1)::float8 AS viewers
             FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers - COALESCE(ai_viewers, 0) > 0
@@ -2290,7 +2292,10 @@ async function getHomePulse() {
     ]);
     return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels,
         newPeople: newPeople && Number(newPeople.week) > 0 ? { count: Number(newPeople.week), before: Number(newPeople.before) || 0, newest: newestPerson || null } : null,
-        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours), before: Number(watched.before) || 0 } : null,
+        // The week before is compared only when the sampler covered it about as fully as this week (a week it was mostly
+        // down is not a known smaller number); otherwise before is null, never a zero.
+        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours),
+            before: Number(watched.samples_before) >= 0.9 * Number(watched.samples) ? Number(watched.before) || 0 : null } : null,
         busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,

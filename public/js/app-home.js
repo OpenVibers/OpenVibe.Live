@@ -2037,7 +2037,8 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    // A total with a place that did not report is a floor, not the count (viewer-totals.js complete).
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [p.liveNow.viewer_count_complete === false ? 'at least this many watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2074,9 +2075,12 @@ function _renderHomePulse(p) {
     }
     // 12-16 (the owner: "maybe add new user stats … and more cool metrics to this"): the week's people and watching,
     // each beside the week before where there is one.
+    // A week is compared with the one before only when both are known: before null (the server could not tell) shows
+    // no comparison, and a known zero before says so instead of a made-up percentage.
     const versus = (now, before) => {
-        const a = Number(now) || 0, b = Number(before) || 0;
-        if (!b) return '';
+        if (before == null || before === '' || !Number.isFinite(Number(before))) return '';
+        const a = Number(now) || 0, b = Number(before);
+        if (!b) return a > 0 ? 'none last week' : '';
         const pct = Math.round(((a - b) / b) * 100);
         return pct === 0 ? 'same as last week' : `${pct > 0 ? 'up' : 'down'} ${Math.abs(pct)}% on last week`;
     };
