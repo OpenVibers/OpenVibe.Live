@@ -14,7 +14,9 @@ const { EventEmitter } = require('node:events');
 const childProcess = require('node:child_process');
 const express = require('express');
 
+let spawned = 0;
 childProcess.spawn = () => {
+    spawned++;
     const proc = new EventEmitter();
     proc.stdout = new EventEmitter(); proc.stdout.destroy = () => {};
     proc.stderr = new EventEmitter(); proc.stderr.destroy = () => {};
@@ -35,13 +37,18 @@ const DESTS = {
     6: { id: 6, user_id: 23, managed_stream_id: 1, platform: 'custom', enabled: 1, auto_start: 1, server_url: 'rtmp://ingest2.example/app', stream_key: 'k6' },
 };
 const saved = (p, exports) => { const id = require.resolve(p); require.cache[id] = { id, filename: id, loaded: true, exports }; };
+// A read the test holds open: `hold.<name>` is set to a gate, the stub reports it was reached and waits for `open()`.
+const hold = {};
+const gate = () => { const g = {}; g.reached = new Promise((r) => { g.reach = r; }); g.opened = new Promise((r) => { g.open = r; }); return g; };
+const held = async (name) => { const g = hold[name]; if (!g) return; delete hold[name]; g.reach(); await g.opened; };
 saved('../server/db/database', {
-    getLiveStreamsByUserId: async (id) => id === 23 ? [{ id: 901, managed_stream_id: 1 }, { id: 902, managed_stream_id: 2 }] : [],
+    getLiveStreamsByUserId: async (id) => id === 23 ? [{ id: 901, managed_stream_id: 1, protocol: 'jsmpeg' }, { id: 902, managed_stream_id: 2 }] : [],
     clearRestreamDestinationCooldown: async () => {},
     getRestreamDestinationById: async (id) => DESTS[id] || null,
     getRestreamDestinationsForSlot: async (_u, slot) => Object.values(DESTS).filter((d) => d.managed_stream_id === slot),
-    getStreamById: async (id) => id === 901 ? { id: 901, user_id: 23, managed_stream_id: 1, title: 'Fixture' } : null,
-    getPlatformConnection: async (_u, platform) => platform === 'twitch' ? { id: 77, platform } : null,
+    getStreamById: async (id) => { await held('stream'); return id === 901 ? { id: 901, user_id: 23, managed_stream_id: 1, title: 'Fixture' } : null; },
+    getPlatformConnection: async (_u, platform) => { await held('connection'); return platform === 'twitch' ? { id: 77, platform } : null; },
+    getUserById: async (id) => { await held('user'); return { id, stream_key: 'user-key' }; },
     updateRestreamDestination: async () => {},
     getSetting: async () => null,
 });
@@ -49,6 +56,7 @@ saved('../server/auth/auth', { requireAuth(req, _res, next) { req.user = { id: 2
 saved('../server/openre/authority', { slotIsOpenre: async () => false });
 saved('../server/integrations/rs-passthrough-relay', { status: () => null });
 saved('../server/integrations/chat-relay-service', {});
+saved('../server/streaming/jsmpeg-relay', { registerDataTap: () => false, unregisterDataTap() {} });
 const manager = require('../server/streaming/restream-manager');
 const router = require('../server/streaming/restream-routes');
 // The linked account's ingest refresh (YouTube creates a broadcast here): it answers when the test says so.
@@ -145,27 +153,71 @@ const session = (streamId, destId) => ({
     await walking; await settle();
     assert.equal(manager.sessions.size, 0, 'End during the ingest refresh: nothing starts for the ended stream');
     assert.deepEqual([manager._startTokens.size, manager._streamRuns.size, manager._starting.size], [0, 0, 0], 'nothing left behind');
+
+    // Review of 4f18bf01, point 3: Stop while the Start request itself is still being prepared (the route reads the
+    // destination, the cooldown, the stream and the user before startRestream): the Start starts nothing.
+    manager._ingestRefreshedAt = new Map(); ingest = null;
+    const spawnedBefore = spawned;
+    const stopGate = gate(); hold.user = stopGate;
+    const startReq = fetch(`${base}/destinations/6/start`, { method: 'POST' }).then((r) => r.json());
+    await stopGate.reached;
+    await (await fetch(`${base}/destinations/6/stop`, { method: 'POST' })).json();
+    stopGate.open();
+    const startAnswer = await startReq;
+    assert.equal(startAnswer.attempt, null, 'the Start made no attempt');
+    assert.deepEqual([manager.sessions.size, spawned - spawnedBefore], [0, 0], 'Stop during the Start\'s preparation: no session, no FFmpeg');
+    // The same with End of the stream.
+    const userGate = gate(); hold.user = userGate;
+    const startReq2 = fetch(`${base}/destinations/6/start`, { method: 'POST' }).then((r) => r.json());
+    await userGate.reached;
+    manager.stopAllForStream(901);
+    userGate.open();
+    assert.equal((await startReq2).attempt, null);
+    assert.deepEqual([manager.sessions.size, spawned - spawnedBefore], [0, 0], 'End during the Start\'s preparation: no session, no FFmpeg');
+    // With nothing in between, the same Start does start (the cancellation is the Stop's, not the route's).
+    const plain = await (await fetch(`${base}/destinations/6/start`, { method: 'POST' })).json();
+    assert.ok(plain.attempt > 0 && manager.sessions.size === 1 && spawned - spawnedBefore === 1, 'an undisturbed Start starts');
+    manager.stopAllForStream(901);
+    assert.deepEqual([manager._openTickets, manager._destStops.size, manager._streamEnds.size], [0, 0, 0], 'no ticket or mark left behind');
+
+    // Stop while the linked account is being read for the ingest refresh: the platform is never asked (no YouTube
+    // broadcast made for a start nobody wants), and nothing is marked refreshed, so the next Start refreshes itself.
+    for (const step of ['connection', 'stream']) {
+        manager._ingestRefreshedAt = new Map(); ingest = null;
+        const g = gate(); hold[step] = g;
+        const prep = manager.startRestream(901, DESTS[5], { protocol: 'rtmp', streamKey: 'sk' });
+        await g.reached;
+        manager.stopRestream(901, 5);
+        g.open();
+        assert.equal(await prep, null);
+        assert.equal(ingest, null, `Stop while reading the ${step}: the platform is not asked for an ingest`);
+        assert.equal(manager._ingestRefreshedAt.has('901:5'), false, `Stop while reading the ${step}: the next Start refreshes the ingest`);
+        assert.equal(manager.sessions.size, 0);
+    }
     http.close();
 
     // ── Page ──
     const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast.js'), 'utf8');
     const cut = (a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i + 1); assert.ok(i >= 0 && j > i, a); return src.slice(i, j); };
     let panelSlot = 1, rsSlotStream = null, drawn = 0;
-    const pending = [];
+    const pending = [], rsCalls = [];
     const ctx = vm.createContext({
         Date, Number, Object, Map, Math, JSON, Promise, console,
         document: { getElementById: () => null },
         getActiveStreamState: () => ({ streamData: { managed_stream_id: panelSlot } }),
         broadcastState: { activeStreamId: 901, robotStreamer: { passthrough: true } },
-        toast() {}, setRobotStreamerStatus() {}, setRsRestreamSlot() {}, updateRsRestreamSlotUI() {},
-        stopRobotStreamerRestream: async () => {},
+        toast() {}, setRobotStreamerStatus() {}, updateRsRestreamSlotUI() {},
+        setRsRestreamSlot: (id) => { rsCalls.push(['slot', id]); },
+        stopRobotStreamerRestream: async (id) => { rsCalls.push(['stop', id]); },
+        getStreamState: () => null,
+        esc: (t) => String(t), statusIcon: (icon) => `<i class="${icon}"></i>`,
         getRsRestreamSlotStreamId: () => rsSlotStream,
         updateRestreamControlPanel: () => { drawn++; },
         api: (url, opts) => new Promise((resolve, reject) => pending.push({ url, method: opts?.method || 'GET', body: opts?.body, resolve, reject })),
     });
     ctx.window = ctx;
     vm.runInContext(cut('/** Client-side cache of loaded destinations', '/** Start polling')
-        + cut('/** Stop RS restream and clear the slot */', '/** Ask the server to (re)start'), ctx);
+        + cut('/**\n * Stop RS restream and clear the slot.', '/** Ask the server to (re)start'), ctx);
     const run = (code) => vm.runInContext(code, ctx);
     // The newest request to `url` (the read an action sends after itself), or with `{ oldest: true }` the first one.
     const take = (url, { oldest = false } = {}) => {
@@ -173,7 +225,11 @@ const session = (streamId, destId) => ({
         assert.ok(hits.length, `a request to ${url}`);
         return pending.splice((oldest ? hits[0] : hits[hits.length - 1])[1], 1)[0];
     };
-    const shown = () => run('JSON.stringify(_lastRestreamStatuses)');
+    // What each row draws. Before the review of 4f18bf01 the panel drew restreamStatusMap straight from the last read;
+    // the fallback lets this file show the old head's real failure instead of a missing function.
+    const rows = () => JSON.parse(run(`JSON.stringify(typeof _restreamRowStatuses === 'function' ? _restreamRowStatuses(_restreamDestinations)
+        : restreamStatusMap(_restreamDestinations, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor))`));
+    const row = (id) => { const r = rows()[id]; return r ? [r.status, r.attempt] : null; };
 
     // The bound slot's newest attempt only; no stream without a slot lends a row anything.
     const map = run('restreamStatusMap');
@@ -225,12 +281,13 @@ const session = (streamId, destId) => ({
     await settle();
     take('/restream/status').reject(new Error('offline'));        // the corrective read fails
     await stopping;
-    assert.ok(!JSON.parse(shown())[901].some((x) => x.destId === 5), 'the confirmed Stop clears the row at once');
+    assert.equal(row(5), null, 'the confirmed Stop shows the row idle at once');
     take('/restream/status', { oldest: true }).resolve(answer(25, [{ destId: 5, status: 'live', attempt: 20, uptimeMs: 1 }]));
     await stale;
-    assert.ok(!JSON.parse(shown())[901].some((x) => x.destId === 5), 'a read from before the Stop never puts its run back');
+    assert.equal(row(5), null, 'a read from before the Stop never puts its run back');
 
     // Point 2, Start intent with no order from the server (the POST failed): every request sent before it is old.
+    const shownSent = run('_restreamShown.sent');
     const staleToo = run('pollRestreamStatus()');
     const starting = run('startRestreamDest(5)');
     take('/restream/destinations/5/start').reject(new Error('offline'));
@@ -239,7 +296,8 @@ const session = (streamId, destId) => ({
     await starting;
     take('/restream/status', { oldest: true }).resolve({ statuses: { 901: [{ destId: 5, status: 'live', attempt: 20 }] }, slots: { 901: 1 } });
     await staleToo;
-    assert.ok(!JSON.parse(shown())[901].some((x) => x.destId === 5), 'a request sent before the Start is not drawn after it');
+    assert.equal(run('_restreamShown.sent'), shownSent, 'a request sent before the Start is not drawn after it');
+    assert.equal(row(5), null);
 
     // Start's answer names its attempt: a later read still showing an earlier attempt leaves the row pending.
     const startingAgain = run('startRestreamDest(5)');
@@ -249,6 +307,72 @@ const session = (streamId, destId) => ({
     await startingAgain;
     assert.equal(run(`restreamStatusMap(_restreamDestinations, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor)`)[5], undefined,
         'attempt 20 does not stand for the attempt Start made');
+
+    // Review of 4f18bf01, point 1: the row keeps the streamer's current intent in both orders.
+    // (a) A row shows Failed; Start is accepted (attempt 42) and the read it sends fails: the row is the new attempt,
+    // starting, at once, not the earlier attempt's Failed.
+    const failedRead = run('pollRestreamStatus()');
+    take('/restream/status').resolve(answer(60, [{ destId: 5, status: 'failed', attempt: 41 }]));
+    await failedRead;
+    assert.deepEqual(row(5), ['failed', 41]);
+    const drawnBeforeRetry = drawn;
+    const retry = run('startRestreamDest(5)');
+    take('/restream/destinations/5/start').resolve({ ok: true, status: 'starting', attempt: 42, boot: B, sample: 61 });
+    await settle();
+    assert.ok(drawn > drawnBeforeRetry, 'the accepted Start redraws the row before its read comes back');
+    take('/restream/status').reject(new Error('offline'));
+    await retry;
+    assert.deepEqual(row(5), ['starting', 42], 'Start accepted, read failed: the new attempt is starting, the old Failed is gone');
+
+    // (b) Stop is pressed and its answer is slow; Start is pressed after it, and a read shows the new attempt live.
+    // The Stop's answer (it took effect before the Start) lands last: the newer Live stays.
+    const stopSlow = run('stopRestreamDest(5)');
+    const stopReq = take('/restream/destinations/5/stop');
+    const again = run('startRestreamDest(5)');
+    take('/restream/destinations/5/start').resolve({ ok: true, status: 'starting', attempt: 43, boot: B, sample: 71 });
+    await settle();
+    assert.deepEqual(row(5), ['starting', 43]);
+    take('/restream/status').resolve(answer(72, [{ destId: 5, status: 'live', attempt: 43, uptimeMs: 1000 }]));
+    await again;
+    assert.deepEqual(row(5), ['live', 43]);
+    stopReq.resolve({ ok: true, boot: B, sample: 70 });
+    await settle();
+    take('/restream/status').reject(new Error('offline'));
+    await stopSlow;
+    assert.deepEqual(row(5), ['live', 43], 'a Stop answered late but applied before the Start never erases the newer Live');
+    // Same, before any read: the late Stop does not undo the Start's Starting either.
+    const stopSlow2 = run('stopRestreamDest(5)');
+    const stopReq2 = take('/restream/destinations/5/stop');
+    const again2 = run('startRestreamDest(5)');
+    take('/restream/destinations/5/start').resolve({ ok: true, status: 'starting', attempt: 44, boot: B, sample: 81 });
+    await settle();
+    take('/restream/status').reject(new Error('offline'));
+    await again2;
+    stopReq2.resolve({ ok: true, boot: B, sample: 80 });
+    await settle();
+    take('/restream/status').reject(new Error('offline'));
+    await stopSlow2;
+    assert.deepEqual(row(5), ['starting', 44], 'the Start that came after the Stop stays the row\'s word');
+    // (c) The reverse: a Start answered late but applied before a Stop does not bring the row back.
+    const startSlow = run('startRestreamDest(5)');
+    const lateStart = take('/restream/destinations/5/start');
+    const stopNow = run('stopRestreamDest(5)');
+    take('/restream/destinations/5/stop').resolve({ ok: true, boot: B, sample: 91 });
+    await settle();
+    take('/restream/status').reject(new Error('offline'));
+    await stopNow;
+    assert.equal(row(5), null, 'Stop shows the row idle');
+    lateStart.resolve({ ok: true, status: 'starting', attempt: 45, boot: B, sample: 90 });
+    await settle();
+    take('/restream/status').reject(new Error('offline'));
+    await startSlow;
+    assert.equal(row(5), null, 'a Start applied before the Stop does not undo it');
+    // A read taken after both is the truth again.
+    const truth = run('pollRestreamStatus()');
+    take('/restream/status').resolve(answer(92, []));
+    await truth;
+    assert.equal(row(5), null);
+    assert.deepEqual(Object.keys(run('_restreamIntents')), [], 'a newer read retires the intents');
 
     // Point 3: the destination list stays the selected slot's. A slow load for a slot the panel left lands last.
     const loadOne = run('loadRestreamDestinations()');
@@ -274,6 +398,30 @@ const session = (streamId, destId) => ({
     assert.equal(take('/robotstreamer/restream/stop').body.stream_id, 902, 'slot 2\'s Stop stops the relay it shows');
     rsSlotStream = 901;
     assert.equal(run('rsServerStatusFor(null)'), null, 'the RS slot\'s stream with no relay session lends nothing from another');
+
+    // Review of 4f18bf01, point 2: RobotStreamer is assigned to slot 2's stream. Slot 1's row shows none of slot 2's
+    // Live, Stop or Start.
+    rsSlotStream = 902; panelSlot = 1; rsCalls.length = 0;
+    run('_lastRsServerStatuses = { 901: null, 902: { state: "live", uptime_ms: 5000, has_audio: true } }');
+    assert.equal(run('rsServerStatusFor(null, { panel: true })'), null, 'slot 1\'s panel does not take the RS slot\'s relay from slot 2');
+    const row1 = run('restreamRsRowHtml()');
+    assert.ok(!/Live|stopRsRestream|startOrRetryRsRestream/.test(row1), `slot 1 shows no slot 2 control: ${row1}`);
+    assert.match(row1, /Other slot/);
+    // A relay of slot 1's own stream is slot 1's: shown, and its Stop stops only it (the RS slot stays slot 2's).
+    run('_lastRsServerStatuses[901] = { state: "live", uptime_ms: 1000, has_audio: true }');
+    const row1own = run('restreamRsRowHtml()');
+    assert.match(row1own, /stopRsRestream\(901\)/);
+    assert.ok(!/startOrRetryRsRestream/.test(row1own), 'no Start or Retry that would act on slot 2\'s RS slot');
+    run('stopRsRestream(901)');
+    assert.equal(take('/robotstreamer/restream/stop').body.stream_id, 901, 'the Stop stops the relay the row showed');
+    assert.deepEqual(rsCalls, [], 'slot 2\'s publisher and RS slot are left alone');
+    // On slot 2's panel the same RS slot is its own.
+    panelSlot = 2;
+    const row2 = run('restreamRsRowHtml()');
+    assert.match(row2, /Live/); assert.match(row2, /stopRsRestream\(902\)/);
+    run('stopRsRestream(902)');
+    assert.equal(take('/robotstreamer/restream/stop').body.stream_id, 902);
+    assert.deepEqual(rsCalls, [['stop', 902], ['slot', null]], 'slot 2\'s Stop stops its publisher and frees the RS slot');
 
     assert.equal(pending.length, 0, 'every request was answered');
     finished = true;

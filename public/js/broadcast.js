@@ -146,20 +146,25 @@ function assignRsRestreamToStream(streamId) {
     updateRsRestreamSlotUI();
 }
 
-/** Stop RS restream and clear the slot */
-function stopRsRestream() {
+/**
+ * Stop RS restream and clear the slot. `streamId`, from a Go Live row, is the stream that row showed: only it stops,
+ * never the RS slot of another stream slot.
+ */
+function stopRsRestream(streamId) {
     const slot = getRsRestreamSlotStreamId();
-    if (slot) stopRobotStreamerRestream(slot).catch(() => {});
+    const own = Number(streamId) || slot;
+    if (own && own === slot) stopRobotStreamerRestream(slot).catch(() => {});
     // The video actually leaves from the server: tell it to close the robot session, or
     // RobotStreamer keeps showing the robot live with a black picture. The session stopped is the
     // one whose Live the panel showed (the RS slot's, else the panel slot's), never a sibling's.
-    const target = slot || (rsServerPassthrough() ? rsServerStreamIdFor(null) : null);
+    const target = own || (rsServerPassthrough() ? rsServerStreamIdFor(null) : null);
     if (target && rsServerPassthrough()) {
         api('/robotstreamer/restream/stop', { method: 'POST', body: { stream_id: target } })
             .then(() => { _lastRsServerStatuses[target] = null; setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus'); updateRestreamControlPanel(); })
             .catch(err => toast(err?.message || 'Could not stop the RobotStreamer restream', 'error'));
     }
-    setRsRestreamSlot(null);
+    // The RS slot is released only when it is the stream stopped (or there is none).
+    if (!slot || own === slot) setRsRestreamSlot(null);
     updateRsRestreamSlotUI();
 }
 
@@ -4501,6 +4506,12 @@ let _restreamPollSent = 0;
 let _restreamShown = { boot: 0, sample: 0, sent: 0 };
 /** The last Start or Stop: nothing read before it is shown ({ boot, sample } from its answer, else by request). */
 let _restreamFloor = { boot: 0, sample: 0, sent: 0 };
+/**
+ * destId → the last Start or Stop the server confirmed for it ({ kind, attempt, boot, sample, sent }), until a
+ * read taken after it is on screen: the row shows that intent, not the read from before it, even when the read the
+ * action sends afterwards fails.
+ */
+let _restreamIntents = {};
 /** destId → the newest attempt this page has seen for it (Start's answer or a shown poll), in `_restreamAttemptBoot`. */
 let _restreamAttemptFloor = {};
 let _restreamAttemptBoot = 0;
@@ -4525,12 +4536,49 @@ function _restreamIntentFence(answer, destId, { stopped = false } = {}) {
     if (attempt > 0 && _restreamAttemptsFor(point.boot)) {
         _restreamAttemptFloor[Number(destId)] = Math.max(_restreamAttemptFloor[Number(destId)] || 0, attempt);
     }
-    if (stopped) {
-        // The server confirmed the Stop: the run on screen is over, whatever the next read brings (or fails to).
-        _lastRestreamStatuses = Object.fromEntries(Object.entries(_lastRestreamStatuses)
-            .map(([streamId, list]) => [streamId, (list || []).filter((s) => Number(s.destId) !== Number(destId))]));
-        updateRestreamControlPanel();
+    // The server confirmed the action (a failed request may not have reached it: it changes no row).
+    if (answer) _restreamNoteIntent(answer, destId, stopped ? 'stop' : 'start');
+    updateRestreamControlPanel();
+}
+
+/**
+ * Remember a confirmed Start or Stop as its row's current intent. Its answer can land after a read taken later (that
+ * read already shows the outcome) or after a later action on the same row (that one is newer): in either order the
+ * newer word stands. With no order from the server, the action answered last wins.
+ */
+function _restreamNoteIntent(answer, destId, kind) {
+    const id = Number(destId);
+    const intent = {
+        kind, attempt: Number(answer?.attempt) || 0,
+        boot: Number(answer?.boot) || 0, sample: Number(answer?.sample) || 0, sent: _restreamPollSent + 1,
+    };
+    if (_restreamReadAfter(_restreamShown, intent) === true) return;
+    const prev = _restreamIntents[id];
+    if (prev && _restreamReadAfter(prev, intent) === true) return;
+    _restreamIntents[id] = intent;
+}
+
+/**
+ * The rows' statuses as the panel draws them: each slot's current attempt from the read on screen, except where a
+ * confirmed Start or Stop came after that read. A Start shows its own attempt as starting (or the read's status when it
+ * is that very attempt); a Start that made no attempt, or a Stop, shows the row idle.
+ */
+function _restreamRowStatuses(dests) {
+    const map = restreamStatusMap(dests, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor);
+    for (const d of dests || []) {
+        const id = Number(d.id);
+        const intent = _restreamIntents[id];
+        if (!intent) continue;
+        const shown = map[id];
+        if (intent.kind === 'start' && intent.attempt > 0) {
+            if (shown && (Number(shown.attempt) || 0) === intent.attempt) continue;
+            // Pending until a read shows this attempt's own result: a Start's answer certifies nothing.
+            map[id] = { destId: id, status: 'starting', attempt: intent.attempt };
+        } else {
+            delete map[id];
+        }
     }
+    return map;
 }
 
 /** The attempt floors belong to one server process: a newer one numbers attempts from 1 again. */
@@ -4568,6 +4616,9 @@ async function pollRestreamStatus() {
         // earlier attempt back on screen: it is dropped.
         if (!_restreamAnswerIsCurrent(data, sent)) return;
         _restreamShown = { boot: Number(data.boot) || 0, sample: Number(data.sample) || 0, sent };
+        // This read was taken after every Start and Stop answered so far (older reads are dropped above): it shows
+        // their outcome, and the rows follow it again.
+        _restreamIntents = {};
         _lastRestreamStatuses = data.statuses || {};
         _lastRestreamSlots = data.slots && typeof data.slots === 'object' ? data.slots : null;
         _restreamClockSkewMs = Number.isFinite(data.serverTime) ? data.serverTime - Date.now() : 0;
@@ -4593,9 +4644,11 @@ function rsServerPassthrough() {
  * on go-live, and OBS/WHIP sources never assign a browser-side slot). Never a sibling slot's stream: its Live and
  * Stop belong to that slot.
  */
-function rsServerStreamIdFor(streamId) {
+function rsServerStreamIdFor(streamId, { panel = false } = {}) {
     const id = streamId || getRsRestreamSlotStreamId();
-    if (id) return _lastRsServerStatuses[id] ? id : null;
+    // The Go Live panel shows its own slot only: an RS slot on another stream slot lends it nothing, and the panel
+    // looks for its own slot's relay instead.
+    if (id && (!panel || _restreamOnPanelSlot(id))) return _lastRsServerStatuses[id] ? id : null;
     if (!_lastRestreamSlots) return null;
     const slot = Number(_restreamPanelSlotId()) || null;
     for (const [sid, v] of Object.entries(_lastRsServerStatuses)) {
@@ -4605,9 +4658,59 @@ function rsServerStreamIdFor(streamId) {
 }
 
 /** Server passthrough status for the RS slot's stream (or the panel slot's live stream). */
-function rsServerStatusFor(streamId) {
-    const id = rsServerStreamIdFor(streamId);
+function rsServerStatusFor(streamId, opts) {
+    const id = rsServerStreamIdFor(streamId, opts);
     return id ? _lastRsServerStatuses[id] : null;
+}
+
+/** The stream slot a live stream is on (the status answer's, else this page's own stream); undefined when unknown. */
+function _restreamStreamSlot(streamId) {
+    if (_lastRestreamSlots && Object.prototype.hasOwnProperty.call(_lastRestreamSlots, streamId)) return Number(_lastRestreamSlots[streamId]) || null;
+    const ss = getStreamState(Number(streamId));
+    return ss?.streamData ? (Number(ss.streamData.managed_stream_id) || null) : undefined;
+}
+
+/** Whether a stream is on the slot the Go Live panel shows. */
+function _restreamOnPanelSlot(streamId) {
+    const slot = _restreamStreamSlot(streamId);
+    return slot !== undefined && slot === (Number(_restreamPanelSlotId()) || null);
+}
+
+/**
+ * The RobotStreamer row of the Go Live panel, for the slot the panel shows. RobotStreamer takes one stream at a time:
+ * when the RS slot is another stream slot's, this row shows no Live, Stop or Start of that slot's (the RobotStreamer
+ * panel's stream picker moves it); it still shows, and can stop, a server relay of this slot's own stream.
+ */
+function restreamRsRowHtml() {
+    const rsSlotId = getRsRestreamSlotStreamId();
+    const slotId = rsSlotId && _restreamOnPanelSlot(rsSlotId) ? rsSlotId : null;
+    const elsewhere = !!rsSlotId && !slotId;
+    const slotSs = slotId ? getStreamState(slotId) : null;
+    const srvId = rsServerPassthrough() ? rsServerStreamIdFor(slotId, { panel: true }) : null;
+    const rsSrv = srvId ? _lastRsServerStatuses[srvId] : null;
+    const isRsLive = !!(slotSs?.robotStreamer?.active);
+    const isRsStarting = !!(slotSs?._rsRestreamStarting);
+
+    let fallback = { cls: 'bc-restream-status-idle', icon: 'fa-solid fa-circle', text: elsewhere ? 'Other slot' : 'Idle', active: false };
+    if (isRsLive) fallback = { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
+    else if (isRsStarting || slotSs?._rsReconnectTimer) fallback = { cls: 'bc-restream-status-starting', icon: 'busy', text: isRsStarting ? 'Starting…' : 'Reconnecting…', active: true };
+    const b = rsBadgeFor(rsSrv, fallback);
+    const robot = broadcastState.robotStreamer?.robotId || rsSrv?.robot_id;
+    // Stop names the stream this row showed; Start and Retry act on the RS slot, so not while it is another slot's.
+    const target = srvId || slotId;
+    let actions = '';
+    if (b.active) actions = `<button class="bc-ctrl-btn-sm" onclick="stopRsRestream(${target ? Number(target) : ''})" title="Take the robot offline"><i class="fa-solid fa-stop"></i> Stop</button>`;
+    else if (!elsewhere) actions = `<button class="bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()" title="${rsSrv?.state === 'failed' ? 'Try again' : 'Send this stream to the robot'}"><i class="fa-solid ${rsSrv?.state === 'failed' ? 'fa-rotate-right' : 'fa-play'}"></i> ${rsSrv?.state === 'failed' ? 'Retry' : 'Start'}</button>`;
+
+    return `<div class="bc-restream-row" data-dest="rs"${elsewhere && !rsSrv ? ' title="RobotStreamer is sending another stream slot"' : ''}>
+            <span class="bc-restream-platform-icon" style="color:#4a9eff"><i class="fa-solid fa-robot"></i></span>
+            <span class="bc-restream-name">RobotStreamer${robot ? ` <span class="bc-restream-transport" title="Robot id">#${esc(String(robot))}</span>` : ''}</span>
+            <span class="bc-restream-status-badge ${b.cls}">${statusIcon(b.icon)} ${b.text}</span>
+            <div class="bc-restream-actions">
+                ${actions}
+            </div>
+            ${rsDetailLine(rsSrv)}
+        </div>`;
 }
 
 function fmtUptime(ms) {
@@ -4745,7 +4848,7 @@ function updateRestreamControlPanel() {
         return;
     }
 
-    const statusMap = restreamStatusMap(enabledDests, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor);
+    const statusMap = _restreamRowStatuses(enabledDests);
 
     let html = '';
 
@@ -4806,32 +4909,7 @@ function updateRestreamControlPanel() {
 
     // RS status row (if configured). With the server passthrough the truth lives on the server
     // (polled every 5s); the browser publisher's own state is the fallback.
-    if (hasRs) {
-        const slotId = getRsRestreamSlotStreamId();
-        const slotSs = slotId ? getStreamState(slotId) : null;
-        const isRsLive = !!(slotSs?.robotStreamer?.active);
-        const isRsStarting = !!(slotSs?._rsRestreamStarting);
-        const rsSrv = rsServerPassthrough() ? rsServerStatusFor(slotId) : null;
-
-        let fallback = { cls: 'bc-restream-status-idle', icon: 'fa-solid fa-circle', text: 'Idle', active: false };
-        if (isRsLive) fallback = { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
-        else if (isRsStarting || slotSs?._rsReconnectTimer) fallback = { cls: 'bc-restream-status-starting', icon: 'busy', text: isRsStarting ? 'Starting…' : 'Reconnecting…', active: true };
-        const b = rsBadgeFor(rsSrv, fallback);
-        const robot = broadcastState.robotStreamer?.robotId || rsSrv?.robot_id;
-
-        html += `<div class="bc-restream-row" data-dest="rs">
-            <span class="bc-restream-platform-icon" style="color:#4a9eff"><i class="fa-solid fa-robot"></i></span>
-            <span class="bc-restream-name">RobotStreamer${robot ? ` <span class="bc-restream-transport" title="Robot id">#${esc(String(robot))}</span>` : ''}</span>
-            <span class="bc-restream-status-badge ${b.cls}">${statusIcon(b.icon)} ${b.text}</span>
-            <div class="bc-restream-actions">
-                ${b.active
-                    ? `<button class="bc-ctrl-btn-sm" onclick="stopRsRestream()" title="Take the robot offline"><i class="fa-solid fa-stop"></i> Stop</button>`
-                    : `<button class="bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()" title="${rsSrv?.state === 'failed' ? 'Try again' : 'Send this stream to the robot'}"><i class="fa-solid ${rsSrv?.state === 'failed' ? 'fa-rotate-right' : 'fa-play'}"></i> ${rsSrv?.state === 'failed' ? 'Retry' : 'Start'}</button>`
-                }
-            </div>
-            ${rsDetailLine(rsSrv)}
-        </div>`;
-    }
+    if (hasRs) html += restreamRsRowHtml();
 
     // A poll can change a countdown while the streamer is poised on an action.
     if (panel._restreamPanelHtml !== html) {

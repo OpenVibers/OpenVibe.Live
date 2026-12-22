@@ -417,6 +417,9 @@ router.delete('/destinations/:id', requireAuth, async (req, res) => {
 
 // ── POST /destinations/:id/start — start restream ────────────
 router.post('/destinations/:id/start', requireAuth, async (req, res) => {
+    // Taken as the request arrives: a Stop of this destination or the End of its stream while the lines below are
+    // still reading the database cancels this start (startRestream refuses a stale ticket).
+    const ticket = restreamManager.startTicket();
     try {
         const dest = await db.getRestreamDestinationById(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
@@ -463,7 +466,7 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
             protocol: stream.protocol,
             streamKey,
             forceIgnoreCooldown: true,
-        });
+        }, { ticket });
 
         // The attempt this Start made (or joined) and the point at which it took effect: the page shows no status
         // read before it and no older attempt of this destination.
@@ -471,6 +474,8 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('[Restream] Start restream error:', err.message);
         res.status(500).json({ error: 'Could not start the restream. Try again or check the destination settings.' });
+    } finally {
+        restreamManager.releaseTicket(ticket);
     }
 });
 
