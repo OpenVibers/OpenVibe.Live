@@ -44,6 +44,7 @@ router.get('/vibes-scale', async (_req, res) => {
 async function refusedWhileClosed(res) {
     const words = await pay.closed();
     if (!words) return false;
+    if (words.unknown) { res.status(503).json({ error: `${words.title}. ${words.message}`, code: 'billing_unavailable', unavailable: true }); return true; }
     res.status(409).json({ error: words.message, code: 'payments_closed', payments: { open: false, ...words } });
     return true;
 }
@@ -73,12 +74,15 @@ router.post('/bucks/checkout', requireAuth, money.guardWrite, async (req, res) =
 });
 
 // PayPal buyer returns here after approving: Billing's PayPal intents come back with ?token=<PayPal order id>,
-// and Billing captures and settles.
+// and Billing captures and settles. Three answers, never mixed up: settled, closed, and not confirmed (Billing did not
+// answer, or PayPal has not finished); `error` only when there is no such order or Billing refused it.
 router.get('/paypal/return', async (req, res) => {
-    try { return res.redirect(await billingActions.paypalReturn(req.query.token) ? '/?purchase=success' : '/?purchase=error'); }
-    catch (err) {
+    try {
+        const settled = await billingActions.paypalReturn(req.query.token);
+        return res.redirect(settled ? '/?purchase=success' : settled === null ? '/?purchase=error' : '/?purchase=unconfirmed');
+    } catch (err) {
         console.error('[Payments] billing paypal return:', err.detail || err.message);
-        return res.redirect(err.code === 'billing.payments_closed' ? '/?purchase=closed' : '/?purchase=error');
+        return res.redirect(err.code === 'billing.payments_closed' ? '/?purchase=closed' : err.kind === 'refused' ? '/?purchase=error' : '/?purchase=unconfirmed');
     }
 });
 
@@ -132,7 +136,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
     let subscribed = false, subscriberCount = null, billingUnavailable = false, billingPriceCents = null;
     try { ({ subscribed, subscriberCount, priceCents: billingPriceCents } = await billingActions.channelState(streamer, req.user || null, req.headers)); }
     catch { billingUnavailable = true; }
-    const priceUsd = billingPriceCents ? billingPriceCents / 100 : await pay._num('sub_price_usd', 4.99);
+    const priceUsd = billingPriceCents ? billingPriceCents / 100 : await pay._num('sub_price_usd', 5);
     let powerchat = { direct: false, site: false };
     try { if (!await pay.closed()) powerchat = await require('../integrations/powerchat-checkout').subscribeRoutes(streamer.id); } catch { /* */ }
     const feePct = await pay._num('sub_site_route_fee_pct', 10);

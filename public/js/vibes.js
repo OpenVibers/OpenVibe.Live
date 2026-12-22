@@ -13,15 +13,21 @@ function openvibeSubscribeModal(username) {
         </div>`;
 }
 
+const PAYMENTS_UNKNOWN = { unknown: true, title: 'We can’t check payments right now', message: 'Nothing is for sale until we can. Try again in a few minutes.' };
+/** The words in place of what sells, or null while Billing says payments are open. No answer is not a yes. */
+const _paymentsClosed = (cfg) => { const p = cfg && cfg.payments; return p && p.open === true ? null : p && p.title ? p : PAYMENTS_UNKNOWN; };
+
 /**
  * Billing takes no payments for now (/payments/config `payments`): its own words, in place of what sells, with the
- * ways to pay struck out and the two things a person can do meanwhile. Styles: css/features/money.css.
+ * ways to pay struck out and the two things a person can do meanwhile; only the words when nobody can say (`unknown`).
+ * Styles: css/features/money.css.
  */
 function _paymentsClosedNote(p) {
     const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
     const icon = (name) => { const i = el('i'); i.dataset.ovIcon = name; i.setAttribute('aria-hidden', 'true'); return i; };
     const box = el('section', 'payments-closed');
-    const badge = el('span', 'payments-closed-badge'); badge.append(icon('hammer'));
+    const badge = el('span', 'payments-closed-badge'); badge.append(icon(p.unknown ? 'clock' : 'hammer'));
+    if (p.unknown) { box.append(badge, el('h4', '', p.title), el('p', '', p.message)); return box; }
     const off = el('ul', 'payments-closed-off'); off.setAttribute('aria-label', 'Switched off');
     for (const [name, label] of [['card', 'Cards'], ['wallet', 'PayPal'], ['coin', 'Crypto']]) {
         const li = el('li'); li.append(icon(name), el('span', '', label)); off.append(li);
@@ -44,33 +50,33 @@ async function _initSubscribe() {
     catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
     box.dataset.subject = info.subject_id || '';
     const priceLine = document.getElementById('sub-price-line');
-    const closed = cfg.payments && cfg.payments.open === false ? cfg.payments : null;
+    const closed = _paymentsClosed(cfg);
     if (priceLine) priceLine.hidden = !!closed && !info.subscribed;   // no price beside "not taking your money"
-    if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 4.99).toFixed(2)}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
+    if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2).replace(/\.00$/, '')}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
-    const price = Number(info.priceUsd || cfg.subPriceUsd || 4.99);
+    const price = Number(info.priceUsd || cfg.subPriceUsd || 5);
     const anyPowerchat = !!(pc.direct || pc.site);
     if (!cfg.enabled && !anyPowerchat && !closed) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
     let html = '';
     const name = (typeof esc === 'function' ? esc(username) : String(username || ''));
-    if (cfg.paymentsMaster && cfg.providers && cfg.providers.stripe) {
-        html += `<button class="btn btn-lg btn-primary" style="width:100%;margin-top:8px;justify-content:center" onclick="doSubscribe('${username}','stripe')"><i class="fa-solid fa-credit-card"></i> Subscribe with Card — $${price.toFixed(2)}/mo (auto-renews)</button>`;
+    if (!closed && cfg.paymentsMaster && cfg.providers && cfg.providers.stripe) {
+        html += `<button class="btn btn-lg btn-primary" style="width:100%;margin-top:8px;justify-content:center" onclick="doSubscribe('${username}','stripe')"><i class="fa-solid fa-credit-card"></i> Subscribe with Card — $${price.toFixed(2).replace(/\.00$/, '')}/mo (auto-renews)</button>`;
     }
     // PowerChat — the streamer's own page first (100% to them, no fee); OpenVibe's
     // account as the fallback/alternative with a small platform fee on top.
-    if (pc.direct) {
+    if (!closed && pc.direct) {
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:#8b5cf6;color:#fff;border:none" onclick="doSubscribe('${username}','powerchat')"><i class="fa-solid fa-bolt"></i> Subscribe via ${name}’s PowerChat — $${price.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px"><i class="fa-solid fa-star" style="color:#f59e0b"></i> Recommended — no fee, the money goes straight to ${name}.</div>`;
     }
-    if (pc.site) {
+    if (!closed && pc.site) {
         const total = Number(pc.siteTotalUsd || price);
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:${pc.direct ? 'var(--bg-tertiary)' : '#8b5cf6'};color:${pc.direct ? 'var(--text-primary)' : '#fff'};border:1px solid var(--border)" onclick="doSubscribe('${username}','powerchat_site')"><i class="fa-solid fa-bolt"></i> Subscribe via OpenVibe’s PowerChat — $${total.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px">Includes a ${Number(pc.feePct || 0)}% platform fee${pc.direct ? ` — subscribe through ${name}’s own PowerChat above to avoid it` : ''}.</div>`;
     }
-    // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them (100 Vibes = $1).
+    // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them, at Billing's rate.
     const bal = closed && currentUser ? await api('/funds/balance').catch(() => null) : null;
-    if (closed && !(bal && Number(bal.balance) >= Math.round(price * 100))) {
+    if (closed && !(bal && Number(bal.balance) >= Math.round(Math.round(price * 100) * (Number(cfg.vibesPerUsd) || 100) / 100))) {
         box.replaceChildren(_paymentsClosedNote(closed));
         if (typeof _appendTiers === 'function') _appendTiers(box, username);
         return;
@@ -181,7 +187,7 @@ async function _initDonateModal() {
         streamerId
             ? api(`/powerchat/donate-link?streamer_id=${streamerId}`).then(d => !!(d && d.mode === 'direct')).catch(() => false)
             : Promise.resolve(false),
-        api('/payments/config').then((c) => (c.payments && c.payments.open === false ? c.payments : null)).catch(() => null),
+        api('/payments/config').catch(() => null).then(_paymentsClosed),
     ]);
     const box = document.getElementById('donate-powerchat-direct');
     const buy = document.getElementById('modal-donate-buy');
@@ -369,8 +375,8 @@ document.addEventListener('input', (e) => {
     }
 });
 
-// Show a toast when returning from a hosted checkout, then clean the URL.
-document.addEventListener('DOMContentLoaded', () => {
+// Back from a hosted checkout: say what came of it, then clean the URL. This file loads after the page, so app.js calls it.
+function showCheckoutOutcome() {
     const q = new URLSearchParams(location.search);
     const purchase = q.get('purchase'), sub = q.get('sub');
     if (!purchase && !sub) return;
@@ -381,12 +387,14 @@ document.addEventListener('DOMContentLoaded', () => {
         toast('Checkout canceled.', 'info');
     } else if (purchase === 'closed') {
         toast('We’re not taking payments right now, on purpose. If your payment did go through, it is credited once the provider confirms it.', 'info');
+    } else if (purchase === 'unconfirmed') {
+        toast('PayPal hasn’t confirmed that payment yet. If it went through, your Vibes show up on their own; don’t pay again.', 'warning');
     } else if (purchase === 'error') {
-        toast('Payment could not be completed.', 'error');
+        toast('That payment didn’t go through.', 'error');
     }
     q.delete('purchase'); q.delete('sub');
     history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q.toString() : ''));
-});
+}
 
 async function doCashout() {
     if (!currentUser) return showModal('login');

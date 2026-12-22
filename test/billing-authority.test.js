@@ -229,14 +229,14 @@ async function check(name, fn) {
         const again = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks' });
         assert.strictEqual(again.status, 409); assert.strictEqual(again.json.error, 'Already subscribed');
         const poor = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks' });
-        assert.strictEqual(poor.status, 402); assert.match(poor.json.error, /Not enough Vibes \(need 499\)/);
+        assert.strictEqual(poor.status, 402); assert.match(poor.json.error, /Not enough Vibes \(need 500\)/);
     });
 
     await check('channel state, my subscriptions and cancel go through Billing', async () => {
         const ch = await call('GET', '/api/payments/channel/bob', 2);
         assert.strictEqual(ch.status, 200, ch.text);
         assert.strictEqual(ch.json.subscribed, true); assert.strictEqual(ch.json.subscriberCount, 1);
-        assert.strictEqual(ch.json.priceUsd, 4.99, 'Billing\'s default tier-1 price');
+        assert.strictEqual(ch.json.priceUsd, 5, 'Billing\'s default tier-1 price');
         billing.state.tierOne = 300;
         const priced = await call('GET', '/api/payments/channel/bob', 2);
         assert.strictEqual(priced.json.priceUsd, 3, 'the creator\'s own tier-1 price (set on VIP), which Billing charges');
@@ -400,6 +400,34 @@ async function check(name, fn) {
         const away = await send(0, 'before');
         assert.strictEqual(away.status, 503, away.text); assert.ok(!('url' in away.json));
         billing.state.fail500 = false;
+        // A Billing that answers without saying so is not a yes: no link, nothing sold, and the screens say they do not know.
+        billing.state.payments = null;
+        assert.strictEqual((await send(0, 'before')).status, 503);
+        pay._resetProviders();
+        cfg = (await call('GET', '/api/payments/config')).json;
+        assert.deepStrictEqual([cfg.enabled, cfg.payments.open, cfg.payments.unknown, cfg.providers.powerchat], [false, false, true, false]);
+        const unsaid = await send(1, 'unsaid');
+        assert.deepStrictEqual([unsaid.status, unsaid.json.code, 'url' in unsaid.json], [503, 'billing_unavailable', false]);
+        delete billing.state.payments;
+        // The rate a balance pays at is Billing's.
+        billing.state.bitsPerUsd = 137; pay._resetProviders();
+        assert.strictEqual((await call('GET', '/api/payments/config')).json.vibesPerUsd, 137);
+        delete billing.state.bitsPerUsd;
+        // Back from PayPal: settled, closed, not confirmed and refused are four different answers.
+        const actions = require('../server/monetization/billing-actions');
+        const { BillingCallError } = require('../server/monetization/billing-client');
+        const real = actions.paypalReturn;
+        const fails = (kind, extra = {}) => async () => { throw new BillingCallError(kind, { detail: 'x', ...extra }); };
+        const outcomes = [[async () => true, 'success'], [async () => false, 'unconfirmed'], [async () => null, 'error'],
+            [fails('refused', { status: 409, code: 'billing.payments_closed' }), 'closed'], [fails('refused', { status: 422, code: 'billing.other' }), 'error'],
+            [fails('unknown'), 'unconfirmed'], [fails('unavailable'), 'unconfirmed']];
+        try {
+            for (const [answer, word] of outcomes) {
+                actions.paypalReturn = answer;
+                const r = await call('GET', '/api/payments/paypal/return?token=T1');
+                assert.strictEqual(r.headers.get('location'), `/?purchase=${word}`);
+            }
+        } finally { actions.paypalReturn = real; }
         pay._resetProviders();
         await db.setSetting('payments_enabled', 'false');
     });

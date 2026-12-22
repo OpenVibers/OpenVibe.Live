@@ -13,6 +13,6 @@
 .payments-closed-go { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; margin-top: 8px; }
 .payments-closed-go a { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 46px; padding: 0 8px; border-radius: 12px; white-space: nowrap;
     font-size: 0.9rem; font-weight: 600; text-decoration: none; color: var(--text-primary); background: var(--bg-tertiary); border: 1px solid var(--border); }
-.payments-closed-go a:first-child { color: #06231f; background: var(--accent); border-color: transparent; }
+.payments-closed-go a:first-child { color: var(--on-accent-strong, var(--on-accent, #fff)); background: var(--accent-strong, var(--accent)); border-color: transparent; }
 .payments-closed-go a:hover { border-color: var(--accent); }
 .payments-closed-go [data-ov-icon] { font-size: 18px; }
