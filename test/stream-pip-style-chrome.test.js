@@ -160,7 +160,7 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
         // Size/state matrix (review round on #1629): every visible control inside the box at
         // every size, portrait included; the title link never collapses to zero while shown;
         // the dot pulses only for live frames.
-        const sizes = [[110, 196], [150, 86], [150, 267], [234, 132], [240, 135], [260, 146], [300, 169], [480, 270]];
+        const sizes = [[84, 150], [110, 196], [150, 86], [150, 267], [234, 132], [240, 135], [260, 146], [300, 169], [480, 270]];
         for (const width of [390, 1280]) for (const popout of [false, true]) for (const [w, hgt] of sizes) {
             const query = `?w=${w}&h=${hgt}${popout ? '&popout=1' : ''}`;
             const { m } = await measure(browser, { width, theme: 'dark', touch: width === 390, query });
@@ -172,6 +172,13 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
             if (m.titleLinkW != null) assert.ok(m.titleLinkW >= 10, `${label}: title link not collapsed (w=${m.titleLinkW})`);
             assert.deepStrictEqual(m.errors, [], `${label}: no page errors`);
         }
+        // A portrait camera PiP at a phone's minimum default area (9:16 of the 150px 16:9 area):
+        // Mute must be inside the box and tappable, not clipped past the overflow-hidden edge.
+        const portraitMinimum = await measure(browser, { width: 390, theme: 'dark', touch: true, query: '?w=84&h=150' });
+        const mute = portraitMinimum.m.buttons.find((b) => b.act === 'mute');
+        assert.ok(mute, '84x150 portrait: Mute control is rendered');
+        assert.ok(mute.inside, `84x150 portrait: Mute is inside the PiP (x=${mute.x} w=${mute.w}, pip=${portraitMinimum.m.pip})`);
+        assert.ok(mute.w >= 30, `84x150 portrait: Mute target is tappable (${mute.w}px)`);
         // A long channel/cam name ellipsizes in the pill; it never collapses the link to zero.
         for (const [w, hgt] of [[320, 180], [480, 270], [900, 506]]) {
             const { m } = await measure(browser, { width: 1280, theme: 'dark', touch: false, query: `?w=${w}&h=${hgt}&title=${encodeURIComponent('A very long camera name that keeps going')}` });

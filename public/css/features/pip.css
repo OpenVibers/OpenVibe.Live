@@ -195,6 +195,11 @@ html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
    Mute clipped out entirely. Under 140px targets step down to 32px — still finger-usable. */
 @container ovpip (max-width: 140px) {
     .ov-pip .ov-pip-actions button { width: 32px; height: 32px; }
+    /* A portrait camera PiP on a phone is ~84 px wide at its default area: three buttons
+       side by side are 108+ px and Mute fell outside the overflow-hidden box. Stack the
+       action pill vertically so Mute, Reset and Tuck all stay inside the box. */
+    .ov-pip .ov-pip-actions { flex-direction: column; gap: 2px; }
+    .ov-pip .ov-pip-bar { padding: 4px 4px 6px; }
 }
 @media (max-width: 640px) {
     .ov-pip { border-radius: 12px; }
