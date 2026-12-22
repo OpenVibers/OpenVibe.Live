@@ -97,6 +97,16 @@ async function relayStorageEvent(event, data = {}) {
 }
 
 /**
+ * The audience an old-style `is_public` flag states: false/0/'0' is 'private', true/1/'1' is 'public'. Anything else
+ * (null, '', a missing flag) states nothing: Number(null) is 0, and a null flag must not be read as private.
+ */
+function readyFlagAudience(flag) {
+    if (flag === false || flag === 0 || flag === '0') return 'private';
+    if (flag === true || flag === 1 || flag === '1') return 'public';
+    return null;
+}
+
+/**
  * Live's database writes for one outcome (synchronous: runs inside the inbox transaction) and the
  * side effects to run after the commit. Returns { outcome, after? }.
  */
@@ -114,6 +124,17 @@ async function apply(event, data) {
                 const sid = data.stream_id || data.streamId;
                 if (sid) {
                     await db.linkTimelineToVod(sid, vodId);
+                    // The ready event carries the recording's canonical audience: seed the Rundown mirror so a
+                    // recording created private (channel/slot default) is never mistaken for a public one. Seed only
+                    // (a later part's ready event does not overwrite the stream's audience; visibility changes arrive
+                    // as object.visibility_changed), and only from a value that says something.
+                    const audience = data.audience || data.visibility || readyFlagAudience(data.is_public);
+                    if (audience) {
+                        try {
+                            await require('../rundown/visibility').seedVodVisibility(sid, audience,
+                                data.members || data.share_members || null);
+                        } catch { /* best effort */ }
+                    }
                     // An agent stream's card names its VOD once Media has it (the design's vod_id).
                     const slot = await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [sid]);
                     if (slot && slot.managed_stream_id) {
