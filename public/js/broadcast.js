@@ -1666,6 +1666,7 @@ async function createNewStream(accept = null) {
     // is made on the server, so nobody is told a stream is live, and no viewer waits for a broadcaster, until there is
     // something to send. A camera that gives nothing says so here, with what can be pressed.
     let pending = null;
+    let carried = false;   // the private test's Mic and Camera choices were taken by this stream (bcStudio.keep)
     if (isBrowserStream) {
         const soundOnly = accept === 'sound-only';
         broadcastState.settings.screenShare = isScreenMode;
@@ -1696,9 +1697,10 @@ async function createNewStream(accept = null) {
         // Camera and microphone were both asked for and the microphone is not there: the picture goes out, and says so.
         const mic = pending.localStream && pending.localStream.getAudioTracks()[0];
         if (mode === 'camera' && !(mic && mic.readyState === 'live')) toast('Your microphone did not start, so the stream goes out without sound', 'warning');
-        // The studio's Mic and Camera switches hold from the first frame sent, before the stream exists (plan 71: a mic
-        // turned off in the private test stays off when it goes live; the studio's next second used to turn it back on).
-        if (window.bcStudio && typeof bcStudio.keep === 'function') bcStudio.keep(pending.localStream);
+        // The private test's Mic and Camera choices hold from the first frame sent, before the stream exists (plan 71: a
+        // mic turned off in the test stays off when it goes live). Only in the slot the test was made in, and only on
+        // this stream: they become its own switches (pending._micOff/_camOff), not those of another live stream.
+        if (window.bcStudio && typeof bcStudio.keep === 'function') carried = !!bcStudio.keep(pending, document.getElementById('bc-managed-stream')?.value || null);
         if (typeof _glShowFix === 'function') _glShowFix(null, { box: 'gl-golive-fix' });   // the picture is there: an old warning goes
     }
 
@@ -1735,6 +1737,8 @@ async function createNewStream(accept = null) {
         ss.startedAt = new Date().toISOString();
         broadcastState.streams.set(streamData.id, ss);
         broadcastState.activeStreamId = streamData.id;
+        // The test's choices are this stream's now; until here a refusal or a failed start keeps them for Try again.
+        if (carried) bcStudio.carry(null);
         // Remember that THIS device started this session, so after a refresh/reboot
         // the broadcast page can open the Active Streams tab to resume it.
         try {
@@ -4398,7 +4402,12 @@ function applyManualGain(streamId) {
         const ctx = new AudioContext(); const source = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
         const gain = ctx.createGain(); gain.gain.value = broadcastState.settings.manualGain / 100;
         source.connect(gain); const dest = ctx.createMediaStreamDestination(); gain.connect(dest);
-        ss.localStream.removeTrack(audioTrack); ss.localStream.addTrack(dest.stream.getAudioTracks()[0]);
+        // Mic off moves to the track that goes out (plan 71): the studio's Mute and Unmute work on that one, and a
+        // source left off (a mic turned off in the private test) would keep Unmute silent for the whole stream.
+        const out = dest.stream.getAudioTracks()[0];
+        out.enabled = audioTrack.enabled && !ss._micOff;
+        audioTrack.enabled = true;
+        ss.localStream.removeTrack(audioTrack); ss.localStream.addTrack(out);
         ss.audioContext = ctx; ss.gainNode = gain;
     } catch (err) { console.warn('[Broadcast] Manual gain failed:', err); }
 }
@@ -5156,6 +5165,7 @@ async function syncRobotStreamerTracks(streamId) {
     const ss = getStreamState(streamId);
     const session = ss?.robotStreamer;
     if (!session?.active || !ss?.localStream) return;
+    _bcHoldSwitches(ss);
     const videoTrack = ss.localStream.getVideoTracks()[0] || null;
     const audioTrack = ss.localStream.getAudioTracks()[0] || null;
 
@@ -5783,6 +5793,7 @@ async function _sfuProduceVideoNow(state, videoTrack) {
 async function _syncSfuProducerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss?.localStream) return;
+    _bcHoldSwitches(ss);
     const state = _sfuProduceStates.get(streamId);
     if (!state?.active) return;
     const videoTrack = ss.localStream.getVideoTracks()[0] || null;
@@ -5821,7 +5832,7 @@ async function _syncSfuProducerTracks(streamId) {
                 ss._bcSwitchKeyframeBlip = false;
                 try {
                     videoTrack.enabled = false;
-                    setTimeout(() => { if (videoTrack.readyState === 'live') videoTrack.enabled = true; }, 60);
+                    setTimeout(() => { if (videoTrack.readyState === 'live' && !ss._camOff) videoTrack.enabled = true; }, 60);
                 } catch { /* the server's keyframe ask still went out */ }
             }
         } catch (e) {
@@ -6470,11 +6481,12 @@ async function _switchActiveAudio(audioId) {
     if (oldTrack) { oldTrack.stop(); ss.localStream.removeTrack(oldTrack); }
     ss.localStream.addTrack(newTrack);
 
+    // Apply manual gain if enabled, before the track is handed on: what goes out is the gain's output, so Mute (which
+    // turns that one off) is what viewers hear, never the raw microphone behind it (plan 71).
+    applyManualGain(streamId);
+
     // Replace on all viewer connections, RobotStreamer, and SFU producers
     _replaceAllViewerTracks(streamId);
-
-    // Apply manual gain if enabled
-    applyManualGain(streamId);
 
     toast('Microphone switched', 'success');
 }
@@ -7032,6 +7044,18 @@ async function toggleCameraOverlay() {
         if (btn) btn.removeAttribute('aria-busy');
         if (getActiveStreamState() === ss) _syncScreenShareLiveControls(ss);
     }
+}
+
+/**
+ * The stream's own Mic and Camera off (broadcast-studio.js keeps them on its state, plan 71) on the tracks it holds
+ * now: a replaced camera or microphone (a switch, a recovery) is handed on as off, never on until the studio's next
+ * second. It only turns tracks off; turning them on is the studio's switch.
+ */
+function _bcHoldSwitches(ss) {
+    const s = ss && ss.localStream;
+    if (!s) return;
+    if (ss._micOff) for (const t of s.getAudioTracks()) t.enabled = false;
+    if (ss._camOff) for (const t of s.getVideoTracks()) t.enabled = false;
 }
 
 /** Replace live tracks across all active outputs (RobotStreamer and SFU producers). */

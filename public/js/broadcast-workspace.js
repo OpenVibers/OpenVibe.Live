@@ -2096,6 +2096,8 @@ async function _glPreviewStart(key) {
         _glPv.stream = stream;
         _glPv.key = key;
         _glPv.failed = '';
+        // A private test is open (Flip or Settings reopened the camera): its Mic and Camera choices hold on the new one.
+        _glTestHold(stream);
         // Test privately was pressed before the camera was on: it records now that the preview has it.
         if (_glT.pending) { const what = _glT.pending; _glT.pending = false; setTimeout(what === 'preview' ? _glPreviewOpen : _glTestPrivately, 400); }
         const box = document.getElementById('gl-preview');
@@ -2462,9 +2464,19 @@ const _GL_TEST_SECONDS = 30;
 let _glTS = null;   // { root, video, timer, left, meter, poll }
 const _glTestOnPhone = () => !!(window.matchMedia && window.matchMedia('(max-width: 760px), (pointer: coarse) and (max-height: 520px)').matches);
 
+/** The open private test's Mic and Camera choices on `stream`'s tracks (plan 71): they belong to the test, not to one
+ *  camera, so a camera opened again (Flip, Settings, a new lens) keeps them. */
+function _glTestHold(stream) {
+    if (!_glTS || !stream) return;
+    for (const t of stream.getAudioTracks()) t.enabled = !_glTS.micOff;
+    for (const t of stream.getVideoTracks()) t.enabled = !_glTS.camOff;
+}
+
 function _glTestStudio() {
     if (_glTS) { _glTestStudioEnd(); return; }
     const stream = _glPv.stream;
+    // A new test starts with both on: choices kept from an earlier test's refused Go live now are forgotten.
+    if (window.bcStudio && typeof window.bcStudio.carry === 'function') window.bcStudio.carry(null);
     const e = (tag, attrs = {}, ...kids) => {
         const n = document.createElement(tag);
         Object.entries(attrs).forEach(([k, v]) => { if (k === 'text') n.textContent = v; else if (k.startsWith('on')) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v); });
@@ -2484,8 +2496,14 @@ function _glTestStudio() {
         e('div', { class: 'bcs-top-r' },
             e('span', { class: 'bcs-pill bcs-test-lvl', title: 'Your microphone', 'aria-label': 'Microphone level' }, ic('fa-microphone'), e('span', { class: 'bcs-test-lvl-bar' }, level)),
             e('button', { type: 'button', class: 'bcs-end', onclick: () => _glTestStudioEnd() }, 'End test')));
-    const track = (kind) => (_glPv.stream ? (kind === 'audio' ? _glPv.stream.getAudioTracks() : _glPv.stream.getVideoTracks())[0] : null);
-    const toggle = (kind, b) => { const t = track(kind); if (!t) return; t.enabled = !t.enabled; b.classList.toggle('is-off', !t.enabled); };
+    // The choice is the test's own (_glTS.micOff/camOff), held on whichever camera is open (_glTestHold).
+    const toggle = (kind, b) => {
+        if (!_glTS) return;
+        const k = kind === 'audio' ? 'micOff' : 'camOff';
+        _glTS[k] = !_glTS[k];
+        _glTestHold(_glPv.stream);
+        b.classList.toggle('is-off', _glTS[k]);
+    };
     const rail = e('div', { class: 'bcs-rail', role: 'toolbar', 'aria-label': 'Test controls', 'aria-orientation': 'vertical' },
         btn('flip', 'fa-camera-rotate', 'Flip', () => _glPreviewControl('flip')),
         btn('mic', 'fa-microphone', 'Mic', (ev) => toggle('audio', ev.currentTarget)),
@@ -2496,11 +2514,12 @@ function _glTestStudio() {
     const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Your studio, privately' }, top, rail, e('div', { class: 'bcs-test-foot' }, note, go));
     document.body.append(video, root);
     document.body.classList.add('bc-testing');
-    _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0 };
+    _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0, micOff: false, camOff: false };
     // The picture follows the card's camera (Flip and Settings reopen it); mirrored as the preview is.
     const follow = () => {
         if (!_glTS) return;
         if (video.srcObject !== _glPv.stream) {
+            _glTestHold(_glPv.stream);
             video.srcObject = _glPv.stream || null;
             video.play().catch(() => {});
             if (_glTS.meter) { try { _glTS.meter(); } catch { /* */ } _glTS.meter = null; }
@@ -2544,19 +2563,17 @@ async function _glTestGoLive() {
         if (c.width && c.height) { c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); v.poster = c.toDataURL('image/jpeg', 0.72); }
     } catch { /* the frame could not be kept: the screen goes dark for a moment */ }
     v.srcObject = null;
-    // The test's Mic and Camera choices go live with it (plan 71): one turned off here stays off in the studio from the
-    // first frame sent. Only when nothing from this browser is live yet (the studio's switches would be that stream's).
-    // The tracks come back on here, on this device only, so the readiness check sees the real camera (a disabled one
-    // reads as giving nothing); going live turns them off again before the stream exists (broadcast.js bcStudio.keep).
+    // The test's Mic and Camera choices go live with it (plan 71): one turned off here stays off from the first frame
+    // sent. They wait in the studio for the stream this slot starts (a refusal's Try again included) and become that
+    // stream's own switches, so another stream live from this browser keeps its own. The tracks come back on here, on
+    // this device only, so the readiness check sees the real camera (a disabled one reads as giving nothing); going
+    // live turns them off again before the stream exists (broadcast.js bcStudio.keep).
     const studio = window.bcStudio;
-    const carry = !!(studio && typeof studio.carry === 'function')
-        && !(typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0);
-    if (carry) {
-        const mic = _glPv.stream ? _glPv.stream.getAudioTracks()[0] : null;
-        const cam = _glPv.stream ? _glPv.stream.getVideoTracks()[0] : null;
-        studio.carry({ micOff: !!mic && mic.enabled === false, camOff: !!cam && cam.enabled === false });
-        [mic, cam].forEach((t) => { if (t) t.enabled = true; });
+    if (studio && typeof studio.carry === 'function') {
+        studio.carry({ micOff: !!ts.micOff, camOff: !!ts.camOff, slot: typeof _wsState !== 'undefined' ? _wsState.selectedId : null });
+        if (_glPv.stream) _glPv.stream.getTracks().forEach((t) => { t.enabled = true; });
     }
+    const before = new Set(typeof broadcastState !== 'undefined' && broadcastState.streams ? broadcastState.streams.keys() : []);
     const pill = ts.root.querySelector('.bcs-test-pill');
     if (pill) pill.replaceChildren(Object.assign(document.createElement('span'), { className: 'bcs-live-dot' }), document.createTextNode('Going live'));
     const button = ts.root.querySelector('.bcs-test-go');
@@ -2576,13 +2593,13 @@ async function _glTestGoLive() {
     try {
         await goLiveFromWorkspace();
     } catch (err) {
-        if (carry) studio.carry(null);
         done();
         throw err;
     }
-    const started = typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0;
-    // Nothing started (a refusal, no slot): back to the card as it was, and the next Go Live starts with both on.
-    if (!started && carry) studio.carry(null);
+    // A stream that was not live before this press (another one from this browser may have been).
+    const started = typeof broadcastState !== 'undefined' && !!broadcastState.streams && [...broadcastState.streams.keys()].some((id) => !before.has(id));
+    // Nothing started (a refusal, no slot): back to the card, and the choices stay for Try again (or the next Go Live
+    // in this slot); a new test forgets them.
     if (studioOn() || !started) done();
 }
 
