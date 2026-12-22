@@ -1721,7 +1721,21 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
+// The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
+async function _heroAppsRow() {
+    const place = document.getElementById('hero-apps');
+    if (!place || place.dataset.filled != null) return;
+    place.dataset.filled = '';
+    try {
+        const r = await fetch('/fragments/home-app-row.html');
+        if (!r.ok) throw new Error(String(r.status));
+        place.innerHTML = await r.text();   // our own server's markup, the same the page itself is sent with
+        window.OVAppRow?.mount(place.firstElementChild);
+    } catch { delete place.dataset.filled; }
+}
+
 async function loadHome() {
+    _heroAppsRow();
     initHomeNetwork();    // the OpenVibe network: every site, alive (no tabs: everything shows)
     demoteHomeIntroSections();
     void loadHomeChangelog();
