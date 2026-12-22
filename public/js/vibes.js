@@ -121,7 +121,7 @@ function openvibeBucksDonateModal() {
         <button class="btn btn-primary btn-lg" id="modal-donate-send" onclick="doDonate()" style="width:100%;margin-top:4px">
             <i class="fa-solid fa-coins"></i> Donate Vibes
         </button>
-        <button class="btn btn-outline" onclick="window.OpenVibeNavbar.openWallet()" style="width:100%;margin-top:8px">
+        <button class="btn btn-outline" onclick="_openWalletFromDonate(this)" style="width:100%;margin-top:8px">
             <i class="fa-solid fa-cart-plus"></i> Buy Vibes
         </button>
         <!-- Only shown when THIS streamer has their own PowerChat (money goes to them
@@ -156,11 +156,11 @@ async function _initDonateModal() {
     const line = document.getElementById('donate-balance-line');
     if (bal === null) return; // not logged in / balance unavailable — leave the form as-is
     _paintDonateScale();
-    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 ? ' — <a href="#" onclick="window.OpenVibeNavbar.openWallet();return false">buy some</a> to donate Vibes' : ''}`;
+    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 ? ' — <a href="#" onclick="_openWalletFromDonate(this);return false">buy some</a> to donate Vibes' : ''}`;
     if (bal < 1 && !directAvailable) {
         // 12-21 review of #1674: the reason goes into the Wallet itself (Shared #968's note: shown at its top and read with
-        // its name), not a toast or a line left behind the sheet
-        window.OpenVibeNavbar.openWallet({ note: `Donating needs Vibes. Your balance is ${vibesText(bal)}: add Vibes here, then donate.` });
+        // its name), not a toast or a line left behind the sheet; closed, the Wallet gives focus to "buy some" in the dialog
+        _openWalletFromDonate(line && line.querySelector('a'), { note: `Donating needs Vibes. Your balance is ${vibesText(bal)}: add Vibes here, then donate.` });
     } else if (bal < 1 && directAvailable) {
         toast('No Vibes yet — tip this channel directly via PowerChat below, or buy Vibes first. ⚡', 'info');
     }
@@ -195,6 +195,16 @@ try {
         setTimeout(() => { window.OpenVibeNavbar.refreshWallet(); }, 2500);
     };
 } catch { /* BroadcastChannel unsupported — balance updates on next reload */ }
+
+/**
+ * The Wallet from the Donate dialog: one of the dialog's own surfaces, so it opens above the dialog (app.js ovOverDialog;
+ * nothing else that appears while a dialog is up is lifted over it), and its Close and Escape give focus back to `from`
+ * in the dialog, never to the page behind it (12-21 review of #1674).
+ */
+function _openWalletFromDonate(from, opts) {
+    const open = () => window.OpenVibeNavbar.openWallet(opts);
+    return typeof window.ovOverDialog === 'function' ? window.ovOverDialog(open, from) : open();
+}
 
 // Resolve the streamer being viewed (live stream data, else the channel page owner).
 function _donateStreamerId() {

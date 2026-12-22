@@ -718,69 +718,115 @@ function _ovRaiseToasts() {
 }
 
 // 12-20 review of #1674: every way a dialog opens takes it into the top layer (Subscribe, Redeem, API Token and Chat tools
-// add .show to #modal-overlay themselves), and what opens over a dialog (the Buy Vibes wallet, the reward icon picker,
-// any fixed layer added to the page while a dialog is up) joins the top layer above it, so nothing opens behind it.
+// add .show to #modal-overlay themselves). 12-21 review: above it go only the dialog's own surfaces, the ones its code
+// opens through ovOverDialog (the Donate dialog's Wallet); a layer that appears by itself while a dialog is up (an embed's,
+// an extension's, a banner, a robot's window) stays below it, so nothing can rise over Sign Up's button and take its
+// clicks. The reward icon picker puts itself in the top layer and needs nothing here.
 (function ovTopLayerWatch() {
     if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
-    // 12-20 round 3: the first Buy Vibes wallet arrived before its lazy stylesheet, so it was not yet a fixed layer when
-    // it was added and stayed behind Donate. Anything added while a dialog is up is a candidate until the dialog closes:
-    // checked when added, when its class or style changes, when a stylesheet loads, and on short timers. Layers already on
-    // screen when the dialog opened (an embed, a banner) are never lifted over it.
-    let before = new WeakSet();
-    const candidates = new Set();
+    const kids = new Map();   // body children a claim added → the place in the dialog that focus returns to
+    let claims = [];          // ovOverDialog calls whose surface has not arrived yet
+    const dialog = () => document.getElementById('modal-overlay');
+    const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const isLayer = (n) => {
         if (!n || n.nodeType !== 1 || n.parentNode !== document.body || n.id === 'toast-container' || n.id === 'modal-overlay') return false;
         if (/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(n.tagName) || typeof n.showPopover !== 'function') return false;
         const cs = getComputedStyle(n);
         return cs.position === 'fixed' && parseInt(cs.zIndex, 10) >= 1000 && cs.display !== 'none' && cs.visibility !== 'hidden';
     };
+    // A claimed surface is lifted once it is a fixed layer: when added, when its class or style changes, when a
+    // stylesheet loads (the first Wallet arrives before its CSS), and on short timers.
     const consider = (n) => {
-        if (!_ovTopOpen() || before.has(n) || (n.hasAttribute && n.hasAttribute('popover') && !n.hasAttribute('data-ov-top'))) return;
+        if (!kids.has(n) || !n.isConnected || !_ovTopOpen() || (n.hasAttribute('popover') && !n.hasAttribute('data-ov-top'))) return;
         if (!isLayer(n)) return;
         if (!n.hasAttribute('popover')) { n.setAttribute('popover', 'manual'); n.setAttribute('data-ov-top', ''); }
-        if (!n.__ovFocusBack && document.activeElement && document.activeElement !== document.body && !n.contains(document.activeElement)) n.__ovFocusBack = document.activeElement;
         try { if (!n.matches(':popover-open')) { n.showPopover(); _ovRaiseToasts(); } } catch { /* */ }
         // the layer may still be sliding in: place the toasts again once it has settled
         setTimeout(_ovRaiseToasts, 250); setTimeout(_ovRaiseToasts, 800);
     };
-    const recheck = () => candidates.forEach((n) => (n.isConnected ? consider(n) : candidates.delete(n)));
+    const recheck = () => kids.forEach((_, n) => consider(n));
+    // Focus that lands behind the open dialog (on the page under its scrim) while one of its surfaces is up or closing
+    // goes back into the dialog: the Wallet's Close and Escape give it to the button that opened the Wallet, and at zero
+    // balance that was the page's Donate button, behind the dialog (12-21 review).
+    const inside = (el) => { const d = dialog(); return !!(d && el && d.contains(el)); };
+    const topLayered = (el) => { try { return !!el.closest(':popover-open, dialog[open]'); } catch { return false; } };
+    const behind = (el) => !el || el === document.body || el === document.documentElement
+        || (!inside(el) && !el.closest('#toast-container') && ![...kids.keys()].some((k) => k.isConnected && k.contains(el)) && !topLayered(el));
+    const firstIn = () => {
+        const d = dialog(); if (!d) return null;
+        const card = d.querySelector('.modal') || d;
+        const f = card.querySelector(FOCUSABLE);
+        if (f) return f;
+        if (!card.hasAttribute('tabindex')) card.setAttribute('tabindex', '-1');
+        return card;
+    };
+    const backInto = (back) => {
+        const to = back && back.isConnected && inside(back) ? back : firstIn();
+        if (to && document.activeElement !== to) { try { to.focus({ preventScroll: true }); } catch { /* */ } }
+    };
+    const lastBack = () => { let b = null; kids.forEach((v) => { if (v) b = v; }); return b; };
+    /**
+     * Open a surface for the open dialog (the Donate dialog's Wallet): what open() adds to the page joins the top layer
+     * above the dialog, and focus comes back to `from` (an element in the dialog; else what has focus in it, else its first
+     * control) when that surface closes. Focus moves there first, so the surface's own return lands in the dialog too.
+     * With no dialog in the top layer it just calls open().
+     */
+    function ovOverDialog(open, from) {
+        if (!_ovTopOpen()) return open();
+        const a = document.activeElement;
+        const back = from && inside(from) ? from : (a && a !== document.body && inside(a) ? a : firstIn());
+        if (back && document.activeElement !== back) { try { back.focus({ preventScroll: true }); } catch { /* */ } }
+        const claim = { back, open: true };
+        const end = () => { claim.open = false; claims = claims.filter((c) => c !== claim); };
+        claims.push(claim);
+        setTimeout(end, 10000);   // a Wallet that never comes (sign-in gone, offline) leaves no claim behind
+        let r;
+        try { r = open(); } catch (e) { end(); throw e; }
+        Promise.resolve(r).then(end, end);
+        return r;
+    }
+    window.ovOverDialog = ovOverDialog;
     const start = () => {
-        const modal = document.getElementById('modal-overlay');
+        const modal = dialog();
         if (modal) new MutationObserver(() => {
             const open = modal.classList.contains('show');
-            if (open && !(modal.matches && modal.matches(':popover-open'))) {
-                before = new WeakSet([...document.body.children].filter(isLayer));
-            }
-            if (!open) candidates.clear();
+            if (!open) { kids.clear(); claims = []; }
             ovTopLayer(modal, open);
         }).observe(modal, { attributes: true, attributeFilter: ['class'] });
         new MutationObserver((records) => {
-            if (!_ovTopOpen()) return;
+            const got = new Set();
             for (const r of records) {
                 if (r.type === 'childList') {
-                    // a layer over the dialog closed: toasts take clicks again, and focus goes back where it was (the Buy Vibes button)
-                    const gone = [...r.removedNodes].filter((n) => n.nodeType === 1 && n.hasAttribute('data-ov-top'));
+                    // a surface over the dialog closed: toasts take clicks again, and focus is in the dialog, not behind it
+                    const gone = [...r.removedNodes].filter((n) => kids.has(n));
                     if (gone.length) {
+                        const back = kids.get(gone[gone.length - 1]);
+                        gone.forEach((n) => kids.delete(n));
                         _ovRaiseToasts();
-                        const back = gone[gone.length - 1].__ovFocusBack;
-                        if (back && back.isConnected && (!document.activeElement || document.activeElement === document.body)) {
-                            try { back.focus({ preventScroll: true }); } catch { /* */ }
-                        }
+                        if (_ovTopOpen() && behind(document.activeElement)) backInto(back);
                     }
+                    if (!claims.length || !_ovTopOpen()) continue;
+                    const claim = claims[claims.length - 1];
                     for (const n of r.addedNodes) {
-                        if (n.nodeType !== 1 || n.parentNode !== document.body) continue;
-                        candidates.add(n);
+                        if (n.nodeType !== 1 || n.parentNode !== document.body || n.id === 'toast-container') continue;
+                        kids.set(n, claim.back);
+                        got.add(claim);
                         consider(n);
-                        for (const ms of [60, 250, 800, 2000, 5000]) setTimeout(() => { if (candidates.has(n)) consider(n); }, ms);
+                        for (const ms of [60, 250, 800, 2000, 5000]) setTimeout(() => consider(n), ms);
                     }
-                } else if (r.target.parentNode === document.body && !before.has(r.target)) {
-                    candidates.add(r.target);
-                    consider(r.target);
-                }
+                } else if (kids.has(r.target)) consider(r.target);
             }
+            // one opener, one surface: the claim ends with the batch that brought it (the shared window adds its scrim and
+            // its card together), so a layer that turns up later is not taken for it
+            got.forEach((c) => { c.open = false; });
+            if (got.size) claims = claims.filter((c) => c.open);
         }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
-        // a stylesheet that arrives later (the wallet's own CSS) can turn a candidate into a layer
-        document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'LINK' && _ovTopOpen()) recheck(); }, true);
+        document.addEventListener('focusin', (e) => {
+            if (!kids.size || !_ovTopOpen() || !behind(e.target)) return;
+            backInto(lastBack());
+        }, true);
+        // a stylesheet that arrives later (the wallet's own CSS) can turn a claimed surface into a layer
+        document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'LINK' && kids.size) recheck(); }, true);
     };
     if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
 })();
