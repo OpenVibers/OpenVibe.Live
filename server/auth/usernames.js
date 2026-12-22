@@ -9,7 +9,8 @@ const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const display = (canonical, preferred) => typeof preferred === 'string' && NAME_RE.test(preferred)
     && preferred.toLowerCase() === canonical.toLowerCase() ? preferred : canonical;
 
-function invalidate() {
+/** Evict every cached channel page and discovery file after an availability, name or ban change. */
+function invalidateChannels() {
     require('../seo/pages').invalidateChannels();
     require('../seo/discovery').invalidateChannels();
 }
@@ -30,7 +31,7 @@ async function syncUsername(userId, newName, displayName) {
         }
         await db.run('UPDATE users SET username = ?, display_name = ? WHERE id = ?', [name, shown, user.id]);
         if (rename) await db.run("UPDATE linked_accounts SET service_username = ? WHERE user_id = ? AND service = 'network'", [name, user.id]);
-        tx.afterCommit(invalidate);
+        tx.afterCommit(invalidateChannels);
         return true;
     });
 }
@@ -240,4 +241,4 @@ function redirect(req, res, username, suffix = '') {
     return res.redirect(302, `/@${username}${suffix}${q >= 0 ? req.originalUrl.slice(q) : ''}`);
 }
 
-module.exports = { display, bySubject, activeUser, syncUsername, channelTarget, channelGuard, networkRecord, redirect, NAME_RE };
+module.exports = { display, bySubject, activeUser, syncUsername, channelTarget, channelGuard, networkRecord, redirect, invalidateChannels, NAME_RE };

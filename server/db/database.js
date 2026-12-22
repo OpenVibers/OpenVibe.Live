@@ -3331,6 +3331,7 @@ async function forgiveBan(userId) {
     await run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [userId]);
     await run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
     invalidateIpBanCache();
+    require('../auth/usernames').invalidateChannels();
     return rows;
 }
 
@@ -4269,6 +4270,7 @@ async function banAllAccountsOnIp(ip, { reason, bannedBy, expires }) {
     // Also create standalone IP ban
     await run(`INSERT INTO bans (ip_address, reason, banned_by, expires_at) VALUES (?, ?, ?, ?)`,
         [ip, reason, bannedBy, expires || null]);
+    if (bannedIds.length) require('../auth/usernames').invalidateChannels();
 
     bannedIds.skippedStaff = skippedStaff;
     return bannedIds;

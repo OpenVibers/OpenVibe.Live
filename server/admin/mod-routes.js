@@ -141,6 +141,7 @@ async function performGlobalBan(req, res, { userId, reason, durationHours, ipAdd
 
     // Set the site-wide is_banned flag
     await db.run('UPDATE users SET is_banned = 1, ban_reason = ? WHERE id = ?', [banReason, targetUser.id]);
+    require('../auth/usernames').invalidateChannels();
     await db.run(
         `INSERT INTO bans (user_id, ip_address, reason, banned_by, expires_at) VALUES (?, ?, ?, ?, ?)`,
         [targetUser.id, resolvedIp, banReason, req.user.id, expires]
@@ -165,6 +166,7 @@ async function performGlobalBan(req, res, { userId, reason, durationHours, ipAdd
             await delivery.disconnect({ userId: alt.id });
             cascadeBanned++;
         }
+        if (cascadeBanned) require('../auth/usernames').invalidateChannels();
         if (cascadeBanned || cascadeSkippedStaff) {
             console.log(`[Mod] Global ban cascade for ${targetUser.username}: ${cascadeBanned} alt account(s) banned, ${cascadeSkippedStaff} staff account(s) on a shared IP left alone`);
         }
@@ -215,6 +217,7 @@ router.delete('/users/:id/ban', permissions.requireOwner, async (req, res) => {
         if (!targetUser) return res.status(404).json({ error: 'User not found' });
 
         await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [userId]);
+        require('../auth/usernames').invalidateChannels();
         await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [userId]);
 
         await delivery.disconnect({ userId });
@@ -322,6 +325,7 @@ router.delete('/ban/:id', async (req, res) => {
             // Clear is_banned flag if this was a global user ban
             if (ban.user_id) {
                 await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [ban.user_id]);
+                require('../auth/usernames').invalidateChannels();
                 // Remove ALL global bans for this user (user + IP entries)
                 await db.run('DELETE FROM bans WHERE user_id = ? AND stream_id IS NULL', [ban.user_id]);
                 await db.run('DELETE FROM bans WHERE ip_address IS NOT NULL AND banned_by = ? AND stream_id IS NULL AND reason ILIKE ?',

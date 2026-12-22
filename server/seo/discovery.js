@@ -16,9 +16,14 @@ const DISCOVERY_MAX_AGE = 3600;   // seconds, for every file here
 
 // ── Dynamic sitemap.xml (cached ~1h) ────────────────────────────────────────────────────────
 let _sitemap = null, _sitemapAt = 0, _sitemapLiveSignature = '';
+let _sitemapChannels = [];
+// Every availability/name/ban eviction bumps the epoch and drops the cache. A rebuild only publishes into the
+// epoch it started in, so an older rebuild finishing late can never replace a newer answer.
+let _sitemapEpoch = 0, _sitemapCachedEpoch = -1, _sitemapBuildSeq = 0, _sitemapPublishedSeq = 0;
 const SITEMAP_TTL_MS = 60 * 60 * 1000;
 const SITEMAP_CAP = 5000; // per content type
-async function buildSitemap(liveStreams = []) {
+const SITEMAP_REBUILD_TRIES = 8;
+async function buildSitemapDetailed(liveStreams = []) {
     const b = baseUrl();
     const urls = [];
     const entry = (loc, lastmod, changefreq, priority) => urls.push({ loc: b + loc, lastmod: lastmod || undefined, changefreq, priority });
@@ -138,19 +143,81 @@ async function buildSitemap(liveStreams = []) {
             entry(`/@${encodeURIComponent(a.username)}/agents/${a.public_id}`, (a.state === 'ended' ? isoTime(a.ended_at) : isoTime(a.started_at)) || releasedAt, 'hourly', 0.5);
         }
     } catch { /* an agent list failure never takes the sitemap down */ }
-    return seo.sitemapXml(urls);
+    return { xml: seo.sitemapXml(urls), channels: [...seenChannels].filter(Boolean) };
 }
-async function sitemapHandler(req, res) {
-    const liveStreams = await db.getLiveStreams();
-    const liveSignature = liveStreams.filter(s => s && s.is_live && !s.is_nsfw).map(s => `${s.id}:${s.started_at}`).sort().join('|');
-    const liveChanged = liveSignature !== _sitemapLiveSignature;
-    if (!_sitemap || (Date.now() - _sitemapAt) > SITEMAP_TTL_MS || liveChanged) {
-        try { _sitemap = await buildSitemap(liveStreams); _sitemapAt = Date.now(); _sitemapLiveSignature = liveSignature; }
-        catch (e) { console.warn('[SEO] sitemap build failed:', e.message); if (!_sitemap || liveChanged) return res.status(500).end(); }
+async function buildSitemap(liveStreams = []) {
+    return (await buildSitemapDetailed(liveStreams)).xml;
+}
+// A warm sitemap is served only while every channel it names is still a current, available Live account.
+// A rename releases the old name, and a ban or account deletion withdraws it; otherwise a cache entry can
+// outlive the account for up to its TTL.
+async function channelsStillAvailable(channels) {
+    if (!channels.length) return true;
+    const wanted = channels.map((name) => String(name).toLowerCase());
+    const found = new Set();
+    for (let i = 0; i < wanted.length; i += 200) {
+        const chunk = wanted.slice(i, i + 200);
+        const rows = await db.all(`SELECT lower(username) AS name FROM users
+            WHERE lower(username) IN (${chunk.map(() => '?').join(',')})
+              AND COALESCE(is_banned, 0) = 0 AND deleted_at IS NULL`, chunk);
+        for (const row of rows) found.add(String(row.name).toLowerCase());
     }
+    return wanted.every((name) => found.has(name));
+}
+function sendSitemap(res, xml) {
     res.set('Content-Type', 'application/xml; charset=utf-8');
     res.set('Cache-Control', cache.htmlHeaders({ maxAge: DISCOVERY_MAX_AGE }));
-    res.send(_sitemap);
+    res.send(xml);
+}
+async function sitemapHandler(req, res) {
+    for (let attempt = 0; attempt < SITEMAP_REBUILD_TRIES; attempt++) {
+        const liveStreams = await db.getLiveStreams();
+        const liveSignature = liveStreams.filter(s => s && s.is_live && !s.is_nsfw).map(s => `${s.id}:${s.started_at}`).sort().join('|');
+        const epoch = _sitemapEpoch;
+        const cached = _sitemap && _sitemapCachedEpoch === epoch ? _sitemap : null;
+        const liveChanged = liveSignature !== _sitemapLiveSignature;
+        if (cached && (Date.now() - _sitemapAt) <= SITEMAP_TTL_MS && !liveChanged) {
+            let current = false;
+            try { current = await channelsStillAvailable(_sitemapChannels); } catch { current = false; }
+            if (epoch !== _sitemapEpoch || _sitemap !== cached) continue;
+            if (current) return sendSitemap(res, cached);
+            if (_sitemap === cached && _sitemapCachedEpoch === epoch) {
+                invalidateChannels();
+                require('./pages').invalidateChannels();
+            }
+            continue;
+        }
+        const seq = ++_sitemapBuildSeq;
+        try {
+            const built = await buildSitemapDetailed(liveStreams);
+            if (epoch !== _sitemapEpoch) continue;
+            if (_sitemap && _sitemapCachedEpoch === epoch && _sitemapPublishedSeq > seq) {
+                return sendSitemap(res, _sitemap);
+            }
+            _sitemap = built.xml;
+            _sitemapChannels = built.channels;
+            _sitemapAt = Date.now();
+            _sitemapLiveSignature = liveSignature;
+            _sitemapCachedEpoch = epoch;
+            _sitemapPublishedSeq = seq;
+            return sendSitemap(res, built.xml);
+        } catch (e) {
+            console.warn('[SEO] sitemap build failed:', e.message);
+            if (epoch !== _sitemapEpoch) continue;
+            if (_sitemap && _sitemapCachedEpoch === epoch && _sitemapPublishedSeq > seq) {
+                return sendSitemap(res, _sitemap);
+            }
+            if (_sitemap && _sitemapCachedEpoch === epoch && !liveChanged) {
+                let current = false;
+                try { current = await channelsStillAvailable(_sitemapChannels); } catch { current = false; }
+                if (epoch === _sitemapEpoch && current) return sendSitemap(res, _sitemap);
+                if (epoch !== _sitemapEpoch) continue;
+            }
+            return res.status(500).end();
+        }
+    }
+    console.warn('[SEO] sitemap did not settle after repeated availability changes');
+    return res.status(500).end();
 }
 
 // ── /robots.txt: every crawler welcome, search and AI alike, pointed at the sitemap ────────
@@ -304,5 +371,11 @@ function isoTime(v) {
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-function invalidateChannels() { _sitemap = null; _sitemapAt = 0; }
+function invalidateChannels() {
+    _sitemap = null;
+    _sitemapChannels = [];
+    _sitemapAt = 0;
+    _sitemapCachedEpoch = -1;
+    _sitemapEpoch++;
+}
 module.exports = { invalidateChannels, register, sitemapHandler, buildSitemap, robotsTxt, llmsTxt, llmsFullTxt, setReleasedAt };

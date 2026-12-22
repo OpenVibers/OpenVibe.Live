@@ -241,6 +241,7 @@ router.post('/users/:id/ban', async (req, res) => {
 
         await db.run('UPDATE users SET is_banned = 1, ban_reason = ? WHERE id = ?',
             [reason || 'Banned by admin', req.params.id]);
+        require('../auth/usernames').invalidateChannels();
 
         await db.run(
             `INSERT INTO bans (user_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?)`,
@@ -266,6 +267,7 @@ router.post('/users/:id/ban', async (req, res) => {
 router.delete('/users/:id/ban', permissions.requireOwner, async (req, res) => {
     try {
         await db.run('UPDATE users SET is_banned = 0, ban_reason = NULL WHERE id = ?', [req.params.id]);
+        require('../auth/usernames').invalidateChannels();
         await db.run('DELETE FROM bans WHERE user_id = ?', [req.params.id]);
 
         await delivery.logModeration({

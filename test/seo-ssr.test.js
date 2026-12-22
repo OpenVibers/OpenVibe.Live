@@ -42,6 +42,7 @@ const addUser = async (id, username, display, extra = '') => await db.getDb().pr
 const media = require('../server/media-client');
 const missing = () => new media.MediaApiError('not found', 404, { error: 'not found' });
 let slow = 0;
+let clipHook = null;
 const day = (n) => new Date(Date.UTC(2026, 8, 1 + n)).toISOString().replace('T', ' ').slice(0, 19);
 // Alice has 30 public VODs (100–129, newest first) and one private one.
 const VODS = [];
@@ -65,6 +66,7 @@ media.listVods = async (q = {}) => {
 };
 media.listClips = async (q = {}) => {
     if (slow) await new Promise((r) => setTimeout(r, slow));
+    if (clipHook) await clipHook(q);
     const rows = CLIPS.filter((c) => c.is_public
         && (q.user_id == null || String(c.user_id) === String(q.user_id))
         && (q.channel_user_id == null || String(c.channel_user_id) === String(q.channel_user_id))
@@ -453,6 +455,94 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         const withRelease = await seo.buildSitemap();
         assert.ok(withRelease.includes('<loc>https://openvibe.live/chat</loc><lastmod>2026-10-01</lastmod>'), 'a static page: the release\'s commit time');
         seo.setReleasedAt(null);
+    });
+
+    await check('cold/warm availability and both sitemap rebuild orders keep current available channels', async () => {
+        const discovery = require('../server/seo/discovery');
+        const handles = require('../server/auth/usernames');
+        const accountData = require('../server/auth/account-data');
+        const loc = (name) => `<loc>https://openvibe.live/@${name}</loc>`;
+
+        // Warm page and sitemap caches, then delete an account through the account-data lifecycle: its channel
+        // page and sitemap entry are withdrawn at once rather than surviving their caches.
+        await addUser(10, 'tempuser', 'Temp User');
+        VODS.push({ id: 160, user_id: 10, title: 'Temporary recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(0) });
+        discovery.invalidateChannels();
+        assert.ok(bodyOf((await get('/@tempuser')).body).includes('Temp User'), 'channel page warmed before deletion');
+        assert.ok((await get('/sitemap.xml')).body.includes(loc('tempuser')), 'sitemap warmed before deletion');
+        await accountData.eraseUsers(db.getDb(), [10]);
+        assert.strictEqual((await get('/@tempuser')).status, 404, 'deleted account page is withdrawn from the warm cache');
+        const deletedXml = (await get('/sitemap.xml')).body;
+        assert.ok(!deletedXml.includes('@tempuser') && !deletedXml.includes('@deleted-10'), 'deleted account is withdrawn from the warm sitemap');
+
+        // A direct availability change still cannot be served from a warm sitemap, and the revalidation also
+        // withdraws the matching cached channel page.
+        await addUser(12, 'bannedlater', 'Banned Later');
+        VODS.push({ id: 162, user_id: 12, title: 'Banned later recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(1) });
+        discovery.invalidateChannels();
+        assert.ok(bodyOf((await get('/@bannedlater')).body).includes('Banned Later'));
+        assert.ok((await get('/sitemap.xml')).body.includes(loc('bannedlater')));
+        await db.run('UPDATE users SET is_banned = 1 WHERE id = 12');
+        const afterBan = (await get('/sitemap.xml')).body;
+        assert.ok(!afterBan.includes(loc('bannedlater')), 'banned account is withdrawn from the warm sitemap');
+        const bannedPage = (await get('/@bannedlater')).body;
+        assert.ok(bannedPage.includes('This account is suspended.'), 'the cached indexable channel page is invalidated after the availability check');
+        assert.deepStrictEqual(robotsOf(bannedPage), ['noindex,follow']);
+
+        // Ordinary renames while two sitemap builds overlap: the build that started first must not replace the
+        // newer canonical channel, whichever build finishes first, in its response or in the cache.
+        await addUser(11, 'racer', 'Racer');
+        VODS.push({ id: 161, user_id: 11, title: 'Race recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(1) });
+        discovery.invalidateChannels();
+        assert.ok((await get('/sitemap.xml')).body.includes(loc('racer')), 'racer listed before the rename races');
+
+        let blockOnce = true;
+        let reachFirst;
+        let releaseFirst;
+        const reached = new Promise((r) => { reachFirst = r; });
+        const released = new Promise((r) => { releaseFirst = r; });
+        clipHook = async () => {
+            if (!blockOnce) return;
+            blockOnce = false;
+            reachFirst();
+            await released;
+        };
+        const openGate = () => releaseFirst();
+
+        discovery.invalidateChannels();
+        const olderResponse = get('/sitemap.xml');
+        await reached;
+        await handles.syncUsername(11, 'racernewname');
+        const newerBody = (await get('/sitemap.xml')).body;
+        assert.ok(newerBody.includes(loc('racernewname')) && !newerBody.includes(loc('racer')), 'newer rebuild names the renamed channel');
+        openGate();
+        const olderBody = (await olderResponse).body;
+        assert.ok(olderBody.includes(loc('racernewname')) && !olderBody.includes(loc('racer')), 'older response is settled with the latest canonical URL');
+        const afterLateOlder = (await get('/sitemap.xml')).body;
+        assert.ok(afterLateOlder.includes(loc('racernewname')) && !afterLateOlder.includes(loc('racer')), 'late older build does not replace the cache');
+
+        // The same two renames with the older build released before a newer request: its response and the cache
+        // still rebuild to the latest canonical URL.
+        blockOnce = true;
+        let reachSecond, releaseSecond;
+        const secondReached = new Promise((r) => { reachSecond = r; });
+        const secondReleased = new Promise((r) => { releaseSecond = r; });
+        clipHook = async () => {
+            if (!blockOnce) return;
+            blockOnce = false;
+            reachSecond();
+            await secondReleased;
+        };
+        await handles.syncUsername(11, 'racertwo');
+        const olderFirst = get('/sitemap.xml');
+        await secondReached;
+        await handles.syncUsername(11, 'racerthree');
+        releaseSecond();
+        const olderFirstBody = (await olderFirst).body;
+        assert.ok(olderFirstBody.includes(loc('racerthree')) && !olderFirstBody.includes(loc('racertwo')), 'older build finishing first is refreshed before answering');
+        const settledBody = (await get('/sitemap.xml')).body;
+        assert.ok(settledBody.includes(loc('racerthree')) && !settledBody.includes(loc('racertwo')), 'cache settles on the latest canonical URL');
+        clipHook = null;
     });
 
     await check('server/index.js sends the fallback shell through seo.shellHtml', () => {
