@@ -8,6 +8,31 @@
 
 const DEFAULT_MAX_LINES = 8;
 const DEFAULT_MAX_CHARS = 400;
+const DEFAULT_MAX_PAIRS = 20;
+const DEFAULT_MAX_PROMPT_CHARS = 24_000;
+const LIMIT_CAPS = { maxLines: 32, maxChars: 2000, maxPairs: 100, maxPromptChars: 120_000 };
+const PROMPT_HEADER = [
+    'You are shown pairs of chat windows. In each pair one window is a real chat from human viewers and the other is written by AI viewers.',
+    'For each pair say which window is the real chat: reply with JSON mapping the pair key to "A" or "B".',
+].join('\n');
+
+function readLimit(options, key, fallback, cap, min = 1) {
+    const raw = options && options[key];
+    if (typeof raw !== 'number' && typeof raw !== 'string') return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < min) return fallback;
+    return Math.max(min, Math.min(cap, Math.floor(n)));
+}
+
+function readLimits(options) {
+    const minPrompt = PROMPT_HEADER.length + 16;
+    return {
+        maxLines: readLimit(options, 'maxLines', DEFAULT_MAX_LINES, LIMIT_CAPS.maxLines),
+        maxChars: readLimit(options, 'maxChars', DEFAULT_MAX_CHARS, LIMIT_CAPS.maxChars),
+        maxPairs: readLimit(options, 'maxPairs', DEFAULT_MAX_PAIRS, LIMIT_CAPS.maxPairs),
+        maxPromptChars: readLimit(options, 'maxPromptChars', DEFAULT_MAX_PROMPT_CHARS, LIMIT_CAPS.maxPromptChars, minPrompt),
+    };
+}
 
 function clipLines(value, maxLines, maxChars) {
     const lines = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/\r?\n/) : [];
@@ -33,45 +58,71 @@ function seededRandom(seed) {
 
 /**
  * @param {Array<{ id?: string, real: string[]|string, bot: string[]|string }>} windows
- * @param {{ seed?: number, maxLines?: number, maxChars?: number }} options
+ * @param {{ seed?: number, maxLines?: number, maxChars?: number, maxPairs?: number, maxPromptChars?: number }} options
  * @returns {{ pairs: Array<{ id: string, a: string[], b: string[] }>, key: Array<{ id: string, realSide: 'a'|'b' }> }}
  */
-function makeBlindPairs(windows, { seed = 1, maxLines = DEFAULT_MAX_LINES, maxChars = DEFAULT_MAX_CHARS } = {}) {
-    const rng = seededRandom(seed);
+function makeBlindPairs(windows, options = {}) {
+    const lim = readLimits(options);
+    const seed = Number(options && options.seed);
+    const rng = seededRandom(Number.isFinite(seed) ? seed : 1);
     const pairs = [];
     const key = [];
-    let n = 0;
     for (const window of Array.isArray(windows) ? windows : []) {
+        if (pairs.length >= lim.maxPairs) break;
         if (!window || typeof window !== 'object') continue;
-        const real = clipLines(window.real, maxLines, maxChars);
-        const bot = clipLines(window.bot, maxLines, maxChars);
+        const real = clipLines(window.real, lim.maxLines, lim.maxChars);
+        const bot = clipLines(window.bot, lim.maxLines, lim.maxChars);
         if (!real.length || !bot.length) continue;
-        n += 1;
-        const id = typeof window.id === 'string' && window.id.trim() ? window.id.trim() : `pair-${n}`;
         const realFirst = rng() < 0.5;
-        pairs.push(realFirst ? { id, a: real, b: bot } : { id, a: bot, b: real });
+        const id = String(pairs.length + 1);
+        const pair = realFirst ? { id, a: real, b: bot } : { id, a: bot, b: real };
+        const candidate = pairs.concat([pair]);
+        const rendered = renderPrompt(candidate, lim, false);
+        if (rendered.included !== candidate.length) continue;
+        pairs.push(pair);
         key.push({ id, realSide: realFirst ? 'a' : 'b' });
     }
     return { pairs, key };
 }
 
-/** The judge prompt: both windows are shown as plain lines; the key never appears. */
-function judgePrompt(pairs) {
+function pairLabel(pair, index) {
+    const raw = pair && pair.id;
+    const text = raw === undefined || raw === null ? '' : String(raw).replace(/\s+/g, ' ').trim().slice(0, 40);
+    return text || String(index + 1);
+}
+
+function pairBlock(pair, index, lim) {
+    const a = clipLines(pair && pair.a, lim.maxLines, lim.maxChars);
+    const b = clipLines(pair && pair.b, lim.maxLines, lim.maxChars);
+    return [`Pair ${pairLabel(pair, index)}`, 'A:', ...a.map((line) => `- ${line}`), 'B:', ...b.map((line) => `- ${line}`)].join('\n');
+}
+
+function renderPrompt(pairs, lim, truncate) {
     const list = Array.isArray(pairs) ? pairs : [];
-    const out = [
-        'You are shown pairs of chat windows. In each pair one window is a real chat from human viewers and the other is written by AI viewers.',
-        'For each pair say which window is the real chat: reply with JSON mapping the pair number to "A" or "B".',
-        '',
-    ];
-    list.forEach((pair, i) => {
-        out.push(`Pair ${i + 1}`);
-        out.push('A:');
-        for (const line of Array.isArray(pair && pair.a) ? pair.a : []) out.push(`- ${line}`);
-        out.push('B:');
-        for (const line of Array.isArray(pair && pair.b) ? pair.b : []) out.push(`- ${line}`);
-        out.push('');
-    });
-    return out.join('\n').trimEnd();
+    let out = PROMPT_HEADER;
+    let included = 0;
+    for (let i = 0; i < list.length && included < lim.maxPairs; i += 1) {
+        const block = pairBlock(list[i], included, lim);
+        const sep = '\n\n';
+        if (out.length + sep.length + block.length > lim.maxPromptChars) {
+            if (truncate && included === 0) {
+                const room = lim.maxPromptChars - out.length - sep.length;
+                if (room > 0) {
+                    out += sep + block.slice(0, room);
+                    included += 1;
+                }
+            }
+            break;
+        }
+        out += sep + block;
+        included += 1;
+    }
+    return { text: out.trimEnd(), included };
+}
+
+/** The judge prompt: both windows are shown as plain lines; the key never appears. */
+function judgePrompt(pairs, options = {}) {
+    return renderPrompt(pairs, readLimits(options), true).text;
 }
 
 /**
@@ -81,12 +132,15 @@ function judgePrompt(pairs) {
  */
 function scoreBlindAnswers(key, answers) {
     const entries = Array.isArray(key) ? key : [];
-    const picks = answers && typeof answers === 'object' ? answers : {};
+    const picks = answers && typeof answers === 'object' && !Array.isArray(answers) ? answers : {};
     let judged = 0;
     let fooled = 0;
+    const seen = new Set();
     for (const entry of entries) {
-        if (!entry || typeof entry.id !== 'string') continue;
+        if (!entry || typeof entry.id !== 'string' || !entry.id) continue;
         if (entry.realSide !== 'a' && entry.realSide !== 'b') continue;
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
         const raw = picks[entry.id];
         if (typeof raw !== 'string') continue;
         const pick = raw.trim().toLowerCase();
@@ -105,4 +159,4 @@ function scoreBlindAnswers(key, answers) {
     };
 }
 
-module.exports = { makeBlindPairs, judgePrompt, scoreBlindAnswers, DEFAULT_MAX_LINES, DEFAULT_MAX_CHARS };
+module.exports = { makeBlindPairs, judgePrompt, scoreBlindAnswers, DEFAULT_MAX_LINES, DEFAULT_MAX_CHARS, DEFAULT_MAX_PAIRS, DEFAULT_MAX_PROMPT_CHARS };
