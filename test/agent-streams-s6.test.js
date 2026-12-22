@@ -744,6 +744,44 @@ async function check(name, fn) {
         });
     });
 
+    await check('wipe: the End path (with S7\'s bot stop) cancels a pending wipe and its receipt, and the stale receipt confirms nothing', async () => {
+        await cleanWipe();
+        const token = await issueTicket();
+        const done = '2025-05-19T08:00:00.000Z';
+        await streamSQL('plays_wiped_at = ?', [new Date(done)]);
+        const pressed = await press();
+        assert.strictEqual(pressed.status, 200, JSON.stringify(pressed.data));
+        const pending = (await state({ token })).data.plays;
+        assert.match(pending.wipe_receipt, /^wrp_[0-9a-f]{18}$/);
+        // S7 (main #1641): end() dispatches the robot stop without awaiting it; Report is quiet here.
+        require('../server/report').createReportClient = () => ({ sendStream: async () => {} });
+        const kill = require('../server/bot/kill');
+        const realStop = kill.stop;
+        const stops = [];
+        kill.stop = async (row) => { stops.push(row.public_id); return { stopped: false }; };
+        try {
+            const ended = await service.end(await service.getByPublicId(stream.public_id), { reason: 'owner' });
+            assert.strictEqual(ended.state, 'ended');
+            assert.ok(service.pendingBotStops instanceof Set, 'end() tracks its bot stop');
+            await Promise.all([...service.pendingBotStops]);
+            assert.deepStrictEqual(stops, [stream.public_id], 'the bound robot is told to stop once');
+        } finally { kill.stop = realStop; }
+        assert.deepStrictEqual((await state({ as: 1 })).data.plays, {
+            wipe_requested_at: null, wipe_request_id: null, wiped_at: done
+        });
+        const late = await report(token, { wipe_receipt: pending.wipe_receipt, wipe_request_id: pressed.data.wipe_request_id });
+        assert.notStrictEqual(late.status, 200, 'the revoked desk ticket reports nothing after End');
+        noReceipt(late.data, pending.wipe_receipt);
+        const after = await raw.prepare(
+            'SELECT plays_wipe_receipt, plays_wipe_requested_at, plays_wipe_request_id, plays_wiped_at FROM agent_streams WHERE managed_stream_id = ?'
+        ).get(stream.managed_stream_id);
+        assert.strictEqual(after.plays_wipe_receipt, null);
+        assert.strictEqual(after.plays_wipe_requested_at, null);
+        assert.strictEqual(after.plays_wipe_request_id, null);
+        assert.strictEqual(new Date(after.plays_wiped_at).toISOString(), done, 'the last completion survives End');
+        assert.strictEqual((await press()).status, 409, 'an ended stream accepts no new wipe');
+    });
+
     server.close();
     quiet(failures ? `agent streams S6: ${failures} failed` : 'agent streams S6: the chat plays mode waits for the sandbox worker');
     process.exit(failures ? 1 : 0);
