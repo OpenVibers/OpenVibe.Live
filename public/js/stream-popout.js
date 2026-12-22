@@ -8,6 +8,8 @@
  * after a moment, so a browser source (OBS) shows only the picture. Keys: up and down for the volume, M to mute, F or a
  * double click for full screen. ?muted=1 starts it muted; for a browser source, ?fit=cover fills the frame (crops instead
  * of black bars) and ?bg=transparent leaves the bars clear (12-02).
+ * ?overlay=1 (the picture alone, nothing else on a clear ground) and ?controls=0 (no volume control) are classes the
+ * server puts on <html> (server/streaming/channel-embed.js presentation(), plan 176).
  */
 (() => {
     const box = document.getElementById('video-container');
