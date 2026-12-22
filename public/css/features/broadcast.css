@@ -3694,6 +3694,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-auto-panel textarea { width: 100%; box-sizing: border-box; min-height: 72px; resize: vertical; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); padding: 8px 10px; font: inherit; }
 .gl-auto-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .gl-auto-k { margin: 2px 0 0; font-size: .78rem; font-weight: 700; color: var(--text-secondary); }
+.gl-auto-row > .gl-auto-k { margin: 0; }
+.gl-auto-row select { min-height: 44px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
+.gl-auto-row .ovk-btn { min-height: 44px; }
+.gl-auto-history li { overflow-wrap: anywhere; }
 .gl-auto-history { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: .82rem; }
 .gl-auto-history small { color: var(--text-muted); }
 /* Auto title v2 (D20, task Z): the live summary in the card, the start sheet, and its suggestion chips. Shared

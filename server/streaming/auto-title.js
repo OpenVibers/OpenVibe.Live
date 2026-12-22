@@ -11,8 +11,9 @@
  *   - then every `every_minutes` (10 by default): from what is happening now (the last ten minutes of speech, what the
  *     camera shows, the sounds, recent chat), in their style and with their instructions. The title changes only when the
  *     stream moved on (not a reword of the title it has), and never within two intervals of the streamer's own edit.
- * Every title a slot's stream gets (the streamer's own, the start, the auto ones) is kept in stream_title_history; the
- * channel's timeline reads it. One AI call a run, on the streamer's own AI budget (role chat). Off until turned on.
+ * Past titles are style examples only: the start prompt says not to reuse one as it is. Every title a slot's stream
+ * gets (the streamer's own, the start, the auto ones) is kept in stream_title_history; the channel's timeline reads it.
+ * One AI call a run, on the streamer's own AI budget (role chat). Off until turned on.
  *
  *   GET /api/streams/managed/:id/auto-title                   → { enabled, instructions, every_minutes, history }
  *   PUT /api/streams/managed/:id/auto-title { enabled?, instructions?, every_minutes? }
@@ -36,6 +37,7 @@ const START = [
     "Write one title in the streamer's own style, from their past titles and the slot: their words, length, language and",
     'casing; emoji only if they use them. Under 70 characters, no hashtags, no quotation marks, no "LIVE", nothing made up',
     "(no guests, numbers or events their titles do not show). Follow the streamer's own instructions when they give some.",
+    'Their past titles are examples of their style, not titles to reuse: never give one of them back as it is.',
 ].join(' ');
 
 const clean = (t) => require('./title-ideas').clean(t);
