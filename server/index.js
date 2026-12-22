@@ -172,14 +172,17 @@ const server = http.createServer(app);
 // HTTP server still takes connections), a 4 s drain, then the close steps; past 5 s the process exits 1.
 // signals: false: shutdown() below installs the handlers, because a drill stops its own way.
 const { gracefulStop, telemetry } = require('openvibe-sdk/service');
+const { createAnalyticsCollector, withAnalyticsFlush } = require('./analytics-collect');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 let telemetryRetention = null;   // request telemetry's 14-day retention, started in start() (never under LIVE_DRILL)
+const SHUTDOWN_DEADLINE_MS = 5000;
+let shutdownDeadline;
 const stopper = gracefulStop({
     name: 'Live',
     server,
     signals: false,
     drainMs: 4000,
-    deadlineMs: 5000,
+    deadlineMs: SHUTDOWN_DEADLINE_MS,
     deadlineExitCode: 1,
     stop: [
         () => {
@@ -227,14 +230,14 @@ const stopper = gracefulStop({
         try { webrtcSFU.closeAll(); } catch { /* */ }
         try { rtmpServer.stop(); } catch { /* */ }
     },
-    close: [
+    close: withAnalyticsFlush(() => p1Analytics, [
         async () => { try { await analyticsStore.close(); } catch (err) { console.error('[Analytics] Shutdown:', err); } },
         async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },   // request telemetry flushes while the database is open
         async () => {
             await db.close();
             console.log('[Server] Goodbye — keep the vibe alive.');
         },
-    ],
+    ], { shutdownDeadline: () => shutdownDeadline }),
 });
 
 // What this server runs (ADR-016): GET /release.json below, and release_info in /metrics.
@@ -553,6 +556,9 @@ const analyticsStore = require('./analytics/store').createAnalyticsStore({ drill
 const analytics = analyticsStore.tracker;
 app.locals.analytics = analytics;
 if (!drill.enabled) app.use(analytics.middleware());
+// P1 shared counting (plan-analytics-1219): env-gated, alongside Live's own analytics above; null until turned on.
+const p1Analytics = createAnalyticsCollector({ config });
+if (p1Analytics) app.use(p1Analytics);
 
 app.use('/api/', apiLimiter);
 // Per-actor limits on writes, by the person behind the token (server/net/actor-limits.js; roadmap WS-R task 4).
@@ -1901,6 +1907,8 @@ function shutdown(signal) {
         setTimeout(() => process.exit(0), 3000).unref();
         return;
     }
+    // Repeated signals reuse the SDK's stop; they must not extend its optional budget.
+    if (!stopper.stopping()) shutdownDeadline = performance.now() + SHUTDOWN_DEADLINE_MS;
     stopper.stop(signal); // floating-ok: stop() never rejects
 }
 
