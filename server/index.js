@@ -1826,6 +1826,13 @@ async function start() {
         if (out.bots && out.bots.removed) console.log(`[Analytics] pruned ${out.bots.removed} bot events older than ${out.bots.cutoff} (kept in the rollups)`);
     }, { initialDelayMs: 5 * 60 * 1000, jitterMs: 60 * 1000 });
 
+    // 8b2a. Sandbox worker history (agent streams S6): authorization records past 30 days, and registry rows
+    // nobody has checked in on for as long, expire on this clock, not on a heartbeat that may never come. Hourly.
+    require('./utils/jobs').every('agent-sandbox-history-prune', 60 * 60 * 1000, async () => {
+        const out = await require('./agent-streams/sandbox').pruneHistory();
+        if (out.records || out.workers) console.log(`[AgentStream] expired ${out.records} sandbox check-in record(s) and ${out.workers} idle worker(s)`);
+    }, { initialDelayMs: 6 * 60 * 1000, jitterMs: 60 * 1000 });
+
     // 8b2b. The first stream's follow-up (server/streaming/first-stream-followup.js): one notification after someone's
     // first stream ends, with the recording and their channel address. Every 5 minutes.
     require('./utils/jobs').every('first-stream-followup', 5 * 60 * 1000, async () => {

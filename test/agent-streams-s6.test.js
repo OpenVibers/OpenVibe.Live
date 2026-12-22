@@ -304,6 +304,113 @@ async function check(name, fn) {
         await raw.prepare('DELETE FROM agent_sandbox_worker_checkins WHERE subject = ?').run(gone);
     });
 
+    await check('only an omitted or null assets report is legacy: other falsy values and non-string digests refuse', async () => {
+        const before = await raw.prepare('SELECT last_checkin_id FROM agent_sandbox_workers WHERE subject = ?').get(SID.ann);
+        for (const assets of [false, 0, '', [], {}]) {
+            const r = await checkIn({ body: { isolation: ISOLATION, assets } });
+            assert.strictEqual(r.status, 422, JSON.stringify(assets) + ' -> ' + JSON.stringify(r.data));
+            assert.strictEqual(r.data.code, 'sandbox_worker_assets_invalid', JSON.stringify(assets));
+        }
+        for (const digest of [['a'.repeat(64)], { hex: 'a'.repeat(64) }, 1]) {
+            const r = await checkIn({ body: { isolation: ISOLATION, assets: { 'worker-image': digest } } });
+            assert.strictEqual(r.status, 422, JSON.stringify(digest) + ' -> ' + JSON.stringify(r.data));
+            assert.strictEqual(r.data.code, 'sandbox_worker_assets_invalid');
+        }
+        assert.strictEqual(sandbox.cleanAssets({ 'worker-image': ['a'.repeat(64)] }), null, 'an array is not a digest');
+        const after = await raw.prepare('SELECT last_checkin_id FROM agent_sandbox_workers WHERE subject = ?').get(SID.ann);
+        assert.strictEqual(after.last_checkin_id, before.last_checkin_id, 'a refused report binds nothing');
+        for (const body of [{ isolation: ISOLATION }, { isolation: ISOLATION, assets: null }]) {
+            const r = await checkIn({ body });
+            assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+            assert.strictEqual(r.data.worker.readiness, 'legacy', 'omitted or null assets are the digest-less worker');
+        }
+    });
+
+    await check('asset-change history follows the previously bound check-in in commit order, not the clock', async () => {
+        const T = Date.now();
+        const go = (assets, now) => sandbox.checkIn({ subject: SID.ann, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets, now });
+        // Same millisecond: A then B then B again. The repeat changed nothing.
+        const a = await go(ASSETS, T);
+        const b = await go(ASSETS2, T);
+        assert.strictEqual(b.assets_changed, true, 'A -> B is a change');
+        for (let i = 0; i < 6; i++) {
+            const again = await go(ASSETS2, T);
+            assert.strictEqual(again.assets_changed, false, 'B -> B in the same millisecond is no change (round ' + i + ')');
+        }
+        // Out of order: a heartbeat stamped earlier commits after a later one. History follows the commit.
+        const late = await go(ASSETS, T + 5000);
+        assert.strictEqual(late.assets_changed, true, 'B -> A');
+        const early = await go(ASSETS2, T + 1000);
+        assert.strictEqual(early.assets_changed, true, 'A -> B, though stamped before the last');
+        const next = await go(ASSETS2, T + 6000);
+        assert.strictEqual(next.assets_changed, false, 'B -> B: the previous is the last commit, not the newest stamp');
+        const latest = await sandbox.latestCheckIn(SID.ann);
+        assert.strictEqual(latest.id, next.record_id, 'the latest record is the last committed');
+        const state = await sandbox.state(SID.ann, { now: T + 6500 });
+        assert.deepStrictEqual(state.previous_assets, ASSETS, 'the last change shown is the last committed change (A -> B)');
+        assert.strictEqual(state.assets_changed_at, T + 1000);
+        assert.ok(a.ok);
+        const back = await checkIn();
+        assert.strictEqual(back.status, 200, JSON.stringify(back.data));
+    });
+
+    await check('a check-in in flight during erasure leaves nothing behind (fenced with the deletion)', async () => {
+        const accountData = require('../server/auth/account-data');
+        const { ids } = require('openvibe-contracts');
+        const gone = ids.newId('user');
+        await raw.prepare("INSERT INTO subject_projection (subject_id, revision, username, role) VALUES (?, 1, 'fenced', 'streamer') ON CONFLICT DO NOTHING").run(gone);
+        const first = await sandbox.checkIn({ subject: gone, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS });
+        assert.strictEqual(first.ok, true, JSON.stringify(first));
+        // A heartbeat arrives while the deletion runs: at the moment the person's projection row goes.
+        // Where no transaction holds the connection it runs to completion right there; where the
+        // deletion holds one, it starts and has to wait its turn.
+        const prepare = raw.prepare;
+        let inflight = null;
+        raw.prepare = function (text) {
+            const st = prepare.call(this, text);
+            if (!inflight && /DELETE FROM subject_projection/.test(text)) {
+                const run = st.run.bind(st);
+                st.run = async (...args) => {
+                    const beat = () => db.getDb().detached(() => sandbox.checkIn({ subject: gone, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS2 }));
+                    if (db.getDb().inTransaction()) inflight = beat();
+                    else { inflight = beat(); await inflight; }
+                    return run(...args);
+                };
+            }
+            return st;
+        };
+        let out;
+        try {
+            out = await accountData.apply({ event_type: 'network.account.deleted', payload: {
+                deletion_id: 'del_' + ids.ulid(), subject: gone, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString(),
+            } }, { send: async () => ({ ok: true, status: 200 }) });
+        } finally { raw.prepare = prepare; }
+        assert.strictEqual(out, 'erased');
+        assert.ok(inflight, 'the heartbeat ran during the deletion');
+        const beat = await inflight;
+        assert.strictEqual(beat.ok, false, 'the heartbeat finds the subject gone: ' + JSON.stringify(beat));
+        const left = await raw.prepare('SELECT (SELECT COUNT(*) FROM agent_sandbox_workers WHERE subject = ?) + (SELECT COUNT(*) FROM agent_sandbox_worker_checkins WHERE subject = ?) AS n').get(gone, gone);
+        assert.strictEqual(Number(left.n), 0, 'no registry row or authorization record outlives the erasure');
+    });
+
+    await check('inactive history expires on the clock, without another heartbeat', async () => {
+        const idle = require('openvibe-contracts').ids.newId('user');
+        const now = Date.now();
+        const old = now - 31 * 24 * 3600 * 1000;
+        await raw.prepare("INSERT INTO subject_projection (subject_id, revision, username, role) VALUES (?, 1, 'idle', 'streamer') ON CONFLICT DO NOTHING").run(idle);
+        const r = await sandbox.checkIn({ subject: idle, service: 'svc', principal: 'svc:sandbox', isolation: ISOLATION, assets: ASSETS, now: old });
+        assert.strictEqual(r.ok, true, JSON.stringify(r));
+        assert.strictEqual((await checkIn()).status, 200);
+        const fresh = await sandbox.latestCheckIn(SID.ann);
+        const out = await sandbox.pruneHistory({ now });
+        assert.ok(out.records >= 1 && out.workers >= 1, JSON.stringify(out));
+        const left = await raw.prepare('SELECT (SELECT COUNT(*) FROM agent_sandbox_workers WHERE subject = ?) + (SELECT COUNT(*) FROM agent_sandbox_worker_checkins WHERE subject = ?) AS n').get(idle, idle);
+        assert.strictEqual(Number(left.n), 0, 'the idle worker and its history are gone');
+        assert.ok(await raw.prepare('SELECT id FROM agent_sandbox_worker_checkins WHERE id = ?').get(fresh.id), 'an active worker keeps its recent history');
+        assert.strictEqual((await sandbox.workerFor(SID.ann)).ok, true, 'and stays ready');
+        await raw.prepare('DELETE FROM subject_projection WHERE subject_id = ?').run(idle);
+    });
+
     await check('the controls are the owner\'s own: the time box, the cap and Go', async () => {
         const plays = require('../server/agent-streams/plays');
         assert.strictEqual(plays.cleanTimeBox(1), 5);
@@ -369,6 +476,25 @@ async function check(name, fn) {
         assert.ok(!JSON.stringify(out).includes('wipe_receipt'), 'receipt field is not serialized');
         if (receipt) assert.ok(!JSON.stringify(out).includes(receipt), 'receipt value is not serialized');
     };
+
+    await check('wipe is off by default: refused plainly, nothing queued or logged, and the owner page is told', async () => {
+        delete process.env.AGENT_PLAYS_WIPE;
+        await cleanWipe();
+        const logged = async () => Number((await raw.prepare("SELECT COUNT(*) AS n FROM agent_stream_controls WHERE managed_stream_id = ? AND control = 'wipe'").get(stream.managed_stream_id)).n);
+        const before = await logged();
+        const r = await press();
+        assert.strictEqual(r.status, 503, JSON.stringify(r.data));
+        assert.strictEqual(r.data.code, 'wipe_unavailable');
+        const row = await service.getByPublicId(stream.public_id);
+        assert.strictEqual(row.plays_wipe_request_id, null);
+        assert.strictEqual(row.plays_wipe_requested_at, null);
+        assert.strictEqual(row.plays_wipe_receipt, null);
+        assert.strictEqual(await logged(), before, 'no wipe is logged');
+        const worker = await call('GET', agent + '/plays/worker', { as: 1 });
+        assert.deepStrictEqual(worker.data.wipe, { available: false });
+        process.env.AGENT_PLAYS_WIPE = '1';
+        assert.deepStrictEqual((await call('GET', agent + '/plays/worker', { as: 1 })).data.wipe, { available: true });
+    });
 
     await check('wipe: authorized acceptance, desk-only pending receipt, list/detail and both polls preserve the public ID', async () => {
         await cleanWipe();

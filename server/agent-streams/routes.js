@@ -651,7 +651,9 @@ router.post('/:id/plays/worker', auth.sandboxRegistrar, async (req, res) => {
             service: req.sandboxWorker.service,
             principal: req.sandboxWorker.service,
             isolation: body.isolation || null,
-            assets: body.assets || null,
+            // Only an omitted or null report is the digest-less (legacy) worker: any other value —
+            // false, 0, '', [] — is a malformed report and checkIn refuses it.
+            assets: body.assets === undefined ? null : body.assets,
         });
         if (!out.ok) {
             return fail(res, 422, out.code, 'A worker that cannot say it is isolated is not registered');
@@ -686,7 +688,7 @@ router.get('/:id/plays/worker', auth.publisher, async (req, res) => {
         if (!row) return;
         if (Number(row.user_id) !== Number(req.publisher.user.id)) return fail(res, 403, 'not_your_stream', 'This agent stream belongs to another account');
         res.set('Cache-Control', 'no-store');
-        res.json({ worker: await sandbox.state(row.owner_subject) });
+        res.json({ worker: await sandbox.state(row.owner_subject), wipe: { available: service.wipeEnabled() } });
     } catch (err) {
         console.error('[AgentStream] the worker state failed:', err.message);
         fail(res, 500, 'plays_worker_failed', 'The worker state could not be read');
@@ -732,6 +734,10 @@ router.post('/:id/control', auth.viewer, async (req, res) => {
         } else if (control === 'end') {
             next = await service.end(row, { reason: `ended_by_${role}` });
         } else if (control === 'wipe') {
+            // Off until the desk companion that confirms a reset is released and a real Link reset
+            // acknowledgment is verified (AGENT_PLAYS_WIPE=1): until then nothing is queued and the
+            // presser is told plainly that no reset was asked for.
+            if (!service.wipeEnabled()) return fail(res, 503, 'wipe_unavailable', 'Wipe is not available yet: no reset was requested');
             next = await service.requestWipe(row, by);
             if (!next) return fail(res, 409, 'wipe_not_chatplays', 'Wipe needs a live chatplays stream');
         }

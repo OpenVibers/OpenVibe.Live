@@ -31,13 +31,15 @@ const fixedNow = Date.now;
 window.testElapsed = 0;
 Date.now = () => fixedNow() + window.testElapsed;
 const later = window.setTimeout, clear = window.clearTimeout;
-let poll = null;
+let poll = null, wipeTimer = null;
 window.setTimeout = (fn, ms, ...args) => {
     if (ms === 20000) { poll = fn; return -1; }
+    if (ms === 12000) { wipeTimer = fn; return -2; }
     return later(fn, ms, ...args);
 };
-window.clearTimeout = (id) => { if (id === -1) poll = null; else clear(id); };
+window.clearTimeout = (id) => { if (id === -1) poll = null; else if (id === -2) wipeTimer = null; else clear(id); };
 window.nextPoll = () => { if (!poll) throw Error('Missing detail poll'); return poll(); };
+window.wipeTimedOut = () => { if (!wipeTimer) throw Error('A wipe press with no deadline'); const fn = wipeTimer; wipeTimer = null; fn(); };
 window.api = async (route, options) => (await fetch('/api' + route, options)).json();
 addEventListener('DOMContentLoaded', () => window.loadAgentStreamPage('ann', ${JSON.stringify(id)}));`;
 
@@ -45,6 +47,7 @@ function frame(theme) {
     return new Promise((resolve) => {
         let correlation = { plays_wipe_request_id: null, plays_wipe_requested_at: null, plays_wiped_at: null };
         let answer = 'accept';
+        let wipeOn = false;
         let posts = 0;
         let failNextRead = false;
         let releaseControl;
@@ -71,12 +74,15 @@ function frame(theme) {
                     curtain: { up: false }, ...correlation,
                 } });
             }
-            if (route === streamPath + '/plays/worker') return json(res, 200, { worker: { ready: true } });
+            if (route === streamPath + '/plays/worker') return json(res, 200, { worker: { ready: true }, wipe: { available: wipeOn } });
             if (route === streamPath + '/control') {
                 req.resume();
                 posts++;
+                releaseControl = null;
                 const success = () => json(res, 200, { control: { control: 'wipe', stream: id }, wipe_request_id: accepted });
                 if (answer === 'refuse') return json(res, 409, { code: 'wipe_not_chatplays' });
+                if (answer === 'timeout408') return send(res, 408, 'text/html', '<h1>408 Request Time-out</h1>');
+                if (answer === 'off') return json(res, 503, { code: 'wipe_unavailable' });
                 if (answer === 'unknown') return json(res, 200, { control: { control: 'wipe', stream: id } });
                 if (answer === 'hold') { releaseControl = success; return; }
                 return success();
@@ -86,6 +92,7 @@ function frame(theme) {
             server, url: 'http://127.0.0.1:' + server.address().port + pagePath,
             set: (requestId, pending, wiped) => { correlation = { plays_wipe_request_id: requestId, plays_wipe_requested_at: pending, plays_wiped_at: wiped }; },
             reply: (value) => { answer = value; },
+            wipe: (on) => { wipeOn = on; },
             holding: () => !!releaseControl, release: () => releaseControl(),
             posts: () => posts, failRead: () => { failNextRead = true; },
         }));
@@ -112,6 +119,17 @@ async function enter(page) {
             let page;
             try {
                 page = await h.openPage(chrome, context, { width, height: 844 });
+                // Off by default: until the server says the desk can confirm a reset, Wipe cannot be pressed.
+                await page.goto(fixture.url, { quietMs: 85, maxMs: 8000 });
+                await h.eventually(async () => {
+                    const off = await page.evaluate(`(() => { const b = document.getElementById('agent-plays-wipe');
+                        return { disabled: b.disabled, title: b.title }; })()`);
+                    assert.deepEqual(off, { disabled: true, title: 'Wipe is not available yet' });
+                });
+                await page.evaluate(`document.getElementById('agent-plays-wipe').click()`);
+                assert.equal(fixture.posts(), 0, 'Wipe off sends nothing');
+                cases++;
+                fixture.wipe(true);
                 await page.goto(fixture.url, { quietMs: 85, maxMs: 8000 });
                 const geometry = await h.eventually(async () => {
                     const g = await page.evaluate(`(() => {
@@ -159,9 +177,33 @@ async function enter(page) {
                 fixture.reply('refuse');
                 await enter(page);
                 await has(page, 'Wipe refused');
+                // A 408 is no answer at all: unknown, never a definite refusal.
+                fixture.reply('timeout408');
+                await enter(page);
+                await has(page, 'Could not verify');
+                assert.ok(!(await page.evaluate(note)).includes('refused'));
+                fixture.reply('accept');
+                await enter(page);
+                await has(page, 'Wipe requested. Waiting for the desk');
                 fixture.reply('unknown');
                 await enter(page);
                 await has(page, 'Could not verify');
+                fixture.reply('off');
+                await enter(page);
+                await has(page, 'Wipe is not available yet');
+                cases++;
+
+                // A press that never gets an answer is reported as unknown at its deadline, and Wipe works again.
+                fixture.reply('hold');
+                const before = fixture.posts();
+                await enter(page);
+                await h.eventually(() => assert.equal(fixture.holding(), true));
+                await page.evaluate('window.wipeTimedOut()');
+                await has(page, 'Could not verify');
+                fixture.reply('accept');
+                await enter(page);
+                await has(page, 'Wipe requested. Waiting for the desk');
+                assert.equal(fixture.posts(), before + 2, 'the press after a timeout is sent');
                 cases++;
 
                 fixture.reply('hold');
@@ -183,6 +225,6 @@ async function enter(page) {
             }
         }
     } finally { await chrome.close(); }
-    assert.equal(cases, 16);
+    assert.equal(cases, 24);
     console.log('agent-wipe-chrome: ' + cases + ' grouped checks passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

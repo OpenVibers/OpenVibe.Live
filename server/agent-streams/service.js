@@ -323,6 +323,12 @@ async function update(row, { set = {}, event = null }) {
 }
 
 /**
+ * Wipe stays off until the desk companion that confirms a reset is released and an actual Link reset
+ * acknowledgment has been verified: AGENT_PLAYS_WIPE=1 turns it on (read at call time). Off by default.
+ */
+function wipeEnabled() { return process.env.AGENT_PLAYS_WIPE === '1'; }
+
+/**
  * Queue exactly this wipe and log the acceptance in one transaction. The returned values come
  * from this write, never from a reread which could already belong to a superseding request.
  */
@@ -565,6 +571,6 @@ module.exports = {
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
-    create, update, requestWipe, confirmWipe, markPublishing, end, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
+    create, update, wipeEnabled, requestWipe, confirmWipe, markPublishing, end, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
     mayView, syncChatRoom, closeChatRoom,
 };

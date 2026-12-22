@@ -64,8 +64,10 @@ function cleanAssets(report) {
     if (!entries.length || entries.length > 16) return null;
     const out = {};
     for (const [name, digest] of entries) {
-        if (!ASSET_NAME_RE.test(name) || !SHA256_RE.test(String(digest))) return null;
-        out[name] = String(digest);
+        // A digest is a string and nothing else: an array or object whose String() happens to read as
+        // 64 hex characters is not a digest of anything.
+        if (!ASSET_NAME_RE.test(name) || typeof digest !== 'string' || !SHA256_RE.test(digest)) return null;
+        out[name] = digest;
     }
     return out;
 }
@@ -94,11 +96,22 @@ function parseJson(value) {
     try { return JSON.parse(value); } catch { return null; }
 }
 
-/** The latest authorization record for a subject, or null (no table yet, or none recorded). */
+/**
+ * The per-subject fence every writer of a person's sandbox rows takes inside its transaction: a
+ * check-in, and the account erasure (server/auth/account-data.js). They serialize on it, so a
+ * check-in either commits before the erasure (which then removes what it wrote) or runs after it
+ * (and finds the subject gone): it can never write between the erasure's deletes.
+ */
+function subjectLockKey(subject) { return 'live.agent_sandbox:' + String(subject); }
+async function lockSubject(subject) {
+    await db.getDb().prepare('SELECT pg_advisory_xact_lock(hashtext(?))').get(subjectLockKey(subject));
+}
+
+/** The latest authorization record for a subject in commit order (seq), or null. */
 async function latestCheckIn(subject) {
     try {
         return await db.getDb().prepare(
-            'SELECT * FROM agent_sandbox_worker_checkins WHERE subject = ? ORDER BY checked_at DESC, id DESC LIMIT 1').get(String(subject)) || null;
+            'SELECT * FROM agent_sandbox_worker_checkins WHERE subject = ? ORDER BY seq DESC LIMIT 1').get(String(subject)) || null;
     } catch {
         return null;
     }
@@ -206,10 +219,21 @@ async function checkIn({ subject, service = 'unknown', principal = null, isolati
     // retention window are pruned in the same commit (never the bound one). A subject that no
     // longer exists (erased while a heartbeat was in flight) recreates nothing.
     return await db.tx(async () => {
+        await lockSubject(subject);
         try {
             const alive = await db.getDb().prepare('SELECT 1 FROM subject_projection WHERE subject_id = ? LIMIT 1').get(String(subject));
             if (!alive) return { ok: false, code: 'sandbox_worker_subject_gone' };
         } catch { /* no projection table on this store: the route already bound the subject */ }
+        // The previous check-in is the one the registry was bound to when this one took the fence:
+        // commit order, never a clock order that same-millisecond or out-of-order heartbeats tie or
+        // invert. A registry row from before the binding falls back to the last record committed.
+        const bound = await db.getDb().prepare('SELECT last_checkin_id FROM agent_sandbox_workers WHERE subject = ? LIMIT 1').get(String(subject));
+        let previous = null;
+        if (bound && bound.last_checkin_id) {
+            previous = await db.getDb().prepare('SELECT * FROM agent_sandbox_worker_checkins WHERE id = ? AND subject = ? LIMIT 1')
+                .get(String(bound.last_checkin_id), String(subject)) || null;
+        }
+        if (!previous) previous = await latestCheckIn(subject);
         const freshId = 'sbw_' + ulid(at);
         const recordId = 'sbwc_' + ulid(at);
         const upserted = await db.getDb().prepare(
@@ -221,7 +245,6 @@ async function checkIn({ subject, service = 'unknown', principal = null, isolati
              RETURNING id`)
             .get(freshId, String(subject), String(service || 'unknown'), JSON.stringify(isolation), at, recordId, at);
         const id = (upserted && upserted.id) || freshId;
-        const previous = await latestCheckIn(subject);
         const previousAssets = previous ? cleanAssets(parseJson(previous.assets)) : null;
         const changed = (previousAssets != null || clean != null)
             ? !assetsEqual(previousAssets || {}, clean || {}) : false;
@@ -242,10 +265,24 @@ async function checkIn({ subject, service = 'unknown', principal = null, isolati
 async function latestChange(subject) {
     try {
         return await db.getDb().prepare(
-            'SELECT * FROM agent_sandbox_worker_checkins WHERE subject = ? AND assets_changed ORDER BY checked_at DESC, id DESC LIMIT 1').get(String(subject)) || null;
+            'SELECT * FROM agent_sandbox_worker_checkins WHERE subject = ? AND assets_changed ORDER BY seq DESC LIMIT 1').get(String(subject)) || null;
     } catch {
         return null;
     }
+}
+
+/**
+ * Expire inactive history on a clock, not on the next heartbeat (a worker that stopped checking in
+ * would otherwise keep its records forever): every authorization record past the retention window
+ * goes, and so does a registry row nobody has checked in on for that long (its records cascade).
+ * A check-in racing this keeps its rows: it holds them locked, and their fresh stamps no longer match.
+ */
+async function pruneHistory({ now = Date.now() } = {}) {
+    const cutoff = Number(now) - CHECKIN_RETENTION_MS;
+    const d = db.getDb();
+    const records = (await d.prepare('DELETE FROM agent_sandbox_worker_checkins WHERE checked_at < ?').run(cutoff)).changes || 0;
+    const workers = (await d.prepare('DELETE FROM agent_sandbox_workers WHERE last_seen_at < ?').run(cutoff)).changes || 0;
+    return { records, workers, cutoff };
 }
 
 /** What the owner page shows: is there a worker, and is it healthy — and exactly which bytes it runs. */
@@ -272,4 +309,7 @@ async function state(subject, { now = Date.now() } = {}) {
     };
 }
 
-module.exports = { WORKER_STALE_MS, REASON, REQUIRED_ISOLATION, isolationOk, cleanAssets, workerFor, checkIn, state, latestCheckIn, ulid };
+module.exports = {
+    WORKER_STALE_MS, CHECKIN_RETENTION_MS, REASON, REQUIRED_ISOLATION, isolationOk, cleanAssets, workerFor, checkIn, state,
+    latestCheckIn, pruneHistory, subjectLockKey, lockSubject, ulid,
+};

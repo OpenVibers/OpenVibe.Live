@@ -29,6 +29,10 @@
     let controlsLogFor = null;  // the stream id whose control log is rendered
     let wipeCheck = null;       // the last accepted wipe on this page, never a timestamp guess
     let sendingWipe = false;
+    // Wipe stays off until the server says the desk can confirm a reset (AGENT_PLAYS_WIPE): never assumed.
+    let wipeAvailable = false;
+    // A wipe press with no answer by then is reported as unknown, never left hanging or called a refusal.
+    const WIPE_TIMEOUT_MS = 12000;
     let generation = 0;   // bumped on every page leave, so a slow request from the last page changes nothing
 
     function $(id) { return document.getElementById(id); }
@@ -479,8 +483,7 @@
         renderCurtain(!!(stream.curtain && stream.curtain.up));
         renderScenes(stream);
         renderVoice();
-        const wipe = $('agent-plays-wipe');
-        if (wipe) wipe.disabled = stream.state !== 'live' || stream.mode !== 'chatplays';
+        syncWipeButton(stream);
         const endBtn = $('agent-end');
         if (endBtn) endBtn.hidden = stream.state === 'ended';
         const confirm = $('agent-end-confirm');
@@ -560,6 +563,14 @@
                 if (gen === generation) ticket = next.ticket;
             } catch { /* the page keeps the ticket it has until it stops working */ }
         }, 8 * 60 * 1000);
+    }
+
+    function syncWipeButton(stream) {
+        const wipe = $('agent-plays-wipe');
+        if (!wipe) return;
+        wipe.disabled = !wipeAvailable || !stream || stream.state !== 'live' || stream.mode !== 'chatplays';
+        if (wipeAvailable) wipe.removeAttribute('title');
+        else wipe.title = 'Wipe is not available yet';
     }
 
     function showWipeStatus(text) {
@@ -855,6 +866,8 @@
                 const res = await fetch(`/api/streams/agent/${encodeURIComponent(streamIdNow() || '')}/plays/worker`, { credentials: 'same-origin' });
                 if (!res.ok) return;
                 const data = await res.json();
+                wipeAvailable = !!(data && data.wipe && data.wipe.available === true);
+                syncWipeButton(state && state.stream);
                 setReady(!!(data && data.worker && data.worker.ready));
             } catch { /* the controls stay grey: the worker is not here */ }
         })();
@@ -879,28 +892,43 @@
         });
         if (wipe) wipe.addEventListener('click', async () => {
             const id = state && state.stream && state.stream.id;
-            if (!id || sendingWipe) return;
+            if (!id || sendingWipe || !wipeAvailable) return;
             const gen = generation;
             sendingWipe = true;
             wipeCheck = null;
             tell('Requesting a wipe…');
+            // Three answers, never blurred: a definite refusal (the server said no), an unknown (no answer in
+            // time, a timeout status, a server or network failure, or an acknowledgment that does not match),
+            // and an acceptance carrying this stream's own wipe id. Only the last waits for the desk.
+            const unknown = 'Could not verify that the wipe was accepted. It may still reach the desk: check before pressing it again.';
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), WIPE_TIMEOUT_MS);
             try {
                 const res = await fetch('/api/streams/agent/' + encodeURIComponent(id) + '/control', {
                     method: 'POST', credentials: 'same-origin',
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify({ control: 'wipe' }),
+                    signal: controller.signal,
                 });
                 if (gen !== generation) return;
-                if (res.status >= 400 && res.status < 500) return tell('Wipe refused. The desk was not asked to reset.');
-                const out = res.ok && await res.json();
+                const out = await res.json().catch(() => null);
                 if (gen !== generation) return;
-                if (!(out && out.control && out.control.control === 'wipe' && out.control.stream === id
-                    && /^wrq_[0-9a-f]{12}$/.test(out.wipe_request_id))) throw new Error('Wipe acknowledgement missing');
+                if (res.status === 503 && out && out.code === 'wipe_unavailable') {
+                    return tell('Wipe is not available yet. The desk was not asked to reset.');
+                }
+                if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+                    return tell('Wipe refused. The desk was not asked to reset.');
+                }
+                if (!(res.ok && out && out.control && out.control.control === 'wipe' && out.control.stream === id
+                    && typeof out.wipe_request_id === 'string' && /^wrq_[0-9a-f]{12}$/.test(out.wipe_request_id))) {
+                    return tell(unknown);
+                }
                 wipeCheck = { id: out.wipe_request_id, stream: id, started: Date.now() };
                 tell('Wipe requested. Waiting for the desk to confirm.');
             } catch {
-                if (gen === generation) tell('Could not verify that the wipe was accepted.');
+                if (gen === generation) tell(unknown);
             } finally {
+                clearTimeout(timer);
                 if (gen === generation) sendingWipe = false;
             }
         });

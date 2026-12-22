@@ -205,7 +205,13 @@ then the most votes, then the oldest) is the next task for the desk on OpenVibe.
 The owner page carries the controls: **Chat plays** with the time box (5 to 30 minutes, the default 10), the
 cap (money) and **Go**. Go arms the session once, so a stream never starts acting on chat unattended.
 **Wipe now** joins pause, curtain, mute and end: it stops the run and resets the sandbox, and every press is
-logged with who pressed it.
+logged with who pressed it. Wipe is **off by default** (`AGENT_PLAYS_WIPE=1` turns it on) until the desk
+companion that confirms a reset is released and a real Link reset acknowledgment has been verified: while it is
+off the press answers 503 `wipe_unavailable` and queues nothing, `GET .../plays/worker` says
+`wipe: { available: false }`, and the owner page keeps the button grey. When it is on, the page tells three
+answers apart: a refusal (a 4xx other than 408: nothing was asked), an unknown (no answer within 12 s, 408, a
+server or network failure, or an acknowledgment without this stream's `wipe_request_id`: it may still reach the
+desk) and an acceptance, which then waits for the desk's confirmation.
 
 The mode needs a public or unlisted stream, a task's service that can work the queue, and a budget the owner
 set. The desk reports the queue it works; the overlay draws the current request (with who asked for it) and
@@ -232,19 +238,28 @@ GET  /api/streams/agent/<ags_id>/plays/worker   is there a worker, and is it hea
 ```
 
 `assets` binds the exact bytes when the worker reports digests; the shipped Codes worker reports none and
-checks in with `assets` null (malformed digests refuse). The isolation report may carry nested detail
+checks in with `assets` omitted or null. Any other value — `false`, `0`, `""`, `[]`, `{}`, or a digest that is
+not a string of 64 hex characters — refuses (422 `sandbox_worker_assets_invalid`). The isolation report may carry nested detail
 (egress, limits) beside the five facts — the gate compares it deeply. The last asset change stays on the
 owner page until the next change, even across quiet heartbeats.
 
 Every check-in appends a verifiable authorization record (item 32): the attesting principal, the person
 it works for, the isolation it reported, and the exact asset digests — name to sha256 of the bytes — so
-the approval names the bytes, never a bare name or link. A check-in without usable digests is refused
-(422 `sandbox_worker_assets_missing` / `sandbox_worker_assets_invalid`) and registers nothing. The gate
+the approval names the bytes, never a bare name or link. A check-in whose digests are malformed is refused
+(422 `sandbox_worker_assets_invalid`) and registers nothing. The gate
 (a worker is healthy) consumes the record: the latest record must be the very check-in that last touched
 the registry and still match its isolation; a registry row with no matching record is refused
 (`sandbox_worker_unrecorded`). When the reported assets change, the new record keeps what it replaced
 (`assets_changed`, `previous_assets`) and the owner state read shows both, with when it changed —
-a change is recorded and re-attested isolation carries the gate, never a silent overwrite.
+a change is recorded and re-attested isolation carries the gate, never a silent overwrite. Whether the
+assets changed is decided against the check-in the registry was bound to when this one took the person's lock —
+commit order, never the request clock, which same-millisecond and out-of-order heartbeats tie or invert — and
+the latest record and latest change are read in that order (`seq`).
+
+History is kept 30 days. An hourly job expires older records, and registry rows nobody has checked in on for as
+long, without waiting for a heartbeat. Account deletion erases the person's registry row, records and
+projection in one transaction under the same per-person lock a check-in takes, so a heartbeat in flight either
+lands before the erasure (and is erased with it) or after it (and finds the person gone).
 
 The owner's own session is refused (403 `sandbox_worker.not_the_worker`), a desk ticket is refused, and a token
 without the capability is refused (403 `capability.denied`). An owner who could register a worker would
