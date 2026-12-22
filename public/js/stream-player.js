@@ -811,17 +811,21 @@ function _showCameraPausedNote() {
  * their player. `screen` is what the server says the picture is; a note that is already up takes the new words.
  */
 function _showCameraDarkNote(screen) {
-    const text = screen
-        ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
-        : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    // 12-20 (the owner: "the black detection is bad and in the way"): a short pill at the foot of the picture; the whole
+    // sentence is its title and what a screen reader hears. Only the picture: this viewer may have the sound off.
+    const text = screen ? 'Screen share is black' : 'Camera is black';
+    const full = screen
+        ? 'The streamer\'s screen share shows only black right now. Your player is fine.'
+        : 'The streamer\'s camera shows only black right now. Your player is fine.';
     const shown = document.getElementById('camera-dark-note');
-    if (shown) { shown.querySelector('span').textContent = text; return; }
+    if (shown) { shown.querySelector('span').textContent = text; shown.title = full; shown.setAttribute('aria-label', full); return; }
     const container = document.getElementById('video-container');
     if (!container) return;
     const el = document.createElement('div');
     el.id = 'camera-dark-note';
     el.className = 'camera-paused-note camera-dark-note';
     el.setAttribute('role', 'status');
+    el.title = full; el.setAttribute('aria-label', full);
     const icon = document.createElement('i');
     icon.className = 'fa-solid fa-eye-slash';
     icon.setAttribute('aria-hidden', 'true');
@@ -3919,8 +3923,7 @@ function setupDVRSeek() {
     const nextMoment = document.getElementById('dvr-next-marker');
     if (prevMoment && typeof _dvrStepMarker === 'function') prevMoment.onclick = (e) => { if (e) { e.preventDefault(); e.stopPropagation(); } _dvrStepMarker(-1); };
     if (nextMoment && typeof _dvrStepMarker === 'function') nextMoment.onclick = (e) => { if (e) { e.preventDefault(); e.stopPropagation(); } _dvrStepMarker(1); };
-    // The wrap's padding makes the bar easy to hit; where on the bar a press is, is measured on the bar itself (on the
-    // wrap, a click at the drawn end of the bar was 12 px short of it: about 24 s on a 33-minute stream).
+    // Use the bar, not its padded hit area, to map pixels to recording time.
     const bar = document.getElementById('dvr-progress-bar');
     const pctAt = (clientX) => {
         const rect = (bar || wrap).getBoundingClientRect();
@@ -4306,10 +4309,7 @@ function setupVideoControls() {
     const audioPrefs = getSavedPlayerAudioState();
     const savedVol = Math.round(audioPrefs.volume * 100);
     volSlider.value = savedVol;
-    // For WebRTC (SFU), the player start path sets volume + handles autoplay policy.
-    // For JSMPEG, onSourceEstablished handles it. For HLS, set it here.
-    // HLS: the level only. Unmuting here, before the page was touched, made the browser pause the video; playThenSound
-    // turns the sound on when it may.
+    // Set the HLS level here; playThenSound unmutes after interaction. WebRTC and JSMPEG have their own startup paths.
     if (playerType === 'hls') {
         const hv = document.getElementById('video-element');
         if (audioPrefs.muted) setVolume(savedVol / 100, { muted: true });
@@ -4335,10 +4335,7 @@ function setupVideoControls() {
 
         // Sync local muted state when the browser auto-mutes for autoplay policy
         vid.addEventListener('volumechange', () => {
-            // Enforce the user's saved MUTED preference: if something (a reconnect,
-            // track replacement, autoplay quirk) unmutes the element while the user
-            // has audio turned off, re-mute it. User unmute actions persist muted=0
-            // first, so getSavedMuted() is false by the time this runs — no conflict.
+            // Reconnects preserve saved mute; an intentional unmute updates the preference first.
             if (getSavedMuted() && !vid.muted && vid.volume > 0) {
                 vid.muted = true;
                 vid.volume = 0;
@@ -4371,10 +4368,7 @@ function setupVideoControls() {
             playing ? vid.play().catch(() => {}) : vid.pause();
         }
     };
-    // Enforce pause intent against the element's autoplay attribute: swapping srcObject
-    // on a reconnect makes an autoplay <video> resume on its own, bypassing tryPlay().
-    // If the viewer paused, immediately re-pause. (Legit resume clears intent first.)
-    // Installed once — setupVideoControls re-runs per stream switch on the same element.
+    // Install once: reconnect autoplay must honor pause intent; a deliberate resume clears it.
     if (vid && !vid._pauseIntentGuard) {
         vid._pauseIntentGuard = true;
         vid.addEventListener('play', () => {
@@ -4387,9 +4381,7 @@ function setupVideoControls() {
     // Start showing pause icon since autoplay
     btnPlay.innerHTML = '<i class="fa-solid fa-pause"></i>';
 
-    // A phone under 480px has no room for the slider in the bar (2026-10-25): a tap on the speaker also shows it, above
-    // the button, for a few seconds (the owner, 2026-10-26: "can't easily adjust volume" on a phone). Not on an iPhone,
-    // whose Safari ignores a page setting the volume; there the speaker mutes, and the phone's buttons set the level.
+    // Small phones show a temporary slider; Safari on iPhone uses hardware volume.
     const volGroup = btnVol.closest('.vc-volume-group');
     const popVolume = () => {
         if (!volGroup || !window.matchMedia || !matchMedia('(max-width: 480px)').matches || !_volumeSettable()) return;
@@ -4601,10 +4593,7 @@ async function createLiveClip() {
     liveClipRequestInFlight = true;
     setClipButtonBusy(true);
     try {
-        // Server-side first: works whenever the stream is being recorded (the default, and
-        // self-healing). Only if the server truly has no recording do we fall back to the
-        // browser's rolling MediaRecorder buffer. This makes clipping robust even if the
-        // client's cached `server_clip` flag is stale (e.g. recording healed after page load).
+        // Prefer server clips even if server_clip is stale; use the buffer only when no recording exists.
         const result = await _serverLiveClipAttempt(false);
         if (result === 'no_recording') await _clientLiveClip();
     } catch (err) {
@@ -4854,10 +4843,7 @@ function _buildClipTitleModal(overlay, clipId) {
     overlay.onclick = (e) => { if (e.target === overlay) skip(); };
 }
 
-// After a clip is created, let the user preview it and trim the start/end further.
-// Only the final cut is stored (Media cuts the kept part again from the source, same clip id).
-// Falls back to the plain title prompt if the clip can't be loaded for preview, or was uploaded
-// from the browser already cut (no source recording to trim from).
+// Preview/trim reuses the clip ID; Media stores only the final cut. No preview or source means title-only.
 async function openClipTrimEditor(clipId) {
     let clip;
     try {
@@ -5527,3 +5513,31 @@ async function _updateStreamStats() {
     const esc2 = (s) => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     body.innerHTML = rows.map(([k, v]) => `<span class="ssp-k">${esc2(k)}</span><span class="ssp-v">${esc2(v)}</span>`).join('');
 }
+
+// Waking controls must not seek, even when hover reveals them instantly.
+(function ovControlsWake() {
+    if (typeof document === 'undefined') return;
+    let held = null, until = 0, hide, entered = -120;
+    const guard = (e) => {
+        const t = e.type, now = performance.now();
+        if (t === 'pointerenter') {
+            if (e.pointerType !== 'touch' && e.target.id === 'video-container') entered = e.target.classList.contains('always-show-controls') ? -120 : now;
+        } else if (t === 'pointerdown') {
+            held = null; until = 0;
+            const o = e.target.closest?.('#video-overlay');
+            if (!o) return;
+            if (+getComputedStyle(o).opacity <= .98 || e.pointerType !== 'touch' && !o.style.opacity && now - entered < 120) held = e.pointerId;
+            o.style.opacity = '1';
+            clearTimeout(hide);
+            hide = setTimeout(() => { o.style.opacity = ''; }, 3500);
+            if (held === null) return;
+            e.preventDefault(); e.stopImmediatePropagation();
+        } else if ((t !== 'click' || e.detail) && (held !== null || now < until)) {
+            if (e.pointerId === held && t[0] === 'p') { held = null; until = t === 'pointerup' ? now + 300 : 0; }
+            if (t === 'click') until = 0;
+            e.preventDefault(); e.stopImmediatePropagation();
+        }
+    };
+    for (const t of 'pointerenter pointerdown touchstart mousedown pointerup touchend mouseup pointercancel touchcancel click'.split(' '))
+        document.addEventListener(t, guard, { capture: true, passive: false });
+})();
