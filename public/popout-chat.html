@@ -9,8 +9,10 @@
          inline next to the username as "broken badges" until their cleanup timer). -->
     <link rel="stylesheet" href="/css/style.css">
     <link rel="stylesheet" href="/css/chat-shared.css">
+    <link rel="stylesheet" href="/shared/chat-ai-mark.css">
     <link rel="stylesheet" href="/css/i18n-star.css">
     <link rel="stylesheet" href="/css/cosmetics.css">
+    <link rel="stylesheet" href="/css/popout-guests.css">
     <style>
         html, body { height: 100%; margin: 0; overflow: hidden; }
         body { display: flex; flex-direction: column; background: var(--bg-primary, #0d0d1a); }
@@ -39,35 +41,6 @@
         .pc-chat-col {
             flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0;
         }
-
-        /* ── Side panels ── */
-        .pc-panel {
-            width: 200px; flex-shrink: 0; border-left: 1px solid var(--border, #2a2a3e);
-            background: var(--bg-secondary, #1a1a2e); display: none; flex-direction: column;
-            font-size: 0.78rem;
-        }
-        .pc-panel.visible { display: flex; }
-        .pc-panel-hd {
-            padding: 8px 10px 6px; font-size: 0.75rem; font-weight: 700;
-            color: var(--text-muted, #888); text-transform: uppercase; letter-spacing: 0.06em;
-            border-bottom: 1px solid var(--border, #2a2a3e);
-        }
-        .pc-panel-body { flex: 1; overflow-y: auto; padding: 6px 8px; }
-
-        /* Users panel */
-        .pc-user-item {
-            display: flex; align-items: center; gap: 6px; padding: 3px 0;
-            color: var(--text-secondary, #ccc);
-        }
-        .pc-user-avatar {
-            width: 20px; height: 20px; border-radius: 50%; object-fit: cover;
-            background: var(--bg-tertiary, #252540); font-size: 0.7rem; display: flex;
-            align-items: center; justify-content: center; flex-shrink: 0;
-            color: var(--text-muted, #888);
-        }
-        .pc-user-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-        .pc-user-role { font-size: 0.65rem; color: var(--accent, #8b5cf6); flex-shrink: 0; }
-        .pc-user-anon { color: var(--text-muted, #888); font-style: italic; padding: 3px 0; }
 
         /* Settings panel */
         .pc-setting-row {
@@ -140,9 +113,7 @@
         /* Deploy notices: a thin line in a popout, not a stack of cards. */
         .pc-messages .chat-deploy { margin: 3px 0; padding: 5px 9px; border-radius: 9px; font-size: 0.78rem; background: color-mix(in srgb, var(--accent, #3b82f6) 5%, transparent); border-color: color-mix(in srgb, var(--accent, #3b82f6) 16%, transparent); }
         .pc-messages .chat-deploy-t { font-size: 0.72rem; }
-        /* Phones: the viewer list and settings slide over the chat instead of squeezing it. */
         @media (max-width: 560px) {
-          .pc-panel { position: absolute; right: 0; top: 0; bottom: 0; width: min(300px, 86vw); z-index: 30; box-shadow: -16px 0 36px rgba(0,0,0,.45); border-radius: 14px 0 0 14px; }
           .pc-messages { font-size: 0.92rem; }
           .pc-messages .chat-deploy-t { display: none; }
         }
@@ -158,7 +129,7 @@
             <span id="pc-title">Chat</span>
         </div>
         <div class="pc-header-btns">
-            <button class="pc-hbtn" id="pc-btn-users" title="Viewer list" onclick="togglePanel('users')">
+            <button class="pc-hbtn" id="pc-btn-users" title="Who is in the chat" aria-label="Who is in the chat">
                 <i class="fa-solid fa-users"></i>
             </button>
             <!-- Opens the SHARED chat settings panel (same one as the streamer page) -->
@@ -217,16 +188,7 @@
             </div>
         </div>
 
-        <!-- Users panel -->
-        <div class="pc-panel" id="pc-panel-users">
-            <div class="pc-panel-hd">
-                <i class="fa-solid fa-users"></i> Viewers
-            </div>
-            <div class="pc-panel-body" id="pc-users-body">
-                <div class="pc-user-anon muted">Loading…</div>
-            </div>
-        </div>
-
+        <!-- Who is here: public/js/popout-guests.js adds its panel (#pc-guests) to this row -->
         <!-- Settings render via the SHARED chat settings panel (toggleChatSettings)
              inside the chat column — full parity with the streamer page. -->
     </div>
@@ -257,8 +219,10 @@
     <script src="/js/chat-shared.js"></script>
     <!-- chat-core.js (the settings, toast, the floating button) comes before chat.js, as on the main page. -->
     <script src="/js/chat-core.js"></script>
+    <script src="/shared/chat-ai-mark-client.js"></script>
     <script src="/js/chat.js"></script>
     <script src="/js/chat-autocomplete.js"></script>
+    <script src="/js/popout-guests.js"></script>
     <script>
     'use strict';
 
@@ -314,27 +278,13 @@
     // across tabs by the shared storage listener.
 
     // Request the viewer list over the shared chat WebSocket. The reply is
-    // handled by chat.js: renderChatUsersList(), which now also fills #pc-users-body.
+    // handled by chat.js: renderChatUsersList(), which hands it to popout-guests.js.
     window.requestUserList = function() {
         try {
             if (typeof chatWs !== 'undefined' && chatWs && chatWs.readyState === WebSocket.OPEN) {
                 chatWs.send(JSON.stringify({ type: 'get-users' }));
             }
         } catch {}
-    };
-
-    window.togglePanel = function(name) {
-        const panelEl = document.getElementById('pc-panel-' + name);
-        const btnEl = document.getElementById('pc-btn-' + name);
-        if (!panelEl) return;
-        const opening = !panelEl.classList.contains('visible');
-        document.querySelectorAll('.pc-panel').forEach(p => p.classList.remove('visible'));
-        document.querySelectorAll('.pc-hbtn').forEach(b => b.classList.remove('active'));
-        if (opening) {
-            panelEl.classList.add('visible');
-            if (btnEl) btnEl.classList.add('active');
-            if (name === 'users' && typeof requestUserList === 'function') requestUserList();
-        }
     };
 
     // Re-show the on-page chat immediately when this popout is closed

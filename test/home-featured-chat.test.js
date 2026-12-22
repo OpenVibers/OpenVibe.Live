@@ -90,6 +90,7 @@ const chatStub = http.createServer((req, res) => {
     assert.deepStrictEqual(publicChatPreviewMessage({ ...baseRow, role: 'subscriber' }).badges, ['subscriber']);
     assert.deepStrictEqual(publicChatPreviewMessage({ ...baseRow, is_ai: true }).badges, ['ai']);
     assert.deepStrictEqual(publicChatPreviewMessage({ ...baseRow, source_platform: 'ai' }).badges, ['ai']);
+    assert.deepStrictEqual(publicChatPreviewMessage({ ...baseRow, username: '[AI] Person', is_ai: 'false' }).badges, []);
     assert.deepStrictEqual(publicChatPreviewMessage({ ...baseRow, metadata: '{"vip_badge":{"label":"VIP"}}' }).badges, ['vip']);
 
     const relay = publicChatPreviewMessage({ ...baseRow, username: '[Twitch] cool_viewer', display_name: null, profile_color: null, source_platform: 'twitch', role: null });

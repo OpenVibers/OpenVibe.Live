@@ -60,19 +60,28 @@ const RETRY_MS = [250, 750, 1500];
 const { setTimeout: delay } = require('node:timers/promises');
 const positiveId = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
-function announceGoLive(stream, streamer) {
+function announceGoLive(stream, streamer, { onlyCurrent = false, wakeUnannounced = false } = {}) {
     const id = positiveId(stream && stream.id);
     if (!id) return Promise.resolve();
     const pending = announceJobs.get(id);
-    if (pending) return pending.first;
-    const job = { id, stream: { ...stream, id }, streamer: streamer ? { ...streamer } : streamer, abort: new AbortController() };
+    if (pending) {
+        if (wakeUnannounced) pending.recheck = true;
+        return pending.first;
+    }
+    const job = { id, stream: { ...stream, id }, streamer: streamer ? { ...streamer } : streamer,
+        onlyCurrent: onlyCurrent || wakeUnannounced, wakeUnannounced, abort: new AbortController() };
     job.first = Promise.resolve().then(() => startAnnounce(job));
     announceJobs.set(id, job);
     return job.first;
 }
 
 function releaseAnnounce(job) {
-    if (announceJobs.get(job.id) === job) announceJobs.delete(job.id);
+    if (announceJobs.get(job.id) !== job) return;
+    announceJobs.delete(job.id);
+    if (!job.recheck || job.abort.signal.aborted) return;
+    // Terminal proof or first media can arrive during the final lookup of a short retry.
+    // When it drains, recheck a still-eligible unannounced part once.
+    void announceGoLive(job.stream, job.streamer, { wakeUnannounced: true });
 }
 
 function emitLive(stream, streamer, repeat, broadcastId = null) {
@@ -92,15 +101,15 @@ function emitLive(stream, streamer, repeat, broadcastId = null) {
 
 async function startAnnounce(job) {
     const db = require('../db/database');
-    let recovering = false;
+    let recovering = false, stream = null;
     try {
-        const stream = job.stream.user_id == null ? await db.getCurrentBroadcastAnnounceStream(job.id) : job.stream;
-        if (stream && !job.abort.signal.aborted) await announceResolved(db, job, stream);
+        stream = job.onlyCurrent || job.stream.user_id == null ? await db.getCurrentBroadcastAnnounceStream(job.id) : job.stream;
+        if (stream && !job.abort.signal.aborted) await announceResolved(db, job, stream, job.onlyCurrent);
     } catch (err) {
         if (job.abort.signal.aborted) return;
-        // Recover the player without guessing a broadcast identity or taking a claim.
-        console.warn('[LiveEvents] broadcast identity unresolved, recovery only:', err.message);
-        emitLive(job.stream, job.streamer, true);
+        // Recover only a verified current player, without guessing a broadcast ID or taking a claim.
+        console.warn('[LiveEvents] broadcast identity unresolved:', err.message);
+        if (!job.wakeUnannounced && (!job.onlyCurrent || stream)) emitLive(stream || job.stream, job.streamer, true);
         recovering = true;
         void retryAnnounce(db, job);
     } finally { if (!recovering) releaseAnnounce(job); }
@@ -123,6 +132,8 @@ async function retryAnnounce(db, job) {
 }
 
 async function announceResolved(db, job, stream, onlyCurrent = false) {
+    // Wakes are not reconnects: a concurrently completed claim must not send another SSE event.
+    if (job.wakeUnannounced && stream.broadcast_announced_at) return;
     const broadcastId = positiveId(await db.resolveStreamBroadcastId(stream, { onlyCurrent }));
     if (broadcastId == null) {
         if (onlyCurrent && !(await db.getCurrentBroadcastAnnounceStream(job.id))) return;
@@ -133,6 +144,7 @@ async function announceResolved(db, job, stream, onlyCurrent = false) {
     if (!alreadyAnnounced) {
         const claim = await db.claimBroadcastAnnounce(job.id, { onlyCurrent });
         if (!claim) {
+            if (job.wakeUnannounced) return;
             if (onlyCurrent) {
                 const latest = await db.getCurrentBroadcastAnnounceStream(job.id);
                 if (!latest || !latest.broadcast_announced_at) return;
@@ -256,13 +268,15 @@ async function postResumeCard(stream, streamer, broadcastIdArg, dbArg) {
                     WHERE user_id = ? AND id < ? AND ended_at IS NOT NULL
                       AND (broadcast_id = ? OR id = ?)
                     ORDER BY id DESC LIMIT 1`, [row.user_id, id, broadcastId, broadcastId]);
+                const timing = await db.verifiedBroadcastTiming(id, broadcastId);
+                if (timing && Number(timing.id) >= Number(prev?.id || 0)) prev = timing;
             } catch { await deferResumeCard(db, row); return null; }   // transient lookup failure: retry with backoff
             if (!prev || !prev.ended_at) {
                 await db.clearBroadcastResumePending(id).catch(() => {});
                 return null;
             }
             const endMs = stampMs(prev.ended_at);
-            const startMs = stampMs(row.started_at || row.created_at);
+            const startMs = stampMs(prev.resumed_at || row.started_at || row.created_at);
             if (!Number.isFinite(endMs) || !Number.isFinite(startMs)) {
                 await db.clearBroadcastResumePending(id).catch(() => {});
                 return null;

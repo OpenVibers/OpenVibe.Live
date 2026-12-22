@@ -46,7 +46,7 @@ async function check(name, fn) {
             const locs = [...r.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
             // 12-15: the Rundown's topic list, Go live and the policy and update pages are listed too.
             for (const u of ['https://openvibe.live/', 'https://openvibe.live/content', 'https://openvibe.live/moments', 'https://openvibe.live/docs/whip',
-                'https://openvibe.live/rundown/topics', 'https://openvibe.live/broadcast', 'https://openvibe.live/updates', 'https://openvibe.live/tos', 'https://openvibe.live/privacy', 'https://openvibe.live/dmca']) {
+                'https://openvibe.live/rundown/topics', 'https://openvibe.live/glossary', 'https://openvibe.live/broadcast', 'https://openvibe.live/updates', 'https://openvibe.live/tos', 'https://openvibe.live/privacy', 'https://openvibe.live/dmca']) {
                 assert.ok(locs.includes(u), `missing ${u}`);
             }
             assert.ok(locs.every((u) => u.startsWith('https://openvibe.live/')), locs.join(' '));
@@ -62,6 +62,17 @@ async function check(name, fn) {
             assert.ok(r.text.startsWith('# OpenVibe.Live\n\n> '));
             assert.ok(r.text.includes('[llms-full.txt](https://openvibe.live/llms-full.txt)'));
             assert.ok(r.text.includes('[robots.txt](https://openvibe.live/robots.txt)'));
+            assert.ok(r.text.includes('https://openvibe.live/glossary'), 'the glossary is in llms.txt');
+        });
+
+        await check('/glossary is an indexable page with DefinedTerm structured data', async () => {
+            const r = await get('/glossary');
+            assert.strictEqual(r.status, 200);
+            assert.match(r.text, /<title>Glossary — OpenVibe\.Live<\/title>/);
+            assert.match(r.text, /<link rel="canonical" href="https:\/\/openvibe\.live\/glossary">/);
+            assert.match(r.text, /"@type":"DefinedTermSet"/);
+            assert.match(r.text, /"@type":"DefinedTerm"/);
+            assert.match(r.text, /class="glossary-list"/);
         });
 
         await check('/llms-full.txt carries the docs themselves, under their own URLs', async () => {

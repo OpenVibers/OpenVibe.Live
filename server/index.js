@@ -826,18 +826,7 @@ app.use('/internal/rundown', require('./rundown/status-routes').createStatusRout
 app.use('/internal', require('./internal/routes'));
 
 
-// Map file extensions to forced image MIME types
-const IMAGE_EXT_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.avif': 'image/avif', '.svg': 'image/svg+xml' };
-
-// Serve avatar files (force image Content-Type, prevent XSS via spoofed extensions)
-app.use('/data/avatars', express.static(paths.data('avatars'), {
-    setHeaders: (res, filePath) => {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Content-Disposition', 'inline');
-        const ext = path.extname(filePath).toLowerCase();
-        if (IMAGE_EXT_MIME[ext]) res.setHeader('Content-Type', IMAGE_EXT_MIME[ext]);
-    },
-}));
+app.use('/data/avatars', require('./media/avatar-files')(paths.data('avatars')));
 
 // Old relative paste URLs on THIS origin: screenshot bytes still live on the Media public host;
 // raw text is served by OpenVibe.Community, the paste's home.
@@ -1665,6 +1654,8 @@ async function start() {
         // The Rundown's episode pictures: one editorial illustration per episode, due-based and capped (server/rundown/pictures.js).
         try { require('./rundown/pictures').start(); } catch (e) { console.warn('[Rundown] picture job not started:', e.message); }
         try { require('./bench-stream/service').startJobs(); } catch (e) { console.warn('[BenchStream] poll job not started:', e.message); }
+        // Every RobotStreamer chat message, any robot, logged where it was sent (Chat's relay_log; integrations/rs-chat-log.js).
+        try { require('./integrations/rs-chat-log').start(); } catch (e) { console.warn('[RS log] not started:', e.message); }
         // An agent stream whose publish ticket expired with no renewal ends; expired tickets and sharing deliveries
         // are pruned on the same minute (server/agent-streams/sweep.js).
         try { require('./agent-streams/sweep').start(); } catch (e) { console.warn('[AgentStream] sweep not started:', e.message); }

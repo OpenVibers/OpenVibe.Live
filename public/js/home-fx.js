@@ -317,15 +317,6 @@ self.onmessage = (e) => {
         document.addEventListener('pointerout', (e) => { const card = e.target.closest && e.target.closest('#page-home .stream-card'); if (card && !card.contains(e.relatedTarget)) { card.style.transform = ''; card.classList.remove('hfx-tilting'); } });
     }
 
-    // ── Headline shimmer ───────────────────────────────────────
-    function attachHeadline() {
-        if (LITE) return;   // an infinite gradient sweep over text repaints every frame: not where memory is short
-        const h1 = document.querySelector('#page-home .hero h1');
-        if (h1) h1.classList.add('hfx-shimmer');
-        const rot = document.getElementById('hero-rotate');
-        if (rot) rot.classList.add('hfx-glow');
-    }
-
     /**
      * Run expensive idle animations only while they are actually visible.
      *
@@ -370,7 +361,7 @@ self.onmessage = (e) => {
 
     function boot() {
         attachHeroPointer();
-        attachViewportAnimations(); attachHeadline(); attachCountUp(); attachTilt();
+        attachViewportAnimations(); attachCountUp(); attachTilt();
         const apply = () => { if (onHome()) { startSparks(); attachReveal(); } else if (sparksStop) sparksStop(); };
         apply();
         const page = document.getElementById('page-home');

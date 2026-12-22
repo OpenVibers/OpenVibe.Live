@@ -84,6 +84,7 @@ function _dvrChatReplayBuild(payload, startMs) {
         rows.push({
             key, order: rows.length, kind: 'chat', offset: Math.max(0, offset),
             name: String(m.display_name || m.username || 'anon'),
+            is_ai: window.ovChatAiMark.isMessage(m),
             text: m.message == null ? '' : String(m.message),
         });
     }
@@ -218,6 +219,7 @@ function _dvrChatReplayRow(entry) {
     const text = document.createElement('span');
     text.className = 'dvr-chat-replay-text';
     text.textContent = entry.text;
+    if (entry.is_ai) row.insertAdjacentHTML('beforeend', window.ovChatAiMark.html(entry));
     row.appendChild(name);
     row.appendChild(text);
     return row;

@@ -56,8 +56,8 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000, onFresh } = {}) {
-    const key = _swrKey(path);
+async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } = {}) {
+    const key = _swrKey(cachePath);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
     if (cached && (cached.v !== _SWR_SCHEMA || typeof cached.at !== 'number' || !cached.d)) cached = null;
@@ -150,18 +150,58 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
-const HERO_AUTHORED_QUIP = 'No investors. No suits. Just vibes.';
 let _heroCopyPaused = false;
 
 function _setHeroAudience(copy, phrase) {
     if (!copy.audience.node || !copy.generated || !copy.authored) return;
-    // The authored span still reserves the first-paint height. The matching grid/visibility
-    // rules are in style.core.css as well as in the late full stylesheet.
+    // Both versions occupy the same slot from the first paint.
     copy.audience.node.textContent = phrase;
+    const act = document.getElementById('hero-activity');
+    const acts = _heroSloganView && _heroSloganView.activities;
+    if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
+    // screen moves (Chrome counted the old " for " as a layout shift).
+    for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);
     copy.authored.classList.toggle('is-standby', !!phrase);
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
     copy.generated.hidden = !phrase;
+    _fitHeroHeadline(copy);
+}
+
+// Shrink the visible line until it sits in two lines at the current column width and theme font. A long or localized
+// line stops at a readable size and wraps on: it's never cut.
+function _fitHeroHeadline(copy) {
+    const line = copy.generated?.hidden ? copy.authored : copy.generated;
+    if (!line?.clientWidth) return;
+    line.style.removeProperty('font-size');
+    line.style.alignSelf = 'center';   // its own height, not its place's
+    const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05;
+    const style = getComputedStyle(line);
+    let size = parseFloat(style.fontSize);
+    while (size > floor && line.offsetHeight > 2.5 * parseFloat(style.lineHeight)) {   // a third line
+        size = Math.max(floor, size - 2);
+        line.style.fontSize = size + 'px';
+    }
+    line.style.removeProperty('align-self');
+}
+
+// Keep room for the tallest line of the whole batch, so that a rotation never moves what is below. An ordinary batch
+// needs no more than the two lines the styles keep free.
+function _reserveHeroCopy(copy) {
+    const boxes = [[copy.audience, copy.authored?.parentElement], [copy.quip, copy.quip.node]];
+    for (const [track, box] of boxes) {
+        // A page someone comes back to shows its last batch: its room stays until an answer brings another, or none.
+        if (!box || (!track.values.length && track.kept === track.values)) continue;
+        track.kept = track.values;
+        box.style.removeProperty('min-height');
+        if (!track.values.length) continue;
+        const shown = track.node.textContent;
+        const heights = track.values.map((value) => { track.show(value); return box.getBoundingClientRect().height; });
+        track.show(track.values.includes(shown) ? shown : track.values[track.index]);
+        const tallest = Math.max(...heights);
+        if (tallest > Math.min(...heights) + 1) box.style.minHeight = tallest + 'px';
+    }
 }
 
 function _stopHeroCopyTimers(copy) {
@@ -177,7 +217,8 @@ function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
     const motion = document.documentElement.dataset.ovMotion;
-    const calm = motion === 'reduced' || (!motion && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    // The device's own setting decides only for Auto: someone who chose Full gets Full.
+    const calm = motion === 'reduced' || (motion !== 'full' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     const stopped = _heroCopyPaused || motion === 'off';
     for (const track of copy.tracks) {
         if (!track.node) continue;
@@ -193,36 +234,59 @@ function _syncHeroCopy(view) {
         const timer = track.timer = setInterval(function rotateHeroCopy() {
             if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden) return;
             track.index = (track.index + 1) % track.values.length;
+            const actNode = track === copy.audience ? document.getElementById('hero-activity') : null, actWas = actNode?.textContent;
             track.show(track.values[track.index]);
             // There's no blank frame preceding a word change. Calm rotates half as often
             // without fades; Off and Pause remove both clocks.
             if (!calm) {
                 track.animation?.cancel();
-                track.animation = track.node.animate?.([{ opacity: .8 }, { opacity: track.opacity }], { duration: 180 });
+                // 12-19: the audience and its activity roll up into place like a slot; the quip rises a little
+                const roll = track === copy.audience;
+                const frames = roll
+                    ? [{ opacity: .8, transform: 'translateY(.12em)' }, { opacity: track.opacity, transform: 'none', filter: 'none' }]
+                    : [{ opacity: .8, transform: 'translateY(3px)' }, { opacity: track.opacity, transform: 'none' }];
+                const timing = { duration: roll ? 460 : 380, easing: 'cubic-bezier(.2,.8,.2,1)' };
+                track.animation = track.node.animate?.(frames, timing);
+                if (actNode && actNode.textContent !== actWas) actNode.animate?.(frames, { ...timing, delay: 40 });   // only a new word rolls
             }
         }, track.interval * (calm ? 2 : 1));
     }
+    if (copy.tracks.some(t => t.node && t.kept !== t.values)) _reserveHeroCopy(copy);
     if (copy.button) {
         copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
+        copy.button.firstElementChild.dataset.ovIcon = _heroCopyPaused ? 'play' : 'pause';
     }
 }
 
 function _mountHeroCopy(view) {
     const find = id => view.page.querySelector('#' + id);
-    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: [], index: 0 });
+    const none = [];
+    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: none, kept: none, index: 0 });
     const audience = track('hero-rotate', 3000, 1);
     const quip = track('hero-quip', 5000, .92);
     const copy = view.copy = {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
+    const fit = () => { if (copy.authored) { _fitHeroHeadline(copy); _reserveHeroCopy(copy); } };
+    if (copy.authored) {
+        let width = 0;
+        copy.resize = new ResizeObserver(([box]) => {   // a new height is its own doing: only a new width is news
+            if (box.contentRect.width === width) return;
+            width = box.contentRect.width;
+            fit();
+        });
+        copy.resize.observe(copy.authored.parentElement);
+        document.fonts.ready.then(() => { if (_heroSlogansCurrent(view)) fit(); });
+    }
     audience.show = phrase => _setHeroAudience(copy, phrase);
     quip.show = phrase => { quip.node.textContent = phrase; };
     copy.sync = () => _syncHeroCopy(view);
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
-    window.addEventListener('ov:display', copy.sync);
+    copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
+    window.addEventListener('ov:display', copy.display);
 }
 
 
@@ -302,6 +366,7 @@ function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) {
  * the week before. "+66 7d" under a chip reading 66 said the same number twice.
  */
 function _heroWindowDeltaHTML(w, pw) {
+    if (w == null || pw == null) return '';
     w = Number(w); pw = Number(pw);
     if (!Number.isFinite(w) || !Number.isFinite(pw)) return '';
     const trend = _heroTrendHalf(w, pw);
@@ -311,7 +376,8 @@ function _heroWindowDeltaHTML(w, pw) {
 /** A running total's pair: what the last 7 days added, and how that compares with the 7 days before. */
 function _heroRecentDeltaHTML(rec, u = '') {
     if (!rec) return '';
-    const w = Number(rec.w), pw = Number(rec.pw);
+    const w = rec.w == null ? NaN : Number(rec.w);
+    const pw = rec.pw == null ? NaN : Number(rec.pw);
     if (!Number.isFinite(w)) return '';
     if (w === 0 && !Number.isFinite(pw)) return '';
     const prev = Number.isFinite(pw) ? `, against ${_fmtCount(pw)}${u} the seven days before` : '';
@@ -329,6 +395,7 @@ function _heroStatFmt(n) {
 function _heroCountUp(el, target) {
     const dur = 1100, start = performance.now();
     const step = (now) => {
+        if (Number(el.dataset.n) !== target) return;
         const t = Math.min(1, (now - start) / dur);
         el.textContent = _heroStatFmt(target * (1 - Math.pow(1 - t, 3)));
         if (t < 1) requestAnimationFrame(step); else el.textContent = _heroStatFmt(target);
@@ -338,11 +405,8 @@ function _heroCountUp(el, target) {
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
     catch (err) {
-        // A throw in here used to leave the hero showing a skeleton forever, with nothing in the
-        // console anyone would notice. Surface it and clear the placeholder instead.
+        // Keep the server-rendered stats if the enhancement fails.
         console.error('[hero] stat board failed to render', err);
-        const w = document.getElementById('hero-stats');
-        if (w) w.innerHTML = '';
     }
 }
 function _renderHeroStats(stats) {
@@ -486,11 +550,12 @@ function _renderHeroStats(stats) {
             recent: r.recent ? { d: r.recent.d, w: r.recent.w, m: r.recent.m, unit: r.unit || '' } : null,
             metric: r.metric || null,
         };
+        const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
         const clickable = !!r.metric;
         const aiNow = Number(r.ai) || 0;
         const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
         const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
-        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${r.num || 0}">0</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
+        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" ${unknown ? 'aria-label="Unavailable"' : `data-n="${r.num || 0}"`}>${unknown ? '—' : _heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${unknown ? '' : r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
     };
     // The full board is four groups and two dozen chips. Shown by default it pushed every live
     // stream on the site below the fold, and because it only arrives once the stats request lands
@@ -513,16 +578,31 @@ function _renderHeroStats(stats) {
         { key: 'users', metric: 'users', icon: 'fa-user-group', num: stats.users, label: 'Accounts', title: 'People with an account on OpenVibe.Live', recent: R.users },
         { key: 'hoursWatched', metric: 'hoursWatched', icon: 'fa-couch', num: stats.hoursWatched, label: 'Watch hrs', title: 'Hours people have spent watching streams here', recent: R.hoursWatched, unit: 'h' },
     ];
+    // 12-20 (the owner: "now super ugly and too long and not showing all the cool stats it used to show … improve, add
+    // more stats, organize and think about layout better and improve both desktop and mobile"): one compact dashboard.
+    // "Right now" (live, watching, chatted this week and the 24-hour viewers line) sits beside a dense grid of twelve
+    // totals, each with its week, instead of nine tall tiles in three labelled rows; the full board stays one tap away.
+    const byKey = (k) => HEADLINE.find((x) => x.key === k);
+    const byLabel = (label) => groups.flatMap((g) => g.rows).find((r) => r && r.label === label);
+    const spark = now.find((r) => r.spark);
+    const GRID = [byKey('anons'), byKey('users'), byKey('streamers'), byLabel('Follows'), byKey('chatMessages'), byKey('hoursWatched'),
+        byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
+        // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
+        // that number exists; never a zero for a number nobody answered (12-20 review).
+        (Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
+            || (stats.coinsEarned != null && byLabel('Coins earned'))
+            || (stats.pointsEarned != null && byLabel('Points earned'))
+            || null].filter(Boolean);
     // Always starts collapsed. Persisting "expanded" meant every reload rendered and counted up
     // two dozen extra chips before the page had finished loading, for a view the reader asked for
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip">${HEADLINE.map(chip).join('')}</div>
+        <div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join('')}</div>${spark ? spark.html : ''}</section><section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
-            <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+12</b></span><span class="hsk-t">this week</span></span>
-            <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsk-pair"><span class="hsp is-up"><i></i>8%</span><span class="hsp is-down"><i></i>8%</span></span><span class="hsk-t">vs before</span></span>
-            <span class="hsk" role="listitem" title="The average over the last 24 hours"><span class="hsp is-flat">avg 3</span><span class="hsk-t">24 h average</span></span>
+            <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
+            <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
+            <span class="hsk" role="listitem" title="The average over the last 24 hours"><span class="hsp is-flat">avg #</span><span class="hsk-t">a day</span></span>
             <span class="hsk" role="listitem" title="Nobody right now"><span class="hsp is-flat">quiet</span><span class="hsk-t">none right now</span></span>
         </div>
         <button type="button" class="hero-stat-more" id="hero-stat-more" aria-expanded="${open}" aria-controls="hero-stat-full">
@@ -590,18 +670,17 @@ function _renderHeroStats(stats) {
         // several hundred pixels short of where the board actually settles, and the animation
         // finished with a jump. Write the final text first, measure, animate, then count up from
         // zero over the top of it.
-        const pending = full.hidden ? [...full.querySelectorAll('.hero-stat-num:not([data-counted])')] : [];
+        const pending = full.hidden ? [...full.querySelectorAll('.hero-stat-num[data-n]:not([data-counted])')] : [];
         pending.forEach(el => { el.textContent = _heroStatFmt(parseInt(el.dataset.n, 10) || 0); });
         swap();
         pending.forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
     });
-    wrap.querySelectorAll('.hero-stat-strip .hero-stat-num').forEach(el => {
+    wrap.querySelectorAll('.hero-stat-strip .hero-stat-num[data-n]').forEach(el => {
         el.setAttribute('data-counted', '1');
         if (window.OVNum) OVNum.mount(el, parseInt(el.dataset.n, 10) || 0);
-        else _heroCountUp(el, parseInt(el.dataset.n, 10) || 0);
     });
     _startHeroStatsLive();
-    if (open) full.querySelectorAll('.hero-stat-num').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
+    if (open) full.querySelectorAll('.hero-stat-num[data-n]').forEach(el => { el.setAttribute('data-counted', '1'); _heroCountUp(el, parseInt(el.dataset.n, 10) || 0); });
     _heroBindInteractions(wrap);
 }
 
@@ -618,6 +697,29 @@ function _renderHeroStats(stats) {
  * backs off when a request fails so a server having a bad minute does not get hammered.
  */
 let _heroStatsTimer = null, _heroStatsBackoff = 0;
+function _acceptHeroStatsResult(view, request) {
+    if (!_heroSlogansCurrent(view) || request <= view.statsApplied) return false;
+    view.statsApplied = request;
+    return true;
+}
+
+function _markHeroChatStatsStale(wrap, stale) {
+    const suffix = ' — last confirmed count';
+    wrap?.querySelectorAll('[data-stat="weeklyActive"], [data-stat="chatMessages"]').forEach(chip => {
+        const number = chip.querySelector('.hero-stat-num');
+        const mark = stale && !!number && number.textContent !== '—';
+        if (mark === chip.hasAttribute('data-stat-stale')) return;
+        chip.toggleAttribute('data-stat-stale', mark);
+        const label = chip.getAttribute('aria-label');
+        if (mark) {
+            chip.insertAdjacentHTML('beforeend', '<span class="hero-stat-delta is-flat hero-stat-stale-note" title="Last confirmed count">Stale</span>');
+            if (label) chip.setAttribute('aria-label', label + suffix);
+        } else {
+            chip.querySelector('.hero-stat-stale-note')?.remove();
+            if (label?.endsWith(suffix)) chip.setAttribute('aria-label', label.slice(0, -suffix.length));
+        }
+    });
+}
 function _startHeroStatsLive() {
     if (_heroStatsTimer) return;
     const BASE = 10000;
@@ -626,24 +728,38 @@ function _startHeroStatsLive() {
         const home = document.getElementById('page-home');
         // Nothing to update, or nobody looking at it: skip the request entirely.
         if (!wrap || !home || !home.classList.contains('active') || document.hidden) return schedule(BASE);
+        const view = _heroSloganView;
+        if (!view) return schedule(BASE);
+        const request = ++view.statsRequest;
+        const timer = _heroStatsTimer;
+        const next = (ms) => { if (_heroStatsTimer === timer) schedule(ms); };
         try {
-            const d = await api('/home/stats-live');
+            const d = await api('/home/stats-live?chat=fresh');
+            if (!d || !Object.hasOwn(d, 'chatMessages')) throw new Error('Missing live stats');
+            if (!_acceptHeroStatsResult(view, request)) return next(BASE);
             _heroStatsBackoff = 0;
+            const counts = _heroChatStats(d);
+            view.liveStats = counts;
+            view.statsStale = false;
+            _markHeroChatStatsStale(wrap, false);
+
             // Deltas move too — refresh them in place rather than rebuilding the chip.
             const DELTA_FOR = {
-                users: d.recent?.users, anons: d.recent?.anons,
-                chatMessages: d.recent?.messages,
-                streamers: d.recent?.streamers,
-                liveSessions: d.recent?.sessions,
-                hoursWatched: d.recent?.hoursWatched,
+                users: counts.recent?.users, anons: counts.recent?.anons,
+                chatMessages: counts.recent?.messages,
+                streamers: counts.recent?.streamers,
+                liveSessions: counts.recent?.sessions,
+                hoursWatched: counts.recent?.hoursWatched,
             };
-            // A seven-day figure's pill is only its comparison with the week before: rebuilt whole when it changes.
-            const WINDOWED = { weeklyActive: [d.weeklyActive, d.prevWeeklyActive] };
-            for (const [key, [w, pw]] of Object.entries(WINDOWED)) {
-                const html = _heroWindowDeltaHTML(w, pw);
-                if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
-            }
+            // Keep the same chip and focus in both views. One unknown window hides the comparison
+            // without hiding a verified count; a later complete pair can restore the pill.
+            const comparison = _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+            wrap.querySelectorAll('[data-stat="weeklyActive"]').forEach(chip => {
+                const pill = chip.querySelector('.hero-stat-delta');
+                if (!comparison) pill?.remove();
+                else if (!pill) chip.insertAdjacentHTML('beforeend', comparison);
+                else if (pill.outerHTML !== comparison) pill.outerHTML = comparison;
+            });
             // The two instantaneous readings are re-rendered whole: their pill is a percentage
             // against a moving baseline, not a running total, so patching one number isn't enough.
             const cc = d.concurrency || {};
@@ -661,9 +777,19 @@ function _startHeroStatsLive() {
                 if (!html) continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
             }
-            for (const [key, value] of Object.entries(d || {})) {
+            for (const [key, value] of Object.entries(counts)) {
                 if (key === 'recent') continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
+                    if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
+                        delete el.dataset.n;
+                        delete el.dataset.shape;
+                        el.classList.remove('ovnum', 'is-up', 'is-down');
+                        el.setAttribute('aria-label', 'Unavailable');
+                        if (el.textContent !== '—') el.textContent = '—';
+                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta')?.remove();
+                        return;
+                    }
+                    el.removeAttribute('aria-label');
                     if (Number(el.dataset.n) === Number(value)) return;
                     if (window.OVNum) OVNum.set(el, value); else el.textContent = _heroStatFmt(value);
                     el.dataset.n = String(value);
@@ -686,10 +812,13 @@ function _startHeroStatsLive() {
                 }
                 chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
             });
-            schedule(BASE);
+            next(BASE);
         } catch {
+            if (!_acceptHeroStatsResult(view, request)) return next(BASE);
+            view.statsStale = true;
+            _markHeroChatStatsStale(wrap, true);
             _heroStatsBackoff = Math.min(6, _heroStatsBackoff + 1);
-            schedule(BASE * (1 + _heroStatsBackoff));
+            next(BASE * (1 + _heroStatsBackoff));
         }
     };
     const schedule = (ms) => { clearTimeout(_heroStatsTimer); _heroStatsTimer = setTimeout(tick, ms); };
@@ -768,17 +897,20 @@ function _heroFloatFill(el, item) {
     el.classList.remove('hero-float--live', 'hero-float--vod', 'hero-float--clip', 'hero-float--paste');
     el.classList.add('hero-float', 'hero-float--' + (item.kind || 'vod'));
 }
-function _heroCollagePositions(n) {
+// Cards stay out of the copy: the middle of the hero, and beside the headline (its top quarter) the whole text column.
+function _heroCollagePositions(n, width) {
+    const card = 18200 / width, column = Math.min(40, 38000 / width);   // the widest card and half the column, in %
     const pos = [];
     let guard = 0;
     while (pos.length < n && guard++ < 500) {
         const left = Math.random() * 90 + 2;
         const top = Math.random() * 80 + 2;
-        if (left > 25 && left < 75 && top > 20 && top < 78) continue; // keep the center clear for the copy
+        if (left > 25 && left < 75 && top > 20 && top < 78) continue;
+        if (top < 26 && left + card > 50 - column && left < 50 + column) continue;
         if (pos.some(p => Math.hypot(p.left - left, (p.top - top) * 0.65) < 13)) continue;
         pos.push({ left, top });
     }
-    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: Math.random() * 82 + 2 });
+    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: 80 + Math.random() * 6 });
     return pos;
 }
 // One AI moment frame at a time as the full-bleed hero background, cross-fading (Ken Burns)
@@ -832,7 +964,7 @@ function renderHeroCollage(media) {
     const reduce = window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off');
     const w = window.innerWidth || 1200;
     const count = Math.min(media.length, w < 640 ? 5 : w < 1024 ? 8 : 12);
-    const positions = _heroCollagePositions(count);
+    const positions = _heroCollagePositions(count, w);
     const cards = [];
     for (let i = 0; i < count; i++) {
         const el = document.createElement('a');
@@ -897,17 +1029,6 @@ function _heroParallaxInit() {
 }
 
 // ── Hero data: stats + collage + AI slogans (falls back gracefully) ──
-function _cleanAudiences(arr) {
-    if (!Array.isArray(arr)) return [];
-    return arr.filter(s => typeof s === 'string')
-        .map(s => s
-            .replace(/^\s*(live\s*-?\s*)?streaming\s+for\s+/i, '')  // strip a baked-in "live streaming for"
-            .replace(/^\s*for\s+/i, '')
-            .replace(/[\s,.\-–—:]*(for\s+)?(live\s*-?\s*)?stream(ing|ers|s)?\s*$/i, '') // …or a trailing "live streaming"
-            .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
-            .replace(/[.!,;:]+$/, ''))
-        .filter(s => s && s.length <= 60 && !/\b(live\s*-?\s*)?stream(ing|s)?\b|\blivestream/i.test(s));
-}
 let _heroSloganView = null;
 function _heroSlogansCurrent(view) {
     return _heroSloganView === view && view.page.classList.contains('active')
@@ -921,45 +1042,140 @@ function _stopHeroSlogans(view) {
     clearTimeout(view.overdue);
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
-    window.removeEventListener('ov:display', copy.sync);
+    copy.resize?.disconnect();
+    window.removeEventListener('ov:display', copy.display);
     copy.button?.removeEventListener('click', copy.toggle);
     if (copy.button) copy.button.hidden = true;
-    copy.audience.show('');
-    if (copy.quip.node) copy.quip.show(HERO_AUTHORED_QUIP);
-    _showSloganTimer(view.timer, false);
 }
-function _applyHeroSlogans(view, batch) {
-    if (!_heroSlogansCurrent(view) || batch?.ai !== true || !Number.isSafeInteger(batch.updated_at)
-        || batch.updated_at <= view.updatedAt || !Number.isSafeInteger(batch.next_at) || batch.next_at <= batch.updated_at) return false;
-    // The API also sends authored arrays on ai:false. Only a real, dated batch can replace either line.
-    const words = _cleanAudiences(batch.audiences);
-    const quips = Array.isArray(batch.quips) ? batch.quips.filter(q => typeof q === 'string' && q.trim() && q.length <= 120) : [];
-    if (!words.length && !quips.length) return false;
+function _applyHeroSlogans(view, input) {
+    if (!_heroSlogansCurrent(view)) return false;
+    const observed = input?.observed_at;
+    if (Number.isSafeInteger(observed) && observed < view.observedAt) return false;
+    const copy = view.copy;
+    const say = view.page.querySelector('#hero-say');
+    if (input?.state === 'disabled') {
+        if (Number.isSafeInteger(observed)) {
+            view.observedAt = observed;
+            if (copy.authored) copy.authored.dataset.heroObservedAt = String(observed);
+        }
+        if (view.withdrawn) return false;
+        view.withdrawn = true;
+        if (copy.authored) copy.authored.dataset.heroWithdrawn = 'true';
+        view.confirmed = false;
+        view.activities = [];
+        _stopHeroCopyTimers(copy);
+        for (const track of copy.tracks) {
+            track.next = null;
+            track.values = [];
+        }
+        copy.audience.show('');
+        if (copy.quip.node) copy.quip.show(copy.quip.node.dataset.authoredCopy);
+        say?.classList.remove('is-ai');
+        _syncHeroCopy(view);
+        startSloganCountdown(view, null);
+        return true;
+    }
+
+    const batch = OVHomeHeroCopy.parse(input);
+    if (!batch || batch.updated_at < view.updatedAt || (batch.updated_at === view.updatedAt && view.confirmed)
+        || (view.withdrawn && (!Number.isSafeInteger(observed) || observed <= view.observedAt))) return false;
+    view.withdrawn = false;
+    view.confirmed = true;
+    if (Number.isSafeInteger(observed)) view.observedAt = observed;
     view.updatedAt = batch.updated_at;
-    if (words.length) view.copy.audience.next = [...new Set(words)];
-    if (quips.length) view.copy.quip.next = [...new Set(quips)];
+    if (copy.authored) {
+        delete copy.authored.dataset.heroWithdrawn;
+        copy.authored.dataset.heroRevision = String(view.updatedAt);
+        copy.authored.dataset.heroObservedAt = String(view.observedAt);
+    }
+    view.activities = batch.activities;
+    for (const [track, values, fallback] of [
+        [copy.audience, batch.audiences, ''],
+        [copy.quip, batch.quips, copy.quip.node?.dataset.authoredCopy],
+    ]) {
+        if (!track.node) continue;
+        if (values.length) track.next = values;
+        else {
+            track.next = null;
+            track.values = [];
+            track.show(fallback);
+        }
+    }
     _syncHeroCopy(view);
     startSloganCountdown(view, batch.next_at);
+    say?.classList.toggle('is-ai', batch.quips.length > 0);
     return true;
 }
+
+function _heroChatStats(stats) {
+    return {
+        ...stats,
+        weeklyActive: stats.weeklyActive ?? null,
+        prevWeeklyActive: stats.prevWeeklyActive ?? null,
+        chatMessages: stats.chatMessages ?? null,
+    };
+}
+
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
-    const view = _heroSloganView = { page, timer, updatedAt: 0, loading: true, clock: null, retry: null, overdue: null };
+    const view = _heroSloganView = {
+        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null, statsStale: false,
+        loading: true, clock: null, retry: null, overdue: null,
+    };
     _mountHeroCopy(view);
+    view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
+    view.observedAt = Number(view.copy.authored?.dataset.heroObservedAt) || 0;
+    view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
     window.ov?.scope?.()?.onDispose?.(() => _stopHeroSlogans(view));
-    startSloganCountdown(view, null);
-    // Cached stats/collage still paint immediately; never treat ordinary SWR bytes as a confirmed batch.
+    startSloganCountdown(view, Number(timer?.dataset.nextAt) || null);
+    // The cached collage can paint immediately. Stats from an earlier visit must
+    // not override this page's confirmed counts or turn unavailable into a number.
+    const request = ++view.statsRequest;
+    let receivedStats = false;
     try {
-        await apiSWR('/home/hero', (data) => { if (_heroSlogansCurrent(view)) _renderHeroData(data); }, {
+        await apiSWR('/home/hero?chat=fresh', (data, cached) => {
+            if (cached && _heroSlogansCurrent(view)) _renderHeroData({ media: data?.media, moments: data?.moments });
+        }, {
             ttl: 15 * 60 * 1000,
-            onFresh: (data) => _applyHeroSlogans(view, data?.slogans),
+            // The cached collage is compatible with earlier responses.
+            cachePath: '/home/hero',
+            // Even a byte-identical fresh response confirms the current counts.
+            onFresh: (data) => {
+                if (!_heroSlogansCurrent(view)) return;
+                receivedStats = data?.stats != null && Object.hasOwn(data.stats, 'chatMessages');
+                let stats = receivedStats ? _heroChatStats(data.stats) : null;
+                if (stats) {
+                    // Only the full response can build the board. A newer poll still owns its
+                    // live counts and outage state, so overlay those before mounting the board.
+                    if (_acceptHeroStatsResult(view, request)) {
+                        view.liveStats = null;
+                        view.statsStale = false;
+                    } else if (view.liveStats) {
+                        const live = view.liveStats;
+                        stats = { ...stats, ...live, recent: { ...stats.recent, ...live.recent } };
+                    }
+                }
+                _renderHeroData({ ...data, stats });
+                if (stats && view.statsStale) _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+                _applyHeroSlogans(view, data?.slogans);
+            },
         });
     } catch { /* authored copy or a previously accepted batch stands */ }
-    finally { view.loading = false; }
+    finally {
+        view.loading = false;
+        // A cached collage can make apiSWR resolve even when the fresh request failed.
+        if (!receivedStats && _acceptHeroStatsResult(view, request)) {
+            view.statsStale = true;
+            _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+        }
+        // Recover the SSR counts through the live stats endpoint, even when the
+        // initial hero request failed and no cached stats were rendered.
+        if (_heroSlogansCurrent(view) && page.querySelector('#hero-stats .hero-stat-num')) _startHeroStatsLive();
+    }
 }
-// The hero is drawn from last visit's copy, then again when the fresh one lands (apiSWR). The collage places its cards
+// The collage can be drawn from last visit's data, then again when the fresh one lands (apiSWR). The collage places its cards
 // at random, so the same pictures drawn twice jumped to new places, and a tablet spent ~30 ms on it each time (11-28,
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
@@ -974,8 +1190,7 @@ function _renderHeroData(data) {
 }
 
 // Playful countdown and one bounded recovery loop for the current home view.
-const SLOGAN_OVERDUE_HIDE_MS = 10 * 60 * 1000;
-// Keep the first-paint slot the same size without announcing or drawing stale timer copy.
+// Hide stale timer copy and reclaim the space until there is a new countdown.
 function _showSloganTimer(el, visible) {
     if (!el) return;
     if (visible) {
@@ -1005,8 +1220,9 @@ function startSloganCountdown(view, nextAt) {
             if (view.updatedAt === previous) ensureRefreshPoll(Math.min(delay * 2, 300_000));
         }, delay);
     };
+    if (nextAt) el.dataset.nextAt = String(nextAt);
+    else delete el.dataset.nextAt;
     if (!nextAt) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
-    const pad = (n) => String(n).padStart(2, '0');
     const tick = () => {
         if (!_heroSlogansCurrent(view)) { _stopHeroSlogans(view); return; }
         const now = Date.now();
@@ -1014,31 +1230,29 @@ function startSloganCountdown(view, nextAt) {
         if (ms <= 0) {
             if (view.clock !== null) { clearInterval(view.clock); view.clock = null; }
             ensureRefreshPoll();
-            if (now - nextAt > SLOGAN_OVERDUE_HIDE_MS) {
+            if (now - nextAt > OVHomeHeroCopy.overdueHideMs) {
                 _showSloganTimer(el, false);
                 if (view.overdue !== null) { clearTimeout(view.overdue); view.overdue = null; }
                 return;
             }
             _showSloganTimer(el, true);
-            el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> brewing fresh slogans…`;
+            el.textContent = 'brewing fresh slogans…';
             if (view.overdue === null) {
-                view.overdue = setTimeout(tick, Math.max(1000, nextAt + SLOGAN_OVERDUE_HIDE_MS - now + 50));
+                view.overdue = setTimeout(tick, Math.max(1000, nextAt + OVHomeHeroCopy.overdueHideMs - now + 50));
             }
             return;
         }
         _showSloganTimer(el, true);
-        const s = Math.floor(ms / 1000) % 60, m = Math.floor(ms / 60000) % 60, h = Math.floor(ms / 3600000);
-        const clock = `${pad(h)}:${pad(m)}:${pad(s)}`;
-        // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
-        // second re-created the icon element and was the largest remaining source of idle DOM churn
-        // on the home page (20 of 82 mutations in a 20s idle sample).
+        const clock = OVHomeHeroCopy.clock(ms);
+        // Keep one clock text node for the whole countdown.
         let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> next fresh batch of memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
+        if (!b) { el.innerHTML = `new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
         if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
         else b.textContent = clock;
     };
     tick();
     if (nextAt > Date.now()) view.clock = setInterval(tick, 1000);
+    ensureRefreshPoll();
 }
 
 // The "Streaming the way it should be" About block is collapsed by default — but expanded for
@@ -1382,7 +1596,8 @@ function _ovnetOpenMenu(line) {
     if (!menu) return;
     const bar = document.querySelector('.openvibe-navbar.ovnav-hide');
     if (bar) bar.classList.remove('ovnav-hide');
-    const still = document.documentElement.dataset.ovMotion === 'off' || (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const motion = document.documentElement.dataset.ovMotion;
+    const still = motion === 'off' || (motion !== 'full' && window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
     const press = () => {
         menu.classList.add('ovnet-point');
         setTimeout(() => { menu.classList.remove('ovnet-point'); }, 900);
@@ -1589,165 +1804,137 @@ async function loadHome() {
     startHomeRefresh(); // live grid + sections auto-update in real time
 }
 
-/* ── A glimpse of the feed (plan §V.1, the owner's #800; 12-18 H1) ──
-   The newest few items of the network's public feed under Live Now, fetched as the section comes within 800 px of the
-   screen: 3 cards on a phone and 6 in two columns on a computer, newest first, each its own card from its own site. The
-   feed API pages are time stretches, so we follow a few pages until the cards are filled and never drop a card for
-   variety; the last item is the way into the menu's Feed. A feed that does not answer takes the section away. */
-let _feedGlimpseOn = false;
+/* ── A glimpse of the same Feed as the menu (plan §V.1) ── */
+const _homeFeedGlimpses = new WeakMap();
 const HOME_FEED_TIMEOUT_MS = 8000;
+const HOME_FEED_RECENT_MS = 60000;
+
 function openHomeFeed() {
     if (window.OpenVibeNavbar && typeof OpenVibeNavbar.openSearch === 'function') { OpenVibeNavbar.openSearch('', 'feed'); return; }
     location.href = 'https://openvibe.network/feed';
 }
-function _homeFgUrl(value) {
-    const raw = String(value == null ? '' : value).trim();
-    if (!raw) return '';
-    try { const u = new URL(raw, 'https://openvibe.network'); return /^https?:$/.test(u.protocol) ? u.href : ''; } catch { return ''; }
+
+function _homeFeedMount(feed, glimpse, viewerKey) {
+    const el = document.createElement('div');
+    const entry = { el, viewerKey, until: Infinity, ready: null };
+    entry.ready = new Promise((resolve) => {
+        let observer, timer, ended = false;
+        const finish = (ready) => {
+            if (ended) return;
+            ended = true;
+            observer?.disconnect(); clearTimeout(timer);
+            entry.until = Date.now() + (ready ? HOME_FEED_RECENT_MS : 0);
+            resolve(ready);
+        };
+        const check = () => {
+            if (el.querySelector('.ovfd-glimpse-more')) { finish(true); return; }
+            // Shared leaves its partial page in place when a later page fails. Keep the actual
+            // Shared cards (not copies) and their actions, plus Live's usual way into the full feed.
+            const tail = el.querySelector('.ovfd-more > .ovh-note');
+            if (!tail) return;
+            const cards = el.querySelector('.ovfd-list')?.children.length;
+            if (!cards) { finish(false); return; }
+            const button = document.createElement('button');
+            button.className = 'ovfd-glimpse-more'; button.type = 'button'; button.textContent = 'Open the feed';
+            button.addEventListener('click', openHomeFeed); tail.replaceWith(button);
+            finish(true);
+        };
+        // The pinned Shared feed owns its transport and may finish late. Its one instance only
+        // writes to this private mount. After the deadline that element can never rejoin the page.
+        timer = setTimeout(() => finish(false), HOME_FEED_TIMEOUT_MS);
+        try {
+            if (typeof MutationObserver === 'function') { observer = new MutationObserver(check); observer.observe(el, { childList: true, subtree: true }); }
+            const nav = window.OpenVibeNavbar;
+            feed(el, {
+                glimpse, moreLabel: 'Open the feed', onMore: openHomeFeed, feedMissing: () => finish(false),
+                // The homepage already displays the public counts; the menu owns its preview-view beacons.
+                views: false,
+                get user() { return viewerKey && _homeFeedViewerKey() === viewerKey ? currentUser : null; },
+                get token() { return viewerKey && _homeFeedViewerKey() === viewerKey ? nav?.token?.() : null; },
+                sibling: (file) => nav?.sibling?.(file) || ov.url('/shared/' + file),
+                mountIcons: (box) => window.OpenVibeIcons?.mount?.(box),
+            });
+            check();
+        } catch { finish(false); }
+    });
+    return entry;
 }
-function _homeFgHue(value) {
-    let h = 0; for (const ch of String(value || 'openvibe')) h = (h * 31 + ch.codePointAt(0)) % 360;
-    return h;
+
+function _homeFeedViewerKey() {
+    const p = typeof currentUser !== 'undefined' ? currentUser : null;
+    return p && !p.is_anon ? String(p.subject_id || p.id || '') : '';
 }
-function _homeFgWhen(value) {
-    if (!value) return '';
-    if (typeof timeAgo === 'function') { try { const s = timeAgo(value); if (s) return s; } catch { /* fall back */ } }
-    const t = Date.parse(String(value)); if (!Number.isFinite(t)) return '';
-    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
-    if (m < 60) return m <= 1 ? 'just now' : `${m} min ago`;
-    const h = Math.round(m / 60); if (h < 24) return `${h} h ago`;
-    const d = Math.round(h / 24); return d === 1 ? 'yesterday' : `${d} d ago`;
-}
-function _homeFgCard(item) {
-    const url = _homeFgUrl(item && item.url);
-    if (!url) return null;
-    const site = String((item && (item.site_name || item.label || item.site)) || 'OpenVibe').trim() || 'OpenVibe';
-    const kind = String((item && item.kind) || '').toLowerCase();
-    const title = String((item && item.title) || '').trim();
-    const body = String((item && item.text) || '').trim();
-    const card = document.createElement('a');
-    card.className = 'home-fg-card';
-    card.href = url;
-    const head = document.createElement('span'); head.className = 'home-fg-head';
-    const siteBox = document.createElement('span'); siteBox.className = 'home-fg-site';
-    const mark = document.createElement('span'); mark.className = 'home-fg-mark';
-    mark.style.setProperty('--h', String(_homeFgHue((item && item.site) || site)));
-    mark.setAttribute('aria-hidden', 'true');
-    const markName = site.replace(/^OpenVibe\.?\s*/i, '').trim() || site;
-    mark.textContent = markName.charAt(0).toUpperCase();
-    const name = document.createElement('span'); name.className = 'home-fg-site-name'; name.textContent = site;
-    siteBox.append(mark, name);
-    if (kind === 'live' && item && item.live_now) { const live = document.createElement('span'); live.className = 'home-fg-live'; live.textContent = 'LIVE'; siteBox.append(live); }
-    const when = _homeFgWhen(item && item.at);
-    head.append(siteBox);
-    if (when) { const time = document.createElement('span'); time.className = 'home-fg-time'; time.textContent = when; head.append(time); }
-    card.append(head);
-    const thumb = _homeFgUrl(item && item.media && item.media.thumb);
-    if (thumb && /^https:/i.test(thumb)) {
-        const media = document.createElement('span'); media.className = 'home-fg-media';
-        const img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = thumb;
-        img.addEventListener('error', () => media.remove());
-        media.append(img); card.append(media);
-    }
-    const heading = document.createElement('strong'); heading.className = 'home-fg-title';
-    heading.textContent = title || body || `${site} on OpenVibe`;
-    card.append(heading);
-    if (title && body && body !== title) { const p = document.createElement('span'); p.className = 'home-fg-text'; p.textContent = body; card.append(p); }
-    const actor = item && item.actor && item.actor.name && !/^system$/i.test(String(item.actor.name)) ? String(item.actor.name) : '';
-    if (actor && actor.toLowerCase() !== site.toLowerCase()) { const by = document.createElement('span'); by.className = 'home-fg-by'; by.textContent = actor; card.append(by); }
-    return card;
-}
-async function _homeFgFetchJson(url, timeout) {
-    const ms = Math.max(250, Number(timeout) || HOME_FEED_TIMEOUT_MS);
-    const init = { credentials: 'omit', headers: { Accept: 'application/json' } };
-    let ctrl = null, timer = null;
-    if (typeof AbortController === 'function') { ctrl = new AbortController(); init.signal = ctrl.signal; }
-    const work = (async () => {
-        const r = await fetch(url, init);
-        if (!r || !r.ok) throw new Error('feed unavailable');
-        return await r.json();
-    })();
-    try {
-        return await Promise.race([
-            work,
-            new Promise((_, reject) => {
-                timer = setTimeout(() => { try { if (ctrl) ctrl.abort(); } catch { /* */ } reject(new Error('feed timed out')); }, ms);
-            }),
-        ]);
-    } finally { if (timer) clearTimeout(timer); }
-}
+
 function loadHomeFeedGlimpse() {
     const section = document.getElementById('home-feed-glimpse');
     const list = document.getElementById('home-feed-glimpse-list');
-    if (!section || !list || _feedGlimpseOn) return;
-    _feedGlimpseOn = true;
-    const feedBase = 'https://openvibe.network/api/frame/feed';
-    const wideQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 700px)') : null;
-    const wanted = () => (wideQuery && wideQuery.matches) ? 6 : 3;
-    const seen = new Set(), got = [];
-    let cursor = null, pages = 0, done = false, loading = false, started = false;
-
-    const render = () => {
-        const want = wanted();
-        got.sort((a, b) => {
-            const ta = Date.parse(String((a && a.at) || '')), tb = Date.parse(String((b && b.at) || ''));
-            const fa = Number.isFinite(ta), fb = Number.isFinite(tb);
-            if (fa && fb) return tb - ta;
-            if (fa !== fb) return fa ? -1 : 1;
-            return 0;
-        });
-        const grid = document.createElement('div'); grid.className = 'home-fg-list';
-        for (const x of got.slice(0, want)) { const c = _homeFgCard(x); if (c) grid.append(c); }
-        if (!grid.children.length) { if (!got.length) section.hidden = true; return; }
-        const more = document.createElement('button'); more.type = 'button'; more.className = 'home-fg-more'; more.textContent = 'Open the feed';
-        more.addEventListener('click', openHomeFeed);
-        list.textContent = '';
-        list.classList.add('is-ready');
-        list.append(grid, more);
-        if (window.OpenVibeIcons) { try { OpenVibeIcons.mount(list); } catch { /* the marks stay letters */ } }
+    if (!section || !list || !window.ov) return;
+    const scope = ov.scope();
+    let state = _homeFeedGlimpses.get(list);
+    if (!state) {
+        state = { scope: null, sizes: new Map(), skeleton: list.firstElementChild?.cloneNode(true) };
+        _homeFeedGlimpses.set(list, state);
+    }
+    if (state.scope === scope) return;
+    state.scope = scope;
+    let near = false, serial = 0, ownComments = null;
+    const wide = window.matchMedia('(min-width: 700px)');
+    const live = () => !scope.disposed && list.isConnected && _homeIsActive();
+    const wait = () => {
+        section.hidden = false; list.classList.remove('is-ready');
+        list.replaceChildren(...(state.skeleton ? [state.skeleton.cloneNode(true)] : []));
     };
-
-    const loadMore = async () => {
-        if (loading || done || !started) return;
-        loading = true;
-        const deadline = Date.now() + HOME_FEED_TIMEOUT_MS;
+    const mount = async () => {
+        if (!near || !live()) return;
+        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        let entry = state.sizes.get(glimpse);
+        if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
+        if (!entry || list.firstElementChild !== entry.el) wait();
+        let scriptDeadline;
         try {
-            while (!done && pages < 4 && got.length < wanted()) {
-                const remaining = deadline - Date.now();
-                if (remaining <= 0) { done = true; break; }
-                const url = `${feedBase}?limit=12${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-                let j = null;
-                try { j = await _homeFgFetchJson(url, Math.min(6000, remaining)); }
-                catch (err) { done = true; break; }
-                pages++;
-                const items = j && Array.isArray(j.items) ? j.items : [];
-                for (const x of items) {
-                    if (!x || !_homeFgUrl(x.url)) continue;
-                    const key = x.id != null ? `id:${x.id}` : `u:${x.url}|${x.at || ''}`;
-                    if (seen.has(key)) continue;
-                    seen.add(key); got.push(x);
-                }
-                cursor = j && j.next_cursor != null && j.next_cursor !== '' ? String(j.next_cursor) : null;
-                if (!cursor) done = true;
+            // The menu may already have loaded this exact Shared module; don't ask for it again.
+            if (!window.OpenVibeHome?.glimpse) {
+                await Promise.race([
+                    ov.load('homeFeedGlimpse'),
+                    new Promise((_, reject) => { scriptDeadline = scope.timeout(() => reject(new Error('Shared feed did not load')), HOME_FEED_TIMEOUT_MS); }),
+                ]);
             }
-        } finally { loading = false; }
-        render();
+            if (!live() || id !== serial) return;
+            const feed = window.OpenVibeHome?.feed;
+            if (typeof feed !== 'function' || !window.OpenVibeHome.glimpse) throw new Error('Shared feed unavailable');
+            if (!entry) { entry = _homeFeedMount(feed, glimpse, viewerKey); state.sizes.set(glimpse, entry); }
+            const ready = await entry.ready;
+            if (!live() || id !== serial) return;
+            if (!ready) { section.hidden = true; list.replaceChildren(); return; }
+            list.classList.add('is-ready');
+            if (list.firstElementChild !== entry.el) list.replaceChildren(entry.el);
+        } catch { if (live() && id === serial) { section.hidden = true; list.replaceChildren(); } }
+        finally { clearTimeout(scriptDeadline); }
     };
-
-    const onWidthChange = () => {
-        if (!started || !got.length) return;
-        if (got.length >= wanted() || done) render();
-        else loadMore();
-    };
-    const start = () => {
-        if (started) return;
-        started = true;
-        if (wideQuery && typeof wideQuery.addEventListener === 'function') wideQuery.addEventListener('change', onWidthChange);
-        else if (wideQuery && typeof wideQuery.addListener === 'function') wideQuery.addListener(onWidthChange);
-        loadMore();
-    };
+    function closeComments() {
+        ownComments?.querySelector('button[aria-label="Close"]')?.click();
+        ownComments = null;
+    }
+    scope.listen(list, 'click', (event) => {
+        // Only close the body-level Shared comment sheet owned by this route's feed.
+        if (event.defaultPrevented && event.target.closest?.('.ovfd-reply')) {
+            ownComments = document.querySelector('.ovfd-sheet-wrap:not(.is-leaving)');
+        }
+    });
+    scope.onDispose(() => {
+        closeComments();
+        // A hidden SPA page must not keep a preview video playing or accept an older route's paint.
+        list.querySelectorAll('video').forEach((video) => video.pause());
+        list.replaceChildren();
+    });
+    scope.listen(wide, 'change', mount);
+    scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
+    wait();
+    const start = () => { if (!near && live()) { near = true; void mount(); } };
     if (typeof IntersectionObserver !== 'function') { start(); return; }
-    const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); } }, { rootMargin: '800px 0px' });
+    const io = scope.observe(new IntersectionObserver((es) => {
+        if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); }
+    }, { rootMargin: '800px 0px' }));
     io.observe(section);
 }
 
@@ -1756,6 +1943,36 @@ async function loadHomePulse() {
     try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
 }
 function _renderHomePulse(p) {
+    /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
+     *  and the ink that reads on it: white or near-black, whichever keeps 4.5:1 on both ends of the face's gradient (the
+     *  colour, and the colour 22 % darker); a colour where neither does is darkened until white does (12-20 review: white
+     *  on a white profile colour was 1:1, on a drawn amber 1.8:1). */
+    function _faceTint(face, p) {
+        const hex = String((p && p.profile_color) || '');
+        let rgb;
+        if (/^#[0-9a-f]{6}$/i.test(hex)) rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+        else {
+            const name = String((p && (p.username || p.display_name || p.name)) || '');
+            let h = 0;
+            for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360;
+            const sat = 0.62, li = 0.5, amp = sat * Math.min(li, 1 - li), k = (n) => (n + h / 30) % 12;
+            rgb = [0, 8, 4].map((n) => Math.round(255 * (li - amp * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1)))));
+        }
+        const lum = (c) => c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
+            .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+        const ratio = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const INK = 0.0056;   // #111
+        let white = 0, dark = 0;
+        for (let step = 0; step < 16; step++) {
+            const ends = [lum(rgb), lum(rgb.map((v) => v * 0.78))];
+            white = Math.min(...ends.map((L) => ratio(1, L)));
+            dark = Math.min(...ends.map((L) => ratio(L, INK)));
+            if (white >= 4.6 || dark >= 4.6) break;
+            rgb = rgb.map((v) => Math.round(v * 0.9));
+        }
+        face.style.setProperty('--face-tint', `rgb(${rgb.join(' ')})`);
+        face.classList.toggle('is-light', dark > white);
+    }
     if (!p) return;
 
     // The hero one-liner ("shipped 5m ago: …") is the network's shared view (openvibe-shared
@@ -1793,13 +2010,19 @@ function _renderHomePulse(p) {
             face.classList.add('is-glyph');
         } else if (person.avatar_url) {
             const img = document.createElement('img');
-            img.src = person.avatar_url;
+            const avatar = String(person.avatar_url);
+            // Legacy Twitch pictures use the same image proxy as the home digest.
+            img.src = avatar.startsWith('https://static-cdn.jtvnw.net/')
+                ? `/api/img-proxy?url=${encodeURIComponent(avatar)}`
+                : avatar;
             img.alt = '';
             img.loading = 'lazy';
-            img.onerror = () => { img.remove(); face.textContent = initial; };
+            // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
+            // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
+            img.onerror = () => { img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
             face.append(img);
             face.classList.add('has-pic');
-        } else face.textContent = initial;
+        } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;
         if (person.username && person.display_name && person.display_name.toLowerCase() !== person.username.toLowerCase()) label.title = '@' + person.username;
@@ -1877,7 +2100,7 @@ function _renderHomePulse(p) {
         at.setUTCHours(Number(peakHour.hour_utc), 0, 0, 0);
         const local = at.toLocaleTimeString([], { hour: 'numeric' });
         add('BUSIEST HOUR', { name: 'This week' }, Number(peakHour.viewers),
-            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, '/stats', { icon: 'clock', big: local });
+            `when the most people watch · about ${plural(Math.round(Number(peakHour.viewers)), 'viewer', 'viewers')}`, 'https://openvibe.network/stats#h-live', { icon: 'clock', big: local });
     }
     const longest = p.longestStream;
     if (longest && longest.username && Number(longest.seconds) > 0) {
@@ -2624,11 +2847,12 @@ function streamCardHTML(s, isLive) {
     // soft backdrop (style.css .stream-card.is-live), a LIVE pill, and the live ring on the face.
     const liveBg = isLive && !s.is_nsfw ? _liveBg(thumb) : '';
     return `
-        <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
+        <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
             <div class="stream-card-thumb" style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
                 ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
                 ${isLive ? _livePill(s) : ''}
+                ${typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : ''}
                 ${streamTypeBadge(s.browser_mode, s.streaming_method)}
                 ${duration}
             </div>
@@ -2736,6 +2960,19 @@ function _crossfadeThumb(imgEl, newSrc) {
 function _updateLiveCard(card, s) {
     // The AI re-reads a stream as it goes, so its topics can change between refreshes.
     card.dataset.topics = _streamTopics(s).join('|');
+    // Public views refresh with the card; an unknown count never turns a badge into a zero.
+    const views = typeof cardViews === 'function' ? cardViews(s) : null;
+    if (views != null) {
+        const badgeHtml = typeof ovViewsBadge === 'function' ? ovViewsBadge(views) : '';
+        if (badgeHtml) {
+            const badge = card.querySelector('.stream-card-thumb > .stream-card-viewers');
+            if (badge) { if (badge.outerHTML !== badgeHtml) badge.outerHTML = badgeHtml; }
+            else {
+                const thumb = card.querySelector('.stream-card-thumb');
+                if (thumb) thumb.insertAdjacentHTML('beforeend', badgeHtml);
+            }
+        }
+    }
     const pill = card.querySelector('.stream-card-live');
     if (pill) {
         const n = _liveWatching(s);

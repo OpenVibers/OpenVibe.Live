@@ -447,6 +447,7 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     // WHIP base or relay (Live refuses those publishes).
     require('../server/auth/auth').requireAuth = async (req, res, next) => { req.user = await db.getUserById(601); next(); };
     const streamsApp = express();
+    streamsApp.use(express.json());
     streamsApp.use('/api/streams', require('../server/streaming/routes'));
     const streamsServer = await new Promise(r => { const s = streamsApp.listen(0, '127.0.0.1', () => r(s)); });
     const streamsBase = `http://127.0.0.1:${streamsServer.address().port}/api/streams`;
@@ -489,6 +490,32 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.deepStrictEqual([whipEndpoint.stream_key, whipEndpoint.endpoint.whipUrl, whipEndpoint.endpoint.whipUrlBase], [null, 'https://ingest.openre.stream/whip', undefined], JSON.stringify(whipEndpoint));
     const jsmpegEndpoint = await (await fetch(`${streamsBase}/${jsmpegStreamId}/endpoint`)).json();
     assert.deepStrictEqual([jsmpegEndpoint.stream_key, jsmpegEndpoint.endpoint.jsmpegUrl, jsmpegEndpoint.endpoint.videoPort], [null, 'http://ingest.openre.stream:8081', undefined], JSON.stringify(jsmpegEndpoint));
+    // Public go-live announcements wait for the actual authenticated publication,
+    // even if the owner reserves the mirror's RTMP row through the local HTTP route.
+    const notifyModule = require('../server/streaming/live-events');
+    const oldAnnounce = notifyModule.announceGoLive, announcements = [];
+    notifyModule.announceGoLive = (stream) => { announcements.push(Number(stream.id)); };
+    try {
+        const { lastInsertRowid: reserveSlot } = await db.createManagedStream({
+            user_id: 601, title: 'reserve fixture', protocol: 'rtmp', stream_key: 'reserve-fixture-key',
+        });
+        await db.run("UPDATE managed_streams SET ingest_authority = 'openre' WHERE id = ?", [reserveSlot]);
+        const opening = await fetch(streamsBase, { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ managed_stream_id: reserveSlot, protocol: 'rtmp' }) });
+        assert.strictEqual(opening.status, 201, await opening.clone().text());
+        const reserved = (await opening.json()).stream.id;
+        assert.strictEqual((await db.getStreamById(reserved)).broadcast_id, null);
+        assert.ok(await db.get('SELECT 1 AS found FROM stream_openre_reservations WHERE stream_id = ?', [reserved]),
+            'HTTP Go Live persists that this row needs OpenRestream publication even after rollback');
+        assert.deepStrictEqual(announcements, [], 'reserving the row cannot announce or issue an identity');
+        const ingested = SES(66);
+        assert.strictEqual(await deliver(base, sessionEvent('started', ingested, 2, {
+            external_refs: [{ service: 'live', type: 'managed_stream', id: String(reserveSlot) }],
+        })), 204);
+        assert.strictEqual(Number((await mirror.sessionForStream(reserved)).stream_id), Number(reserved));
+        assert.deepStrictEqual(announcements, [Number(reserved)], 'the real mirror binding announces the reserved row');
+        await db.endStream(reserved, 'streamer');
+    } finally { notifyModule.announceGoLive = oldAnnounce; }
     streamsServer.close();
 
     // ── Rollback ─────────────────────────────────────────────

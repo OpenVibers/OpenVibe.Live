@@ -113,6 +113,8 @@ const H = 3600_000, D = 24 * H;
     assert.match(text('NEW PEOPLE THIS WEEK'), /Fayepulse.*2.*people joined · newest: Fayepulse/);
     assert.match(text('WATCHED THIS WEEK'), /2\.5.*hours of live watched · up 400% on last week/);
     assert.match(text('BUSIEST HOUR'), /when the most people watch · about 12 viewers/);
+    const busiest = cards.find((card) => card.querySelector('.pulse-kicker').textContent === 'BUSIEST HOUR');
+    assert.equal(busiest.getAttribute('href'), 'https://openvibe.network/stats#h-live', 'the card opens the public Live stats section');
     assert.match(text('LONGEST STREAM THIS WEEK'), /Annpulse.*1 h 4 m.*“A stream”/);
     assert.match(text('MOST DAYS LIVE'), /Annpulse.*2 of 7.*days live in the last seven/);
     assert.match(text('RISING THIS WEEK'), /Benpulse.*3.*new followers this week/);

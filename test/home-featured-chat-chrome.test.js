@@ -77,8 +77,8 @@ const SEED = `(async () => {
         assert.strictEqual(featuredJson.stream.managed_stream_slug, 'robot');
         const db = require('../server/db/database');
         const rename = (username, displayName) => db.run('UPDATE users SET username = ?, display_name = ? WHERE id = ?', [username, displayName, seeded.userId]);
-        // Fixture chat on the real endpoint: phase 0 empty, then the last six, then one fresh line. The test advances
-        // the phase after observing each state and nudges the page's visible-tab poll, so timing cannot skip a state.
+        // Fixture chat on the real endpoint: phase 0 empty, then the last six, then one fresh line. Advance
+        // only a real scheduled 5 s callback after observing each phase, not a synthetic visibility fetch.
         const featuredChat = require('../server/home/featured-chat');
         featuredChat.recent = async () => {
             calls += 1;
@@ -100,7 +100,13 @@ const SEED = `(async () => {
                     return interval(fn, ms, ...args);
                 };
             })()` });
-            await captureTimer(p, { kind: 'timeout', contains: 'if (chatActive()) pollChat()', period: 5000 });
+            await captureTimer(p, { kind: 'timeout', contains: 'if (chatActive()) pollChat()', period: 5000, manual: true });
+            const advanceChat = async (phase) => {
+                chatPhase = phase;
+                await h.eventually(async () => {
+                    assert.ok(await p.evaluate('window.advanceFixtureTimer()'), `${width}: production chat scheduled the 5 s poll for phase ${phase}`);
+                }, { timeout: 5000, every: 25 });
+            };
             await gotoReady(p, srv.base + '/', { timeout: 20000 });
 
             // The real home page is on screen: its own hero/navbar and Live Now header exist, then the featured card.
@@ -123,9 +129,7 @@ const SEED = `(async () => {
             assert.deepStrictEqual(lead, { n: 1, text: 'Building a small robot and answering questions from chat.', old: 0, say: 'Open chat with Feat Carol', anyone: false }, `${width}: one Right now line, a neutral chat link, no second Now line`);
 
             // 2. The next poll brings the last lines from the stubbed source.
-            chatPhase = 1;
-            await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
-            assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'production chat scheduled the first follow-up poll');
+            await advanceChat(1);
             await h.eventually(async () => {
                 const n = await p.evaluate("document.querySelectorAll('.hf-chat-line').length");
                 assert.strictEqual(n, 6, `${width}: six lines fetched (got ${n})`);
@@ -158,6 +162,8 @@ const SEED = `(async () => {
                     videoMask: videoMask.maskImage || videoMask.webkitMaskImage || 'none',
                     overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
                     listOverflow: list.scrollWidth > list.clientWidth + 1,
+                    newestInside: (() => { const r = list.getBoundingClientRect(), n = lines[lines.length - 1].getBoundingClientRect(); return n.bottom <= r.bottom + 1 && n.top >= r.top - 1; })(),
+                    listMax: parseFloat(getComputedStyle(list).maxHeight) || 0,
                 };
             })()`);
             assert.deepStrictEqual(state.names, ['Alice', 'Mallory', 'Bob', 'Cara', 'Dan', LONG_NAME]);
@@ -167,9 +173,12 @@ const SEED = `(async () => {
             assert.strictEqual(state.malImages, 0, `${width}: no element was injected`);
             assert.strictEqual(state.junk, 0);
             assert.strictEqual(state.href, OLD_PATH, `${width}: the preview opens the channel`);
-            assert.strictEqual(state.visible, 3, `${width}: the newest 3 lines (12-18: desktop too, so the panel stays the height of the picture)`);
-            if (width <= 860) assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a phone shows the newest three');
-            else assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a computer shows the newest three too (12-18)');
+            // 12-20 (the owner: "more, add fade out chats above"): all six kept lines are drawn (not the newest three), in a
+            // bounded box with the newest at the bottom; the older ones fade upward out of it.
+            assert.strictEqual(state.visible, 6, `${width}: every kept line is drawn`);
+            assert.deepStrictEqual(state.visibleNames.slice(-3), ['Cara', 'Dan', LONG_NAME], `${width}: newest last`);
+            assert.ok(state.newestInside, `${width}: the newest line sits fully inside the box, at the bottom`);
+            assert.ok(state.listMax > 0 && state.listMax <= 240, `${width}: the box is bounded (${state.listMax})`);
             // Owner task BS: no username is ever cut with "…"; each name sits on its own line above its message; a
             // chat-dot leads each line; the oldest messages fade at the top of the chat text only; no sideways overflow.
             assert.ok(state.nameLayout.every((l) => !l.text.includes('…')), `${width}: no … in any rendered username`);
@@ -223,9 +232,7 @@ const SEED = `(async () => {
 
             // 3. A new message with the long newest username arrives on a later poll, keeps the list at the last 6,
             // slides in (is-new), and the full newest username stays inside the visible chat list despite wrapped text.
-            chatPhase = 2;
-            await p.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
-            assert.ok(await p.evaluate('window.advanceFixtureTimer()'), 'production chat scheduled the next follow-up poll');
+            await advanceChat(2);
             await h.eventually(async () => {
                 const last = await p.evaluate("(() => { const l = [...document.querySelectorAll('.hf-chat-line')]; const n = l[l.length - 1]; return n ? { id: n.dataset.msgId, text: n.querySelector('.hf-chat-name').textContent, fresh: n.classList.contains('is-new'), count: l.length } : null; })()");
                 assert.ok(last && last.id === '107' && last.text === NEWEST_NAME, `${width}: the new line arrived (${JSON.stringify(last)})`);
@@ -260,8 +267,9 @@ const SEED = `(async () => {
                 };
             })()`);
             assert.deepStrictEqual(after.ids, ['102', '103', '104', '105', '106', '107'], `${width}: the oldest line rolled off, the new one is last`);
-            assert.strictEqual(after.visible.length, 3, `${width}: visible count after the new line`);
-            if (width <= 860) assert.strictEqual(after.visible[2], NEWEST_NAME, 'the phone sees the newest line');
+            // 12-20: all six kept lines are drawn; the newest is last and inside the box (checked just below)
+            assert.strictEqual(after.visible.length, 6, `${width}: visible count after the new line`);
+            assert.strictEqual(after.visible[after.visible.length - 1], NEWEST_NAME, `${width}: the newest line is last`);
             assert.strictEqual(after.newestName.text, NEWEST_NAME, `${width}: full newest username rendered`);
             assert.ok(!after.newestName.text.includes('…') && after.newestName.ellipsis !== 'ellipsis' && !after.newestName.clipped, `${width}: newest username is not truncated or clipped`);
             assert.ok(after.newestText.height > 20, `${width}: newest message wraps`);
