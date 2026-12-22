@@ -722,6 +722,7 @@ app.use('/js', assets.versionedStatic('/js'), express.static(path.join(assets.PU
 for (const url of Object.keys(require('./web/critical-css').SUBSETS)) app.get(url, assets.serveCoreCss);
 app.use('/css', assets.versionedStatic('/css'), express.static(path.join(assets.PUBLIC_DIR, 'css'), assetOpts));
 // Page markup that is fetched when a route is first opened instead of shipping inside index.html.
+app.get('/fragments/home-app-row.html', require('./web/home-app-row').serve);
 app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.join(assets.PUBLIC_DIR, 'fragments'), { ...assetOpts, fallthrough: false }));
 // SEO: per-route <head> meta/OG/JSON-LD injection + dynamic sitemap. MUST be before the public
 // static below (so it can intercept "/") and before the SPA catch-all. Only touches the SPA
