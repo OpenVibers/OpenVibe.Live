@@ -4,16 +4,25 @@
  * flag, and Live's thin calls to Network's /api/v1/me/layouts as the signed-in person.
  *
  * Network is an in-memory stub keyed by the bearer token and the device, so a layout reaches only the account and
- * the device that saved it. Sign-in is stubbed with an x-test-user header; the session is the ov_token cookie.
+ * the device that saved it. Sign-in is the real requireAuth on a Network JWT signed by a key made here (the session is
+ * the ov_token cookie), so the token Network receives is checked against the one Live verified.
  *
  *   node test/me-arrange.test.js
  */
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
 const express = require('express');
+const jwt = require('jsonwebtoken');
 
+const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+const keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-live-arrange-'));
+fs.writeFileSync(path.join(keyDir, 'network.pem'), keys.publicKey);
+process.env.OV_NETWORK_PUBLIC_KEY = path.join(keyDir, 'network.pem');
+process.env.OV_NETWORK_URL = 'https://openvibe.network';
 process.env.NODE_ENV = 'test';
 const quiet = console.log;
 console.log = () => {}; console.warn = () => {}; console.error = () => {};
@@ -38,14 +47,12 @@ async function fetchImpl(url, opts) {
     return answer(500, { detail: 'unexpected call' });
 }
 
-const auth = (req, res, next) => {
-    if (!req.headers['x-test-user']) return res.status(401).json({ error: 'Authentication required' });
-    req.user = { id: Number(req.headers['x-test-user']) };
-    if (/^Bearer hbt_/.test(String(req.headers.authorization || ''))) req.authSource = 'api_token';
-    next();
-};
+// Two people, each with a Network session Live verifies (RS256, the issuer above). One token per person for the run.
+const SUBJECTS = { 1: 'usr_01J000000000000000000000A1', 2: 'usr_01J000000000000000000000A2' };
+const TOKENS = Object.fromEntries(Object.entries(SUBJECTS).map(([n, subject_id]) => [n, jwt.sign({ sub: `6${n}`, username: `arranger${n}`, subject_id, role: 'user' },
+    keys.privateKey, { algorithm: 'RS256', issuer: 'https://openvibe.network', expiresIn: 600 })]));
 const app = express();
-app.use('/api/me/arrange', createArrangeRouter({ auth, fetchImpl, networkUrl: () => 'http://network.test/' }));
+app.use('/api/me/arrange', createArrangeRouter({ fetchImpl, networkUrl: () => 'http://network.test/' }));
 
 let failures = 0;
 async function check(name, fn) {
@@ -55,10 +62,16 @@ const layoutFor = (device, change = () => {}) => { const l = uiLayout.applyDefau
 const part = (l, id) => l.parts.find((p) => p.id === id);
 
 (async () => {
+    const db = require('../server/db/database');
+    await db.initDb();
+    for (const n of Object.keys(SUBJECTS)) {
+        await db.run(`INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (${600 + Number(n)}, 'arranger${n}', 'Arranger ${n}', 'x') ON CONFLICT DO NOTHING`);
+        await db.run(`INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (${600 + Number(n)}, 'network', '6${n}', ?) ON CONFLICT DO NOTHING`, [SUBJECTS[n]]);
+    }
     const server = await new Promise((ok) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => ok(s)); });
     const base = `http://127.0.0.1:${server.address().port}/api/me/arrange/live.overlays`;
-    const call = async (method, suffix, { as = 1, token = `tok-${as}`, bearer, body } = {}) => {
-        const headers = { 'x-test-user': String(as), cookie: `ov_token=${token}` };
+    const call = async (method, suffix, { as = 1, token = TOKENS[as], bearer, body } = {}) => {
+        const headers = { cookie: `ov_token=${token}` };
         if (bearer) headers.authorization = `Bearer ${bearer}`;
         if (body) headers['content-type'] = 'application/json';
         const res = await fetch(base + suffix, { method, headers, body: body ? JSON.stringify(body) : undefined });
@@ -98,7 +111,7 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
             assert.strictEqual(r.status, 200);
             assert.strictEqual(r.data.layout, null);
             assert.strictEqual(r.data.catalog.id, 'live.overlays');
-            assert.deepStrictEqual(calls.at(-1), { method: 'GET', path: '/api/v1/me/layouts/live.overlays', device: 'phone', token: 'tok-1', body: null });
+            assert.deepStrictEqual(calls.at(-1), { method: 'GET', path: '/api/v1/me/layouts/live.overlays', device: 'phone', token: TOKENS[1], body: null });
         });
 
         await check('it needs a device and a Network session, not a Live API token', async () => {
@@ -115,7 +128,7 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
             const r = await call('PUT', '?device=phone', { as: 2, body: { layout: mine } });
             assert.strictEqual(r.status, 200, JSON.stringify(r.data));
             assert.deepStrictEqual(calls.at(-1).body, { catalog: CATALOG, layout: mine });
-            assert.strictEqual(calls.at(-1).token, 'tok-2');
+            assert.strictEqual(calls.at(-1).token, TOKENS[2]);
             assert.strictEqual(part((await call('GET', '?device=phone', { as: 2 })).data.layout, 'guide').visible, false);
             assert.strictEqual((await call('GET', '?device=phone', { as: 1 })).data.layout, null, 'another account');
             assert.strictEqual((await call('GET', '?device=computer', { as: 2 })).data.layout, null, 'another device');
@@ -140,6 +153,40 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
             assert.strictEqual(calls.length, before);
         });
 
+        await check('no card may cover another: the tab is one column, so its order is the one shown, read and tabbed', async () => {
+            // The review's case: Arrow Up on Chat (y 2) put it at y 1, over half of the guide (y 0-1), and it was kept.
+            const before = calls.length;
+            for (const device of CATALOG.devices) {
+                const over = layoutFor(device, (l) => { part(l, 'chat').place.y = 1; });
+                const v = uiLayout.validate(CATALOG, over);
+                assert.strictEqual(v.ok, false, `${device}: Chat over the guide is refused`);
+                assert.match(v.reasons.join(' '), /Chat on your stream covers How to add an overlay/);
+                const r = await call('PUT', `?device=${device}`, { as: 2, body: { layout: over } });
+                assert.strictEqual(r.status, 422, JSON.stringify(r.data));
+                assert.match(r.data.error, /covers/);
+            }
+            assert.strictEqual(calls.length, before, 'Network is not asked');
+            // A hidden card covers nothing, so hiding one and moving another into its place still saves.
+            const hidden = layoutFor('computer', (l) => { part(l, 'guide').visible = false; part(l, 'chat').place.y = 0; });
+            assert.deepStrictEqual(uiLayout.validate(CATALOG, hidden), { ok: true, reasons: [] });
+        });
+
+        await check('Network gets only the session Live verified, never another credential beside it', async () => {
+            // requireAuth reads "Bearer " (that case) and then the cookie; a lowercase "bearer" header is not a credential
+            // it checks. It used to be what personToken() forwarded: person 2's (or anyone's) unchecked token, under
+            // person 1's verified sign-in.
+            const res = await fetch(`${base}?device=computer`, { headers: { cookie: `ov_token=${TOKENS[1]}`, authorization: `bearer ${TOKENS[2]}` } });
+            assert.strictEqual(res.status, 200);
+            assert.strictEqual(calls.at(-1).token, TOKENS[1], 'the verified cookie session, not the unverified header');
+            const raw = await fetch(`${base}?device=computer`, { headers: { cookie: `ov_token=${TOKENS[1]}`, authorization: 'bearer not-a-token' } });
+            assert.strictEqual(raw.status, 200);
+            assert.strictEqual(calls.at(-1).token, TOKENS[1]);
+            // And a request whose only credential fails verification never reaches Network.
+            const n = calls.length;
+            assert.strictEqual((await call('GET', '?device=computer', { token: 'tok-forged' })).status, 401);
+            assert.strictEqual(calls.length, n);
+        });
+
         await check('Reset to default clears that device, and a second reset is still fine', async () => {
             assert.strictEqual((await call('POST', '/reset?device=phone', { as: 2 })).status, 204);
             assert.strictEqual(calls.at(-1).path, '/api/v1/me/layouts/live.overlays/reset');
@@ -157,6 +204,7 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
         });
     } finally {
         server.close();
+        fs.rmSync(keyDir, { recursive: true, force: true });
     }
     if (failures) { quiet(`me-arrange: ${failures} failed`); process.exit(1); }
     quiet('me-arrange: all checks passed');

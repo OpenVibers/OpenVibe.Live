@@ -9,20 +9,23 @@
  *   POST /api/me/arrange/live.overlays/reset?device=…                  204: the default again on that device
  *
  * Off unless LIVE_ARRANGE_OVERLAYS=1 (every route answers 404). A layout only orders and hides these cards: every
- * card is one the streamer already has, and no part is pressed, so it can never add an action. Each call carries
- * only this request's own Network session (personToken): one person can never read or reset another's layout, and
- * a Live API token (hbt_) cannot arrange. A refused layout is refused here, in the validator's plain words, before
- * Network is asked.
+ * card is one the streamer already has, and no part is pressed, so it can never add an action. The tab is one column,
+ * so no card may cover another (never_covers names every other card): what the editor shows, the order the tab reads
+ * in and the order Tab walks are the same one. Each call carries only the Network session requireAuth verified for
+ * this request (auth.verifiedNetworkToken), never a token read again from the headers: one person can never read or
+ * reset another's layout, and a Live API token (hbt_) cannot arrange. A refused layout is refused here, in the
+ * validator's plain words, before Network is asked.
  */
 const express = require('express');
 const uiLayout = require('openvibe-sdk/ui-layout');
-const { requireAuth } = require('../auth/auth');
-const { personToken } = require('../net/subject-assertion');
+const { requireAuth, verifiedNetworkToken } = require('../auth/auth');
 
 const SURFACE = 'live.overlays';
 const DEVICES = ['phone', 'tablet', 'computer'];
+const IDS = ['guide', 'chat', 'viewers', 'alerts', 'scenes'];
 const card = (id, name) => ({ id, name, kind: 'list', required: false, pressed: false, min: { w: 2, h: 2 },
-    styles: { tints: ['surface'], shapes: ['square'], label: true }, bindings: { keys: [], gamepad: [] } });
+    styles: { tints: ['surface'], shapes: ['square'], label: true }, bindings: { keys: [], gamepad: [] },
+    never_covers: IDS.filter((other) => other !== id) });
 /** The parts, in the order the tab shows them by default; the element ids are in public/js/dashboard.js. */
 const CATALOG = Object.freeze({
     id: SURFACE, version: 1, name: 'Overlays', description: 'The cards on the dashboard\'s Overlays tab.',
@@ -43,7 +46,7 @@ function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalT
     const gate = (req, res, next) => {
         const device = String(req.query.device || '');
         if (!DEVICES.includes(device)) return res.status(400).json({ error: 'Say which device: phone, tablet or computer' });
-        req.arrange = { device, token: req.authSource === 'api_token' ? null : personToken(req.headers) };
+        req.arrange = { device, token: req.authSource === 'network' ? verifiedNetworkToken(req) : null };
         if (!req.arrange.token) return res.status(401).json({ error: 'Sign in again to arrange this tab' });
         next();
     };

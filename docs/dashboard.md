@@ -44,9 +44,12 @@ preview with sample content; pick the look on the card, and the look is in the l
   you're off camera, with a countdown on Starting soon. Size them 1920 × 1080.
 
 **Arrange** (off until `LIVE_ARRANGE_OVERLAYS=1`): a button above the tab's cards opens OpenVibe's Arrange editor on
-them. Move a card with the mouse, a finger or the arrow keys, hide one in its sheet, and Save: the order is kept in your
-OpenVibe.Network account for this kind of device (phone, tablet or computer). Reset to default brings every card back.
-Arranging only moves and hides cards you already have (`server/me/arrange.js`, surface `live.overlays`).
+them. Move a card with the mouse or a finger, or one place up or down with the arrow keys (no card ever covers another),
+hide one or set its opacity, label and height in its sheet, and Save: it is kept in your OpenVibe.Network account for
+this kind of device (phone, tablet or computer), and the tab reads and tabs in the order it shows. Reset to default
+brings every card back. Saves and resets reach your account in the order you press them, even across a reload; leaving
+the tab closes the editor (it asks first about moves you have not saved). Arranging only moves and hides cards you
+already have (`server/me/arrange.js`, surface `live.overlays`).
 
 ## Vibe on stream
 

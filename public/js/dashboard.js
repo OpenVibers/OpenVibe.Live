@@ -79,6 +79,8 @@ function switchDashContentTab(sub, btn) {
 window.switchDashContentTab = switchDashContentTab;
 
 function switchDashTab(tab, btn) {
+    // The Arrange editor belongs to the Overlays tab: leaving it closes the editor (asking first about unsaved moves).
+    if (tab !== 'overlays' && !dashArrangeLeaveTab()) return;
     // The tab is in the address (/dashboard/money), so a refresh or a shared link opens it again; Home is /dashboard.
     if (location.pathname.startsWith('/dashboard')) {
         const want = tab === 'home' ? '/dashboard' : '/dashboard/' + tab;
@@ -108,52 +110,231 @@ window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _cal
 
 /* ── Arrange the Overlays tab (server/me/arrange.js, LIVE_ARRANGE_OVERLAYS; off, the read is 404 and nothing shows) ──
    The person orders and hides the tab's cards in openvibe-shared's Arrange editor; Save keeps it in their Network
-   account for this device class, Reset to default clears it. Outside the editor the tab's own grid keeps the sizes. */
+   account for this device class, Reset to default clears it.
+   - One column: no card covers another (the catalog's never_covers), Arrow Up and Down move a card one place in the
+     order, and the cards' DOM order is the order shown, so reading order and Tab follow what the person sees.
+   - What the sheet offers is what the tab draws after Done: hidden, the order, the opacity, the label and the height.
+   - The editor belongs to this tab and this person: another tab asks first, another page or another account closes it.
+   - Save and Reset reach Network in the order they were pressed (one queue), the tab draws the last one pressed, and a
+     write a reload interrupted is sent again from this tab's sessionStorage. */
 const _DASH_ARRANGE_PARTS = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', scenes: 'dash-card-scenes' };
+const _DASH_ARRANGE_CELL = 64;   // the catalog's cell_px: a card's height in cells, drawn as a minimum height
 const _dashArrangeDevice = () => (matchMedia('(max-width: 640px)').matches ? 'phone' : matchMedia('(max-width: 1024px)').matches ? 'tablet' : 'computer');
+const _dashArrangeEntry = (layout, part) => (layout && Array.isArray(layout.parts) ? layout.parts.find((p) => p && p.id === part) : null) || null;
+/** The parts top to bottom as the layout places them; the catalog's order breaks a tie and places a part it leaves out. */
+function _dashArrangeOrder(layout) {
+    const key = (part) => { const e = _dashArrangeEntry(layout, part); return e && e.place && Number.isFinite(e.place.y) ? e.place.y * 100 + (e.place.x || 0) : Infinity; };
+    return Object.keys(_DASH_ARRANGE_PARTS).map((part, i) => ({ part, i, k: key(part) })).sort((a, b) => (a.k - b.k) || (a.i - b.i)).map((x) => x.part);
+}
+/** Puts the cards in the grid in the layout's order (the DOM order, so reading and Tab order are the order shown). */
+function _dashArrangeSort(layout) {
+    const grid = document.getElementById('dash-grid-overlays');
+    if (!grid) return;
+    const want = _dashArrangeOrder(layout).map((part) => document.getElementById(_DASH_ARRANGE_PARTS[part])).filter((el) => el && el.parentElement === grid);
+    const have = [...grid.children].filter((el) => want.includes(el));
+    if (want.every((el, i) => have[i] === el)) return;   // already in order: nothing moves (a drag keeps its pointer)
+    const focused = document.activeElement;
+    for (const el of want) grid.appendChild(el);
+    if (focused && focused !== document.activeElement && grid.contains(focused)) focused.focus();
+}
+/** The tab outside the editor: the layout's order, hidden cards, opacity, label and height (null: the tab as authored). */
 function _dashArrangeApply(layout) {
+    _dashArrangeSort(layout);
     for (const [part, id] of Object.entries(_DASH_ARRANGE_PARTS)) {
         const el = document.getElementById(id);
         if (!el) continue;
-        const e = layout && Array.isArray(layout.parts) ? layout.parts.find((p) => p && p.id === part) : null;
-        el.style.order = e && e.place ? String(e.place.y * 100 + e.place.x) : '';
+        const e = _dashArrangeEntry(layout, part);
+        const style = (e && e.style) || {};
+        el.style.order = '';
         el.hidden = !!(e && e.visible === false);
+        el.style.opacity = typeof style.opacity === 'number' && style.opacity < 1 ? String(style.opacity) : '';
+        el.style.minHeight = e && e.place && Number.isInteger(e.place.h) && e.place.h > 0 ? `${e.place.h * _DASH_ARRANGE_CELL}px` : '';
+        if (style.label === false) el.dataset.arrangeLabel = 'off'; else delete el.dataset.arrangeLabel;
     }
 }
+/** `part` one place up (-1) or down (1) among the visible cards, restacked so no card covers another: { layout, at, of }. */
+function _dashArrangeMove(layout, part, dir) {
+    const parts = (layout.parts || []).map((p) => ({ ...p, place: { ...p.place } }));
+    const seq = _dashArrangeOrder({ parts }).map((id) => parts.find((p) => p.id === id)).filter(Boolean);
+    const at = seq.findIndex((p) => p.id === part);
+    if (at < 0) return null;
+    let to = at + dir;
+    while (to >= 0 && to < seq.length && seq[to].visible === false) to += dir;
+    if (to < 0 || to >= seq.length) return null;
+    seq.splice(to, 0, seq.splice(at, 1)[0]);
+    let y = 0;
+    for (const p of seq) { p.place = { x: 0, y, w: p.place.w, h: p.place.h }; y += p.place.h; }
+    const shown = seq.filter((p) => p.visible !== false);
+    return { layout: { ...layout, parts }, at: shown.findIndex((p) => p.id === part) + 1, of: shown.length };
+}
+
+let _dashArr = null;   // this person's arranging: { user, device, path, catalog, confirmed, intent, queue, editor, … }
+const _dashArrShown = (s) => (s.intent ? s.intent.layout : s.confirmed);
+const _dashArrPendingKey = (s) => `ov-arrange-pending:${s.user}:${s.device}`;
+function _dashArrPending(s, intent) {
+    try {
+        if (intent === undefined) { const v = JSON.parse(sessionStorage.getItem(_dashArrPendingKey(s)) || 'null'); return v && 'layout' in v ? v : null; }
+        if (intent) sessionStorage.setItem(_dashArrPendingKey(s), JSON.stringify({ layout: intent.layout }));
+        else sessionStorage.removeItem(_dashArrPendingKey(s));
+    } catch { /* storage blocked: the queue still keeps the order */ }
+    return null;
+}
+/** One Save (a layout) or Reset (null), queued behind the ones pressed before it; the tab draws the last one pressed. */
+function _dashArrWrite(s, layout) {
+    const intent = { layout };
+    s.intent = intent;
+    _dashArrPending(s, intent);
+    const send = () => {
+        // Another account signed in on this page: this person's write is not sent as them (it stays pending for them).
+        if (s.gone) throw { message: 'You signed out; sign in again to keep this.' };
+        return layout ? api(s.path, { method: 'PUT', body: { layout }, keepalive: true })
+            : api(s.path.replace('?', '/reset?'), { method: 'POST', keepalive: true });
+    };
+    const done = s.queue.then(send).then(() => {
+        s.confirmed = layout;
+        if (s.intent === intent) { s.intent = null; _dashArrPending(s, null); }
+    }, (err) => {
+        if (s.intent === intent && !s.gone) {
+            s.intent = null; _dashArrPending(s, null);
+            if (!s.editor && _dashArr === s) _dashArrangeApply(_dashArrShown(s));
+        }
+        throw err;
+    });
+    s.queue = done.catch(() => {});
+    return done;
+}
+/** Closes the editor. Unless forced (another page, another account), unsaved moves ask first; false: it stays open. */
+function _dashArrClose(s, { force = false } = {}) {
+    if (!s || !s.editor) return true;
+    if (force) { s.editor.destroy(); return true; }
+    if (s.unsaved && !window.confirm('Leave without saving your arrangement?')) return false;
+    s.leaveOk = s.unsaved;   // asked once: the editor's own question would be the same one
+    try { s.editor.close(); } finally { s.leaveOk = false; }
+    return !s.editor;
+}
+/** Leaving the Overlays tab for another: false when the person chose to stay in the editor. */
+function dashArrangeLeaveTab() { return _dashArrClose(_dashArr); }
+function _dashArrTeardown() {
+    const s = _dashArr;
+    if (!s) return;
+    _dashArr = null;
+    s.gone = true;
+    _dashArrClose(s, { force: true });
+    if (s.bar) s.bar.remove();
+    _dashArrangeApply(null);
+}
+document.addEventListener('ov:page', (e) => { if (_dashArr && e.detail && e.detail.page !== 'dashboard') _dashArrClose(_dashArr, { force: true }); });
+window.addEventListener('openvibe-auth-changed', (e) => {
+    const user = e && e.detail && e.detail.user;
+    if (!_dashArr || (user && user.id === _dashArr.user)) return;
+    _dashArrTeardown();
+    const panel = document.getElementById('dash-panel-overlays');
+    if (user && panel && panel.classList.contains('active')) dashArrangeInit();
+});
+
 async function dashArrangeInit() {
     const panel = document.getElementById('dash-panel-overlays');
-    if (!panel || panel.querySelector('.dash-arrange')) return;
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.id) || null;
+    if (!panel || !user) return;
+    if (_dashArr && _dashArr.user === user) return;
+    _dashArrTeardown();
     const device = _dashArrangeDevice();
-    const path = `/me/arrange/live.overlays?device=${device}`;
-    let state;
-    try { state = await api(path); } catch (e) { return; }   // off (404), signed out or Network away: the tab as it is
-    _dashArrangeApply(state.layout);
-    const bar = document.createElement('div');
-    bar.className = 'dash-arrange';
+    const s = { user, device, path: `/me/arrange/live.overlays?device=${device}`, catalog: null, confirmed: null, intent: null,
+        queue: Promise.resolve(), editor: null, bar: null, unsaved: false, steps: [], gone: false, leaveOk: false };
+    _dashArr = s;
+    let read;
+    try { read = await api(s.path); } catch { if (_dashArr === s) _dashArr = null; return; }   // off (404), signed out or Network away: the tab as it is
+    if (_dashArr !== s) return;   // another account while it was read
+    s.catalog = read.catalog;
+    s.confirmed = read.layout || null;
+    const pending = _dashArrPending(s);
+    if (pending) _dashArrWrite(s, pending.layout).catch(() => {});   // a Save or Reset a reload cut off: send it again
+    _dashArrangeApply(_dashArrShown(s));
+    s.bar = document.createElement('div');
+    s.bar.className = 'dash-arrange';
     const btn = document.createElement('button');
     btn.type = 'button'; btn.className = 'btn btn-outline dash-arrange-btn'; btn.textContent = 'Arrange';
     btn.setAttribute('aria-label', 'Arrange this tab: move or hide its cards');
-    bar.appendChild(btn);
-    panel.insertBefore(bar, panel.firstChild);
-    let editor = null;
-    btn.addEventListener('click', async () => {
-        if (editor) return;
+    s.bar.appendChild(btn);
+    panel.insertBefore(s.bar, panel.firstChild);
+    btn.addEventListener('click', () => _dashArrOpen(s, btn));
+}
+
+async function _dashArrOpen(s, btn) {
+    if (s.editor || s.opening) return;
+    s.opening = true;
+    try {
         if (!window.OVArrange) {
-            await new Promise((resolve) => { const sc = document.createElement('script'); sc.src = '/shared/ov-arrange.js'; sc.onload = sc.onerror = resolve; document.head.appendChild(sc); });
+            await new Promise((resolve) => { const sc = document.createElement('script'); sc.src = (window.ov && ov.url) ? ov.url('/shared/ov-arrange.js') : '/shared/ov-arrange.js'; sc.onload = sc.onerror = resolve; document.head.appendChild(sc); });
             if (!window.OVArrange) { toast('Could not open Arrange. Try again.', 'error'); return; }
         }
-        for (const [part, id] of Object.entries(_DASH_ARRANGE_PARTS)) {
-            const el = document.getElementById(id);
-            if (el) { el.dataset.ovPart = part; el.style.order = ''; el.hidden = false; }
-        }
-        btn.disabled = true;
-        editor = window.OVArrange.open({
-            surface: document.getElementById('dash-grid-overlays'), catalog: state.catalog, layout: state.layout, device,
-            onSave: async (layout) => { await api(path, { method: 'PUT', body: { layout } }); state.layout = layout; return { ok: true }; },
-            onReset: async () => { await api(path.replace('?', '/reset?'), { method: 'POST' }); state.layout = null; return { ok: true }; },
-            onClose: () => { editor = null; btn.disabled = false; _dashArrangeApply(state.layout); btn.focus(); },
-        });
+    } finally { s.opening = false; }
+    // Still this person, on this page and this tab (the script took a moment)?
+    const page = document.getElementById('page-dashboard'), panel = document.getElementById('dash-panel-overlays');
+    if (_dashArr !== s || (page && !page.classList.contains('active')) || !panel || !panel.classList.contains('active')) return;
+    const grid = document.getElementById('dash-grid-overlays');
+    for (const [part, id] of Object.entries(_DASH_ARRANGE_PARTS)) {
+        const el = document.getElementById(id);
+        if (el) { el.dataset.ovPart = part; el.style.order = ''; el.style.opacity = ''; el.style.minHeight = ''; el.hidden = false; delete el.dataset.arrangeLabel; }
+    }
+    btn.disabled = true;
+    s.unsaved = false; s.steps = [];
+    let observer = null, bar = null;
+    const buttons = () => ({ undo: bar && bar.querySelector('[data-undo]'), save: bar && bar.querySelector('[data-save]'), done: bar && bar.querySelector('[data-done]'), status: bar && bar.querySelector('[data-status]') });
+    const say = (text) => { const st = buttons().status; if (st) { st.textContent = text; st.dataset.tone = 'ok'; } };
+    const now = () => JSON.stringify(s.editor.layout());
+    const ownUndo = () => s.steps.length > 0 && s.steps[s.steps.length - 1].after === now();
+    // Arrow Up / Down: one place in the order (the editor's own step would put the card over its neighbour).
+    const onKey = (e) => {
+        if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+        const el = e.target && e.target.closest && e.target.closest('[data-ov-part]');
+        if (!el || !grid.contains(el) || !s.editor) return;
+        e.preventDefault(); e.stopPropagation();
+        const before = s.editor.layout();
+        const moved = _dashArrangeMove(before, el.dataset.ovPart, e.key === 'ArrowUp' ? -1 : 1);
+        const name = (s.catalog.parts.find((p) => p.id === el.dataset.ovPart) || {}).name || el.dataset.ovPart;
+        if (!moved) { say(`${name} is already ${e.key === 'ArrowUp' ? 'first' : 'last'}.`); return; }
+        const { at, of } = moved;
+        s.editor.apply(moved.layout);
+        s.steps.push({ before: JSON.stringify(before), after: now() });
+        s.unsaved = true;
+        const b = buttons(); if (b.undo) b.undo.disabled = false; if (b.save) b.save.disabled = false;
+        _dashArrangeSort(s.editor.layout());
+        say(`${name} moved ${e.key === 'ArrowUp' ? 'up' : 'down'}: ${at} of ${of}.`);
+    };
+    const onUndo = (e) => {
+        if (!ownUndo()) return;   // the editor's own step is the newer one: its Undo takes it
+        e.stopImmediatePropagation(); e.preventDefault();
+        s.editor.apply(JSON.parse(s.steps.pop().before));
+        _dashArrangeSort(s.editor.layout());
+        say('Undone.');
+    };
+    const afterUndo = () => { const b = buttons(); if (b.undo && ownUndo()) b.undo.disabled = false; };
+    // Done asks once about anything unsaved, the editor's changes or these moves, then closes.
+    const onDone = (e) => { e.stopImmediatePropagation(); e.preventDefault(); _dashArrClose(s); };
+    s.editor = window.OVArrange.open({
+        surface: grid, catalog: s.catalog, layout: _dashArrShown(s), device: s.device,
+        confirm: (msg) => s.leaveOk || window.confirm(msg),
+        // A move made while the write was on its way is still unsaved.
+        onSave: async (layout) => { const sent = JSON.stringify(layout); await _dashArrWrite(s, layout); if (s.editor && now() === sent) s.unsaved = false; return { ok: true }; },
+        onReset: async () => { const sent = s.editor && now(); await _dashArrWrite(s, null); if (s.editor && now() === sent) s.unsaved = false; return { ok: true }; },
+        onClose: () => {
+            grid.removeEventListener('keydown', onKey, true);
+            if (observer) observer.disconnect();
+            s.editor = null; s.unsaved = false; s.steps = [];
+            btn.disabled = false;
+            if (_dashArr === s) _dashArrangeApply(_dashArrShown(s));
+            if (_dashArr === s && panel.classList.contains('active')) btn.focus();
+        },
     });
+    bar = document.querySelector('.ov-arrange-bar');
+    grid.addEventListener('keydown', onKey, true);
+    const b = buttons();
+    if (b.undo) { b.undo.addEventListener('click', onUndo, true); b.undo.addEventListener('click', afterUndo); }
+    if (b.done) b.done.addEventListener('click', onDone, true);
+    // Any other change the editor makes (a drag, Undo, Reset, a hidden card) keeps the DOM in the order shown.
+    observer = new MutationObserver(() => { if (s.editor) _dashArrangeSort(s.editor.layout()); });
+    for (const id of Object.values(_DASH_ARRANGE_PARTS)) { const el = document.getElementById(id); if (el) observer.observe(el, { attributes: true, attributeFilter: ['style', 'hidden'] }); }
 }
 
 /* ── Vibe on stream (server/ai/vibe-voice.js, /api/vibe/settings) ─────────────────── */

@@ -28,6 +28,7 @@ fs.copyFileSync(path.join(__dirname, '../public/features.json'), path.join(pub, 
 fs.writeFileSync(path.join(pub, 'index.html'), '<script src="/js/app.js"></script><!--ov:asset-manifest-->');
 fs.writeFileSync(path.join(shared, 'ov-home.js'), 'window.OpenVibeHome = { v: 2 };');
 fs.writeFileSync(path.join(shared, 'shipped.js'), 'window.OVShipped = {};');
+fs.writeFileSync(path.join(shared, 'ov-arrange.js'), 'window.OVArrange = {};');
 
 process.env.OV_PUBLIC_DIR = pub;
 const assets = require('../server/web/assets');
@@ -38,6 +39,8 @@ const sha = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 
 const m = assets.manifest();
 assert.strictEqual(m['/shared/ov-home.js'], sha('window.OpenVibeHome = { v: 2 };'), 'ov-home.js is in the manifest by its hash');
 assert.strictEqual(m['/shared/shipped.js'], sha('window.OVShipped = {};'));
+// The dashboard's Arrange editor (Overlays tab), loaded on its button: CI refused it bare (PR #1708's review).
+assert.strictEqual(m['/shared/ov-arrange.js'], sha('window.OVArrange = {};'), 'ov-arrange.js is in the manifest by its hash');
 assert.ok(!('/shared/ov-window.js' in m), 'a Shared file that is not there is not named');
 const html = assets.rewriteHtml(fs.readFileSync(path.join(pub, 'index.html'), 'utf8'));
 const block = JSON.parse(/<script type="application\/json" id="ov-assets">([\s\S]*?)<\/script>/.exec(html)[1]);
@@ -59,6 +62,7 @@ for (const f of fs.readdirSync(jsDir).filter((x) => x.endsWith('.js'))) {
 }
 assert.deepStrictEqual(bare, [], `a Shared script set bare (use ov.url): ${bare.join(', ')}`);
 for (const u of used) assert.ok(listed.has(u), `${u} is loaded by public/js but not in SHARED_LOADED (server/web/assets.js)`);
+assert.ok(used.has('/shared/ov-arrange.js'), 'the dashboard loads the Arrange editor by ov.url()');
 assert.ok(!used.has('/shared/ov-home.js'), 'the home uses the feature resolver, not a hand-inserted Feed script');
 assert.deepStrictEqual(block.features.homeFeedGlimpse.js, ['/shared/ov-home.js'], 'the hashed registry gives the lazy feature the canonical renderer');
 assert.ok(!assets.routeAssets('/').js.includes('/shared/ov-home.js'), 'home HTML does not load the lazy renderer at first paint');
