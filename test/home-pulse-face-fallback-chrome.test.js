@@ -4,6 +4,8 @@
 // failed. A failed picture and no picture at all both show the initial on the person's own colour, and the review
 // (12-20) measured white on a white profile colour at 1:1 and on a drawn amber at 1.8:1: the initial must keep 4.5:1
 // against every stop of its face's gradient, for explicit and drawn colours, while a picture that loads shows whole.
+// The owner, 12-22 ("avatars dont load properly and lots of wasted/blank space and overly padded"): a picture on its way
+// left an empty ring for as long as it took, and a card stood 204 px tall for three short lines.
 //   node test/home-pulse-face-fallback-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -43,6 +45,9 @@ const server = http.createServer((req, res) => {
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/home.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/home.css'))); }
     if (p === '/missing-avatar.png') { res.writeHead(404); return res.end(); }
+    // the first request for this one never gets its body; only a second request is answered
+    if (p === '/stuck-avatar.png' && !url.searchParams.has('again')) { res.writeHead(200, { 'content-type': 'image/png', 'content-length': PNG.length }); return res.flushHeaders(); }
+    if (p === '/stuck-avatar.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG); }
     if (p === '/ok-avatar.png' || (p === '/api/img-proxy' && url.searchParams.get('url') === twitchAvatar)) {
         res.writeHead(200, { 'content-type': 'image/png' });
         return res.end(PNG);
@@ -103,6 +108,39 @@ const server = http.createServer((req, res) => {
                 await themed.close();
                 await context.dispose();
             }
+        }
+
+        // A picture stuck on its way: the person's colour and initial meanwhile, never an empty ring; then the picture.
+        const stuck = await p.evaluate(`(async () => {
+            _renderHomePulse({ liveNow: { username: 'slow', display_name: 'Slow', viewer_count: 5, avatar_url: '/stuck-avatar.png', profile_color: '#0055aa' } });
+            const f = document.querySelector('#pulse-grid .pulse-fact-face');
+            const look = () => ({ text: f.textContent.trim(), hasPic: f.classList.contains('has-pic'), colour: /gradient/.test(getComputedStyle(f).backgroundImage) });
+            const first = look();
+            const until = async (test, ms) => { const end = performance.now() + ms; while (performance.now() < end && !test()) await new Promise((r) => setTimeout(r, 50)); return look(); };
+            const waiting = await until(() => f.textContent.trim(), 8000);
+            const there = await until(() => f.classList.contains('has-pic'), 20000);
+            return { first, waiting, there };
+        })()`);
+        assert.deepEqual(stuck.first, { text: '', hasPic: false, colour: true }, 'at first the colour, no letter that would flash');
+        assert.deepEqual(stuck.waiting, { text: 'S', hasPic: false, colour: true }, 'a slow picture shows the initial on the colour');
+        assert.deepEqual(stuck.there, { text: '', hasPic: true, colour: false }, 'the picture, asked for again, takes its place');
+
+        // A card is as tall as its words: the number and what it counts are one line, nothing is cut.
+        for (const width of [390, 1280]) {
+            const sized = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
+            await sized.goto(base);
+            const cards = await sized.evaluate(`(() => {
+                const who = { username: 'alex', display_name: 'Alex', avatar_url: '/ok-avatar.png' };
+                _renderHomePulse({ liveNow: { ...who, viewer_count: 1 }, justWrapped: { ...who, seconds: 480, peak_viewers: 2 }, streamsDay: { streams: 21, hours: 23.2, channels: 9 },
+                    chatDay: { messages: 832, chatters: 32 }, topStreamer: { ...who, hours: 62, peak_viewers: 8 }, topFan: { ...who, points: 10415 } });
+                return [...document.querySelectorAll('.pulse-fact-card')].map((c) => { const box = (x) => c.querySelector(x).getBoundingClientRect();
+                    const w = c.querySelector('.pulse-fact-context'), n = box('.pulse-fact-number'), t = box('.pulse-fact-context');
+                    return { kicker: c.querySelector('.pulse-kicker').textContent, words: w.textContent, height: c.getBoundingClientRect().height, beside: t.left > n.right && t.top < n.bottom && t.bottom > n.top, cut: w.scrollHeight > w.clientHeight + 1 }; });
+            })()`);
+            assert.equal(cards.length, 6);
+            for (const c of cards) assert.ok(c.height <= 136 && c.beside && !c.cut, width + 'px: compact, the words beside the number and whole: ' + JSON.stringify(c));
+            assert.equal(cards[0].words, 'viewer watching', 'one viewer is not "1 viewers"');
+            await sized.close();
         }
 
         // A picture that fails, and no picture: the initial reads on its colour (4.5:1 on every stop).
