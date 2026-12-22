@@ -33,6 +33,7 @@ const SERVER_DRAWN = { 'features/home.css': [
     '.empty-state .ovg-firstlive', '.empty-state .ovg-firstlive i', '.empty-state .ovg-firstlive > i:first-of-type', '.empty-state .ovg-firstlive > span', '.empty-state .ovg-firstlive-go',
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
+    '.hero .hero-net :is(a, .hn-here, .hn-more)',
     '#page-home .hero-stats.is-swapping',
     'html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home',
     'html[data-ov-contrast=more] #page-home',
