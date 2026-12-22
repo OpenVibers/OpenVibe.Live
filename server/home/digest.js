@@ -130,9 +130,15 @@ function whoWasOn(d) {
         const allTakes = takesOf.get(u.username) || [];
         const cards = allTakes.slice(0, 3).map(takeCard).join('');
         const over = Math.max(0, allTakes.length - 3);
+        // 12-20 (the owner: "improve this side with more … whatever makes sense"): someone who streamed without Rundown
+        // takes gets their replay as a card in the same row, so their column is not empty.
+        const replay = !allTakes.length && go && !u.spoke
+            ? `<a class="digest-topic-row digest-take-card digest-replay" href="${esc(go)}"><span class="digest-topic-chip digest-topic-chip--replay">${u.live ? 'Watch now' : 'Replay'}</span>`
+                + `<strong>${title ? whole(title, 140) : `${esc(u.display_name || u.username)}'s stream`}</strong><small>${esc(details)}</small></a>`
+            : '';
         const takes = allTakes.length
             ? `<div class="digest-takes"><div class="digest-take-cards">${cards}</div>${over ? `<a class="digest-take-more" href="/rundown">+${over} more<span class="sr-only"> takes</span></a>` : ''}</div>`
-            : '';
+            : (replay ? `<div class="digest-takes"><div class="digest-take-cards">${replay}</div></div>` : '');
         const row = `<div class="digest-person${u.live ? ' is-live' : ''}">${avatar(u)}<span class="digest-person-main"><a href="${profile(u)}">${who}</a><small>${esc(details)}</small>${title ? `<span class="digest-person-title">${whole(title, 90)}</span>` : ''}</span><span class="digest-person-actions">${go ? `<a class="is-go" href="${esc(go)}" title="Watch" aria-label="Watch ${who}"><i class="fa-solid fa-play" aria-hidden="true"></i></a>` : ''}<a href="/rundown/${encodeURIComponent(u.username)}" title="Rundown" aria-label="${who}'s Rundown"><i class="fa-solid fa-newspaper" aria-hidden="true"></i></a></span></div>`;
         return `<div class="digest-who">${row}${takes}</div>`;
     }).join('');
@@ -175,7 +181,9 @@ function render(d) {
         ? `<a class="digest-bit" href="${esc(href)}"${title ? ` title="${esc(title)}"` : ''}>${esc(text)}</a>`
         : `<span>${esc(text)}</span>`;
     const tiles = bits.length || faces ? `<p class="digest-summary">${bits.map(bit).join('')}${faces ? `<span class="digest-new-faces">${faces}</span>` : ''}</p>` : '';
-    return `<div class="digest-head"><h2 class="digest-title">${head}</h2></div>${tiles}${people ? `<section class="digest-section digest-on" id="digest-on"><h3>Who was on</h3><div class="digest-on-list">${people}</div></section>` : ''}`;
+    const total = Number(st.streams || 0) + Number(st.takes || 0) + Number(st.new_follows || 0) + Number(st.new_members || 0);
+    const badge = total ? `<span class="digest-total" title="${total.toLocaleString()} new things since then">${total > 999 ? '999+' : total.toLocaleString()}</span>` : '';
+    return `<div class="digest-head"><h2 class="digest-title">${head}${badge}</h2></div>${tiles}${people ? `<section class="digest-section digest-on" id="digest-on"><h3>Who was on</h3><div class="digest-on-list">${people}</div></section>` : ''}`;
 }
 
 module.exports = { render, selectTopics };
