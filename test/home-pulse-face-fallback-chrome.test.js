@@ -233,10 +233,25 @@ const server = http.createServer((req, res) => {
         }
         await life.close();
 
+        // The layout must not hang on one font's widths (the review, 12-22: on the hosted runner, whose sans-serif is DejaVu
+        // Sans, TOP FANS's "10,415" left its words under 6.5em, they went under it and the whole row stood 142.375 px).
+        // Each layout check runs in the page's own font and again in every wide Linux fallback this machine has.
+        const fontProbe = await h.openPage(browser, await browser.newContext(), { width: 390, height: 300 });
+        await fontProbe.goto(base);
+        const fonts = [''].concat(await fontProbe.evaluate(`['DejaVu Sans', 'Liberation Sans'].filter((f) => {
+            const c = document.createElement('canvas').getContext('2d'), w = (font) => { c.font = font; return c.measureText('10,415 channel points earned').width; };
+            return w("16px '" + f + "', monospace") !== w('16px monospace') && w("16px '" + f + "', serif") !== w('16px serif');
+        })`));
+        await fontProbe.close();
+        console.log('layout fonts: ' + fonts.map((f) => f || 'the page font').join(', '));
+        const useFont = (pg, font) => font ? pg.evaluate(`(() => { const st = document.createElement('style');
+            st.textContent = "#pulse-grid, #pulse-grid * { font-family: '${font}' !important; }"; document.head.append(st); })()`) : null;
+
         // A card is as tall as its words: the number and what it counts are one line, nothing is cut.
-        for (const width of [390, 1280]) {
+        for (const width of [390, 1280]) for (const font of fonts) {
             const sized = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
             await sized.goto(base);
+            await useFont(sized, font);
             const cards = await sized.evaluate(`(() => {
                 const who = { username: 'alex', display_name: 'Alex', avatar_url: '/ok-avatar.png' };
                 _renderHomePulse({ liveNow: { ...who, viewer_count: 1 }, justWrapped: { ...who, seconds: 480, peak_viewers: 2 }, streamsDay: { streams: 21, hours: 23.2, channels: 9 },
@@ -246,7 +261,7 @@ const server = http.createServer((req, res) => {
                     return { kicker: c.querySelector('.pulse-kicker').textContent, words: w.textContent, height: c.getBoundingClientRect().height, beside: t.left > n.right && t.top < n.bottom && t.bottom > n.top, cut: w.scrollHeight > w.clientHeight + 1 }; });
             })()`);
             assert.equal(cards.length, 6);
-            for (const c of cards) assert.ok(c.height <= 136 && c.beside && !c.cut, width + 'px: compact, the words beside the number and whole: ' + JSON.stringify(c));
+            for (const c of cards) assert.ok(c.height <= 136 && c.beside && !c.cut, width + 'px' + (font ? ' ' + font : '') + ': compact, the words beside the number and whole: ' + JSON.stringify(c));
             assert.equal(cards[0].words, 'viewer watching', 'one viewer is not "1 viewers"');
             await sized.close();
         }
@@ -256,10 +271,11 @@ const server = http.createServer((req, res) => {
         // LONGEST's title beside "11 h 59 m" got 32 of 114). Each heading and caption is whole inside its card, the words
         // sit beside the number or, when the number leaves them too little room, under it, and a card stays compact.
         for (const width of [390, 1280]) {
-            for (const theme of ['paper', 'vibe']) {
+            for (const [theme, font] of [['paper', ''], ['vibe', '']].concat(fonts.filter(Boolean).map((f) => ['paper', f]))) {
                 const sized = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
                 await sized.goto(base + '/?ov-try=' + theme);
-                const label = width + 'px ' + theme;
+                await useFont(sized, font);
+                const label = width + 'px ' + theme + (font ? ' ' + font : '');
                 const cards = await sized.evaluate(`(() => {
                     window.timeAgo = () => '2h ago';
                     const who = (n) => ({ username: 'viber' + n, display_name: 'Viber number ' + n, avatar_url: '/ok-avatar.png' });
