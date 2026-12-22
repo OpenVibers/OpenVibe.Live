@@ -90,9 +90,11 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
 
 /**
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
- * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
+ * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs, options }
+ * options are the run's own options, e.g. { latency: 'batch', deadline_hours } (with waitMs 0 the queued run comes
+ * back at once; the caller keeps its id and collects the answer later with getRun).
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -101,6 +103,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
+        options: options || undefined,
     }, wait + 15000, false, guard);
     let r = created && created.run;
     if (!r) return null;
@@ -115,6 +118,13 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
     }
     if (r.error && r.error.code === 'ai.resting') _lastProblem = { ...RESTING, detail: r.error.detail || RESTING.detail };
     return r;
+}
+
+/** One run by id as it is now (any status), or null when AI did not answer it. */
+async function getRun(runId) {
+    if (!enabled() || !runId) return null;
+    const json = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(runId)}`, null, 15000);
+    return (json && json.run) || null;
 }
 
 /**
@@ -299,4 +309,4 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
 }
 
 module.exports = {
-    refusalRule, enabled, run, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };
+    refusalRule, enabled, run, getRun, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };
