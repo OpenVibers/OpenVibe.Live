@@ -6,12 +6,12 @@
     "test/helpers/no-db-guard.js"
   ],
   "paths": {
-    "package.json": "3724bb3d43d1e74ae8a79c260df9378b2dcd03539d3a212bc4dd1b39a5fcbbd8",
+    "package.json": "a1437e5ab0b6e26a9b3fe71d3276b699e1d8052a585e32861fd2fa53dced40ef",
     "public/css/features/home.css": "b8afca81733158d4be181fd48932adf8a0b47824b59b56a8e6dffcd426cf3e52",
     "public/css/home-fx.css": "c3cc74408100fdcb40b1c0be97182a58ba7f5083ff23d1dacf30f537a92757f5",
-    "public/css/style.css": "5cb8f3fbfc99b0f2d53b66eba07524838b70de5cef07840be7b33cc72c922f1a",
+    "public/css/style.css": "095bdb4799d3552b81a15144f392c265678c5407693ec14b1d3906b5dc5a9c6c",
     "public/features.json": "8ec2d2fbb193e0dcf184434565367e4c524b41075db61ce65a82ef9b49cfc079",
-    "public/fragments/home.html": "214d49704a54ac2f117b156f99facaf685f41e31c13133c6db1dade279ac397c",
+    "public/fragments/home.html": "e42d2b103e5b0c85975425cc9ec12e2c4fb45ddef191159d15df37103088d195",
     "public/index.html": "c74766485735953b9d5e84a197a678ed5bbe9acf0cbfb685875fcfab742392e2",
     "public/js/app-home.js": "e5b86e1683e4dd1f2a03fb2b20174dde74984c2545880600983faf65c5296c02",
     "public/js/home-featured.js": "2052202d04e51732a45f3e15fd1d32ce968e1b8c72afc06efcfdd34d5c1d9529",
