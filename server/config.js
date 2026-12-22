@@ -247,6 +247,14 @@ function buildConfig(registryValues) {
         captions: {
             enabled: process.env.LIVE_CAPTIONS === '1',
         },
+        // Server-rendered public pages (server/seo/pages.js, plan card 79 OPS-06): when a render throws or has not
+        // answered after afterMs, the last copy rendered for a signed-out visitor (at most maxAgeMs old) is sent,
+        // marked stale, instead of the empty app page. OFF unless LIVE_SEO_STALE=1.
+        seoStale: {
+            enabled: process.env.LIVE_SEO_STALE === '1',
+            afterMs: parseInt(process.env.LIVE_SEO_STALE_AFTER_MS || '3500', 10),
+            maxAgeMs: parseInt(process.env.LIVE_SEO_STALE_MAX_AGE_MS || '3600000', 10),
+        },
         robotstreamer: {
             // Raw passthrough relay: forward the source's already-encoded RTP to RobotStreamer
             // with ZERO re-encode (werift + mediasoup), instead of the browser's second encode /

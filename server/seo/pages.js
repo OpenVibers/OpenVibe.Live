@@ -1308,6 +1308,29 @@ function _cacheSet(key, entry) {
     _cache.set(key, entry);
 }
 
+// ── The last good copy (plan card 79 OPS-06; off unless LIVE_SEO_STALE=1, config.seoStale) ──
+// An expired entry stays in _cache until it is replaced or pushed out. When a fresh render throws or has not answered
+// after afterMs, a signed-out visitor gets that copy (at most maxAgeMs old), marked stale and not cached, rather than
+// the empty app page or an endless wait. A page that answered "not found" or "private" is never replaced by a copy,
+// and a copy that says a stream is live is never sent (it may have ended).
+function _staleSettings() {
+    const s = config && config.seoStale;
+    return s && s.enabled ? s : null;
+}
+function _staleCopy(key, s) {
+    const e = _cache.get(key);
+    if (!e || !e.html || Date.now() - e.at > s.maxAgeMs || e.html.includes('"isLiveBroadcast":true')) return null;
+    return e;
+}
+function _markStale(html, at) {
+    const when = new Date(at);
+    const note = `<p role="status" data-ov-stale>This is a saved copy from ${when.toISOString().slice(0, 16).replace('T', ' ')} UTC. Some parts may be out of date.</p>`;
+    return html
+        .replace(/<\/head>/i, `    <meta name="ov-stale" content="${when.toISOString()}">\n</head>`)
+        .replace(`${NOJS_NAV}<main>`, () => `${NOJS_NAV}<main>${note}`)
+        .replace('<main class="ch-list-content">', () => `<main class="ch-list-content">${note}`);
+}
+
 const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|glossary$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
 
 /** ?page=N on a channel, Content, Moments or the Rundown; 1 on other pages. */
@@ -1395,7 +1418,7 @@ async function middleware(req, res, next) {
     const noStore = req.liveIdentity || req.liveLocalProfile;
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
-    const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
+    const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl, staleAt = 0) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
         if (homeCopy) {
@@ -1403,6 +1426,7 @@ async function middleware(req, res, next) {
             const stats = homeStats ? { ...homeStats, ...await homeCounts } : null;
             html = _homeHero(html, batch, stats);
         }
+        if (staleAt) html = _markStale(html, staleAt);
         const csp = assets.cspReportOnly(html);
         // Rendering (or preparing a cached page) may have crossed the glossary's
         // hard deadline. Zeroing max-age alone still sends the expired body.
@@ -1410,7 +1434,8 @@ async function middleware(req, res, next) {
         if (now >= registryExpiresAt) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        res.set('Cache-Control', staleAt || noStore || p === '/' ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        if (staleAt) res.set('Age', String(Math.max(0, Math.floor((now - staleAt) / 1000))));
         res.set('Link', link);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', csp);
@@ -1426,14 +1451,30 @@ async function middleware(req, res, next) {
             if (!cached.html.includes('"isLiveBroadcast":true') && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
-        const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
+        const staleSettings = noStore ? null : _staleSettings();
+        const stale = staleSettings ? _staleCopy(key, staleSettings) : null;
+        const rendering = (async () => {
+            const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
+            if (!meta) return { meta: null };
+            const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
+            if (!html) return { meta, entry: null };
+            const at = Date.now();
+            const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
+            const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
+            return { meta, entry: { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt } };
+        })();
+        const done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
+        if (stale && (done === _TIMED_OUT || done == null)) {
+            // The render keeps going; when it finishes it refills the cache, so the next visitor gets a fresh page.
+            rendering.then((r) => { if (r && r.entry && r.entry.ttl > 0) _cacheSet(key, r.entry); }, () => {});
+            console.warn('[SEO] render', done === _TIMED_OUT ? 'too slow' : 'failed', 'for', p, '- sent the copy from', new Date(stale.at).toISOString());
+            if (await send(stale, 0, stale.at)) return;
+            return next();
+        }
+        const { meta, entry } = done;
         if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
-        const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
-        if (!html) return next();
-        const at = Date.now();
-        const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
-        const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt };
+        if (!entry) return next();
+        const { html, at, ttl } = entry;
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
             if (!noStore && ttl > 0) _cacheSet(key, entry);
             return;
