@@ -174,7 +174,6 @@
     // Display edge (#1623).
     function edgeTracker() {
         let s = null; let raw = 0; let key = null; let srv = false; let at = 0; let lastT = null;
-        const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
         return (candidate, o) => {
             const oo = o || {};
             const c = num(candidate);
