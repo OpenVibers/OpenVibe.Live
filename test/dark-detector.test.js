@@ -53,6 +53,16 @@ const lit = (at) => {
 const windowLit = lit((x, y) => (x >= 30 && x < 34 && y >= 10 && y < 14 ? 160 : 2));
 assert.ok(windowLit.p99 < 8, 'the window is under a hundredth of the picture');
 assert.strictEqual(ctx.lightOf(windowLit), 'dark', 'a small bright patch is not only black');
+for (const [name, at] of Object.entries({
+    'a loading bar across': (x, y) => y === 18 && x >= 24 && x < 40,
+    'a bar down': (x, y) => x === 63 && y >= 10 && y < 20,
+    'a thin slanted line': (x, y) => x === y && x >= 8 && x < 20,
+    'a line of small text': (x, y) => y === 30 && x >= 10 && x < 14,
+})) {
+    const bar = lit((x, y) => (at(x, y) ? 120 : 1));
+    assert.ok(bar.p99 < 8, name + ' is under a hundredth of the picture');
+    assert.strictEqual(ctx.lightOf(bar), 'dark', name + ' is not only black');
+}
 assert.strictEqual(ctx.lightOf(lit((x, y) => (x % 63 === 0 && y > 9 && y < 13 ? 160 : 2))), 'black', 'two edges of a row are no neighbours');
 assert.strictEqual(ctx.lightOf(lit((x, y) => (x % 16 === 5 && y % 9 === 4 ? 200 : 2))), 'black', 'hot pixels one by one are noise');
 assert.strictEqual(ctx.lightOf(lit((x, y, i) => (i * 7919) % 6)), 'black', "a covered lens's noise");
@@ -81,7 +91,7 @@ const stop = src.slice(src.indexOf('function _stopBroadcastLight('), src.indexOf
 const pv = ws.slice(ws.indexOf('function _glPvLight('), ws.indexOf("/** The preview's microphone meter"));
 const TRUE_BLACK = { mean: 1, p90: 1, p95: 1, p99: 1 };
 const DARK = { mean: 4, p90: 7, p95: 7, p99: 7 };
-const LIT_PATCH = { mean: 3, p90: 2, p95: 2, p99: 4, patch: 160 };
+const LIT_PATCH = { mean: 3, p90: 2, p95: 2, p99: 4, lit: 16 };
 const DIM_FACE = { mean: 7, p90: 10, p95: 11, p99: 14 };
 function fixture(screen, video, usePreview = false) {
     let now = 100000, callback, seen, reads = 0, note = '', mutedUntil = 0;
