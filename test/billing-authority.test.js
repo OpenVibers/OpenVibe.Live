@@ -357,7 +357,7 @@ async function check(name, fn) {
 
     await check('payments closed at Billing: no payment link leaves Live, by any provider, and every refusal carries its words', async () => {
         const pay = require('../server/monetization/payments');
-        const WORDS = { title: 'Not for sale yet, on purpose', message: 'We want to earn your money before we take it.', note: 'Vibes you already have work as always.' };
+        const WORDS = { title: 'We are not taking your money yet', message: 'It is not where we want it to be.', note: 'Nobody but us has ever bought Vibes.' };
         await db.setSetting('payments_enabled', 'true');
         pay._resetProviders();
         let cfg = (await call('GET', '/api/payments/config')).json;
