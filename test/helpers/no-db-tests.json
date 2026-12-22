@@ -6,7 +6,7 @@
     "test/helpers/no-db-guard.js"
   ],
   "paths": {
-    "package.json": "3724bb3d43d1e74ae8a79c260df9378b2dcd03539d3a212bc4dd1b39a5fcbbd8",
+    "package.json": "a1437e5ab0b6e26a9b3fe71d3276b699e1d8052a585e32861fd2fa53dced40ef",
     "public/css/features/home.css": "247bbb31a7bed34d072feeaddc4021994424e34c3a2972529e9e7d851d09dfd7",
     "public/css/home-fx.css": "c3cc74408100fdcb40b1c0be97182a58ba7f5083ff23d1dacf30f537a92757f5",
     "public/css/style.css": "ed8b9bab7c8169812e3beb2fddf814730a366f9720b53772c67a4aa408a277c4",
