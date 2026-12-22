@@ -1117,6 +1117,9 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             const stream = await db.getStreamById(parsedStreamId);
             if (!stream) return res.status(404).json({ error: 'Stream not found' });
             if (!await db.isStreamClipRecordingEnabled(stream)) return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
+            // A viewer who rewound: the last stretch up to where they are watching, not the live edge.
+            const playhead = Number.parseFloat(req.body.playhead);
+            if (playheadClips() && Number.isFinite(playhead) && playhead >= 0) return await rewoundClip(req, res, stream, playhead, sanitizedTitle);
             const rec = recorder.getActiveRecording(parsedStreamId);
             if (!rec || !rec.vodId) {
                 let starting = false;
@@ -1195,6 +1198,75 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         mediaErr(res, err, 'Failed to create clip');
     }
 });
+
+/** Rewound-playhead clips (plan 48, MEDIA-04): off unless LIVE_DVR_PLAYHEAD_CLIPS=1; off, the Clip button takes the live edge. */
+const playheadClips = () => process.env.LIVE_DVR_PLAYHEAD_CLIPS === '1';
+
+/**
+ * A rewound viewer's Clip: the last `duration` seconds up to the playhead (stream seconds), never the live edge it used to
+ * take. A window inside one part is that part's clip in its own time. A window that reaches back across a reconnect goes
+ * to the stream's joined recording in recording time (Media docs/recordings.md §4), so it crosses the join and stays in
+ * the recording's scope. A join Media has not prepared yet stays pending (409, pending: true): no shorter or live clip.
+ */
+async function rewoundClip(req, res, stream, playhead, title) {
+    const history = require('../streaming/stream-history');
+    const maxDur = await db.getSetting('max_clip_duration') || 60;
+    let dur = parseFloat(req.body.duration);
+    if (!Number.isFinite(dur) || dur < 1) dur = 30;
+    dur = Math.min(dur, maxDur);
+    const now = history.streamSeconds(stream);
+    if (now == null) return res.status(409).json({ error: 'This stream has no start time, so that moment cannot be found.' });
+    const end = Math.min(playhead, Math.max(0, now - 1.5));   // never past flushed footage
+    const start = Math.max(0, end - dur);
+    if (end - start < 1) return res.status(400).json({ error: 'Not enough of the stream before that moment to clip.' });
+    const place = await playheadPlace(stream, start, end);
+    if (!place) return res.status(409).json({ error: 'This stream was not being recorded at that moment, so it cannot be clipped.' });
+    let vod;
+    try { vod = await media.getVod(place.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
+    if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
+    let clip;
+    try {
+        clip = await media.createClip({
+            vod_id: place.vodId,
+            start_s: place.start,
+            end_s: place.end,
+            title: defaultClipTitle(title, stream.title),
+            user_id: req.user.id,
+            stream_id: stream.id,
+            visibility: await db.resolveStreamClipVisibility(stream),
+            ...(place.recording ? { recording_time: 1 } : {}),
+        });
+    } catch (err) {
+        if (err && err.name === 'MediaApiError' && err.status === 409) return res.status(409).json({ ...(err.body || { error: err.message }), pending: true });
+        throw err;
+    }
+    noteClip(req.user.id);
+    await _notifyStreamerOfClip(stream.id, req.user, title, clip?.id);
+    return res.status(201).json({ clip, vod_id: place.vodId, part: place.part, playhead: end, ...(place.recording ? { recording_time: true } : {}) });
+}
+
+/**
+ * Where a rewound window goes: the part holding its end (clipPlace) when the window fits in it; when it began in an
+ * earlier part, the stream's joined Media recording in recording time. With no joined recording yet, or a start that
+ * fell in the gap between parts, the part alone holds everything recorded in the window.
+ */
+async function playheadPlace(stream, start, end) {
+    const place = await clipPlace(stream, start, end);
+    if (!place || place.end - place.start >= end - start - 0.15) return place;
+    const recordings = require('../streaming/recordings');
+    let rec = null;
+    let parts = [];
+    try {
+        rec = await media.getRecording(recordings.keyOf(stream.id));
+        parts = await recordings.presentParts(rec);
+    } catch { return place; }
+    if (!rec || !(Number(rec.vod_id) > 0) || parts.length < 2) return place;
+    const from = recordings.toRecordingTime(parts, start);
+    const to = recordings.toRecordingTime(parts, end);
+    if (from == null || to == null || to - from < 1) return place;
+    const r = (n) => Math.round(n * 10) / 10;
+    return { vodId: Number(rec.vod_id), part: null, start: r(from), end: r(to), recording: true };
+}
 
 /**
  * Where a window of stream time (seconds since the stream started) was recorded: the part recording its end, and the

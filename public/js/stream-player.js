@@ -4740,6 +4740,15 @@ async function _clientLiveClip() {
     }
 }
 
+/** Where a rewound viewer is watching, in stream seconds (null while live): the Clip button clips up to there. */
+function _clipPlayhead() {
+    if (!dvrState.active || dvrState.isLive) return null;
+    const video = document.getElementById('video-element');
+    if (!video) return null;
+    const at = _dvrModel().at(dvrState.playingPart, video.currentTime);
+    return Number.isFinite(at) && at >= 0 ? Math.round(at * 10) / 10 : null;
+}
+
 // Server cuts the clip from its own live recording — no client encoding/upload.
 // Returns 'ok' | 'no_recording' | 'handled'. Shows escalating progress while the cut is
 // slow, and auto-retries once when the recording is just spinning back up (e.g. after a
@@ -4753,12 +4762,13 @@ async function _serverLiveClipAttempt(isRetry) {
     };
     const clearSlow = () => { clearTimeout(slow1); clearTimeout(slow2); };
     startProgress(isRetry ? 'Retrying clip…' : 'Creating clip…');
+    const playhead = _clipPlayhead();
     try {
         const token = localStorage.getItem('token');
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream' }),
+            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream', ...(playhead != null ? { playhead } : {}) }),
         });
         const data = await resp.json().catch(() => ({}));
         clearSlow();
@@ -4770,6 +4780,7 @@ async function _serverLiveClipAttempt(isRetry) {
                 return _serverLiveClipAttempt(true);
             }
             if (data.no_recording) return 'no_recording'; // caller falls back to the browser buffer
+            if (data.pending) { toast('That part of the stream is still being prepared — try this clip again in a few minutes', 'info'); return 'handled'; }
             if (resp.status === 429) { toast(data.error || 'You are clipping too fast — wait a moment', 'warning'); return 'handled'; }
             toast(data.error || 'Failed to create clip', 'error');
             return 'handled';

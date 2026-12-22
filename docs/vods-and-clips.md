@@ -132,6 +132,10 @@ how the history is used:
 - **Clips from the go-live studio**: the clip panel's marks are stream time; the server cuts the part that recorded the
   moment, in that part's time (`POST /api/vods/clips` with `stream_id`, `stream_time: true`, `start_time`, `end_time`).
   Stream 2795's studio sent those times to part 1 and Media refused them ("Start time exceeds video duration").
+- **Clips from a rewound player** (`LIVE_DVR_PLAYHEAD_CLIPS=1`, off by default): the Clip button sends the playhead
+  (`playhead`, stream seconds) with `live: true`, and the clip ends there, not at the live edge. Inside one part it is
+  that part's clip in its own time. A window that reaches back across a reconnect goes to the stream's joined Media
+  recording (`recording_time`), so it crosses the join. A join Media has not prepared yet answers 409 `pending: true`.
 - **Transcripts, the Rundown, Vibe's voice clips and AI moments** move stream-time lines into the VOD's own time. The
   speech capture's offsets are stream time across a capture restart (they used to fall behind by every gap).
 - **The rewind** above.
