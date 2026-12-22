@@ -24,6 +24,7 @@ const { Scheduler } = require('./scheduler');
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
+const VISION_WAIT_MS = 12000;     // an addressed look waits this long for the frame, counted from the capture's start
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
@@ -712,7 +713,7 @@ class AiViewersEngineV3 {
             if (st.mode === 'replies_only') w.intents = w.intents.filter(i => !i.soft ? true : i.kind === 'viewer');
 
             // Vision: look at the screen through the shared memory pipeline when it is stale.
-            await this._maybeVision(w, hardIntents.length > 0);
+            await this._maybeVision(w, hardIntents.length > 0, { mode: st.mode });
             if (!await this._stillOwned(w)) return;
 
             const bots = this.activeBots(w);
@@ -863,7 +864,7 @@ class AiViewersEngineV3 {
         const pool = w.bots.filter(b => !muted.has(b.username.toLowerCase()));
         if (!pool.length) return;
         const bot = (named.length && pool.find(b => b.username === named[0])) || pool[Math.floor(Math.random() * pool.length)];
-        await this._maybeVision(w, true);
+        await this._maybeVision(w, true, { mode: st.mode });
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
         const heard = await context.heardBlock(w.stream, s);
         const seen = await context.seenBlock(w.stream);
@@ -887,21 +888,41 @@ class AiViewersEngineV3 {
     }
 
     // ── Vision policy ────────────────────────────────────────
-    async _maybeVision(w, addressed) {
+    // 12-19: a periodic look never holds up or breaks the director pass (it used to await the whole capture and then
+    // call .then on the boolean it got, throwing before the director ran); a periodic look that is due asks for a frame
+    // younger than the cadence, so a 90 s cadence is not skipped by a 120 s staleness bar; an addressed look waits at
+    // most 12 s counted from when the capture starts, and logs success only when a new frame was analyzed. The look is
+    // the viewers' spend: on the site's AI it is metered to the streamer under their daily cap, on their own key it
+    // runs there, and with neither (a key not in OpenVibe.AI) there is no look. A periodic look is ambient, so it
+    // stops once the budget is down to replies.
+    async _maybeVision(w, addressed, { mode = 'normal' } = {}) {
         const s = w.settings;
-        if (s.vision_policy === 'off') return;
+        const policy = s.vision_policy;
+        if (!policy || policy === 'off') return;
+        const now = Date.now();
+        const maxAgeSec = s.vision_max_age_sec || 120;
+        const periodicSec = s.vision_periodic_sec || 90;
+        const periodicDue = policy === 'periodic' && (mode === 'normal' || mode === 'economy')
+            && (now - (w.lastPeriodicVisionAt || 0)) >= periodicSec * 1000 && (now - (w.lastRealInputAt || 0)) < 5 * 60000;
+        if (!addressed && !periodicDue) return;
         const seen = await context.seenBlock(w.stream);
-        const stale = seen.ageMs == null || seen.ageMs > (s.vision_max_age_sec || 180) * 1000;
-        const periodicDue = s.vision_policy === 'periodic' && (Date.now() - w.lastPeriodicVisionAt) > (s.vision_periodic_sec || 300) * 1000 && (Date.now() - w.lastRealInputAt) < 5 * 60000;
-        if (!stale && !periodicDue) return;
-        const allowFfmpeg = s.vision_policy !== 'thumbnail';
-        if (addressed || periodicDue) {
-            if (periodicDue) w.lastPeriodicVisionAt = Date.now();
-            const p = await context.wantFreshFrame(w.stream, { maxAgeSec: s.vision_max_age_sec, allowFfmpeg });
-            // Addressed: wait up to 12s so the answer can reference the screen; otherwise fire and forget.
-            if (addressed) { const t = new Promise(res => setTimeout(() => res(false), 12000)); const started = await Promise.race([p, t]); if (started) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' }); }
-            else p.then(async ok => { if (ok) await poster.log(w, { event: 'vision', reason: 'periodic frame analyzed' }); }).catch(() => {});
+        const bar = periodicDue ? Math.min(maxAgeSec, periodicSec) : maxAgeSec;
+        if (seen.ageMs != null && seen.ageMs < bar * 1000) return;
+        const provider = await this._providerFor(w);
+        if (provider && !provider.credentialSubject) return;            // no usable payer: never the site's AI by accident
+        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject: provider ? provider.credentialSubject : null };
+        const allowFfmpeg = policy !== 'thumbnail';
+        if (periodicDue) w.lastPeriodicVisionAt = now;
+        const p = Promise.resolve().then(() => context.wantFreshFrame(w.stream, { maxAgeSec: bar, allowFfmpeg, meter })).catch(() => false);
+        if (!addressed) {
+            p.then(async (ok) => { if (ok) await poster.log(w, { event: 'vision', reason: 'periodic frame analyzed' }); }).catch(() => {});
+            return;
         }
+        let timer = null;
+        const t = new Promise((res) => { timer = setTimeout(() => res(false), VISION_WAIT_MS); });
+        const analyzed = await Promise.race([p, t]);
+        clearTimeout(timer);
+        if (analyzed === true) await poster.log(w, { event: 'vision', reason: 'fresh frame analyzed (shared memory pipeline)' });
     }
 
     // ── Memory fold ──────────────────────────────────────────

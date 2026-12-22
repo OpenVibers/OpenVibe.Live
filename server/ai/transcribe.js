@@ -161,8 +161,12 @@ const MAX_CONCURRENT = Math.max(1, parseInt(process.env.WHISPER_MAX_CONCURRENT, 
 // + restarted from scratch on every deploy) held the slot and the live transcript simply
 // stopped — segments piled up in the spool and were discarded. Live never waits on batch.
 // 12-19 (the owner's AI viewers fell 2-7 minutes behind ailala: the transcriber ran 60-190 s behind and dropped audio
-// with two streams live; one 10 s segment took 13 s to decode at nice 15 on the loaded host): the live lane runs one
-// decode per live stream (up to AI_HEAR_LIVE_LANES, 3), so two streams never queue behind each other.
+// with two streams live; one 10 s segment took 13 s to decode at nice 15 on the loaded host): the live lane runs up to
+// AI_HEAR_LIVE_LANES (3) local decodes at once, but never two for the same stream. A live caller names its stream
+// (opts.streamKey: the timeline and the Studio captions both pass the stream id), and that stream's decodes run one at
+// a time, in the order they asked, whichever caller asked. A live caller that names no stream shares one key with every
+// other such caller. A segment the shared node (OpenVibe.Run) decodes holds its stream's turn but no local slot: it
+// costs this host no CPU, so it never waits behind local decodes of other streams.
 const LIVE_LANES = Math.max(1, Math.min(6, parseInt(process.env.AI_HEAR_LIVE_LANES, 10) || 3));
 const _lanes = {
     live:  { max: LIVE_LANES, running: 0, waiters: [] },
@@ -179,8 +183,34 @@ function _release(lane = 'batch') {
     if (next) next();              // hand the slot straight over
     else L.running = Math.max(0, L.running - 1);
 }
+// One turn per stream: a FIFO per key. key → array of resolvers still waiting (the running one is not in it).
+const _streamTurns = new Map();
+function _streamKeyOf(opts) {
+    const k = opts && opts.streamKey;
+    return k == null || k === '' ? 'live:unkeyed' : `stream:${String(k)}`;
+}
+function _takeTurn(key) {
+    const q = _streamTurns.get(key);
+    if (!q) { _streamTurns.set(key, []); return Promise.resolve(); }
+    return new Promise(resolve => q.push(resolve));
+}
+function _endTurn(key) {
+    const q = _streamTurns.get(key);
+    if (!q) return;
+    const next = q.shift();
+    if (next) next();
+    else _streamTurns.delete(key);
+}
+/** Run a LOCAL decode: on the live lane it holds one of the live slots for exactly as long as the process runs. */
+async function _local(opts, fn) {
+    if (!(opts && opts.live)) return await fn();        // batch callers already hold the batch slot
+    await _acquire('live');
+    try { return await fn(); } finally { _release('live'); }
+}
 function laneStatus() {
-    return Object.fromEntries(Object.entries(_lanes).map(([k, L]) => [k, { running: L.running, queued: L.waiters.length }]));
+    const out = Object.fromEntries(Object.entries(_lanes).map(([k, L]) => [k, { running: L.running, queued: L.waiters.length }]));
+    out.live.streams = _streamTurns.size;
+    return out;
 }
 
 // While a stream is live we lower the whisper thread count so VOD transcription can
@@ -353,7 +383,7 @@ async function _parakeetOnce(wavPath, opts = {}) {
             if (remote.localFallback && !remote.localFallback()) return { text: '', segments: [], ok: false, error: r.error || 'the shared node did not decode', on: 'node' };
         }
     }
-    return _parakeetLocal(wavPath, opts);
+    return await _local(opts, () => _parakeetLocal(wavPath, opts));
 }
 
 function _parakeetLocal(wavPath, { timeoutMs = 180000, offsetSec = 0, live = false } = {}) {
@@ -402,11 +432,11 @@ function _transcribeWavInner(wavPath, { timeoutMs = 180000, offsetSec = 0, live 
         const vm = vadModel();
         if (vm) args.push('--vad', '-vm', vm);
         let ff;
-        // Run at low CPU priority. Transcription is never latency-critical, but it shares
-        // 4 cores with live x264 encoding on a box with no swap — so it must always be the
-        // thing that yields. `nice` is used rather than a hard cgroup cap because a cap that
-        // is hit kills the process, whereas a niced process simply runs slower.
-        try { ff = _track(spawn('nice', ['-n', '15', bin, ...args], { stdio: 'ignore' })); }
+        // Backfill runs at low CPU priority: it shares 4 cores with live x264 encoding on a box with no swap, so it
+        // must always be the thing that yields (`nice` rather than a hard cgroup cap: a cap that is hit kills the
+        // process, a niced one simply runs slower). A live segment (12-19) is the real-time path the AI viewers and
+        // captions wait on, like Parakeet's: normal priority, bounded by the live lane's slots.
+        try { ff = _track(spawn('nice', ['-n', live ? '0' : '15', bin, ...args], { stdio: 'ignore' })); }
         catch (e) { return resolve({ text: '', segments: [], ok: false, error: e.message }); }
         let done = false;
         const finish = (result) => {
@@ -475,24 +505,30 @@ async function transcribeMedia(mediaPath, opts = {}) {
 }
 
 /**
- * Detailed transcription of a 16kHz mono WAV, serialised against every other caller.
- * The slot is held for the whole decode and always released, including on throw.
+ * Detailed transcription of a 16kHz mono WAV. Batch callers share the batch slot(s); a live caller takes its stream's
+ * turn (opts.streamKey) and a live slot while a local decode runs. Both are always released, including on throw.
  */
 async function transcribeWavDetailed(wavPath, opts = {}) {
     // A segment with no audio in it (a 44-byte header or nothing: a stream that went quiet or a capture that ended) is
     // silence, not a failure: no engine is asked (12-11: 8 a day went to Parakeet as "the segment is 0 bytes", then Whisper).
     try { if (wavPath && fs.statSync(wavPath).size <= 44) return { text: '', segments: [], ok: true, engine: 'none', empty: true }; } catch { /* missing: the engines say so */ }
-    const lane = opts && opts.live ? 'live' : 'batch';
-    await _acquire(lane);
-    try {
-        if (engineFor(opts && opts.language) === 'parakeet') {
-            const r = await _parakeetInner(wavPath, opts);
-            // A Parakeet failure (a crash, a bad model file) must not leave a hole: whisper takes the same audio.
-            if (r.ok || !whisperAvailable()) return r;
-            console.warn(`[Transcribe] parakeet failed (${r.error}); whisper takes this audio`);
-        }
-        return await _transcribeWavInner(wavPath, opts);
-    } finally { _release(lane); }
+    // Live: the stream's turn (one decode per stream, in order), and a live slot only while a local process runs.
+    if (opts && opts.live) {
+        const key = _streamKeyOf(opts);
+        await _takeTurn(key);
+        try { return await _decode(wavPath, opts); } finally { _endTurn(key); }
+    }
+    await _acquire('batch');
+    try { return await _decode(wavPath, opts); } finally { _release('batch'); }
+}
+async function _decode(wavPath, opts = {}) {
+    if (engineFor(opts && opts.language) === 'parakeet') {
+        const r = await _parakeetInner(wavPath, opts);
+        // A Parakeet failure (a crash, a bad model file) must not leave a hole: whisper takes the same audio.
+        if (r.ok || !whisperAvailable()) return r;
+        console.warn(`[Transcribe] parakeet failed (${r.error}); whisper takes this audio`);
+    }
+    return await _local(opts, () => _transcribeWavInner(wavPath, opts));
 }
 
 /** Human-readable availability report (logged at boot so a broken install is visible). */

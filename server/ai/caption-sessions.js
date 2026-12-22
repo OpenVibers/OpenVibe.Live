@@ -45,7 +45,9 @@ function wavBuffer(pcm) {
 
 function createCaptionSessions(opts) {
     const o = opts || {};
-    const transcribeDetailed = o.transcribeDetailed || ((file) => require('./transcribe').transcribeWavDetailed(file, { live: true }));
+    // The session key is the stream id (broadcast-server.js): it is the stream's turn on the live lane, shared with the
+    // rolling transcript of the same stream, so one stream never holds two live decodes at once (12-19).
+    const transcribeDetailed = o.transcribeDetailed || ((file, key) => require('./transcribe').transcribeWavDetailed(file, { live: true, streamKey: key }));
     const windowMs = o.windowMs > 0 ? o.windowMs : DEFAULT_WINDOW_MS;
     const windowSamples = Math.round(SAMPLE_RATE * windowMs / 1000);
     const maxQueued = o.maxQueued != null ? o.maxQueued : DEFAULT_MAX_QUEUED;
@@ -83,7 +85,7 @@ function createCaptionSessions(opts) {
                     fs.mkdirSync(dir, { recursive: true });
                     file = path.join(dir, `${safeKey(key)}-s${s.id}-${job.n}.wav`);
                     fs.writeFileSync(file, wavBuffer(job.pcm));
-                    const r = await transcribeDetailed(file);
+                    const r = await transcribeDetailed(file, key);
                     const engineMs = Date.now() - began;
                     s.stats.windowsDone++;
                     if (r && r.ok) {
