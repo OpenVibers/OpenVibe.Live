@@ -111,12 +111,17 @@ window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _cal
 /* ── Arrange the Overlays tab (server/me/arrange.js, LIVE_ARRANGE_OVERLAYS; off, the read is 404 and nothing shows) ──
    The person orders and hides the tab's cards in openvibe-shared's Arrange editor; Save keeps it in their Network
    account for this device class, Reset to default clears it.
-   - One column: no card covers another (the catalog's never_covers), Arrow Up and Down move a card one place in the
-     order, and the cards' DOM order is the order shown, so reading order and Tab follow what the person sees.
+   - One column: no card covers another (the catalog's never_covers). Arrow Up and Down move a card one place in the
+     order, and a drag moves it in the order the same way (_dashArrangeMoveTo for both), never onto a grid cell over
+     its neighbour. The cards' DOM order is the order shown, so reading order and Tab follow what the person sees.
    - What the sheet offers is what the tab draws after Done: hidden, the order, the opacity, the label and the height.
    - The editor belongs to this tab and this person: another tab asks first, another page or another account closes it.
-   - Save and Reset reach Network in the order they were pressed (one queue), the tab draws the last one pressed, and a
-     write a reload interrupted is sent again from this tab's sessionStorage. */
+   - Save and Reset reach Network in the order they were pressed: one queue here, and each write carries this browser
+     tab's writer id and a number that grows with each press, so Live sends them on in that order and refuses an older
+     one that arrives late (server/me/arrange.js), even one sent before a reload. The tab draws the last one pressed; a
+     write whose outcome is not known (no answer, a 5xx) stays pending, is tried again, and after a reload is sent again
+     from this tab's sessionStorage with its own number. Only a refusal (a 4xx) drops it.
+   - Save or Reset acknowledges only the layout it sent: a change made while it was on its way is still unsaved. */
 const _DASH_ARRANGE_PARTS = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', scenes: 'dash-card-scenes' };
 const _DASH_ARRANGE_CELL = 64;   // the catalog's cell_px: a card's height in cells, drawn as a minimum height
 const _dashArrangeDevice = () => (matchMedia('(max-width: 640px)').matches ? 'phone' : matchMedia('(max-width: 1024px)').matches ? 'tablet' : 'computer');
@@ -152,49 +157,109 @@ function _dashArrangeApply(layout) {
         if (style.label === false) el.dataset.arrangeLabel = 'off'; else delete el.dataset.arrangeLabel;
     }
 }
-/** `part` one place up (-1) or down (1) among the visible cards, restacked so no card covers another: { layout, at, of }. */
-function _dashArrangeMove(layout, part, dir) {
+/**
+ * `part` to place `k` (from 0) among the visible cards, restacked so no card covers another: { layout, at, of, from },
+ * null when it is there already. The arrow keys and a drag both move a card with this, so they give the same layout.
+ */
+function _dashArrangeMoveTo(layout, part, k) {
     const parts = (layout.parts || []).map((p) => ({ ...p, place: { ...p.place } }));
     const seq = _dashArrangeOrder({ parts }).map((id) => parts.find((p) => p.id === id)).filter(Boolean);
-    const at = seq.findIndex((p) => p.id === part);
-    if (at < 0) return null;
-    let to = at + dir;
-    while (to >= 0 && to < seq.length && seq[to].visible === false) to += dir;
-    if (to < 0 || to >= seq.length) return null;
-    seq.splice(to, 0, seq.splice(at, 1)[0]);
+    const me = seq.find((p) => p.id === part);
+    if (!me || me.visible === false) return null;
+    const shown = seq.filter((p) => p.visible !== false);
+    const from = shown.indexOf(me);
+    const others = shown.filter((p) => p !== me);
+    const to = Math.max(0, Math.min(others.length, k));
+    if (to === from) return null;
+    seq.splice(seq.indexOf(me), 1);
+    // Up: just before the card it passes; down: just after it (a hidden card between them stays where it was).
+    if (to < from) seq.splice(seq.indexOf(others[to]), 0, me);
+    else seq.splice(seq.indexOf(others[to - 1]) + 1, 0, me);
     let y = 0;
     for (const p of seq) { p.place = { x: 0, y, w: p.place.w, h: p.place.h }; y += p.place.h; }
-    const shown = seq.filter((p) => p.visible !== false);
-    return { layout: { ...layout, parts }, at: shown.findIndex((p) => p.id === part) + 1, of: shown.length };
+    return { layout: { ...layout, parts }, at: to + 1, of: shown.length, from: from + 1 };
+}
+/** `part` one place up (-1) or down (1) among the visible cards (the arrow keys): as _dashArrangeMoveTo, or null at an end. */
+function _dashArrangeMove(layout, part, dir) {
+    const shown = _dashArrangeOrder(layout).filter((id) => { const e = _dashArrangeEntry(layout, id); return e && e.visible !== false; });
+    const at = shown.indexOf(part);
+    if (at < 0 || at + dir < 0 || at + dir >= shown.length) return null;
+    return _dashArrangeMoveTo(layout, part, at + dir);
 }
 
 let _dashArr = null;   // this person's arranging: { user, device, path, catalog, confirmed, intent, queue, editor, … }
 const _dashArrShown = (s) => (s.intent ? s.intent.layout : s.confirmed);
 const _dashArrPendingKey = (s) => `ov-arrange-pending:${s.user}:${s.device}`;
+const _DASH_ARR_WRITER = /^[A-Za-z0-9_-]{8,64}$/;
+const _dashArrStamped = (v) => !!v && _DASH_ARR_WRITER.test(String(v.writer)) && Number.isSafeInteger(v.seq) && v.seq > 0;
 function _dashArrPending(s, intent) {
     try {
         if (intent === undefined) { const v = JSON.parse(sessionStorage.getItem(_dashArrPendingKey(s)) || 'null'); return v && 'layout' in v ? v : null; }
-        if (intent) sessionStorage.setItem(_dashArrPendingKey(s), JSON.stringify({ layout: intent.layout }));
+        if (intent) sessionStorage.setItem(_dashArrPendingKey(s), JSON.stringify({ layout: intent.layout, writer: intent.writer, seq: intent.seq }));
         else sessionStorage.removeItem(_dashArrPendingKey(s));
     } catch { /* storage blocked: the queue still keeps the order */ }
     return null;
 }
-/** One Save (a layout) or Reset (null), queued behind the ones pressed before it; the tab draws the last one pressed. */
-function _dashArrWrite(s, layout) {
-    const intent = { layout };
+/**
+ * This browser tab's name for its writes, kept across reloads, and a number larger than any it gave before (the clock,
+ * or one more): server/me/arrange.js sends one tab's writes on in that order and refuses an older one that comes late.
+ */
+let _dashArrWriter = null, _dashArrSeq = 0;
+function _dashArrStamp() {
+    let writer = _dashArrWriter, last = _dashArrSeq;
+    try {
+        writer = writer || sessionStorage.getItem('ov-arrange-writer');
+        last = Math.max(last, Number(sessionStorage.getItem('ov-arrange-seq')) || 0);
+    } catch { /* storage blocked: this page's own order still holds */ }
+    if (!_DASH_ARR_WRITER.test(String(writer || ''))) {
+        writer = ((window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `${Math.random()}${Math.random()}`).replace(/[^A-Za-z0-9]/g, '').slice(0, 32);
+    }
+    const seq = Math.max(Date.now(), last + 1);
+    _dashArrWriter = writer; _dashArrSeq = seq;
+    try { sessionStorage.setItem('ov-arrange-writer', writer); sessionStorage.setItem('ov-arrange-seq', String(seq)); } catch { /* as above */ }
+    return { writer, seq };
+}
+/** Tried again after these waits when the outcome is not known; then it stays pending for the next visit. */
+const _DASH_ARR_RETRY_MS = [1000, 3000, 10000];
+/** No answer, a timeout, a 5xx or too many writes: Network may or may not have it. Signed out: it waits for sign-in. */
+const _dashArrUnknown = (err) => !err || !err.status || err.status === 401 || err.status === 408 || err.status === 429 || err.status >= 500;
+/**
+ * One Save (a layout) or Reset (null), queued behind the ones pressed before it; the tab draws the last one pressed.
+ * Resolves { ok: true } once Network has it, or { superseded: true } when a newer press took its place before an unknown
+ * outcome could be tried again; rejects when it was refused (it is dropped) or is still unknown (it stays pending).
+ */
+function _dashArrWrite(s, layout, stamp) {
+    const intent = { layout, ...(_dashArrStamped(stamp) ? { writer: stamp.writer, seq: stamp.seq } : _dashArrStamp()) };
     s.intent = intent;
     _dashArrPending(s, intent);
-    const send = () => {
+    if (s.wake) s.wake();   // an older write waiting to try again gives way to this one now
+    const order = { writer: intent.writer, seq: intent.seq };
+    const once = () => {
         // Another account signed in on this page: this person's write is not sent as them (it stays pending for them).
         if (s.gone) throw { message: 'You signed out; sign in again to keep this.' };
-        return layout ? api(s.path, { method: 'PUT', body: { layout }, keepalive: true })
-            : api(s.path.replace('?', '/reset?'), { method: 'POST', keepalive: true });
+        return layout ? api(s.path, { method: 'PUT', body: { layout, ...order }, keepalive: true })
+            : api(s.path.replace('?', '/reset?'), { method: 'POST', body: order, keepalive: true });
     };
-    const done = s.queue.then(send).then(() => {
+    const send = async () => {
+        for (let i = 0; ; i++) {
+            try { await once(); return { ok: true }; } catch (err) {
+                if (s.gone || !_dashArrUnknown(err) || (err && err.status === 401) || i >= _DASH_ARR_RETRY_MS.length) throw err;
+                if (s.intent !== intent) return { superseded: true };
+                await new Promise((resolve) => { s.wake = resolve; setTimeout(resolve, _DASH_ARR_RETRY_MS[i]); });
+                s.wake = null;
+                if (s.gone) throw err;
+                if (s.intent !== intent) return { superseded: true };
+            }
+        }
+    };
+    const done = s.queue.then(send).then((r) => {
+        if (r.superseded) return r;
         s.confirmed = layout;
         if (s.intent === intent) { s.intent = null; _dashArrPending(s, null); }
+        return r;
     }, (err) => {
-        if (s.intent === intent && !s.gone) {
+        // Refused (a 4xx): dropped, and the tab goes back to what Network has. Not known: it stays shown and pending.
+        if (s.intent === intent && !s.gone && !_dashArrUnknown(err)) {
             s.intent = null; _dashArrPending(s, null);
             if (!s.editor && _dashArr === s) _dashArrangeApply(_dashArrShown(s));
         }
@@ -203,12 +268,14 @@ function _dashArrWrite(s, layout) {
     s.queue = done.catch(() => {});
     return done;
 }
-/** Closes the editor. Unless forced (another page, another account), unsaved moves ask first; false: it stays open. */
+/** The editor shows something Network has not acknowledged (only what a Save or Reset sent is acknowledged). */
+const _dashArrUnsaved = (s) => !!(s && s.editor && s.saved !== JSON.stringify(s.editor.layout()));
+/** Closes the editor. Unless forced (another page, another account), unsaved changes ask first; false: it stays open. */
 function _dashArrClose(s, { force = false } = {}) {
     if (!s || !s.editor) return true;
     if (force) { s.editor.destroy(); return true; }
-    if (s.unsaved && !window.confirm('Leave without saving your arrangement?')) return false;
-    s.leaveOk = s.unsaved;   // asked once: the editor's own question would be the same one
+    if (_dashArrUnsaved(s) && !window.confirm('Leave without saving your arrangement?')) return false;
+    s.leaveOk = true;   // asked once, or nothing is unsaved: the editor's own question would be the same one
     try { s.editor.close(); } finally { s.leaveOk = false; }
     return !s.editor;
 }
@@ -240,7 +307,7 @@ async function dashArrangeInit() {
     _dashArrTeardown();
     const device = _dashArrangeDevice();
     const s = { user, device, path: `/me/arrange/live.overlays?device=${device}`, catalog: null, confirmed: null, intent: null,
-        queue: Promise.resolve(), editor: null, bar: null, unsaved: false, steps: [], gone: false, leaveOk: false };
+        queue: Promise.resolve(), editor: null, bar: null, saved: null, steps: [], gone: false, leaveOk: false, wake: null };
     _dashArr = s;
     let read;
     try { read = await api(s.path); } catch { if (_dashArr === s) _dashArr = null; return; }   // off (404), signed out or Network away: the tab as it is
@@ -248,7 +315,8 @@ async function dashArrangeInit() {
     s.catalog = read.catalog;
     s.confirmed = read.layout || null;
     const pending = _dashArrPending(s);
-    if (pending) _dashArrWrite(s, pending.layout).catch(() => {});   // a Save or Reset a reload cut off: send it again
+    // A Save or Reset a reload cut off: sent again with its own number, so a newer press still wins over it.
+    if (pending) _dashArrWrite(s, pending.layout, pending).catch(() => {});
     _dashArrangeApply(_dashArrShown(s));
     s.bar = document.createElement('div');
     s.bar.className = 'dash-arrange';
@@ -278,12 +346,20 @@ async function _dashArrOpen(s, btn) {
         if (el) { el.dataset.ovPart = part; el.style.order = ''; el.style.opacity = ''; el.style.minHeight = ''; el.hidden = false; delete el.dataset.arrangeLabel; }
     }
     btn.disabled = true;
-    s.unsaved = false; s.steps = [];
-    let observer = null, bar = null;
+    s.steps = [];
+    let observer = null, bar = null, gesture = null;
     const buttons = () => ({ undo: bar && bar.querySelector('[data-undo]'), save: bar && bar.querySelector('[data-save]'), done: bar && bar.querySelector('[data-done]'), status: bar && bar.querySelector('[data-status]') });
     const say = (text) => { const st = buttons().status; if (st) { st.textContent = text; st.dataset.tone = 'ok'; } };
     const now = () => JSON.stringify(s.editor.layout());
     const ownUndo = () => s.steps.length > 0 && s.steps[s.steps.length - 1].after === now();
+    const nameOf = (part) => (s.catalog.parts.find((p) => p.id === part) || {}).name || part;
+    /** A move of ours (the arrow keys or a drag): one Undo step, and Save offered. */
+    const moved = (before, part, m) => {
+        s.steps.push({ before: JSON.stringify(before), after: now() });
+        const b = buttons(); if (b.undo) b.undo.disabled = false; if (b.save) b.save.disabled = false;
+        _dashArrangeSort(s.editor.layout());
+        say(`${nameOf(part)} moved ${m.at < m.from ? 'up' : 'down'}: ${m.at} of ${m.of}.`);
+    };
     // Arrow Up / Down: one place in the order (the editor's own step would put the card over its neighbour).
     const onKey = (e) => {
         if (e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
@@ -291,16 +367,48 @@ async function _dashArrOpen(s, btn) {
         if (!el || !grid.contains(el) || !s.editor) return;
         e.preventDefault(); e.stopPropagation();
         const before = s.editor.layout();
-        const moved = _dashArrangeMove(before, el.dataset.ovPart, e.key === 'ArrowUp' ? -1 : 1);
-        const name = (s.catalog.parts.find((p) => p.id === el.dataset.ovPart) || {}).name || el.dataset.ovPart;
-        if (!moved) { say(`${name} is already ${e.key === 'ArrowUp' ? 'first' : 'last'}.`); return; }
-        const { at, of } = moved;
-        s.editor.apply(moved.layout);
-        s.steps.push({ before: JSON.stringify(before), after: now() });
-        s.unsaved = true;
-        const b = buttons(); if (b.undo) b.undo.disabled = false; if (b.save) b.save.disabled = false;
-        _dashArrangeSort(s.editor.layout());
-        say(`${name} moved ${e.key === 'ArrowUp' ? 'up' : 'down'}: ${at} of ${of}.`);
+        const m = _dashArrangeMove(before, el.dataset.ovPart, e.key === 'ArrowUp' ? -1 : 1);
+        if (!m) { say(`${nameOf(el.dataset.ovPart)} is already ${e.key === 'ArrowUp' ? 'first' : 'last'}.`); return; }
+        s.editor.apply(m.layout);
+        moved(before, el.dataset.ovPart, m);
+    };
+    // A drag moves the card in the order as the arrow keys do: it goes to the place among the other shown cards that
+    // the pointer is over (past a card's middle), restacked. The editor's own drag would set a grid cell over its
+    // neighbour (refused, or a layout the arrows never make), so once the pointer moves the editor's gesture is
+    // cancelled (no long press, no grid move); a press that does not move stays the editor's (select, long press).
+    // While it moves, the grid's rows show the order and the DOM is sorted only when it ends: moving the dragged card
+    // in the DOM would cost it the pointer capture (no pointerup: the move would end unannounced, with no Undo step).
+    const onDown = (e) => {
+        if (!s.editor || !e.isTrusted || (e.button != null && e.button !== 0)) return;
+        const el = e.target && e.target.closest && e.target.closest('[data-ov-part]');
+        if (!el || !grid.contains(el) || el.hidden) return;
+        gesture = { el, part: el.dataset.ovPart, id: e.pointerId, x: e.clientX, y: e.clientY, before: null, last: null };
+    };
+    const onMove = (e) => {
+        if (!gesture || e.pointerId !== gesture.id || !s.editor) return;
+        e.stopPropagation();   // the editor's drag never sees it
+        if (!gesture.before) {
+            if (Math.abs(e.clientX - gesture.x) + Math.abs(e.clientY - gesture.y) < 3) return;
+            gesture.before = s.editor.layout();
+            gesture.el.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerId: e.pointerId }));
+            gesture.el.setAttribute('data-ov-dragging', 'true');
+        }
+        const others = [...grid.children].filter((c) => c !== gesture.el && c.dataset.ovPart && !c.hidden);
+        const k = others.filter((c) => { const r = c.getBoundingClientRect(); return r.top + r.height / 2 < e.clientY; }).length;
+        const m = _dashArrangeMoveTo(s.editor.layout(), gesture.part, k);
+        if (m) s.editor.apply(m.layout);
+    };
+    const onUp = (e) => {
+        if (!gesture || e.pointerId !== gesture.id || !e.isTrusted) return;
+        const g = gesture;
+        gesture = null;
+        if (!g.before || !s.editor) return;
+        g.el.removeAttribute('data-ov-dragging');
+        if (now() === JSON.stringify(g.before)) { _dashArrangeSort(s.editor.layout()); return; }
+        const shownBefore = _dashArrangeOrder(g.before).filter((id) => { const x = _dashArrangeEntry(g.before, id); return x && x.visible !== false; });
+        const shownNow = _dashArrangeOrder(s.editor.layout()).filter((id) => shownBefore.includes(id));
+        moved(g.before, g.part, { from: shownBefore.indexOf(g.part) + 1, at: shownNow.indexOf(g.part) + 1, of: shownNow.length });
+        g.el.focus();
     };
     const onUndo = (e) => {
         if (!ownUndo()) return;   // the editor's own step is the newer one: its Undo takes it
@@ -312,28 +420,56 @@ async function _dashArrOpen(s, btn) {
     const afterUndo = () => { const b = buttons(); if (b.undo && ownUndo()) b.undo.disabled = false; };
     // Done asks once about anything unsaved, the editor's changes or these moves, then closes.
     const onDone = (e) => { e.stopImmediatePropagation(); e.preventDefault(); _dashArrClose(s); };
+    /**
+     * Save and Reset acknowledge only the layout they sent. The editor marks everything saved when its call resolves,
+     * so a change made while the write was on its way is offered to Save again here, once the editor has done that.
+     */
+    const acked = (sent, r) => {
+        if (!r.ok) return { ok: false, reasons: ['a newer change took its place'] };
+        if (s.editor) s.saved = sent;
+        setTimeout(() => {
+            if (!_dashArrUnsaved(s)) return;
+            const b = buttons(); if (b.save) b.save.disabled = false;
+            say('Saved what you had when you pressed it. Your newer change is not saved yet.');
+        });
+        return { ok: true };
+    };
+    const notYet = (err) => (_dashArrUnknown(err) && !s.gone
+        ? { ok: false, reasons: [`not known yet (${(err && err.message) || 'no answer'}); it is sent again when you come back`] }
+        : { ok: false, reasons: [(err && err.message) || 'try again.'] });
     s.editor = window.OVArrange.open({
         surface: grid, catalog: s.catalog, layout: _dashArrShown(s), device: s.device,
         confirm: (msg) => s.leaveOk || window.confirm(msg),
-        // A move made while the write was on its way is still unsaved.
-        onSave: async (layout) => { const sent = JSON.stringify(layout); await _dashArrWrite(s, layout); if (s.editor && now() === sent) s.unsaved = false; return { ok: true }; },
-        onReset: async () => { const sent = s.editor && now(); await _dashArrWrite(s, null); if (s.editor && now() === sent) s.unsaved = false; return { ok: true }; },
+        onSave: async (layout) => { const sent = JSON.stringify(layout); try { return acked(sent, await _dashArrWrite(s, layout)); } catch (err) { return notYet(err); } },
+        onReset: async () => { const sent = now(); try { return acked(sent, await _dashArrWrite(s, null)); } catch (err) { return notYet(err); } },
         onClose: () => {
             grid.removeEventListener('keydown', onKey, true);
+            grid.removeEventListener('pointerdown', onDown, true);
+            window.removeEventListener('pointermove', onMove, true);
+            window.removeEventListener('pointerup', onUp, true);
+            window.removeEventListener('pointercancel', onUp, true);
+            window.removeEventListener('lostpointercapture', onUp, true);
+            gesture = null;
             if (observer) observer.disconnect();
-            s.editor = null; s.unsaved = false; s.steps = [];
+            s.editor = null; s.saved = null; s.steps = [];
             btn.disabled = false;
             if (_dashArr === s) _dashArrangeApply(_dashArrShown(s));
             if (_dashArr === s && panel.classList.contains('active')) btn.focus();
         },
     });
+    s.saved = now();   // what the editor opened with is what Network has (or is on its way there)
     bar = document.querySelector('.ov-arrange-bar');
     grid.addEventListener('keydown', onKey, true);
+    grid.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onUp, true);
+    window.addEventListener('lostpointercapture', onUp, true);   // the gesture ends even if its pointerup never comes
     const b = buttons();
     if (b.undo) { b.undo.addEventListener('click', onUndo, true); b.undo.addEventListener('click', afterUndo); }
     if (b.done) b.done.addEventListener('click', onDone, true);
-    // Any other change the editor makes (a drag, Undo, Reset, a hidden card) keeps the DOM in the order shown.
-    observer = new MutationObserver(() => { if (s.editor) _dashArrangeSort(s.editor.layout()); });
+    // Any other change the editor makes (Undo, Reset, a hidden card, a resize) keeps the DOM in the order shown.
+    observer = new MutationObserver(() => { if (s.editor && !(gesture && gesture.before)) _dashArrangeSort(s.editor.layout()); });
     for (const id of Object.values(_DASH_ARRANGE_PARTS)) { const el = document.getElementById(id); if (el) observer.observe(el, { attributes: true, attributeFilter: ['style', 'hidden'] }); }
 }
 

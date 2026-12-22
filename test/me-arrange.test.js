@@ -34,15 +34,19 @@ const { createArrangeRouter, CATALOG } = require('../server/me/arrange');
 const store = new Map();   // `${token}|${device}` -> the active layout
 const calls = [];
 let networkDown = false;
+// Network can hold its next writes (the test releases them) so the order writes take effect in is the test's to see.
+let holdWrites = 0;
+const held = [];
 async function fetchImpl(url, opts) {
     if (networkDown) throw new Error('connect ECONNREFUSED');
+    if (opts.method !== 'GET' && holdWrites > 0) { holdWrites--; await new Promise((go) => held.push(go)); }
     const u = new URL(url);
     const token = String(opts.headers.Authorization).replace(/^Bearer /, '');
     calls.push({ method: opts.method, path: u.pathname, device: u.searchParams.get('device'), token, body: opts.body ? JSON.parse(opts.body) : null });
     const key = `${token}|${u.searchParams.get('device')}`;
     const answer = (status, body) => ({ status, json: async () => body });
     if (u.pathname === '/api/v1/me/layouts/live.overlays' && opts.method === 'GET') return store.has(key) ? answer(200, store.get(key)) : answer(404, { detail: 'no layout' });
-    if (u.pathname === '/api/v1/me/layouts/live.overlays' && opts.method === 'PUT') { store.set(key, { id: 'lay_1', ...calls.at(-1).body.layout }); return answer(200, store.get(key)); }
+    if (u.pathname === '/api/v1/me/layouts/live.overlays' && opts.method === 'PUT') { store.set(key, { id: 'lay_1', ...JSON.parse(opts.body).layout }); return answer(200, store.get(key)); }
     if (u.pathname === '/api/v1/me/layouts/live.overlays/reset' && opts.method === 'POST') return store.delete(key) ? answer(204) : answer(404, {});
     return answer(500, { detail: 'unexpected call' });
 }
@@ -52,13 +56,21 @@ const SUBJECTS = { 1: 'usr_01J000000000000000000000A1', 2: 'usr_01J0000000000000
 const TOKENS = Object.fromEntries(Object.entries(SUBJECTS).map(([n, subject_id]) => [n, jwt.sign({ sub: `6${n}`, username: `arranger${n}`, subject_id, role: 'user' },
     keys.privateKey, { algorithm: 'RS256', issuer: 'https://openvibe.network', expiresIn: 600 })]));
 const app = express();
+const arrived = [];   // what reached Live's router, in order
+app.use('/api/me/arrange', (req, res, next) => { arrived.push(`${req.method} ${req.path}`); next(); });
 app.use('/api/me/arrange', createArrangeRouter({ fetchImpl, networkUrl: () => 'http://network.test/' }));
 
 let failures = 0;
 async function check(name, fn) {
     try { await fn(); quiet(`  ok   ${name}`); } catch (err) { failures++; quiet(`  FAIL ${name}\n       ${err && err.stack || err}`); }
+    finally { holdWrites = 0; while (held.length) held.shift()(); }   // a failed check leaves nothing waiting at Network
 }
 const layoutFor = (device, change = () => {}) => { const l = uiLayout.applyDefaults(CATALOG, device); change(l); return l; };
+// Each write names the page that pressed it and a number that grows with each press (server/me/arrange.js).
+const WRITER = 'page-one-0001';
+let seqNow = 1000;
+const stamp = (over = {}) => ({ writer: WRITER, seq: ++seqNow, ...over });
+const until = async (ok) => { for (let i = 0; i < 20000 && !ok(); i++) await new Promise(setImmediate); assert.ok(ok()); };
 const part = (l, id) => l.parts.find((p) => p.id === id);
 
 (async () => {
@@ -81,7 +93,7 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
         await check('off by default: every route answers 404 and Network is never asked', async () => {
             delete process.env.LIVE_ARRANGE_OVERLAYS;
             for (const [m, s] of [['GET', '?device=phone'], ['PUT', '?device=phone'], ['POST', '/reset?device=phone']]) {
-                assert.strictEqual((await call(m, s, { body: m === 'PUT' ? { layout: layoutFor('phone') } : undefined })).status, 404);
+                assert.strictEqual((await call(m, s, { body: m === 'PUT' ? { layout: layoutFor('phone'), ...stamp() } : m === 'POST' ? stamp() : undefined })).status, 404);
             }
             assert.strictEqual(calls.length, 0);
         });
@@ -112,6 +124,10 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
             assert.strictEqual(r.data.layout, null);
             assert.strictEqual(r.data.catalog.id, 'live.overlays');
             assert.deepStrictEqual(calls.at(-1), { method: 'GET', path: '/api/v1/me/layouts/live.overlays', device: 'phone', token: TOKENS[1], body: null });
+            // Never cached, the default included: a cached copy made the read after a reload wait behind a Save still on
+            // its way to the same URL (Chrome's cache lock; dashboard-arrange-chrome 3c).
+            const raw = await fetch(`${base}?device=phone`, { headers: { cookie: `ov_token=${TOKENS[1]}` } });
+            assert.match(String(raw.headers.get('cache-control')), /no-store/);
         });
 
         await check('it needs a device and a Network session, not a Live API token', async () => {
@@ -125,7 +141,7 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
 
         const mine = layoutFor('phone', (l) => { part(l, 'guide').visible = false; part(l, 'alerts').place.y = 0; part(l, 'guide').place.y = 6; });
         await check('Save keeps it for that person on that device only', async () => {
-            const r = await call('PUT', '?device=phone', { as: 2, body: { layout: mine } });
+            const r = await call('PUT', '?device=phone', { as: 2, body: { layout: mine, ...stamp() } });
             assert.strictEqual(r.status, 200, JSON.stringify(r.data));
             assert.deepStrictEqual(calls.at(-1).body, { catalog: CATALOG, layout: mine });
             assert.strictEqual(calls.at(-1).token, TOKENS[2]);
@@ -143,11 +159,11 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
                 layoutFor('phone', (l) => { part(l, 'chat').place.x = 1; }),
             ];
             for (const layout of bad) {
-                const r = await call('PUT', '?device=phone', { as: 2, body: { layout } });
+                const r = await call('PUT', '?device=phone', { as: 2, body: { layout, ...stamp() } });
                 assert.strictEqual(r.status, 422, JSON.stringify(layout));
                 assert.ok(r.data.error && r.data.reasons.length, JSON.stringify(r.data));
             }
-            const r = await call('PUT', '?device=computer', { as: 2, body: { layout: mine } });
+            const r = await call('PUT', '?device=computer', { as: 2, body: { layout: mine, ...stamp() } });
             assert.strictEqual(r.status, 422);
             assert.match(r.data.error, /phone/);
             assert.strictEqual(calls.length, before);
@@ -161,7 +177,7 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
                 const v = uiLayout.validate(CATALOG, over);
                 assert.strictEqual(v.ok, false, `${device}: Chat over the guide is refused`);
                 assert.match(v.reasons.join(' '), /Chat on your stream covers How to add an overlay/);
-                const r = await call('PUT', `?device=${device}`, { as: 2, body: { layout: over } });
+                const r = await call('PUT', `?device=${device}`, { as: 2, body: { layout: over, ...stamp() } });
                 assert.strictEqual(r.status, 422, JSON.stringify(r.data));
                 assert.match(r.data.error, /covers/);
             }
@@ -188,10 +204,61 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
         });
 
         await check('Reset to default clears that device, and a second reset is still fine', async () => {
-            assert.strictEqual((await call('POST', '/reset?device=phone', { as: 2 })).status, 204);
+            assert.strictEqual((await call('POST', '/reset?device=phone', { as: 2, body: stamp() })).status, 204);
             assert.strictEqual(calls.at(-1).path, '/api/v1/me/layouts/live.overlays/reset');
             assert.strictEqual((await call('GET', '?device=phone', { as: 2 })).data.layout, null);
-            assert.strictEqual((await call('POST', '/reset?device=phone', { as: 2 })).status, 204);
+            assert.strictEqual((await call('POST', '/reset?device=phone', { as: 2, body: stamp() })).status, 204);
+        });
+
+        await check('a write carries its order (the page and its press), or it is refused before Network is asked', async () => {
+            const n = calls.length;
+            for (const order of [{}, { writer: WRITER }, { seq: 5 }, { writer: 'short', seq: 5 }, { writer: WRITER, seq: 0 }, { writer: WRITER, seq: 1.5 }, { writer: 'a/b/c/d/e/f', seq: 5 }]) {
+                assert.strictEqual((await call('PUT', '?device=tablet', { as: 1, body: { layout: layoutFor('tablet'), ...order } })).status, 400, JSON.stringify(order));
+                assert.strictEqual((await call('POST', '/reset?device=tablet', { as: 1, body: order })).status, 400, JSON.stringify(order));
+            }
+            assert.strictEqual(calls.length, n);
+        });
+
+        // The review's case (dashboard-arrange-chrome::reload-both-orders-and-502 drives it in Chrome): Save, a reload,
+        // then Reset. Whichever way round the older Save arrives, Network ends at the Reset, the newest press.
+        await check('reload-both-orders: a Save still at Network when the Reset comes goes first, and the Reset waits for it', async () => {
+            const hidden = layoutFor('computer', (l) => { part(l, 'alerts').visible = false; });
+            const save = stamp();
+            const n = calls.length;
+            holdWrites = 1;
+            const older = call('PUT', '?device=computer', { as: 1, body: { layout: hidden, ...save } });
+            await until(() => held.length === 1);
+            const again = call('PUT', '?device=computer', { as: 1, body: { layout: hidden, ...save } });   // the reload sends it again
+            const seen = arrived.length;
+            const reset = call('POST', '/reset?device=computer', { as: 1, body: stamp() });
+            await until(() => arrived.slice(seen).some((x) => x.endsWith('/reset')));
+            // Turns enough for the Reset to reach Network had it not waited (it did, before: PR #1708's review).
+            for (let i = 0; i < 3000 && !calls.slice(n).some((c) => c.path.endsWith('/reset')); i++) await new Promise(setImmediate);
+            assert.ok(!calls.slice(n).some((c) => c.path.endsWith('/reset')), 'the Reset has not reached Network while the Save is there');
+            held.shift()();
+            assert.strictEqual((await older).status, 200);
+            assert.strictEqual((await again).status, 200, 'the same press sent again is still that press');
+            assert.strictEqual((await reset).status, 204);
+            assert.deepStrictEqual(calls.slice(n).map((c) => `${c.method} ${c.path.split('/').pop()}`), ['PUT live.overlays', 'PUT live.overlays', 'POST reset']);
+            assert.strictEqual((await call('GET', '?device=computer', { as: 1 })).data.layout, null, 'Network ends at the default');
+        });
+
+        await check('reload-both-orders: a Save that reaches Live after a newer Reset from the same page is refused, not sent', async () => {
+            const hidden = layoutFor('computer', (l) => { part(l, 'alerts').visible = false; });
+            const save = stamp();
+            assert.strictEqual((await call('PUT', '?device=computer', { as: 1, body: { layout: hidden, ...save } })).status, 200);
+            assert.strictEqual((await call('POST', '/reset?device=computer', { as: 1, body: stamp() })).status, 204);
+            const n = calls.length;
+            const late = await call('PUT', '?device=computer', { as: 1, body: { layout: hidden, ...save } });
+            assert.strictEqual(late.status, 409);
+            assert.strictEqual(late.data.stale, true);
+            assert.strictEqual(calls.length, n, 'Network is not asked');
+            assert.strictEqual((await call('GET', '?device=computer', { as: 1 })).data.layout, null, 'still the default');
+            // Another page (another tab or device) is not ordered against this one, and another person never is.
+            assert.strictEqual((await call('PUT', '?device=computer', { as: 1, body: { layout: hidden, ...stamp({ writer: 'page-two-0002', seq: 5 }) } })).status, 200);
+            assert.strictEqual((await call('PUT', '?device=computer', { as: 2, body: { layout: hidden, ...save } })).status, 200);
+            assert.strictEqual((await call('POST', '/reset?device=computer', { as: 1, body: stamp() })).status, 204);
+            assert.strictEqual((await call('POST', '/reset?device=computer', { as: 2, body: stamp() })).status, 204);
         });
 
         await check('Network away: a plain 502, never a crash', async () => {

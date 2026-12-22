@@ -5,8 +5,16 @@
  * account, one per device class (Network's /api/v1/me/layouts, the same store Bot's controls use).
  *
  *   GET  /api/me/arrange/live.overlays?device=phone|tablet|computer   { catalog, layout }  (layout null: the default)
- *   PUT  /api/me/arrange/live.overlays?device=…   { layout }           Network's saved layout
- *   POST /api/me/arrange/live.overlays/reset?device=…                  204: the default again on that device
+ *   PUT  /api/me/arrange/live.overlays?device=…   { layout, writer, seq }   Network's saved layout
+ *   POST /api/me/arrange/live.overlays/reset?device=…   { writer, seq }    204: the default again on that device
+ *
+ * Writes keep the order the person pressed them in (PR #1708's review: Save, a reload, then Reset ended at the Save
+ * when the older Save reached Network last). Network has no conditional write, so Live keeps the order: one person's
+ * writes for one device go to Network one at a time, each after the one before it has answered (a Reset waits for a
+ * Save still on its way there), and every write names the page that pressed it (writer: a random id the browser tab
+ * keeps across reloads) and when (seq: larger for each press, the same for a write sent again). A write older than one
+ * that page already sent is answered 409 { stale: true } and never reaches Network. Pages are not ordered against each
+ * other (their clocks may differ), only each page's own presses; the memory is in this process, for LINE_MS.
  *
  * Off unless LIVE_ARRANGE_OVERLAYS=1 (every route answers 404). A layout only orders and hides these cards: every
  * card is one the streamer already has, and no part is pressed, so it can never add an action. The tab is one column,
@@ -38,15 +46,64 @@ const CATALOG = Object.freeze({
 
 const enabled = () => process.env.LIVE_ARRANGE_OVERLAYS === '1';
 
+/** How long a person's write order is remembered after their last write, and how much is kept at most. */
+const LINE_MS = 10 * 60 * 1000;
+const MAX_LINES = 5000;
+const MAX_WRITERS = 16;
+const WRITER_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/**
+ * @param {object} [o]
+ * @param {Function} [o.tokenOf] the Network session to act with; only tests replace it (the default is the one
+ *   requireAuth verified for this request, and nothing for a Live API token)
+ */
 function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalThis.fetch(...a),
-    networkUrl = () => require('../config').openvibeToolsInternalUrl || 'http://127.0.0.1:4000' } = {}) {
+    networkUrl = () => require('../config').openvibeToolsInternalUrl || 'http://127.0.0.1:4000',
+    tokenOf = (req) => (req.authSource === 'network' ? verifiedNetworkToken(req) : null), now = Date.now } = {}) {
     const router = express.Router();
+    // `${user}|${device}` -> { tail: the last write's turn, busy: writes waiting or running, writers: writer -> seq, at }
+    const lines = new Map();
+    const lineFor = (key) => {
+        let line = lines.get(key);
+        if (!line) {
+            if (lines.size >= MAX_LINES) {
+                for (const [k, l] of lines) if (!l.busy && now() - l.at > LINE_MS) lines.delete(k);
+                if (lines.size >= MAX_LINES) for (const [k, l] of lines) { if (!l.busy) { lines.delete(k); break; } }
+            }
+            line = { tail: Promise.resolve(), busy: 0, writers: new Map(), at: now() };
+            lines.set(key, line);
+        } else if (!line.busy && now() - line.at > LINE_MS) line.writers.clear();
+        return line;
+    };
+    /** Runs `write` in this person's order for this device, or answers 409 when the page already sent a newer one. */
+    const inOrder = async (req, res, write) => {
+        const b = req.body || {};
+        const writer = typeof b.writer === 'string' ? b.writer : '';
+        if (!WRITER_RE.test(writer) || !Number.isSafeInteger(b.seq) || b.seq < 1) {
+            return res.status(400).json({ error: 'Reload the page and try again (this write has no order).' });
+        }
+        const line = lineFor(`${req.user.id}|${req.arrange.device}`);
+        line.busy++;
+        const turn = line.tail.then(async () => {
+            line.at = now();
+            if (b.seq < (line.writers.get(writer) || 0)) {
+                return res.status(409).json({ error: 'A newer arrangement from this page was sent after this one.', stale: true });
+            }
+            // Kept before Network is asked: even if this write's answer is lost, no older one from this page follows it.
+            line.writers.delete(writer);
+            line.writers.set(writer, b.seq);
+            if (line.writers.size > MAX_WRITERS) line.writers.delete(line.writers.keys().next().value);
+            await write();
+        });
+        line.tail = turn.catch(() => {});
+        try { await turn; } finally { line.busy--; line.at = now(); }
+    };
     const path = `/${SURFACE}`;
     router.use(path, (req, res, next) => (enabled() ? next() : res.status(404).json({ error: 'Arranging this tab is not available yet' })));
     const gate = (req, res, next) => {
         const device = String(req.query.device || '');
         if (!DEVICES.includes(device)) return res.status(400).json({ error: 'Say which device: phone, tablet or computer' });
-        req.arrange = { device, token: req.authSource === 'network' ? verifiedNetworkToken(req) : null };
+        req.arrange = { device, token: tokenOf(req) };
         if (!req.arrange.token) return res.status(401).json({ error: 'Sign in again to arrange this tab' });
         next();
     };
@@ -62,11 +119,14 @@ function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalT
     const unreachable = (res) => res.status(502).json({ error: 'OpenVibe.Network did not answer; try again' });
 
     router.get(path, auth, gate, async (req, res) => {
+        // Never cached, the default included: a browser holding a copy locks it while a Save to the same URL is on its
+        // way, so the read after a reload waited for that Save (Chrome's cache lock, up to 20 seconds).
+        res.set('Cache-Control', 'private, no-store');
         try {
             const r = await network(req, 'GET', '');
             if (r.status === 404) return res.json({ catalog: CATALOG, layout: null });
             if (r.status !== 200) return failed(res, r);
-            res.set('Cache-Control', 'private, no-store').json({ catalog: CATALOG, layout: r.out && (r.out.layout || r.out) });
+            res.json({ catalog: CATALOG, layout: r.out && (r.out.layout || r.out) });
         } catch { unreachable(res); }
     });
     router.put(path, auth, express.json({ limit: '32kb' }), gate, async (req, res) => {
@@ -74,18 +134,22 @@ function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalT
         const v = uiLayout.validate(CATALOG, layout);
         if (!v.ok) return res.status(422).json({ error: v.reasons[0], reasons: v.reasons });
         if (layout.device !== req.arrange.device) return res.status(422).json({ error: `This layout is for a ${layout.device}.` });
-        try {
-            const r = await network(req, 'PUT', '', { catalog: CATALOG, layout });
-            if (r.status !== 200) return failed(res, r);
-            res.json(r.out);
-        } catch { unreachable(res); }
+        await inOrder(req, res, async () => {
+            try {
+                const r = await network(req, 'PUT', '', { catalog: CATALOG, layout });
+                if (r.status !== 200) return failed(res, r);
+                res.json(r.out);
+            } catch { unreachable(res); }
+        });
     });
-    router.post(`${path}/reset`, auth, gate, async (req, res) => {
-        try {
-            const r = await network(req, 'POST', '/reset');
-            if (r.status !== 204 && r.status !== 404) return failed(res, r);
-            res.status(204).end();
-        } catch { unreachable(res); }
+    router.post(`${path}/reset`, auth, express.json({ limit: '4kb' }), gate, async (req, res) => {
+        await inOrder(req, res, async () => {
+            try {
+                const r = await network(req, 'POST', '/reset');
+                if (r.status !== 204 && r.status !== 404) return failed(res, r);
+                res.status(204).end();
+            } catch { unreachable(res); }
+        });
     });
     return router;
 }

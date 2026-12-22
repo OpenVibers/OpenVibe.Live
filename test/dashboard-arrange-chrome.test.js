@@ -7,18 +7,25 @@
 //      are drawn on the tab, and still after Done.
 //   3. The editor is the Overlays tab's: Home, another page or another account closes it. A slow Save then Reset ends
 //      at the default (Network gets them in that order), and a Save a reload cut off is drawn and sent again.
+//   4. reload-both-orders-and-502: Save, a reload, then Reset ends at the default whether the older Save reaches Network
+//      or Live last, and a Reset whose answer was a 502 stays pending, is sent again and lands.
+//   5. new-edit-survives-older-ack: a change made while a Save was on its way is still unsaved when the Save answers.
+//   6. pointer-arrow-parity: dragging Chat below Viewers gives the very layout Arrow Down gives, nothing covered.
+// /api/me/arrange is Live's real router (server/me/arrange.js) with a stand-in sign-in; Network behind it is a stub.
 //   node test/dashboard-arrange-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const express = require('express');
 let h;
 try { h = require('openvibe-shared/browser-harness'); } catch { h = null; }
 if (process.env.OV_SKIP_BROWSER === '1' || !h || !h.findChrome()) { console.log('dashboard-arrange-chrome: skipped'); process.exit(0); }
 
+process.env.LIVE_ARRANGE_OVERLAYS = '1';   // the switch is off by default; this test is about the tab with it on
 const uiLayout = require('openvibe-sdk/ui-layout');
-const { CATALOG } = require('../server/me/arrange');
+const { CATALOG, createArrangeRouter } = require('../server/me/arrange');
 const root = path.join(__dirname, '..');
 const sharedDir = path.dirname(require('openvibe-shared/files').path('ov-arrange.js'));
 const files = {
@@ -47,30 +54,42 @@ const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
 <script>${boot}</script><script src="/js/dashboard.js"></script>
 <script>_dashRelocateCards(); switchDashTab('overlays', document.querySelector('#dash-tabs [data-dtab="overlays"]'));</script></body></html>`;
 
-// The stub Network: { "<user>|<device>": layout }, and the writes in the order they took effect.
+// The stub Network behind Live's router: { "<user>|<device>": layout }, and the writes in the order they took effect.
+// holdPuts holds every PUT at Network, holdNextPut only the next one; holdNextAtLive holds the next PUT before Live's
+// router has seen it (a request still on its way); failNextReset answers the next reset 500 (Live: 502).
 const store = new Map();
 const log = [];
-let holdPuts = false;
-const held = [];
+let holdPuts = false, holdNextPut = false, holdNextAtLive = false, failNextReset = false;
+const held = [], heldAtLive = [];
 function release() { while (held.length) held.shift()(); }
-const server = http.createServer((req, res) => {
-    const u = new URL(req.url, 'http://x');
-    const send = (status, body, type = 'application/json') => { res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' }); res.end(type === 'application/json' ? JSON.stringify(body) : body); };
-    if (u.pathname.startsWith('/api/me/arrange/live.overlays')) {
-        const key = `${req.headers['x-as']}|${u.searchParams.get('device')}`;
-        let raw = '';
-        req.on('data', (c) => { raw += c; });
-        req.on('end', () => {
-            if (req.method === 'GET') { log.push(`GET ${key}`); return send(200, { catalog: CATALOG, layout: store.get(key) || null }); }
-            if (req.method === 'POST' && u.pathname.endsWith('/reset')) { store.delete(key); log.push(`RESET ${key}`); return send(204, ''); }
-            const { layout } = JSON.parse(raw);
-            const v = uiLayout.validate(CATALOG, layout);
-            if (!v.ok) { log.push(`REFUSED ${key} ${v.reasons[0]}`); return send(422, { error: v.reasons[0] }); }
-            const land = () => { if (res.destroyed || res.writableEnded) return; store.set(key, layout); log.push(`PUT ${key}`); send(200, layout); };
-            if (holdPuts) { log.push(`HELD ${key}`); held.push(land); } else land();
-        });
-        return;
+function releaseAtLive() { while (heldAtLive.length) heldAtLive.shift()(); }
+async function network(url, opts) {
+    const u = new URL(url);
+    const key = `${String(opts.headers.Authorization).replace(/^Bearer tok-/, '')}|${u.searchParams.get('device')}`;
+    const answer = (status, body) => ({ status, json: async () => body });
+    if (opts.method === 'GET') { log.push(`GET ${key}`); return store.has(key) ? answer(200, store.get(key)) : answer(404, { detail: 'none' }); }
+    if (opts.method === 'POST' && u.pathname.endsWith('/reset')) {
+        if (failNextReset) { failNextReset = false; log.push(`FAILED ${key}`); return answer(500, { detail: 'busy' }); }
+        log.push(`RESET ${key}`);
+        return store.delete(key) ? answer(204) : answer(404, {});
     }
+    const { layout } = JSON.parse(opts.body);
+    if (holdPuts || holdNextPut) { holdNextPut = false; log.push(`HELD ${key}`); await new Promise((go) => held.push(go)); }
+    store.set(key, layout); log.push(`PUT ${key}`);
+    return answer(200, layout);
+}
+const app = express();
+app.use('/api/me/arrange', (req, res, next) => {
+    if (req.method !== 'GET') res.on('finish', () => log.push(`ANSWER ${req.method} ${res.statusCode}`));
+    if (req.method === 'PUT' && holdNextAtLive) { holdNextAtLive = false; log.push('HELD-AT-LIVE'); heldAtLive.push(next); return; }
+    next();
+});
+// The stand-in sign-in: X-As names the person, and their Network session is tok-<id>.
+const signedIn = (req, res, next) => { req.user = { id: Number(req.headers['x-as']) }; req.authSource = 'network'; next(); };
+app.use('/api/me/arrange', createArrangeRouter({ auth: signedIn, tokenOf: (req) => `tok-${req.user.id}`, fetchImpl: network, networkUrl: () => 'http://network.test' }));
+app.use((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    const send = (status, body, type) => { res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' }); res.end(body); };
     if (u.pathname.startsWith('/shared/')) {
         const f = path.join(sharedDir, path.basename(u.pathname));
         if (fs.existsSync(f)) return send(200, fs.readFileSync(f), f.endsWith('.css') ? 'text/css' : 'text/javascript');
@@ -79,6 +98,7 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/') return send(200, page, 'text/html');
     send(404, '', 'text/plain');
 });
+const server = http.createServer(app);
 
 const ID = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', scenes: 'dash-card-scenes' };
 /** The default layout with `order` top to bottom (one column, no gaps), then `change`. */
@@ -109,6 +129,21 @@ const entry = (l, id) => l.parts.find((p) => p.id === id);
         await p.evaluate('document.querySelector(".dash-arrange-btn").click(), 1');
         await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector(".ov-arrange-bar") && document.getElementById("dash-grid-overlays").classList.contains("ov-arrange-editing")'), 'the editor is open'), { timeout: 8000 });
     };
+    const reload = async (p) => {
+        await p.goto(url, { maxMs: 15000, quietMs: 300 });
+        await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector("#dash-panel-overlays .dash-arrange-btn")')), { timeout: 8000 });
+    };
+    const bar = (p, what) => p.evaluate(`document.querySelector(".ov-arrange-bar [data-${what}]").click(), 1`);
+    const status = (p) => p.evaluate('document.querySelector(".ov-arrange-bar [data-status]").textContent');
+    /** Hides a card in the editor through its sheet (Enter on the card, then Visible off). */
+    const hide = async (p, part) => {
+        await p.evaluate(`document.getElementById('${ID[part]}').focus(), 1`);
+        await key(p, 'Enter', 'Enter', 13);
+        await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector(".ov-arrange-sheet [data-visible]")')));
+        await p.evaluate('document.querySelector(".ov-arrange-sheet [data-visible]").click(), document.querySelector(".ov-arrange-sheet [data-close]").click(), 1');
+        assert.ok(await p.evaluate(`document.getElementById('${ID[part]}').hidden`), `${part} is hidden`);
+    };
+    const pending = (p) => p.evaluate(`JSON.parse(sessionStorage.getItem('ov-arrange-pending:7:computer') || 'null')`);
     const domOrder = (p) => p.evaluate(`[...document.getElementById('dash-grid-overlays').children].map((el) => el.id)`);
     const shown = (p) => p.evaluate(`(() => {
         const r = (id) => { const el = document.getElementById(id); const b = el.getBoundingClientRect(); return { id, top: b.top, bottom: b.bottom, hidden: el.hidden || b.height === 0 }; };
@@ -231,22 +266,143 @@ const entry = (l, id) => l.parts.find((p) => p.id === id);
         await key(p, 'Enter', 'Enter', 13);
         await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector(".ov-arrange-sheet [data-visible]")')));
         await p.evaluate('document.querySelector(".ov-arrange-sheet [data-visible]").click(), document.querySelector(".ov-arrange-sheet [data-close]").click(), 1');
-        holdPuts = true;
+        holdNextPut = true;
         await p.evaluate('document.querySelector(".ov-arrange-bar [data-save]").click(), 1');
         await h.eventually(() => assert.ok(log.includes(`HELD ${user}`)));
-        await p.goto(url, { maxMs: 15000, quietMs: 300 });
-        await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector("#dash-panel-overlays .dash-arrange-btn")')), { timeout: 8000 });
+        await reload(p);
         assert.ok(await p.evaluate(`document.getElementById('${ID.alerts}').hidden`), 'after the reload the tab shows the Save, not Network\'s old copy');
-        await h.eventually(() => assert.strictEqual(log.filter((x) => x === `HELD ${user}`).length, 2, 'the Save is sent again'));
-        holdPuts = false;
         release();
-        await h.eventually(() => assert.ok(store.has(user)));
+        await h.eventually(() => assert.strictEqual(log.filter((x) => x === `PUT ${user}`).length, 2, 'the Save is sent again, after the first'));
         assert.strictEqual(entry(store.get(user), 'alerts').visible, false, 'Network keeps it');
         await h.eventually(async () => assert.strictEqual(await p.evaluate(`sessionStorage.getItem('ov-arrange-pending:7:computer')`), null, 'nothing is left pending'));
         await p.close();
-        console.log('dashboard-arrange-chrome: Arrow Up reorders without covering, saved order/opacity/label/height drawn and tabbed; the editor is the tab\'s; Save then Reset lands in order; a cut-off Save survives a reload');
+        // ── 4. reload-both-orders-and-502 (PR #1708's review). a) Save, the reload, then Reset, and the Save from before the
+        //    reload reaches Network last: Live sends the Reset only after it, so Network ends at the default.
+        store.clear();
+        log.length = 0;
+        p = await fresh();
+        await openEditor(p);
+        await hide(p, 'alerts');
+        holdNextPut = true;
+        await bar(p, 'save');
+        await h.eventually(() => assert.ok(log.includes(`HELD ${user}`), 'the Save is at Network, unanswered'));
+        await reload(p);
+        assert.ok(await p.evaluate(`document.getElementById('${ID.alerts}').hidden`), 'the reload shows the Save');
+        await openEditor(p);
+        await bar(p, 'reset');
+        await h.eventually(async () => assert.strictEqual(((await pending(p)) || {}).layout, null, 'the Reset is the newest press'));
+        release();
+        await h.eventually(() => assert.ok(log.includes(`RESET ${user}`)));
+        assert.deepStrictEqual(log.filter((x) => /^(PUT|RESET) /.test(x)), [`PUT ${user}`, `PUT ${user}`, `RESET ${user}`], 'the older Save, its resend, then the Reset');
+        assert.ok(!store.has(user), 'Network ends at the default: the newest press');
+        await h.eventually(async () => assert.strictEqual(await pending(p), null, 'nothing is left pending'));
+        await bar(p, 'done');
+        assert.ok(!(await p.evaluate(`document.getElementById('${ID.alerts}').hidden`)), 'the tab shows the default');
+        await p.close();
+
+        // b) The same, but the Save from before the reload reaches Live only after the Reset: Live refuses it as older
+        //    than a press that page already sent, and Network is not asked.
+        store.clear();
+        log.length = 0;
+        p = await fresh();
+        await openEditor(p);
+        await hide(p, 'alerts');
+        holdNextAtLive = true;
+        await bar(p, 'save');
+        await h.eventually(() => assert.ok(log.includes('HELD-AT-LIVE'), 'the Save is still on its way to Live'));
+        await reload(p);
+        await h.eventually(() => assert.ok(log.includes(`PUT ${user}`), 'the reload sends the Save again'));
+        await openEditor(p);
+        await bar(p, 'reset');
+        await h.eventually(() => assert.ok(log.includes(`RESET ${user}`)));
+        releaseAtLive();
+        await h.eventually(() => assert.ok(log.includes('ANSWER PUT 409'), 'the late Save is refused as older'));
+        assert.deepStrictEqual(log.filter((x) => /^(PUT|RESET) /.test(x)), [`PUT ${user}`, `RESET ${user}`]);
+        assert.ok(!store.has(user), 'Network ends at the default');
+        await p.close();
+
+        // c) A Reset answered 502 (Network failed): the outcome is not known, so it stays pending and shown, is sent
+        //    again, and lands. Before, it was dropped and the tab went back to the Save.
+        store.set(user, layoutOf(['guide', 'chat', 'viewers', 'alerts', 'scenes'], (l) => { entry(l, 'alerts').visible = false; }));
+        log.length = 0;
+        p = await fresh();
+        assert.ok(await p.evaluate(`document.getElementById('${ID.alerts}').hidden`));
+        await openEditor(p);
+        failNextReset = true;
+        await bar(p, 'reset');
+        await h.eventually(() => assert.ok(log.includes(`FAILED ${user}`) && log.includes('ANSWER POST 502')));
+        assert.strictEqual(((await pending(p)) || {}).layout, null, 'the Reset stays pending after the 502');
+        await h.eventually(() => assert.ok(log.includes(`RESET ${user}`), 'and is sent again'), { timeout: 8000 });
+        assert.ok(!store.has(user), 'Network ends at the default');
+        await h.eventually(async () => assert.match(await status(p), /Reset to the default/));
+        await h.eventually(async () => assert.strictEqual(await pending(p), null));
+        await bar(p, 'done');
+        assert.ok(!(await p.evaluate(`document.getElementById('${ID.alerts}').hidden`)), 'the tab shows the default');
+        await p.close();
+
+        // ── 5. new-edit-survives-older-ack: hide Alerts, Save (Network slow), hide Viewers while it is on its way. The
+        //    answer acknowledges only what was sent: Viewers is still unsaved, Save is offered, and Done asks.
+        store.clear();
+        log.length = 0;
+        p = await fresh();
+        await openEditor(p);
+        await hide(p, 'alerts');
+        holdNextPut = true;
+        await bar(p, 'save');
+        await h.eventually(() => assert.ok(log.includes(`HELD ${user}`)));
+        await hide(p, 'viewers');
+        release();
+        await h.eventually(() => assert.ok(store.has(user)));
+        assert.strictEqual(entry(store.get(user), 'alerts').visible, false, 'Network has what was sent');
+        assert.notStrictEqual(entry(store.get(user), 'viewers').visible, false, 'and not the newer change');
+        await h.eventually(async () => assert.match(await status(p), /newer change is not saved yet/));
+        assert.strictEqual(await p.evaluate('document.querySelector(".ov-arrange-bar [data-save]").disabled'), false, 'Save is offered for it');
+        await p.evaluate('window.__asked = 0, window.confirm = () => { window.__asked++; return false; }, 1');
+        await bar(p, 'done');
+        assert.strictEqual(await p.evaluate('window.__asked'), 1, 'Done asks about the newer change');
+        assert.ok(await p.evaluate('!!document.querySelector(".ov-arrange-bar")'), 'and stays when told to');
+        await bar(p, 'save');
+        await h.eventually(() => assert.strictEqual(entry(store.get(user), 'viewers').visible, false, 'the newer change saves'));
+        await h.eventually(async () => assert.match(await status(p), /^Saved\./));
+        await bar(p, 'done');
+        assert.strictEqual(await p.evaluate('window.__asked'), 1, 'nothing left to ask about');
+        assert.ok(!(await p.evaluate('!!document.querySelector(".ov-arrange-bar")')));
+        await p.close();
+
+        // ── 6. pointer-arrow-parity: Arrow Down on Chat, and dragging Chat below the middle of Viewers, give one layout.
+        store.clear();
+        p = await fresh();
+        await openEditor(p);
+        await p.evaluate(`document.getElementById('${ID.chat}').focus(), 1`);
+        await key(p, 'ArrowDown', 'ArrowDown', 40);
+        const byArrow = await p.evaluate('JSON.stringify(_dashArr.editor.layout())');
+        const arrowOrder = await domOrder(p);
+        const arrowSaid = await status(p);
+        await p.close();
+        p = await fresh();
+        await openEditor(p);
+        // Viewers at the bottom of the window, so the press (low in Chat) and the drop are both in view.
+        await p.evaluate(`document.getElementById('${ID.viewers}').scrollIntoView({ block: 'end', behavior: 'instant' }), 1`);
+        const box = (id) => p.evaluate(`(() => { const b = document.getElementById('${id}').getBoundingClientRect(); return { x: b.left + b.width / 2, top: b.top, mid: b.top + b.height / 2, bottom: b.bottom }; })()`);
+        const chatBox = await box(ID.chat), viewersBox = await box(ID.viewers);
+        assert.ok(chatBox.bottom - 20 > 0 && viewersBox.mid + 8 < 900, `both in the window: ${JSON.stringify([chatBox, viewersBox])}`);
+        const mouse = (type, x, y) => p.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1 });
+        const y0 = chatBox.bottom - 20, y1 = viewersBox.mid + 8;
+        await mouse('mousePressed', chatBox.x, y0);
+        for (let i = 1; i <= 6; i++) await mouse('mouseMoved', chatBox.x, y0 + ((y1 - y0) * i) / 6);
+        await mouse('mouseReleased', chatBox.x, y1);
+        assert.strictEqual(await p.evaluate('JSON.stringify(_dashArr.editor.layout())'), byArrow, 'the drag gives the layout Arrow Down gives');
+        assert.deepStrictEqual(await domOrder(p), arrowOrder, 'and the same reading and Tab order');
+        noneCover(await shown(p));
+        assert.strictEqual(await status(p), arrowSaid, 'and says the same: ' + arrowSaid);
+        assert.ok(!(await p.evaluate('!!document.querySelector(".ov-arrange-sheet")')), 'a drag is not a long press');
+        await bar(p, 'undo');
+        assert.deepStrictEqual((await domOrder(p)).slice(0, 3), [ID.guide, ID.chat, ID.viewers], 'one Undo puts it back');
+        await p.close();
+        console.log('dashboard-arrange-chrome: Arrow Up reorders without covering, saved order/opacity/label/height drawn and tabbed; the editor is the tab\'s; Save then Reset lands in order; a cut-off Save survives a reload; reload-both-orders-and-502; new-edit-survives-older-ack; pointer-arrow-parity');
     } finally {
         release();
+        releaseAtLive();
         await browser.close();
         server.close();
     }
