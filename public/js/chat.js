@@ -1106,13 +1106,25 @@ let _chatHydrateGen = 0;
 let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
 let _fcwHistoryBuffer = null;
-function _renderHistoryOffscreen(chatEl, fill, widget = true) {
+function _renderHistoryOffscreen(chatEl, payload, widget = true) {
     const staging = document.createElement('div');
     _chatStaging = { ...chatEl, messages: staging };
     _fcwHistoryBuffer = [];
     const prevLoading = _loadingHistory;
     _loadingHistory = true;
-    try { fill(); } finally { _chatStaging = null; _loadingHistory = prevLoading; }
+    try { _renderHistoryPayload(payload); } finally { _chatStaging = null; _loadingHistory = prevLoading; }
+    if (chatEl.messages.id === 'bc-chat-messages') {
+        // Cached, fetched and paged-in rows use their original times, including rich cards.
+        const times = new Map();
+        for (const msg of [...(payload?.data?.messages || []), ...(payload?.globalMsgs || [])]) {
+            if (msg.id != null && msg.timestamp) times.set(String(msg.id), _parseMsgTime(msg.timestamp).getTime());
+        }
+        for (const row of staging.children) {
+            const id = row.dataset.msgId || row.dataset.deployId;
+            row._chatHistoryAt = times.get(id)
+                ?? Number(row.dataset.lastAt || row.dataset.evAt || 0);
+        }
+    }
     // The floating widget gets the same history, once, in the background (it is hidden on most
     // pages; mirroring 500 rows into it one by one cost as much as rendering the main chat).
     const forWidget = widget ? _fcwHistoryBuffer.slice(-200) : [];
@@ -1261,12 +1273,17 @@ async function _catchUpRejoinedStream(streamId, container) {
     try {
         for (const row of rows) {
             if (!current()) return;
+            const previous = container.lastElementChild;
             if (row.kind === 'event') {
                 if (container.querySelector(`[data-stream-ev-id="${CSS.escape(row.id)}"]`)) continue;
                 renderStreamEventCard(row.ev, { isGlobal: !!chatSettings.showTimestamps });
             } else {
                 if (container.querySelector(`[data-msg-id="${CSS.escape(row.id)}"]`)) continue;
                 _renderHistoryMainMsg(row.m);
+            }
+            if (container.id === 'bc-chat-messages' && container.lastElementChild !== previous) {
+                const stamp = (row.m || row.ev).timestamp;
+                container.lastElementChild._chatHistoryAt = stamp ? _parseMsgTime(stamp).getTime() : 0;
             }
         }
     } finally {
@@ -1310,7 +1327,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         const cached = _chatCacheRead(room);
         if (cached) {
             _chatPinned = true;
-            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, () => _renderHistoryPayload(_historyPieces(cached, 50)[0])));
+            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, _historyPieces(cached, 50)[0]));
             messages.dataset.room = room;
         } else if (clear || roomChanged) {
             messages.innerHTML = '<div class="chat-loading-history"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Loading history…</div>';
@@ -1344,7 +1361,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         // time, as many as fit in each idle moment, so no task blocks a phone (all 1000 rows at once took 2.7 s;
         // 25 rows were still ~75 ms), keeping the reader where they are.
         const pieces = _historyPieces(payload, 10, 50);
-        _swapChatHistory(messages, _renderHistoryOffscreen(now, () => _renderHistoryPayload(pieces[0])));
+        _swapChatHistory(messages, _renderHistoryOffscreen(now, pieces[0]));
         messages.dataset.room = room;
         _chatCacheWrite(room, payload);
         // 3. Live messages that raced the fetch.
@@ -1362,7 +1379,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
             const top = messages.scrollTop, h = messages.scrollHeight, stick = _chatPinned && h - top - messages.clientHeight < 80;
             let n = 0;
             do {
-                const rows = _renderHistoryOffscreen(getChatEl(), () => _renderHistoryPayload(pieces[i++]), false).childNodes;
+                const rows = _renderHistoryOffscreen(getChatEl(), pieces[i++], false).childNodes;
                 if (more) more.after(...rows); else messages.prepend(...rows);
             } while (i < pieces.length && ++n < max && (!dl || dl.timeRemaining() > 20));
             messages.scrollTop = stick ? messages.scrollHeight : top + messages.scrollHeight - h;
@@ -3088,6 +3105,7 @@ function addGottiMessage(msg) {
     el.className = 'chat-msg gotti';
 
     const badge = chatSettings.showBadges ? getBadgeHTML(msg.role) : '';
+    const _aiBadge = window.ovChatAiMark.html(msg);
     const avatarHtml = getChatAvatarHTML(msg);
     const nameAttrs = chatNameAttrs(msg);
     const nameMarked = !!nameAttrs;
@@ -3107,7 +3125,7 @@ function addGottiMessage(msg) {
     const sourceUrl = esc(msg.source_url || gifUrl);
     const caption = esc(msg.message || 'GOTTI!');
 
-    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span><span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
+    el.innerHTML = `${badge}${hatHtml}${particleWrapOpen}<span class="chat-avatar-wrap">${avatarHtml}</span>${_aiBadge}<span class="chat-user${nameFXClass}" style="color:${esc(nameColor)}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${coreUsername}" data-user-id="${userId}" data-anon="${isAnon ? '1' : ''}"${nameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${displayName}</span>${particleWrapClose}<div class="gotti-card"><div class="gotti-card-media"><img class="gotti-card-image" src="${gifUrl}" alt="${caption}" loading="lazy"></div><div class="gotti-card-copy"><div class="gotti-card-title">${caption}</div><a class="gotti-card-link" href="${sourceUrl}" target="_blank" rel="noopener">Open source GIF</a></div></div>`;
 
     if (hasParticles) {
         const wrap = el.querySelector('.chat-particle-wrap');
@@ -3127,7 +3145,7 @@ function addGottiMessage(msg) {
 
     queueFullscreenChatEntry({
         kind: 'gotti',
-        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
+        html: `<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_aiBadge}${displayName}</span></div><div class="fullscreen-chat-text">${caption}</div><img class="fullscreen-chat-gotti" src="${gifUrl}" alt="${caption}" loading="lazy">`,
     });
 }
 
@@ -3681,6 +3699,7 @@ function renderStreamEventCard(ev, opts = {}) {
         row.className = 'chat-stream-ev-row';
         row.setAttribute('role', 'listitem');
         if (id) row.dataset.streamEvId = id;
+        if (_loadingHistory) row._chatHistoryAt = ev.timestamp ? when.getTime() : 0;
         const ico = document.createElement('span'); ico.className = 'chat-stream-ev-ico'; ico.setAttribute('aria-hidden', 'true'); ico.textContent = view.icon;
         const txt = document.createElement('span'); txt.className = 'chat-stream-ev-text'; txt.textContent = view.text;
         row.append(ico, txt);
