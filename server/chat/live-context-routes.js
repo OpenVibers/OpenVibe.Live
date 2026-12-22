@@ -608,9 +608,10 @@ function lineWords(queue, action) {
     return 'You are in line for the robot.';
 }
 
-// The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`), and a
-// live stream of the channel then sends only to the robot its slot shows (server/bot/slot-robots.js streamRobotFor).
-// Without one, the channel's guess (chatRobotFor) as before.
+// The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`). With
+// LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when Bot
+// lists that robot as the channel owner's; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
+// or with no stream named, the channel's guess (chatRobotFor) as before.
 effectsRouter.post('/hardware', async (req, res) => {
     const command = String(req.body?.command || '');
     const lineWord = /^button:([a-z]+)$/.exec(command);

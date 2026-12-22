@@ -1,12 +1,18 @@
 /**
- * A chat word goes to the robot over the stream the chatter watches (plan card 84 GAMES-01).
+ * A chat word goes to the robot over the stream the chatter watches (plan card 84 GAMES-01), only behind
+ * LIVE_CHAT_STREAM_ROBOT=1 and only to a robot OpenVibe.Bot lists as the channel owner's.
  *
  * One channel, two live streams: slot A follows the channel's robot (LOOI), slot B shows its own game robot (SHRIMP),
  * and slot C shows none. OpenVibe.Chat names the stream the chatter is on (`stream_id`) at
- * POST /internal/chat-effects/hardware, and the word, a stage vote and a line word reach only that stream's robot; a
- * stream that shows none sends nothing; without a stream, an ended one or another channel's, the channel's guess as
- * before (chatRobotFor). The real route runs behind its service-token guard on the test database; Bot's client is
- * stubbed, so nothing reaches a robot.
+ * POST /internal/chat-effects/hardware.
+ *   - Switch off (the default): the stream is ignored, the channel's guess (chatRobotFor) as before, and Bot is not asked.
+ *   - Switch on: the word, a stage vote and a line word reach only that stream's robot, and only when Bot's list of the
+ *     owner's robots holds it, asked on every word (a robot dropped from the list stops at once). A slot's robot id is
+ *     typed in and never checked when saved, so anything unverified fails closed: a robot the owner does not own, Bot
+ *     unreachable, an owner with no Network subject, a slot that shows none, an ended, another channel's or a malformed
+ *     stream all send nothing. Without a stream, the channel's guess as before.
+ * The real route runs behind its service-token guard on the test database; Bot's client is stubbed, so nothing reaches
+ * a robot or a device.
  *
  *   node test/chat-robot-per-stream.test.js
  */
@@ -42,6 +48,8 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         .run(id, username, username, `${username}@x`);
     await addUser(1, 'rover');
     await addUser(2, 'other');
+    const OWNER_SUBJECT = 'usr_01J9ROVER0000000000000001';
+    await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (1, 'network', '901', ?)").run(OWNER_SUBJECT);
     await db.ensureChannel(1);
     await db.ensureChannel(2);
     const LOOI = 'rob_looi0001', SHRIMP = 'rob_shrimp0001', ELSE = 'rob_else0001';
@@ -59,6 +67,15 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         return word === '2' ? { handled: true, ok: true, message: 'You voted Algae wafer.' } : { handled: false };
     };
     bot.queue = async (robotId, subject, action) => { sent.push([robotId, 'queue', action]); return { queue: { active: false, position: 1 } }; };
+    // Bot's list of a person's own robots: what the owner holds now, or Bot down.
+    let owned = [LOOI, SHRIMP];
+    let botDown = false;
+    const asked = [];
+    bot.robotsOf = async (subj) => {
+        asked.push(subj);
+        if (botDown) throw new bot.BotUnavailable('down');
+        return subj === OWNER_SUBJECT ? owned.map((id) => ({ id, name: id, online: true })) : [];
+    };
 
     const slot = async (userId, channelId, slug, bot_attach) => {
         const id = Number((await db.createManagedStream({ user_id: userId, channel_id: channelId, slug, title: slug, protocol: 'webrtc', stream_key: slug.padEnd(40, 'k') })).lastInsertRowid);
@@ -101,16 +118,40 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         catch (e) { failures++; console.log('  ✗', name, '\n     ', e.stack.split('\n').slice(0, 3).join('\n      ')); }
     }
 
+    const ON = () => { process.env.LIVE_CHAT_STREAM_ROBOT = '1'; };
+    const OFF = () => { delete process.env.LIVE_CHAT_STREAM_ROBOT; };
+    const WORDS = ['forward', 'button:2', 'button:drive'];
+    const nothingSent = async (body, why) => {
+        for (const command of WORDS) {
+            const { r, sent: s } = await only({ ...body, command });
+            assert.strictEqual(r.body.ok, false, `${why}, ${command}: ${JSON.stringify(r.body)}`);
+            assert.strictEqual(r.body.reason, 'no_robot', `${why}, ${command}: ${JSON.stringify(r.body)}`);
+            assert.deepStrictEqual(s, [], `${why}, ${command}: nothing reaches a robot`);
+        }
+    };
+
     try {
-        await check('two live streams: each chatter drives the robot over the stream they watch', async () => {
+        await check('switch off (the default): the named stream is ignored, the channel\'s robot as before, Bot not asked', async () => {
+            OFF();
+            asked.length = 0;
+            assert.deepStrictEqual((await only({ stream_id: live.B })).sent, [[LOOI, 'drive', { throttle: 0.6 }]]);
+            assert.deepStrictEqual((await only({ stream_id: live.C })).sent.map((x) => x[0]), [LOOI]);
+            assert.deepStrictEqual((await only({})).sent.map((x) => x[0]), [LOOI]);
+            assert.deepStrictEqual(asked, [], 'no ownership read while off');
+        });
+
+        ON();
+        await check('switch on, owner\'s robots: each chatter drives the robot over the stream they watch', async () => {
+            asked.length = 0;
             let { r, sent: s } = await only({ stream_id: live.B });
             assert.strictEqual(r.body.ok, true, JSON.stringify(r.body));
             assert.deepStrictEqual(s, [[SHRIMP, 'drive', { throttle: 0.6 }]], 'the game stream\'s robot, not the channel\'s');
-            ({ r, sent: s } = await only({ stream_id: live.A }));
+            ({ r, sent: s } = await only({ stream_id: String(live.A) }));
             assert.deepStrictEqual(s, [[LOOI, 'drive', { throttle: 0.6 }]], 'the stream that follows the channel: the channel\'s robot');
+            assert.deepStrictEqual(asked, [OWNER_SUBJECT, OWNER_SUBJECT], 'Bot asked for the channel owner, every word');
         });
 
-        await check('a stage word plays the stage of that stream\'s robot only', async () => {
+        await check('switch on: a stage word plays the stage of that stream\'s robot only', async () => {
             const { r, sent: s } = await only({ stream_id: live.B, command: 'button:2' });
             assert.deepStrictEqual(r.body, { ok: true, result: 'stage', message: 'You voted Algae wafer.' });
             assert.deepStrictEqual(s, [[SHRIMP, 'stage', '2']]);
@@ -118,28 +159,51 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             assert.deepStrictEqual(other.sent, [[LOOI, 'stage', '2']], 'the other stream votes on its own robot\'s stage');
         });
 
-        await check('a line word gets in line for that stream\'s robot', async () => {
+        await check('switch on: a line word gets in line for that stream\'s robot', async () => {
             const { r, sent: s } = await only({ stream_id: live.B, command: 'button:drive' });
             assert.strictEqual(r.body.result, 'join', JSON.stringify(r.body));
             assert.deepStrictEqual(s, [[SHRIMP, 'queue', 'join']]);
         });
 
-        await check('a stream that shows no robot sends nothing, not another stream\'s robot', async () => {
-            for (const command of ['forward', 'button:2', 'button:drive']) {
-                const { r, sent: s } = await only({ stream_id: live.C, command });
-                assert.strictEqual(r.body.reason, 'no_robot', `${command}: ${JSON.stringify(r.body)}`);
-                assert.deepStrictEqual(s, [], command);
-            }
+        await check('switch on: a slot robot the owner does not own sends nothing (fails closed)', async () => {
+            owned = [LOOI];
+            await nothingSent({ stream_id: live.B }, 'SHRIMP not the owner\'s');
+            owned = [SHRIMP];
+            await nothingSent({ stream_id: live.A }, 'even the channel\'s bound robot must be the owner\'s');
+            owned = [LOOI, SHRIMP];
         });
 
-        await check('no stream, another channel\'s or an ended one: the channel\'s guess as before', async () => {
-            assert.deepStrictEqual((await only({})).sent.map((x) => x[0]), [LOOI], 'Chat names no stream');
-            assert.deepStrictEqual((await only({ stream_id: live.O })).sent.map((x) => x[0]), [LOOI], 'never the other channel\'s robot');
-            assert.deepStrictEqual((await only({ stream_id: 'B' })).sent.map((x) => x[0]), [LOOI], 'not a stream id');
+        await check('switch on: a robot dropped from the owner\'s list stops on the next word (no cache)', async () => {
+            assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP]);
+            owned = [LOOI];
+            await nothingSent({ stream_id: live.B }, 'revoked');
+            owned = [LOOI, SHRIMP];
+            assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'given back');
+        });
+
+        await check('switch on: Bot unreachable or the owner without a Network subject sends nothing', async () => {
+            botDown = true;
+            await nothingSent({ stream_id: live.B }, 'Bot down');
+            botDown = false;
+            await raw.prepare("UPDATE linked_accounts SET service = 'unlinked' WHERE user_id = 1").run();
+            try { await nothingSent({ stream_id: live.B }, 'no owner subject'); }
+            finally { await raw.prepare("UPDATE linked_accounts SET service = 'network' WHERE user_id = 1").run(); }
+        });
+
+        await check('switch on: a stream that shows no robot sends nothing, not another stream\'s robot', async () => {
+            await nothingSent({ stream_id: live.C }, 'slot shows none');
+        });
+
+        await check('switch on: another channel\'s, a malformed or an ended stream sends nothing; no stream, as before', async () => {
+            await nothingSent({ stream_id: live.O }, 'another channel\'s stream');
+            await nothingSent({ stream_id: 'B' }, 'not a stream id');
+            await nothingSent({ stream_id: -1 }, 'not a stream id');
+            assert.deepStrictEqual((await only({})).sent.map((x) => x[0]), [LOOI], 'Chat names no stream: the channel\'s guess');
             await db.endStream(live.B);
-            assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [LOOI], 'the game stream ended');
+            await nothingSent({ stream_id: live.B }, 'the game stream ended');
         });
     } finally {
+        OFF();
         server.close();
         fs.rmSync(tmp, { recursive: true, force: true });
     }

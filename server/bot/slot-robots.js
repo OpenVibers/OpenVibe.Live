@@ -8,9 +8,12 @@
  *                           streams live it is the one robot they show (the channel's own when it is among several,
  *                           else the oldest live stream's), none when none of them shows one; offline, the channel's
  *   streamRobotFor(channel, streamId) → the robot a chat word goes to when Chat also names the stream the chatter
- *                           watches (plan card 84): a live stream of this channel sends to the robot its slot shows, or
- *                           to none when it shows none, never to another stream's; no stream, an ended one, another
- *                           channel's or an agent stream: chatRobotFor's answer
+ *                           watches (plan card 84). Off unless LIVE_CHAT_STREAM_ROBOT=1: off, or with no stream named,
+ *                           chatRobotFor's answer as before. On, a named stream must be a live (not agent) stream of
+ *                           this channel, and the robot its slot shows must be one Bot lists as the channel owner's own
+ *                           (robotsOf, asked on every word, no cache); anything else (none shown, an ended or another
+ *                           channel's stream, a robot the owner does not own, no Network subject, Bot unreachable)
+ *                           is no robot: a slot's robot id is typed in, never checked with Bot when it is saved
  *   mayTicket(channel, robotId) → whether the channel page may hand out a Drive ticket for that robot: the channel's
  *                           own, or one any of its slots shows
  */
@@ -45,21 +48,42 @@ async function chatRobotFor(channel) {
     return own && shown.includes(own) ? own : shown[0];
 }
 
+/** The per-stream chat robot (plan card 84), off unless LIVE_CHAT_STREAM_ROBOT=1 (read at call time). */
+function perStreamEnabled() {
+    return process.env.LIVE_CHAT_STREAM_ROBOT === '1';
+}
+
+/**
+ * Whether Bot lists this robot as one the channel's owner owns, asked now (a robot given away or removed stops at once).
+ * No Network subject, Bot unreachable or refusing, a malformed answer: false.
+ */
+async function ownerOwns(channel, robotId) {
+    if (!embed.validRobotId(robotId)) return false;
+    try {
+        const subject = await require('../auth/identity-sync').subjectOf(channel.user_id);
+        if (!subject) return false;
+        const robots = await require('./bot-client').robotsOf(subject);
+        return Array.isArray(robots) && robots.some((r) => r && r.id === robotId);
+    } catch { return false; }
+}
+
 async function streamRobotFor(channel, streamId) {
     if (!channel) return null;
+    if (!perStreamEnabled() || streamId === undefined || streamId === null || streamId === '') return chatRobotFor(channel);
     const id = Number(streamId);
-    if (Number.isSafeInteger(id) && id > 0) {
-        let row = null;
-        try {
-            row = await db.get(`
-                SELECT ms.bot_attach FROM streams s
-                LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
-                WHERE s.id = ? AND s.user_id = ? AND s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
-            `, [id, channel.user_id]);
-        } catch { row = null; }
-        if (row) return embed.robotFor(channel, row);
-    }
-    return chatRobotFor(channel);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    let row = null;
+    try {
+        row = await db.get(`
+            SELECT ms.bot_attach FROM streams s
+            LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+            WHERE s.id = ? AND s.user_id = ? AND s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
+        `, [id, channel.user_id]);
+    } catch { return null; }
+    if (!row) return null;
+    const robot = embed.robotFor(channel, row);
+    if (!robot) return null;
+    return await ownerOwns(channel, robot) ? robot : null;
 }
 
 async function mayTicket(channel, robotId) {
@@ -69,4 +93,4 @@ async function mayTicket(channel, robotId) {
     return rows.some((r) => embed.slotRobot(r) === robotId);
 }
 
-module.exports = { shownRobots, chatRobotFor, streamRobotFor, mayTicket };
+module.exports = { shownRobots, chatRobotFor, streamRobotFor, perStreamEnabled, mayTicket };
