@@ -4576,11 +4576,22 @@ function _wsPopulateSlotRsRobotCards(robots = [], integration = null) {
     }
 }
 
-function _wsSetSlotRsStatus(message, tone = 'info') {
-    const el = document.getElementById('ws-rs-rs-status');
+function _wsSetStatusLine(id, message, tone) {
+    const el = document.getElementById(id);
     if (!el) return;
     el.dataset.tone = tone;
     el.textContent = message;
+}
+
+// The footer line reports what the person did (sign in, Save, connect); the roster line
+// reports what the robot list says. A late roster read must never overwrite an action's
+// outcome ("Saving…", a refused Save), so the two never share an element.
+function _wsSetSlotRsStatus(message, tone = 'info') {
+    _wsSetStatusLine('ws-rs-rs-status', message, tone);
+}
+
+function _wsSetSlotRsRosterStatus(message, tone = 'info') {
+    _wsSetStatusLine('ws-rs-rs-roster-status', message, tone);
 }
 
 function _wsGetSlotRsFormData(slot) {
@@ -4625,14 +4636,9 @@ async function _wsRsLogin(button, slot, signal) {
         token.placeholder = 'Token saved for this slot';
         document.getElementById('ws-rs-rs-robot-input').value = '';
         _wsPopulateSlotRsRobotCards(robots, integration);
-        if (data.robot_list_available === false) {
-            _wsSetSlotRsStatus('Signed in. RobotStreamer could not load the robot list. Try signing in again.', 'error');
-        } else if (robots.length) {
-            user.closest('details').open = false;
-            _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
-        } else {
-            _wsSetSlotRsStatus('No robots found. Create one on RobotStreamer, then sign in again.', 'error');
-        }
+        if (data.robot_list_available !== false && robots.length) user.closest('details').open = false;
+        _wsSetSlotRsStatus(`Signed in as ${data.user_name || user_name}.`, 'success');
+        _wsShowSlotRsRosterStatus(_wsSlotRsIntegration);
     } catch (err) {
         if (isCurrent()) _wsSetSlotRsStatus(err?.message || 'RobotStreamer login failed', 'error');
     } finally {
@@ -4749,6 +4755,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                     <legend>Robots</legend>
                     <div id="ws-rs-rs-robot-list" class="bc-restream-robot-list"></div>
                 </fieldset>
+                <p id="ws-rs-rs-roster-status" class="bc-restream-roster-status" role="status"></p>
                 <details class="bc-restream-disclosure">
                     <summary>Advanced</summary>
                     <div class="form-group">
@@ -4932,6 +4939,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         platformField.value = next;
         tiles.forEach(item => item.setAttribute('aria-pressed', String(item === tile)));
         _wsSetSlotRsStatus('');
+        _wsSetSlotRsRosterStatus('');
         rosterRequest = null;
         _wsRestreamPlatformChanged();
         loadRsRoster();
@@ -5328,11 +5336,13 @@ async function _wsDisconnectPlatform(platform) {
 function _wsShowSlotRsRosterStatus(rs) {
     const saved = rs?.robot_id ? `Saved for ${rs.stream_name || `robot ${rs.robot_id}`} on this slot.` : '';
     if (rs?.robot_list_available === false) {
-        _wsSetSlotRsStatus(`${saved ? saved + ' ' : ''}RobotStreamer could not load the robot list. Try signing in again.`, 'error');
+        _wsSetSlotRsRosterStatus(`${saved ? saved + ' ' : ''}RobotStreamer could not load the robot list. Try signing in again.`, 'error');
     } else if (saved) {
-        _wsSetSlotRsStatus(saved);
+        _wsSetSlotRsRosterStatus(saved);
     } else if (rs?.robot_list_available === true && !rs.available_robots?.length) {
-        _wsSetSlotRsStatus('No robots found. Create one on RobotStreamer, then sign in again.', 'error');
+        _wsSetSlotRsRosterStatus('No robots found. Create one on RobotStreamer, then sign in again.', 'error');
+    } else {
+        _wsSetSlotRsRosterStatus('');
     }
 }
 

@@ -1983,6 +1983,14 @@ body .bc-restream-overlay {
 }
 .bc-restream-sheet-footer #ws-rs-rs-status:empty { margin: 0; }
 .bc-restream-sheet-footer #ws-rs-rs-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
+.bc-restream-roster-status {
+    margin: 0 0 12px;
+    color: var(--text-secondary);
+    font-size: .875rem;
+    overflow-wrap: anywhere;
+}
+.bc-restream-roster-status:empty { display: none; }
+.bc-restream-roster-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
 .bc-restream-choices {
     min-inline-size: 0;
     margin: 0 0 12px;

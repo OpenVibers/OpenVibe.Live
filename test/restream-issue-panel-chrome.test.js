@@ -52,7 +52,7 @@ const robots = ${JSON.stringify(robots)};
 let rejectRobotSave = true;
 let rejectRobotLogin = true;
 let savedRobot = null;
-let rosterFixture, waitingRoster;
+let rosterFixture, waitingRoster, putFixture, waitingPut;
 const persisted = { has_token: true, owner_id: '10', owner_name: 'persisted', robot_id: '90', stream_name: 'Saved robot',
     enabled: true, mirror_chat: true, robot_list_available: null, available_robots: [] };
 let polls = 0;
@@ -90,7 +90,10 @@ async function api(url, opts) {
             integration: { has_token: true, robot_id: savedRobot, available_robots: robots, robot_list_available: true } };
     }
     if (url === '/robotstreamer/integration' && opts?.method === 'PUT') {
-        if (rejectRobotSave) { rejectRobotSave = false; throw new Error('RobotStreamer is temporarily busy'); }
+        const plan = putFixture;
+        putFixture = null;
+        if (plan?.hold) await new Promise(resolve => { waitingPut = resolve; });
+        if (rejectRobotSave || plan?.refuse) { rejectRobotSave = false; throw new Error('RobotStreamer is temporarily busy'); }
         return { integration: { has_token: true, robot_id: opts.body.robot_input || savedRobot, enabled: 1, available_robots: robots } };
     }
     if (url === '/restream/destinations/22' && opts?.method === 'PUT') return { destination: { ...dest, ...opts.body } };
@@ -235,6 +238,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             const escape = () => p.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
             const openRobot = () => p.evaluate(`_wsShowRestreamForm(); document.querySelector('[data-restream-platform=robotstreamer]').click()`);
             const status = () => p.evaluate("document.getElementById('ws-rs-rs-status').textContent");
+            const rosterStatus = () => p.evaluate("document.getElementById('ws-rs-rs-roster-status').textContent");
 
             await submitLogin();
             await h.eventually(async () => assert.equal(await status(), 'RobotStreamer sign-in failed'));
@@ -284,7 +288,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await p.evaluate(q(robotEdit) + '.click()');
             await h.eventually(async () => assert.ok(await p.evaluate("typeof waitingRoster === 'function'")));
             assert.equal(await p.evaluate(selected), '90', 'saved target is editable before the optional read replies');
-            assert.equal(await status(), 'Saved for Saved robot on this slot.');
+            assert.equal(await rosterStatus(), 'Saved for Saved robot on this slot.');
             assert.equal(await p.evaluate("document.getElementById('ws-rs-save').disabled"), false);
             await p.evaluate(`document.getElementById('ws-rs-rs-mirror-chat').click();
                 document.querySelector('[name=ws-rs-rs-robot]:checked').focus(); waitingRoster();`);
@@ -301,9 +305,66 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
                 await h.eventually(async () => assert.equal(await p.evaluate('_wsSlotRsIntegration.robot_list_available'), !fixture.down));
                 assert.equal(await p.evaluate(selected), '90', 'empty and unavailable rosters retain the saved target');
                 assert.deepEqual(await rosterIds(), ['90']);
-                assert.ok((await status()).startsWith('Saved for Saved robot on this slot.'));
-                if (fixture.down) assert.match(await status(), /could not load the robot list/);
+                assert.ok((await rosterStatus()).startsWith('Saved for Saved robot on this slot.'));
+                if (fixture.down) assert.match(await rosterStatus(), /could not load the robot list/);
+                assert.equal(await status(), '', 'the roster never writes into the action status line');
                 await escape();
+            }
+
+            // A delayed roster (listed, empty or failed) may resolve while Save is in flight or after
+            // it was accepted or refused. It updates only the roster line: "Saving…" stays until the
+            // PUT settles, and a refused Save keeps its error.
+            const rosterLines = {
+                listed: 'Saved for Saved robot on this slot.',
+                empty: 'Saved for Saved robot on this slot.',
+                down: 'Saved for Saved robot on this slot. RobotStreamer could not load the robot list. Try signing in again.',
+            };
+            const rosterFixtures = { listed: { hold: true, robots: robots.slice(0, 2) }, empty: { hold: true, robots: [] }, down: { hold: true, down: true } };
+            for (const [kind, fixture] of Object.entries(rosterFixtures)) {
+                for (const refuse of [false, true]) {
+                    for (const rosterFirst of [true, false]) {
+                        const label = `${kind} roster ${rosterFirst ? 'before' : 'after'} Save ${refuse ? 'refusal' : 'success'}`;
+                        await p.evaluate(`waitingRoster = null; waitingPut = null; rosterFixture = ${JSON.stringify(fixture)};
+                            putFixture = { hold: true, refuse: ${refuse} }; _wsLoadRestreamDests(1)`);
+                        await h.eventually(async () => assert.ok(await p.evaluate("_wsSlotRsIntegration?.robot_list_available === null && _wsSlotRsIntegration.robot_id === '90'")));
+                        await p.evaluate(q(robotEdit) + '.click()');
+                        await h.eventually(async () => assert.ok(await p.evaluate("typeof waitingRoster === 'function'")), label);
+                        await p.evaluate("window.puts = calls.filter(x => x.method === 'PUT').length; document.getElementById('ws-rs-save').click()");
+                        await h.eventually(async () => assert.ok(await p.evaluate("typeof waitingPut === 'function'")), label);
+                        assert.equal(await status(), 'Saving…', label);
+                        const releaseRoster = async (open) => {
+                            await p.evaluate('window.savedSlot = _wsSlotRsIntegration; waitingRoster()');
+                            if (!open) {
+                                // The fixture's reply and applyRoster are microtasks, done before the next evaluate.
+                                assert.deepEqual(await p.evaluate(`[_wsSlotRsIntegration === savedSlot, _wsSlotRsIntegration.robot_id,
+                                    _wsSlotRsIntegration.robot_list_available ?? null, _wsSlotRsIntegration.available_robots.length]`),
+                                [true, '99', null, robots.length], label + ': a late roster leaves the saved slot alone');
+                                return;
+                            }
+                            await h.eventually(async () => assert.equal(await p.evaluate('_wsSlotRsIntegration.robot_list_available'), !fixture.down), label);
+                            await h.eventually(async () => assert.equal(await rosterStatus(), rosterLines[kind]), label);
+                        };
+                        if (rosterFirst) {
+                            await releaseRoster(true);
+                            assert.equal(await status(), 'Saving…', label + ': the roster leaves "Saving…" until the PUT settles');
+                            assert.ok(await p.evaluate("document.getElementById('ws-rs-save').disabled"), label + ': Save stays busy');
+                        }
+                        await p.evaluate('waitingPut()');
+                        if (refuse) {
+                            await h.eventually(async () => assert.equal(await status(), 'RobotStreamer is temporarily busy'), label);
+                            if (!rosterFirst) await releaseRoster(true);
+                            assert.equal(await status(), 'RobotStreamer is temporarily busy', label + ': a refused Save keeps its error');
+                            assert.equal(await rosterStatus(), rosterLines[kind], label);
+                            assert.equal(await p.evaluate("document.getElementById('ws-rs-save').disabled"), false, label);
+                            await escape();
+                        } else {
+                            await h.eventually(async () => assert.ok(await p.evaluate("!document.getElementById('ws-rs-save')")), label);
+                            if (!rosterFirst) await releaseRoster(false);
+                            assert.equal(await p.evaluate("document.getElementById('ws-rs-rs-status')"), null, label);
+                        }
+                        assert.equal(await p.evaluate("calls.filter(x => x.method === 'PUT').length - puts"), 1, label);
+                    }
+                }
             }
             assert.equal(await p.evaluate("document.documentElement.scrollWidth"), width);
             assert.deepEqual(p.state.errors.filter((e) => e.source === 'exception'), []);
