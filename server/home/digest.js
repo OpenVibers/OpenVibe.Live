@@ -47,10 +47,15 @@ const avatarSrc = (u) => {
     if (url.protocol !== 'https:') return null;
     return FIRST_PARTY_IMAGES.has(url.hostname) ? url.href : `/api/img-proxy?url=${encodeURIComponent(url.href)}`;
 };
+// Shown at 28 px: Media sends its own objects at a size (2 KB, not the 80 KB original; 12-22). What it cannot resize it answers
+// 404, and then the picture itself is asked, once.
+const atSize = (src) => (/^https:\/\/openvibe\.media\/o\/med_[0-9A-Za-z]+$/.test(src)
+    ? `src="${esc(src)}?w=64" data-full="${esc(src)}" onerror="if(this.dataset.full){this.src=this.dataset.full;delete this.dataset.full}"`
+    : `src="${esc(src)}"`);
 const avatar = (user) => {
     const src = avatarSrc(user.avatar_url);
     return src
-        ? `<img class="digest-avatar" src="${esc(src)}" alt="" loading="lazy">`
+        ? `<img class="digest-avatar" ${atSize(src)} alt="" loading="lazy">`
         : `<span class="digest-avatar digest-avatar--initial">${esc((user.display_name || user.username || '?').slice(0, 1).toUpperCase())}</span>`;
 };
 const name = (user) => esc(user.display_name || user.username);
