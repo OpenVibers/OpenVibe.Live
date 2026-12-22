@@ -1106,7 +1106,7 @@ let _chatHydrateGen = 0;
 let _chatRejoinGen = 0;   // bumps on every navigation/init so a late catch-up from stream A never lands in stream B
 
 let _fcwHistoryBuffer = null;
-function _renderHistoryOffscreen(chatEl, payload, widget = true, receipts) {
+function _renderHistoryOffscreen(chatEl, payload, widget = true) {
     const staging = document.createElement('div');
     _chatStaging = { ...chatEl, messages: staging };
     _fcwHistoryBuffer = [];
@@ -1121,7 +1121,6 @@ function _renderHistoryOffscreen(chatEl, payload, widget = true, receipts) {
         }
         for (const row of staging.children) {
             const id = row.dataset.msgId || row.dataset.deployId;
-            if (receipts?.has(id)) row._bcsReceipt = receipts.get(id);
             row._chatHistoryAt = times.get(id)
                 ?? Number(row.dataset.lastAt || row.dataset.evAt || 0);
         }
@@ -1324,26 +1323,11 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
 
     // 1. Instant paint from this browser's last copy of the room.
     const roomChanged = messages.dataset.room !== room;
-    // The cache, the network response and older pages can each contain different rows.
-    // Carry observed studio times through the whole swap, including a superseding fetch for this room.
-    const receipts = messages.id === 'bc-chat-messages'
-        ? (!roomChanged && messages._studioSwapReceipts) || new Map() : null;
-    function saveReceipts() {
-        if (!receipts) return;
-        for (const row of messages.children) {
-            const id = row.dataset.msgId || row.dataset.deployId;
-            if (id && row._bcsReceipt != null) receipts.set(id, row._bcsReceipt);
-        }
-    }
-    if (receipts) {
-        if (!roomChanged) saveReceipts();
-        messages._studioSwapReceipts = receipts;
-    }
     if (roomChanged || clear || !messages.querySelector('.chat-msg')) {
         const cached = _chatCacheRead(room);
         if (cached) {
             _chatPinned = true;
-            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, _historyPieces(cached, 50)[0], true, receipts));
+            _swapChatHistory(messages, _renderHistoryOffscreen(chatEl, _historyPieces(cached, 50)[0]));
             messages.dataset.room = room;
         } else if (clear || roomChanged) {
             messages.innerHTML = '<div class="chat-loading-history"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Loading history…</div>';
@@ -1377,9 +1361,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
         // time, as many as fit in each idle moment, so no task blocks a phone (all 1000 rows at once took 2.7 s;
         // 25 rows were still ~75 ms), keeping the reader where they are.
         const pieces = _historyPieces(payload, 10, 50);
-        saveReceipts();
-        _swapChatHistory(messages, _renderHistoryOffscreen(now, pieces[0], true, receipts));
-        if (receipts) delete messages._studioSwapReceipts;
+        _swapChatHistory(messages, _renderHistoryOffscreen(now, pieces[0]));
         messages.dataset.room = room;
         _chatCacheWrite(room, payload);
         // 3. Live messages that raced the fetch.
@@ -1397,7 +1379,7 @@ async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
             const top = messages.scrollTop, h = messages.scrollHeight, stick = _chatPinned && h - top - messages.clientHeight < 80;
             let n = 0;
             do {
-                const rows = _renderHistoryOffscreen(getChatEl(), pieces[i++], false, receipts).childNodes;
+                const rows = _renderHistoryOffscreen(getChatEl(), pieces[i++], false).childNodes;
                 if (more) more.after(...rows); else messages.prepend(...rows);
             } while (i < pieces.length && ++n < max && (!dl || dl.timeRemaining() > 20));
             messages.scrollTop = stick ? messages.scrollHeight : top + messages.scrollHeight - h;
@@ -3717,6 +3699,7 @@ function renderStreamEventCard(ev, opts = {}) {
         row.className = 'chat-stream-ev-row';
         row.setAttribute('role', 'listitem');
         if (id) row.dataset.streamEvId = id;
+        if (_loadingHistory) row._chatHistoryAt = ev.timestamp ? when.getTime() : 0;
         const ico = document.createElement('span'); ico.className = 'chat-stream-ev-ico'; ico.setAttribute('aria-hidden', 'true'); ico.textContent = view.icon;
         const txt = document.createElement('span'); txt.className = 'chat-stream-ev-text'; txt.textContent = view.text;
         row.append(ico, txt);

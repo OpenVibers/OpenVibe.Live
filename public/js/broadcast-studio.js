@@ -494,7 +494,8 @@
     let cleanTap = 0;
     // A row is timed from receipt, independently of how long the viewer peeks at the chat.
     const CHAT_AGE_MS = 20000;
-    // Keep receipts across DOM replacements in this room, including live rows racing a history fetch.
+    // A later reconnect can restore a missing row with a newer server timestamp.
+    // Keep its first receipt until we leave this room, independently of hydration.
     const chatReceipts = new Map();
     let receiptRoom, peekAt = -Infinity;
     let chatList, chatAgeObserver, chatAgeTimer = 0;
@@ -507,11 +508,8 @@
             chatReceipts.clear();
             peekAt = -Infinity;
         }
-        const present = new Set();
         let next = Infinity;
-        for (const row of chatList.children) {
-            const id = row.dataset.msgId || row.dataset.deployId;
-            if (id) present.add(id);
+        function ageRow(row, id) {
             let receipt = row._bcsReceipt ?? chatReceipts.get(id);
             if (receipt == null) {
                 receipt = now;
@@ -526,9 +524,19 @@
             const left = (deadline <= peekAt ? peekAt + CHAT_AGE_MS : deadline) - now;
             row.classList.toggle('bcs-chat-aged', left <= 0);
             if (left > 0) next = Math.min(next, left);
+            return left <= 0;
         }
-        for (const [id, receipt] of chatReceipts) {
-            if (!present.has(id) && receipt + CHAT_AGE_MS <= now) chatReceipts.delete(id);
+        for (const row of chatList.children) {
+            if (row.classList.contains('chat-stream-ev')) {
+                let allAged = true;
+                for (const event of row.children) {
+                    const id = event.dataset.streamEvId;
+                    if (!ageRow(event, id && 'event:' + id)) allAged = false;
+                }
+                row.classList.toggle('bcs-chat-aged', allAged);
+            } else {
+                ageRow(row, row.dataset.msgId || (row.dataset.deployId && 'deploy:' + row.dataset.deployId));
+            }
         }
         if (next !== Infinity) chatAgeTimer = setTimeout(ageChatRows, Math.ceil(next));
     }
@@ -538,7 +546,7 @@
         chatList = list;
         if (list) {
             chatAgeObserver = new MutationObserver(ageChatRows);
-            chatAgeObserver.observe(list, { childList: true });
+            chatAgeObserver.observe(list, { childList: true, subtree: true });
         } else {
             chatAgeObserver = null;
             receiptRoom = undefined;

@@ -167,6 +167,31 @@ test('video frame callbacks confirm only a new presentation from the watched tra
     }
 });
 
+test('a coarse ok cannot contradict the fresh frame for a standing warning', async () => {
+    for (const screen of [false, true]) {
+        for (const mode of ['live', 'preview']) {
+            const f = fixture(screen);
+            f[mode]();
+            const state = () => mode === 'preview' ? f.hint.dataset.state : f.sent.at(-1)?.state;
+            await f.tick('dark', DARK);
+            for (const [frame, expected] of [[DARK, 'dark'], [TRUE_BLACK, 'black'], [DARK, 'dark'], [DIM_FACE, 'ok']]) {
+                await f.tick('ok', frame, 1000);
+                assert.equal(state(), expected, mode + ' uses the fresh frame on a coarse ok');
+            }
+            await f.tick('black', TRUE_BLACK, 1000);
+            await f.tick('ok', DARK, 1000);
+            assert.equal(state(), 'dark', mode + ' reclassifies a standing black warning during cooldown');
+            let finish;
+            const retired = f.tick('ok', new Promise(resolve => { finish = resolve; }), 0);
+            f.replaceTrack();
+            f[mode]();
+            finish(TRUE_BLACK);
+            await retired;
+            assert.ok(mode === 'live' ? !f.note : f.hint.hidden, mode + ' ignores the retired recovery read');
+        }
+    }
+});
+
 test('only a bright recovery starts the ten-minute dark cooldown', async () => {
     for (const screen of [false, true]) {
         const f = fixture(screen);

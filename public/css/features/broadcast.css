@@ -2602,6 +2602,7 @@ body.bc-studio-on #bc-chat-messages .chat-msg {
    (container-type: inline-size), so a fit-content line gave it none: on the owner's phone, live on 12-16, each card was
    30 px wide, its words 0 px and the time one letter a line ("5 : 5 0 P M"). A card takes the line's width up to a
    readable card, keeps its own shape and padding, and a darker backing so it reads over the picture. */
+body.bc-studio-on #bc-chat-messages .chat-msg.chat-stream-ev { width: min(100%, 340px); }
 body.bc-studio-on #bc-chat-messages .chat-msg.chat-ev { width: min(100%, 340px); padding: 3px 5px 3px 4px; border-radius: 999px; background: rgba(0,0,0,0.55); }
 body.bc-studio-on #bc-chat-messages .chat-msg.chat-ev:is(.chat-ev--vod, .chat-ev--rundown) { padding: 8px; border-radius: 14px; }
 body.bc-studio-on #bc-chat-messages .chat-msg.chat-ev.chat-ev--pic { padding: 6px; border-radius: 14px; }
@@ -4136,10 +4137,10 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
 @media (max-width: 420px) { body.bcs-clean .bcs-focus .bcs-focus-t { display: inline; } }
 /* Only the portrait overlay ages out, and peeking does not change a row's receipt time. */
 @media (orientation: portrait) {
-    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged:not(:focus-within) {
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged:not(:focus-within) {
         opacity: 0; visibility: hidden; transition: opacity 0.8s ease, visibility 0s 0.8s;
     }
-    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged:not(:focus-within),
-    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged:not(:focus-within) * { pointer-events: none; }
-    html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages > .bcs-chat-aged { transition: none; }
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged:not(:focus-within),
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged:not(:focus-within) * { pointer-events: none; }
+    html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged { transition: none; }
 }

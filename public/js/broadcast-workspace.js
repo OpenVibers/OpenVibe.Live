@@ -2155,7 +2155,7 @@ function _glPvLight(stream) {
             if (!current()) return;
             const reading = ++watch.reading;
             let state = 'ok';
-            if (watch.available() && (d.state === 'black' || d.state === 'dark')) {
+            if (watch.available() && (watch.warned || d.state === 'black' || d.state === 'dark')) {
                 const seen = await _bcCameraLuma(track, watch);
                 if (!current() || watch.reading !== reading) return;
                 if (watch.available()) state = _bcLightOf(seen);

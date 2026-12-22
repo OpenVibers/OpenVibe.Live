@@ -2571,9 +2571,11 @@ function _bcLightEvidence(track, everyMs, onUnknown, preview) {
         video: usesPreview ? preview : _bcOpenFrameProbe(track),
         reading: 0,
         available: () => !document.hidden && track.readyState === 'live' && !track.muted && track.enabled !== false,
+        warned: false,
         confirmed(state) {
             clearTimeout(timer);
-            if (state === 'black' || state === 'dark') timer = setTimeout(unknown, 3 * everyMs);
+            watch.warned = state === 'black' || state === 'dark';
+            if (watch.warned) timer = setTimeout(unknown, 3 * everyMs);
         },
         stop() {
             stopped = true;
@@ -2589,6 +2591,7 @@ function _bcLightEvidence(track, everyMs, onUnknown, preview) {
         if (stopped) return;
         clearTimeout(timer);
         watch.reading++;
+        watch.warned = false;
         onUnknown();
     }
     function visibility() { if (document.hidden) unknown(); }
@@ -2629,40 +2632,31 @@ function _watchBroadcastLight(ss) {
             // the switch held the stats) read the stopped track as black (12-14, reproduced headless after a reopen).
             const current = ss.localStream && ss.localStream.getVideoTracks()[0];
             if (current !== track || track.readyState !== 'live' || ss._lightTrack !== track) { if (ss._lightTrack === track) _stopBroadcastLight(ss); return; }
-            let state = watch.available() && (d.state === 'black' || d.state === 'dark') ? d.state : 'ok';
-            // A frame from the camera said fine a moment ago: the watch is not asked again for a minute (12-15: stream 3364
-            // checked and dropped the same "dark" every 5-10 s for an hour).
-            if (state === 'dark' && Date.now() < (ss._lightOkUntil || 0)) state = 'ok';
-            // 12-20: a dark note cleared by a bright frame is not said again for 10 minutes (a night walk flipped it every 20-100 s)
-            if (state === 'dark' && Date.now() < (ss._lightQuietUntil || 0)) state = 'ok';
-            // Shared can still read the last frame of a stalled track. Confirm warnings and dark recovery
-            // against a new presentation before reporting the change.
+            // Shared reports a held state. While a warning is up, even a coarse 'ok'
+            // needs a fresh frame to renew, change or clear it.
             const wasDark = ss._lightState === 'dark';
-            if (state === 'black' || state === 'dark' || (wasDark && d.state === 'ok' && watch.available())) {
+            const standing = watch.warned;
+            const darkQuietUntil = Math.max(ss._lightOkUntil || 0, ss._lightQuietUntil || 0);
+            const candidate = d.state === 'black' || (d.state === 'dark' && Date.now() >= darkQuietUntil);
+            let state = 'ok';
+            if (watch.available() && (standing || candidate)) {
                 const seen = await _bcCameraLuma(track, watch);
                 if (ss._lightWatch !== watch || watch.reading !== reading || track.readyState !== 'live'
                     || ss.localStream?.getVideoTracks()[0] !== track) return;
-                // Where the browser can take a frame and did not, nothing is claimed: an unknown is never "black".
-                // 12-20: in any browser (Firefox and Safari read the page's own video, which may have no frame to give); and a
-                // standing black or dark is cleared by an unknown, never kept (review of #1626)
-                const standing = ss._lightState === 'black' || ss._lightState === 'dark';
                 if (seen == null || !watch.available()) {
                     if (!standing) return;
-                    state = 'ok';
-                } else if (_bcLightOf(seen) === 'ok') {
-                    if (wasDark) ss._lightQuietUntil = Date.now() + 600000;
-                    if (state !== 'ok') _bcCamDiag(ss, 'light-false', { said: state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
-                    ss._lightOkUntil = Date.now() + 60000;
-                    if (!standing && state === 'dark') { _stopBroadcastLight(ss); return; }
-                    state = 'ok';   // a visible picture clears a standing note
-                } else if (state !== 'ok') {
-                    // the frame's own word: a dark frame is said as dark, never as black (review of #1626)
+                } else {
                     state = _bcLightOf(seen);
-                    if (document.hidden || (state === 'dark' && Date.now() < Math.max(ss._lightOkUntil || 0, ss._lightQuietUntil || 0))) state = 'ok';
-                    _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
+                    if (state === 'ok') {
+                        if (wasDark) ss._lightQuietUntil = Date.now() + 600000;
+                        ss._lightOkUntil = Date.now() + 60000;
+                        if (candidate) _bcCamDiag(ss, 'light-false', { said: d.state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
+                        if (!standing && d.state === 'dark') { _stopBroadcastLight(ss); return; }
+                    } else {
+                        if (!standing && state === 'dark' && Date.now() < darkQuietUntil) state = 'ok';
+                        _bcCamDiag(ss, 'light', { state, luma: d.luma, frame_luma: Math.round(seen.mean), frame_p90: Math.round(seen.p90) });
+                    }
                 }
-            } else if (state === 'ok' && ss._lightState && ss._lightState !== 'ok') {
-                _bcCamDiag(ss, 'light', { state, luma: d.luma });
             }
             watch.confirmed(state);
             _bcReportLight(ss, state, screen);
