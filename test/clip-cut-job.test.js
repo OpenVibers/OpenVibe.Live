@@ -10,8 +10,11 @@
  *   - the clip editor's Save ignores a second press while it runs (a second trim would narrow the clip again).
  *   - a clip deleted in the editor is dropped (OVClipJobs.drop): its pending cut gives no "saved" and opens no editor,
  *     even when the poll was already on its way.
- *   - the editor's Save and Delete name the account that opened it (X-OV-Expected-Account): the server refuses another
- *     account (409) before it reads or writes anything; without the header (API clients) nothing changes.
+ *   - the editor's Save and Delete, and the title-only prompt, name the account that pressed Clip
+ *     (X-OV-Expected-Account): the server refuses another account (409) before it reads or writes anything; without
+ *     the header (API clients) nothing changes. A delete by the maker deletes; a stranger's deletes and trims nothing.
+ *   - a pending cut is kept with who started it: under another account the page neither polls it nor opens its editor,
+ *     and leaves it stored for its starter, whose handlers are told who that is.
  *
  *   node test/clip-cut-job.test.js
  */
@@ -96,7 +99,7 @@ console.error = () => {};
     const reads = [];
     const getClip = media.getClip;
     media.getClip = async (id) => { reads.push(Number(id)); return getClip(id); };
-    for (const [method, p, body] of [['DELETE', '/api/clips/11'], ['POST', '/api/clips/11/trim', { start: 1, end: 5, title: 'Cut' }]]) {
+    for (const [method, p, body] of [['DELETE', '/api/clips/11'], ['POST', '/api/clips/11/trim', { start: 1, end: 5, title: 'Cut' }], ['PUT', '/api/clips/11/title', { title: 'Named' }]]) {
         for (const expected of ['4', '', '03']) {
             r = await send(method, p, 3, expected, body);
             assert.deepStrictEqual([r.status, r.body.code], [409, 'account_changed'], `${method} ${p} as 3 for "${expected}": refused`);
@@ -109,6 +112,17 @@ console.error = () => {};
         reads.length = 0; mediaCalls.length = 0;
     }
     media.getClip = getClip;
+
+    // ── Who may delete: the maker deletes it, a stranger changes nothing ──
+    CLIPS[12] = { id: 12, user_id: 3, status: 'ready', title: 'To go', duration_seconds: 9 };
+    for (const [method, p, body] of [['DELETE', '/api/clips/12'], ['POST', '/api/clips/12/trim', { start: 1, end: 5 }], ['PUT', '/api/clips/12/title', { title: 'Mine now' }]]) {
+        r = await send(method, p, 4, '4', body);
+        assert.deepStrictEqual([r.status, mediaCalls], [404, []], `${method} ${p} by a stranger: refused as if missing, nothing written`);
+    }
+    r = await send('DELETE', '/api/clips/12', 3, undefined);
+    assert.strictEqual((await send('DELETE', '/api/clips/12', 7, undefined)).status, 401, 'nobody signed in: refused');
+    assert.deepStrictEqual([r.status, r.body, mediaCalls], [200, { message: 'Clip deleted' }, [['delete', 12]]], 'the maker deletes it, once');
+    mediaCalls.length = 0;
 
     // ── The client helper, against a scripted server ──
     const src = fs.readFileSync(path.join(__dirname, '../public/js/ov-clip-jobs.js'), 'utf8');
@@ -188,9 +202,15 @@ console.error = () => {};
     // Chrome: test/clip-dialog-delete-chrome.test.js).
     const player = fs.readFileSync(path.join(__dirname, '../public/js/stream-player.js'), 'utf8');
     const editor = fs.readFileSync(path.join(__dirname, '../public/js/clip-editor.js'), 'utf8');
-    assert.ok(/const doSave = async \(\) => \{\s*(\/\/[^\n]*\n\s*)*if \(work\.busy \|\| work\.gone\) return;/.test(editor), 'doSave returns while a save is running');
-    assert.ok(/OVClipJobs\.resume\(_clipCutHandlers, \{ trim: _clipTrimHandlers \}\)/.test(player) && /follow\(clipId, data\.job_id, _clipTrimHandlers, 'trim'\)/.test(editor),
-        'the editor follows its trim as a trim, and a reload resumes it so');
+    assert.ok(/const doSave = async \(\) => \{\s*(\/\/[^\n]*\n\s*)*if \(work\.busy \|\| work\.gone \|\| rebasing \|\| base !== work\.rev\) return;/.test(editor), 'doSave returns while a save is running');
+    assert.ok(/OVClipJobs\.resume\(_clipCutHandlers, \{ trim: _clipTrimHandlers \}\)/.test(player) && /follow\(clipId, data\.job_id, _clipTrimHandlers, 'trim', owner\)/.test(editor),
+        'the editor follows its trim as a trim, for the account that saved it, and a reload resumes it so');
+    // Every way to the editor names who pressed Clip (the editor opens for that account only: its Chrome test).
+    const opens = player.match(/openClipTrimEditor\([^)]*\)/g) || [];
+    assert.ok(opens.length >= 3 && opens.every((c) => /openClipTrimEditor\([\w.]+, (by|cut\.account)\)/.test(c)), `the editor is opened with its initiator: ${opens}`);
+    assert.ok(/const by = [^\n]*currentUser\.id[^\n]*\n\s*try \{[^]*?_serverLiveClipAttempt\(false, by\)[^]*?_clientLiveClip\(by\)/.test(player)
+        && /_followClipCut\(clipId, clip\.job_id, by\)/.test(player) && /follow\(clipId, jobId, _clipCutHandlers, undefined, by\)/.test(player),
+        'the initiator is taken at the press and kept with the cut');
 
     // A clip deleted in the editor: its trim's cut, already answered "succeeded" on the way, says nothing; a cut not yet
     // polled again stops; both are forgotten; another clip's cut goes on.
@@ -211,6 +231,31 @@ console.error = () => {};
     await drain();
     assert.deepStrictEqual([seen7, polls, plain(w7.OVClipJobs.pending())], [['other clip ready'], ['mjob_7', 'mjob_9', 'mjob_8'], []],
         'a deleted clip gets no "saved" and no editor');
+
+    // A cut kept with who started it (3): under account 4 the page neither polls it nor reports it, and keeps it stored;
+    // an account switch while a poll is on its way reports nothing either. When 3 is back, a reload follows both and
+    // its handlers are told the starter (the editor opens for that account only).
+    const w8 = makeWindow();
+    w8.currentUser = { id: 4 };
+    vm.runInNewContext(src, w8);
+    const seen8 = [];
+    const ready8 = { onReady: (c, cut) => seen8.push([c.id, cut.account]) };
+    script.mjob_10 = [{ status: 200, body: { job: { status: 'succeeded' }, clip: { id: 20 } } }];
+    script.mjob_11 = [{ status: 200, body: { job: { status: 'succeeded' }, clip: { id: 21 } } }, { status: 200, body: { job: { status: 'succeeded' }, clip: { id: 21 } } }];
+    polls.length = 0;
+    w8.OVClipJobs.follow(20, 'mjob_10', ready8, undefined, 3);
+    w8.currentUser = { id: 3 };
+    w8.OVClipJobs.follow(21, 'mjob_11', ready8, undefined, '3');
+    w8.currentUser = { id: 4 };                         // switched while mjob_11's first poll is on its way
+    await settle(); await drain();
+    assert.deepStrictEqual([seen8, polls, plain(w8.OVClipJobs.pending().map((e) => [e.jobId, e.account]))], [[], ['mjob_11'], [['mjob_10', '3'], ['mjob_11', '3']]],
+        'another account: no poll, no "ready", no editor; the cuts stay for their starter');
+    const w9 = makeWindow();
+    w9.currentUser = { id: 3 };
+    vm.runInNewContext(src, w9);
+    w9.OVClipJobs.resume(ready8);
+    await settle(); await drain();
+    assert.deepStrictEqual([seen8, plain(w9.OVClipJobs.pending())], [[[20, '3'], [21, '3']], []], 'the starter gets them, named');
 
     // A job the server no longer knows (or no longer shows this person) is dropped silently.
     const w3 = makeWindow();

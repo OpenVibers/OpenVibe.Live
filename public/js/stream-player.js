@@ -4626,10 +4626,12 @@ async function createLiveClip() {
     if (!streamRef || !streamRef.id) { toast('No stream selected', 'error'); return; }
     liveClipRequestInFlight = true;
     setClipButtonBusy(true);
+    // Who pressed Clip: its editor, now or when its cut is ready, opens for this account only (clip-editor.js).
+    const by = typeof currentUser !== 'undefined' && currentUser && currentUser.id != null ? String(currentUser.id) : '';
     try {
         // Prefer server clips even if server_clip is stale; use the buffer only when no recording exists.
-        const result = await _serverLiveClipAttempt(false);
-        if (result === 'no_recording') await _clientLiveClip();
+        const result = await _serverLiveClipAttempt(false, by);
+        if (result === 'no_recording') await _clientLiveClip(by);
     } catch (err) {
         toast('Failed to create clip: ' + (err.message || 'error'), 'error');
     } finally {
@@ -4640,7 +4642,7 @@ async function createLiveClip() {
 
 // Fallback: assemble a clip from the browser's rolling MediaRecorder buffer and upload it.
 // Used only when the server has no recording for this stream. Caller owns busy/in-flight state.
-async function _clientLiveClip() {
+async function _clientLiveClip(by) {
     // Use current cycle if it has enough data, otherwise fall back to previous
     let header = clipHeaderChunk;
     let chunks = clipChunks;
@@ -4733,7 +4735,7 @@ async function _clientLiveClip() {
 
         // Let the user trim and title the clip (only the final cut is stored)
         if (clipId) {
-            openClipTrimEditor(clipId);
+            openClipTrimEditor(clipId, by);
         }
     } catch (err) {
         toast('Failed to create clip: ' + err.message, 'error');
@@ -4744,7 +4746,7 @@ async function _clientLiveClip() {
 // Returns 'ok' | 'no_recording' | 'handled'. Shows escalating progress while the cut is
 // slow, and auto-retries once when the recording is just spinning back up (e.g. after a
 // server restart). Caller owns busy/in-flight state.
-async function _serverLiveClipAttempt(isRetry) {
+async function _serverLiveClipAttempt(isRetry, by) {
     let slow1, slow2;
     const startProgress = (label) => {
         toast(label, 'info');
@@ -4767,7 +4769,7 @@ async function _serverLiveClipAttempt(isRetry) {
             if (data.recording_starting && !isRetry) {
                 toast('Recording is warming up — retrying in a few seconds…', 'info');
                 await new Promise(r => setTimeout(r, 5000));
-                return _serverLiveClipAttempt(true);
+                return _serverLiveClipAttempt(true, by);
             }
             if (data.no_recording) return 'no_recording'; // caller falls back to the browser buffer
             if (resp.status === 429) { toast(data.error || 'You are clipping too fast — wait a moment', 'warning'); return 'handled'; }
@@ -4780,10 +4782,10 @@ async function _serverLiveClipAttempt(isRetry) {
         if (dedup) toast('That moment is already clipped — opening it', 'info');
         if (clipId && clip.job_id && clip.status === 'processing' && !dedup && window.OVClipJobs) {
             toast('Clip created — cutting it on the server…', 'success');
-            _followClipCut(clipId, clip.job_id);
+            _followClipCut(clipId, clip.job_id, by);
         } else {
             if (!dedup) toast('Clip created! — Trim & title it', 'success');
-            if (clipId) openClipTrimEditor(clipId);
+            if (clipId) openClipTrimEditor(clipId, by);
         }
         return 'ok';
     } catch (err) {
@@ -4794,13 +4796,18 @@ async function _serverLiveClipAttempt(isRetry) {
 }
 
 // A clip the server cuts (Media's clip.cut job, WS-G task 3): follow the job, then open the trim editor.
-// A reload reattaches: ov-clip-jobs.js keeps the pending cut and initPlayer resumes it.
+// A reload reattaches: ov-clip-jobs.js keeps the pending cut and who started it, and initPlayer resumes it; one kept
+// without its starter (from before 12-22) says it is ready but opens no editor (it is in the starter's clips).
 const _clipCutHandlers = {
-    onReady: (clip) => { toast('Your clip is ready — Trim & title it', 'success'); openClipTrimEditor(clip.id); },
+    onReady: (clip, cut) => {
+        if (!cut?.account) return toast('Your clip is ready', 'success');
+        toast('Your clip is ready — Trim & title it', 'success');
+        openClipTrimEditor(clip.id, cut.account);
+    },
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
-function _followClipCut(clipId, jobId) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers); }
+function _followClipCut(clipId, jobId, by) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by); }
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {

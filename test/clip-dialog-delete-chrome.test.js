@@ -3,13 +3,17 @@
  * The dialog after making a clip has Delete (the owner: "add delete clip button with no warning"), in real Chromium at
  * 390 and 1280 px, in Paper and in Vibe, with the site's api() (public/js/app.js) and a scripted server:
  *   - one press sends one DELETE and closes the dialog; no confirm; a refusal says why and leaves the dialog usable;
- *   - "Clip deleted" only when the server confirms it: a 404 (also the answer for a clip this account may not see) is a
- *     refusal, not a success;
+ *   - every answer is one of three: confirmed (2xx), refused (4xx: nothing changed) or unknown (no answer, 5xx): only a
+ *     confirmed one is called done, and an unknown one is never called "not deleted" or "not saved". A 404 (also the
+ *     answer for a clip this account may not see) is a refusal, not a success;
+ *   - rebase-after-save: Save → Skip → reopen shows the saved clip's title and length once the save lands (and after a
+ *     save with no answer), so no stale range or title goes out on top of it;
  *   - the work on a clip outlives its dialog: Save → Skip → reopen → Delete, Delete → Skip → reopen → Save, and Delete
  *     twice over two dialogs never run side by side, a deleted clip's dialogs close, it does not open again, and its
  *     pending cuts are dropped (OVClipJobs.drop);
- *   - Save and Delete act as the account that opened the dialog: the request names it (X-OV-Expected-Account), also on
- *     api()'s retry after a token refresh, and the dialog closes when the page's account changes;
+ *   - Save and Delete act as the account that pressed Clip (the initiator): no editor or title prompt opens for another
+ *     account (also when it changed while the clip was read), the request names it (X-OV-Expected-Account), also on
+ *     api()'s retry after a token refresh and on the title prompt's PUT, and the dialog closes when the account changes;
  *   - Delete's words read at 4.5:1 or better on the dialog in both themes (the theme's --danger-text), 44 px targets.
  *
  *   node test/clip-dialog-delete-chrome.test.js
@@ -39,7 +43,7 @@ var refreshes = 0;
 function authHeaders() { return { Authorization: 'Bearer ' + token }; }
 async function tryRefreshToken() { refreshes++; token = 'tok-8'; return true; }   // the refresh brought another account
 ${apiSource}
-window.calls = []; window.toasts = []; window.asked = 0; window.drops = []; window.follows = [];
+window.calls = []; window.bodies = []; window.toasts = []; window.asked = 0; window.drops = []; window.follows = [];
 window.confirm = () => { window.asked++; return false; };
 window.toast = (text, kind) => window.toasts.push([kind, text]);
 window.OVClipJobs = { drop: (id) => drops.push(id), follow: (...a) => follows.push(a) };
@@ -50,10 +54,13 @@ window.fetch = (url, o = {}) => {
     if (!String(url).startsWith('/api/clips/')) return realFetch(url, o);
     const hd = o.headers || {};
     calls.push([o.method || 'GET', String(url), hd['X-OV-Expected-Account'] ?? null, hd.Authorization ?? null]);
-    return new Promise((ok) => pending.push(ok));
+    bodies.push(o.body ? JSON.parse(o.body) : null);
+    return new Promise((ok, no) => pending.push({ ok, no }));
 };
-window.reply = (status, body) => pending.shift()({ ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body });
-window.show = (id = 42) => _buildClipTrimModal(id, 30, 'A good one');
+window.reply = (status, body) => pending.shift().ok({ ok: status >= 200 && status < 300, status, headers: new Headers(), json: async () => body });
+window.fail = (message) => pending.shift().no(new TypeError(message));   // no answer at all
+window.CLIP = (id, duration, title) => ({ id, file_path: 'clips/' + id + '.mp4', vod_id: 1, duration_seconds: duration, title, status: 'ready' });
+window.show = (id = 42, by = currentUser ? String(currentUser.id) : '') => _buildClipTrimModal(id, 30, 'A good one', by);
 </script><script src="/clip-editor.js"></script></body></html>`;
 const files = {
     '/style.css': [path.join(root, 'public/css/style.css'), 'text/css'],
@@ -74,12 +81,23 @@ const DELETE = `${q('clip-trim-delete')}.click()`;
 const SAVE = `${q('clip-trim-save')}.click()`;
 const SKIP = `${q('clip-trim-skip')}.click()`;
 const KEY = (key) => `${q('clip-trim-title')}.dispatchEvent(new KeyboardEvent('keydown', { key: '${key}' }))`;
-const STATE = `(() => ({ open: ${OPENED}, calls, toasts, asked, drops, refreshes,
+const STATE = `(() => ({ open: ${OPENED}, calls, bodies, follows, toasts, asked, drops, refreshes,
     del: ${q('clip-trim-delete')}?.disabled ?? null, save: ${q('clip-trim-save')}?.disabled ?? null }))()`;
 const STATE_KEYS = 'open, calls, toasts, asked, drops, refreshes, del, save';
-const reset = 'calls.length = 0; toasts.length = 0; drops.length = 0; refreshes = 0; token = "tok-7"';
+const reset = 'calls.length = 0; bodies.length = 0; toasts.length = 0; drops.length = 0; follows.length = 0; refreshes = 0; token = "tok-7"';
 const DEL = (id, as = '7', auth = 'Bearer tok-7') => ['DELETE', `/api/clips/${id}`, as, auth];
 const TRIM = (id) => ['POST', `/api/clips/${id}/trim`, '7', 'Bearer tok-7'];
+const READ = (id) => ['GET', `/api/clips/${id}?fresh=1`, null, 'Bearer tok-7'];
+/** What the dialog would send: its title, its range, and the length it shows. */
+const FORM = `({ title: ${q('clip-trim-title')}.value, start: ${q('clip-trim-start')}.value, end: ${q('clip-trim-end')}.value,
+    max: ${q('clip-trim-end')}.max, len: ${q('clip-trim-len-lbl')}.textContent })`;
+/** Drag the handles and type a name, as a person would. */
+const SET = (start, end, title) => `(() => { const a = ${q('clip-trim-start')}, b = ${q('clip-trim-end')};
+    b.value = ${end}; b.dispatchEvent(new Event('input')); a.value = ${start}; a.dispatchEvent(new Event('input'));
+    ${q('clip-trim-title')}.value = ${JSON.stringify(title)}; })()`;
+const PROMPT = `!!${q('clip-title-overlay')}`;
+const UNKNOWN_DEL = (why) => ['warning', `Could not confirm the clip was deleted (${why}): check your clips before pressing again`];
+const UNKNOWN_SAVE = (why) => ['warning', `Could not confirm the clip was saved (${why}): it is shown as it is now`];
 
 /** WCAG contrast of the Delete button's words over what is painted under them (any colour syntax, through a canvas). */
 const CONTRAST = `(() => {
@@ -143,19 +161,56 @@ const CONTRAST = `(() => {
                 await p.evaluate('show()');
                 assert.equal(await p.evaluate(OPEN), false, `${label}: a deleted clip does not open again`);
 
-                // ── Save → Skip → reopen → Delete: Delete waits for the save ──
-                await p.evaluate(`${reset}; show(43); ${SAVE}`);
+                // ── rebase-after-save: Save → Skip → reopen: the reopened dialog waits, then shows the saved clip ──
+                await p.evaluate(`${reset}; show(43); ${SET(5, 17.5, 'Better')}; ${SAVE}`);
                 await p.evaluate(`${SKIP}; show(43)`);
                 assert.deepEqual(pick(await st(), 'open, calls, del, save'), { open: 1, calls: [TRIM(43)], del: true, save: true }, `${label}: the reopened dialog waits for the save`);
+                assert.deepEqual(await p.evaluate(FORM), { title: 'A good one', start: '0', end: '30', max: '30', len: '0:30.0' }, `${label}: it opened with the clip as it was`);
                 await p.evaluate(`${DELETE}; ${KEY('Enter')}`);
                 assert.deepEqual((await st()).calls, [TRIM(43)], `${label}: no Delete or second Save beside the save`);
-                await p.evaluate('reply(200, { id: 43, title: "A good one", unchanged: false, status: "ready", job_id: null })');
-                assert.deepEqual(pick(await st(), 'open, toasts, del, save'), { open: 1, toasts: [['success', 'Clip trimmed & saved!']], del: false, save: false },
-                    `${label}: once saved, the open dialog is usable again`);
-                await p.evaluate(DELETE);
+                await p.evaluate('reply(200, { id: 43, title: "Better", unchanged: false, status: "ready", job_id: null })');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, del, save'), { open: 1, calls: [TRIM(43), READ(43)], toasts: [['success', 'Clip trimmed & saved!']], del: true, save: true },
+                    `${label}: once saved, the open dialog reads the clip again before anything can be pressed`);
+                await p.evaluate(KEY('Enter'));
+                assert.deepEqual((await st()).calls, [TRIM(43), READ(43)], `${label}: no Save with the stale range while it reads`);
+                await p.evaluate('reply(200, { clip: CLIP(43, 12.5, "Better") })');
+                assert.deepEqual(await p.evaluate(FORM), { title: 'Better', start: '0', end: '12.5', max: '12.5', len: '0:12.5' }, `${label}: it shows the saved title and length, not the stale ones`);
+                assert.deepEqual(pick(await st(), 'del, save'), { del: false, save: false }, `${label}: and is usable again`);
+                await p.evaluate(SAVE);
+                assert.deepEqual((await st()).bodies.at(-1), { start: 0, end: 12.5, title: 'Better' }, `${label}: its Save sends the saved clip's range and title`);
+                await p.evaluate('reply(200, { id: 43, title: "Better", unchanged: true, status: "ready", job_id: null })');
+                await p.evaluate(`show(43); ${DELETE}`);
                 await p.evaluate('reply(200, { message: "Clip deleted" })');
-                assert.deepEqual(pick(await st(), 'open, calls, toasts, drops'), { open: 0, calls: [TRIM(43), DEL(43)], toasts: [['success', 'Clip trimmed & saved!'], ['success', 'Clip deleted']], drops: [43] },
-                    `${label}: then deleted, and nothing said after it`);
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, drops'), {
+                    open: 0, calls: [TRIM(43), READ(43), TRIM(43), DEL(43)], toasts: [['success', 'Clip trimmed & saved!'], ['success', 'Clip saved!'], ['success', 'Clip deleted']], drops: [43],
+                }, `${label}: then deleted, and nothing said after it`);
+
+                // ── A Save with no answer is not called saved or failed: the dialog shows the clip as it is now ──
+                await p.evaluate(`${reset}; show(49); ${SET(2, 20, 'Maybe')}; ${SAVE}`);
+                await p.evaluate('reply(502, { error: "Failed to save clip" })');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, save'), { open: 1, calls: [TRIM(49), READ(49)], toasts: [UNKNOWN_SAVE('Failed to save clip')], save: true },
+                    `${label}: a 5xx: unknown, and the dialog reads the clip again`);
+                await p.evaluate(KEY('Enter'));
+                assert.equal((await st()).calls.length, 2, `${label}: no second trim on top of a save that may have landed`);
+                await p.evaluate('reply(200, { clip: CLIP(49, 18, "Maybe") })');
+                assert.deepEqual(await p.evaluate(FORM), { title: 'Maybe', start: '0', end: '18', max: '18', len: '0:18.0' }, `${label}: it shows what the server has`);
+                // Refused: nothing changed, so what was typed stays and nothing is read.
+                await p.evaluate(`${reset}; ${SET(1, 9, 'Mine')}; ${SAVE}`);
+                await p.evaluate('reply(403, { error: "This channel does not let clip makers cut footage from their clips" })');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, save'), {
+                    open: 1, calls: [TRIM(49)], toasts: [['error', 'Clip not saved: This channel does not let clip makers cut footage from their clips']], save: false,
+                }, `${label}: a refusal says so`);
+                assert.deepEqual(await p.evaluate(FORM), { title: 'Mine', start: '1', end: '9', max: '18', len: '0:08.0' }, `${label}: and keeps the edits`);
+                // No answer at all: unknown too.
+                await p.evaluate(`${reset}; ${SAVE}`);
+                await p.evaluate('fail("Failed to fetch")');
+                assert.deepEqual(pick(await st(), 'calls, toasts'), { calls: [TRIM(49), READ(49)], toasts: [UNKNOWN_SAVE('Failed to fetch')] }, `${label}: no answer: unknown`);
+                await p.evaluate('reply(200, { clip: CLIP(49, 8, "Mine") })');
+                assert.deepEqual(await p.evaluate(FORM), { title: 'Mine', start: '0', end: '8', max: '8', len: '0:08.0' }, `${label}: shown as it is now`);
+                // A trim cut again on the server is followed for the account that saved it.
+                await p.evaluate(`${reset}; ${SAVE}`);
+                await p.evaluate('reply(200, { id: 49, title: "Mine", unchanged: false, status: "processing", job_id: "mjob_49" })');
+                assert.deepEqual(pick(await st(), 'open, follows'), { open: 0, follows: [[49, 'mjob_49', {}, 'trim', '7']] }, `${label}: its cut is followed as the saver's`);
 
                 // ── Delete → Skip → reopen → Save: the reopened dialog closes when the delete lands ──
                 await p.evaluate(`${reset}; show(44); ${DELETE}`);
@@ -171,11 +226,18 @@ const CONTRAST = `(() => {
                 await p.evaluate(`${KEY('Escape')}; show(45); ${DELETE}`);
                 assert.deepEqual((await st()).calls, [DEL(45)], `${label}: the second Delete waits for the first`);
                 await p.evaluate('reply(502, { error: "Media service unavailable" })');
-                assert.deepEqual(pick(await st(), 'open, toasts, del'), { open: 1, toasts: [['error', 'Clip not deleted: Media service unavailable']], del: false }, `${label}: a failure frees the open dialog`);
+                assert.deepEqual(pick(await st(), 'open, toasts, drops, del'), { open: 1, toasts: [UNKNOWN_DEL('Media service unavailable')], drops: [], del: false },
+                    `${label}: a 5xx (it may come after Media deleted it) is neither deleted nor "not deleted", and frees the open dialog`);
                 await p.evaluate(DELETE);
                 await p.evaluate('reply(200, { message: "Clip deleted" })');
-                assert.deepEqual(pick(await st(), 'open, calls, toasts'), { open: 0, calls: [DEL(45), DEL(45)], toasts: [['error', 'Clip not deleted: Media service unavailable'], ['success', 'Clip deleted']] },
+                assert.deepEqual(pick(await st(), 'open, calls, toasts'), { open: 0, calls: [DEL(45), DEL(45)], toasts: [UNKNOWN_DEL('Media service unavailable'), ['success', 'Clip deleted']] },
                     `${label}: and its own press deletes once`);
+                // No answer at all: unknown as well.
+                await p.evaluate(`${reset}; show(50); ${DELETE}`);
+                await p.evaluate('fail("Failed to fetch")');
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, drops, del'), { open: 1, calls: [DEL(50)], toasts: [UNKNOWN_DEL('Failed to fetch')], drops: [], del: false },
+                    `${label}: no answer: unknown, the dialog stays`);
+                await p.evaluate(SKIP);
 
                 // ── The account that opened it ──
                 await p.evaluate(`${reset}; show(46); currentUser = { id: 8 }; window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
@@ -186,8 +248,33 @@ const CONTRAST = `(() => {
                 }
                 await p.evaluate('currentUser = null; show(46)');
                 assert.equal(await p.evaluate(OPEN), false, `${label}: nobody signed in: no dialog`);
+                // The initiator: the editor and the title prompt open for the account that pressed Clip, and no other.
+                await p.evaluate(`${reset}; currentUser = { id: 8 }; show(47, '7'); openClipTrimEditor(47, '7'); openClipTrimEditor(47); promptClipTitle(47, '7')`);
+                assert.deepEqual([await p.evaluate(OPEN), await p.evaluate(PROMPT), (await st()).calls], [false, false, []], `${label}: another account than the initiator: nothing opens, nothing is read`);
+                await p.evaluate(`currentUser = { id: 7 }; openClipTrimEditor(47); 0`);
+                assert.deepEqual([await p.evaluate(OPEN), (await st()).calls], [false, []], `${label}: no initiator named: nothing opens`);
+                await p.evaluate(`openClipTrimEditor(47, '7'); 0`);
+                await p.evaluate(`currentUser = { id: 8 }; reply(200, { clip: CLIP(47, 20, 'Kick-off') })`);
+                assert.deepEqual([await p.evaluate(OPEN), (await st()).calls], [false, [READ(47)]], `${label}: the account changed while the clip was read: no dialog`);
+                await p.evaluate(`currentUser = { id: 7 }; openClipTrimEditor(47, '7'); 0`);
+                await p.evaluate(`reply(200, { clip: CLIP(47, 20, 'Kick-off') })`);
+                assert.deepEqual([await p.evaluate(OPEN), await p.evaluate(FORM)], [true, { title: 'Kick-off', start: '0', end: '20', max: '20', len: '0:20.0' }], `${label}: the initiator gets it, as read`);
+                await p.evaluate(SKIP);
+                // A clip that cannot be previewed gets the title prompt, which names the initiator and closes for another.
+                await p.evaluate(`${reset}; openClipTrimEditor(48, '7'); 0`);
+                await p.evaluate(`reply(200, { clip: { id: 48, title: 'Clip from stream', duration_seconds: 0 } })`);
+                assert.equal(await p.evaluate(PROMPT), true, `${label}: the title prompt opens`);
+                await p.evaluate(`${q('live-clip-title-input')}.value = 'Named'; ${q('live-clip-title-save')}.click()`);
+                assert.deepEqual([(await st()).calls.at(-1), (await st()).bodies.at(-1)], [['PUT', '/api/clips/48/title', '7', 'Bearer tok-7'], { title: 'Named' }], `${label}: its PUT names the initiator`);
+                await p.evaluate(`reply(200, { message: 'Clip title updated', title: 'Named' })`);
+                await p.evaluate(`${reset}; openClipTrimEditor(48, '7'); 0`);
+                await p.evaluate(`reply(200, { clip: { id: 48, title: 'Named', duration_seconds: 0 } })`);
+                await p.evaluate(`currentUser = { id: 8 }; ${q('live-clip-title-input')}.value = 'Theirs'; ${q('live-clip-title-save')}.click()`);
+                assert.deepEqual([await p.evaluate(PROMPT), (await st()).calls], [false, [READ(48)]], `${label}: switched before the press: no PUT, the prompt goes`);
+                await p.evaluate(`currentUser = { id: 7 }; promptClipTitle(42, '7')`);
+                assert.equal(await p.evaluate(PROMPT), false, `${label}: a clip deleted here gets no title prompt either`);
                 // A token refresh that brings another account: api() retries with the opener's name, the server refuses it.
-                await p.evaluate(`currentUser = { id: 7 }; show(46); ${DELETE}`);
+                await p.evaluate(`${reset}; currentUser = { id: 7 }; show(46); ${DELETE}`);
                 await p.evaluate('reply(401, { error: "Token expired" })');
                 assert.deepEqual(pick(await st(), 'calls, refreshes'), { calls: [DEL(46), DEL(46, '7', 'Bearer tok-8')], refreshes: 1 }, `${label}: the retry still names the account that opened the dialog`);
                 await p.evaluate('reply(409, { error: "You changed accounts since opening this clip: nothing was changed", code: "account_changed" })');

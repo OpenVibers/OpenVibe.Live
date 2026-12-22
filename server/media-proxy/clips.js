@@ -36,10 +36,10 @@ async function refuse(req, res, clip, message) {
 }
 
 /**
- * The clip editor's Save and Delete name the account that opened the dialog (X-OV-Expected-Account,
- * public/js/clip-editor.js): when the request now signs in as another one (accounts switched in another tab, or a
- * token refresh brought another), it is refused before anything is read or written. A caller that does not send the
- * header (an API client) is unchanged.
+ * The clip editor's Save and Delete, and its title-only prompt, name the account that pressed Clip
+ * (X-OV-Expected-Account, public/js/clip-editor.js): when the request now signs in as another one (accounts switched
+ * in another tab, or a token refresh brought another), it is refused before anything is read or written. A caller
+ * that does not send the header (an API client) is unchanged.
  */
 function otherAccount(req, res) {
     const expected = req.get('X-OV-Expected-Account');
@@ -468,6 +468,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
 // ── Title / visibility / bulk / delete ───────────────────────
 router.put('/:id/title', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
     try {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }

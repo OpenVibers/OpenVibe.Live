@@ -8,16 +8,21 @@
  * clip's editor can open again), so the work on a clip is kept per clip for the page's life (_clipWork): one Save or
  * Delete at a time over all its dialogs, which wait for it; a clip deleted here closes its dialogs, never opens one
  * again, and its pending cuts are no longer followed (OVClipJobs.drop), so no "saved" and no editor come after "deleted".
- * Both act only as the account that opened the dialog: the request names it (X-OV-Expected-Account) and the server
- * refuses any other, also when a token refresh brought another (server/media-proxy/clips.js); the dialog closes when
- * the page's account changes.
+ * A Save that went through, or may have (no answer), moves the clip on (work.rev): every dialog still open for it reads
+ * the clip again (?fresh=1) and shows its saved title and length, so no stale range or title is sent on top of it.
+ * An answer is one of three (_clipOutcome): confirmed (2xx), refused (4xx: the server changed nothing) or unknown (no
+ * answer, 5xx: it may have happened); only a confirmed one is called done, and an unknown one is never called "not".
+ * Both act only as the account that pressed Clip (the initiator, passed in by stream-player.js and kept with a pending
+ * cut by ov-clip-jobs.js): no dialog opens for another account, the request names it (X-OV-Expected-Account) and the
+ * server refuses any other, also when a token refresh brought another (server/media-proxy/clips.js); the dialog
+ * closes when the page's account changes.
  */
 
 const _clipWork = new Map();
 /** The work on one clip over every dialog opened for it: busy ('save' | 'delete' | ''), gone (deleted here), views. */
 function _clipWorkOf(clipId) {
     const key = String(clipId);
-    if (!_clipWork.has(key)) _clipWork.set(key, { busy: '', gone: false, views: new Set() });
+    if (!_clipWork.has(key)) _clipWork.set(key, { busy: '', gone: false, rev: 0, views: new Set() });
     return _clipWork.get(key);
 }
 function _clipWorkChanged(work) { for (const view of [...work.views]) view(); }
@@ -25,18 +30,37 @@ function _clipWorkChanged(work) { for (const view of [...work.views]) view(); }
 function _clipAccount() {
     return typeof currentUser !== 'undefined' && currentUser && currentUser.id != null ? String(currentUser.id) : '';
 }
+/** What an answer proves: 'confirmed' (2xx), 'refused' (4xx but 408: nothing was changed) or 'unknown' (no answer, 5xx). */
+function _clipOutcome(status) {
+    const n = Number(status);
+    if (n >= 200 && n < 300) return 'confirmed';
+    return n >= 400 && n < 500 && n !== 408 ? 'refused' : 'unknown';
+}
+/** The clip as the server has it now (an authority read: no shared cache, no view counted), or null. */
+async function _clipRead(clipId) {
+    try {
+        const token = localStorage.getItem('token');
+        const resp = await fetch(`/api/clips/${clipId}?fresh=1`, token ? { headers: { 'Authorization': `Bearer ${token}` } } : undefined);
+        const data = await resp.json().catch(() => ({}));
+        return resp.ok && data.clip ? data.clip : null;
+    } catch { return null; }
+}
+/** A clip the editor can preview and trim; anything else gets the title-only prompt. */
+const _clipEditable = (clip) => !!(clip && clip.file_path && clip.vod_id && Number(clip.duration_seconds) > 0);
 
 /**
  * Show a modal prompt for the user to title their clip after creation.
  * @param {number} clipId - The newly created clip's ID
+ * @param {string} owner - The account that made it: the prompt is for it only
  */
-function promptClipTitle(clipId) {
+function promptClipTitle(clipId, owner) {
+    if (_clipWorkOf(clipId).gone || !owner || _clipAccount() !== owner) return;
     // Exit fullscreen first — the browser top layer hides body-appended overlays
     const showOverlay = () => {
         const overlay = document.createElement('div');
         overlay.id = 'clip-title-overlay';
         overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:10000;display:flex;align-items:center;justify-content:center;';
-        _buildClipTitleModal(overlay, clipId);
+        _buildClipTitleModal(overlay, clipId, owner);
     };
     if (document.fullscreenElement) {
         document.exitFullscreen().then(showOverlay).catch(showOverlay);
@@ -45,7 +69,8 @@ function promptClipTitle(clipId) {
     }
 }
 
-function _buildClipTitleModal(overlay, clipId) {
+function _buildClipTitleModal(overlay, clipId, owner) {
+    if (_clipWorkOf(clipId).gone || _clipAccount() !== owner) return;
     const modal = document.createElement('div');
     modal.style.cssText = 'background:var(--bg-card);border:1px solid var(--border, #333);border-radius:12px;padding:24px;max-width:400px;width:90%;text-align:center;';
     modal.innerHTML = `
@@ -71,11 +96,12 @@ function _buildClipTitleModal(overlay, clipId) {
     const saveTitle = async () => {
         const title = input.value.trim();
         if (!title) return skip();   // nothing typed: the AI names it (server/ai/clip-title.js)
+        if (_clipAccount() !== owner) return overlay.remove();
         try {
             const token = localStorage.getItem('token');
             const resp = await fetch(`/api/clips/${clipId}/title`, {
                 method: 'PUT',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}`, 'X-OV-Expected-Account': owner },
                 body: JSON.stringify({ title }),
             });
             if (!resp.ok) throw new Error('Failed to save');
@@ -95,33 +121,27 @@ function _buildClipTitleModal(overlay, clipId) {
 }
 
 // Preview/trim reuses the clip ID; Media stores only the final cut. No preview or source means title-only.
-async function openClipTrimEditor(clipId) {
+// by: the account that pressed Clip (stream-player.js, or kept with its pending cut): the editor is for it only.
+async function openClipTrimEditor(clipId, by) {
     // A clip deleted on this page stays closed: a late cut, or the same moment clipped again, does not bring it back.
     const work = _clipWorkOf(clipId);
-    if (work.gone) return;
-    let clip;
-    try {
-        const token = localStorage.getItem('token');
-        const resp = await fetch(`/api/clips/${clipId}`, token ? { headers: { 'Authorization': `Bearer ${token}` } } : undefined);
-        const data = await resp.json().catch(() => ({}));
-        clip = data.clip;
-    } catch { /* */ }
-    if (work.gone) return;
-    if (!clip || !clip.file_path || !clip.vod_id || !(clip.duration_seconds > 0)) {
-        // Can't preview or trim — fall back to the simple title prompt.
-        return promptClipTitle(clipId);
-    }
-    const dur = Number(clip.duration_seconds);
-
-    const show = () => _buildClipTrimModal(clipId, dur, clip.title || '');
+    const owner = by == null ? '' : String(by);
+    const mine = () => !!owner && _clipAccount() === owner;
+    if (work.gone || !mine()) return;
+    const rev = work.rev;   // what the read below shows: a Save that lands meanwhile makes the dialog read it again
+    const clip = await _clipRead(clipId);
+    if (work.gone || !mine()) return;
+    // Can't preview or trim: fall back to the simple title prompt.
+    if (!_clipEditable(clip)) return promptClipTitle(clipId, owner);
+    const show = () => _buildClipTrimModal(clipId, Number(clip.duration_seconds), clip.title || '', owner, rev);
     if (document.fullscreenElement) document.exitFullscreen().then(show).catch(show);
     else show();
 }
 
-function _buildClipTrimModal(clipId, dur, defaultTitle) {
+function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
     const work = _clipWorkOf(clipId);
-    const owner = _clipAccount();
-    if (work.gone || !owner) return;
+    if (work.gone || !owner || _clipAccount() !== owner) return;
+    let base = rev == null ? work.rev : rev;   // the saved state of the clip this dialog shows
     const fmt = (s) => {
         s = Math.max(0, s);
         const m = Math.floor(s / 60);
@@ -180,7 +200,8 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     const skipBtn = modal.querySelector('#clip-trim-skip');
     const deleteBtn = modal.querySelector('#clip-trim-delete');
     // A default name (a Clip button's, or "Clip: <stream title>") stays out of the box: empty means the AI names it.
-    if (defaultTitle && !/^(clip from stream|untitled clip|clip: .*)$/i.test(defaultTitle.trim())) titleInput.value = defaultTitle;
+    const showTitle = (t) => { titleInput.value = t && !/^(clip from stream|untitled clip|clip: .*)$/i.test(t.trim()) ? t : ''; };
+    showTitle(defaultTitle);
 
     const MIN_LEN = 1;
     const refresh = () => {
@@ -214,31 +235,55 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
     video.play().catch(() => {});
 
     // Every dialog of the clip follows its work: busy while a Save or Delete runs (this dialog's or one closed before),
-    // closed once the clip is deleted or the page's account is no longer the one that opened it.
+    // closed once the clip is deleted or the page's account is no longer the one that opened it, and read again once a
+    // Save moved the clip on (rebase): its ranges and title are then the saved clip's, not what it was opened with.
     const mine = () => _clipAccount() === owner;
+    let closed = false, rebasing = false;
     const close = () => {
+        closed = true;
         work.views.delete(sync);
         window.removeEventListener('openvibe-auth-changed', sync);
         try { video.pause(); } catch {}
         overlay.remove();
     };
     function sync() {
+        if (closed) return;
         if (work.gone || !mine()) return close();
-        saveBtn.disabled = deleteBtn.disabled = !!work.busy;
+        if (base !== work.rev && !rebasing && !work.busy) rebase();
+        saveBtn.disabled = deleteBtn.disabled = !!work.busy || rebasing;
+    }
+    async function rebase() {
+        rebasing = true;
+        const rev = work.rev;
+        const clip = await _clipRead(clipId);
+        rebasing = false;
+        if (closed) return;
+        // Gone, unreadable, or no longer trimmable (its cut is running): nothing safe to edit, so the dialog goes.
+        if (!_clipEditable(clip) || clip.status === 'processing') { toast('The clip changed: open it again to edit it', 'info'); return close(); }
+        base = rev;
+        dur = Number(clip.duration_seconds);
+        startT = 0; endT = dur;
+        for (const sl of [startSl, endSl]) sl.max = String(dur);
+        startSl.value = '0'; endSl.value = String(dur);
+        showTitle(clip.title || '');
+        try { video.load(); } catch { /* */ }
+        refresh();
+        sync();
     }
     work.views.add(sync);
     window.addEventListener('openvibe-auth-changed', sync);
     sync();
 
     const doSave = async () => {
-        // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again.
-        if (work.busy || work.gone) return;
+        // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again,
+        // and so would a press before this dialog has read the clip a Save moved on.
+        if (work.busy || work.gone || rebasing || base !== work.rev) return;
         if (!mine()) return close();
         const title = titleInput.value.trim();
         work.busy = 'save';
         _clipWorkChanged(work);
         saveBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Saving...';
-        let data = {}, error = '';
+        let data = {}, outcome = 'unknown', error = '';
         try {
             const token = localStorage.getItem('token');
             const resp = await fetch(`/api/clips/${clipId}/trim`, {
@@ -247,47 +292,55 @@ function _buildClipTrimModal(clipId, dur, defaultTitle) {
                 body: JSON.stringify({ start: startT, end: endT, title }),
             });
             data = await resp.json().catch(() => ({}));
-            if (!resp.ok) error = data.error || 'Failed to save';
+            outcome = _clipOutcome(resp.status);
+            error = data.error || `Server error (${resp.status})`;
         } catch (err) {
-            error = err.message || 'error';
+            error = err.message || 'no answer';
         }
         work.busy = '';
-        if (error) {
-            saveBtn.innerHTML = '<i class="fa-solid fa-check"></i> Save Clip';
+        saveBtn.innerHTML = '<i class="fa-solid fa-check"></i> Save Clip';
+        // Saved, or perhaps saved: the clip moved on, so every dialog of it (this one too, when it stays) reads it again.
+        if (outcome !== 'refused') work.rev++;
+        if (outcome !== 'confirmed') {
             _clipWorkChanged(work);
-            return toast('Failed to save clip: ' + error, 'error');
+            return outcome === 'refused' ? toast('Clip not saved: ' + error, 'error')
+                : toast(`Could not confirm the clip was saved (${error}): it is shown as it is now`, 'warning');
         }
         close();
         _clipWorkChanged(work);
         // A trim is cut again on the server: follow that cut like the first one.
         if (data.job_id && window.OVClipJobs) {
             toast('Saving your trimmed clip…', 'info');
-            window.OVClipJobs.follow(clipId, data.job_id, _clipTrimHandlers, 'trim');
+            window.OVClipJobs.follow(clipId, data.job_id, _clipTrimHandlers, 'trim', owner);
         } else {
             toast(data.unchanged ? 'Clip saved!' : 'Clip trimmed & saved!', 'success');
         }
     };
 
     // One press deletes, no question asked (the owner). "Clip deleted" only when the server says it deleted it: its 404
-    // is not that (it is also the answer for a clip this account may not see), so it is a refusal like any other.
+    // is not that (it is also the answer for a clip this account may not see), so it is a refusal like any other. No
+    // answer, or a 5xx (which can come after Media deleted it), is neither: the dialog stays and says it is not known.
     const doDelete = async () => {
         if (work.busy || work.gone) return;
         if (!mine()) return close();
         work.busy = 'delete';
         _clipWorkChanged(work);
-        let error = '';
+        let outcome = 'confirmed', error = '';
         try {
             await api(`/clips/${clipId}`, { method: 'DELETE', headers: { 'X-OV-Expected-Account': owner } });
         } catch (err) {
-            error = err?.message || 'error';
+            outcome = _clipOutcome(err?.status);
+            error = err?.message || 'no answer';
         }
         work.busy = '';
-        if (!error) {
+        if (outcome === 'confirmed') {
             work.gone = true;
             window.OVClipJobs?.drop?.(clipId);
         }
         _clipWorkChanged(work);
-        toast(error ? 'Clip not deleted: ' + error : 'Clip deleted', error ? 'error' : 'success');
+        if (outcome === 'confirmed') toast('Clip deleted', 'success');
+        else if (outcome === 'refused') toast('Clip not deleted: ' + error, 'error');
+        else toast(`Could not confirm the clip was deleted (${error}): check your clips before pressing again`, 'warning');
     };
 
     saveBtn.onclick = doSave;
