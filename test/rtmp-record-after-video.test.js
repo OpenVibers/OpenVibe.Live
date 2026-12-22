@@ -2,6 +2,8 @@
 // Live's prePublish handler + the locked node-media-server parser + the real recorder.
 // Database and Media calls are local doubles; nothing binds RTMP ports or talks to production.
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const FlvSession = require('node-media-server/src/node_flv_session');
 const { createPublisher, context, audio, video } = require('./helpers/rtmp-first-media-session');
 const stub = (name, exports) => {
     const id = require.resolve(name);
@@ -76,6 +78,16 @@ const publish = (key, uid) => {
 const close = (p, opts) => { p.close(opts); pubs.delete(p); };
 const ready = (key, p) => until(() => rtmp.activeStreams.get(key)?.sessionId === p.session.id, 'publisher setup did not finish');
 const publishPicture = (p) => { p.send(9, video.config); p.send(9, video.frame); };
+function openFlv(key, pin) {
+    const req = Object.assign(new EventEmitter(), { method: 'GET', nmsConnectionType: 'http',
+        url: '/live/' + key + '.flv' + (pin ? '?ov_ocr_publication=' + pin : ''),
+        socket: Object.assign(new EventEmitter(), { remoteAddress: '127.0.0.1' }) });
+    let bytes = 0, ended = false;
+    const res = { socket: { cork() {}, uncork() {} }, write(b) { bytes += b.length; }, end() { ended = true; } };
+    const reader = new FlvSession({}, req, res);
+    reader.run();
+    return { reader, bytes: () => bytes, ended: () => ended };
+}
 
 const warn = console.warn;
 console.warn = (...args) => warnings.push(args.join(' '));
@@ -155,13 +167,33 @@ console.warn = (...args) => warnings.push(args.join(' '));
     const old = publish('same-stream', 6);
     await ready('same-stream', old);
     const sharedId = rtmp.activeStreams.get('same-stream').streamId;
+    assert.equal(rtmp.capturePublication('same-stream', sharedId + 1, 6), null, 'another publication ID cannot be read');
+    assert.equal(rtmp.capturePublication('same-stream', sharedId, 5), null, 'another owner cannot be read');
+    const oldProof = rtmp.capturePublication('same-stream', sharedId, 6);
+    assert.ok(oldProof?.current());
+    const firstRead = openFlv('same-stream', oldProof.id);
+    assert.ok(firstRead.bytes() >= 13, 'real FLV handler joins the bound publisher');
     publishPicture(old);
     await until(() => loadingMode, 'the old publisher did not reach the recording mode read');
     close(old);
+    assert.equal(oldProof.current(), false);
+    assert.equal(firstRead.ended(), true, 'the old FLV reader does not survive the publisher leaving');
     readMode = async () => 'vod';
     const replacement = publish('same-stream', 6);
     await ready('same-stream', replacement);
     assert.equal(rtmp.activeStreams.get('same-stream').streamId, sharedId, 'reconnect uses the same Live stream id');
+    const newProof = rtmp.capturePublication('same-stream', sharedId, 6);
+    assert.ok(newProof?.current());
+    assert.notEqual(newProof.id, oldProof.id, 'physical publisher changes even on the same logical stream');
+    const oldRead = openFlv('same-stream', oldProof.id);
+    assert.equal(oldRead.bytes(), 0, 'an old in-flight request never reads the replacement feed');
+    assert.ok(oldRead.ended(), 'deny rather than allowing Node Media Server to queue an idle player');
+    const newRead = openFlv('same-stream', newProof.id);
+    assert.ok(newRead.bytes() >= 13, 'the new publisher may be sampled after reauthorization');
+    const normalRead = openFlv('same-stream', null);
+    assert.ok(normalRead.bytes() >= 13, 'ordinary FLV clients do not need an OCR pin');
+    newRead.reader.stop();
+    normalRead.reader.stop();
     // The stale callback and a stale donePublish must not touch the replacement.
     modeGate.resolve('vod');
     context.nodeEvent.emit('donePublish', old.session.id, '/live/same-stream', {});
