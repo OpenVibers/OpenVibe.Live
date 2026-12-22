@@ -740,11 +740,14 @@ function _ovRaiseToasts() {
 // add .show to #modal-overlay themselves). 12-21 review: above it go only the dialog's own surfaces, the ones its code
 // opens through ovOverDialog (the Donate dialog's Wallet); a layer that appears by itself while a dialog is up (an embed's,
 // an extension's, a banner, a robot's window) stays below it, so nothing can rise over Sign Up's button and take its
-// clicks. The reward icon picker puts itself in the top layer and needs nothing here.
+// clicks. The reward icon picker puts itself in the top layer and needs nothing here. 12-21 review on cfd201fb: a surface
+// is the one its opener's own call made (never one of the same shape that another caller had pending), and it lives and
+// dies with the dialog instance that asked for it: one that arrives after that dialog closed, was replaced or reopened, or
+// that is still up when that happens, is closed (dismiss) and never keeps or takes focus from the dialog open now.
 (function ovTopLayerWatch() {
     if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
-    const kids = new Map();   // body children a claim added → { back: where focus returns in the dialog, token: its dialog }
-    let claims = [];          // ovOverDialog calls whose surface has not arrived yet
+    const kids = new Map();   // body children a claim added → { back: where focus returns in the dialog, token: its dialog, claim }
+    let claims = [];          // ovOverDialog calls whose surface has not arrived yet (kept after their dialog ends, to close it)
     const dialog = () => document.getElementById('modal-overlay');
     const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const isLayer = (n) => {
@@ -785,25 +788,36 @@ function _ovRaiseToasts() {
         const to = back && back.isConnected && inside(back) ? back : firstIn();
         if (to && document.activeElement !== to) { try { to.focus({ preventScroll: true }); } catch { /* */ } }
     };
-    const lastBack = () => { let b = null; kids.forEach((v) => { if (v.back) b = v.back; }); return b; };
+    const lastBack = () => { let b = null; kids.forEach((v) => { if (v.back && ovDialogIsCurrent(v.token)) b = v.back; }); return b; };
+    // The dialog a claim was made for is gone (closed, replaced, reopened): its surfaces leave the top layer at once and
+    // its opener closes them; focus left in one of them (or behind the dialog) goes into the dialog open now.
+    const dismiss = (stale, nodes) => {
+        nodes.forEach((n) => { try { if (n.matches(':popover-open')) n.hidePopover(); } catch { /* */ } });
+        stale.forEach((c) => { try { if (typeof c.dismiss === 'function') c.dismiss(); } catch { /* */ } });
+        _ovRaiseToasts();
+        const a = document.activeElement;
+        if (_ovTopOpen() && (behind(a) || nodes.some((n) => n.contains(a)))) backInto(null);
+    };
     /**
      * Open a surface for the open dialog (the Donate dialog's Wallet): what open() adds to the page and isSurface(node)
-     * says is that surface (the Wallet's window and its scrim, nothing else: 12-21 review, a layer that turned up while a
-     * cold Wallet loaded took its claim) joins the top layer above the dialog, and focus comes back to `from` (an element
-     * in the dialog; else what has focus in it, else its first control) when that surface closes. Focus moves there first,
-     * so the surface's own return lands in the dialog too. The claim belongs to this dialog instance: once it closes, is
-     * reopened or replaced, a surface that arrives later stays a page layer. With no dialog in the top layer, or no
-     * isSurface, it just calls open().
+     * says is that surface (the window and its scrim that this very call made: 12-21 reviews, neither a layer that turned
+     * up while a cold Wallet loaded nor a Wallet another caller had pending) joins the top layer above the dialog, and
+     * focus comes back to `from` (an element in the dialog; else what has focus in it, else its first control) when that
+     * surface closes. Focus moves there first, so the surface's own return lands in the dialog too. The claim belongs to
+     * this dialog instance: a surface that arrives after it closed, was reopened or replaced, or is still up when that
+     * happens, is taken out of the top layer and closed with dismiss(). With no dialog in the top layer, or no isSurface,
+     * it just calls open().
      */
-    function ovOverDialog(open, from, isSurface) {
+    function ovOverDialog(open, from, isSurface, dismissSurface) {
         if (!_ovTopOpen() || typeof isSurface !== 'function') return open();
         const a = document.activeElement;
         const back = from && inside(from) ? from : (a && a !== document.body && inside(a) ? a : firstIn());
         if (back && document.activeElement !== back) { try { back.focus({ preventScroll: true }); } catch { /* */ } }
-        const claim = { back, open: true, isSurface, token: ovDialogToken() };
+        const claim = { back, open: true, isSurface, dismiss: dismissSurface, token: ovDialogToken() };
         const end = () => { claim.open = false; claims = claims.filter((c) => c !== claim); };
         claims.push(claim);
-        setTimeout(end, 10000);   // a Wallet that never comes (sign-in gone, offline) leaves no claim behind
+        // it ends when the call settles (a Wallet that never comes: sign-in gone, offline) or its surface arrives; no timer,
+        // so a slow Wallet still opens above its Donate (isSurface only ever says yes to this call's own window)
         let r;
         try { r = open(); } catch (e) { end(); throw e; }
         Promise.resolve(r).then(end, end);
@@ -814,11 +828,11 @@ function _ovRaiseToasts() {
         const modal = dialog();
         if (modal) new MutationObserver(() => {
             const open = modal.classList.contains('show');
-            if (!open) { _ovDialogSeq++; kids.clear(); claims = []; }
+            if (!open) _ovDialogSeq++;   // its surfaces are closed by the sweep below, its pending claims when they arrive
             ovTopLayer(modal, open);
         }).observe(modal, { attributes: true, attributeFilter: ['class'] });
         new MutationObserver((records) => {
-            const got = new Set();
+            const got = new Set(), stale = new Set(), staleNodes = [];
             for (const r of records) {
                 if (r.type === 'childList') {
                     // a surface over the dialog closed: toasts take clicks again, and focus is in the dialog, not behind it
@@ -829,8 +843,8 @@ function _ovRaiseToasts() {
                         _ovRaiseToasts();
                         if (_ovTopOpen() && behind(document.activeElement)) backInto(back);
                     }
-                    claims = claims.filter((c) => c.open && ovDialogIsCurrent(c.token));
-                    if (!claims.length || !_ovTopOpen()) continue;
+                    claims = claims.filter((c) => c.open);
+                    if (!claims.length) continue;
                     for (const n of r.addedNodes) {
                         if (n.nodeType !== 1 || n.parentNode !== document.body || n.id === 'toast-container') continue;
                         // the newest claim whose opener says this node is its surface; anything else stays where it is
@@ -839,8 +853,10 @@ function _ovRaiseToasts() {
                             try { if (claims[i].isSurface(n)) claim = claims[i]; } catch { /* */ }
                         }
                         if (!claim) continue;
-                        kids.set(n, { back: claim.back, token: claim.token });
                         got.add(claim);
+                        // its dialog is gone: never lifted over (or focused away from) the one open now, and closed
+                        if (!_ovTopOpen() || !ovDialogIsCurrent(claim.token)) { stale.add(claim); staleNodes.push(n); continue; }
+                        kids.set(n, { back: claim.back, token: claim.token, claim });
                         consider(n);
                         for (const ms of [60, 250, 800, 2000, 5000]) setTimeout(() => consider(n), ms);
                     }
@@ -850,6 +866,9 @@ function _ovRaiseToasts() {
             // its card together), so a second window of the same kind that turns up later is not taken for it
             got.forEach((c) => { c.open = false; });
             if (got.size) claims = claims.filter((c) => c.open);
+            // a surface still up whose dialog closed, was replaced or was reopened goes with it (each claim closed once)
+            kids.forEach((v, n) => { if (!ovDialogIsCurrent(v.token)) { kids.delete(n); stale.add(v.claim); staleNodes.push(n); } });
+            if (stale.size) dismiss(stale, staleNodes);
         }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
         document.addEventListener('focusin', (e) => {
             if (!kids.size || !_ovTopOpen() || !behind(e.target)) return;
