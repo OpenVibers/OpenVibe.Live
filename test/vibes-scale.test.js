@@ -45,6 +45,27 @@ function helper(answer) {
         assert.deepStrictEqual([v.input(1250), v.step], ['12.50', '0.01']);
     });
 
+    // 12-22 review of #1674 on dd3cfb9f: the balance said 2, then the boot question's late 0 made a typed 5 worth 5 units
+    await check('a balance\'s scale is the current one: a boot answer after it changes nothing, in either order', async () => {
+        let late;
+        const first = helper(() => new Promise((ok) => { late = () => ok({ ok: true, json: () => ({ scale: 0 }) }); }));
+        const boot = first.v.ready();
+        first.v.learn(2);   // the balance answered first
+        late();             // then the boot question, late, with the older 0
+        assert.strictEqual(await boot, 2, 'ready() reports the scale the page uses');
+        assert.deepStrictEqual([first.v.scale, first.v.units('5'), first.v.step], [2, 500, '0.01'], 'a typed 5 is still 500 units');
+
+        const second = helper(() => Promise.resolve({ ok: true, json: () => ({ scale: 0 }) }));
+        assert.strictEqual(await second.v.ready(), 0, 'the boot answer first');
+        second.v.learn(2);
+        assert.deepStrictEqual([second.v.scale, second.v.units('5')], [2, 500], 'then the balance\'s 2');
+
+        // a balance with no scale in it (an older Billing) is no answer: the boot one still counts
+        const third = helper(() => Promise.resolve({ ok: true, json: () => ({ scale: 2 }) }));
+        third.v.learn(undefined);
+        assert.strictEqual(await third.v.ready(), 2);
+    });
+
     await check('Billing away: whole units, nothing thrown', async () => {
         const { v } = helper(() => Promise.reject(new Error('down')));
         assert.strictEqual(await v.ready(), 0);

@@ -145,6 +145,8 @@
     /* Its wait keeps the whole picture: the bar comes up on a touch or a hover, not by itself. */
     .ov-pip:not([data-state="live"]):not(:hover):not(.is-active):not(:focus-within) .ov-pip-bar { opacity: 0; pointer-events: none; }
 }
+/* A one-line note (a blocked pop-out) is never hidden by the compact box above: the words are the point. */
+.ov-pip.is-note .ov-pip-state-t { display: block; }
 
 /* Touch: the controls are always reachable (no hover) and big enough for a finger. */
 @media (pointer: coarse) {
@@ -162,4 +164,27 @@
 html[data-ov-motion="off"] .ov-pip, html[data-ov-motion="off"] .ov-pip-bar { transition: none; animation: none; }
 @media (prefers-reduced-motion: reduce) {
     html:not([data-ov-motion="on"]) .ov-pip { animation: none; }
+}
+
+/* One edge rail (M7-PIP item 4, owner 12-20; review round 2): a PiP tucked into the right side folds
+   into its tab on the same edge as the chat buttons — the desktop reopen (mid-edge) and the phone
+   chat fabs (bottom-right, top-right in landscape) — and wherever the tab slides, they collided. A
+   fixed vertical step only moved the collision (the tab slides the whole rail), so instead the rail
+   stacks sideways: while a right tab is on it, the chat buttons step one tab-width left, clear of the
+   tab at any height, any viewport, docked or floating (body:has, not the page: a floating box leaves
+   the page element). Left tucks have no right-edge button to clear. */
+body:has(.ov-pip.is-tucked-right) #page-channel.active .ch-chat-reopen,
+body:has(.ov-pip.is-tucked-right) #page-channel.active.ch-is-live .ch-chat-reopen {
+    right: calc(env(safe-area-inset-right, 0px) + var(--ov-float-tab-w, 30px) + 12px);
+}
+/* Off the edge on a wide screen the button needs its right border and corners back; the live phone
+   pill (channel.css, ≤768px portrait) keeps its own border/radius and only steps left. */
+@media (min-width: 769px) {
+    body:has(.ov-pip.is-tucked-right) #page-channel.active .ch-chat-reopen {
+        border-right: 1px solid var(--border);
+        border-radius: 12px;
+    }
+}
+body:has(.ov-pip.is-tucked-right) #page-channel :is(.mobile-chat-toggle, #floating-chat-fab) {
+    right: calc(var(--ov-float-tab-w, 30px) + 16px);
 }
