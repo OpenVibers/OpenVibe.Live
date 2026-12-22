@@ -256,7 +256,11 @@ function profileOf(equipped, defs = null) {
     const px = item('particle');
     if (px) result.particleFX = { itemId: equipped.particle, cssClass: px.cssClass, chars: px.chars };
     const hat = item('hat');
-    if (hat) result.hatFX = { itemId: equipped.hat, hatChar: hat.hatChar, cssClass: hat.hatChar, animated: hat.animated };
+    if (hat) {
+        const hatDef = defs && defs.get(equipped.hat);
+        const hatArt = hatDef && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hatDef.art?.media_id || '')) ? hatDef.art.media_id : null;
+        result.hatFX = { itemId: equipped.hat, hatChar: hat.hatChar, cssClass: hat.hatChar, animated: hat.animated, ...(hatArt ? { mediaId: hatArt } : {}) };
+    }
     // A community badge from the Workshop (network.badge): its reviewed image on OpenVibe.Media, before the name.
     if (/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(equipped._badge || ''))) result.badgeFX = { mediaId: equipped._badge };
     const voice = item('voice');

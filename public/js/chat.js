@@ -38,6 +38,40 @@ function chatPersonLabel(msg) {
     return msg.display_name || msg.displayName || username;
 }
 
+// Live announces an equip/unequip through Chat: every open chat redraws the person's existing
+// messages with the shared items renderer (name effect, hat, community badge, particles).
+function decorRender(decor) {
+    const d = decor && typeof decor === 'object' ? decor : {};
+    const slots = {}, defs = new Map(), hat = d.hatFX;
+    if (d.nameFX && /^name-fx-[a-z]{2,24}$/.test(String(d.nameFX.cssClass || ''))) slots['live.name_effect'] = { token: d.nameFX.cssClass };
+    if (d.badgeFX && /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(d.badgeFX.mediaId || ''))) slots['network.badge'] = { media_id: d.badgeFX.mediaId };
+    if (hat && ((typeof hat.hatChar === 'string' && hat.hatChar) || /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hat.mediaId || '')))) {
+        const art = /^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(hat.mediaId || '')) ? hat.mediaId : null;
+        const glyph = typeof hat.hatChar === 'string' ? hat.hatChar.slice(0, 8) : '';
+        defs.set('decor:hat', { art: Object.assign(art ? { media_id: art } : {}, glyph ? { emoji: glyph } : {}), attributes: { animated: ['float', 'pulse', 'warp'].includes(hat.animated) ? hat.animated : null } });
+        slots['live.hat'] = { definition_id: 'decor:hat' };
+    }
+    if (d.particleFX && /^px-[a-z]{2,24}$/.test(String(d.particleFX.cssClass || '')) && typeof d.particleFX.chars === 'string' && d.particleFX.chars) {
+        defs.set('decor:particle', { attributes: { chars: d.particleFX.chars.slice(0, 16) } });
+        slots['live.particle'] = { token: d.particleFX.cssClass, definition_id: 'decor:particle' };
+    }
+    return { slots, defs };
+}
+function applyNameDecor(el, decor) {
+    if (!el || !window.OpenVibeItems || typeof window.OpenVibeItems.apply !== 'function') return false;
+    const rendered = decorRender(decor);
+    try { window.OpenVibeItems.apply(el, rendered.slots, rendered.defs); return true; } catch { return false; }
+}
+function _applyDecorUpdated(msg) {
+    if (!msg || msg.user_id == null) return;
+    const id = Number(msg.user_id);
+    if (!id) return;
+    const decor = msg.decor && typeof msg.decor === 'object' ? msg.decor : {};
+    document.querySelectorAll('.chat-user[data-user-id], .chat-name[data-user-id], .fullscreen-chat-user[data-user-id]').forEach((el) => {
+        if (Number(el.dataset.userId) === id) applyNameDecor(el, decor);
+    });
+}
+
 
 // ── toast() moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
 
@@ -1066,7 +1100,7 @@ function buildFullscreenChatEntry(msg) {
     const nameAttrs = chatNameAttrs(msg);
     return {
         kind: 'chat',
-        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
+        html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
     };
 }
 
@@ -2244,6 +2278,9 @@ function handleChatMessage(msg) {
             break;
         case 'chat_embeds':
             _applyChatEmbeds(msg);
+            break;
+        case 'decor-updated':
+            _applyDecorUpdated(msg);
             break;
         case 'chat':
             addChatMessage(msg);
@@ -6013,6 +6050,7 @@ function _closeGlobalFeed() {
 }
 
 function _handleGlobalFeedMessage(msg) {
+    if (msg.type === 'decor-updated') { _applyDecorUpdated(msg); return; }
     // Only process chat messages — ignore system, auth, user-count, etc.
     if (msg.type !== 'chat') return;
 
