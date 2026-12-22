@@ -4793,7 +4793,10 @@ async function openClipTrimEditor(clipId) {
         // Left the channel while the editor's code loaded: open nothing on the new page.
         if (!here()) return;
         await showClipEditor(Number(clipId), session, opener, null, here);
-    } catch { toast('Could not open the clip editor', 'error'); }
+    } catch {
+        // A load that fails after the visitor left, or after another account signed in, says nothing there.
+        if (here() && session.actor === currentUser?.id) toast('Could not open the clip editor', 'error');
+    }
 }
 
 /** Whether this browser lets a page set a media element's volume (an iPhone's Safari does not: only mute). */

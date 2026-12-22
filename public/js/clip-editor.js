@@ -11,7 +11,10 @@ const clipEdits = (() => {
     const read = k => JSON.parse(localStorage.getItem(k) || 'null');
     const write = r => localStorage.setItem(key(r.actor, r.id), JSON.stringify(r));
     const session = () => ({ actor: currentUser?.id, token: getStoredAuthToken() });
-    const active = s => s.actor && currentUser?.id === s.actor && s.token && s.token === getStoredAuthToken();
+    // The edit belongs to an account, not to one token: a refresh of the same account's token keeps
+    // it (renew picks the new token up), and verify proves the token is that account's before any use.
+    const active = s => !!s.actor && currentUser?.id === s.actor && !!getStoredAuthToken();
+    const renew = s => { if (!active(s)) return false; s.token = getStoredAuthToken(); return true; };
     const busy = r => r && (r.state === 'waiting' || r.state === 'sent');
     const lock = (id, fn) => navigator.locks.request(prefix + id, fn);
     const unavailable = () => toast('Could not store the clip edit. Try again.', 'error');
@@ -22,15 +25,19 @@ const clipEdits = (() => {
             headers: { 'X-Clip-Actor': String(s.actor), Authorization: 'Bearer ' + s.token, ...options.headers } });
     }
 
+    // True once the stored token is proven to be the initiating account's; false for another
+    // account's. A token refreshed while the check ran is checked again, never taken as a refusal.
     let verified;
     async function verify(s) {
-        if (!active(s)) return false;
-        if (verified?.actor !== s.actor || verified.token !== s.token) {
+        for (let tries = 0; tries < 3; tries++) {
+            if (!renew(s)) return false;
+            const token = s.token;
+            if (verified?.actor === s.actor && verified.token === token) return true;
             const { user } = await request(s, '/auth/me');
-            if (!active(s) || user?.id !== s.actor) return false;
-            verified = s;
+            if (user?.id !== s.actor || !active(s)) return false;
+            if (getStoredAuthToken() === token) { verified = { actor: s.actor, token }; s.token = token; return true; }
         }
-        return true;
+        throw new Error('The sign-in changed during the check');
     }
 
     function restoreFocus(opener) {
@@ -186,14 +193,17 @@ const clipEdits = (() => {
         const id = Number(k.split('.').pop());
         await lock(id, async () => {
             const r = read(k);
-            if (!active(s) || !r || r.actor !== s.actor) { drafts.delete(k); clearNotice(k); return; }
+            if (!renew(s) || !r || r.actor !== s.actor) { drafts.delete(k); clearNotice(k); return; }
             if (r.announced && Date.now() - r.at >= day) {
                 localStorage.removeItem(k);
                 clearNotice(k);
                 return;
             }
             if (r.state === 'waiting') {
-                if (!await verify(s)) { clearNotice(k); return; }
+                let ok;
+                // A check that could not finish keeps Undo and asks again; only another account drops it.
+                try { ok = await verify(s); } catch { later(k, () => resumeOne(k), 1500); return; }
+                if (!ok) { clearNotice(k); return; }
                 if (Date.now() < r.until) waiting(s, r);
                 else await send(s, r);
                 return;
@@ -220,7 +230,7 @@ const clipEdits = (() => {
     }
 
     async function begin(s, id, kind, body, previous, onWaiting) {
-        if (!active(s)) return false;
+        if (!renew(s)) return false;
         if (busy(read(key(s.actor, id)))) { toast('This clip already has an edit in progress.', 'info'); return false; }
         return lock(id, async () => {
             const old = read(key(s.actor, id));
@@ -256,7 +266,7 @@ const clipEdits = (() => {
     window.addEventListener('storage', e => {
         if (e.key?.startsWith(prefix)) resumeOne(e.key).catch(unavailable);
     });
-    return { active, request, begin, resume, busy, restoreFocus,
+    return { active, renew, request, begin, resume, busy, restoreFocus,
         record: (s, id) => read(key(s.actor, id)) };
 })();
 
@@ -294,7 +304,7 @@ const clipUndoFocused = () => !!document.activeElement?.closest?.('.clip-undo');
 // `here` says whether the visitor is still on the route the editor was asked for on
 // (clipEditorRoute, captured before any load): leaving it during a load opens nothing there.
 async function showClipEditor(clipId, session, opener, draft, here = clipEditorRoute()) {
-    if (!Number.isSafeInteger(clipId) || clipId <= 0 || openClipEditors.has(clipId) || !clipEdits.active(session)) return;
+    if (!Number.isSafeInteger(clipId) || clipId <= 0 || openClipEditors.has(clipId) || !clipEdits.renew(session)) return;
     const previous = clipEdits.record(session, clipId);
     if (clipEdits.busy(previous) || previous?.state === 'deleted') { clipEdits.resume(); return; }
     const overlay = document.createElement('div');
@@ -311,10 +321,11 @@ async function showClipEditor(clipId, session, opener, draft, here = clipEditorR
         if (focused) clipEdits.restoreFocus(opener);
         return opener;
     }
+    // A refreshed token for the same account keeps the editor and its draft; another account closes it.
     function checkAccount() { if (!clipEdits.active(session)) close(); }
     async function submit(kind, body, button) {
         if (button.disabled || !overlay.isConnected) return;
-        if (!clipEdits.active(session)) { close(); return; }
+        if (!clipEdits.renew(session)) { close(); return; }
         const label = button.querySelector('span');
         const original = label.textContent;
         label.textContent = kind === 'delete' ? 'Deleting…' : 'Saving…';
@@ -346,17 +357,21 @@ async function showClipEditor(clipId, session, opener, draft, here = clipEditorR
     window.addEventListener('openvibe-auth-changed', checkAccount);
     window.addEventListener('pagehide', close);
     window.addEventListener('popstate', close);
+    // Still this editor, for this account, on the route it was asked for on (Back closes it).
+    const current = () => openClipEditors.get(clipId) === entry && clipEdits.active(session) && here();
     try {
         const { clip } = await clipEdits.request(session, '/clips/' + clipId);
-        if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
-        if (openClipEditors.get(clipId) !== entry || !clipEdits.active(session)) { close(); return; }
+        // The visitor left while this loaded: nothing opens on the page they are reading now, its
+        // fullscreen stays, and the focus (a queued Undo's included) stays where it is.
+        if (!current()) { close(); return; }
         // Another tab may have queued an edit while this one loaded: never mount over its
         // Undo or take the focus from it. Show that edit's state instead.
         const latest = clipEdits.record(session, clipId);
         if (clipEdits.busy(latest) || latest?.state === 'deleted') { close(); clipEdits.resume(); return; }
-        // The visitor left while this loaded: nothing opens on the page they are reading now,
-        // and the focus (a queued Undo's included) stays where it is.
-        if (!here()) { close(); return; }
+        if (document.fullscreenElement) {
+            await document.exitFullscreen().catch(() => {});
+            if (!current()) { close(); return; }
+        }
         if (clip?.file_path && clip.vod_id && clip.duration_seconds > 0) {
             _buildClipTrimModal(clipId, Number(clip.duration_seconds), clip.title || '', clip.can_delete === true, edit);
             if (draft) {
@@ -374,8 +389,9 @@ async function showClipEditor(clipId, session, opener, draft, here = clipEditorR
         }
         fitClipUndo();
     } catch (err) {
+        const shown = current();
         close();
-        if (clipEdits.active(session) && here()) toast(err.message || 'Could not open the clip', 'error');
+        if (shown) toast(err.message || 'Could not open the clip', 'error');
     }
 }
 

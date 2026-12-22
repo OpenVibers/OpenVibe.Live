@@ -87,9 +87,13 @@ async function main() {
         if (url === '/style.css') return send(200, 'text/css', read('css/style.css') + fs.readFileSync(shared.path('ov-glyphs.css'), 'utf8'));
         if (scripts[url]) return send(200, 'text/javascript', scripts[url]);
         if (url === '/js/clip-editor.js' && state.module) { state.loading++; await state.module.promise; }
+        if (url === '/js/clip-editor.js' && state.moduleStatus) return send(state.moduleStatus, 'text/plain', '');
         if (['/js/clip-editor.js', '/js/ov-clip-jobs.js'].includes(url)) return send(200, 'text/javascript', read(url));
         const actor = Number(req.headers.authorization?.slice(7));
-        if (url === '/api/auth/me') return json(200, { user: { id: actor } });
+        if (url === '/api/auth/me') {
+            if (state.me) { state.meCalls++; await state.me.promise; }
+            return json(200, { user: { id: actor } });
+        }
         if (/^\/api\/clips\/(42|420)$/.test(url) && req.method === 'GET' && state.load) {
             state.loading++;
             await state.load.promise;
@@ -132,7 +136,7 @@ async function main() {
     const failures = [];
     async function check(name, fn) {
         const context = await chrome.newContext();
-        state = { canDelete: true, writes: [], receipts: new Map(), status: 200, preview: true, job: defer(), loading: 0 };
+        state = { canDelete: true, writes: [], receipts: new Map(), status: 200, preview: true, job: defer(), loading: 0, meCalls: 0 };
         const tab = async (route = '/channel', width = 390) => {
             const page = await browser.openPage(chrome, context, { width });
             await gotoReady(page, base + route);
@@ -142,6 +146,7 @@ async function main() {
         catch (err) { failures.push(name + ': ' + err.message); }
         finally {
             state.pause?.resolve();
+            state.me?.resolve();
             state.load?.resolve();
             state.module?.resolve();
             state.job.resolve();
@@ -261,6 +266,95 @@ async function main() {
                 assert.equal(state.writes.length, 1);
             });
         }
+        for (const kind of ['save', 'delete']) {
+            await check('A same-account token refresh keeps the editor and its draft, and ' + kind + ' sends once', async tab => {
+                const p = await tab();
+                await p.evaluate('openEditor()');
+                await p.evaluate("item('title').value = 'My draft'; item('start').value = 2.5; item('start').dispatchEvent(new Event('input'))");
+                // The refresh replaces the token and announces it, as the shell's sign-in sync does.
+                await p.evaluate("localStorage.setItem('token', '07'); dispatchEvent(new Event('openvibe-auth-changed'))");
+                assert.deepEqual(await p.evaluate("[item('title')?.value, Number(item('start')?.value)]"), ['My draft', 2.5]);
+                await p.evaluate(`item('${kind}').click()`);
+                if (kind === 'delete') {
+                    await waitFor(p, 'undo() && document.activeElement === undo()');
+                    assert.equal(state.writes.length, 0);
+                    await p.evaluate('advance(5001)');
+                }
+                await waitFor(p, kind === 'delete' ? "notices.includes('Clip deleted') && !document.querySelector('[data-clip-id=\"42\"]')"
+                    : "notices.includes('Clip saved!')");
+                assert.deepEqual(state.writes, [kind === 'delete' ? { actor: 7, method: 'DELETE', body: null }
+                    : { actor: 7, method: 'POST', body: { start: 2.5, end: 30, title: 'My draft' } }]);
+            });
+        }
+        await check('A token refresh during the Delete expiry check keeps Undo and sends one delete', async tab => {
+            const p = await tab();
+            await p.evaluate('openEditor()');
+            await p.evaluate("item('delete').click()");
+            await waitFor(p, '!!undo()');
+            // The token is refreshed before expiry, so the expiry check asks who it is; a second
+            // refresh lands while that answer is on its way.
+            await p.evaluate("localStorage.setItem('token', '07')");
+            state.me = defer();
+            await p.evaluate('advance(5001)');
+            await browser.eventually(() => assert.equal(state.meCalls, 1));
+            await p.evaluate("localStorage.setItem('token', '007')");
+            state.me.resolve();
+            await waitCount(1, state.writes);
+            await waitFor(p, "notices.includes('Clip deleted') && !undo() && !document.querySelector('[data-clip-id=\"42\"]')");
+            await p.evaluate("document.dispatchEvent(new Event('visibilitychange')); advance(1500)");
+            await p.evaluate("navigator.locks.request('ov.clip-edit.42', () => 0)");
+            assert.equal(await p.evaluate("notices.filter(n => n === 'Clip deleted').length"), 1);
+            assert.deepEqual(state.writes, [{ actor: 7, method: 'DELETE', body: null }]);
+        });
+        await check('A lazy load that fails after leaving says nothing on the new page', async tab => {
+            const p = await tab();
+            // The editor's code fails to load after the visitor left: no toast on the new page.
+            state.module = defer();
+            state.moduleStatus = 500;
+            await p.evaluate('window.opening = openEditor(); 0');
+            await browser.eventually(() => assert.equal(state.loading, 1));
+            await p.evaluate('leave()');
+            state.module.resolve();
+            await p.evaluate('opening');
+            assert.deepEqual(await p.evaluate('[notices, document.activeElement.id]'), [[], 'elsewhere']);
+            // Still on the channel, the same failure is reported.
+            state.module = null;
+            await gotoReady(p, base + '/channel');
+            await p.evaluate('openEditor()');
+            assert.deepEqual(await p.evaluate('notices'), ['Could not open the clip editor']);
+        });
+        await check('Clip details that arrive after leaving or Back keep that page’s fullscreen, focus and Undo', async tab => {
+            const p = await tab();
+            // A deletion is queued; then the page goes fullscreen.
+            await p.evaluate('openEditor()');
+            await p.evaluate("item('delete').click()");
+            await waitFor(p, 'undo() && document.activeElement === undo()');
+            await p.evaluate(`window.exits = 0;
+                Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => document.body });
+                document.exitFullscreen = () => { exits++; return Promise.resolve(); }`);
+            // Another clip's details arrive after a route move, then after Back closed the pending editor.
+            for (const away of ["history.pushState(null, '', '/elsewhere'); generation++; undo().focus()",
+                "dispatchEvent(new PopStateEvent('popstate')); document.querySelector('#elsewhere').focus()"]) {
+                state.load = defer();
+                state.loading = 0;
+                await p.evaluate('window.opening = openClipTrimEditor(420); 0');
+                await browser.eventually(() => assert.equal(state.loading, 1));
+                const focus = await p.evaluate(away + '; document.activeElement.id || document.activeElement.textContent');
+                state.load.resolve();
+                await p.evaluate('opening');
+                assert.deepEqual(await p.evaluate(`[exits, !!document.querySelector('#clip-trim-overlay, #clip-title-overlay'),
+                    document.activeElement.id || document.activeElement.textContent, !!undo()]`), [0, false, focus, true], away);
+            }
+            state.load = null;
+            // Where the editor does open, it leaves the fullscreen first.
+            await p.evaluate('openClipTrimEditor(420)');
+            assert.deepEqual(await p.evaluate("[exits, !!item('save')]"), [1, true]);
+            await p.evaluate("item('skip').click(); undo().click()");
+            await waitFor(p, "notices.includes('Clip kept') && !undo()");
+            await p.evaluate('advance(6000)');
+            assert.equal(state.writes.length, 0);
+            assert.deepEqual(await p.evaluate("notices.filter(n => /open/.test(n))"), []);
+        });
         await check('Leaving the channel while the editor loads opens nothing there and keeps a queued Undo', async tab => {
             const p = await tab();
             // The editor's code is still loading when the visitor leaves.
