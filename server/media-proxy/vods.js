@@ -245,7 +245,7 @@ router.post('/stream/:streamId/chunk', requireAuth, memUpload.single('chunk'), a
                 visibility,
                 meta: { protocol: stream.protocol || 'browser', chunked: true },
             });
-            try { await require('../rundown/visibility').noteVodVisibility(streamId, visibility); } catch { /* best effort */ }
+            try { await require('../rundown/visibility').seedVodVisibility(streamId, visibility); } catch { /* best effort */ }
             rec = recorder.registerChunkSession(streamId, id);
             created = true;
         }

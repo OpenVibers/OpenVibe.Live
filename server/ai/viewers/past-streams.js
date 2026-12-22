@@ -98,36 +98,46 @@ function positiveIds(values) {
     return out;
 }
 
-function verifiedSet(result) {
-    const out = new Set();
+function emptyAssessment() {
+    return { eligible: new Set(), withdrawn: new Set(), unknown: new Set() };
+}
+
+/**
+ * Media's answer per stream: 'public' (a public, finished recording is listed now), 'none' (Media answered and lists
+ * no public one) or absent (not known this time: Media down, slow, a partial page). publicPartsForStreams leaves a
+ * stream it could not ask about out of its Map, and marks a first page that may not hold every part as incomplete.
+ * A plain iterable (a test or caller stand-in) only proves presence: everything it leaves out stays unknown.
+ */
+function mediaAnswers(result) {
+    const out = new Map();
     if (!result) return out;
     if (result instanceof Map) {
+        const incomplete = result.incomplete instanceof Set ? result.incomplete : new Set();
         for (const [id, value] of result) {
             const n = Number(id);
             if (!Number.isSafeInteger(n) || n <= 0) continue;
             const yes = value === true || value === 1 || (Array.isArray(value) && value.length > 0);
-            if (yes) out.add(n);
+            if (yes) out.set(n, 'public');
+            else if ((value === false || value === 0 || (Array.isArray(value) && value.length === 0))
+                && !incomplete.has(n) && !incomplete.has(id)) out.set(n, 'none');
         }
         return out;
     }
     if (typeof result[Symbol.iterator] === 'function') {
         for (const id of result) {
             const n = Number(id);
-            if (Number.isSafeInteger(n) && n > 0) out.add(n);
+            if (Number.isSafeInteger(n) && n > 0) out.set(n, 'public');
         }
     }
     return out;
 }
 
-/** Fresh Media authority: a stream is public-eligible only when Media currently lists a public, finished VOD for it. */
+/** Fresh Media authority. Throws when Media cannot be asked at all (every stream stays unknown). */
 async function freshPublicRecordings(streamIds) {
     const ids = [...new Set((streamIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
-    if (!ids.length) return new Set();
-    try {
-        const lookups = require('../../media-proxy/lookups');
-        const map = await lookups.publicPartsForStreams(ids, { requireFresh: true, budgetMs: VERIFY_BUDGET_MS });
-        return verifiedSet(map);
-    } catch { return new Set(); }
+    if (!ids.length) return new Map();
+    const lookups = require('../../media-proxy/lookups');
+    return await lookups.publicPartsForStreams(ids, { requireFresh: true, budgetMs: VERIFY_BUDGET_MS });
 }
 
 /**
@@ -137,15 +147,23 @@ async function freshPublicRecordings(streamIds) {
  *   - have no non-public episode share audience;
  *   - have a public recording if it has any recording content or linkage, verified fresh with Media, or a public
  *     channel/slot default when there is no recording at all.
- * Returns a Set of stream ids. Never throws.
+ * Returns { eligible, withdrawn, unknown } (Sets of stream ids). Never throws.
+ *
+ * `withdrawn` is a positive answer that the source is out: the opt-out, the deleted marker, a hidden/out episode, a
+ * non-public share, a non-public recording audience Live recorded, a non-public default with no recording, a stream
+ * that is gone or not this channel's, or Media answering that it lists no public recording. `unknown` is everything
+ * not proven either way (Media down or slow, a partial page, a failed local read, or a recording a local-only check
+ * cannot settle): it never reaches a prompt, and a memory built on it is kept, never cleared.
  */
 async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = null, localOnly = false } = {}) {
+    const out = emptyAssessment();
     const uid = Number(userId);
     const ids = positiveIds(streamIds);
-    if (!Number.isSafeInteger(uid) || uid <= 0 || !ids.length) return new Set();
+    if (!ids.length) return out;
+    if (!Number.isSafeInteger(uid) || uid <= 0) { for (const id of ids) out.withdrawn.add(id); return out; }
     try {
         const optedOut = await dbh.get('SELECT 1 AS out FROM arena_opt_outs WHERE user_id = ?', [uid]);
-        if (optedOut) return new Set();
+        if (optedOut) { for (const id of ids) out.withdrawn.add(id); return out; }
         const marks = ids.map(() => '?').join(',');
         const rows = await dbh.all(`SELECT s.id, s.ai_overview,
                 v.stream_id AS mirror_stream_id, v.vod_audience,
@@ -162,38 +180,52 @@ async function assessStreams(userId, streamIds, { db: dbh = db, verifyPublic = n
             LEFT JOIN channels c ON c.user_id = s.user_id
             LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
             LEFT JOIN rundown_visibility v ON v.stream_id = s.id
-            WHERE s.user_id = ? AND s.id IN (${marks})`, [uid, ...ids]) || [];
-        const eligible = new Set();
+            WHERE s.user_id = ? AND s.id IN (${marks})`, [uid, ...ids]);
+        if (!Array.isArray(rows)) { for (const id of ids) out.unknown.add(id); return out; }
+        const found = new Set();
         const toVerify = [];
         for (const row of rows) {
             const sid = Number(row.id);
             if (!Number.isSafeInteger(sid) || sid <= 0) continue;
-            if (row.deleted_marker || row.suppressed_episode || row.nonpublic_share) continue;
+            found.add(sid);
+            if (row.deleted_marker || row.suppressed_episode || row.nonpublic_share) { out.withdrawn.add(sid); continue; }
             const hasMirror = row.mirror_stream_id != null;
-            if (hasMirror && row.vod_audience !== 'public') continue;
+            if (hasMirror && row.vod_audience !== 'public') { out.withdrawn.add(sid); continue; }
             const hasRecording = hasMirror
                 || Boolean(row.history_part || row.timeline_vod || row.episode_vod || row.segment_vod)
                 || Boolean(row.ai_overview != null && String(row.ai_overview).trim() !== '');
+            const defaultPublic = String(row.default_visibility || 'public') === 'public';
             if (hasRecording) {
                 if (!localOnly) { toVerify.push(sid); continue; }
                 // Cheap read-time check for stored memories: the mirror already records every visibility event;
                 // the fold itself re-verifies fresh with Media before sending content.
-                if (hasMirror || String(row.default_visibility || 'public') === 'public') eligible.add(sid);
+                if (hasMirror || defaultPublic) out.eligible.add(sid);
+                else out.unknown.add(sid);
                 continue;
             }
-            if (String(row.default_visibility || 'public') !== 'public') continue;
-            eligible.add(sid);
+            if (defaultPublic) out.eligible.add(sid);
+            else out.withdrawn.add(sid);
         }
+        // Not this channel's stream, or a stream that no longer exists: the database answered, so that is positive.
+        for (const id of ids) if (!found.has(id)) out.withdrawn.add(id);
         if (toVerify.length) {
-            let verified = new Set();
+            let answers = new Map();
             try {
-                const result = await (typeof verifyPublic === 'function' ? verifyPublic(toVerify) : freshPublicRecordings(toVerify));
-                verified = verifiedSet(result);
-            } catch { verified = new Set(); }
-            for (const sid of toVerify) if (verified.has(sid)) eligible.add(sid);
+                answers = mediaAnswers(await (typeof verifyPublic === 'function' ? verifyPublic(toVerify) : freshPublicRecordings(toVerify)));
+            } catch { answers = new Map(); }
+            for (const sid of toVerify) {
+                const answer = answers.get(sid);
+                if (answer === 'public') out.eligible.add(sid);
+                else if (answer === 'none') out.withdrawn.add(sid);
+                else out.unknown.add(sid);
+            }
         }
-        return eligible;
-    } catch { return new Set(); }
+        return out;
+    } catch {
+        const failed = emptyAssessment();
+        for (const id of ids) failed.unknown.add(id);
+        return failed;
+    }
 }
 
 /** Recent public past streams for one channel, newest first, bounded to MAX_ITEMS. Never throws. */
@@ -213,7 +245,7 @@ async function loadPastStreams(userId, { excludeStreamId = null, limit = MAX_ITE
             const list = Array.isArray(rows) ? rows : [];
             const unknown = [...new Set(list.map((r) => Number(r && r.stream_id)).filter((id) => Number.isSafeInteger(id) && id > 0 && !eligibleCache.has(id)))];
             if (unknown.length) {
-                const eligible = await assessStreams(uid, unknown, { db: dbh, verifyPublic, localOnly });
+                const { eligible } = await assessStreams(uid, unknown, { db: dbh, verifyPublic, localOnly });
                 for (const id of unknown) eligibleCache.set(id, eligible.has(id));
             }
             return list.filter((r) => eligibleCache.get(Number(r && r.stream_id)) === true);
@@ -260,9 +292,20 @@ async function digest(userId, opts = {}) {
     return formatDigest(await loadPastStreams(userId, opts));
 }
 
-/** Which stored source stream ids are still eligible now (used to retire memories derived from withdrawn sources). */
-async function eligibleSources(userId, streamIds, opts = {}) {
+/**
+ * Where each stored source stream id stands now: { eligible, withdrawn, unknown } (Sets). Only `withdrawn` retires a
+ * memory derived from it; `unknown` keeps the memory stored but out of the prompt until a check settles it.
+ */
+async function sourceStatus(userId, streamIds, opts = {}) {
     return await assessStreams(userId, streamIds, opts);
+}
+
+/** Where a memory built on these source ids stands: 'eligible', 'withdrawn' (any withdrawn) or 'unknown'. */
+function memoryStatus(ids, status) {
+    const list = Array.isArray(ids) ? ids : [];
+    if (list.some((id) => status.withdrawn.has(id))) return 'withdrawn';
+    if (list.every((id) => status.eligible.has(id))) return 'eligible';
+    return 'unknown';
 }
 
 /** Normalize provenance stored beside a persisted memory. */
@@ -283,6 +326,6 @@ function memoryWithHistory(memory, pastDigest) {
 }
 
 module.exports = {
-    loadPastStreams, digest, formatDigest, memoryWithHistory, eligibleSources, sourceIds,
+    loadPastStreams, digest, formatDigest, memoryWithHistory, sourceStatus, memoryStatus, sourceIds,
     MAX_ITEMS, MAX_TITLE, MAX_SUMMARY, MAX_DIGEST, PERSONA_MEMORY_LIMIT,
 };

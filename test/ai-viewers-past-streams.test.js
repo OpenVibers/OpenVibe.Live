@@ -142,6 +142,41 @@ const assert = require('assert');
             'the recorder seeds the visibility the channel/slot setting gave the recording');
         assert.deepStrictEqual(await ps.loadPastStreams(9804), [], 'seeded private recordings remain excluded');
 
+        // A later part is created with the channel default (private here) but must not overwrite the audience the
+        // owner already gave the stream's recording: creation and vod.ready only seed a missing mirror row.
+        const visibility = require('../server/rundown/visibility');
+        await visibility.noteVodChange(9402, 20044, 'public');
+        media.createVod = async () => ({ id: 9403 });
+        try {
+            const recorder = require('../server/streaming/recorder');
+            await recorder._createVod(20044, await db.getStreamById(20044), { mode: 'vod', clipsOnly: false, type: 'rtp', protocol: 'webrtc', part: 2 }, {});
+        } finally { media.createVod = origCreateVod; }
+        assert.strictEqual((await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = 20044')).vod_audience, 'public',
+            'a new private-by-default part leaves the public audience of part 1 alone');
+        await outcomes.apply('vod.ready', { id: 9403, stream_id: 20044, visibility: 'private', duration: 30 });
+        assert.strictEqual((await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = 20044')).vod_audience, 'public',
+            "a later part's ready event does not overwrite the stream's audience either");
+        await outcomes.apply('object.visibility_changed', { kind: 'vod', object_id: 9402, stream_id: 20044, visibility: 'private' });
+        assert.strictEqual((await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = 20044')).vod_audience, 'private',
+            'a real visibility change still overwrites');
+
+        // vod.ready with only the old is_public flag: 0/false/'0' is private (mediaAudience maps it), 1 is public,
+        // and a null or missing flag says nothing (Number(null) is 0: it must not be read as private).
+        const flagStreams = [[20045, 0, 'private'], [20046, false, 'private'], [20047, '0', 'private'], [20048, 1, 'public'], [20049, null, null], [20039, undefined, null]];
+        for (const [sid] of flagStreams) {
+            await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, started_at, ended_at, created_at)
+                OVERRIDING SYSTEM VALUE VALUES (?, 9804, ?, 'Flag stream', 'irl', 'rtmp', 0, '2026-12-01 10:00:00', '2026-12-01 11:00:00', '2026-12-01 10:00:00')`).run(sid, ch4.id);
+        }
+        for (const [sid, flag, want] of flagStreams) {
+            const data = { id: 9500 + (sid % 100), stream_id: sid, duration: 10 };
+            if (flag !== undefined) data.is_public = flag;
+            await outcomes.apply('vod.ready', data);
+            const row = await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = ?', [sid]);
+            assert.strictEqual(row ? row.vod_audience : null, want, `is_public ${JSON.stringify(flag)} seeds ${want}`);
+        }
+        assert.strictEqual(visibility.mediaAudience('private'), 'private', "mediaAudience maps the flag's 'private'");
+        assert.strictEqual(visibility.mediaAudience('public'), 'public', "mediaAudience maps the flag's 'public'");
+
         // Deleted write-ups and non-live parent episodes suppress stream and take fallbacks across sources.
         const del = require('../server/rundown/delete');
         assert.ok((await ps.loadPastStreams(9805)).some((i) => i.id === 20050), 'before deletion the public overview is eligible');
@@ -239,6 +274,91 @@ const assert = require('assert');
             await fold.foldAll(worker, { provider: null });
             assert.ok(!seen.input.personas[0].memory.includes('Fresh after cleanup.'), 'invalidated memory is withheld even without a replacement');
             assert.strictEqual(JSON.parse((await db.getChannelAiBot(bot.id)).brain_json).memory, '', 'the stored derivative is cleared');
+
+            // Media down or slow: an unknown source is not a withdrawn one. The memories built on it stay stored
+            // (bot and channel), stay out of this prompt, and the fold output does not overwrite them.
+            await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, ai_overview, started_at, ended_at, created_at)
+                OVERRIDING SYSTEM VALUE VALUES (20008, 9801, ?, 'Kite day', 'irl', 'rtmp', 0, 'We flew kites at the beach.', '2026-12-01 10:00:00', '2026-12-01 11:00:00', '2026-12-01 10:00:00')`)
+                .run(ch1.id);
+            verifiedPublic = new Set([20008]);
+            const kiteBot = await db.createChannelAiBot({
+                channel_user_id: 9801, username: 'kite_bot', display_name: 'Kite', source: 'ambient', persona_json: {},
+                brain_json: { memory: 'Remembers the kite day.', past_stream_ids: [20008], timeline: [] },
+            });
+            await db.mergeChannelAiConfigSettings(9801, (current) => ({ ...current, channel_memory: 'kite bits', past_stream_ids: [20008] }));
+
+            const status = await ps.sourceStatus(9801, [20008, 20001, 20004], { verifyPublic: async () => new Map() });
+            assert.deepStrictEqual([...status.unknown], [20008], 'an empty Media answer leaves the recorded source unknown');
+            assert.deepStrictEqual([...status.withdrawn], [20001], 'the deleted marker is withdrawn');
+            assert.deepStrictEqual([...status.eligible], [20004], 'a source with no recording and a public default is eligible');
+            const partial = new Map([[20008, []]]); partial.incomplete = new Set([20008]);
+            assert.deepStrictEqual([...(await ps.sourceStatus(9801, [20008], { verifyPublic: async () => partial })).unknown], [20008],
+                'an empty first page that may not hold every part is not an answer');
+            assert.deepStrictEqual([...(await ps.sourceStatus(9801, [20008], { verifyPublic: async () => { throw new Error('down'); } })).unknown], [20008],
+                'a failed Media call is unknown');
+            assert.deepStrictEqual([...(await ps.sourceStatus(9801, [20008], { verifyPublic: async () => new Map([[20008, []]]) })).withdrawn], [20008],
+                'Media answering with no public recording is withdrawn');
+
+            const stubbed = lookups.publicPartsForStreams;
+            lookups.publicPartsForStreams = async () => new Map();   // Media down: nothing known this time
+            const kiteWorker = {
+                userId: 9801, streamId: 20010, bots: [await db.getChannelAiBot(bot.id), kiteBot],
+                botLines: new Map([[bot.id, ['l1', 'l2', 'l3']], [kiteBot.id, ['k1', 'k2', 'k3']]]), settings: {},
+            };
+            foldOutput = { memories: [{ bot: 'oldhead_bot', memory: 'Oldhead after outage.' }, { bot: 'kite_bot', memory: 'Overwritten during outage.' }],
+                channel_memory: 'outage bits' };
+            try { await fold.foldAll(kiteWorker, { provider: null }); } finally { lookups.publicPartsForStreams = stubbed; }
+            assert.deepStrictEqual(seen.input.personas.map((p) => p.username), ['oldhead_bot'], 'the unsettled memory is not sent');
+            assert.strictEqual(seen.input.channel_memory, '', 'the unsettled channel memory is not sent');
+            const keptBrain = JSON.parse((await db.getChannelAiBot(kiteBot.id)).brain_json);
+            assert.strictEqual(keptBrain.memory, 'Remembers the kite day.', 'Media down keeps the bot memory stored');
+            assert.deepStrictEqual(keptBrain.past_stream_ids, [20008], 'and its provenance');
+            const keptSettings = JSON.parse((await db.getChannelAiConfig(9801)).settings_json);
+            assert.strictEqual(keptSettings.channel_memory, 'kite bits', 'Media down keeps the channel memory stored');
+            assert.deepStrictEqual(keptSettings.past_stream_ids, [20008]);
+            assert.strictEqual(kiteWorker.botLines.get(kiteBot.id).length, 3, "the unsettled bot's lines wait for the next fold");
+            assert.strictEqual(JSON.parse((await db.getChannelAiBot(bot.id)).brain_json).memory, 'Oldhead after outage.', 'other bots still fold');
+
+            // Media back and answering: the memory returns to the prompt.
+            kiteWorker.bots = [await db.getChannelAiBot(bot.id), await db.getChannelAiBot(kiteBot.id)];
+            kiteWorker.botLines.set(bot.id, ['l4', 'l5', 'l6']);
+            foldOutput = { memories: [], channel_memory: '' };
+            await fold.foldAll(kiteWorker, { provider: null });
+            const kiteSent = seen.input.personas.find((p) => p.username === 'kite_bot');
+            assert.ok(kiteSent && kiteSent.memory.includes('Remembers the kite day.'), 'a verified source lets the memory back in');
+            assert.strictEqual(seen.input.channel_memory, 'kite bits');
+
+            // Media positively answering "no public recording" withdraws it: now the memories are cleared.
+            verifiedPublic = new Set();
+            kiteWorker.botLines.set(kiteBot.id, ['k4', 'k5', 'k6']);
+            await fold.foldAll(kiteWorker, { provider: null });
+            assert.strictEqual(JSON.parse((await db.getChannelAiBot(kiteBot.id)).brain_json).memory, '', 'withdrawn by Media: cleared');
+            assert.strictEqual(JSON.parse((await db.getChannelAiConfig(9801)).settings_json).channel_memory, '', 'channel memory cleared');
+
+            // The live prompt's memory check is cached with the stable prefix: repeated calls do not re-query.
+            await db.updateChannelAiBot(kiteBot.id, { brain_json: { memory: 'Back again.', past_stream_ids: [20004], timeline: [] } });
+            const prefixBots = [await db.getChannelAiBot(kiteBot.id)];
+            const holder = {};
+            const origAll = db.all, origGet = db.get;
+            let checks = 0;
+            const count = (sql) => { if (/arena_opt_outs|rundown_deleted/.test(String(sql))) checks++; };
+            db.all = function (sql, ...rest) { count(sql); return origAll.call(this, sql, ...rest); };
+            db.get = function (sql, ...rest) { count(sql); return origGet.call(this, sql, ...rest); };
+            let p1, p3;
+            try {
+                const args = { userId: 9801, stream: await db.getStreamById(20010), bots: prefixBots, settings: { runtime: {} }, cacheHolder: holder };
+                p1 = await context.stablePrefix(args);
+                const first = checks;
+                assert.ok(first > 0, 'the first prefix checks the sources');
+                await context.stablePrefix(args);
+                await context.stablePrefix(args);
+                assert.strictEqual(checks, first, 'later prefixes reuse the cached memory check');
+                // Clearing the prefix (the engine does on every settings or bot change) clears the check with it.
+                holder.stable = null;
+                p3 = await context.stablePrefix(args);
+                assert.ok(checks > first, 'a cleared prefix checks again');
+            } finally { db.all = origAll; db.get = origGet; }
+            assert.ok(p1.text.includes('Back again.') && p3.text.includes('Back again.'), 'an eligible memory reaches the prompt');
         } finally {
             aiRun.viewerRun = origRun;
             delete require.cache[foldPath];

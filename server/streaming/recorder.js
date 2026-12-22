@@ -432,9 +432,10 @@ class StreamRecorder {
         });
         rec.vodId = id;
         // Remember what the recording was created with: a missing mirror row must not let a private-at-creation
-        // recording look public to later readers (the AI viewer memory fold, Rundown episode audiences).
+        // recording look public to later readers (the AI viewer memory fold, Rundown episode audiences). Seed only:
+        // a later part never overwrites the audience the stream's recording already has.
         if (!rec.clipsOnly) {
-            try { await require('../rundown/visibility').noteVodVisibility(streamId, visibility); } catch { /* best effort */ }
+            try { await require('../rundown/visibility').seedVodVisibility(streamId, visibility); } catch { /* best effort */ }
         }
         return id;
     }
