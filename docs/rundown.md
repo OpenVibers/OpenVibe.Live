@@ -35,8 +35,14 @@ queued in OpenVibe.AI's batch class (`options.latency: 'batch'`, a 3 hour deadli
 batch price, when AI has one. `rundown_ai_jobs` keeps the pending run id, the exact input and the takes it covers, so a
 restart loses nothing; each tick collects the answers first and applies each once, metered at the cost the run reports.
 A batch that ends without an answer, or is still unanswered 30 minutes past its deadline, falls back once to the
-ordinary call (its own idempotency key: a restart during it replays that run, never a second); a batch AI refuses at the
-door is the ordinary call at once. A topic with an open batch is not due again.
+ordinary call (its own idempotency key: a restart during it replays that run, never a second, and it is metered once,
+after the desk claims it); a run AI answers it no longer knows (`run.not_found`) falls back at once; a batch AI refuses
+at the door is the ordinary call at once. A topic with an open batch is not due again. Deleted is deleted: deleting a
+take, an episode, all of a streamer's Rundown or a VOD cancels the kept work of the topics it touched (its input blanked
+at once); the next tick asks AI to cancel the run (a run not yet handed to a provider is never charged), meters it only
+if it was charged anyway, and never applies it or sends it again. An answer written from a take that is gone since (by
+any path) is dropped, and the page is written again from what is left. A finished row keeps no input, and goes with its
+topic.
 
 ## What is kept, and what never is
 
@@ -269,7 +275,7 @@ When an episode is written within 6 hours of its stream ending, it is announced 
 | `ai_timeline_enabled` | `false` | the speech-to-text the desk reads: must be on |
 | `RUNDOWN_TOPIC_BATCH` (environment) | off | `on` queues topic page rewrites in OpenVibe.AI's batch class (above) |
 
-Tests: `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline, a refused batch) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
+Tests: `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
 
 ## The bar: search and filters
 

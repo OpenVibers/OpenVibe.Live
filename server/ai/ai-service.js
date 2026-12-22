@@ -56,7 +56,7 @@ let _lastProblem = null;
 function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
-async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null) {
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false } = {}) {
     let headers;
     try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return null; }
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
@@ -75,8 +75,10 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
         if (guard && !await guard()) return null;
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true, guard);
+        return await _fetchJson(method, path, body, timeoutMs, true, guard, { runNotFound });
     }
+    // AI's own answer that it has no such run (run.not_found), for a caller that keeps run ids: not an outage.
+    if (runNotFound && res.status === 404 && json && json.code === 'run.not_found') return { runNotFound: true };
     if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); return null; }
     if (!res.ok && res.status !== 202) {
         // AI is resting (ai.resting): keep its sentence so a product can show it instead of "could not answer".
@@ -120,10 +122,26 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
     return r;
 }
 
-/** One run by id as it is now (any status), or null when AI did not answer it. */
+/**
+ * One run by id as it is now (any status); { id, status: 'not_found' } when AI answers that it has no such run (it
+ * will never answer); null when AI did not answer at all (unreachable, refused).
+ */
 async function getRun(runId) {
     if (!enabled() || !runId) return null;
-    const json = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(runId)}`, null, 15000);
+    const json = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(runId)}`, null, 15000, false, null, { runNotFound: true });
+    if (json && json.runNotFound) return { id: String(runId), status: 'not_found' };
+    return (json && json.run) || null;
+}
+
+/**
+ * Cancel one of Live's own runs (POST /api/v1/runs/:id/cancel): a batch run not yet handed to a provider leaves its
+ * queue and is never charged. → the run as it is now, { id, status: 'not_found' }, or null (already finished: AI
+ * answers 409; or no answer at all).
+ */
+async function cancelRun(runId) {
+    if (!enabled() || !runId) return null;
+    const json = await _fetchJson('POST', `/api/v1/runs/${encodeURIComponent(runId)}/cancel`, null, 15000, false, null, { runNotFound: true });
+    if (json && json.runNotFound) return { id: String(runId), status: 'not_found' };
     return (json && json.run) || null;
 }
 
@@ -309,4 +327,4 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
 }
 
 module.exports = {
-    refusalRule, enabled, run, getRun, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };
+    refusalRule, enabled, run, getRun, cancelRun, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };

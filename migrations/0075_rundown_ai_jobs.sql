@@ -8,9 +8,10 @@ CREATE TABLE IF NOT EXISTS rundown_ai_jobs (
     item_id      bigint NOT NULL,                     -- rundown_topics.id for kind 'topic'
     run_id       text COLLATE "C" NOT NULL,           -- the OpenVibe.AI run the desk collects
     run_key      text COLLATE "C" NOT NULL,           -- the batch run's idempotency key; its one fallback adds ':fallback'
-    input        jsonb NOT NULL,                      -- the exact workflow input, sent again by the fallback
-    context      jsonb NOT NULL,                      -- what the answer applies to (the takes it covered)
-    status       text COLLATE "C" NOT NULL CHECK (status IN ('pending', 'fallback', 'done', 'failed')),
+    input        jsonb NOT NULL,                      -- the exact workflow input, sent again by the fallback; '{}' once finished
+    context      jsonb NOT NULL,                      -- what the answer applies to (the takes it covered); '{}' once finished
+    -- 'cancelled': its takes were deleted (server/rundown/delete.js); input and context blanked, never applied or re-sent
+    status       text COLLATE "C" NOT NULL CHECK (status IN ('pending', 'fallback', 'cancelled', 'done', 'failed')),
     attempts     integer NOT NULL DEFAULT 1,          -- the item's batch number: a new batch for it gets a new key
     deadline_at  bigint NOT NULL,                     -- ms: past this (and a grace), the batch falls back once
     created_at   bigint NOT NULL,
