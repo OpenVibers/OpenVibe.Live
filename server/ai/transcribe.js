@@ -421,7 +421,9 @@ function _transcribeWavInner(wavPath, { timeoutMs = 180000, offsetSec = 0, live 
                 text: it.text || '',
             }));
             const segments = _cleanSegments(segsRaw);
-            finish({ text: _joinSegments(segments), segments, ok: true });
+            // `language` is what whisper was told to decode in (-l), which may be English for a channel
+            // in another language when no multilingual model is installed: callers report this one.
+            finish({ text: _joinSegments(segments), segments, ok: true, language: lang });
         });
         ff.on('error', (e) => finish({ text: '', segments: [], ok: false, error: e.message }));
     });
@@ -481,8 +483,11 @@ async function transcribeWavDetailed(wavPath, opts = {}) {
     try {
         if (engineFor(opts && opts.language) === 'parakeet') {
             const r = await _parakeetInner(wavPath, opts);
-            // A Parakeet failure (a crash, a bad model file) must not leave a hole: whisper takes the same audio.
-            if (r.ok || !whisperAvailable()) return r;
+            // Parakeet was picked because it decodes this language; a success says so (a failure says nothing).
+            if (r.ok) return { ...r, language: String((opts && opts.language) || 'en').toLowerCase() };
+            // A Parakeet failure (a crash, a bad model file) must not leave a hole: whisper takes the same audio,
+            // in whatever language it can (its result says which).
+            if (!whisperAvailable()) return r;
             console.warn(`[Transcribe] parakeet failed (${r.error}); whisper takes this audio`);
         }
         return await _transcribeWavInner(wavPath, opts);

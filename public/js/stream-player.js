@@ -5135,7 +5135,14 @@ function _renderLiveCaption(msg) {
         if (!player._ovCaptions) return;
     }
     const span = (+msg.t1_ms || 0) - (+msg.t0_ms || 0);
-    try { player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 }); } catch { /* captions never break playback */ }
+    // The words' language (the server says what it decoded in): screen readers voice the caption
+    // region in it instead of the page's English. No valid tag = lang="" (unknown), never a stale one.
+    const lang = typeof msg.lang === 'string' && /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(msg.lang) ? msg.lang.toLowerCase() : '';
+    try {
+        const lines = player._ovCaptions.element && player._ovCaptions.element.querySelector ? player._ovCaptions.element.querySelector('.ovc-lines') : null;
+        if (lines) lines.setAttribute('lang', lang);
+        player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000, lang: lang || undefined });
+    } catch { /* captions never break playback */ }
 }
 
 function destroyPlayer() {

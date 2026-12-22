@@ -15,9 +15,13 @@
  *
  * Language (plan 67, AI-MEDIA-01): a session decodes in its channel's speech language, the same
  * one the rolling transcript and the stream memory use (transcribe.speechLanguage), looked up once
- * per session from the broadcaster's `owner` id and never per window. Every cue says it as `lang`,
- * so a translation or a replay track knows which language the line is in. A failed lookup, or no
- * owner, decodes in English as before.
+ * per session from the broadcaster's `owner` id and never per window. A failed lookup, or no owner,
+ * decodes in English as before. A cue's `lang` is the language the runner says it actually decoded
+ * in (transcribe.js reports it: a Spanish channel with no Spanish model left decodes in English and
+ * says `en`), never the one asked for; a runner that does not say leaves `lang` off (unknown).
+ * The lookup is awaited before the decode, so the session is checked again after it: a session that
+ * was discarded (captions off, a new broadcaster) or replaced meanwhile decodes nothing more, while an
+ * ended one still decodes its flushed last window.
  */
 'use strict';
 
@@ -30,6 +34,10 @@ const MAX_SEGMENT_BYTES = 128 * 1024;   // ~4 s of 16 kHz mono s16le; real segme
 const DEFAULT_WINDOW_MS = 2000;
 const DEFAULT_MAX_QUEUED = 2;           // windows allowed to wait behind the running one
 const MAX_T0_MS = 24 * 3600 * 1000;
+const LANG_TAG = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
+
+/** A BCP 47-shaped language tag, lower-cased, or null for anything else. */
+function verifiedLang(l) { return typeof l === 'string' && LANG_TAG.test(l) ? l.toLowerCase() : null; }
 
 function wavBuffer(pcm) {
     const header = Buffer.alloc(44);
@@ -82,7 +90,7 @@ function createCaptionSessions(opts) {
         if (!s.lang) {
             s.lang = s.owner == null ? Promise.resolve('en') : Promise.resolve()
                 .then(() => languageFor(s.owner))
-                .then((l) => (typeof l === 'string' && /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(l) ? l.toLowerCase() : 'en'), () => 'en');
+                .then((l) => verifiedLang(l) || 'en', () => 'en');
         }
         return s.lang;
     }
@@ -101,7 +109,11 @@ function createCaptionSessions(opts) {
                     file = path.join(dir, `${safeKey(key)}-s${s.id}-${job.n}.wav`);
                     fs.writeFileSync(file, wavBuffer(job.pcm));
                     const language = await sessionLanguage(s);
+                    // Fenced after the lookup: captions off or a replaced feed decodes nothing more; an
+                    // ended session that is still this stream's (its flush) goes on.
+                    if (sessions.get(key) !== s || s.discarded) { s.stats.dropped++; break; }
                     const r = await transcribeDetailed(file, { language });
+                    const said = r && verifiedLang(r.language);   // what the runner decoded in, not what was asked
                     const engineMs = Date.now() - began;
                     s.stats.windowsDone++;
                     if (r && r.ok) {
@@ -114,7 +126,7 @@ function createCaptionSessions(opts) {
                             if (sessions.get(key) !== s || s.discarded) break;   // discard callbacks after this session ended/was replaced/discarded
                             s.stats.cues++;
                             if (s.onCue) s.onCue({
-                                text, final: true, engine: 'server', lang: language,
+                                text, final: true, engine: 'server', ...(said ? { lang: said } : {}),
                                 t0_ms: Math.round(job.baseMs + (+g.start || 0) * 1000),
                                 t1_ms: Math.round(job.baseMs + (+g.end || 0) * 1000),
                                 engineMs,
@@ -232,4 +244,4 @@ function makeCueRateLimiter(opts) {
     return allow;
 }
 
-module.exports = { createCaptionSessions, wavBuffer, SAMPLE_RATE, MAX_SEGMENT_BYTES, sanitizeCue, makeCueRateLimiter };
+module.exports = { createCaptionSessions, verifiedLang, wavBuffer, SAMPLE_RATE, MAX_SEGMENT_BYTES, sanitizeCue, makeCueRateLimiter };

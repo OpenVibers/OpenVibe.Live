@@ -58,4 +58,22 @@ push({ text: '   ', t0_ms: 0, t1_ms: 1000 });
 assert.deepEqual(attaches, [[true, { live: true }]], 'attached once, live, to the video container');
 assert.deepEqual(pushes.map((c) => [c.text, c.durMs]), [['first words', 3000], ['second', 4000], ['long span', 8000]], 'durations clamped (span, default 4 s, cap 8 s); blank text skipped');
 
-console.log('player-live-captions: pre-pin no-op, lazy live attach once, clamped pushes, blank skipped');
+// The words' language (review of Live #1711): the server's verified tag reaches the caption region, so a
+// screen reader voices Spanish, Japanese or Arabic in that language, not the page's English. No tag or a
+// junk one is lang="" (unknown), never the previous cue's language.
+{
+    const lines = { attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); } };
+    const element = { querySelector: (sel) => (sel === '.ovc-lines' ? lines : null) };
+    const tagged = [];
+    ctx.window.OVCaptions = { attach() { return { element, push: (c) => tagged.push(c), destroy() {} }; } };
+    setPlayer({});
+    const seen = [];
+    for (const lang of ['es', 'ja', 'AR', 'pt-br', undefined, 'x"><img', 'es']) {
+        push({ text: 'words', t0_ms: 0, t1_ms: 2000, ...(lang === undefined ? {} : { lang }) });
+        seen.push(lines.attrs.lang);
+    }
+    assert.deepEqual(seen, ['es', 'ja', 'ar', 'pt-br', '', '', 'es'], 'the caption region carries each cue\'s verified language, unknown otherwise');
+    assert.deepEqual(tagged.map((c) => c.lang), ['es', 'ja', 'ar', 'pt-br', undefined, undefined, 'es'], 'the renderer is handed the same tag');
+}
+
+console.log('player-live-captions: pre-pin no-op, lazy live attach once, clamped pushes, blank skipped, cue language on the caption region');
