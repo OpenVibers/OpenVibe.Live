@@ -352,8 +352,12 @@ async function end(row, { reason = 'ended' } = {}) {
         set: { state: 'ended', ended_at: now, worked_seconds: worked, curtain_up: 0, curtain_since: null, curtain_reason: null, paused: 0, paused_by: null, paused_by_role: null, paused_at: null },
         event: { kind: 'ended', extra: { reason } },
     });
+    // S7: a robot the channel is bound to is stopped. Dispatched the moment the row says ended, before any other
+    // teardown step: nothing below (tickets, the schedule, WHIP, Chat, Report's token and write, 15 s each) may
+    // delay it, and nothing in end() waits on Bot (pendingBotStops tracks it).
+    trackBotStop(row);
     await require('./tickets').revokeAll(row.managed_stream_id);
-    // S7: the schedule that started this stream ends with it, and a robot the channel is bound to is stopped.
+    // S7: the schedule that started this stream ends with it.
     try { await require('./schedules').markEnded(row.managed_stream_id); } catch (err) { console.warn('[AgentStream] schedule end: ' + err.message); }
     if (session) {
         try {
@@ -372,9 +376,6 @@ async function end(row, { reason = 'ended' } = {}) {
     } catch (err) {
         console.warn('[AgentStream] the session report of ' + row.public_id + ' failed: ' + String((err && err.message) || err).slice(0, 200));
     }
-    // Launched last, after every teardown step above: the stop runs alongside whatever comes next and is
-    // tracked by pendingBotStops, but nothing in end() waits on Bot.
-    trackBotStop(row);
     return next;
 }
 
