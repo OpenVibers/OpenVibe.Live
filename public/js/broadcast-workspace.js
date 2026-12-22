@@ -2138,29 +2138,48 @@ async function _glPreviewStart(key) {
  */
 function _glPvLight(stream) {
     if (_glPv.stopLight) { _glPv.stopLight(); _glPv.stopLight = null; }
-    const hint = document.getElementById('gl-pv-light');
-    if (hint) { hint.hidden = true; hint.textContent = ''; }
-    if (!window.OVCapture || typeof OVCapture.light !== 'function' || !stream || !stream.getVideoTracks().length) return;
+    function clearHint() {
+        const hint = document.getElementById('gl-pv-light');
+        if (hint) { hint.hidden = true; hint.textContent = ''; hint.dataset.state = 'ok'; }
+    }
+    clearHint();
+    const track = stream && stream.getVideoTracks()[0];
+    if (!window.OVCapture || typeof OVCapture.light !== 'function' || !track || typeof _bcLightEvidence !== 'function') return;
+    const options = { everyMs: 1600, holdMs: 3000 };
+    const preview = document.getElementById('gl-preview-video');
+    const watch = _glPv.lightWatch = _bcLightEvidence(track, options.everyMs, clearHint, preview);
+    const current = () => _glPv.lightWatch === watch && _glPv.stream === stream
+        && stream.getVideoTracks()[0] === track && track.readyState === 'live';
     try {
-        const track = stream.getVideoTracks()[0];
-        _glPv.stopLight = OVCapture.light(stream, async (d) => {
-            const el = document.getElementById('gl-pv-light');
-            if (!el) return;
-            if (d.state === 'ok') { el.hidden = true; el.textContent = ''; return; }
-            // Checked against a frame taken from the camera itself before it is said (12-14: the watch's own unseen video
-            // element read as black while the picture was fine; broadcast.js _bcCameraLuma).
-            if (el.hidden && typeof _bcCameraLuma === 'function') {
-                const seen = await _bcCameraLuma(track);
-                if (_glPv.stream !== stream) return;
-                if (seen != null && _bcLightOf(seen) === 'ok') { _glPvLight(stream); return; }
+        const stop = OVCapture.light(watch.video, async (d) => {
+            if (!current()) return;
+            const reading = ++watch.reading;
+            let state = 'ok';
+            if (watch.available() && (watch.warned || d.state === 'black' || d.state === 'dark')) {
+                const seen = await _bcCameraLuma(track, watch);
+                if (!current() || watch.reading !== reading) return;
+                if (watch.available()) state = _bcLightOf(seen);
             }
-            el.dataset.state = d.state;
-            el.textContent = d.state === 'black'
-                ? 'Your picture is black. Uncover the lens, turn a light on, or try the other camera.'
-                : 'Your picture is very dark. Turn a light on or face a window.';
-            el.hidden = false;
-        });
-    } catch { _glPv.stopLight = null; }
+            watch.confirmed(state);
+            if (state === 'ok') { clearHint(); return; }
+            const hint = document.getElementById('gl-pv-light');
+            if (!hint) return;
+            const screen = _bcLightIsScreen(track);
+            hint.dataset.state = state;
+            hint.textContent = state === 'black'
+                ? (screen ? 'Your screen share is black. Check that the window is visible.'
+                    : 'Your picture is black. Uncover the lens, turn a light on, or try the other camera.')
+                : (screen ? 'Your screen share is very dark. Brighten the window you share.'
+                    : 'Your picture is very dark. Turn a light on or face a window.');
+            hint.hidden = false;
+        }, options);
+        _glPv.stopLight = () => {
+            _glPv.lightWatch = null;
+            watch.stop();
+            stop();
+            clearHint();
+        };
+    } catch { watch.stop(); _glPv.lightWatch = null; }
 }
 
 /** The preview's microphone meter, on the stream the preview shows now. */
@@ -2233,11 +2252,112 @@ function _glSyncGoLive() {
 
 function _glPreviewSync() {
     document.getElementById('gl-preview')?.classList.toggle('is-allowed', !!window._glCameraAllowed);
+    _glPreviewFitWatch();
+    _glKeyboardSync();   // a field drawn away with the focus sends no focusout
+    _glPreviewFit();
     _glSyncGoLive();
     const want = _glPreviewWant();
     _glPreviewNetwork();
     if (!want) { if (_glPv.stream || _glPv.key) _glPreviewStop(); return; }
     if (want !== _glPv.key && want !== _glPv.failed) _glPreviewStart(want);
+}
+
+/** A phone held sideways (broadcast.css, "A phone held sideways"): the preview is sticky in the left column. Its size comes
+ *  from the real bars on the screen (12-21 review: a fixed guess let the Go Live bar cover it under a Stream health card
+ *  or a slot row that wrapped, and at 1180 px a scrolled page put it behind the navbar): it sticks under the navbar (or the
+ *  top of the box that scrolls it, whichever is lower) and ends above the Go Live bar wherever it sits now. Under a tall
+ *  health card it is short at the top of the page and grows to its full height as the page scrolls it up to the navbar. */
+function _glPreviewFit() {
+    const pv = document.getElementById('gl-preview');
+    if (!pv || !pv.style || typeof getComputedStyle !== 'function') return;
+    const off = () => { pv.style.removeProperty('--gl-pv-h'); pv.style.removeProperty('--gl-pv-top'); pv.removeAttribute('data-no-room'); };
+    // the media query of broadcast.css's sideways block: anywhere else nothing is read (this runs on every scroll)
+    if (typeof matchMedia === 'function' && !matchMedia('(orientation: landscape) and (max-height: 540px) and (pointer: coarse)').matches) return off();
+    const bar = document.getElementById('gl-go-bar');
+    const css = pv.isConnected ? getComputedStyle(pv) : null;
+    if (!css || css.position !== 'sticky' || !bar || getComputedStyle(bar).position !== 'fixed') return off();
+    const barTop = bar.getBoundingClientRect().top;
+    if (!(barTop > 0)) return;   // the bar steps aside while a field has the keyboard: keep the last size
+    // the navbar where it rests (Live fixes it at the top, style.css .navbar): its phone auto-hide slides it away and
+    // back with a transform, and the preview does not jump with it
+    const nav = document.querySelector('#navbar-mount .openvibe-navbar, #navbar-mount .navbar');
+    const navCss = nav && getComputedStyle(nav);
+    const navBottom = !nav ? (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--navbar-h')) || 0)
+        : navCss.display === 'none' ? 0
+            : navCss.position === 'fixed' ? nav.offsetTop + nav.offsetHeight
+                : Math.max(0, nav.getBoundingClientRect().bottom);
+    // the box a sticky element sticks in: the nearest ancestor that clips; the screen when none does
+    let box = null;
+    for (let el = pv.parentElement; !box && el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        if (/auto|scroll|hidden/.test(getComputedStyle(el).overflowY)) box = el;
+    }
+    const boxTop = box ? box.getBoundingClientRect().top + box.clientTop : 0;
+    const top = Math.max(navBottom, boxTop) + 6;
+    // where the preview's place in the column starts now (below the navbar until the page scrolls it up there)
+    const gl = pv.closest('.gl');
+    const rest = gl ? gl.getBoundingClientRect().top + (parseFloat(getComputedStyle(gl).paddingTop) || 0) : top;
+    pv.style.setProperty('--gl-pv-top', `${Math.round(top - boxTop)}px`);
+    const h = Math.max(0, Math.floor(barTop - 6 - Math.max(top, rest)));
+    pv.style.setProperty('--gl-pv-h', `${h}px`);
+    // a sliver is no picture: hidden until the page scrolls it room
+    pv.toggleAttribute('data-no-room', h < 48);
+}
+
+/** A field that types: the keyboard comes up for it (a list, a box to tick or a button opens none). */
+const _GL_TYPING_FIELD = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="image"]), textarea, [contenteditable="true"], [contenteditable=""]';
+
+/** html.gl-kb-up while the keyboard is up for a field on the Go Live page: the Go Live bar steps aside so it never covers
+ *  the field (broadcast.css). 12-21 third review: that followed the focus alone, and a field keeps the focus after the
+ *  keyboard is put away (Android's back gesture, iOS's Done): Go Live and Preview stayed hidden with nothing over them.
+ *  Now the keyboard itself: the visible viewport shorter than the page's by more than 80 px (in screen pixels, so a pinch
+ *  zoom is no keyboard). A browser without visualViewport keeps the old rule (the focus). `field` is the element that has,
+ *  or is about to have, the focus (a focusout names the next one). */
+function _glKeyboardSync(field) {
+    const de = document.documentElement;
+    if (!de || !de.classList) return;
+    const f = field === undefined ? document.activeElement : field;
+    let up = !!(f && f.nodeType === 1 && typeof f.matches === 'function' && f.matches(_GL_TYPING_FIELD) && f.closest('#page-broadcast'));
+    const vv = window.visualViewport;
+    if (up && vv && vv.height > 0) up = window.innerHeight - vv.height * (vv.scale || 1) > 80;
+    if (de.classList.contains('gl-kb-up') === up) return;
+    de.classList.toggle('gl-kb-up', up);
+    _glPreviewFit();
+}
+
+/** Size the preview again whenever the screen, the scroll, what sits above the preview (a Stream health card, the slot
+ *  row) or what sits under it (the Go Live bar, the app bar it rests on) changes. 12-21 third review: the shared app bar
+ *  arrives after the page is drawn (html.ov-has-appbar), steps away while a field has the focus (html.ov-typing), and its
+ *  height is a variable on <html>: none of that resized the page or scrolled it, so the preview kept its old height
+ *  and the Go Live bar, moved up onto the bar, covered 76 px of it at 667x375 until the next scroll. <html>'s class and
+ *  style are watched, and the Go Live bar and the app bar themselves. The listeners go on once; what is watched is
+ *  looked up again on every render (the page, its Go Live bar and the app bar are drawn anew). */
+function _glPreviewFitWatch() {
+    if (typeof window.addEventListener !== 'function') return;
+    const w = window._glPvFit || (window._glPvFit = { ro: null, seen: [] });
+    if (!w.on) {
+        w.on = true;
+        const fit = () => _glPreviewFit();
+        const view = () => { _glKeyboardSync(); _glPreviewFit(); };
+        window.addEventListener('resize', view, { passive: true });
+        if (window.visualViewport) window.visualViewport.addEventListener('resize', view, { passive: true });
+        if (typeof document.addEventListener === 'function') {
+            document.addEventListener('scroll', fit, { capture: true, passive: true });
+            document.addEventListener('focusin', (e) => _glKeyboardSync(e.target), true);
+            document.addEventListener('focusout', (e) => _glKeyboardSync(e.relatedTarget || null), true);
+        }
+        if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
+        if (typeof MutationObserver === 'function' && document.documentElement) {
+            new MutationObserver(() => { _glPreviewFitWatch(); _glPreviewFit(); })
+                .observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
+        }
+    }
+    if (!w.ro) return;
+    const now = ['bc-stream-manager', 'gl-go-bar'].map((id) => document.getElementById(id))
+        .concat([document.querySelector('.ovnav-appbar')]).filter(Boolean);
+    if (now.length === w.seen.length && now.every((el, i) => el === w.seen[i])) return;
+    for (const el of w.seen) w.ro.unobserve(el);
+    for (const el of now) w.ro.observe(el);
+    w.seen = now;
 }
 
 /** Start the watch (once); each panel render calls it. */
