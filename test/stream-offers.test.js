@@ -17,12 +17,12 @@ const GOOD = 1601;
 const SIGNAL = 'wss://ingest.openre.stream/w/ses_01KA0000000000000000000000';
 const readyProducer = { kind: 'video', paused: false, dtlsState: 'connected', iceState: 'completed' };
 
-function expected(id) {
+function expected(id, codecs) {
     return {
         stream_id: String(id), live: true, audience: 'public',
         offers: [{
             tech: 'webrtc', url: 'wss://live.example/ws/broadcast', latency_class: 'realtime', path: 'passthrough',
-            container: 'rtp', dvr: false, audience: 'public', authorization: 'anonymous', delivery: 'direct',
+            container: 'rtp', ...(codecs ? { codecs } : {}), dvr: false, audience: 'public', authorization: 'anonymous', delivery: 'direct',
         }],
     };
 }
@@ -129,6 +129,27 @@ function hasOffer(registry) {
     await audioNotReady(streamInputs(), BASE);
     assert.equal('codecs' in capturedOffer.offers[0], false, 'a published kind whose selected track is not ready omits the field, no partial list');
     capturedOffer = null;
+    const fallback = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([
+            codecProducer('v-cur', 'video', ['video/H264']),
+            codecProducer('a-cur', 'audio', ['audio/opus']),
+        ], { video: 'v-stale', audio: 'a-cur' }),
+        contracts: captureContracts,
+    });
+    const fallbackStream = streamInputs();
+    await fallback(fallbackStream, BASE);
+    assert.deepEqual(capturedOffer.offers[0].codecs, ['h264', 'opus'], 'healthy fallback producer codecs are advertised when playback falls back to it');
+    assert.deepEqual(fallbackStream[0].playback.offers[0].codecs, ['h264', 'opus']);
+    capturedOffer = null;
+    const noAudioCodecs = createPlaybackProjection({
+        db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
+        sfu: codecSfu([codecProducer('v-cur', 'video', ['video/H264']), codecProducer('a-cur', 'audio', [])], { video: 'v-cur', audio: 'a-cur' }),
+        contracts: captureContracts,
+    });
+    await noAudioCodecs(streamInputs(), BASE);
+    assert.equal('codecs' in capturedOffer.offers[0], false, 'a selected track without codec evidence omits the field');
+    capturedOffer = null;
     const noSelector = createPlaybackProjection({
         db: { getPublicLocalPlaybackStreamIds: async () => [GOOD] },
         sfu: { ready: true, getProducers: () => [codecProducer('v-cur', 'video', ['video/H264'])] },
@@ -190,7 +211,16 @@ function hasOffer(registry) {
     const sfu = require('../server/streaming/webrtc-sfu');
     let producers = true;
     sfu.ready = true;
-    sfu.getProducers = (room) => producers && room !== 'stream-1608' ? [readyProducer] : [];
+    const realGetProducers = sfu.getProducers.bind(sfu);
+    const liveTransport = { dtlsState: 'connected', iceState: 'connected', appData: { createdAt: Date.now() - 1000 } };
+    sfu.rooms.set(`stream-${GOOD}`, {
+        producers: new Map([
+            ['v-real', { producer: { closed: false, kind: 'video', paused: false, rtpParameters: { codecs: [{ mimeType: 'video/H264' }, { mimeType: 'video/rtx' }] } }, peerId: 'peer-real', transportId: 't-real' }],
+            ['a-real', { producer: { closed: false, kind: 'audio', paused: false, rtpParameters: { codecs: [{ mimeType: 'audio/opus' }] } }, peerId: 'peer-real', transportId: 't-real' }],
+        ]),
+        transports: new Map([['peer-real-t-real', liveTransport]]),
+    });
+    sfu.getProducers = (room) => !producers ? [] : room === `stream-${GOOD}` ? realGetProducers(room) : room === 'stream-1608' ? [] : [readyProducer];
     // The published package is unchanged. Only this isolated Express fixture injects the chosen validator.
     installed.resolve = activeRegistry.resolve;
     installed.validate = activeRegistry.validate;
@@ -220,10 +250,10 @@ function hasOffer(registry) {
         await checkHtml();
         for (const p of [CHANNEL + '?pollOnly=1', CHANNEL + '/live']) {
             const { streams } = await getJson(p, true);
-            assert.deepEqual(streams.filter(x => x.playback).map(x => x.playback), [expected(GOOD)], p);
+            assert.deepEqual(streams.filter(x => x.playback).map(x => x.playback), [expected(GOOD, ['h264', 'opus'])], p);
             assert.ok(!streams.some(x => [1602, 1603].includes(Number(x.id))), 'agent slots are not ordinary channel slots');
         }
-        assert.deepEqual((await detail(GOOD, true)).playback, expected(GOOD));
+        assert.deepEqual((await detail(GOOD, true)).playback, expected(GOOD, ['h264', 'opus']), 'viewer route projects real SFU RTP codecs through installed Contracts');
         assert.deepEqual((await detail(GOOD)).endpoint, { roomId: 'stream-1601' }, 'old endpoint intact');
         for (const id of [1602, 1603, 1604, 1605, 1606, 1607, 1608, 1609]) {
             const stream = await detail(id);

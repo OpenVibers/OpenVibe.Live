@@ -55,30 +55,47 @@ function readyOnLive(sfu, id) {
 // cannot name omits the field entirely rather than claiming a partial set. [] means "omit".
 const MEDIA_CODECS = new Set(['h264', 'h265', 'vp8', 'vp9', 'av1', 'mpeg1', 'opus', 'aac', 'mp2', 'mp3', 'pcm']);
 const AUX_CODECS = new Set(['rtx', 'red', 'ulpfec', 'flexfec-03']);
+function selectPlaybackProducers(sfu, roomId, producers) {
+    const list = Array.isArray(producers) ? producers : [];
+    let curFor = () => null;
+    if (typeof sfu?.findProducerByKind === 'function') {
+        curFor = (kind) => {
+            try { return sfu.findProducerByKind(roomId, kind) || null; }
+            catch { return null; }
+        };
+    }
+    return ['video', 'audio'].map((kind) => {
+        const cur = curFor(kind);
+        return (cur && list.find((p) => p && p.id === cur.id && p.kind === kind)) || list.find((p) => p && p.kind === kind);
+    }).filter(Boolean);
+}
+
 function producerCodecs(sfu, id) {
+    if (typeof sfu?.findProducerByKind !== 'function') return [];
     let producers;
     try { producers = sfu.getProducers(`stream-${id}`); }
     catch { return []; }
     const list = Array.isArray(producers) ? producers : [];
+    const live = list.filter(producerReady);
+    const selectedTracks = selectPlaybackProducers(sfu, `stream-${id}`, live);
     const out = [];
-    // Mirror playback's own selection (broadcast-server): one current producer per kind —
-    // findProducerByKind's pick — never every ready producer a reconnect left behind, whose
-    // codecs playback will not use. A kind the stream publishes but whose selected track is
-    // not ready makes the selection incomplete: claim nothing rather than a partial set.
+    // The same selection playback makes (broadcast-server): the current ready producer if it is
+    // live, otherwise the first live producer of that kind. Every published kind needs a selected
+    // track with media-codec evidence; otherwise omit the field rather than claim a partial set.
     for (const kind of ['video', 'audio']) {
-        const present = list.filter((p) => p && p.kind === kind);
-        if (!present.length) continue;
-        let selectedId = null;
-        try { selectedId = sfu.findProducerByKind?.(`stream-${id}`, kind)?.id ?? null; }
-        catch { return []; }
-        const selected = selectedId ? present.find((p) => p.id === selectedId) : null;
-        if (!selected || !producerReady(selected)) return [];
+        const present = list.some((p) => p && p.kind === kind);
+        if (!present) continue;
+        const selected = selectedTracks.find((p) => p.kind === kind);
+        if (!selected) return [];
+        let evidence = 0;
         for (const mime of selected.codecs || []) {
             const sub = String(mime || '').split('/')[1]?.toLowerCase();
             if (!sub || AUX_CODECS.has(sub)) continue;
             if (!MEDIA_CODECS.has(sub)) return [];
+            evidence++;
             if (!out.includes(sub)) out.push(sub);
         }
+        if (!evidence) return [];
         if (out.length > 8) return [];
     }
     return out;
@@ -125,4 +142,4 @@ function createPlaybackProjection({ db, sfu, contracts }) {
     };
 }
 
-module.exports = { endpointFor, createPlaybackProjection };
+module.exports = { endpointFor, createPlaybackProjection, selectPlaybackProducers };
