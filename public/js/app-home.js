@@ -2022,15 +2022,28 @@ function _renderHomePulse(p) {
             // 12-22 (the owner: "avatars dont load properly"): a picture on its way showed an empty ring for as long as it
             // took. The face keeps the person's colour until the picture is really there, gets their initial when it takes
             // over a second, and a picture stuck for six is asked for once more (a new request, past the stuck one).
+            // The two clocks start when the picture is asked for (the review, 12-22): a lazy picture off screen is not
+            // requested until it nears the view, so counting from the render made its first request the retry, and a stuck
+            // one was then never asked again. A lazy picture is requested before it is in view, so in view = asked for.
             const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
-            const shown = () => { clearTimeout(late); clearTimeout(stuck); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            let late = 0, stuck = 0, started = false, seen = null;
+            const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
+            const shown = () => { settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            const asked = () => {
+                if (started) return;
+                started = true;
+                late = setTimeout(standIn, 1000);
+                stuck = setTimeout(() => { if (img.isConnected && !img.naturalWidth) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
+            };
             _faceTint(face, person);
-            const late = setTimeout(standIn, 1000);
-            const stuck = setTimeout(() => { if (img.isConnected && !img.naturalWidth) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
             img.onload = shown;
-            img.onerror = () => { clearTimeout(late); clearTimeout(stuck); img.remove(); face.classList.remove('has-pic'); standIn(); };
+            img.onerror = () => { settle(); img.remove(); face.classList.remove('has-pic'); standIn(); };
             face.append(img);
             if (img.complete && img.naturalWidth) shown();
+            else if (typeof IntersectionObserver === 'function') {
+                seen = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { seen.disconnect(); asked(); } });
+                seen.observe(img);
+            } else asked();
         } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;

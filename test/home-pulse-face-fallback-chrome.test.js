@@ -37,16 +37,26 @@ body{margin:0;background:var(--bg-primary);color:var(--text-primary);font-family
 <script>${slice}\nwindow._renderHomePulse=_renderHomePulse;</script>
 <script>
 </script></body></html>`;
+// every picture request, in order ("/stuck-avatar.png?case=lazy"), and the ones left hanging, closed after their case
+const asked = [];
+const askedEvents = new (require('events'))();
+const hanging = [];
+const askedFor = (needle, ms = 8000) => new Promise((resolve) => {
+    const done = () => { const hit = asked.filter((x) => x.includes(needle)); if (!hit.length) return false; clearTimeout(t); askedEvents.off('asked', done); resolve(hit); return true; };
+    const t = setTimeout(() => { askedEvents.off('asked', done); resolve(asked.filter((x) => x.includes(needle))); }, ms);
+    if (!done()) askedEvents.on('asked', done);
+});
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const p = url.pathname;
+    if (p.endsWith('.png')) { asked.push(p + url.search); askedEvents.emit('asked'); }
     res.setHeader('Content-Security-Policy', "img-src 'self' data:");
     if (p === '/theme-loader.js') { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(fs.readFileSync(shared.path('theme-loader.js'))); }
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/home.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/home.css'))); }
     if (p === '/missing-avatar.png') { res.writeHead(404); return res.end(); }
     // the first request for this one never gets its body; only a second request is answered
-    if (p === '/stuck-avatar.png' && !url.searchParams.has('again')) { res.writeHead(200, { 'content-type': 'image/png', 'content-length': PNG.length }); return res.flushHeaders(); }
+    if (p === '/stuck-avatar.png' && !url.searchParams.has('again')) { res.writeHead(200, { 'content-type': 'image/png', 'content-length': PNG.length }); hanging.push(res); return res.flushHeaders(); }
     if (p === '/stuck-avatar.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG); }
     if (p === '/ok-avatar.png' || (p === '/api/img-proxy' && url.searchParams.get('url') === twitchAvatar)) {
         res.writeHead(200, { 'content-type': 'image/png' });
@@ -110,20 +120,85 @@ const server = http.createServer((req, res) => {
             }
         }
 
-        // A picture stuck on its way: the person's colour and initial meanwhile, never an empty ring; then the picture.
-        const stuck = await p.evaluate(`(async () => {
-            _renderHomePulse({ liveNow: { username: 'slow', display_name: 'Slow', viewer_count: 5, avatar_url: '/stuck-avatar.png', profile_color: '#0055aa' } });
-            const f = document.querySelector('#pulse-grid .pulse-fact-face');
-            const look = () => ({ text: f.textContent.trim(), hasPic: f.classList.contains('has-pic'), colour: /gradient/.test(getComputedStyle(f).backgroundImage) });
-            const first = look();
-            const until = async (test, ms) => { const end = performance.now() + ms; while (performance.now() < end && !test()) await new Promise((r) => setTimeout(r, 50)); return look(); };
-            const waiting = await until(() => f.textContent.trim(), 8000);
-            const there = await until(() => f.classList.contains('has-pic'), 20000);
-            return { first, waiting, there };
+        // The face's life, on a clock the test turns (its 1 s and 6 s waits run when fire() is called, not in real time):
+        // a picture in view (leading) and one far below (lazy), fast, missing, failing, stuck then asked again, and
+        // replaced by another render. The review (12-22): a lazy face scrolled into view after six seconds made its first
+        // request the retry, and a stuck one then had no second try; the clock starts when the picture is asked for.
+        const life = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
+        await life.goto(base, { maxMs: 5000 });
+        await life.evaluate(`(() => {
+            const real = window.setTimeout.bind(window), realClear = window.clearTimeout.bind(window);
+            const timers = new Map(); let next = 1e6;
+            window.setTimeout = (fn, ms, ...rest) => { if (ms === 1000 || ms === 6000) { timers.set(++next, { fn, ms }); return next; } return real(fn, ms, ...rest); };
+            window.clearTimeout = (id) => { timers.delete(id); realClear(id); };
+            window.__pending = () => [...timers.values()].map((t) => t.ms).sort((x, y) => x - y);
+            window.__fire = () => { const due = [...timers.values()]; timers.clear(); due.forEach((t) => t.fn()); return due.length; };
+            window.__until = (test, ms = 8000) => new Promise((resolve) => { const end = performance.now() + ms;
+                const go = () => test() ? resolve(true) : performance.now() > end ? resolve(false) : real(go, 25); go(); });
+            window.__frames = (n) => new Promise((resolve) => { const go = () => n-- > 0 ? requestAnimationFrame(go) : resolve(); go(); });
+            window.__face = () => document.querySelector('#pulse-grid .pulse-fact-face');
+            window.__look = () => { const f = __face(); return { text: f.textContent.trim(), hasPic: f.classList.contains('has-pic'), colour: /gradient/.test(getComputedStyle(f).backgroundImage) }; };
         })()`);
-        assert.deepEqual(stuck.first, { text: '', hasPic: false, colour: true }, 'at first the colour, no letter that would flash');
-        assert.deepEqual(stuck.waiting, { text: 'S', hasPic: false, colour: true }, 'a slow picture shows the initial on the colour');
-        assert.deepEqual(stuck.there, { text: '', hasPic: true, colour: false }, 'the picture, asked for again, takes its place');
+        const person = (avatar) => JSON.stringify({ liveNow: { username: 'slow', display_name: 'Slow', viewer_count: 5, avatar_url: avatar, profile_color: '#0055aa' } });
+        const shut = () => { while (hanging.length) hanging.pop().destroy(); };
+        const COLOUR = { text: '', hasPic: false, colour: true }, INITIAL = { text: 'S', hasPic: false, colour: true }, PICTURE = { text: '', hasPic: true, colour: false };
+
+        // leading, stuck, then recovered: the colour at once, the initial after a second, a new request after six
+        assert.deepEqual(await life.evaluate(`(_renderHomePulse(${person('/stuck-avatar.png?case=lead')}), __look())`), COLOUR, 'at first the colour, no letter that would flash');
+        assert.deepEqual(await askedFor('case=lead'), ['/stuck-avatar.png?case=lead'], 'a picture in view is asked for once, at once');
+        assert.ok(await life.evaluate(`__until(() => __pending().join() === '1000,6000')`), 'the face in view starts its clocks: ' + await life.evaluate('__pending().join()'));
+        assert.deepEqual(await life.evaluate(`(__fire(), __look())`), INITIAL, 'a slow picture shows the initial on the colour');
+        assert.deepEqual(await askedFor('case=lead&again'), ['/stuck-avatar.png?case=lead&again=1'], 'a picture stuck for six seconds is asked for again');
+        assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), 'the picture, asked for again, arrives');
+        assert.deepEqual(await life.evaluate('__look()'), PICTURE, 'the picture, asked for again, takes its place');
+        shut();
+
+        // lazy: far below the view, nothing is asked for and no clock runs; time passes; scrolled to, the first request
+        // is the picture itself, and when it sticks the retry still comes
+        await life.evaluate(`(() => { const gap = document.createElement('div'); gap.id = 'gap'; gap.style.height = '9000px';
+            document.body.prepend(gap); scrollTo(0, 0); _renderHomePulse(${person('/stuck-avatar.png?case=lazy')}); })()`);
+        await life.evaluate('__frames(6)');
+        assert.deepEqual(asked.filter((x) => x.includes('case=lazy')), [], 'a face far below the view is not asked for yet');
+        assert.deepEqual(await life.evaluate('__pending()'), [], 'and its clocks do not run before it is asked for');
+        await life.evaluate('__fire()');
+        await life.evaluate(`document.getElementById('home-pulse-section').scrollIntoView()`);
+        assert.deepEqual(await askedFor('case=lazy'), ['/stuck-avatar.png?case=lazy'], 'scrolled into view after the six seconds, its first request is the picture, not the retry');
+        assert.ok(await life.evaluate(`__until(() => __pending().join() === '1000,6000')`), 'its clocks start when it is asked for: ' + await life.evaluate('__pending().join()'));
+        assert.deepEqual(await life.evaluate(`(__fire(), __look())`), INITIAL, 'the lazy face, stuck, shows its initial');
+        assert.deepEqual(await askedFor('case=lazy&again'), ['/stuck-avatar.png?case=lazy&again=1'], 'the stuck lazy picture is asked for again');
+        assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), 'and the lazy picture arrives');
+        assert.deepEqual(await life.evaluate('__look()'), PICTURE, 'the lazy picture takes its place');
+        shut();
+        await life.evaluate(`(document.getElementById('gap').remove(), scrollTo(0, 0))`);
+
+        // fast: the picture, and no clock left to ask again
+        await life.evaluate(`_renderHomePulse(${person('/ok-avatar.png?case=fast')})`);
+        assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), 'a fast picture shows');
+        await life.evaluate('__frames(3)');
+        assert.deepEqual(await life.evaluate(`(__fire(), __look())`), PICTURE, 'a fast picture stays, no letter after it');
+        assert.deepEqual(asked.filter((x) => x.includes('case=fast')), ['/ok-avatar.png?case=fast'], 'a fast picture is asked for once');
+
+        // failing: the initial, and no retry of a picture the server refused
+        await life.evaluate(`_renderHomePulse(${person('/missing-avatar.png?case=err')})`);
+        assert.ok(await life.evaluate(`__until(() => !__face().querySelector('img'))`), 'a failed picture is dropped');
+        assert.deepEqual(await life.evaluate(`(__fire(), __look())`), INITIAL, 'a failed picture leaves the initial on the colour');
+        await life.evaluate('__frames(3)');
+        assert.deepEqual(asked.filter((x) => x.includes('case=err')), ['/missing-avatar.png?case=err'], 'a refused picture is not asked for again');
+
+        // missing: no picture at all is the initial at once
+        assert.deepEqual(await life.evaluate(`(_renderHomePulse(${person('')}), __look())`), INITIAL, 'no picture is the initial at once');
+
+        // replaced: a stuck face's clocks do not reach the person drawn in its place
+        await life.evaluate(`_renderHomePulse(${person('/stuck-avatar.png?case=old')})`);
+        assert.deepEqual(await askedFor('case=old'), ['/stuck-avatar.png?case=old']);
+        assert.ok(await life.evaluate(`__until(() => __pending().length === 2)`), 'the stuck face is counting');
+        await life.evaluate(`_renderHomePulse({ liveNow: { username: 'new', display_name: 'New', viewer_count: 5, avatar_url: '/ok-avatar.png?case=new' } })`);
+        assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), 'the new picture shows');
+        await life.evaluate('(__fire(), __frames(3))');
+        assert.deepEqual(await life.evaluate('__look()'), PICTURE, 'the replaced face leaves the new one alone');
+        assert.deepEqual(asked.filter((x) => x.includes('case=old')), ['/stuck-avatar.png?case=old'], 'a replaced face is not asked for again');
+        shut();
+        await life.close();
 
         // A card is as tall as its words: the number and what it counts are one line, nothing is cut.
         for (const width of [390, 1280]) {
@@ -141,6 +216,57 @@ const server = http.createServer((req, res) => {
             for (const c of cards) assert.ok(c.height <= 136 && c.beside && !c.cut, width + 'px: compact, the words beside the number and whole: ' + JSON.stringify(c));
             assert.equal(cards[0].words, 'viewer watching', 'one viewer is not "1 viewers"');
             await sized.close();
+        }
+
+        // Every card, with the words they really carry, in Paper and Vibe at 390 and 1280 (the review, 12-22: a 123 px card
+        // cut eight captions and three headings: JUST WRAPPED's "ended 2h ago · peak 9 viewers" needed 49 px and got 32,
+        // LONGEST's title beside "11 h 59 m" got 32 of 114). Each heading and caption is whole inside its card, the words
+        // sit beside the number or, when the number leaves them too little room, under it, and a card stays compact.
+        for (const width of [390, 1280]) {
+            for (const theme of ['paper', 'vibe']) {
+                const sized = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
+                await sized.goto(base + '/?ov-try=' + theme);
+                const label = width + 'px ' + theme;
+                const cards = await sized.evaluate(`(() => {
+                    window.timeAgo = () => '2h ago';
+                    const who = (n) => ({ username: 'viber' + n, display_name: 'Viber number ' + n, avatar_url: '/ok-avatar.png' });
+                    _renderHomePulse({
+                        liveNow: { ...who(1), viewer_count: 12, ai_viewer_count: 3 }, justWrapped: { ...who(2), seconds: 3840, peak_viewers: 9, ended_at: 1 },
+                        streamsDay: { streams: 21, hours: 23.2, channels: 9 }, chatDay: { messages: 1234, chatters: 17 },
+                        topStreamer: { ...who(3), hours: 62, peak_viewers: 8 }, busiestChat: { ...who(4), messages_per_minute: 14, window: 'last 10 minutes' },
+                        topFan: { ...who(5), points: 10415 }, newChannels: { count: 3, newest: who(6) }, mostFollowedNewChannel: { ...who(7), follows: 12 },
+                        followsDay: { follows: 40, channels: 11 }, newPeople: { count: 25, before: 20, newest: who(8) }, watchedWeek: { hours: 1234.5, before: 1500 },
+                        busiestHour: { hour_utc: 22, viewers: 31 }, longestStream: { ...who(9), seconds: 43140, title: 'Building the whole OpenVibe home page live, start to finish, with chat' },
+                        mostDaysLive: { ...who(10), days: 7 }, risingChannel: { ...who(11), follows: 4 }, firstChattersWeek: { count: 48, before: 30 },
+                        clipsWeek: { count: 19, before: 25 }, newPeaks: { count: 6, before: 2, best: { ...who(12), peak: 140 } },
+                        watchingNow: { count: 57, busiest: who(13) }, returningViewers: { count: 230, fresh: 41, before: 200 },
+                        openCoinsToday: 98765, dailyFinished: 14,
+                    });
+                    const inside = (r, c) => r.left >= c.left - 0.5 && r.right <= c.right + 0.5 && r.top >= c.top - 0.5 && r.bottom <= c.bottom + 0.5;
+                    const whole = (x) => x.scrollWidth <= x.clientWidth + 1 && x.scrollHeight <= x.clientHeight + 1;
+                    return [...document.querySelectorAll('.pulse-fact-card')].map((c) => {
+                        const k = c.querySelector('.pulse-kicker'), w = c.querySelector('.pulse-fact-context'), num = c.querySelector('.pulse-fact-number');
+                        const cr = c.getBoundingClientRect(), kr = k.getBoundingClientRect(), wr = w.getBoundingClientRect(), n = num.getBoundingClientRect();
+                        const pad = parseFloat(getComputedStyle(c).paddingBottom) + parseFloat(getComputedStyle(c).borderBottomWidth);
+                        return { kicker: k.textContent, words: w.textContent,
+                            headingWhole: whole(k) && inside(kr, cr), wordsWhole: whole(w) && inside(wr, cr), numberInside: inside(n, cr),
+                            place: wr.left >= n.right - 0.5 && wr.top < n.bottom && wr.bottom > n.top ? 'beside' : wr.top >= n.bottom - 0.5 ? 'under' : 'over',
+                            needs: Math.round(Math.max(kr.bottom, wr.bottom, n.bottom) + pad - cr.top) };
+                    });
+                })()`);
+                assert.equal(cards.length, 23, label + ': every card renders');
+                for (const c of cards) {
+                    assert.ok(c.headingWhole, label + ': the heading is whole: ' + JSON.stringify(c));
+                    assert.ok(c.wordsWhole, label + ': the caption is whole: ' + JSON.stringify(c));
+                    assert.ok(c.numberInside, label + ': the number is inside its card: ' + JSON.stringify(c));
+                    assert.ok(c.place !== 'over', label + ': the words sit beside or under the number: ' + JSON.stringify(c));
+                    assert.ok(c.needs <= 180, label + ': the card stays compact (its own words, at most 180 px; three short lines stay under 136 above): ' + JSON.stringify(c));
+                }
+                const longest = cards.find((c) => c.kicker === 'LONGEST STREAM THIS WEEK');
+                assert.equal(longest.place, 'under', label + ': a long title under a wide number, not squeezed beside it');
+                assert.match(cards.find((c) => c.kicker === 'JUST WRAPPED').words, /ended 2h ago · peak 9 viewers/);
+                await sized.close();
+            }
         }
 
         // A picture that fails, and no picture: the initial reads on its colour (4.5:1 on every stop).
