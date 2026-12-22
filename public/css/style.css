@@ -317,7 +317,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 .btn-success { background: var(--success); color: #fff; }
 .btn-success:hover { background: #27ae60; transform: translateY(-1px); }
 .btn-lg { padding: 12px 24px; font-size: 1rem; }
-.btn-small { padding: 4px 8px; font-size: 0.8rem; }
+.btn-small { padding: 4px 8px; font-size: 0.8rem; min-height: 44px; }
 .btn-follow { background: var(--live-red-fill); color: #fff; }
 .btn-follow.following { background: var(--bg-hover); color: var(--text-secondary); }
 .btn-subscribe { background: var(--accent); color: #000; }
@@ -328,6 +328,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
 }
 .btn-openvibe-bucks-mini {
     flex-shrink: 0;
+    min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
     padding: 6px 8px; background: transparent;
     border: 1px solid var(--border); border-radius: var(--radius);
     color: var(--accent); font-size: 0.85rem; cursor: pointer;
@@ -2023,6 +2024,8 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 }
 .video-container:hover .video-overlay { opacity: 1; }
 .video-container.always-show-controls .video-overlay { opacity: 1; }
+/* Keyboard focus inside the bar (Tab to Fullscreen, Jump to live, …) shows it, as a hover does; a mouse press's focus does not. */
+.video-container .video-overlay:has(:focus-visible), .video-container:fullscreen .video-overlay:has(:focus-visible) { opacity: 1; }
 
 /* ── Custom Themed Player Controls ──────────────────────────── */
 .video-controls {
@@ -2047,8 +2050,10 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
    keep their size; the readouts in the middle give way first, and on a narrow phone the stats gauge steps aside. */
 .video-controls > * { flex-shrink: 0; }
 .video-controls > .dvr-time-display,
-.video-controls > .viewer-badge,
 .video-controls > .uptime-badge { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The viewer count is a button (a tap lists where the stream is watched): it keeps a 44px floor
+   instead of shrinking under the DVR/bot controls; the time and uptime readouts give way first. */
+.video-controls > .viewer-badge { flex-shrink: 0; min-width: 44px; }
 @media (max-width: 420px) {
     .video-controls > #btn-stats { display: none; }
 }
@@ -2508,7 +2513,9 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     text-transform: uppercase; letter-spacing: 0.5px;
 }
 .chat-header-actions { display: flex; align-items: center; gap: 2px; }
-.chat-settings-btn { background: none; border: none; color: var(--text-muted); font-size: 1rem; cursor: pointer; padding: 4px 6px; border-radius: var(--radius-sm); transition: all var(--ov-dur-2, 0.15s); }
+/* A stable 32px box (Pop Out Chat, People, Settings): its height came from the system font's line box around the glyph
+   (27.5px in CI's Chrome, more locally), so the opener's target changed with the machine. */
+.chat-settings-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; min-height: 32px; line-height: 1; background: none; border: none; color: var(--text-muted); font-size: 1rem; cursor: pointer; padding: 4px 6px; border-radius: var(--radius-sm); transition: all var(--ov-dur-2, 0.15s); }
 .chat-settings-btn:hover { color: var(--text-primary); background: var(--bg-tertiary); }
 .mobile-chat-close { display: none; background: none; border: none; color: var(--text-muted); font-size: 1.1rem; cursor: pointer; padding: 4px 8px; border-radius: var(--radius-sm); transition: all var(--ov-dur-2, 0.15s); }
 .mobile-chat-close:hover { color: var(--text-primary); background: var(--bg-tertiary); }
@@ -3115,9 +3122,9 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
     flex-wrap: wrap;
 }
 /* 11-28: the chat's composer and its tools arrive after the first paint (the input row 48 → 56 px, the tools row 4 → 38),
-   and the bottom-anchored messages above moved up by 42 px: /chat's desktop CLS p75 was 0.29. Their room is kept. */
+   and the bottom-anchored messages above moved up by 42 px: /chat's desktop CLS p75 was 0.29. Their room is kept (the tools row reserves 48px: its 4px top padding plus the 44px buttons, border-box, so arriving controls never grow it). */
 .chat-input-area .chat-input-row { min-height: 56px; }
-.chat-input-area .chat-tools-row { min-height: 38px; box-sizing: border-box; }
+.chat-input-area .chat-tools-row { min-height: 48px; box-sizing: border-box; }
 .gif-btn-text {
     font-size: .75rem;
     font-weight: 800;
@@ -3209,6 +3216,7 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
 
 .chat-tts-toggle {
     flex-shrink: 0;
+    min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
     padding: 6px 8px;
     background: transparent;
     border: 1px solid var(--border);
@@ -5253,6 +5261,7 @@ body.theme-light .btn-outline:hover {
 /* Coin mini button (next to chat) */
 .btn-openvibe-coins-mini {
     flex-shrink: 0;
+    min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
     padding: 6px 8px; background: transparent;
     border: 1px solid #6c3fb5; border-radius: var(--radius);
     color: color-mix(in srgb, #b388ff 55%, var(--text-primary)); font-size: 0.85rem; cursor: pointer;
@@ -8970,8 +8979,8 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
 
 .chat-tools-row > button,
 .pc-tools-row > button {
-    height: 34px;
-    min-width: 34px;
+    height: 44px;
+    min-width: 44px;
     padding: 0 9px;
     margin: 0;
     display: inline-flex;
@@ -9944,7 +9953,7 @@ body.ov-panel-open #floating-chat-fab { opacity: 0; pointer-events: none; transf
 .openvibe-navbar.navbar .openvibe-navbar-links a.ovnav-link { font-size: 0.86rem; padding: 7px 11px; border-radius: 10px; }
 .openvibe-navbar.navbar .openvibe-navbar-links a.ovnav-link.active { color: var(--text-primary); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .openvibe-navbar.navbar .openvibe-navbar-dropdown { position: fixed; top: calc(var(--navbar-h) + 6px); right: 8px; }
-.openvibe-navbar.navbar .openvibe-navbar-avatar { width: 36px; height: 36px; border-radius: 50%; cursor: pointer; object-fit: cover; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); }
+.openvibe-navbar.navbar .openvibe-navbar-avatar { width: 44px; height: 44px; border-radius: 50%; cursor: pointer; object-fit: cover; box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 50%, transparent); }
 /* The site switcher stays beside the logo on a phone: the two balance chips fold into one there (Shared 4.16.0). */
 @media (max-width: 560px) { .openvibe-navbar.navbar .ovnav-chip { padding: 0 8px; } }
 
