@@ -3591,8 +3591,8 @@ function _holdVodInput(ss) {
 if (typeof window !== 'undefined') {
     window.addEventListener('beforeunload', () => {
         for (const [streamId, ss] of broadcastState.streams) {
-            if (ss.vodChunks && ss.vodChunks.length > 0 && ss.streamData) {
-                // Use sendBeacon for reliable last-chance upload
+            // Use sendBeacon for reliable last-chance upload: one beacon per pending segment, in order.
+            while (ss.vodChunks && ss.vodChunks.length > 0 && ss.streamData) {
                 const { segmentId, blob } = _takeVodBatch(ss.vodChunks);
                 if (blob.size > 100) {
                     const fd = new FormData();
@@ -3804,12 +3804,22 @@ async function captureMediaInto(ss, opts = {}) {
                     const sid = broadcastState.activeStreamId;
                     if (sid && ss === getStreamState(sid)) {
                         ss._suppressRecovery = true;
-                        _cleanupComposite(ss);
-                        startMediaCapture(sid).then(() => {
-                            _replaceAllViewerTracks(sid);
-                            startVodRecording(sid);
+                        // Close the screen's recording segment first, as toggleScreenShare does: a recorder still
+                        // running on the old composite would keep the next segment from starting on the camera.
+                        const releaseVod = _holdVodInput(ss);
+                        let opened = false;
+                        uploadVodRecording(sid, { finalizeStream: false }).catch(() => {}).then(() => {
+                            if (getStreamState(sid) !== ss) return;
+                            _cleanupComposite(ss);
+                            return startMediaCapture(sid).then(() => {
+                                opened = true;
+                                _replaceAllViewerTracks(sid);
+                            });
+                        }).catch(() => {}).finally(() => {
+                            releaseVod();
                             ss._suppressRecovery = false;
-                        }).catch(() => { ss._suppressRecovery = false; });
+                            if (opened && getStreamState(sid) === ss) startVodRecording(sid);
+                        });
                     }
                 }
             }, { once: true });
