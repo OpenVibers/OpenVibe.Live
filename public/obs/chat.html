@@ -392,9 +392,9 @@ body.no-shadow .msg { text-shadow: none; }
     // carries a person's decor replaces it (Chat builds each message from its current decor cache, so
     // an equip, swap or removal mid-stream shows on the next row, as when each row drew its own
     // fields). A decor-updated frame replaces it too and holds it against older messages still in
-    // flight (Chat's cache can lag the announcement) until a message agrees with it, the socket
-    // reconnects (frames may have been missed meanwhile) or DECOR_HOLD_MS passes (Chat's decor
-    // cache lives 60 s), so a missed or skipped announcement never pins an old decor.
+    // flight (Chat's cache can lag the announcement) until a message agrees with it or DECOR_HOLD_MS
+    // passes (Chat's decor cache lives 60 s); the hold survives a socket reconnect so a stale first
+    // row after reconnect cannot replace the latest confirmed appearance.
     const confirmedDecor = new Map();
     const announcedDecor = new Map();
     const DECOR_HOLD_MS = 120000;
@@ -731,7 +731,6 @@ body.no-shadow .msg { text-shadow: none; }
 
     // ── WebSocket connection ───────────────────────────────────
     function connectChat() {
-        announcedDecor.clear();
         if (ws) {
             intentionalClose = true;
             ws.close();

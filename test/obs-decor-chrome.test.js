@@ -2,8 +2,9 @@
 // Real Chromium, 390 and 1280 px: the OBS chat overlay loads openvibe-shared items.css/items.js +
 // ov-glyphs, draws names through the shared renderer (no inlined name effects, no old emoji
 // hatChar), keeps the newest decor across cold/warm reads (a decor-updated holds against older messages
-// in flight until a message agrees, the socket reconnects or the hold times out; otherwise every
-// message's own decor wins, so an equip/unequip with no announcement shows on the next row), redraws
+// in flight until a message agrees or the hold times out; the hold survives reconnect so a stale
+// first row cannot replace the confirmed appearance, while every message's own decor wins otherwise,
+// so an equip/unequip with no announcement shows on the next row), redraws
 // existing and new rows on equip/swap/clear, and falls back to the hat glyph when art is missing or fails.
 const assert = require('assert');
 const fs = require('fs');
@@ -257,8 +258,8 @@ let browser;
             assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `row ${pushed.id}`, 'crown');
         }
 
-        // Reconnect: announcements may have been missed while the socket was down, so the hold is
-        // dropped and the first message after it (built from Chat's current decor) is drawn as sent.
+        // Reconnect: the latest confirmed appearance survives; a stale first row after the dropped
+        // socket must not replace the announced crown.
         const beforeConnections = (await (await fetch(base() + '/__stats')).json()).connections;
         await fetch(base() + '/__drop');
         const reconnectEnd = Date.now() + 8000;
@@ -266,8 +267,8 @@ let browser;
         assert.ok((await (await fetch(base() + '/__stats')).json()).connections >= beforeConnections + pages.length, 'both overlays reconnected');
         pushed = await pushNew('stale');
         for (const { p, width } of pages) {
-            await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `post-reconnect new row at ${width}`);
-            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `post-reconnect row ${pushed.id}`, 'initial');
+            await waitFor(p, `!!(${stateExpr(`Live overlay row ${pushed.id}`)}).found`, `stale-first-row-after-reconnect at ${width}`);
+            assertRow(await p.evaluate(stateExpr(`Live overlay row ${pushed.id}`)), width, `stale-first-row-after-reconnect ${pushed.id}`, 'crown');
         }
 
         // 2. Swap to wizard art; existing and new rows follow.
