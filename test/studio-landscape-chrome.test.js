@@ -443,6 +443,8 @@ const between = (m, t) => assert.ok(m.pvHidden ? m.preview.h < 48 : m.preview.t 
                     assert.deepStrictEqual(await press(p, '#bc-stream-manager > h1 .glw-open-btn'), ['setup'], `${t}: Streamer setup takes its press at the top again`);
                     continue;
                 }
+                // one scrolling row at every sideways width: at 640 px the upright phone's wrapping stacked them under the bottom bar
+                assert.strictEqual(await p.evaluate("new Set([...document.querySelectorAll('#bc-ws-list .gl-slot')].map((e) => Math.round(e.getBoundingClientRect().top))).size"), 1, `${t}: the slots and New slot are one row`);
                 for (const end of ['start', 'end']) {
                     await p.evaluate(`(() => { const l = document.getElementById('bc-ws-list'); l.scrollTo({ left: ${end === 'end' ? 'l.scrollWidth' : 0}, behavior: 'instant' }); })()`);
                     assert.deepStrictEqual(await press(p, '.gl-slot--add'), ['new-slot'], `${t}, scrolled to the ${end}: New slot takes its press`);
