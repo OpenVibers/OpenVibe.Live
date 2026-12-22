@@ -7681,7 +7681,7 @@ function toggleChatUsers(btn) {
 }
 
 /**
- * Render the users list into all open panels (and the popout users panel).
+ * Render the users list into all open panels, and hand it to the popout's own panel.
  */
 function renderChatUsersList(users) {
     if (!users) return;
@@ -7715,9 +7715,8 @@ function renderChatUsersList(users) {
         panel.innerHTML = `<div class="chat-users-header"><span>Users — ${total}</span><button class="chat-users-close" onclick="closeChatUsersPanel(this)" title="Close"><i class="fa-solid fa-xmark"></i></button></div>` + listHtml;
     }
 
-    // Popout users panel (its own header already lives in the popout markup).
-    const pcBody = document.getElementById('pc-users-body');
-    if (pcBody) pcBody.innerHTML = listHtml;
+    // The popout draws its own panel (popout-guests.js).
+    window.dispatchEvent(new CustomEvent('openvibe-chat-users', { detail: users }));
 }
 
 function closeChatUsersPanel(btn) {
