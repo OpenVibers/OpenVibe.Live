@@ -484,6 +484,53 @@ async function check(name, fn) {
             stop();
         });
 
+        await check('drawnRect: portrait streams at 390 px, object-fit none and scale-down, and object-position (plan 84, 12-22)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const at = (w, h, natW, natH, fit, pos) => BotEmbed.drawnRect(R(0, 0, w, h), R(0, 0, w, h), natW, natH, fit, pos);
+            // A portrait phone stream in the 390 px phone player: a slim column in the middle, the stage plays on it alone.
+            assert.deepStrictEqual(at(390, 219, 1080, 1920, 'contain'), { x: 133, y: 0, w: 123, h: 219 });
+            assert.deepStrictEqual(at(390, 219, 1080, 1920, 'contain', '0% 50%'), { x: 0, y: 0, w: 123, h: 219 }, 'pinned left');
+            assert.deepStrictEqual(at(390, 693, 1080, 1920, 'contain'), { x: 0, y: 0, w: 390, h: 693 }, 'a portrait player fits it');
+            // scale-down: shrinks like contain, never grows past the stream's own pixels.
+            assert.deepStrictEqual(at(390, 219, 640, 360, 'scale-down'), { x: 0, y: 0, w: 389, h: 219 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'scale-down'), { x: 320, y: 180, w: 640, h: 360 });
+            // none: the stream's own pixels, placed by object-position; what overflows is cut by the video's box.
+            assert.deepStrictEqual(at(1280, 720, 1920, 1080, 'none'), { x: 0, y: 0, w: 1280, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'left top'), { x: 0, y: 0, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'right 10px bottom 20px'), { x: 630, y: 340, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'top 20px left'), { x: 0, y: 20, w: 640, h: 360 });
+            // object-position on contain: percentages, one keyword, one length; calc() falls back to the centre.
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', '100% 50%'), { x: 320, y: 0, w: 960, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', '40px'), { x: 40, y: 0, w: 960, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'bottom'), { x: 160, y: 0, w: 960, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'calc(10% + 5px) 0%'), { x: 160, y: 0, w: 960, h: 720 });
+            // cover still fills the box wherever it is pinned.
+            assert.deepStrictEqual(at(1280, 720, 1920, 1080, 'cover', '0% 0%'), { x: 0, y: 0, w: 1280, h: 720 });
+        });
+
+        await check('listen(): a 1280 px window made smaller sends the portrait picture\'s new rect at once, by its object-position (plan 84, 12-22)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const winHandlers = {};
+            const win = {
+                addEventListener: (t, f) => { winHandlers[t] = f; }, removeEventListener: () => {}, setInterval: () => 1, clearInterval: () => {},
+                getComputedStyle: () => ({ objectFit: 'contain', objectPosition: 'left top' }),
+            };
+            const sent = [];
+            const panel = { postMessage: (m, origin) => sent.push([m, origin]) };
+            let box = R(0, 0, 1280, 720);
+            const frame = { contentWindow: panel, style: {}, closest: () => null, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const video = { videoWidth: 1080, videoHeight: 1920, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), video: () => video });
+            const rects = () => sent.filter(([m]) => m.type === 'ov-bot-video').map(([m]) => JSON.stringify(m.rect));
+            assert.deepStrictEqual(rects(), [JSON.stringify({ x: 0, y: 0, w: 405, h: 720 })]);
+            box = R(0, 0, 1000, 563);
+            winHandlers.resize();
+            assert.deepStrictEqual(rects().slice(1), [JSON.stringify({ x: 0, y: 0, w: 317, h: 563 })], 'the new size, pinned to the corner');
+            winHandlers.resize();
+            assert.strictEqual(rects().length, 2, 'the same rect is not sent again');
+            stop();
+        });
+
         await check('listen(): the stage hears how much of its foot the player\'s controls cover, again when it changes (Maticus, 12-12)', async () => {
             const timers = [];
             const win = { addEventListener: () => {}, removeEventListener: () => {}, setInterval: (f) => { timers.push(f); return 1; }, clearInterval: () => {} };
