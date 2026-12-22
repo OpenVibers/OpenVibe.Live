@@ -4584,9 +4584,32 @@ function setClipButtonBusy(isBusy) {
         : '<i class="fa-solid fa-scissors"></i>';
 }
 
-function sameClipSession(session) {
-    return session.actor === currentUser?.id && session.token === getStoredAuthToken();
+// A clip belongs to the account that pressed Clip, not to the one token it was sent with: a refresh of
+// that account's token keeps the creation and its handoff, another account never gets them.
+function sameClipAccount(session) {
+    return session.actor == null ? currentUser?.id == null : currentUser?.id === session.actor && !!getStoredAuthToken();
 }
+
+// True once the token stored now is proven to be the initiating account's (the one it was sent with,
+// or a refreshed one /auth/me answers for that account), and false for another account's. A token
+// refreshed while the check ran is checked again; a check that cannot finish throws.
+async function verifyClipSession(session) {
+    for (let tries = 0; tries < 3; tries++) {
+        if (!sameClipAccount(session)) return false;
+        const token = getStoredAuthToken();
+        if (session.actor == null || token === session.token) return true;
+        const resp = await fetch('/api/auth/me', { headers: { 'Authorization': `Bearer ${token}` }, credentials: 'omit' });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.status === 401 || resp.status === 403) return false;
+        if (!resp.ok) throw new Error('Could not check the sign-in');
+        if (data.user?.id !== session.actor || !sameClipAccount(session)) return false;
+        if (getStoredAuthToken() === token) { session.token = token; return true; }
+    }
+    throw new Error('The sign-in changed during the check');
+}
+const clipSessionVerified = session => verifyClipSession(session).catch(() => false);
+// true / false as verifyClipSession, null when the check could not finish.
+const checkClipSession = session => verifyClipSession(session).catch(() => null);
 
 async function createLiveClip() {
     if (liveClipRequestInFlight) {
@@ -4600,9 +4623,9 @@ async function createLiveClip() {
     try {
         // Prefer server clips even if server_clip is stale; use the buffer only when no recording exists.
         const result = await _serverLiveClipAttempt(false, session);
-        if (result === 'no_recording' && sameClipSession(session)) await _clientLiveClip(session);
+        if (result === 'no_recording' && await clipSessionVerified(session)) await _clientLiveClip(session);
     } catch (err) {
-        if (sameClipSession(session)) toast('Failed to create clip: ' + (err.message || 'error'), 'error');
+        if (await clipSessionVerified(session)) toast('Failed to create clip: ' + (err.message || 'error'), 'error');
     } finally {
         liveClipRequestInFlight = false;
         setClipButtonBusy(false);
@@ -4685,7 +4708,8 @@ async function _clientLiveClip(session) {
         formData.append('start_time', String(startTime));
         formData.append('end_time', String(endTime));
 
-        if (!sameClipSession(session)) return;
+        // The upload goes out with the initiating account's token as it is now (a refreshed one included).
+        if (!await clipSessionVerified(session)) return;
         const token = session.token;
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
@@ -4700,16 +4724,14 @@ async function _clientLiveClip(session) {
         }
 
         const data = await resp.json();
-        if (!sameClipSession(session)) return;
         const clipId = data.clip?.id;
-        toast(`Clip created! (${Math.round(duration)}s) — Trim & title it`, 'success');
-
-        // Let the user trim and title the clip (only the final cut is stored)
-        if (clipId) {
-            openClipTrimEditor(clipId);
-        }
+        // Let the account that pressed Clip trim and title it (only the final cut is stored); never another account.
+        const verified = await checkClipSession(session);
+        if (verified === false) return;
+        if (verified) toast(`Clip created! (${Math.round(duration)}s) — Trim & title it`, 'success');
+        if (clipId && sameClipAccount(session)) openClipTrimEditor(clipId, session.actor);
     } catch (err) {
-        if (sameClipSession(session)) toast('Failed to create clip: ' + err.message, 'error');
+        if (await clipSessionVerified(session)) toast('Failed to create clip: ' + err.message, 'error');
     }
 }
 
@@ -4721,11 +4743,12 @@ async function _serverLiveClipAttempt(isRetry, session) {
     let slow1, slow2;
     const startProgress = (label) => {
         toast(label, 'info');
-        slow1 = setTimeout(() => sameClipSession(session) && toast('Still processing your clip… hang tight', 'info'), 6000);
-        slow2 = setTimeout(() => sameClipSession(session) && toast('Almost there — finalizing the clip…', 'info'), 14000);
+        slow1 = setTimeout(() => sameClipAccount(session) && toast('Still processing your clip… hang tight', 'info'), 6000);
+        slow2 = setTimeout(() => sameClipAccount(session) && toast('Almost there — finalizing the clip…', 'info'), 14000);
     };
     const clearSlow = () => { clearTimeout(slow1); clearTimeout(slow2); };
-    if (!sameClipSession(session)) return 'handled';
+    // A retry goes out with the initiating account's token as it is now (a refreshed one included).
+    if (!await clipSessionVerified(session)) return 'handled';
     startProgress(isRetry ? 'Retrying clip…' : 'Creating clip…');
     try {
         const token = session.token;
@@ -4736,36 +4759,45 @@ async function _serverLiveClipAttempt(isRetry, session) {
         });
         const data = await resp.json().catch(() => ({}));
         clearSlow();
-        if (!sameClipSession(session)) return 'handled';
-        if (!resp.ok) {
-            // Recording is warming back up (post-restart heal) — auto-retry once.
-            if (data.recording_starting && !isRetry) {
-                toast('Recording is warming up — retrying in a few seconds…', 'info');
-                await new Promise(r => setTimeout(r, 5000));
-                return _serverLiveClipAttempt(true, session);
-            }
-            if (data.no_recording) return 'no_recording'; // caller falls back to the browser buffer
-            if (resp.status === 429) { toast(data.error || 'You are clipping too fast — wait a moment', 'warning'); return 'handled'; }
-            toast(data.error || 'Failed to create clip', 'error');
-            return 'handled';
+        if (resp.ok) return await _handOffLiveClip(data, session);
+        if (!await clipSessionVerified(session)) return 'handled';
+        // Recording is warming back up (post-restart heal) — auto-retry once.
+        if (data.recording_starting && !isRetry) {
+            toast('Recording is warming up — retrying in a few seconds…', 'info');
+            await new Promise(r => setTimeout(r, 5000));
+            return _serverLiveClipAttempt(true, session);
         }
-        const clip = data.clip || {};
-        const clipId = clip.id;
-        const dedup = data.deduplicated || clip.deduplicated;
-        if (dedup) toast('That moment is already clipped — opening it', 'info');
-        if (clipId && clip.job_id && clip.status === 'processing' && !dedup && window.OVClipJobs) {
-            toast('Clip created — cutting it on the server…', 'success');
-            _followClipCut(clipId, clip.job_id);
-        } else {
-            if (!dedup) toast('Clip created! — Trim & title it', 'success');
-            if (clipId) openClipTrimEditor(clipId);
-        }
-        return 'ok';
+        if (data.no_recording) return 'no_recording'; // caller falls back to the browser buffer
+        if (resp.status === 429) { toast(data.error || 'You are clipping too fast — wait a moment', 'warning'); return 'handled'; }
+        toast(data.error || 'Failed to create clip', 'error');
+        return 'handled';
     } catch (err) {
         clearSlow();
-        if (sameClipSession(session)) toast('Failed to create clip: ' + (err.message || 'error'), 'error');
+        if (await clipSessionVerified(session)) toast('Failed to create clip: ' + (err.message || 'error'), 'error');
         return 'handled';
     }
+}
+
+// A clip the server made, handed to the account that pressed Clip, never to another one. Its queued cut is
+// followed for that account (ov-clip-jobs.js polls with its token as it is now, which the server checks against
+// X-Clip-Actor, and parks the cut while another account is signed in). A ready clip says so and opens its editor
+// once the token stored now is proven to be that account's; when that check cannot finish, the editor still
+// opens for the account (it loads the clip with X-Clip-Actor, so another account's token opens nothing).
+async function _handOffLiveClip(data, session) {
+    const clip = data.clip || {};
+    const clipId = clip.id;
+    const dedup = data.deduplicated || clip.deduplicated;
+    const queued = clipId && clip.job_id && clip.status === 'processing' && !dedup && window.OVClipJobs;
+    if (queued) _followClipCut(clipId, clip.job_id, session.actor);
+    const verified = await checkClipSession(session);
+    if (verified === false) return 'ok';
+    if (verified) {
+        if (queued) toast('Clip created — cutting it on the server…', 'success');
+        else if (dedup) toast('That moment is already clipped — opening it', 'info');
+        else toast('Clip created! — Trim & title it', 'success');
+    }
+    if (clipId && !queued && sameClipAccount(session)) openClipTrimEditor(clipId, session.actor);
+    return 'ok';
 }
 
 // A clip the server cuts (Media's clip.cut job, WS-G task 3): follow the job, then open the trim editor.
@@ -4775,7 +4807,7 @@ const _clipCutHandlers = {
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
-function _followClipCut(clipId, jobId) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, null, currentUser?.id); }
+function _followClipCut(clipId, jobId, actor = currentUser?.id) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, null, actor); }
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {
@@ -4784,8 +4816,9 @@ const _clipTrimHandlers = {
     onRetry: (job) => _clipCutHandlers.onRetry(job),
 };
 
-async function openClipTrimEditor(clipId) {
-    const session = { actor: currentUser?.id, token: getStoredAuthToken() };
+// `actor`: the account the editor is opened for (a Clip press's); the editor opens only while it is signed in.
+async function openClipTrimEditor(clipId, actor = currentUser?.id) {
+    const session = { actor, token: getStoredAuthToken() };
     const opener = document.activeElement;
     const here = clipEditorRoute();
     try {
