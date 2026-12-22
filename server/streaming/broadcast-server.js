@@ -659,7 +659,8 @@ class BroadcastServer extends EventEmitter {
                     let pcm = null;
                     try { pcm = Buffer.from(msg.pcm16, 'base64'); } catch { pcm = null; }
                     if (pcm && pcm.length) {
-                        captionSessions.feed(String(client.streamId), { seq: msg.seq, t0_ms: msg.t0_ms, pcm16: pcm },
+                        // owner: the authenticated broadcaster, whose channel language the words are decoded in.
+                        captionSessions.feed(String(client.streamId), { seq: msg.seq, t0_ms: msg.t0_ms, pcm16: pcm, owner: client.user && client.user.id },
                             // Ownership re-checked at forward time (04:36): a cue produced
                             // by the previous broadcaster's buffered work must not reach
                             // viewers (or the old socket) after replacement.

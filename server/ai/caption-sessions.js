@@ -12,6 +12,12 @@
  * oldest queued window is dropped (counted in stats) instead of latency growing without
  * bound; the accurate re-transcript after the stream is a separate pass and unaffected.
  * Nothing runs at load (drill rule): sessions exist only while a studio feeds them.
+ *
+ * Language (plan 67, AI-MEDIA-01): a session decodes in its channel's speech language, the same
+ * one the rolling transcript and the stream memory use (transcribe.speechLanguage), looked up once
+ * per session from the broadcaster's `owner` id and never per window. Every cue says it as `lang`,
+ * so a translation or a replay track knows which language the line is in. A failed lookup, or no
+ * owner, decodes in English as before.
  */
 'use strict';
 
@@ -45,7 +51,8 @@ function wavBuffer(pcm) {
 
 function createCaptionSessions(opts) {
     const o = opts || {};
-    const transcribeDetailed = o.transcribeDetailed || ((file) => require('./transcribe').transcribeWavDetailed(file, { live: true }));
+    const transcribeDetailed = o.transcribeDetailed || ((file, t) => require('./transcribe').transcribeWavDetailed(file, { live: true, language: (t && t.language) || 'en' }));
+    const languageFor = o.languageFor || ((owner) => require('./transcribe').speechLanguage(owner));
     const windowMs = o.windowMs > 0 ? o.windowMs : DEFAULT_WINDOW_MS;
     const windowSamples = Math.round(SAMPLE_RATE * windowMs / 1000);
     const maxQueued = o.maxQueued != null ? o.maxQueued : DEFAULT_MAX_QUEUED;
@@ -61,13 +68,23 @@ function createCaptionSessions(opts) {
         let s = sessions.get(key);
         if (!s || s.ended) {
             s = {
-                id: ++sessionCounter, ended: false,
+                id: ++sessionCounter, ended: false, owner: null, lang: null,
                 buf: [], samples: 0, baseMs: null, lastSeq: -1, queue: [], running: false, onCue: null,
                 stats: { segments: 0, windowsDone: 0, cues: 0, failures: 0, dropped: 0 },
             };
             sessions.set(key, s);
         }
         return s;
+    }
+
+    /** The session's language, asked once (a slow or failing lookup costs one window, never each one). */
+    function sessionLanguage(s) {
+        if (!s.lang) {
+            s.lang = s.owner == null ? Promise.resolve('en') : Promise.resolve()
+                .then(() => languageFor(s.owner))
+                .then((l) => (typeof l === 'string' && /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(l) ? l.toLowerCase() : 'en'), () => 'en');
+        }
+        return s.lang;
     }
 
     async function runQueue(key, s) {
@@ -83,7 +100,8 @@ function createCaptionSessions(opts) {
                     fs.mkdirSync(dir, { recursive: true });
                     file = path.join(dir, `${safeKey(key)}-s${s.id}-${job.n}.wav`);
                     fs.writeFileSync(file, wavBuffer(job.pcm));
-                    const r = await transcribeDetailed(file);
+                    const language = await sessionLanguage(s);
+                    const r = await transcribeDetailed(file, { language });
                     const engineMs = Date.now() - began;
                     s.stats.windowsDone++;
                     if (r && r.ok) {
@@ -96,7 +114,7 @@ function createCaptionSessions(opts) {
                             if (sessions.get(key) !== s || s.discarded) break;   // discard callbacks after this session ended/was replaced/discarded
                             s.stats.cues++;
                             if (s.onCue) s.onCue({
-                                text, final: true, engine: 'server',
+                                text, final: true, engine: 'server', lang: language,
                                 t0_ms: Math.round(job.baseMs + (+g.start || 0) * 1000),
                                 t1_ms: Math.round(job.baseMs + (+g.end || 0) * 1000),
                                 engineMs,
@@ -146,6 +164,7 @@ function createCaptionSessions(opts) {
             if (seq <= s.lastSeq) return false;   // send order only: duplicates and reordering are dropped
             s.lastSeq = seq;
             s.onCue = onCue;
+            if (s.owner == null && seg.owner != null && /^[1-9]\d{0,15}$/.test(String(seg.owner))) s.owner = Number(seg.owner);
             if (s.baseMs === null) s.baseMs = t0;
             s.buf.push(pcm);
             s.samples += pcm.length / 2;
