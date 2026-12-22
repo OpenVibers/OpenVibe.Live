@@ -2569,9 +2569,12 @@ body.bc-studio-on #bc-stats-overlay.bc-stats-overlay {
 body.bc-studio-on .bc-mobile-chat-fab,
 body.bc-studio-on #navbar-mount,
 body.bc-studio-on .navbar,
-body.bc-studio-on .ovnav-appbar { display: none !important; }
+body.bc-studio-on .ovnav-appbar,
+body.bc-studio-on .ovnav-callout { display: none !important; }
 /* The app's bottom bar (openvibe-shared appbar.js) sat over the studio's rail and cut off its last buttons (moosely,
-   2026-10-31): the studio is a full screen of its own, as a camera app is. */
+   2026-10-31): the studio is a full screen of its own, as a camera app is. The Dock's bubble ("An agent is waiting for
+   your answer", openvibe-shared dock.js, 6.5 s on top of everything) points at the menu button the studio hides: going
+   live under it left it over the studio's "No microphone" warning, and a tap on it asks for the menu (12-22). */
 html:has(body.bc-studio-on) { --ovnav-appbar-h: 0px; }
 
 /* The stream chat over the picture: newest at the bottom, fading out upward, input at the very bottom. */
@@ -3960,7 +3963,7 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
 /* The camera sheet opens over the test. */
 body.bc-testing #bc-device-selects { z-index: 1300; }
 /* The test owns the screen, as the live studio does. */
-body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-appbar, body.bc-testing .gl-go-bar { display: none !important; }
+body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-appbar, body.bc-testing .ovnav-callout, body.bc-testing .gl-go-bar { display: none !important; }
 
 /* The chat overlay (12-11): its address as a field with two buttons, and how it looks as kit rows. */
 .gl-ov { display: grid; gap: 10px; }
