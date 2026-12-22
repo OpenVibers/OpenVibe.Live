@@ -104,7 +104,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
             window: {},
             parent: { postMessage(data, target) { sent.push({ data, target }); } }, location: { pathname: '/embed/alice' },
             document: { getElementById(id) { return elements[id]; } }, addEventListener(type, fn) { if (type === 'message') message = fn; }, setInterval() {},
-            fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedForceMuted }); return acceptsFormat; },
+            fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedMuted }); return acceptsFormat; },
             setTimeout(fn) { timers.push(fn); },
         };
         browser.window.parent = browser.parent;
@@ -134,7 +134,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
     blocked.listeners.canplay[0](); blocked.timers.forEach((fn) => fn());
     assert.strictEqual(blockedVideo.muted, true, 'blocked unmuted autoplay falls back to muted video');
     assert.strictEqual(blockedVideo.paused, false, 'muted fallback starts playback');
-    assert.strictEqual(blocked.browser.window.OVChannelEmbedForceMuted, true, 'the fallback survives reconnects');
+    assert.strictEqual(blocked.browser.window.OVChannelEmbedMuted, true, 'the fallback survives reconnects');
     const paused = await simulate({ channel: { username: 'alice' }, streams: [{ id: 6, is_live: true }] }, true);
     paused.message({ origin: 'https://openvibe.live', source: paused.browser.parent, data: { type: 'ov-embed', cmd: 'pause' } });
     paused.elements['video-element'].readyState = 4; paused.elements['video-element'].muted = false;

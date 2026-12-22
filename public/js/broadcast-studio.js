@@ -492,6 +492,80 @@
     }
     /** A tap on the picture brings the controls back (a double tap is the zoom's: wait to see which it is). */
     let cleanTap = 0;
+    // A row is timed from receipt, independently of how long the viewer peeks at the chat.
+    const CHAT_AGE_MS = 20000;
+    // A later reconnect can restore a missing row with a newer server timestamp.
+    // Keep its first receipt until we leave this room, independently of hydration.
+    const chatReceipts = new Map();
+    let receiptRoom, peekAt = -Infinity;
+    let chatList, chatAgeObserver, chatAgeTimer = 0;
+    function ageChatRows() {
+        clearTimeout(chatAgeTimer);
+        if (!chatList) return;
+        const now = performance.now();
+        if (receiptRoom !== chatList.dataset.room) {
+            receiptRoom = chatList.dataset.room;
+            chatReceipts.clear();
+            peekAt = -Infinity;
+        }
+        let next = Infinity;
+        function ageRow(row, id) {
+            let receipt = row._bcsReceipt ?? chatReceipts.get(id);
+            if (receipt == null) {
+                receipt = now;
+                if (row._chatHistoryAt !== undefined) {
+                    const age = Date.now() - row._chatHistoryAt;
+                    receipt -= Number.isFinite(age) && age >= 0 ? age : CHAT_AGE_MS;
+                }
+            }
+            row._bcsReceipt = receipt;
+            if (id) chatReceipts.set(id, receipt);
+            const deadline = receipt + CHAT_AGE_MS;
+            const left = (deadline <= peekAt ? peekAt + CHAT_AGE_MS : deadline) - now;
+            row.classList.toggle('bcs-chat-aged', left <= 0);
+            if (left > 0) next = Math.min(next, left);
+            return left <= 0;
+        }
+        for (const row of chatList.children) {
+            if (row.classList.contains('chat-stream-ev')) {
+                let allAged = true;
+                for (const event of row.children) {
+                    const id = event.dataset.streamEvId;
+                    if (!ageRow(event, id && 'event:' + id)) allAged = false;
+                }
+                row.classList.toggle('bcs-chat-aged', allAged);
+            } else {
+                ageRow(row, row.dataset.msgId || (row.dataset.deployId && 'deploy:' + row.dataset.deployId));
+            }
+        }
+        if (next !== Infinity) chatAgeTimer = setTimeout(ageChatRows, Math.ceil(next));
+    }
+    function watchChatAge(list) {
+        if (chatList === list) return;
+        chatAgeObserver?.disconnect();
+        chatList = list;
+        if (list) {
+            chatAgeObserver = new MutationObserver(ageChatRows);
+            chatAgeObserver.observe(list, { childList: true, subtree: true });
+        } else {
+            chatAgeObserver = null;
+            receiptRoom = undefined;
+            chatReceipts.clear();
+            peekAt = -Infinity;
+        }
+        ageChatRows();
+    }
+    function onChatPeek(e) {
+        if (columns() || !matchMedia('(orientation: portrait)').matches) return;
+        const side = $('bc-chat-sidebar');
+        const list = side && side.querySelector('.chat-messages');
+        if (!list) return;
+        const r = list.getBoundingClientRect();
+        if (!r.width || !r.height || e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+        // Reveal only after the click target is fixed; this tap cannot activate a newly shown link.
+        peekAt = performance.now();
+        ageChatRows();
+    }
     function onPictureTap(e) {
         if (!st.clean || !st.root) return;
         if (e.target.closest('#bc-chat-sidebar, .bcs-top, button, a, input, textarea')) return;
@@ -736,6 +810,7 @@
         // Asked for on a bigger screen (a tablet, a computer): the chat as a column beside the picture, as sideways on a phone.
         document.body.classList.toggle('bcs-columns', !NARROW.matches);
         document.addEventListener('click', onPictureTap, true);
+        document.addEventListener('click', onChatPeek, true);
         document.addEventListener('dblclick', onPictureDoubleTap, true);
         st.root = build();
         document.body.append(st.root);
@@ -763,6 +838,8 @@
         closeViewer();
         document.body.classList.remove('bc-studio-on', 'bc-studio-chat-off', 'bcs-columns');
         document.removeEventListener('click', onPictureTap, true);
+        document.removeEventListener('click', onChatPeek, true);
+        watchChatAge(null);
         document.removeEventListener('dblclick', onPictureDoubleTap, true);
         clearTimeout(cleanTap);
         if (st.clean) setClean(false);
@@ -810,7 +887,7 @@
         return null;
     }
     const HEALTH = {
-        good: ['is-ok', 'Good'], fair: ['is-warn', 'Weak'], poor: ['is-bad', 'Poor'], offline: ['is-bad', 'Offline'],
+        good: ['is-ok', 'Good'], fair: ['is-warn', 'Weak'], weak: ['is-warn', 'Weak'], poor: ['is-bad', 'Poor'], offline: ['is-bad', 'Offline'],
         connecting: ['is-warn', 'Connecting'], measuring: ['is-warn', 'Checking'],
         'no picture': ['is-bad', 'No picture'],   // the server gets no video while the camera is on (ingest-health)
     };
@@ -916,6 +993,8 @@
         if (box.dataset.sig !== sig) {
             box.dataset.sig = sig;
             box.replaceChildren(...flags.map(([i, t, kind]) => el('span', { class: kind === 'info' ? 'bcs-flag is-info' : 'bcs-flag' }, icon(i), t)));
+            // 12-20: the camera notes stack under these flags, never on top of them (they shared the same top)
+            document.body.style.setProperty('--bcs-flags-h', flags.length ? `${box.offsetHeight + 8}px` : '8px');
         }
         if (v) v.classList.toggle('bcs-mirror', mirrored());
     }
@@ -1045,7 +1124,8 @@
             tile('fa-film', 'Media requests', after(() => toggleMediaPip())),
             tile('fa-scissors', 'Clip last minute', after(() => quickClip(60))),
             tile(previewHidden ? 'fa-eye' : 'fa-eye-slash', previewHidden ? 'Show my preview' : 'Hide my preview', after(() => toggleBroadcastPreview()), previewHidden ? null : 'Saves battery'),
-            tile('fa-left-right', mirrorWanted() ? 'Show it as viewers see it' : 'Mirror my preview', after(() => toggleMirror()), mirrorWanted() ? 'Your preview is mirrored now' : 'Like a selfie: only you see it mirrored'),
+            // 12-20 (the owner, on this tile beside "Watch as a viewer": "why two"): it says what it is and whether it is on
+            tile('fa-left-right', mirrorWanted() ? 'Mirror my preview: on' : 'Mirror my preview: off', after(() => toggleMirror()), mirrorWanted() ? 'Only you see it mirrored' : 'Like a selfie; viewers always see it right'),
             tile('fa-sliders', 'All settings', after(() => leave('#bc-live-section .bc-settings-group'))),
             tile('fa-up-right-and-down-left-from-center', 'Full page', after(() => leave())));
 
@@ -1086,6 +1166,7 @@
 
     function healthCard() { return $('bc-stats-overlay'); }
     function closeHealth() {
+        clearTimeout(st.healthFold); st.healthFold = 0;
         const c = healthCard();
         if (c && c.style.display !== 'none') c.style.display = 'none';
         const p = $('bcs-health');
@@ -1106,6 +1187,8 @@
         const p = $('bcs-health');
         if (p) p.setAttribute('aria-expanded', 'true');
         if (st.root) document.addEventListener('pointerdown', onHealthOutside, true);
+        // 12-20 (the owner: status messages "conflict"): a card opened over the picture folds away by itself
+        clearTimeout(st.healthFold); st.healthFold = setTimeout(closeHealth, 8000);
     }
 
     function openConfirm() {
@@ -1303,6 +1386,7 @@
         }
         if (wanted()) {
             if (!st.root) mount();
+            watchChatAge($('bc-chat-messages'));
             refresh();
             const pv = $('bc-video-preview');
             if (pv && pv.paused && pv.srcObject && pv.style.display !== 'none') pv.play().catch(() => {});
