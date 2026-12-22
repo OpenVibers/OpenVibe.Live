@@ -43,7 +43,11 @@
  *    channel state/version and global clear epoch are still current, re-checks consent, and
  *    resolves the channel's CURRENT public live broadcast again to require the same stream id
  *    still public/live. Switching streams, going private/unlisted/offline/ended or revoking consent
- *    while pending discards the result, drops that channel's cache/state and returns `[]`.
+ *    while pending discards the result, drops that channel's cache/state and returns `[]`. The final
+ *    Chat snapshot (authority for each author: opt-out, edit, deletion, moderation, relay hide,
+ *    expiry) is followed by exactly one handoff check of Live's authorities (creator consent and the
+ *    same current public broadcast, looked up concurrently); the 60-second window, expiry and the
+ *    three-distinct-viewer threshold are then evaluated at handoff time on that snapshot.
  * 4. Per-channel cancellation, bounded tracking. `invalidate(channelUserId)` bumps only that
  *    channel's version and drops its cache/active-read/stream state, so an unrelated offline/errored
  *    channel never cancels another channel's valid in-flight read; `clear()` bumps a global epoch
@@ -865,6 +869,22 @@ function createStyleSource(options = {}) {
             return 'ok';
         };
 
+        // Handoff: creator consent and the current public broadcast in one concurrent round, so the
+        // window after the final Chat snapshot stays as short as one lookup. Opt-out, End or a
+        // replacement broadcast while that snapshot was pending discards it and drops the channel.
+        const verifyHandoff = async (expectedId) => {
+            if (canceled()) return 'canceled';
+            const [on, currentBroadcast] = await Promise.all([
+                (async () => {
+                    try { return (await isAiDerivationEnabled(id)) === true; } catch { return false; }
+                })(),
+                resolve(id),
+            ]);
+            if (canceled()) return 'canceled';
+            if (!on || !currentBroadcast || currentBroadcast.id !== expectedId) return 'auth';
+            return 'ok';
+        };
+
         const preAuth = await reauthorize(broadcast.id);
         if (preAuth !== 'ok') return finishReauth(preAuth);
 
@@ -907,9 +927,11 @@ function createStyleSource(options = {}) {
         }
 
         if (!reader || revalidateMessages) {
-            // A delayed first response (or injected async policy) can already be stale. All permission
-            // checks and opt-out lookups above precede this final Chat snapshot, and nothing awaits after
-            // it: Chat's response is the authoritative consent/deletion/filter/relay state at return time.
+            // A delayed first response (or injected async policy) can already be stale. All per-author
+            // opt-out lookups above precede this final Chat snapshot: Chat's response is the authoritative
+            // author consent/edit/deletion/filter/relay/expiry state. Live's own two authorities (the
+            // creator's consent and the current public broadcast) can change while it is pending, so the
+            // handoff check below is the only await after it and verifies both again.
             let refreshed;
             try { refreshed = extractMessages(await read(broadcast.id, limit, id, true)); }
             catch { refreshed = { ok: false, rows: [] }; }
@@ -919,8 +941,11 @@ function createStyleSource(options = {}) {
                 return [];
             }
             currentRows = isOptedOut ? refreshed.rows.filter((row) => identities.has(viewerIdentity(row))) : refreshed.rows;
+            const handoff = await verifyHandoff(broadcast.id);
+            if (handoff !== 'ok') return finishReauth(handoff);
         }
 
+        // Window, expiry and the three-viewer threshold are judged at handoff time, after every await.
         const filterNow = currentTime();
         if (filterNow == null) {
             abandon();

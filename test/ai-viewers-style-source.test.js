@@ -1468,7 +1468,7 @@ async function main() {
         }
     });
 
-    await check('source: no permission await follows the final Chat snapshot', async () => {
+    await check('source: only the Live handoff check follows the final Chat snapshot', async () => {
         const order = [];
         let consentCalls = 0;
         let chatRows = threeRows(NOW, ['stale one', 'stale two', 'stale three']);
@@ -1488,7 +1488,9 @@ async function main() {
             revalidateMessages: async () => { order.push('final-read'); return { messages: chatRows }; },
         });
         assert.deepStrictEqual(await source.rows(CHANNEL), ['fresh one', 'fresh two', 'fresh three']);
-        assert.strictEqual(order[order.length - 1], 'final-read', 'final Chat snapshot is the last awaited step');
+        const tail = order.slice(order.indexOf('final-read') + 1);
+        assert.deepStrictEqual(tail.slice().sort(), ['broadcast', 'consent'],
+            'after the final Chat snapshot only one creator-consent and one broadcast lookup run');
         assert.strictEqual(order.filter((x) => x === 'final-read').length, 1);
 
         // If Chat's final snapshot is unavailable/ineligible, no stale earlier text is returned or cached.
@@ -1505,6 +1507,156 @@ async function main() {
         finalOk = false;
         assert.deepStrictEqual(await source2.rows(CHANNEL), [], 'empty final snapshot never falls back to the earlier read');
         assert.ok(!JSON.stringify(source2.debugState()).includes('keep one'));
+    });
+
+    await check('handoff: creator opt-out, End or broadcast replacement during the final Chat read discards it', async () => {
+        const db = require('../server/db/database');
+        const client = require('../server/chat/chat-client');
+        const originals = [db.getCurrentPublishedStyleBroadcast, db.isAiDerivationEnabledStrict, client.readViewerStyleMessages];
+        try {
+            const cases = [
+                ['nothing changed (control)', null, ['first line', 'second line', 'third line']],
+                ['creator opt-out, broadcast row still cached', (live) => { live.consent = false; }, []],
+                ['creator opt-out, broadcast query sees it', (live) => { live.consent = false; live.broadcast = null; }, []],
+                ['End', (live) => { live.broadcast = null; }, []],
+                ['ended row', (live) => { live.broadcast = { ...LIVE, is_live: 0, ended_at: sqlTs(NOW) }; }, []],
+                ['made private', (live) => { live.broadcast = { ...LIVE, visibility: 'private' }; }, []],
+                ['broadcast replacement', (live) => { live.broadcast = { ...LIVE, id: STREAM + 1 }; }, []],
+                ['consent lookup fails', (live) => { live.consent = new Error('db down'); }, []],
+                ['broadcast lookup fails', (live) => { live.broadcast = new Error('db down'); }, []],
+            ];
+            for (const [label, change, expected] of cases) {
+                const live = { consent: true, broadcast: LIVE };
+                db.isAiDerivationEnabledStrict = async () => { if (live.consent instanceof Error) throw live.consent; return live.consent; };
+                db.getCurrentPublishedStyleBroadcast = async () => { if (live.broadcast instanceof Error) throw live.broadcast; return live.broadcast; };
+                let reads = 0;
+                const finalStarted = deferred();
+                const finalGate = deferred();
+                client.readViewerStyleMessages = async () => {
+                    if (++reads === 1) return { messages: threeRows(NOW) };
+                    finalStarted.resolve();
+                    return await finalGate.promise;
+                };
+                const source = createStyleSource({ now: () => NOW, ttlMs: 1000 });
+                const pending = source.rows(CHANNEL);
+                await finalStarted.promise;
+                if (change) change(live);
+                finalGate.resolve({ messages: threeRows(NOW) });
+                assert.deepStrictEqual(await pending, expected, label);
+                assert.strictEqual(reads, 2, label);
+                if (expected.length) {
+                    assert.strictEqual(source.size(), 1, `${label}: summary stored`);
+                } else {
+                    assert.strictEqual(source.size(), 0, `${label}: channel cache dropped`);
+                    assert.strictEqual(source.debugState().tracking.lastStreamByChannel, 0, `${label}: channel state dropped`);
+                }
+                assert.ok(!JSON.stringify(source.debugState()).includes('first line'), label);
+            }
+        } finally {
+            [db.getCurrentPublishedStyleBroadcast, db.isAiDerivationEnabledStrict, client.readViewerStyleMessages] = originals;
+        }
+
+        // Injected authorities: the same handoff check runs after an injected final snapshot.
+        for (const [label, change] of [
+            ['injected creator opt-out', (live) => { live.consent = false; }],
+            ['injected End', (live) => { live.broadcast = null; }],
+            ['injected replacement', (live) => { live.broadcast = { ...LIVE, id: STREAM + 2 }; }],
+        ]) {
+            const live = { consent: true, broadcast: LIVE };
+            const finalStarted = deferred();
+            const finalGate = deferred();
+            const source = createStyleSource({
+                now: () => NOW,
+                ttlMs: 1000,
+                isAiDerivationEnabled: async () => live.consent,
+                resolveBroadcast: async () => live.broadcast,
+                readMessages: async () => ({ messages: threeRows(NOW) }),
+                revalidateMessages: async () => { finalStarted.resolve(); return await finalGate.promise; },
+            });
+            const pending = source.rows(CHANNEL);
+            await finalStarted.promise;
+            change(live);
+            finalGate.resolve({ messages: threeRows(NOW) });
+            assert.deepStrictEqual(await pending, [], label);
+            assert.strictEqual(source.size(), 0, label);
+        }
+    });
+
+    await check('handoff: three distinct eligible viewers must remain after author changes and expiry', async () => {
+        const db = require('../server/db/database');
+        const client = require('../server/chat/chat-client');
+        const originals = [db.getCurrentPublishedStyleBroadcast, db.isAiDerivationEnabledStrict, client.readViewerStyleMessages];
+        const fourRows = () => [
+            ...threeRows(NOW),
+            row({ id: 4, user_id: 104, username: 'dave', message: 'fourth line', timestamp: sqlTs(NOW - 500) }),
+        ];
+        // Each change applies to one viewer (by user id) in the final Chat snapshot.
+        const changes = {
+            'author opt-out (row withheld)': () => null,
+            'edit to an unusable message': (r) => ({ ...r, message: '   ' }),
+            'deletion': (r) => ({ ...r, is_deleted: 1 }),
+            'moderation (filtered)': (r) => ({ ...r, is_filtered: 1 }),
+            'moderation (hidden marker)': (r) => ({ ...r, metadata: '{"moderation_hidden":true}' }),
+            'relay hide (row withheld)': () => null,
+            'expiry': (r) => ({ ...r, auto_delete_at: sqlTs(NOW - 1_000) }),
+        };
+        const apply = (rows, ids, fn) => rows.flatMap((r) => (ids.includes(r.user_id) ? [fn(r)].filter(Boolean) : [r]));
+        try {
+            db.isAiDerivationEnabledStrict = async () => true;
+            db.getCurrentPublishedStyleBroadcast = async () => LIVE;
+            for (const [label, fn] of Object.entries(changes)) {
+                for (const [ids, expected] of [
+                    [[104], ['first line', 'second line', 'third line']],
+                    [[103, 104], []],
+                ]) {
+                    let reads = 0;
+                    client.readViewerStyleMessages = async () => ({ messages: ++reads === 1 ? fourRows() : apply(fourRows(), ids, fn) });
+                    const source = createStyleSource({ now: () => NOW, ttlMs: 1000 });
+                    assert.deepStrictEqual(await source.rows(CHANNEL), expected, `${label}, viewers ${ids.join('+')} changed`);
+                    assert.strictEqual(reads, 2, label);
+                }
+            }
+            // An edit keeps the viewer and returns the edited text, never the earlier one.
+            let reads = 0;
+            client.readViewerStyleMessages = async () => ({ messages: ++reads === 1 ? threeRows(NOW)
+                : apply(threeRows(NOW), [101], (r) => ({ ...r, message: 'edited line' })) });
+            assert.deepStrictEqual(await createStyleSource({ now: () => NOW, ttlMs: 1000 }).rows(CHANNEL),
+                ['edited line', 'second line', 'third line']);
+
+            // Expiry and the 60-second window are judged at handoff, after the Live check returns.
+            let clock = NOW;
+            let handoff = false;
+            reads = 0;
+            client.readViewerStyleMessages = async () => {
+                reads++;
+                if (reads === 2) handoff = true;
+                const rows = threeRows(NOW);
+                rows[2] = { ...rows[2], auto_delete_at: sqlTs(NOW + 1_000) };
+                return { messages: rows };
+            };
+            db.getCurrentPublishedStyleBroadcast = async () => { if (handoff) clock = NOW + 2_000; return LIVE; };
+            assert.deepStrictEqual(await createStyleSource({ now: () => clock, ttlMs: 1000 }).rows(CHANNEL), [],
+                'a row expiring while the handoff check runs leaves two viewers: nothing is returned');
+        } finally {
+            [db.getCurrentPublishedStyleBroadcast, db.isAiDerivationEnabledStrict, client.readViewerStyleMessages] = originals;
+        }
+    });
+
+    await check('reader stays off: no server module wires the style source', async () => {
+        const fs = require('fs');
+        const path = require('path');
+        const root = path.join(__dirname, '..', 'server');
+        const users = [];
+        const walk = (dir) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.endsWith('.js') && /style-source|createStyleSource/.test(fs.readFileSync(full, 'utf8'))) users.push(path.relative(root, full));
+            }
+        };
+        walk(root);
+        assert.deepStrictEqual(users, [path.join('ai', 'viewers', 'style-source.js')],
+            'nothing calls the style source until it is switched on deliberately');
     });
 
     await check('source: older pending lookup cannot override newer result or cancel another channel variant', async () => {
