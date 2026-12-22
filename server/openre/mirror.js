@@ -8,9 +8,8 @@
  *                                  openre.session.*), signed with OPENRE_EVENTS_SECRET. Each event
  *                                  is applied exactly once (openvibe-sdk inbox, consumer
  *                                  'live-openre-mirror'), in revision order per session.
- *   reconcile (every 30 s)         for mirrored live sessions only: asks OpenRestream for the session,
- *                                  keeps the row's heartbeat fresh, ends it if OpenRestream says it ended
- *                                  (covers a missed event). Does nothing when no row is mirrored.
+ *   reconcile (every 30 s)         mirrors live heartbeats and verifies a bounded page of recent detached ends.
+ *                                  Detached verification never refreshes a heartbeat or revives a stream.
  *
  * Consent: a session is mirrored only when its slot is switched to OpenRestream on Live AND the OpenRestream
  * definition says mirror_to_live (plan §15.10 "explicit visibility and consent").
@@ -23,6 +22,10 @@ const CONSUMER = 'live-openre-mirror';
 const RECONCILE_MS = 30000;
 // A mirrored session OpenRestream has not confirmed for this long is left to Live's stale cleanup.
 const CONFIRM_WINDOW_MIN = 30;
+const END_PROOF_BATCH = 4;
+const endProofInFlight = new Map();
+let detachedCursor = '';
+let reconciling = false;
 let inbox = null;
 let timer = null;
 let backfillTimer = null;
@@ -42,7 +45,11 @@ function slotRef(payload) {
     return Number.isInteger(id) && id > 0 ? id : null;
 }
 
-const toSqlTime = (iso) => { const d = iso ? new Date(iso) : new Date(); return Number.isNaN(d.getTime()) ? null : d.toISOString().replace('T', ' ').slice(0, 19); };
+// All three OpenRestream workers report an accepted End request with this exact cause.
+// Disconnects, lease loss and drain expiry remain resumable transport endings.
+const isDeliberateEnd = (type, reason) => type === 'openre.session.ended' && reason === 'end_requested';
+
+const sourceTime = (value) => { const d = value == null ? null : new Date(value); return d && !Number.isNaN(d.getTime()) ? d.toISOString() : null; };
 
 /**
  * Apply one event (inside the inbox transaction). Returns { outcome, after? } where after() runs
@@ -53,7 +60,7 @@ async function apply(event) {
     const p = event.payload || {};
     const sessionId = String(p.session_id || (event.subject && event.subject.id) || '');
     const revision = Number(event.subject && event.subject.revision) || 0;
-    if (event.source !== 'openre') return { outcome: 'ignored' };
+    if (event.source !== 'openre' || (event.subject?.id && event.subject.id !== sessionId)) return { outcome: 'ignored' };
     if (!/^openre\.session\.(started|ended|failed)$/.test(type) || !/^ses_[0-9A-HJKMNP-TV-Z]{26}$/.test(sessionId)) return { outcome: 'ignored' };
     const known = await db.get('SELECT * FROM openre_sessions WHERE session_id = ?', [sessionId]);
     if (known && known.revision >= revision) return { outcome: 'stale' };
@@ -92,8 +99,11 @@ async function apply(event) {
         }
         await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, confirmed_at, updated_at)
             VALUES (?, ?, ?, 'live', ?, ?, ov_now(), ov_now())
-            ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, confirmed_at = ov_now(), updated_at = ov_now()`,
-        [sessionId, slot.id, streamId, revision, toSqlTime(p.started_at)]);
+            ON CONFLICT(session_id) DO UPDATE SET stream_id = excluded.stream_id, state = 'live', revision = excluded.revision, started_at = excluded.started_at, confirmed_at = ov_now(), updated_at = ov_now()`,
+        [sessionId, slot.id, streamId, revision, sourceTime(p.started_at)]);
+        // An attached Go Live reservation starts its public lifecycle only with this committed binding.
+        // A new mirror row already queued its start, inside this same transaction.
+        if (waiting) await db.confirmOpenrePublication(streamId);
         const ended = await db.endOtherLiveStreamsForSlot(slot.id, streamId);
         return {
             outcome: created ? 'created' : 'attached',
@@ -101,8 +111,11 @@ async function apply(event) {
                 // Only remember committed rows, and retry independently of the inbox transaction.
                 void require('../streaming/first-media').note(streamId);
                 for (const sid of ended) { try { require('../streaming/broadcast-server').endStream(sid); } catch { /* */ } }
-                const stream = await db.getStreamById(streamId) || { id: streamId };
-                try { require('../streaming/live-events').announceGoLive(stream, user); } catch { /* */ }
+                const stream = await db.getCurrentBroadcastAnnounceStream(streamId);
+                if (stream) {
+                    try { require('../streaming/live-events').announceGoLive(stream, user, { onlyCurrent: true }); } catch { /* */ }
+                    void verifyPredecessor(stream).catch(logProofError);
+                }
                 console.log(`[OpenRestream] session ${sessionId} mirrored into stream ${streamId} (${user.username}, slot ${slot.id})`);
             },
         };
@@ -111,27 +124,39 @@ async function apply(event) {
     // ended / failed
     const state = type === 'openre.session.ended' ? 'ended' : 'failed';
     const streamId = known ? known.stream_id : null;
-    await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, ended_at, updated_at)
+    const saved = await db.get(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, ended_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ov_now())
-        ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, revision = excluded.revision, ended_at = excluded.ended_at, updated_at = ov_now()`,
-    [sessionId, known ? known.managed_stream_id : slotRef(p), streamId, state, revision, toSqlTime(p.ended_at)]);
+        ON CONFLICT(session_id) DO UPDATE SET state = excluded.state, revision = excluded.revision, ended_at = excluded.ended_at, updated_at = ov_now()
+        WHERE openre_sessions.revision < excluded.revision
+          AND openre_sessions.stream_id IS NOT DISTINCT FROM excluded.stream_id
+        RETURNING session_id`,
+    [sessionId, known ? known.managed_stream_id : slotRef(p), streamId, state, revision, sourceTime(p.ended_at)]);
+    if (!saved) return { outcome: 'stale' };
     if (!streamId) return { outcome: 'recorded' };
     const row = await db.getStreamById(streamId);
-    if (row && row.is_live) await db.endStream(streamId, 'ingest_ended');
+    const deliberate = isDeliberateEnd(type, p.end_reason);
+    // If the heartbeat sweep got here first, endStream adds the deliberate boundary
+    // without changing when the stream ended or its first recorded transport reason.
+    if (row) await db.endStream(streamId, deliberate ? 'streamer' : 'ingest_ended');
     return {
         outcome: 'ended',
         after: async () => {
-            // Its recording is OpenRestream's; file it under the stream for the replay (server/openre/recording-link.js).
-            await require('./recording-link').linkSession({ session_id: sessionId, stream_id: streamId }).catch(() => {});
-            try { await db.computeAndCacheStreamAnalytics(streamId); } catch { /* */ }
-            try { require('../streaming/broadcast-server').endStream(streamId); } catch { /* */ }
-            // What Live's own RTMP unpublish stops (server/index.js): the RS bridge, chat relays, AI bots.
-            try { require('../integrations/robotstreamer-service').stopForStream(streamId); } catch { /* */ }
-            try { require('../integrations/chat-relay-service').stopForStream(streamId); } catch { /* */ }
-            try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* */ }
-            console.log(`[OpenRestream] session ${sessionId} ${state}: stream ${streamId} ended`);
+            void announceCurrentSuccessor(streamId).catch(logProofError);
+            await finishMirror(sessionId, streamId, state);
         },
     };
+}
+
+async function finishMirror(sessionId, streamId, state) {
+    // Its recording is OpenRestream's; file it under the stream for the replay (server/openre/recording-link.js).
+    await require('./recording-link').linkSession({ session_id: sessionId, stream_id: streamId }).catch(() => {});
+    try { await db.computeAndCacheStreamAnalytics(streamId); } catch { /* */ }
+    try { require('../streaming/broadcast-server').endStream(streamId); } catch { /* */ }
+    // What Live's own RTMP unpublish stops (server/index.js): the RS bridge, chat relays, AI bots.
+    try { require('../integrations/robotstreamer-service').stopForStream(streamId); } catch { /* */ }
+    try { require('../integrations/chat-relay-service').stopForStream(streamId); } catch { /* */ }
+    try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* */ }
+    console.log(`[OpenRestream] session ${sessionId} ${state}: stream ${streamId} ended`);
 }
 
 /** Express handler for POST /internal/openre-events (needs req.rawBody from express.json verify). */
@@ -221,38 +246,131 @@ async function relinkRecent() {
     finally { relinking = false; }
 }
 
-async function reconcileOnce() {
-    if (!client.enabled()) return 0;
-    let rows = [];
-    try { rows = await db.all("SELECT * FROM openre_sessions WHERE state = 'live'"); } catch { rows = []; }
-    let n = 0;
-    for (const r of rows) {
-        // Live ended the row itself (End Stream, or stale cleanup while OpenRestream was unreachable):
-        // stop tracking it rather than keeping a live mirror of an offline stream.
-        const row = r.stream_id ? await db.getStreamById(r.stream_id) : null;
-        if (row && !row.is_live) { await db.run("UPDATE openre_sessions SET state = 'detached', updated_at = ov_now() WHERE session_id = ?", [r.session_id]); continue; }
-        let s;
-        try { s = await client.getSession(r.session_id); } catch (err) {
-            if (err.status === 404) s = null;
-            else continue; // OpenRestream unreachable: keep the last known state (bounded by CONFIRM_WINDOW_MIN)
-        }
-        // A session OpenRestream no longer knows (the SDK answers null for a 404; older clients threw) has failed: without this
-        // the row stayed 'live', ownsStream() stayed true and Live never took its own restream/recording back.
-        if (!s) s = { state: 'failed', revision: r.revision + 1, ended_at: null };
-        if (s.state === 'live' || s.state === 'starting') {
-            await db.run("UPDATE openre_sessions SET confirmed_at = ov_now() WHERE session_id = ?", [r.session_id]);
-            if (r.stream_id) await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ? AND is_live = 1', [r.stream_id]);
-            // As soon as OpenRestream names its recording, the stream has one: replay, Clip button, auto-clips.
-            if (r.stream_id) await require('./recording-link').linkSession(r, s).catch(() => {});
-        } else if (['ending', 'ended', 'failed'].includes(s.state)) {
-            const event = { source: 'openre', event_type: `openre.session.${s.state === 'failed' ? 'failed' : 'ended'}`, subject: { type: 'ingest_session', id: r.session_id, revision: Math.max(Number(s.revision) || 0, r.revision + 1) }, payload: { session_id: r.session_id, ended_at: s.ended_at } };
-            const out = await db.getDb().tx(async () => await apply(event));
-            if (out.after) out.after();
-            n++;
-        }
+const logProofError = (err) => console.warn('[OpenRestream] End verification:', err.message);
+const terminalState = (state) => state === 'ended' || state === 'failed';
+
+async function announceIfConfirmed(streamId) {
+    const stream = await db.getCurrentBroadcastAnnounceStream(streamId);
+    if (!stream || stream.broadcast_announced_at) return;
+    if (stream.broadcast_id == null) {
+        const proof = await db.streamBroadcastProof(stream.id);
+        if (!proof || proof.capped) return;
+        if (proof.awaiting) { await verifyPredecessor(stream, proof); return; }
     }
-    await relinkRecent();
-    return n;
+    const owner = await db.getUserById(stream.user_id);
+    if (owner) await require('../streaming/live-events').announceGoLive(stream, owner, { wakeUnannounced: true });
+}
+
+// A recovered outcome can resolve the new part only while that part is still the current slot binding.
+async function announceCurrentSuccessor(streamId) {
+    const next = await db.get(`SELECT n.id FROM streams p JOIN streams n ON n.user_id = p.user_id
+        AND n.managed_stream_id IS NOT DISTINCT FROM p.managed_stream_id
+        WHERE p.id = ? AND n.id > p.id AND n.is_live = 1 AND n.broadcast_announced_at IS NULL
+        AND (n.media_seen_at IS NOT NULL OR EXISTS (
+            SELECT 1 FROM openre_sessions o WHERE o.stream_id = n.id AND o.state = 'live'))
+        ORDER BY n.id DESC LIMIT 1`, [streamId]);
+    if (next) await announceIfConfirmed(next.id);
+}
+
+async function commitTerminal(r, s) {
+    if (!s || s.id !== r.session_id || !terminalState(s.state) ||
+        !Number.isSafeInteger(Number(s.revision)) || Number(s.revision) <= Number(r.revision)) return false;
+    const out = await db.getDb().tx(async () => {
+        // The network request can finish after a signed event or a new binding has committed.
+        const bound = await db.get(`SELECT session_id FROM openre_sessions WHERE session_id = ?
+            AND stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND revision = ? AND state IN ('live', 'detached') FOR UPDATE`,
+        [r.session_id, r.stream_id, r.revision]);
+        if (!bound) return null;
+        return await apply({ source: 'openre', event_type: 'openre.session.' + s.state,
+            subject: { type: 'ingest_session', id: r.session_id, revision: Number(s.revision) },
+            payload: { session_id: r.session_id, ended_at: s.ended_at, end_reason: s.end_reason } });
+    });
+    if (out?.after) void out.after().catch(logProofError);
+    return Boolean(out && (out.outcome === 'ended' || out.outcome === 'recorded'));
+}
+
+async function verifyDetached(r) {
+    if (!client.enabled()) return false;
+    if (endProofInFlight.has(r.session_id)) return await endProofInFlight.get(r.session_id);
+    const check = (async () => {
+        let s;
+        try { s = await client.getSession(r.session_id); } catch { return false; }
+        return await commitTerminal(r, s);
+    })();
+    endProofInFlight.set(r.session_id, check);
+    try { return await check; } finally { endProofInFlight.delete(r.session_id); }
+}
+
+async function verifyPredecessor(stream, proof) {
+    if (stream.broadcast_id != null) return;
+    const prev = proof || await db.streamBroadcastProof(stream.id);
+    if (prev?.awaiting) {
+        await verifyDetached({ session_id: prev.openre_session_id, stream_id: prev.id, revision: prev.openre_revision });
+    }
+}
+
+async function parkUnverified(r, endLocal = false) {
+    const ended = await db.getDb().tx(async () => {
+        const bound = await db.get(`UPDATE openre_sessions SET state = 'detached', updated_at = ov_now()
+            WHERE session_id = ? AND stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND revision = ? AND state = 'live'
+            RETURNING stream_id`, [r.session_id, r.stream_id, r.revision]);
+        if (!bound?.stream_id || !endLocal) return null;
+        const row = await db.getStreamById(bound.stream_id);
+        if (!row?.is_live) return null;
+        await db.endStream(bound.stream_id, 'ingest_ended');
+        return bound.stream_id;
+    });
+    if (ended) void finishMirror(r.session_id, ended, 'detached').catch(logProofError);
+}
+
+async function recentDetached() {
+    const rows = await db.all(`SELECT o.* FROM openre_sessions o JOIN streams s ON s.id = o.stream_id
+        WHERE o.state = 'detached' AND o.session_id > ? AND s.is_live = 0 AND s.ended_at IS NOT NULL
+        AND COALESCE(s.deliberate_end, 0) <> 1
+        AND ov_ts(s.ended_at) > ov_ts(ov_now()) - INTERVAL '30 minutes'
+        ORDER BY o.session_id LIMIT ?`, [detachedCursor, END_PROOF_BATCH]);
+    // Rotate by session identity so persistently unproved earlier rows don't starve later ones.
+    detachedCursor = rows.length === END_PROOF_BATCH ? rows.at(-1).session_id : '';
+    return rows;
+}
+
+async function reconcileOnce() {
+    if (!client.enabled() || reconciling) return 0;
+    reconciling = true;
+    try {
+        const detached = await recentDetached();
+        const live = await db.all("SELECT * FROM openre_sessions WHERE state = 'live'");
+        let n = 0;
+        for (const r of live) {
+            const row = r.stream_id ? await db.getStreamById(r.stream_id) : null;
+            if (row && !row.is_live) {
+                if (Number(row.deliberate_end) !== 1 && await verifyDetached(r)) n++;
+                else await parkUnverified(r);
+                continue;
+            }
+            let s;
+            try { s = await client.getSession(r.session_id); } catch (err) {
+                if (err.status !== 404) continue; // an outage is not a terminal outcome
+            }
+            if (s && s.id !== r.session_id) continue;
+            if (await commitTerminal(r, s)) { n++; continue; }
+            // A missing lookup or 'ending' can stop playback, but doesn't prove how the part ended.
+            if (!s || s.state === 'ending') { await parkUnverified(r, true); continue; }
+            if (s.state === 'live' || s.state === 'starting') {
+                const bound = await db.get(`UPDATE openre_sessions SET confirmed_at = ov_now()
+                    WHERE session_id = ? AND stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND revision = ? AND state = 'live'
+                    RETURNING stream_id`, [r.session_id, r.stream_id, r.revision]);
+                if (!bound?.stream_id) continue;
+                await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ? AND is_live = 1', [bound.stream_id]);
+                await require('./recording-link').linkSession(r, s).catch(() => {});
+                // Resolve a pending chain, or claim after a process stopped just after storing its ID.
+                if (!row?.broadcast_announced_at) void announceIfConfirmed(bound.stream_id).catch(logProofError);
+            }
+        }
+        const proofs = await Promise.all(detached.map(r => verifyDetached(r).catch(err => { logProofError(err); return false; })));
+        await relinkRecent();
+        return n + proofs.filter(Boolean).length;
+    } finally { reconciling = false; }
 }
 
 function start() {
@@ -265,6 +383,6 @@ function start() {
 }
 
 function stop() { if (timer) clearInterval(timer); timer = null; if (backfillTimer) clearTimeout(backfillTimer); backfillTimer = null; }
-function _reset() { stop(); inbox = null; relinkAsked.clear(); }
+function _reset() { stop(); inbox = null; relinkAsked.clear(); detachedCursor = ''; }
 
 module.exports = { apply, webhookHandler, sessionForStream, signalingFor, hasLiveSession, ownsStream, reconcileOnce, start, stop, CONSUMER, _reset };

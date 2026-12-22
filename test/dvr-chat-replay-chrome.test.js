@@ -12,6 +12,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
+const sharedFiles = require('openvibe-shared/files');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('dvr-chat-replay-chrome: skipped (no Chrome)');
@@ -21,7 +22,7 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
 const root = path.join(__dirname, '..');
 const fragment = fs.readFileSync(path.join(root, 'public/fragments/channel.html'), 'utf8');
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/chat-shared.css"><link rel="stylesheet" href="/channel.css"></head>
+<link rel="stylesheet" href="/shared/chat-ai-mark.css"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/chat-shared.css"><link rel="stylesheet" href="/channel.css"></head>
 <body style="margin:0;background:#0b1220"><section id="page-channel" class="page active ch-is-live">
 ${fragment}
 </section>
@@ -56,10 +57,12 @@ window.fetch = async (url) => {
     return { ok: false, status: 404, json: async () => ({}) };
 };
 </script>
-<script src="/dvr-chat-replay.js"></script>
+<script src="/shared/chat-ai-mark-client.js"></script><script src="/dvr-chat-replay.js"></script>
 </body></html>`;
 
 const files = {
+    '/shared/chat-ai-mark.css': 'public/shared/chat-ai-mark.css',
+    '/shared/chat-ai-mark-client.js': 'public/shared/chat-ai-mark-client.js',
     '/style.css': 'public/css/style.css',
     '/chat-shared.css': 'public/css/chat-shared.css',
     '/channel.css': 'public/css/features/channel.css',
@@ -69,6 +72,10 @@ const server = http.createServer((req, res) => {
     const p = req.url.split('?')[0];
     if (p === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(html); }
     if (p === '/favicon.ico') { res.writeHead(204); return res.end(); }
+    if (p === '/shared/chat-ai-mark.css' || p === '/shared/chat-ai-mark-client.js') {
+        res.writeHead(200, { 'content-type': p.endsWith('.css') ? 'text/css' : 'application/javascript' });
+        return res.end(fs.readFileSync(sharedFiles.path(path.basename(p))));
+    }
     if (files[p]) {
         res.writeHead(200, { 'content-type': p.endsWith('.css') ? 'text/css' : 'application/javascript', 'cache-control': 'no-store' });
         return res.end(fs.readFileSync(path.join(root, files[p])));

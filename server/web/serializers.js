@@ -1,4 +1,5 @@
 'use strict';
+const { isMessage: isAiViewerMessage } = require('openvibe-shared/chat-ai-mark');
 /**
  * Outward-facing shapes for rows that carry secrets.
  *
@@ -172,7 +173,6 @@ function publicChatPreviewMessage(row, opts = {}) {
     if (!Number.isSafeInteger(id) || id <= 0) return null;
     const rawText = previewText(row.message, 600);
     if (!rawText) return null;
-    const platform = String(row.source_platform || '').trim().toLowerCase();
     const relay = previewRelay(row);
     const role = String(row.role || '').trim().toLowerCase();
     const profileColor = previewColor(row.profile_color || row.color);
@@ -192,7 +192,7 @@ function publicChatPreviewMessage(row, opts = {}) {
     if (relay) add(relay.platform);
     let meta = null;
     if (row.metadata) { try { meta = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata; } catch { meta = null; } }
-    if (row.is_ai || platform === 'ai') add('ai');
+    if (isAiViewerMessage(row)) add('ai');
     if (row.vip_badge || (meta && meta.vip_badge)) add('vip');
     return {
         id,
