@@ -63,8 +63,8 @@ async function captureTimer(page, spec) {
                 return fn.apply(window, args);
             };
             // For phase-controlled fixtures keep a cancellable native handle,
-            // but let the test consume the matched production timeout explicitly.
-            const id = set(call, single && manual ? 0x7fffffff : ms);
+            // but let the test consume the matched production timer explicitly.
+            const id = set(call, manual ? 0x7fffffff : ms);
             active = { id, call };
             return id;
         };
