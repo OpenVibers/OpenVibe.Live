@@ -202,7 +202,10 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                         await wait(100);
                     }
                     await p.evaluate(`document.getElementById('video-container').classList.add('always-show-controls')`);
-                    await wait(750);
+                    for (const end = Date.now() + 5000; Date.now() < end;) {
+                        if (await p.evaluate(`parseFloat(getComputedStyle(document.getElementById('video-overlay')).opacity) > 0.9`)) break;
+                        await wait(80);
+                    }
                     assert.equal(played, true, `${theme} ${width}: the live offered path plays real video`);
                     const info = await p.evaluate(`(() => {
                         const v = document.getElementById('video-element'), ph = document.querySelector('.video-placeholder');
