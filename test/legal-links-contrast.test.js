@@ -14,6 +14,10 @@ const { measureLegalTargets, assertLegalTargets } = require('./helpers/live-poli
 const legalPaths = ['/tos', '/privacy', '/dmca'];
 const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://127.0.0.1');
+    if (pathname === '/theme-fixture') {
+        res.setHeader('Content-Type', 'text/html');
+        return res.end('<!doctype html><script src="/shared/theme-loader.js" defer></script>');
+    }
     if (legalPaths.includes(pathname)) {
         res.setHeader('Content-Type', 'text/html');
         return res.end(document(pathname.slice(1) + '.html').html);
@@ -44,6 +48,60 @@ function contrast(foreground, background) {
     return (light + 0.05) / (dark + 0.05);
 }
 
+async function checkSavedThemes(chrome, base, width, themes) {
+    const context = await chrome.newContext();
+    const page = await browser.openPage(chrome, context, { width });
+    try {
+        for (const { id, mode, variables } of themes) {
+            await page.goto(base + '/theme-fixture');
+            await page.evaluate(`OpenVibeThemeLoader.save(${JSON.stringify(id)}, null, { sync: false })`);
+            for (const route of legalPaths) {
+                await page.goto(base + route);
+                const [shownMode, canvas] = await page.evaluate(`[
+                    document.documentElement.dataset.themeMode,
+                    getComputedStyle(document.body).backgroundColor,
+                ]`);
+                const label = route + ' at ' + width + 'px with saved ' + id;
+                assert.equal(shownMode, mode, label + ' applies the saved theme');
+                assert.deepEqual(rgb(canvas), rgb(variables['--bg-primary']), label + ' uses the saved canvas');
+                assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
+            }
+        }
+    } finally {
+        await page.close();
+        await context.dispose();
+    }
+}
+
+async function checkWithoutScripts(chrome, base, width) {
+    const context = await chrome.newContext();
+    const page = await browser.openPage(chrome, context, { width, js: false });
+    const headings = ['Terms of Service', 'Privacy Policy', 'DMCA & Copyright Policy'];
+    try {
+        for (const [index, route] of legalPaths.entries()) {
+            await page.goto(base + route);
+            const fallback = await page.evaluate(`(() => ({
+                heading: document.querySelector('main h1').textContent.trim(),
+                foreground: getComputedStyle(document.querySelector('.updated')).color,
+                background: getComputedStyle(document.body).backgroundColor,
+                home: document.querySelector('.topbar a').getAttribute('href'),
+                contact: document.querySelector('main a[href^="mailto:"]').getAttribute('href'),
+                fits: document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+            }))()`);
+            const label = route + ' at ' + width + 'px without JavaScript';
+            assert.equal(fallback.heading, headings[index], label + ' still shows the legal document');
+            assert.ok(fallback.fits, label + ' fits the viewport');
+            assert.ok(contrast(fallback.foreground, fallback.background) >= 4.5, label + ' keeps the date readable');
+            assert.equal(fallback.home, 'https://openvibe.live');
+            assert.equal(fallback.contact, 'mailto:dmca@openvibe.live');
+            assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
+        }
+    } finally {
+        await page.close();
+        await context.dispose();
+    }
+}
+
 (async () => {
     if (process.env.OV_SKIP_BROWSER === '1' || !browser.findChrome()) {
         console.log('legal-links-contrast: skipped (no Chrome)');
@@ -54,11 +112,14 @@ function contrast(foreground, background) {
     let chrome;
     try {
         chrome = await browser.launch({ args: localChromeArgs });
+        const themes = BUILTIN_THEMES.filter(({ id }) => ['paper', 'vibe'].includes(id));
         for (const width of [390, 1280]) {
+            await checkSavedThemes(chrome, base, width, themes);
+            await checkWithoutScripts(chrome, base, width);
             const context = await chrome.newContext();
             const page = await browser.openPage(chrome, context, { width, height: 900 });
             try {
-                for (const { id, mode, variables } of BUILTIN_THEMES.filter(({ id }) => ['paper', 'vibe'].includes(id))) {
+                for (const { id, mode, variables } of themes) {
                     for (const route of legalPaths) {
                         const label = route + ' at ' + width + 'px in ' + id;
                         await page.goto(base + route + '?ov-try=' + id);
@@ -111,24 +172,7 @@ function contrast(foreground, background) {
                 await context.dispose();
             }
         }
-        const context = await chrome.newContext();
-        const page = await browser.openPage(chrome, context, { width: 390, height: 900, js: false });
-        try {
-            await page.goto(base + '/tos');
-            const fallback = await page.evaluate(`[
-                getComputedStyle(document.querySelector('.updated')).color,
-                getComputedStyle(document.body).backgroundColor,
-                document.querySelector('.topbar a').getAttribute('href')
-            ]`);
-            assert.ok(contrast(fallback[0], fallback[1]) >= 4.5);
-            assert.equal(fallback[2], 'https://openvibe.live');
-            assertLegalTargets('/tos at 390px without JavaScript', '/tos',
-                await page.evaluate(`(${measureLegalTargets})()`));
-        } finally {
-            await page.close();
-            await context.dispose();
-        }
-        console.log('legal-links-contrast: legal pages use Paper and Vibe with readable links and dates and visible 44px targets');
+        console.log('legal-links-contrast: visible 44px targets, Paper and Vibe preview and saved themes, and all three pages without JavaScript');
     } finally {
         if (chrome) await chrome.close();
         server.close();
