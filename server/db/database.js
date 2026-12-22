@@ -199,7 +199,7 @@ async function getPeopleByIds(ids) {
     const list = [...new Set((ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500);
     const out = new Map();
     if (!list.length) return out;
-    const rows = await all(`SELECT id, username, display_name FROM users WHERE id IN (${list.map(() => '?').join(',')})`, list).catch(() => []);
+    const rows = await all(`SELECT id, username, display_name FROM users WHERE id IN (${list.map(() => '?').join(',')})`, list);
     for (const r of rows) out.set(Number(r.id), { username: r.username, display_name: String(r.display_name || '').trim() || r.username });
     return out;
 }

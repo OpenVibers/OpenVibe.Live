@@ -140,7 +140,7 @@ async function heroMedia() {
             if (!m || !m.vodId) continue;
             items.push({
                 kind: 'moment', title: m.title || 'AI Moment', thumbnail: _loadableShot(m.thumbnail, m.pasteSlug),
-                href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username,
+                href: videoUrl('vod', m.vodId, m.offset || 0),
             });
         }
     } catch { /* */ }
@@ -150,41 +150,53 @@ async function heroMedia() {
     return _shuffle(items.filter((it) => frontPageOk(it.title))).slice(0, 28);
 }
 
-// The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used
-// for the full-bleed hero BACKGROUND that cross-fades through them.
-// The owner of a recording, from OpenVibe.Media (an older AI Moment stored no owner id): cached 30 min, misses included.
-const _vodOwners = new Map();
-async function _vodOwner(vodId) {
+// null is a confirmed absent credit. An unavailable read also withholds the name,
+// but callers must not treat an outage as evidence that the owner is gone.
+async function publicMomentOwner(vodId, signal) {
     const id = Number(vodId);
-    if (!Number.isInteger(id) || id <= 0) return null;
-    const hit = _vodOwners.get(id);
-    if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.owner;
-    let owner = null;
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    let vod;
     try {
-        const v = await require('../media-client').getVod(id, { timeoutMs: 3000 });
-        const vod = v && (v.vod || v);
-        owner = vod && vod.user_id != null ? Number(vod.user_id) : null;
-    } catch { owner = null; }
-    _vodOwners.set(id, { owner, at: Date.now() });
-    if (_vodOwners.size > 500) _vodOwners.delete(_vodOwners.keys().next().value);
-    return owner;
+        const result = await media.getVod(id, { signal });
+        vod = result?.vod || result;
+    } catch (err) {
+        return err.status === 404 || err.status === 410 ? null : undefined;
+    }
+    if (!vod || Number(vod.id) !== id || (vod.app_id != null && vod.app_id !== media.MEDIA_APP_ID)) return undefined;
+    if (vod.visibility == null && vod.is_public == null) return undefined;
+    if (!require('../media-proxy/lookups').isPublic(vod)) return null;
+    if (vod.is_public != null && ![1, '1', true].includes(vod.is_public)) return null;
+    if (vod.user_id === null) return null;
+    const owner = Number(vod.user_id);
+    return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
+}
+
+async function heroMomentPicks() {
+    const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
+    return (hm.moments || [])
+        .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
+        .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
 async function heroMoments() {
     try {
-        const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        const list = (hm.moments || [])
-            .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
-            .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
-        // 12-20: the picks were stored with a username only, so the first cards of AI Moments said "alex" and the feed's
-        // cards after them "Alex"; and a handle can change hands. Each card names its owner by account id (stored since
-        // 12-20; older picks ask Media whose recording it is), with the name they set now; no owner, no name.
-        const owners = await Promise.all(list.map((m) => (m.userId != null ? Number(m.userId) : _vodOwner(m.vodId))));
-        const people = await db.getPeopleByIds(owners.filter((x) => x != null));
+        const list = await heroMomentPicks();
+        // One fresh proof per source, even when several moments share a recording.
+        const ids = [...new Set(list.map((m) => Number(m.vodId)))];
+        const signal = AbortSignal.timeout(3000);
+        const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+        const owners = list.map((m) => {
+            const owner = proofs.get(Number(m.vodId));
+            if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
+            return owner;
+        });
+        const people = await db.getPeopleByIds(owners.filter((id) => id != null)).catch(() => null);
         return list.map((m, i) => {
-            const who = owners[i] != null ? people.get(owners[i]) : null;
+            const owner = owners[i];
+            const who = people?.get(owner);
             return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
-                username: who ? who.username : null, display_name: who ? who.display_name : null };
+                username: who?.username || null, display_name: who?.display_name || null,
+                ...(owner === undefined || (owner != null && !people) ? { credit_status: 'unavailable' } : {}) };
         });
     } catch { return []; }
 }
@@ -491,7 +503,7 @@ async function buildHero(timing) {
     let a = Date.now();
     // 24h viewer trend for the hero sparkline (sampled every 5 min by the sampler).
     try { stats.viewerTrend = await db.getViewerTrend(24, 48); } catch { stats.viewerTrend = []; }
-    const payload = { stats, media: mediaItems, moments: await heroMoments() };
+    const payload = { stats, media: mediaItems };
     if (timing) { timing.local = Date.now() - a; timing.total = Date.now() - t0; }
     return payload;
 }
@@ -518,11 +530,11 @@ router.get('/hero', async (req, res) => {
         res.set('Cache-Control', 'no-store');
         // An older client still expects numeric Chat fields during mixed-version deploys.
         const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
-        const [hit, slogans, chatCounts] = await Promise.all([heroPayload(), heroSlogans(), counts]);
+        const [hit, slogans, chatCounts, moments] = await Promise.all([heroPayload(), heroSlogans(), counts, heroMoments()]);
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
         const stats = { ...hit.payload.stats, ...chatCounts };
-        res.json({ ...hit.payload, stats, slogans });
+        res.json({ ...hit.payload, stats, slogans, moments });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -595,19 +607,22 @@ let _pulseCache = { at: 0, data: null };
 let _pulseBuilding = null;
 router.get('/pulse', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=30');
-        const age = Date.now() - _pulseCache.at;
-        if (_pulseCache.data && age < 30_000) return res.json(_pulseCache.data);
-        if (!_pulseBuilding) {
-            _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
-            _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
-        }
-        if (_pulseCache.data && age < 10 * 60_000) return res.json(_pulseCache.data);
-        res.json(await _pulseBuilding);
+        res.set('Cache-Control', 'no-store');
+        const [pulse, moments] = await Promise.all([pulsePayload(), heroMoments()]);
+        res.json({ ...pulse, moments: moments.slice(0, 10) });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
 });
+function pulsePayload() {
+    const age = Date.now() - _pulseCache.at;
+    if (_pulseCache.data && age < 30_000) return _pulseCache.data;
+    if (!_pulseBuilding) {
+        _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
+        _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
+    }
+    return _pulseCache.data && age < 10 * 60_000 ? _pulseCache.data : _pulseBuilding;
+}
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
@@ -694,7 +709,6 @@ async function buildPulse() {
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
     pulse.dailyFinished = Number(quest && quest.quest && quest.quest.finished_today) || 0;
-    pulse.moments = (await heroMoments()).slice(0, 10);
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
@@ -978,7 +992,7 @@ module.exports.FALLBACK_AUDIENCES = FALLBACK_AUDIENCES;
 module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
-module.exports._vodOwners = _vodOwners;   // tests seed it (no Media in a test)
+module.exports.heroMomentPicks = heroMomentPicks;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
 // the first home page load after it used to wait on every upstream call cold (~2.3s measured right

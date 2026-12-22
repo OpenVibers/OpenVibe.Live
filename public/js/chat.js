@@ -10,6 +10,13 @@ let chatRenderTargetId = null;
 // `esc` is app.js's (one escaping function, not two racing on load order).
 // Spoilers masked in plain text (reply snippets, TTS): chat-spoilers.js
 const _spoilFree = (t) => (window.OpenVibeSpoilers ? OpenVibeSpoilers.mask(t) : t);
+// A closing delimiter may be beyond the preview limit. Until the spoiler renderer loads,
+// withhold a marked quote; the row's raw message remains available for editing.
+function chatReplySnippet(raw) {
+    if (raw.includes('||') && !window.OpenVibeSpoilers) return '';
+    return _spoilFree(raw).slice(0, 100);
+}
+
 // Names wear their items (12-16, the owner: "users are still missing their hats/equips/name effects … on user's names
 // everywhere"): openvibe-shared 4.457.0's navbar dresses every element with data-ov-subject="usr_…" (or
 // data-ov-user="<username>" when only the username is known). A marked name does not also draw Live's old per-message
@@ -2199,8 +2206,8 @@ function _applyChatEdited(evt) {
         text.innerHTML = typeof parseEmotes === 'function' ? parseEmotes(shown) : esc(shown);
         _chatEditedMark(el, m.edited_at);
         el._ovRaw = raw;
-        if (el._ovMsg) el._ovMsg.message = raw.slice(0, 100);
-        if (el._ovReply) el._ovReply.message = raw.slice(0, 100);
+        if (el._ovMsg) el._ovMsg.message = chatReplySnippet(raw);
+        if (el._ovReply) el._ovReply.message = chatReplySnippet(raw);
     });
     _chatCacheEdit(evt.id, m);
 }
@@ -2932,7 +2939,7 @@ function buildChatMessageEl(msg, opts = {}) {
     if (msg.id && !widget) {
         // 12-20 review: the name, platform and role ride along, so Reply (quick or from the menu) names the person as the row does
         el._ovMsg = { id: msg.id, username: msg.username || msg.displayName || 'anon', display_name: msg.display_name || msg.displayName || null,
-            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: (msg.message || msg.text || '').slice(0, 100) };
+            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: chatReplySnippet(rawText) };
         el._ovRaw = rawText;
         const acts = _chatActions(el);
         acts.appendChild(_chatActionBtn('chat-reply-btn', 'fa-reply', 'Reply'));
@@ -4810,9 +4817,17 @@ function showChatContextMenu(event) {
         const person = msgEl && (msgEl._ovMsg || msgEl._ovReply);
         if (person) menu.dataset.replyName = chatPersonLabel(person);
         menu.dataset.replyUserId = userId || '';
-        const msgText = person && typeof person.message === 'string' ? person.message
-            : (msgEl?.querySelector('.chat-text')?.textContent || msgEl?.textContent?.split(username + ':')?.slice(1)?.join(':') || '').trim();
-        menu.dataset.replyMessage = msgText.slice(0, 100);
+        if (person && typeof person.message === 'string') {
+            menu.dataset.replyMessage = person.message;
+        } else {
+            // Older rows can have only rendered text. Replace spoiler spans in a copy:
+            // their textContent no longer has the delimiters needed by the plain-text mask.
+            const body = msgEl.querySelector('.chat-text');
+            const copy = (body || msgEl).cloneNode(true);
+            copy.querySelectorAll('.chat-spoiler').forEach((span) => span.replaceWith('[spoiler]'));
+            const quote = body ? copy.textContent : copy.textContent.split(username + ':').slice(1).join(':');
+            menu.dataset.replyMessage = chatReplySnippet(quote.trim());
+        }
     }
     // Store message and relay data for moderation actions
     menu.dataset.msgId = msgId || '';
@@ -6157,7 +6172,7 @@ function _buildCrossfeedEl(msg) {
     el.innerHTML = `${tsHtml}${sourceBadge}${badge}${_relayBadge}${_aiBadge}<span class="chat-name" style="color:${nameColor}" data-username="${esc(chatRawUsername(msg))}" data-core-username="${esc(cfCore)}" data-user-id="${esc(String(cfUserId))}" data-anon="${cfIsAnon ? '1' : ''}"${cfNameAttrs} oncontextmenu="showChatContextMenu(event)" onclick="showChatContextMenu(event)">${_visibleName}</span>: <span class="chat-text">${text}</span>${msg.edited_at ? `<small class="chat-edited" title="Edited at ${esc(new Date(msg.edited_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))}">edited</small>` : ''}`;
     if (msg.id && (!msg.message_type || msg.message_type === 'chat') && typeof currentUser !== 'undefined' && currentUser && Number(msg.user_id) === Number(currentUser.id)) {
         el._ovMsg = { id: msg.id, username: msg.username, display_name: msg.display_name || msg.displayName || null,
-            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: rawText.slice(0, 100) };
+            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id, message: chatReplySnippet(rawText) };
         el._ovRaw = rawText;
         _chatActions(el).appendChild(_chatActionBtn('chat-edit-btn', 'fa-pen', 'Edit your message'));
         _chatActions(el).appendChild(_chatActionBtn('chat-delete-btn', 'fa-trash-can', 'Delete your message'));
@@ -6165,7 +6180,7 @@ function _buildCrossfeedEl(msg) {
     } else if (msg.id) {
         // Someone else's line: what the name menu's Reply needs (who and what), with no claim to edit or delete it
         el._ovReply = { id: msg.id, username: msg.username, display_name: msg.display_name || msg.displayName || null,
-            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id || null, message: rawText.slice(0, 100) };
+            source_platform: msg.source_platform || null, role: msg.role || null, user_id: msg.user_id || null, message: chatReplySnippet(rawText) };
     }
     return el;
 }

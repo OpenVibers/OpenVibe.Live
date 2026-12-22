@@ -123,14 +123,18 @@ function enrich(out, items, total) {
 }
 
 /** The stored card for that UTC day, or null. */
-async function get(date) {
+async function storedCard(date) {
     if (!date) return null;
     try {
         const raw = await db.getSetting(KEY(date));
         const card = raw ? JSON.parse(raw) : null;
         if (!(card && card.status === 'ready' && card.version === CARD_VERSION && card.date === date)) return null;
-        return await withNames(card);
+        return card;
     } catch { return null; }
+}
+
+async function get(date) {
+    return withNames(await storedCard(date));
 }
 
 /**
@@ -140,18 +144,16 @@ async function get(date) {
  * holder). The summary and headline are the approved words as stored: they are not rewritten here and no AI is asked.
  */
 async function withNames(card) {
+    if (!card) return null;
     const hs = Array.isArray(card.highlights) ? card.highlights : [];
     const ids = [...new Set(hs.map((h) => Number(h && h.take_id)).filter((n) => Number.isInteger(n) && n > 0))];
     if (!ids.length) return card;
-    let owners, people;
-    try {
-        const rows = await db.all(`SELECT id, user_id FROM rundown_segments WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
-        owners = new Map(rows.map((r) => [Number(r.id), Number(r.user_id)]));
-        people = await db.getPeopleByIds([...owners.values()]);
-    } catch { return card; }
+    const rows = await day.highlightCredits(card.date, ids).catch(() => null);
+    if (!rows || rows.some((row) => !row.username)) return null;
+    const byTake = new Map(rows.map((row) => [Number(row.id), row]));
     return { ...card, highlights: hs.map((h) => {
-        const who = h && people.get(owners.get(Number(h.take_id)));
-        return who ? { ...h, username: who.username, display_name: who.display_name } : h;
+        const who = h && byTake.get(Number(h.take_id));
+        return who ? { ...h, username: who.username, display_name: who.display_name?.trim() || who.username } : h;
     }) };
 }
 
@@ -199,8 +201,9 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     if (!ai && !await aiOn()) { console.log('[Rundown] today: AI is off or over its daily budget'); return null; }
     const { takes, total } = await takesFor(date);
     const latest = takes.reduce((n, t) => Math.max(n, Number(t.id) || 0), 0);
-    const stored = await get(date);
-    if (!force && !isDue(stored, { now, total, latest_take_id: latest })) return stored;
+    // Withdrawal affects publication, but does not reset the writing budget.
+    const stored = await storedCard(date);
+    if (!force && !isDue(stored, { now, total, latest_take_id: latest })) return withNames(stored);
     const sample = sampleTakes(takes);
     const input = cardInput(date, sample);
     let out = null;

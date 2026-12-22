@@ -82,6 +82,7 @@ const express = require('express');
 const seo = require('../server/seo');
 const pageStatus = require('../server/web/page-status');
 const app = express();
+app.use('/api/rundown', require('../server/rundown/routes'));
 require('../server/web/video-handover').register(app);   // before SEO, as server/index.js mounts it
 seo.register(app);
 const sendShell = require('../server/web/shell').createSendShell({
@@ -471,6 +472,21 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
             assert.ok(r.body.includes('href="/rundown/e/2981#rd-take-41"'), 'the first highlight links to its take');
             assert.ok(r.body.includes('href="/rundown/e/2982#rd-take-42"'), 'the second highlight links to its take');
         } finally { today.get = orig; }
+    });
+
+    await check('a withdrawn highlight disappears from the warm Rundown HTML and day response', async () => {
+        const today = require('../server/rundown/today');
+        const date = today.utcDay();
+        const stream = (await db.run("INSERT INTO streams (user_id, title, protocol) VALUES (3, 'Workshop', 'rtmp') RETURNING id")).lastInsertRowid;
+        const take = (await db.run(`INSERT INTO rundown_segments (stream_id, user_id, start_sec, end_sec, title, what, said_at)
+            VALUES (?, 3, 0, 10, 'Take', 'Paint', ?) RETURNING id`, [stream, date + ' 09:00:00'])).lastInsertRowid;
+        await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date,
+            headline: 'Workshop card', summary: 'Paint dried.', highlights: [{ take_id: take, stream_id: stream, line: 'Dry paint' }] }));
+        assert.match((await get('/rundown')).body, /Workshop card/);
+        assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today.highlights[0].display_name, 'Alice');
+        await db.run("UPDATE rundown_segments SET status='hidden' WHERE id=?", [take]);
+        assert.doesNotMatch((await get('/rundown')).body, /Workshop card/);
+        assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today, null);
     });
 
     await check('pre-reuse only: N-1 and outages keep the ordinary public channel, never a bound link or denied name', async () => {

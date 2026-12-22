@@ -1885,7 +1885,11 @@ function loadHomeFeedGlimpse() {
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
 async function loadHomePulse() {
-    try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
+    try {
+        await apiSWR('/home/pulse', (pulse, cached) => {
+            if (cached) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        }, { ttl: 10 * 60 * 1000, onFresh: _renderHomePulse });
+    } catch { /* keep the cached activity */ }
 }
 function _renderHomePulse(p) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,

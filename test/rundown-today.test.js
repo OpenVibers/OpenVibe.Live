@@ -98,6 +98,29 @@ const today = require('../server/rundown/today');
     assert.deepStrictEqual(await today.get(date), card, 'the card is stored and read back');
     assert.strictEqual(await today.get('2026-11-10'), null, 'another day has no card');
 
+    await db.run("UPDATE users SET display_name = 'Renamed creator' WHERE id = ?", [goose]);
+    const publicCard = await today.get(date);
+    assert.equal(publicCard.highlights[0].display_name, 'Renamed creator');
+    for (const [withdraw, restore] of [
+        ["UPDATE rundown_segments SET status='out' WHERE stream_id=?", "UPDATE rundown_segments SET status='live' WHERE stream_id=?"],
+        ["UPDATE rundown_segments SET status='hidden' WHERE stream_id=?", "UPDATE rundown_segments SET status='live' WHERE stream_id=?"],
+        ["INSERT INTO rundown_visibility(stream_id, vod_audience) VALUES (?, 'people')", 'DELETE FROM rundown_visibility WHERE stream_id=?'],
+        ["INSERT INTO shares(service, kind, resource_id, owner_subject, audience) VALUES ('live','rundown-episode',CAST(? AS text),'{}','link')",
+            "DELETE FROM shares WHERE resource_id=CAST(? AS text)"],
+    ]) {
+        await db.run(withdraw, [streamId]);
+        const withdrawn = await today.get(date);
+        assert.equal(withdrawn, null, 'the public day JSON omits a card with a withdrawn highlight');
+        assert.equal(today.ssrHtml(withdrawn), '', 'the same withdrawal applies to the server-rendered card');
+        await db.run(restore, [streamId]);
+    }
+    await db.run("UPDATE rundown_segments SET status='hidden' WHERE id=?", [ids[1]]);
+    let rewrites = 0;
+    assert.equal(await today.refresh(date, { now: now + 1, ai: async () => { rewrites++; } }), null);
+    assert.equal(rewrites, 0, 'withdrawing one highlight leaves the existing writing cadence in place');
+    await db.run("UPDATE rundown_segments SET status='live' WHERE id=?", [ids[1]]);
+    await db.run("UPDATE users SET display_name = 'goosely' WHERE id = ?", [goose]);
+
     // Not due: the next looks return the same card and never call AI.
     let calls = 0;
     const noAi = async () => { calls++; return { headline: 'x', summary: 'y', highlights: [] }; };

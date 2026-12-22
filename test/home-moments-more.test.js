@@ -150,6 +150,17 @@ const settle = () => new Promise((r) => setImmediate(r));
         assert.notStrictEqual(s.row.firstElementChild, first, 'other picks redraw the row');
         assert.strictEqual(s.row.firstElementChild.querySelector('.moment-user').textContent, 'B');
     }
+    // A repeated response still needs a fresh source check before its cached credit can paint.
+    {
+        const pulse = { moments: [{ href: '/vod/1', display_name: 'Now Public', username: 'creator' }] };
+        const painted = [];
+        const ctx = {
+            apiSWR: async (_path, render, { onFresh }) => { render(pulse, true); onFresh(pulse); },
+            _renderHomePulse: (p) => painted.push([p.moments[0].username, p.moments[0].display_name]),
+        };
+        await vm.runInNewContext(fn('loadHomePulse') + '\nloadHomePulse()', ctx);
+        assert.deepStrictEqual(painted, [[null, null], ['creator', 'Now Public']]);
+    }
     // And a card is built from nodes, never from a markup string with the feed's words in it.
     assert.ok(!/innerHTML[^;\n]*\$\{[^}]*(title|image|href)/.test(fn('homeMomentCard')), 'no feed text through innerHTML');
     console.log('home moments: the picks, then the feed a page at a time, never twice, then "Every moment"');
