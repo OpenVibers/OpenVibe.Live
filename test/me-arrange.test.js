@@ -1,0 +1,164 @@
+'use strict';
+/**
+ * Arranging the dashboard's Overlays tab (server/me/arrange.js, plan card 51 UX-02): the live.overlays catalog, the
+ * flag, and Live's thin calls to Network's /api/v1/me/layouts as the signed-in person.
+ *
+ * Network is an in-memory stub keyed by the bearer token and the device, so a layout reaches only the account and
+ * the device that saved it. Sign-in is stubbed with an x-test-user header; the session is the ov_token cookie.
+ *
+ *   node test/me-arrange.test.js
+ */
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const express = require('express');
+
+process.env.NODE_ENV = 'test';
+const quiet = console.log;
+console.log = () => {}; console.warn = () => {}; console.error = () => {};
+
+const contracts = require('openvibe-contracts');
+const uiLayout = require('openvibe-sdk/ui-layout');
+const { createArrangeRouter, CATALOG } = require('../server/me/arrange');
+
+const store = new Map();   // `${token}|${device}` -> the active layout
+const calls = [];
+let networkDown = false;
+async function fetchImpl(url, opts) {
+    if (networkDown) throw new Error('connect ECONNREFUSED');
+    const u = new URL(url);
+    const token = String(opts.headers.Authorization).replace(/^Bearer /, '');
+    calls.push({ method: opts.method, path: u.pathname, device: u.searchParams.get('device'), token, body: opts.body ? JSON.parse(opts.body) : null });
+    const key = `${token}|${u.searchParams.get('device')}`;
+    const answer = (status, body) => ({ status, json: async () => body });
+    if (u.pathname === '/api/v1/me/layouts/live.overlays' && opts.method === 'GET') return store.has(key) ? answer(200, store.get(key)) : answer(404, { detail: 'no layout' });
+    if (u.pathname === '/api/v1/me/layouts/live.overlays' && opts.method === 'PUT') { store.set(key, { id: 'lay_1', ...calls.at(-1).body.layout }); return answer(200, store.get(key)); }
+    if (u.pathname === '/api/v1/me/layouts/live.overlays/reset' && opts.method === 'POST') return store.delete(key) ? answer(204) : answer(404, {});
+    return answer(500, { detail: 'unexpected call' });
+}
+
+const auth = (req, res, next) => {
+    if (!req.headers['x-test-user']) return res.status(401).json({ error: 'Authentication required' });
+    req.user = { id: Number(req.headers['x-test-user']) };
+    if (/^Bearer hbt_/.test(String(req.headers.authorization || ''))) req.authSource = 'api_token';
+    next();
+};
+const app = express();
+app.use('/api/me/arrange', createArrangeRouter({ auth, fetchImpl, networkUrl: () => 'http://network.test/' }));
+
+let failures = 0;
+async function check(name, fn) {
+    try { await fn(); quiet(`  ok   ${name}`); } catch (err) { failures++; quiet(`  FAIL ${name}\n       ${err && err.stack || err}`); }
+}
+const layoutFor = (device, change = () => {}) => { const l = uiLayout.applyDefaults(CATALOG, device); change(l); return l; };
+const part = (l, id) => l.parts.find((p) => p.id === id);
+
+(async () => {
+    const server = await new Promise((ok) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => ok(s)); });
+    const base = `http://127.0.0.1:${server.address().port}/api/me/arrange/live.overlays`;
+    const call = async (method, suffix, { as = 1, token = `tok-${as}`, bearer, body } = {}) => {
+        const headers = { 'x-test-user': String(as), cookie: `ov_token=${token}` };
+        if (bearer) headers.authorization = `Bearer ${bearer}`;
+        if (body) headers['content-type'] = 'application/json';
+        const res = await fetch(base + suffix, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        return { status: res.status, data: res.status === 204 ? null : await res.json() };
+    };
+    try {
+        await check('off by default: every route answers 404 and Network is never asked', async () => {
+            delete process.env.LIVE_ARRANGE_OVERLAYS;
+            for (const [m, s] of [['GET', '?device=phone'], ['PUT', '?device=phone'], ['POST', '/reset?device=phone']]) {
+                assert.strictEqual((await call(m, s, { body: m === 'PUT' ? { layout: layoutFor('phone') } : undefined })).status, 404);
+            }
+            assert.strictEqual(calls.length, 0);
+        });
+        process.env.LIVE_ARRANGE_OVERLAYS = '1';
+
+        await check('the catalog is a valid ui.surface@1 whose default is the tab as it is today', async () => {
+            assert.ok(contracts.validate('ui.surface@1', CATALOG).valid);
+            for (const device of CATALOG.devices) {
+                const d = layoutFor(device);
+                assert.deepStrictEqual(uiLayout.validate(CATALOG, d), { ok: true, reasons: [] });
+                assert.deepStrictEqual(d.parts.map((p) => p.id), ['guide', 'chat', 'viewers', 'alerts', 'scenes']);
+            }
+            assert.ok(CATALOG.parts.every((p) => !p.pressed), 'a card is never a command');
+        });
+
+        await check('the dashboard marks exactly these cards, all on the Overlays tab', async () => {
+            const js = fs.readFileSync(path.join(__dirname, '../public/js/dashboard.js'), 'utf8');
+            const html = fs.readFileSync(path.join(__dirname, '../public/fragments/dashboard.html'), 'utf8');
+            const map = JSON.parse(`{${/_DASH_ARRANGE_PARTS = \{([^}]*)\}/.exec(js)[1].replace(/(\w+):/g, '"$1":').replace(/'/g, '"')}}`);
+            assert.deepStrictEqual(Object.keys(map), CATALOG.parts.map((p) => p.id));
+            const tab = /overlays:\s*\[([^\]]*)\]/.exec(js)[1];
+            for (const id of Object.values(map)) { assert.ok(html.includes(`id="${id}"`), id); assert.ok(tab.includes(`'${id}'`), id); }
+        });
+
+        await check('a fresh account reads the default (layout null) with the catalog', async () => {
+            const r = await call('GET', '?device=phone', { as: 1 });
+            assert.strictEqual(r.status, 200);
+            assert.strictEqual(r.data.layout, null);
+            assert.strictEqual(r.data.catalog.id, 'live.overlays');
+            assert.deepStrictEqual(calls.at(-1), { method: 'GET', path: '/api/v1/me/layouts/live.overlays', device: 'phone', token: 'tok-1', body: null });
+        });
+
+        await check('it needs a device and a Network session, not a Live API token', async () => {
+            const before = calls.length;
+            assert.strictEqual((await call('GET', '')).status, 400);
+            assert.strictEqual((await call('GET', '?device=watch')).status, 400);
+            assert.strictEqual((await call('GET', '?device=phone', { token: '', bearer: 'hbt_abc' })).status, 401);
+            assert.strictEqual((await call('GET', '?device=phone', { bearer: 'hbt_abc' })).status, 401, 'an API token, even beside a session cookie');
+            assert.strictEqual(calls.length, before);
+        });
+
+        const mine = layoutFor('phone', (l) => { part(l, 'guide').visible = false; part(l, 'alerts').place.y = 0; part(l, 'guide').place.y = 6; });
+        await check('Save keeps it for that person on that device only', async () => {
+            const r = await call('PUT', '?device=phone', { as: 2, body: { layout: mine } });
+            assert.strictEqual(r.status, 200, JSON.stringify(r.data));
+            assert.deepStrictEqual(calls.at(-1).body, { catalog: CATALOG, layout: mine });
+            assert.strictEqual(calls.at(-1).token, 'tok-2');
+            assert.strictEqual(part((await call('GET', '?device=phone', { as: 2 })).data.layout, 'guide').visible, false);
+            assert.strictEqual((await call('GET', '?device=phone', { as: 1 })).data.layout, null, 'another account');
+            assert.strictEqual((await call('GET', '?device=computer', { as: 2 })).data.layout, null, 'another device');
+        });
+
+        await check('a layout that is not valid is refused here in plain words, and Network is not asked', async () => {
+            const before = calls.length;
+            const bad = [
+                layoutFor('phone', (l) => { l.parts.push({ ...part(l, 'chat'), id: 'wallet' }); }),
+                layoutFor('phone', (l) => { l.name = 'see https://example.com'; }),
+                layoutFor('phone', (l) => { part(l, 'chat').place.w = 1; }),
+                layoutFor('phone', (l) => { part(l, 'chat').place.x = 1; }),
+            ];
+            for (const layout of bad) {
+                const r = await call('PUT', '?device=phone', { as: 2, body: { layout } });
+                assert.strictEqual(r.status, 422, JSON.stringify(layout));
+                assert.ok(r.data.error && r.data.reasons.length, JSON.stringify(r.data));
+            }
+            const r = await call('PUT', '?device=computer', { as: 2, body: { layout: mine } });
+            assert.strictEqual(r.status, 422);
+            assert.match(r.data.error, /phone/);
+            assert.strictEqual(calls.length, before);
+        });
+
+        await check('Reset to default clears that device, and a second reset is still fine', async () => {
+            assert.strictEqual((await call('POST', '/reset?device=phone', { as: 2 })).status, 204);
+            assert.strictEqual(calls.at(-1).path, '/api/v1/me/layouts/live.overlays/reset');
+            assert.strictEqual((await call('GET', '?device=phone', { as: 2 })).data.layout, null);
+            assert.strictEqual((await call('POST', '/reset?device=phone', { as: 2 })).status, 204);
+        });
+
+        await check('Network away: a plain 502, never a crash', async () => {
+            networkDown = true;
+            try {
+                const r = await call('GET', '?device=phone');
+                assert.strictEqual(r.status, 502);
+                assert.match(r.data.error, /did not answer/);
+            } finally { networkDown = false; }
+        });
+    } finally {
+        server.close();
+    }
+    if (failures) { quiet(`me-arrange: ${failures} failed`); process.exit(1); }
+    quiet('me-arrange: all checks passed');
+    process.exit(0);
+})().catch((err) => { quiet(err); process.exit(1); });

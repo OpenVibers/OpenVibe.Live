@@ -626,3 +626,9 @@
 /* One column at a reading width: every card in the tab the same width, settings beside the preview where it fits. */
 #dash-grid-overlays { grid-template-columns: minmax(0, 1fr); max-width: 1100px; }
 @media (min-width: 900px) { #dash-grid-overlays .dash-ovl-side { max-width: 620px; } }
+/* Arrange the Overlays tab (dashboard.js dashArrangeInit; only with LIVE_ARRANGE_OVERLAYS). */
+.dash-arrange { display: flex; justify-content: flex-end; margin: 0 0 12px; }
+.dash-arrange-btn { min-height: 44px; min-width: 44px; }
+.dash-grid > .dash-card[hidden] { display: none; }
+/* Asking OpenVibe and sharing are not offered for this tab yet: the bar shows only what works here. */
+body:has(#dash-grid-overlays.ov-arrange-editing) .ov-arrange-bar :is(form[data-ask], [data-share]) { display: none; }

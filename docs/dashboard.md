@@ -43,6 +43,11 @@ preview with sample content; pick the look on the card, and the look is in the l
 - **Starting, break and ending screens** (`/obs/scene/<starting|brb|ending>/<you>`): full-screen pages for when
   you're off camera, with a countdown on Starting soon. Size them 1920 × 1080.
 
+**Arrange** (off until `LIVE_ARRANGE_OVERLAYS=1`): a button above the tab's cards opens OpenVibe's Arrange editor on
+them. Move a card with the mouse, a finger or the arrow keys, hide one in its sheet, and Save: the order is kept in your
+OpenVibe.Network account for this kind of device (phone, tablet or computer). Reset to default brings every card back.
+Arranging only moves and hides cards you already have (`server/me/arrange.js`, surface `live.overlays`).
+
 ## Vibe on stream
 
 The **Chat AI** tab's first card. Turn on **Listen for my call word** and say it on stream ("hey vibe" unless you set

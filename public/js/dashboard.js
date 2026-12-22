@@ -104,7 +104,57 @@ window.switchDashTab = switchDashTab;
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
 window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
 window._dashTabLoaders.chatai = () => { _call('loadAiViewers'); loadDashVibe(); };
-window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); };
+window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); dashArrangeInit(); };
+
+/* ── Arrange the Overlays tab (server/me/arrange.js, LIVE_ARRANGE_OVERLAYS; off, the read is 404 and nothing shows) ──
+   The person orders and hides the tab's cards in openvibe-shared's Arrange editor; Save keeps it in their Network
+   account for this device class, Reset to default clears it. Outside the editor the tab's own grid keeps the sizes. */
+const _DASH_ARRANGE_PARTS = { guide: 'dash-card-ovl-guide', chat: 'dash-card-overlay', viewers: 'dash-card-viewers', alerts: 'dash-card-alerts', scenes: 'dash-card-scenes' };
+const _dashArrangeDevice = () => (matchMedia('(max-width: 640px)').matches ? 'phone' : matchMedia('(max-width: 1024px)').matches ? 'tablet' : 'computer');
+function _dashArrangeApply(layout) {
+    for (const [part, id] of Object.entries(_DASH_ARRANGE_PARTS)) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const e = layout && Array.isArray(layout.parts) ? layout.parts.find((p) => p && p.id === part) : null;
+        el.style.order = e && e.place ? String(e.place.y * 100 + e.place.x) : '';
+        el.hidden = !!(e && e.visible === false);
+    }
+}
+async function dashArrangeInit() {
+    const panel = document.getElementById('dash-panel-overlays');
+    if (!panel || panel.querySelector('.dash-arrange')) return;
+    const device = _dashArrangeDevice();
+    const path = `/me/arrange/live.overlays?device=${device}`;
+    let state;
+    try { state = await api(path); } catch (e) { return; }   // off (404), signed out or Network away: the tab as it is
+    _dashArrangeApply(state.layout);
+    const bar = document.createElement('div');
+    bar.className = 'dash-arrange';
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'btn btn-outline dash-arrange-btn'; btn.textContent = 'Arrange';
+    btn.setAttribute('aria-label', 'Arrange this tab: move or hide its cards');
+    bar.appendChild(btn);
+    panel.insertBefore(bar, panel.firstChild);
+    let editor = null;
+    btn.addEventListener('click', async () => {
+        if (editor) return;
+        if (!window.OVArrange) {
+            await new Promise((resolve) => { const sc = document.createElement('script'); sc.src = '/shared/ov-arrange.js'; sc.onload = sc.onerror = resolve; document.head.appendChild(sc); });
+            if (!window.OVArrange) { toast('Could not open Arrange. Try again.', 'error'); return; }
+        }
+        for (const [part, id] of Object.entries(_DASH_ARRANGE_PARTS)) {
+            const el = document.getElementById(id);
+            if (el) { el.dataset.ovPart = part; el.style.order = ''; el.hidden = false; }
+        }
+        btn.disabled = true;
+        editor = window.OVArrange.open({
+            surface: document.getElementById('dash-grid-overlays'), catalog: state.catalog, layout: state.layout, device,
+            onSave: async (layout) => { await api(path, { method: 'PUT', body: { layout } }); state.layout = layout; return { ok: true }; },
+            onReset: async () => { await api(path.replace('?', '/reset?'), { method: 'POST' }); state.layout = null; return { ok: true }; },
+            onClose: () => { editor = null; btn.disabled = false; _dashArrangeApply(state.layout); btn.focus(); },
+        });
+    });
+}
 
 /* ── Vibe on stream (server/ai/vibe-voice.js, /api/vibe/settings) ─────────────────── */
 async function loadDashVibe() {
