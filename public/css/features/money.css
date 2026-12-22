@@ -1,0 +1,18 @@
+/* The notice in place of what sells while Billing takes no payments (js/vibes.js _paymentsClosedNote). */
+.payments-closed { display: grid; justify-items: center; gap: 10px; padding: 6px 4px 4px; text-align: center; }
+.payments-closed-badge { display: grid; place-items: center; width: 64px; height: 64px; border-radius: 20px; font-size: 32px;
+    color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent); }
+.payments-closed h4 { margin: 4px 0 0; font-size: 1.25rem; line-height: 1.25; color: var(--text-primary); text-wrap: balance; }
+.payments-closed p { margin: 0; max-width: 34ch; font-size: 0.95rem; line-height: 1.5; color: var(--text-secondary); text-wrap: pretty; }
+.payments-closed small { color: var(--text-secondary); }
+.payments-closed-off { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 4px 0 2px; padding: 0; list-style: none; }
+.payments-closed-off li { display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px; font-size: 0.82rem;
+    color: var(--text-secondary); background: var(--bg-tertiary); }
+.payments-closed-off span { text-decoration: line-through; }
+.payments-closed-off [data-ov-icon] { font-size: 16px; }
+.payments-closed-go { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; margin-top: 8px; }
+.payments-closed-go a { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 46px; padding: 0 8px; border-radius: 12px; white-space: nowrap;
+    font-size: 0.9rem; font-weight: 600; text-decoration: none; color: var(--text-primary); background: var(--bg-tertiary); border: 1px solid var(--border); }
+.payments-closed-go a:first-child { color: #06231f; background: var(--accent); border-color: transparent; }
+.payments-closed-go a:hover { border-color: var(--accent); }
+.payments-closed-go [data-ov-icon] { font-size: 18px; }

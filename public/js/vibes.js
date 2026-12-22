@@ -14,17 +14,25 @@ function openvibeSubscribeModal(username) {
 }
 
 /**
- * Billing takes no payments for now (/payments/config `payments`): its own words, in place of what sells.
+ * Billing takes no payments for now (/payments/config `payments`): its own words, in place of what sells, with the
+ * ways to pay struck out and the two things a person can do meanwhile. Styles: css/features/money.css.
  */
 function _paymentsClosedNote(p) {
-    const el = document.createElement('section');
-    el.className = 'payments-closed';
-    el.style.cssText = 'border:1px solid var(--accent);border-radius:14px;padding:14px 16px;margin:0 0 12px;background:var(--bg-tertiary);text-align:left';
-    const line = (tag, text, css) => { if (!text) return; const n = document.createElement(tag); n.textContent = text; n.style.cssText = css; el.append(n); };
-    line('strong', p.title, 'display:block;font-size:1.05rem;margin-bottom:4px');
-    line('p', p.message, 'margin:0;font-size:0.9rem;line-height:1.5');
-    line('p', p.note, 'margin:8px 0 0;font-size:0.9rem;line-height:1.5');
-    return el;
+    const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
+    const icon = (name) => { const i = el('i'); i.dataset.ovIcon = name; i.setAttribute('aria-hidden', 'true'); return i; };
+    const box = el('section', 'payments-closed');
+    const badge = el('span', 'payments-closed-badge'); badge.append(icon('hammer'));
+    const off = el('ul', 'payments-closed-off'); off.setAttribute('aria-label', 'Switched off');
+    for (const [name, label] of [['card', 'Cards'], ['wallet', 'PayPal'], ['coin', 'Crypto']]) {
+        const li = el('li'); li.append(icon(name), el('span', '', label)); off.append(li);
+    }
+    const go = el('div', 'payments-closed-go');
+    for (const [name, label, href] of [['code', 'Read the code', 'https://github.com/OpenVibers'], ['bug', 'Report a bug', 'https://openvibe.help']]) {
+        const a = el('a'); a.href = href; a.target = '_blank'; a.rel = 'noopener'; a.append(icon(name), el('span', '', label)); go.append(a);
+    }
+    box.append(badge, el('h4', '', p.title), el('p', '', p.message), off, go);
+    if (p.note) box.append(el('small', '', p.note));
+    return box;
 }
 
 async function _initSubscribe() {
@@ -36,12 +44,13 @@ async function _initSubscribe() {
     catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
     box.dataset.subject = info.subject_id || '';
     const priceLine = document.getElementById('sub-price-line');
+    const closed = cfg.payments && cfg.payments.open === false ? cfg.payments : null;
+    if (priceLine) priceLine.hidden = !!closed && !info.subscribed;   // no price beside "not taking your money"
     if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 4.99).toFixed(2)}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
     const price = Number(info.priceUsd || cfg.subPriceUsd || 4.99);
     const anyPowerchat = !!(pc.direct || pc.site);
-    const closed = cfg.payments && cfg.payments.open === false ? cfg.payments : null;
     if (!cfg.enabled && !anyPowerchat && !closed) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
     let html = '';
     const name = (typeof esc === 'function' ? esc(username) : String(username || ''));
