@@ -23,12 +23,14 @@ const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewp
 <script src="/theme-loader.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/money.css"></head>
 <body><div id="modal-overlay" class="show"><div class="modal"><div id="modal-content"></div></div></div>
 <script>
-const said = [], S = { config: {}, channel: {}, balance: 0, direct: false };
+const said = [], S = { config: {}, channel: {}, balance: 0, direct: false, wait: null };
+window._appendTiers = (box) => { const n = document.createElement('p'); n.className = 'vip-tiers'; box.append(n); };
 var currentUser = { id: 1 };
 const toast = (text, type) => said.push([type, text]);
 window.ovVibes = { scale: 0, ready: async () => {}, text: String, format: String, units: Number, learn() {}, seen() {}, set() {} };
 window.OpenVibeNavbar = { openWallet: () => said.push(['wallet', '']), refreshWallet() {} };
 async function api(p) {
+    if (p === '/payments/config' && S.wait) { const config = S.config; await new Promise((go) => S.wait.push(go)); return config; }
     if (p === '/payments/config') { if (!S.config) throw new Error('away'); return S.config; }
     if (p.startsWith('/payments/channel/')) return S.channel;
     if (p === '/funds/balance') return { balance: S.balance };
@@ -68,7 +70,7 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 document.getElementById('modal-content').innerHTML = openvibeSubscribeModal('mia');
                 await _initSubscribe();
                 const box = document.getElementById('subscribe-options');
-                return { subscribed: /subscribed/.test(box.textContent), pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
+                return { subscribed: /subscribed/.test(box.textContent), vip: box.querySelectorAll('.vip-tiers').length, pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
                     title: (box.querySelector('.payments-closed h4') || {}).textContent || '', off: box.querySelectorAll('.payments-closed-off li').length,
                     price: !document.getElementById('sub-price-line').hidden, wide: document.documentElement.scrollWidth };
             })()`);
@@ -85,20 +87,20 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
 
             // Open: everything that sells is there (what the rest of this test takes away).
             const open = await subscribe({ config: { ...SELLS, payments: { open: true } }, channel: CHANNEL, balance: 0 });
-            assert.deepStrictEqual([open.pays, open.title, open.price], [['stripe', 'powerchat', 'powerchat_site', 'bucks'], '', true], at + JSON.stringify(open));
+            assert.deepStrictEqual([open.pays, open.title, open.price, open.vip], [['stripe', 'powerchat', 'powerchat_site', 'bucks'], '', true, 1], at + JSON.stringify(open));
             // Closed, and nobody can say (Billing away, a config without an answer): no way to pay, whatever else it lists.
             const states = [[CLOSED, CLOSED.title, 3], [{ open: false, unknown: true, title: DUNNO, message: 'x' }, DUNNO, 0], [undefined, DUNNO, 0]];
             for (const [payments, title, off] of states) {
                 const config = { ...SELLS, payments };
                 const none = await subscribe({ config, channel: CHANNEL, balance: 499 });
-                assert.deepStrictEqual([none.pays, none.title, none.off, none.price], [[], title, off, false], at + JSON.stringify(none));
+                assert.deepStrictEqual([none.pays, none.title, none.off, none.price, none.vip], [[], title, off, false, 0], at + JSON.stringify(none));
                 assert.ok(none.wide <= width, at + 'fits');
                 const own = await subscribe({ config, channel: CHANNEL, balance: 500 });
-                assert.deepStrictEqual([own.pays, own.title], [['bucks'], title], at + 'Vibes a person has still subscribe: ' + JSON.stringify(own));
+                assert.deepStrictEqual([own.pays, own.title, own.vip], [['bucks'], title, 0], at + 'Vibes a person has still subscribe: ' + JSON.stringify(own));
             }
             // A membership someone has shows without the config, and nothing beside it sells.
             const mine = await subscribe({ config: null, channel: { ...CHANNEL, subscribed: true }, balance: 0 });
-            assert.deepStrictEqual([mine.pays, mine.subscribed], [[], true], at + JSON.stringify(mine));
+            assert.deepStrictEqual([mine.pays, mine.subscribed, mine.vip], [[], true, 0], at + JSON.stringify(mine));
             // $4.99 at 137 Vibes a dollar costs 684: 683 is not enough.
             const rate = { config: { ...SELLS, vibesPerUsd: 137, payments: CLOSED }, channel: { ...CHANNEL, priceUsd: 4.99 } };
             assert.deepStrictEqual([(await subscribe({ ...rate, balance: 683 })).pays, (await subscribe({ ...rate, balance: 684 })).pays], [[], ['bucks']], at + 'Billing’s rate');
@@ -110,6 +112,31 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 const x = await donate({ config, balance: 0, direct: true });
                 assert.deepStrictEqual([x.buy, x.wallet, x.note, x.send, x.tip, /buy some/.test(x.line)], [false, false, title, true, true, false], at + JSON.stringify(x));
             }
+
+            // Closed and opened again before Billing answered: each opening shows its own answer, whichever comes first, and
+            // one that was closed for good says nothing and opens no wallet.
+            for (const order of [[0, 1], [1, 0]]) {
+                const got = await p.evaluate(`(async () => {
+                    const openWith = (payments) => { S.config = { ...${JSON.stringify(SELLS)}, payments }; document.getElementById('modal-content').innerHTML = openvibeBucksDonateModal(); return _initDonateModal(); };
+                    said.length = 0; S.balance = 0; S.direct = false; S.wait = [];
+                    const runs = [openWith({ open: true }), openWith(${JSON.stringify(CLOSED)})];
+                    while (S.wait.length < 2) await new Promise((r) => setTimeout(r, 5));
+                    for (const i of ${JSON.stringify(order)}) { S.wait[i](); await runs[i]; }
+                    S.wait = null;
+                    const buy = document.getElementById('modal-donate-buy');
+                    return { notes: document.querySelectorAll('.payments-closed').length, buy: !!buy, said: said.length };
+                })()`);
+                assert.deepStrictEqual(got, { notes: 1, buy: false, said: 0 }, `${at}answers in the order ${order}`);
+            }
+            const shut = await p.evaluate(`(async () => {
+                said.length = 0; S.config = { ...${JSON.stringify(SELLS)}, payments: { open: true } }; S.wait = [];
+                document.getElementById('modal-content').innerHTML = openvibeBucksDonateModal();
+                const run = _initDonateModal(), overlay = document.getElementById('modal-overlay');
+                while (!S.wait.length) await new Promise((r) => setTimeout(r, 5));
+                overlay.classList.remove('show'); S.wait[0](); await run; overlay.classList.add('show'); S.wait = null;
+                return said.length;
+            })()`);
+            assert.strictEqual(shut, 0, at + 'a closed sheet opens no wallet');
 
             // The link on the accent reads in every theme.
             await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: CHANNEL, balance: 0 });

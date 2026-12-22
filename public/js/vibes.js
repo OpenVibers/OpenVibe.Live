@@ -44,17 +44,16 @@ function _paymentsClosedNote(p) {
 async function _initSubscribe() {
     const box = document.getElementById('subscribe-options');
     if (!box) return;
-    const username = box.dataset.streamer;
+    const username = box.dataset.streamer, priceLine = document.getElementById('sub-price-line');   // this opening's own
     let cfg, info;
     // The config only says what can be bought: without it a membership someone has still shows, and nothing is for sale.
     try { [cfg, info] = await Promise.all([api('/payments/config').catch(() => ({})), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
     catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
     box.dataset.subject = info.subject_id || '';
-    const priceLine = document.getElementById('sub-price-line');
     const closed = _paymentsClosed(cfg);
     if (priceLine) priceLine.hidden = !!closed && !info.subscribed;   // no price beside "not taking your money"
     if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2).replace(/\.00$/, '')}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
-    if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
+    if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (!closed && typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
     const price = Number(info.priceUsd || cfg.subPriceUsd || 5);
     const anyPowerchat = !!(pc.direct || pc.site);
@@ -78,8 +77,7 @@ async function _initSubscribe() {
     // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them, at Billing's rate.
     const bal = closed && currentUser ? await api('/funds/balance').catch(() => null) : null;
     if (closed && !(bal && Number(bal.balance) >= Math.round(Math.round(price * 100) * (Number(cfg.vibesPerUsd) || 100) / 100))) {
-        box.replaceChildren(_paymentsClosedNote(closed));
-        if (typeof _appendTiers === 'function') _appendTiers(box, username);
+        box.replaceChildren(_paymentsClosedNote(closed));   // OpenVibe.VIP's tiers are joined with the same money: not offered either
         return;
     }
     html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes</button>`;
@@ -91,7 +89,7 @@ async function _initSubscribe() {
     </label>`;
     box.innerHTML = html;
     if (closed) box.prepend(_paymentsClosedNote(closed));   // Vibes someone already has still subscribe
-    if (typeof _appendTiers === 'function') _appendTiers(box, username);   // channel-support.js (channel pages)
+    if (!closed && typeof _appendTiers === 'function') _appendTiers(box, username);   // channel-support.js (channel pages)
 }
 
 async function doSubscribe(username, provider) {
@@ -182,6 +180,9 @@ function openvibeBucksDonateModal() {
 //  - Balance 0 + no direct route: straight to Buy Vibes (any channel, all rails).
 async function _initDonateModal() {
     window.ovVibes.ready().then(_paintDonateScale);
+    // This opening of the sheet: what is read below never paints a later one, or one that has been closed.
+    const mine = document.getElementById('modal-donate-send'), overlay = document.getElementById('modal-overlay');
+    const gone = () => !mine || !mine.isConnected || !!(overlay && !overlay.classList.contains('show'));
     const streamerId = _donateStreamerId();
     const [bal, directAvailable, closed] = await Promise.all([
         currentUser ? api('/funds/balance').then(d => { _learnVibesScale(d); return Math.round(d.balance || 0); }).catch(() => null) : null,
@@ -190,6 +191,7 @@ async function _initDonateModal() {
             : Promise.resolve(false),
         api('/payments/config').catch(() => null).then(_paymentsClosed),
     ]);
+    if (gone()) return;
     const box = document.getElementById('donate-powerchat-direct');
     const buy = document.getElementById('modal-donate-buy');
     if (closed && buy) buy.replaceWith(_paymentsClosedNote(closed));
