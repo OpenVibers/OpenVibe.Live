@@ -118,7 +118,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
     let subscribed = false, subscriberCount = null, billingUnavailable = false, billingPriceCents = null;
     try { ({ subscribed, subscriberCount, priceCents: billingPriceCents } = await billingActions.channelState(streamer, req.user || null, req.headers)); }
     catch { billingUnavailable = true; }
-    const priceUsd = billingPriceCents ? billingPriceCents / 100 : await pay._num('sub_price_usd', 4.99);
+    const priceUsd = billingPriceCents ? billingPriceCents / 100 : await pay._num('sub_price_usd', 5);
     let powerchat = { direct: false, site: false };
     try { powerchat = await require('../integrations/powerchat-checkout').subscribeRoutes(streamer.id); } catch { /* */ }
     const feePct = await pay._num('sub_site_route_fee_pct', 10);

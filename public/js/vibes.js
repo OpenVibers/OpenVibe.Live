@@ -22,10 +22,10 @@ async function _initSubscribe() {
     catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
     box.dataset.subject = info.subject_id || '';
     const priceLine = document.getElementById('sub-price-line');
-    if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 4.99).toFixed(2)}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
+    if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2)}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
-    const price = Number(info.priceUsd || cfg.subPriceUsd || 4.99);
+    const price = Number(info.priceUsd || cfg.subPriceUsd || 5);
     const anyPowerchat = !!(pc.direct || pc.site);
     if (!cfg.enabled && !anyPowerchat) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
     let html = '';

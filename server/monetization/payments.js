@@ -59,7 +59,7 @@ async function publicConfig() {
         cashoutBucksPerUsd: hb.CASHOUT_BUCKS_PER_USD,
         packages: hb.BUCKS_PACKAGES,
         minPurchaseBucks: await n('bucks_min_purchase_bucks', 100),
-        subPriceUsd: await n('sub_price_usd', 4.99),
+        subPriceUsd: await n('sub_price_usd', 5),
         providers: {
             ...await offered(),
             // PowerChat tips as a money entry point. Deliberately INDEPENDENT of the

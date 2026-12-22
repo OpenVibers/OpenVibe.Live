@@ -530,7 +530,7 @@ async function adminStatus() {
         const pay = require('./payments');
         const live = {
             bits_per_usd: await pay._num('bucks_per_usd', 100), min_purchase_bits: await pay._num('bucks_min_purchase_bucks', 100),
-            sub_price_cents: Math.round(await pay._num('sub_price_usd', 4.99) * 100), streamer_share_pct: await pay._num('sub_streamer_share_pct', 70),
+            sub_price_cents: Math.round(await pay._num('sub_price_usd', 5) * 100), streamer_share_pct: await pay._num('sub_streamer_share_pct', 70),
             site_route_fee_pct: await pay._num('sub_site_route_fee_pct', 10), min_cashout_bits: config.openvibeBucks.minCashoutBucks, escrow_days: config.openvibeBucks.escrowDays,
         };
         const billingSide = {
