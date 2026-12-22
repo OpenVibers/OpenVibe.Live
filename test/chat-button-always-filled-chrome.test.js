@@ -4,7 +4,9 @@
 // outside it, the shared rule that pauses endless animations of things off the screen paused it there, for good.
 // In Chrome at 390 px, with the button's own markup, channel.css and Shared's theme-loader: at every moment of its loop
 // a mark is on the bubble and inside it, nothing on it is ever paused as off screen, it stands above the app bar and
-// takes the tap, and opening the chat leaves its marks as they are.
+// takes the tap, and opening the chat leaves its marks as they are. From the first frame too: the typing dots are CSS
+// alone, and the other marks only join once the real glyph script has drawn them (late here, as on a slow phone; never in
+// the second page). Turned on its side, the unread number is whole.
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -30,14 +32,27 @@ assert.ok(button, 'the button is in the channel page');
 const html = `<!doctype html><html class="ov-has-appbar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/public/css/style.css"><link rel="stylesheet" href="/public/css/features/channel.css"><link rel="stylesheet" href="/shared/theme-loader.css">
 <style>:root{--ovnav-appbar-h:58px}#bar{position:fixed;left:0;right:0;bottom:0;height:58px;z-index:9999;background:#111}</style><script src="/shared/theme-loader.js"></script></head>
-<body><section id="page-channel" class="page active"><main style="height:2000px"></main>${button.replace(/<i data-ov-icon[^>]*><\/i>/g, '<i><svg viewBox="0 0 24 24"><rect width="24" height="24"/></svg></i>')}</section><nav id="bar"></nav></body></html>`;
+<body><section id="page-channel" class="page active"><main style="height:2000px"></main>${button}</section><nav id="bar"></nav>
+<script>
+// Every frame from the first one with the button: how much of a mark is there, the button's own fading included.
+window.__seen = [];
+(function look() {
+    const fab = document.getElementById('mobile-chat-toggle'), whole = Number(getComputedStyle(fab).opacity);
+    window.__seen.push([Math.round(performance.now()), Math.max(...[...fab.querySelectorAll('.ch-fab-face')].map((f) => (f.matches('.ch-fab-talk') || f.querySelector('svg') ? Number(getComputedStyle(f).opacity) * whole : 0)))]);
+    if (performance.now() < 20000) requestAnimationFrame(look);
+})();
+</script><script async src="/shared/ov-glyphs.js?LATE"></script></body></html>`;
+const LATE_MS = 1200;
 const server = http.createServer((req, res) => {
     const url = req.url.split('?')[0];
     const file = url.startsWith('/shared/') ? path.join(shared, path.basename(url)) : url.startsWith('/public/') ? path.join(root, path.normalize(url)) : null;
+    // The glyph script: late on the first page, never on the second.
+    if (/ov-glyphs\.js\?never/.test(req.url)) { res.writeHead(503); return res.end(); }
+    if (/ov-glyphs\.js\?late/.test(req.url)) { setTimeout(() => { res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(fs.readFileSync(file)); }, LATE_MS); return undefined; }
     if (file && fs.existsSync(file)) { res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'text/javascript' }); return res.end(fs.readFileSync(file)); }
     if (url !== '/') { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'content-type': 'text/html' });
-    return res.end(html);
+    return res.end(html.replace('?LATE', req.url.includes('never') ? '?never' : '?late'));
 });
 
 (async () => {
@@ -48,6 +63,7 @@ const server = http.createServer((req, res) => {
         const context = await browser.newContext();
         const p = await h.openPage(browser, context, { width: 390, height: 844 });
         await p.goto(`http://127.0.0.1:${server.address().port}/`, { maxMs: 5000 });
+        await h.eventually(async () => assert.strictEqual(await p.evaluate(`document.querySelectorAll('#mobile-chat-toggle .ch-fab-face > i > svg').length`), 3, 'the glyph script draws the three marks'), { timeout: 8000 });
         // Past Shared's first look for things to pause (1.5 s): the rule is running, and it leaves the button alone.
         const paused = JSON.parse(await p.evaluate(`new Promise((ok) => setTimeout(() => {
             const fab = document.getElementById('mobile-chat-toggle');
@@ -56,6 +72,8 @@ const server = http.createServer((req, res) => {
         }, 2300))`));
         assert.strictEqual(paused.off, 0, 'nothing on the button is paused as off screen');
         assert.ok(paused.moving >= 7, `its marks move: ${paused.moving} animations run`);
+        const first = JSON.parse(await p.evaluate('JSON.stringify(window.__seen)'));
+        assert.ok(first.length > 20 && first.every(([, o]) => o >= 0.95), `a mark is there in every frame from the first one: ${JSON.stringify(first.filter(([, o]) => o < 0.95).slice(0, 5))}`);
         // The whole loop, a twentieth of a second at a time: which mark shows, how much, and whether it is on the bubble.
         const loop = JSON.parse(await p.evaluate(`(() => {
             const fab = document.getElementById('mobile-chat-toggle'), bubble = fab.querySelector('.ch-fab-bubble').getBoundingClientRect();
@@ -71,12 +89,9 @@ const server = http.createServer((req, res) => {
             return JSON.stringify({ at, out });
         })()`));
         const best = loop.at.map((s) => Math.max(...s));
-        const thin = best.filter((o) => o < 0.6).length * 50;
-        assert.ok(thin <= 1000, `a mark is plainly there except in the four quick changes: ${thin} ms of 12 s are thin`);
-        let run = 0, longest = 0;
-        for (const o of best) { run = o < 0.6 ? run + 50 : 0; longest = Math.max(longest, run); }
-        assert.ok(longest <= 250, `and a change takes no longer than a blink: ${longest} ms`);
-        assert.ok(loop.at.every((s) => s.filter((o) => o > 0.5).length <= 1), 'never two marks on top of each other');
+        assert.ok(best.every((o) => o >= 0.95), `one mark is solid at every moment, the changes included: least ${Math.min(...best)}`);
+        const two = loop.at.filter((s) => s.filter((o) => o > 0.05).length > 1).length * 50;
+        assert.ok(two <= 1400, `and two are only seen while they change places: ${two} ms of 12 s`);
         assert.ok([0, 1, 2, 3].every((i) => loop.at.some((s) => s[i] === 1)), 'and each of the four has its turn');
         assert.deepStrictEqual(loop.out, [], 'no mark leaves the bubble');
         const place = JSON.parse(await p.evaluate(`JSON.stringify((() => {
@@ -89,6 +104,17 @@ const server = http.createServer((req, res) => {
         const still = JSON.parse(await p.evaluate(`(() => { document.documentElement.setAttribute('data-ov-motion', 'off');
             return JSON.stringify([...document.querySelectorAll('.ch-fab-face')].map((f) => Number(getComputedStyle(f).opacity))); })()`));
         assert.deepStrictEqual(still, [1, 0, 0, 0], 'motion Off keeps the dots');
-        console.log(`chat-button-always-filled-chrome: four marks in turn, never blank (${thin} ms of changes in 12 s), nothing paused off screen`);
+        // The phone on its side: the button is in the top right corner, its number whole.
+        await p.send('Emulation.setDeviceMetricsOverride', { width: 844, height: 390, deviceScaleFactor: 1, mobile: true });
+        const badge = JSON.parse(await p.evaluate(`JSON.stringify((() => { const b = document.getElementById('mobile-chat-badge'); b.style.display = ''; b.textContent = '99+';
+            const r = b.getBoundingClientRect(); return { top: r.top, right: r.right, w: r.width }; })())`));
+        assert.ok(badge.w > 0 && badge.top >= 0 && badge.right <= 844, `the unread number is not cut at the edge: ${JSON.stringify(badge)}`);
+        await p.close();
+        // The glyph script never comes: the dots stay, solid, and nothing takes a turn with an empty mark.
+        const bare = await h.openPage(browser, context, { width: 390, height: 844 });
+        await bare.goto(`http://127.0.0.1:${server.address().port}/?never`, { maxMs: 5000 });
+        const alone = JSON.parse(await bare.evaluate(`JSON.stringify({ seen: window.__seen, turns: [...document.querySelectorAll('.ch-fab-face')].filter((f) => f.getAnimations().length).length })`));
+        assert.ok(alone.seen.length > 5 && alone.seen.every(([, o]) => o >= 0.95) && alone.turns === 0, `without glyphs the dots stand: ${JSON.stringify([alone.turns, alone.seen.filter(([, o]) => o < 0.95).slice(0, 3)])}`);
+        console.log(`chat-button-always-filled-chrome: a solid mark in all ${first.length} first frames and through the whole loop (${two} ms of changes in 12 s), with late glyphs and with none`);
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });

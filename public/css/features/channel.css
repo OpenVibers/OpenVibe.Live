@@ -1754,6 +1754,7 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     body:is(.on-channel, #page-channel.active) .chat-sidebar { top: 0; height: 100vh; height: 100dvh; }
     /* The player's controls run along the bottom edge: the chat button moves to the top right corner. */
     #page-channel .mobile-chat-toggle { --fab: 44px; top: 10px; bottom: auto; right: 10px; width: 44px; height: 44px; font-size: 0.95rem; }
+    #page-channel .mobile-chat-toggle.ch-fab .mobile-chat-badge { top: -7px; right: -7px; min-width: 20px; height: 20px; }   /* whole, 3 px from the edge */
 }
 
 /* The next scheduled stream, from OpenVibe.Today (offline header). */
@@ -2740,10 +2741,11 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
 /* The channel's sheet button on a phone (12-21, the owner: "the icons look meh, the little indicator at the bottom isn't
    perfect, and most of the time it's just blank … redesign it"). The button is the speech bubble: a solid shape with one
    tight corner, and a second bubble leaning out behind it, because the sheet holds more than chat. Inside, one bold mark
-   at a time: typing dots, people, a gift, a spark. The bubble never moves away, no mark ever leaves its box, and one mark
-   is always in full view, so there is no moment (nor a paused one) without a face. Transform and opacity only. */
+   at a time: typing dots, people, a gift, a spark. The bubble never moves away and no mark ever leaves it. The dots are
+   CSS alone and stand there from the first paint; the marks only start taking turns once all three glyphs are drawn, and
+   each stays solid until the next one is in. So there is no moment (nor a paused one) without a face. */
 #page-channel .mobile-chat-toggle.ch-fab { --fab: 58px; width: var(--fab); height: var(--fab); padding: 0; border-radius: 0; background: none; box-shadow: none; isolation: isolate;
-    -webkit-tap-highlight-color: transparent; animation: chFabIn .5s cubic-bezier(.2, 1.5, .4, 1) .25s both; }
+    -webkit-tap-highlight-color: transparent; animation: chFabIn .5s cubic-bezier(.2, 1.5, .4, 1); }
 #page-channel .ch-fab-back, #page-channel .ch-fab-bubble { position: absolute; inset: 0; border-radius: 42% 42% 14% 42%; }
 #page-channel .ch-fab-back { z-index: -1; background: color-mix(in srgb, var(--accent) 58%, var(--bg-secondary)); border-radius: 42% 42% 42% 14%;
     transform: translate(-21%, -14%) rotate(-10deg) scale(.8); transition: transform var(--ov-dur-2, .25s) cubic-bezier(.3, 1.4, .4, 1); }
@@ -2751,26 +2753,30 @@ html[data-ov-motion="off"] #page-channel.ch-bot-activity .chat-sidebar > .ch-bot
     background: linear-gradient(160deg, var(--accent-light, var(--accent)), var(--accent) 55%);
     box-shadow: 0 8px 22px rgba(0, 0, 0, .42), 0 0 0 2.5px var(--bg-primary), inset 0 1.5px 0 rgba(255, 255, 255, .35);
     transition: transform var(--ov-dur-2, .25s) cubic-bezier(.3, 1.4, .4, 1); }
-#page-channel .ch-fab-face { grid-area: 1 / 1; display: grid; place-items: center; width: 58%; height: 58%; opacity: 0; animation: chFabFace 12s linear -.4s infinite; }
+#page-channel .ch-fab-face { grid-area: 1 / 1; display: grid; place-items: center; width: 58%; height: 58%; opacity: 0; }
+#page-channel .ch-fab-bubble:has(:nth-child(2) > i > svg):has(:nth-child(3) > i > svg):has(:nth-child(4) > i > svg) > .ch-fab-face { animation: chFabFace 12s linear -.4s infinite; }
 #page-channel .ch-fab-face > i { width: 100%; height: 100%; display: block; }
 #page-channel .ch-fab-face > i > svg { width: 100%; height: 100%; display: block; }
-#page-channel .ch-fab-face:nth-child(2) { animation-delay: -9.4s; }
-#page-channel .ch-fab-face:nth-child(3) { animation-delay: -6.4s; }
-#page-channel .ch-fab-face:nth-child(4) { animation-delay: -3.4s; }
+#page-channel .ch-fab-bubble > .ch-fab-face:nth-child(2) { animation-delay: -9.4s !important; }
+#page-channel .ch-fab-bubble > .ch-fab-face:nth-child(3) { animation-delay: -6.4s !important; }
+#page-channel .ch-fab-bubble > .ch-fab-face:nth-child(4) { animation-delay: -3.4s !important; }
 /* The typing dots are the mark at rest: they show without any animation, and first (the loop starts past their entrance). */
 #page-channel .ch-fab-talk { opacity: 1; display: flex; align-items: center; justify-content: center; gap: 13%; }
 #page-channel .ch-fab-talk > b { width: 24%; aspect-ratio: 1; border-radius: 50%; background: currentColor; animation: chFabType 1.5s ease-in-out infinite; }
 #page-channel .ch-fab-talk > b:nth-child(2) { animation-delay: .16s; }
 #page-channel .ch-fab-talk > b:nth-child(3) { animation-delay: .32s; }
-/* Each mark has its three seconds; the next one is coming in as the last one leaves (a fifth of a second). */
+/* Each mark has its three seconds. At a change the next one rises from below while the last one still stands, solid, and
+   shrinks away upwards: a third of a second in which one of the two is always fully there. */
 @keyframes chFabFace {
-    0% { opacity: 0; transform: scale(.55) rotate(calc(-14deg * var(--ov-move, 1))); }
-    1% { opacity: 0; }
-    3%, 24.9% { opacity: 1; transform: none; }
-    26.2%, 100% { opacity: 0; transform: scale(.55); }
+    0% { opacity: 0; transform: translateY(calc(46% * var(--ov-move, 1))) scale(.45); }
+    .8% { opacity: 1; }
+    3% { transform: translateY(0) scale(1.06); }
+    4.2%, 25% { opacity: 1; transform: none; }
+    26.4% { opacity: 1; transform: translateY(calc(-44% * var(--ov-move, 1))) scale(.45); }
+    27.2%, 100% { opacity: 0; transform: translateY(calc(-50% * var(--ov-move, 1))) scale(.35); }
 }
 @keyframes chFabType { 0%, 55%, 100% { transform: none; } 25% { transform: translateY(calc(-62% * var(--ov-move, 1))); } }
-@keyframes chFabIn { from { opacity: 0; transform: translateY(calc(18px * var(--ov-move, 1))) scale(.7); } }
+@keyframes chFabIn { from { transform: translateY(calc(18px * var(--ov-move, 1))) scale(.7); } }
 @media (hover: hover) { #page-channel .ch-fab:hover .ch-fab-back { transform: translate(-27%, -18%) rotate(-16deg) scale(.8); } }
 #page-channel .mobile-chat-toggle.ch-fab:hover { background: none; }
 /* Pressed, the two bubbles close up. */
