@@ -4,7 +4,8 @@
 //    .video-controls overrides), bot switch/icon buttons 44px, social/AI chips >= 12px text;
 //  - dashboard copy button, docs tabs/arrows/copy buttons, search type pills: 44px targets;
 //  - featured hero: avatar/inner-chat labels >= 12px text;
-//  - global: small/coin/tts buttons 44px, signed-in navbar avatar 44px.
+//  - global: small/coin/tts buttons 44px, signed-in navbar avatar 44px, chat-header buttons a stable 32px,
+//    keyboard focus in the player bar shows it.
 // Reverting any of those changes fails this suite (verified against origin/main copies).
 
 const assert = require('node:assert/strict');
@@ -70,6 +71,14 @@ const pxOf = (rule) => { const m = rule.match(/font-size:\s*([\d.]+)rem/); retur
     assert.ok(chCss.includes('.video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; }'), 'channel: at <=480px the viewer badge caps and ellipsises instead of pushing fullscreen out');
     assert.match(cssRule(style, '.chat-tts-toggle'), /min-height:\s*44px/, 'global: TTS toggle is 44px tall');
     assert.match(cssRule(style, '.btn-openvibe-coins-mini'), /min-height:\s*44px/, 'global: coins mini button is a 44px target');
+    // Review of 3611f545: CI's Chrome measured Pop Out Chat 30.39x27.52 (its height was the system font's line box).
+    const headBtn = cssRule(style, '.chat-settings-btn');
+    assert.match(headBtn, /min-width:\s*32px/, 'global: chat-header buttons (Pop Out Chat) have a stable 32px width floor');
+    assert.match(headBtn, /min-height:\s*32px/, 'global: chat-header buttons (Pop Out Chat) have a stable 32px height floor');
+    assert.match(headBtn, /line-height:\s*1;/, 'global: chat-header buttons do not take their height from the font line box');
+    assert.match(read('public/css/features/channel.css'), /\.chat-settings-btn\[onclick\^="popoutStreamChat"\] \{ display: none; \}/, 'channel: the phone sheet still hides the popout opener');
+    assert.ok(/\.video-container \.video-overlay:has\(:focus-visible\)[^{]*\{\s*opacity:\s*1;/.test(style), 'global: keyboard focus in the player bar shows the hidden overlay');
+    assert.ok(style.includes('.video-container:fullscreen .video-overlay:has(:focus-visible)'), 'global: ... in fullscreen too');
     const avatar = cssRule(style, '.openvibe-navbar.navbar .openvibe-navbar-avatar');
     assert.match(avatar, /width:\s*44px/, 'global: signed-in navbar avatar override is 44px wide (was 36px)');
     assert.match(avatar, /height:\s*44px/, 'global: signed-in navbar avatar override is 44px tall');

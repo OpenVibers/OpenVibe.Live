@@ -208,6 +208,7 @@ async function live(p, base, width, id) {
         const fs = await target(p, '#btn-fullscreen', at + ' fullscreen beside DVR and robot', { min: width < 700 ? 44 : 40 });
         const enclosing = await p.evaluate("(() => { const x=document.querySelector('#btn-fullscreen').getBoundingClientRect(), y=document.querySelector('.video-controls').getBoundingClientRect(); return x.left>=y.left-.5 && x.right<=y.right+.5 && x.top>=y.top-.5 && x.bottom<=y.bottom+.5; })()");
         assert.ok(enclosing, at + ' fullscreen must remain within the player’s own toolbar');
+        if (count === 1 && width >= 700) await keyboardWake(p, at);
         if (count === 17) {
             await press(p, fs, width);
             await wait(async () => assert.ok(await p.evaluate("!!document.fullscreenElement || !!document.querySelector('.video-container.is-viewport-fullscreen')"), at + ' fullscreen control can be pressed'));
@@ -222,6 +223,32 @@ async function live(p, base, width, id) {
         await press(p, opener, width);
     }
     await tools(p, '#chat-sidebar .chat-tools-row', 4, at + ' live chat', true);
+}
+// Review follow-up: the bar fades when the pointer leaves the player, and a keyboard user who Tabs to
+// Fullscreen must see the control they reached. Real Tab key events through CDP, no hover anywhere.
+async function keyboardWake(p, at) {
+    const opacity = "+getComputedStyle(document.querySelector('#video-container .video-overlay')).opacity";
+    const away = await evalPage(p, () => {
+        const r = document.querySelector('#video-container').getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: r.top >= 4 ? Math.floor(r.top) - 3 : Math.min(innerHeight - 2, Math.ceil(r.bottom) + 3) };
+    });
+    await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...away });
+    await wait(async () => assert.ok(await p.evaluate(opacity) < .1, at + ' bar hidden with the pointer away from the player'));
+    // Focus the tabbable control just before Fullscreen, then press a real Tab.
+    const prior = await evalPage(p, () => {
+        const all = [...document.querySelectorAll('button, a[href], input, select, textarea, [tabindex]')].filter((e) =>
+            e.tabIndex >= 0 && !e.disabled && e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
+        const i = all.indexOf(document.getElementById('btn-fullscreen'));
+        if (i < 1) return null;
+        all[i - 1].focus({ preventScroll: true });
+        return document.activeElement === all[i - 1];
+    });
+    assert.ok(prior, at + ' a tabbable control precedes Fullscreen');
+    await p.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await p.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    assert.equal(await p.evaluate("document.activeElement?.id + ' ' + document.activeElement?.matches(':focus-visible')"), 'btn-fullscreen true', at + ' Tab reached Fullscreen');
+    await wait(async () => assert.ok(await p.evaluate(opacity) > .5, at + ' keyboard focus on Fullscreen shows the bar'));
+    await p.evaluate("document.activeElement.blur()");
 }
 async function offline(p, base, width, id) {
     const at = '/@polish_offline ' + width + ' ' + id;
@@ -272,7 +299,22 @@ async function popout(p, browser, base, width, id) {
     // A real same-origin opener supplies the site's theme through the production standalone page's own inheritTheme().
     const { targetInfo: owner } = await p.send('Target.getTargetInfo');
     if (width >= 700) {
-        await press(p, await target(p, '#chat-sidebar button[title="Pop Out Chat"]', at + ' opener', { min: 30 }), width);
+        const opener = '#chat-sidebar button[title="Pop Out Chat"]';
+        const m = await target(p, opener, at + ' opener', { min: 32 });
+        // CI's Chrome measured 30.39x27.52 where this machine passed: the box came from the system font's
+        // line box. Render the label under each generic family; the opener keeps one size under all of them.
+        const sizes = await evalPage(p, (sel) => {
+            const e = document.querySelector(sel), was = e.style.fontFamily;
+            const out = ['serif', 'sans-serif', 'monospace', 'cursive', 'system-ui'].map((f) => {
+                e.style.fontFamily = f;
+                const r = e.getBoundingClientRect();
+                return f + ' ' + r.width.toFixed(2) + 'x' + r.height.toFixed(2);
+            });
+            e.style.fontFamily = was;
+            return out;
+        }, opener);
+        assert.equal(new Set(sizes.map(x => x.split(' ')[1])).size, 1, at + ' opener size must not depend on the font: ' + sizes.join(', '));
+        await press(p, m, width);
     } else {
         // Live deliberately hides the popout opener on narrow channel layouts. Exercise the
         // same standalone URL directly at that width, retaining its real themed opener.

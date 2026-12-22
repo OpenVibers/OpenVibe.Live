@@ -2024,6 +2024,8 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 }
 .video-container:hover .video-overlay { opacity: 1; }
 .video-container.always-show-controls .video-overlay { opacity: 1; }
+/* Keyboard focus inside the bar (Tab to Fullscreen, Jump to live, …) shows it, as a hover does; a mouse press's focus does not. */
+.video-container .video-overlay:has(:focus-visible), .video-container:fullscreen .video-overlay:has(:focus-visible) { opacity: 1; }
 
 /* ── Custom Themed Player Controls ──────────────────────────── */
 .video-controls {
@@ -2511,7 +2513,9 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
     text-transform: uppercase; letter-spacing: 0.5px;
 }
 .chat-header-actions { display: flex; align-items: center; gap: 2px; }
-.chat-settings-btn { background: none; border: none; color: var(--text-muted); font-size: 1rem; cursor: pointer; padding: 4px 6px; border-radius: var(--radius-sm); transition: all var(--ov-dur-2, 0.15s); }
+/* A stable 32px box (Pop Out Chat, People, Settings): its height came from the system font's line box around the glyph
+   (27.5px in CI's Chrome, more locally), so the opener's target changed with the machine. */
+.chat-settings-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; min-height: 32px; line-height: 1; background: none; border: none; color: var(--text-muted); font-size: 1rem; cursor: pointer; padding: 4px 6px; border-radius: var(--radius-sm); transition: all var(--ov-dur-2, 0.15s); }
 .chat-settings-btn:hover { color: var(--text-primary); background: var(--bg-tertiary); }
 .mobile-chat-close { display: none; background: none; border: none; color: var(--text-muted); font-size: 1.1rem; cursor: pointer; padding: 4px 8px; border-radius: var(--radius-sm); transition: all var(--ov-dur-2, 0.15s); }
 .mobile-chat-close:hover { color: var(--text-primary); background: var(--bg-tertiary); }
