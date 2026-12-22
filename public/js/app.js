@@ -2859,6 +2859,13 @@ window.addEventListener('popstate', () => {
 // A device that confirmed 18+ before (Shared's ov-gate keeps it in ov_gates_v1) sees 18+ pictures clear from the first
 // paint; every other device sees them blurred until ov-gate asks (style.css, 12-12).
 try { const g = JSON.parse(localStorage.getItem('ov_gates_v1') || 'null'); if (g && g.adult) document.documentElement.classList.add('ov-adult-ok'); } catch { /* storage off: blurred until asked */ }
+// TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off. Only then does the "tv" feature
+// load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and desktops are unchanged.
+try {
+    const tv = new URLSearchParams(location.search).get('tv');
+    if (tv === '1') localStorage.setItem('ov_tv', '1'); else if (tv === '0') localStorage.removeItem('ov_tv');
+    if (localStorage.getItem('ov_tv') === '1' && window.ov && ov.load) { document.documentElement.classList.add('ov-tv'); ov.load('tv').catch(() => { /* in ov.diagnostics() */ }); }
+} catch { /* storage off: no TV mode */ }
 const OV_LABEL_NAMES = { nudity: 'Nudity', language: 'Strong language', graphic: 'Graphic', '18+': '18+', flashing: 'Flashing lights', spoilers: 'Spoilers' };
 function ovLabelsOf(item) {
     let raw = item && item.content_labels;
