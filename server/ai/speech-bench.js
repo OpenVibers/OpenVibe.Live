@@ -178,7 +178,10 @@ function runProcess(bin, args, { timeoutMs = 600000 } = {}) {
         let exited = false;
         let timeoutRecord = null;
         let grace = null;
+        // What went wrong while cleaning up after a timeout: reported with it, never in its place.
+        const cleanupNotes = [];
         const settle = (result) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(grace); resolve(result); };
+        const settleTimedOut = () => settle({ ...timeoutRecord, error: [timeoutRecord.error, ...cleanupNotes].join('; '), stdout, stderr, latencyMs: Date.now() - started });
         // Decode as UTF-8 across chunk boundaries: `string += Buffer` decodes each chunk on its
         // own, so a character split between two reads became two U+FFFD and a false error.
         child.stdout.setEncoding('utf8');
@@ -187,21 +190,27 @@ function runProcess(bin, args, { timeoutMs = 600000 } = {}) {
         // (a grandchild holding them would keep 'close' away, 400 ms became 1.50 s) and settle
         // once it has exited and been reaped — never while it can still write its output — or,
         // if the kernel has not reaped it within KILL_GRACE_MS, settle anyway and say so.
+        // A cleanup step that fails (kill() emits 'error' or throws, e.g. EPERM) is added to the
+        // timeout's error: the record stays timedOut and still waits for the exit or the grace.
         const timer = setTimeout(() => {
             timeoutRecord = { ok: false, timedOut: true, error: `timeout after ${timeoutMs}ms` };
-            try { child.kill('SIGKILL'); } catch { /* */ }
-            try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* */ }
-            const done = (note) => settle({ ...timeoutRecord, error: timeoutRecord.error + (note || ''), stdout, stderr, latencyMs: Date.now() - started });
-            if (exited) done();
-            else grace = setTimeout(() => done(`; not reaped ${KILL_GRACE_MS}ms after SIGKILL`), KILL_GRACE_MS);
+            try { child.kill('SIGKILL'); } catch (e) { cleanupNotes.push(`SIGKILL failed: ${e.message || e}`); }
+            for (const pipe of [child.stdout, child.stderr]) {
+                try { pipe.destroy(); } catch (e) { cleanupNotes.push(`pipe not closed: ${e.message || e}`); }
+            }
+            if (exited) settleTimedOut();
+            else grace = setTimeout(() => { cleanupNotes.push(`not reaped ${KILL_GRACE_MS}ms after SIGKILL`); settleTimedOut(); }, KILL_GRACE_MS);
         }, timeoutMs);
         child.stdout.on('data', (d) => { stdout += d; });
         child.stderr.on('data', (d) => { stderr += d; });
         child.on('exit', () => {
             exited = true;
-            if (timeoutRecord) settle({ ...timeoutRecord, stdout, stderr, latencyMs: Date.now() - started });
+            if (timeoutRecord) settleTimedOut();
         });
-        child.on('error', (e) => settle({ ok: false, error: String(e.message || e), stdout, stderr, latencyMs: Date.now() - started }));
+        child.on('error', (e) => {
+            if (timeoutRecord) { cleanupNotes.push(`cleanup error: ${e.message || e}`); return; }
+            settle({ ok: false, error: String(e.message || e), stdout, stderr, latencyMs: Date.now() - started });
+        });
         child.on('close', (code) => {
             if (timeoutRecord) return;
             settle({ ok: code === 0, error: code === 0 ? null : `exit ${code}: ${stderr.trim().slice(0, 300)}`, stdout, stderr, latencyMs: Date.now() - started });
@@ -209,19 +218,26 @@ function runProcess(bin, args, { timeoutMs = 600000 } = {}) {
     });
 }
 
+// A language whisper actually decoded in: a whisper.cpp code ("en", "hi", "haw"), never the
+// "auto" it was asked for and never a blank or padded label.
+const RESOLVED_LANG = /^[a-z]{2,3}$/;
+
 /** Whisper's -oj JSON, validated: every segment has text, and the model and the language it
- *  actually decoded in are the ones asked for (an English-only model forces "en"). Returns
- *  { transcript } or { error }; an empty transcription array is real silence. */
+ *  actually decoded in are the ones asked for (an English-only model forces "en"). With "auto"
+ *  the decoded language must still be resolved: an unresolved or blank label means the outcome
+ *  is unknown, so an empty transcript is not proven silence. Returns { transcript, language }
+ *  or { error }; an empty transcription array with a resolved language is real silence. */
 function readWhisperJson(data, lang) {
     if (!data || typeof data !== 'object' || !Array.isArray(data.transcription)) return { error: 'whisper produced no valid JSON transcript' };
     const bad = data.transcription.findIndex((seg) => !seg || typeof seg !== 'object' || typeof seg.text !== 'string');
     if (bad >= 0) return { error: `whisper JSON segment ${bad} is malformed (no text)` };
     const want = requestedLang(lang);
-    const got = data.result && typeof data.result.language === 'string' ? data.result.language.toLowerCase() : null;
-    if (!got) return { error: 'whisper JSON has no resolved language' };
+    const label = data.result && typeof data.result.language === 'string' ? data.result.language.toLowerCase() : null;
+    const got = label !== null && RESOLVED_LANG.test(label) ? label : null;
+    if (!got) return { error: label === null ? 'whisper JSON has no resolved language' : `whisper JSON has no resolved language (got ${JSON.stringify(label)})` };
     if (want !== 'en' && !(data.model && data.model.multilingual === true)) return { error: `whisper ran an English-only model for "${want}"` };
     if (want !== 'auto' && got !== want) return { error: `whisper decoded "${got}", asked for "${want}"` };
-    return { transcript: data.transcription.map((seg) => seg.text).join(' ').trim() };
+    return { transcript: data.transcription.map((seg) => seg.text).join(' ').trim(), language: got };
 }
 
 /** Run one engine over one clip. Never throws: unavailable/failed engines come back as records. */
@@ -246,6 +262,7 @@ async function runClip(engineId, clip, opts = {}) {
     let ok = false;
     let error = null;
     let run = {};
+    let decodedLang;
     try {
         const args = engine.args(clip.audio, clip.lang, outBase);
         run = opts.spawnImpl ? await opts.spawnImpl(engine.bin, args, opts) : await runProcess(engine.bin, args, opts);
@@ -260,6 +277,7 @@ async function runClip(engineId, clip, opts = {}) {
             let data = null;
             try { data = JSON.parse(fs.readFileSync(`${outBase}.json`, 'utf8')); } catch { data = null; }
             const read = readWhisperJson(data, clip.lang);
+            decodedLang = read.language || 'unknown';
             if (read.error) {
                 ok = false;
                 transcript = '';
@@ -274,6 +292,7 @@ async function runClip(engineId, clip, opts = {}) {
     const score = wer(clip.ref, transcript);
     return {
         ...base, ok, error, timedOut: !!run.timedOut, transcript: transcript.trim(),
+        ...(decodedLang !== undefined ? { decodedLang } : {}),
         latencyMs: run.latencyMs, audioSec: positiveNumber(clip.audioSec) ? clip.audioSec : null,
         caseKind: score.refWords === 0 ? 'silence' : 'speech', ...score,
     };

@@ -11,6 +11,10 @@
 // positive numbers and speed is measured over matching cases, (4) silence-only runs complete
 // with exit 0 and their own report line, (5) a timed-out engine is reaped before the run
 // settles, its output cannot come back, and a bad timeout is refused before anything runs.
+// Review round on 2dcec6b8: auto-requires-resolved-language (an "auto" decode whose language
+// label is unresolved or blank is unknown, never proven silence) and
+// timeout-status-on-cleanup-error (a kill that fails during timeout cleanup keeps the record
+// timedOut, adds the failure to its error and still settles only after the engine exits).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -53,6 +57,12 @@ if (mode === 'good' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the
 if (mode === 'badseg' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the quick brown fox' }, { offsets: { from: 0, to: 10 } }]));
 if (mode === 'englishonly' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the quick brown fox' }], { model: { type: 'base', multilingual: false }, result: { language: 'en' } }));
 if (mode === 'nolang' && base) fs.writeFileSync(base + '.json', doc([{ text: ' the quick brown fox' }], { result: undefined }));
+if (mode === 'silent' && base) {
+    // FAKE_WHISPER_LANG sets result.language verbatim ('' and padded labels too); "absent" drops it.
+    const label = process.env.FAKE_WHISPER_LANG;
+    const result = label === 'absent' ? {} : { language: label === undefined ? lang : label };
+    fs.writeFileSync(base + '.json', doc(process.env.FAKE_WHISPER_TEXT ? [{ text: process.env.FAKE_WHISPER_TEXT }] : [], { result }));
+}
 if (mode === 'hang') { fs.writeFileSync(process.env.FAKE_WHISPER_INFO, JSON.stringify({ pid: process.pid, base })); setInterval(() => {}, 1000); }
 `);
 const ran = () => (fs.existsSync(whisperMark) ? fs.readFileSync(whisperMark, 'utf8').split('\n').filter(Boolean) : []);
@@ -295,7 +305,78 @@ if (process.env.FAKE_PARAKEET_WORDS) {
             assert.equal(ok.status, 0, ok.stderr + ok.stdout);
         });
 
+        await point('auto-requires-resolved-language', async () => {
+            const autoSilence = { audio: wav, ref: '', lang: 'auto', audioSec: 2 };
+            process.env.FAKE_WHISPER_MODE = 'silent';
+            try {
+                for (const label of ['auto', '', ' ', '  hi', 'hi ', 'unknown', 'absent']) {
+                    process.env.FAKE_WHISPER_LANG = label;
+                    const rec = await runClip('whisper', autoSilence);
+                    assert.equal(rec.ok, false, `label ${JSON.stringify(label)}: ${JSON.stringify(rec)}`);
+                    assert.match(String(rec.error), /no resolved language/, `label ${JSON.stringify(label)}`);
+                    assert.equal(rec.decodedLang, 'unknown', `label ${JSON.stringify(label)}`);
+                    const [sum] = summarize([rec]);
+                    assert.deepStrictEqual(sum.silence, { cases: 0, correctSilent: 0, falseSpeech: 0 }, `label ${JSON.stringify(label)}: not proven silence`);
+                    assert.equal(sum.failed, 1, `label ${JSON.stringify(label)}: reported as a failed run`);
+                }
+                // The CLI does not call an unresolved silence-only run complete.
+                const r = spawnSync(process.execPath, [cli, '--manifest', manifest('auto.jsonl', [{ audio: 'clip1.wav', ref: '', lang: 'auto', audioSec: 2 }]), '--engines', 'whisper'],
+                    { encoding: 'utf8', env: { ...process.env, FAKE_WHISPER_LANG: 'auto' } });
+                assert.equal(r.status, 2, r.stderr + r.stdout);
+                assert.doesNotMatch(r.stdout, /correctSilent/);
+                // A resolved language makes the same empty decode real silence, and speech scores.
+                process.env.FAKE_WHISPER_LANG = 'hi';
+                const silent = await runClip('whisper', autoSilence);
+                assert.equal(silent.ok, true, silent.error);
+                assert.equal(silent.decodedLang, 'hi');
+                assert.deepStrictEqual(summarize([silent])[0].silence, { cases: 1, correctSilent: 1, falseSpeech: 0 });
+                process.env.FAKE_WHISPER_TEXT = ' the quick brown fox';
+                const spoken = await runClip('whisper', { ...autoSilence, ref: 'the quick brown fox' });
+                assert.equal(spoken.ok, true, spoken.error);
+                assert.equal(spoken.wer, 0);
+                // An explicit language still has to be the one decoded.
+                const wrong = await runClip('whisper', { ...autoSilence, lang: 'es' });
+                assert.equal(wrong.ok, false);
+                assert.match(String(wrong.error), /decoded "hi", asked for "es"/);
+            } finally { process.env.FAKE_WHISPER_MODE = 'good'; delete process.env.FAKE_WHISPER_LANG; delete process.env.FAKE_WHISPER_TEXT; }
+        });
+
+        await point('timeout-status-on-cleanup-error', async () => {
+            // kill() failing the way Node reports EPERM: an 'error' event on the child. The old
+            // error handler settled on it as a plain failure (timedOut false) while the engine
+            // could still run and write; the record must stay a timeout and wait for the exit.
+            const { ChildProcess } = require('node:child_process');
+            const realKill = ChildProcess.prototype.kill;
+            const info = path.join(dir, 'hang-cleanup.json');
+            const runWith = async (fakeKill) => {
+                ChildProcess.prototype.kill = fakeKill;
+                try { return await runClip('whisper', clip, { timeoutMs: 400 }); }
+                finally { ChildProcess.prototype.kill = realKill; }
+            };
+            process.env.FAKE_WHISPER_MODE = 'hang';
+            process.env.FAKE_WHISPER_INFO = info;
+            try {
+                const emitted = await runWith(function (signal) {
+                    this.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM', syscall: 'kill' }));
+                    return realKill.call(this, signal);
+                });
+                assert.equal(emitted.timedOut, true, JSON.stringify(emitted));
+                assert.equal(emitted.ok, false);
+                assert.match(String(emitted.error), /^timeout after 400ms; cleanup error: kill EPERM/);
+                const { pid } = JSON.parse(fs.readFileSync(info, 'utf8'));
+                assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'settled only after the engine was gone');
+                assert.deepStrictEqual(fs.readdirSync(process.env.TMPDIR), [], 'nothing left in the temp dir');
+                // kill() throwing is recorded the same way; the child is then killed for real.
+                const thrown = await runWith(function (signal) {
+                    realKill.call(this, signal);
+                    throw Object.assign(new Error('kill EINVAL'), { code: 'EINVAL' });
+                });
+                assert.equal(thrown.timedOut, true, JSON.stringify(thrown));
+                assert.match(String(thrown.error), /^timeout after 400ms; SIGKILL failed: kill EINVAL/);
+            } finally { process.env.FAKE_WHISPER_MODE = 'good'; delete process.env.FAKE_WHISPER_INFO; }
+        });
+
         if (failures.length) throw new Error(`review points failing:\n  ${failures.join('\n  ')}`);
-        console.log('speech-bench: normalization, parakeet tokens, whisper JSON, bounded timeout, silence vs failure, corpus rejection, review points 1-5');
+        console.log('speech-bench: normalization, parakeet tokens, whisper JSON, bounded timeout, silence vs failure, corpus rejection, review points 1-5, auto-requires-resolved-language, timeout-status-on-cleanup-error');
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });
