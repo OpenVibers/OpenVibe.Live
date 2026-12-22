@@ -475,7 +475,7 @@ function document(relPath) {
  * by the hash of their exact contents instead of 'unsafe-inline'. The enforced policy (helmet in
  * server/index.js) still allows unsafe-inline; this runs alongside it so violations are reported to
  * /api/csp-report before anything is enforced. Inline event handlers (onclick=…) are still allowed
- * here — they are the next thing to remove (docs/security.md#csp).
+ * here — they are the next thing to remove (SECURITY_AUDIT.md#3-content-security-policy-status).
  */
 const _cspCache = new Map();
 function cspReportOnly(html) {
