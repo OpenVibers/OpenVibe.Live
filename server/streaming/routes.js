@@ -2727,7 +2727,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
     // but do not send another cross-site go-live toast or chat link.
     if (!awaitOpenrePublication) {
         const liveEvents = require('./live-events');
-        if (await liveEvents.shouldAnnounceGoLive(stream, req.user)) {
+        if (await require('./announce-gate').shouldAnnounceGoLive(stream, req.user)) {
             try { liveEvents.announceGoLive(stream, req.user); } catch { /* */ }
         }
     }

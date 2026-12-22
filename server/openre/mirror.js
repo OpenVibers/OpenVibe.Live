@@ -114,7 +114,7 @@ async function apply(event) {
                 const stream = await db.getCurrentBroadcastAnnounceStream(streamId);
                 if (stream) {
                     const liveEvents = require('../streaming/live-events');
-                    if (await liveEvents.shouldAnnounceGoLive(stream, user)) {
+                    if (await require('../streaming/announce-gate').shouldAnnounceGoLive(stream, user)) {
                         try { liveEvents.announceGoLive(stream, user, { onlyCurrent: true }); } catch { /* */ }
                     }
                     void verifyPredecessor(stream).catch(logProofError);
@@ -263,7 +263,7 @@ async function announceIfConfirmed(streamId) {
     const owner = await db.getUserById(stream.user_id);
     if (owner) {
         const liveEvents = require('../streaming/live-events');
-        if (await liveEvents.shouldAnnounceGoLive(stream, owner)) await liveEvents.announceGoLive(stream, owner, { wakeUnannounced: true });
+        if (await require('../streaming/announce-gate').shouldAnnounceGoLive(stream, owner)) await liveEvents.announceGoLive(stream, owner, { wakeUnannounced: true });
     }
 }
 

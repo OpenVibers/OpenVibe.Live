@@ -279,7 +279,7 @@ class RTMPServer extends EventEmitter {
                 // On reconnect after actual media, keep the usual repeat SSE so existing players recover.
                 if (!rtmpStream || rtmpStream.media_seen_at || !await db.isOpenreReservation(streamId)) {
                     const liveEvents = require('./live-events');
-                    if (await liveEvents.shouldAnnounceGoLive(stream || { id: streamId }, resolvedUser)) {
+                    if (await require('./announce-gate').shouldAnnounceGoLive(stream || { id: streamId }, resolvedUser)) {
                         liveEvents.announceGoLive(stream || { id: streamId }, resolvedUser);
                     }
                 }

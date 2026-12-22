@@ -60,19 +60,6 @@ const RETRY_MS = [250, 750, 1500];
 const { setTimeout: delay } = require('node:timers/promises');
 const positiveId = (value) => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
-/**
- * Whether a go-live should announce. A same-owner camera PIP of a live host does not send a second channel
- * announcement; a cross-user PiP (a co-host's slot) announces its own channel like any stream. Lookup failures
- * fail open so a database blip never blocks the announcement.
- */
-async function shouldAnnounceGoLive(stream, streamer) {
-    try {
-        const db = require('../db/database');
-        const uid = (streamer && (streamer.id || streamer.user_id)) || (stream && stream.user_id) || null;
-        return !(await db.isLivePipOfSameOwner(stream, uid));
-    } catch { return true; }
-}
-
 function announceGoLive(stream, streamer, { onlyCurrent = false, wakeUnannounced = false } = {}) {
     const id = positiveId(stream && stream.id);
     if (!id) return Promise.resolve();
@@ -376,4 +363,4 @@ function closeAll() {
     clients.clear();
 }
 
-module.exports = { subscribe, broadcast, announceGoLive, shouldAnnounceGoLive, postLiveLink, postResumeCard, retryPendingResumeCards, start, closeAll, clientCount: () => clients.size };
+module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, postResumeCard, retryPendingResumeCards, start, closeAll, clientCount: () => clients.size };

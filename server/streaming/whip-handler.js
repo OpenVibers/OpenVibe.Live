@@ -627,7 +627,7 @@ async function autoCreateWhipSession(managedStream, user) {
 
         // Fire-and-forget side effects
         const liveEvents = require('./live-events');
-        if (await liveEvents.shouldAnnounceGoLive(stream || { id: streamId }, user)) {
+        if (await require('./announce-gate').shouldAnnounceGoLive(stream || { id: streamId }, user)) {
             try { liveEvents.announceGoLive(stream || { id: streamId }, user); } catch { /* */ }
         }
         if (chatRelayService) {
