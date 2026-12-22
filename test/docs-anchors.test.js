@@ -1,10 +1,13 @@
 'use strict';
 
-// Every docs link anchor lands on a real heading (plan card 39, SEARCH-04): a link such as /docs/whip#x,
-// whip.md#x or #x must name a heading id on that doc, both on the rendered page /docs/<name> (its table of
-// contents included) and on its Markdown twin /docs/<name>.md, whose anchors follow the same GitHub slugs.
-// Links to the docs from the rest of the site (the home's broadcast chips, llms.txt, the publisher page,
-// READMEs and code comments) are held to the same rule. A renamed heading fails here, not in a reader's tab.
+// Every docs link anchor lands on a real heading (plan card 39, SEARCH-04). A link is judged where it lands, not where
+// it is written: it is resolved as a browser resolves it (against /docs/<name> on a page, /docs/<name>.md on a twin;
+// queries, trailing slashes, ./ and ../docs/ included), and then its destination decides which headings count:
+//   /docs/<name>[/][?…]#x                       the rendered page: the id attributes it actually serves
+//   /docs/<name>.md[?…]#x, GitHub docs/<name>.md  the Markdown: GitHub's slugs of each heading's rendered label
+// Links to other sites, other repositories or other GitHub refs are not ours to check and are left alone. Links to the
+// docs from the rest of the site (the home's broadcast chips, llms.txt, the publisher page, READMEs, code comments)
+// go through the same resolver. A renamed heading fails here, not in a reader's tab.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -12,79 +15,179 @@ const path = require('path');
 const { _renderMarkdown: render, _renderPage: renderPage, _twinMarkdown: twin } = require('../server/docs/routes');
 
 const ROOT = path.join(__dirname, '..');
-const GITHUB_DOCS = 'https://github.com/OpenVibers/OpenVibe.Live/blob/main/docs/';
+const SITE = 'https://openvibe.live';
+const REPO_BLOB = 'https://github.com/OpenVibers/OpenVibe.Live/blob/main/';
 
-const idsOf = (html) => new Set([...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]));
+const pageUrl = (name) => `${SITE}${name === 'README' ? '/docs' : `/docs/${name}`}`;
+const twinUrl = (name) => `${SITE}${name === 'README' ? '/docs.md' : `/docs/${name}.md`}`;
+const unescape = (s) => String(s).replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
 
-/** The doc and anchor a link points at, or null when it is not an anchored link to a doc. */
-function anchorTarget(href, fromDoc) {
-    const raw = String(href).replace(/&amp;/g, '&');
-    const hash = raw.indexOf('#');
-    if (hash < 0) return null;
-    const target = raw.slice(0, hash);
-    let anchor = raw.slice(hash + 1);
+/**
+ * Where a link lands, as { kind, doc, anchor }: kind 'page' (the HTML at /docs/<doc>), 'twin' (/docs/<doc>.md) or
+ * 'github' (docs/<doc>.md on this repository's main branch); null for a link with no anchor or one that leaves the docs.
+ */
+function destination(href, base) {
+    let url;
+    try { url = new URL(unescape(href), base); } catch { return null; }
+    if (url.hash.length < 2 || !/^https?:$/.test(url.protocol)) return null;
+    let anchor = url.hash.slice(1);
     try { anchor = decodeURIComponent(anchor); } catch { /* compared as written */ }
-    if (target === '') return { doc: fromDoc, anchor };
-    let rest = target;
-    if (rest.startsWith(GITHUB_DOCS)) return { doc: rest.slice(GITHUB_DOCS.length).replace(/\.md$/, ''), anchor };
-    rest = rest.replace(/^https?:\/\/openvibe\.live(?=\/)/i, '');
-    if (/^\/docs(?:\.md)?$/.test(rest)) return { doc: 'README', anchor };
-    const onSite = rest.match(/^\/docs\/([a-z0-9-]+)(?:\.md)?$/i);
-    if (onSite) return { doc: onSite[1], anchor };
-    const relative = rest.match(/^(?:\.\/)?([a-z0-9-]+)\.md$/i);
-    if (relative) return { doc: relative[1], anchor };
+    const host = url.hostname.toLowerCase();
+    if (host === 'openvibe.live') {
+        // Express routes without strict routing, so /docs/whip/ is /docs/whip; the query never picks the page.
+        const p = url.pathname.replace(/(.)\/$/, '$1');
+        if (p === '/docs') return { kind: 'page', doc: 'README', anchor };
+        if (p === '/docs.md') return { kind: 'twin', doc: 'README', anchor };
+        const m = p.match(/^\/docs\/(.+)$/);
+        if (!m) return null;
+        const twinDoc = m[1].match(/^(.+)\.md$/);
+        return twinDoc ? { kind: 'twin', doc: twinDoc[1], anchor } : { kind: 'page', doc: m[1], anchor };
+    }
+    if (host === 'github.com') {
+        const m = url.pathname.match(/^\/openvibers\/openvibe\.live\/(?:blob|tree)\/main\/docs\/(.+)$/i);
+        if (!m) return null;
+        return { kind: 'github', doc: m[1].replace(/\.md$/, ''), anchor };
+    }
     return null;
 }
+
+/** A heading's label as GitHub renders it: code by its characters, a link or image by its text, emphasis dropped. */
+function markdownLabel(src) {
+    const codes = [];
+    return String(src)
+        .replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, __, code) => { codes.push(code.trim()); return `\u0000${codes.length - 1}\u0000`; })
+        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/<(https?:\/\/[^>\s]+)>/g, '$1')
+        .replace(/<[^>]+>/g, '')
+        .replace(/(\*\*|__)(.+?)\1/g, '$2')
+        .replace(/(^|[^\w*])[*_]([^*_\s][^*_]*?)[*_](?=[^\w*]|$)/g, '$1$2')
+        .replace(/\\([!-/:-@[-`{-~])/g, '$1')
+        .replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)])
+        .trim();
+}
+
+/** GitHub's heading ids for a doc (github-slugger over each ATX heading's rendered label, code fences skipped), in order. */
+function githubIds(md) {
+    const ids = [];
+    const used = new Set();
+    let fence = null;
+    for (const line of String(md).replace(/\r\n?/g, '\n').split('\n')) {
+        const f = line.match(/^ {0,3}(`{3,}|~{3,})/);
+        if (f) {
+            if (!fence) fence = f[1];
+            else if (f[1][0] === fence[0] && f[1].length >= fence.length && /^ {0,3}(`+|~+)\s*$/.test(line)) fence = null;
+            continue;
+        }
+        if (fence) continue;
+        const h = line.match(/^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
+        if (!h) continue;
+        const base = markdownLabel(h[1]).toLowerCase().replace(/[^\p{L}\p{M}\p{N}\p{Pc} -]/gu, '').replace(/ /g, '-');
+        let id = base;
+        for (let n = 1; used.has(id); n++) id = `${base}-${n}`;
+        used.add(id);
+        ids.push(id);
+    }
+    return ids;
+}
+
+const idsOf = (html) => new Set([...html.matchAll(/\sid="([^"]+)"/g)].map(m => unescape(m[1])));
+const headingIdsOf = (html) => [...html.matchAll(/<h[1-6] id="([^"]+)"/g)].map(m => unescape(m[1]));
 
 /** Markdown with fenced and inline code taken out: a link written inside code is text, not a link. */
 const outsideCode = (md) => String(md).replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[ \t]*$/gm, '').replace(/`[^`\n]+`/g, '');
 
-/**
- * Dead anchors across a set of docs (name → Markdown): on each rendered page (headings, table of contents and
- * links) and on each Markdown twin, a link whose doc does not exist or whose anchor is no heading id there.
- */
-function deadAnchors(docs) {
-    const pageIds = {};
-    const twinIds = {};
+/** Each doc's anchors by destination: the page's served ids, and GitHub's ids for its Markdown (twin and blob). */
+function anchorSets(docs) {
+    const sets = { page: {}, twin: {}, github: {} };
     for (const [name, md] of Object.entries(docs)) {
-        pageIds[name] = idsOf(render(md).html);
-        twinIds[name] = idsOf(render(twin(md)).html);
+        sets.page[name] = idsOf(renderPage({ name, ...render(md) }));
+        sets.twin[name] = sets.github[name] = new Set(githubIds(md));
     }
-    const dead = [];
-    const check = (where, ids, href, fromDoc) => {
-        const t = anchorTarget(href, fromDoc);
-        if (!t) return;
-        if (!ids[t.doc]) dead.push(`${where}: ${href} (no doc ${t.doc})`);
-        else if (!ids[t.doc].has(t.anchor)) dead.push(`${where}: ${href} (no heading #${t.anchor} in ${t.doc})`);
-    };
-    for (const [name, md] of Object.entries(docs)) {
-        const page = renderPage({ name, ...render(md) });
-        for (const m of page.matchAll(/\shref="([^"]+)"/g)) check(`/docs/${name}`, pageIds, m[1], name);
-        for (const m of outsideCode(twin(md)).matchAll(/\]\(([^)\s]+)/g)) check(`/docs/${name}.md`, twinIds, m[1], name);
-    }
-    return { dead, pageIds };
+    return sets;
 }
 
-// ── The checker catches what it is for ──
+/** A dead link, described by where it is written and where it lands; null when it lands on a heading or leaves the docs. */
+function judge(sets, where, href, base) {
+    const d = destination(href, base);
+    if (!d) return null;
+    const ids = sets[d.kind][d.doc];
+    if (!ids) return `${where}: ${href} → ${d.kind} ${d.doc}#${d.anchor} (no doc ${d.doc})`;
+    return ids.has(d.anchor) ? null : `${where}: ${href} → ${d.kind} ${d.doc}#${d.anchor} (no heading)`;
+}
+
+/** Dead anchors across a set of docs (name → Markdown): every link on each rendered page and on each Markdown twin. */
+function deadAnchors(docs) {
+    const sets = anchorSets(docs);
+    const dead = [];
+    for (const [name, md] of Object.entries(docs)) {
+        const page = renderPage({ name, ...render(md) });
+        for (const m of page.matchAll(/\shref="([^"]+)"/g)) dead.push(judge(sets, `/docs/${name}`, m[1], pageUrl(name)));
+        const twinText = outsideCode(twin(md));
+        const twinLinks = [...twinText.matchAll(/\]\(([^)\s]+)/g), ...twinText.matchAll(/<(https?:\/\/[^>\s]+)>/g)];
+        for (const m of twinLinks) dead.push(judge(sets, `/docs/${name}.md`, m[1], twinUrl(name)));
+    }
+    return { dead: dead.filter(Boolean), sets };
+}
+
+// ── docs-anchors::destination-matrix-and-renamed-target ──
+// Every way a doc can point at another doc's heading, written on page a, judged on the page and on the twin.
 {
-    const { dead } = deadAnchors({
-        a: '# A\n\n## Real one\n\nSee [ok](#real-one), [gone](#gone), [b](b.md#here), [b2](b.md#nope) and `[code](#not-a-link)`.\n',
-        b: '# B\n\n## Here\n\n[back](/docs/a#real-one), [abs](https://openvibe.live/docs/a#missing), [none](c.md#x), [gh](https://github.com/OpenVibers/OpenVibe.Live/blob/main/docs/a.md#nowhere).\n',
-    });
-    const want = [
-        '/docs/a: #gone (no heading #gone in a)',
-        '/docs/a: /docs/b#nope (no heading #nope in b)',
-        '/docs/a.md: #gone (no heading #gone in a)',
-        '/docs/a.md: /docs/b.md#nope (no heading #nope in b)',
-        '/docs/b: https://openvibe.live/docs/a#missing (no heading #missing in a)',
-        '/docs/b: /docs/c#x (no doc c)',
-        '/docs/b: https://github.com/OpenVibers/OpenVibe.Live/blob/main/docs/a.md#nowhere (no heading #nowhere in a)',
-        '/docs/b.md: https://openvibe.live/docs/a#missing (no heading #missing in a)',
-        '/docs/b.md: /docs/c.md#x (no doc c)',
-        '/docs/b.md: https://github.com/OpenVibers/OpenVibe.Live/blob/main/docs/a.md#nowhere (no heading #nowhere in a)',
+    const G = 'https://github.com/OpenVibers/OpenVibe.Live/blob/main/docs/b.md#@';
+    const FORMS = [
+        // [as written in a.md, as the page serves it → where it lands, as the twin serves it → where it lands]
+        ['b.md#@', '/docs/b#@', 'page', '/docs/b.md#@', 'twin'],
+        ['./b.md#@', '/docs/b#@', 'page', '/docs/b.md#@', 'twin'],
+        ['../docs/b.md#@', '/docs/b#@', 'page', '/docs/b.md#@', 'twin'],
+        ['b.md?ref=x#@', '/docs/b?ref=x#@', 'page', '/docs/b.md?ref=x#@', 'twin'],
+        ['/docs/b#@', '/docs/b#@', 'page', '/docs/b#@', 'page'],
+        ['/docs/b/#@', '/docs/b/#@', 'page', '/docs/b/#@', 'page'],
+        ['/docs/b?utm=1#@', '/docs/b?utm=1#@', 'page', '/docs/b?utm=1#@', 'page'],
+        ['/docs/b.md#@', '/docs/b.md#@', 'twin', '/docs/b.md#@', 'twin'],
+        ['/docs/b.md?x=1#@', '/docs/b.md?x=1#@', 'twin', '/docs/b.md?x=1#@', 'twin'],
+        ['https://openvibe.live/docs/b#@', 'https://openvibe.live/docs/b#@', 'page', 'https://openvibe.live/docs/b#@', 'page'],
+        ['https://openvibe.live/docs/b/?q=1#@', 'https://openvibe.live/docs/b/?q=1#@', 'page', 'https://openvibe.live/docs/b/?q=1#@', 'page'],
+        ['https://openvibe.live/docs/b.md#@', 'https://openvibe.live/docs/b.md#@', 'twin', 'https://openvibe.live/docs/b.md#@', 'twin'],
+        [G, G, 'github', G, 'github'],
+        ['<https://openvibe.live/docs/b#@>', 'https://openvibe.live/docs/b#@', 'page', 'https://openvibe.live/docs/b#@', 'page'],
+        ['<https://openvibe.live/docs/b.md#@>', 'https://openvibe.live/docs/b.md#@', 'twin', 'https://openvibe.live/docs/b.md#@', 'twin'],
     ];
-    assert.deepStrictEqual(dead.sort(), want.sort(), 'a missing heading or doc is reported on the page and on its twin');
-    console.log('✅ the checker reports a dead anchor on the page and on its Markdown twin');
+    // Not ours: other sites' and other repositories' docs, and an old commit of this one. Never reported.
+    const EXTERNAL = '[n](https://openvibe.network/docs/b#nope) [c](https://github.com/OpenVibers/OpenVibe.Chat/blob/main/docs/b.md#nope) '
+        + '[sha](https://github.com/OpenVibers/OpenVibe.Live/blob/0123abc/docs/b.md#nope) [w](https://example.com/docs/b#nope) `[code](b.md#nope)`';
+    const link = (form, anchor, i) => (form.startsWith('<') ? form.replace('@', anchor) : `[l${i}](${form.replace('@', anchor)})`);
+    const docA = (anchors) => `# A\n\n## Here\n\nSee [top](#here), [index](/docs#start), [index/](/docs/#start), [index twin](/docs.md#start), [readme](README.md#start).\n\n${
+        anchors.map(anchor => FORMS.map(([form], i) => link(form, anchor, i)).join(' ')).join('\n\n')}\n\n${EXTERNAL}\n`;
+    const docB = (heading) => `# B\n\n## ${heading}\n\n## Set max_bitrate\n\n## The [WHIP](a.md) API\n\nText.\n`;
+    const README = '# Docs\n\n## Start\n\nThe index.\n';
+
+    // The renderer's heading ids are GitHub's, made from the rendered label: an underscore stays, a link counts by its text.
+    const b = docB('Old name');
+    assert.deepStrictEqual(headingIdsOf(render(b).html), ['b', 'old-name', 'set-max_bitrate', 'the-whip-api'], 'page ids from rendered labels');
+    assert.deepStrictEqual(githubIds(b), ['b', 'old-name', 'set-max_bitrate', 'the-whip-api'], 'GitHub ids from rendered labels');
+
+    // Every form, to every heading kind: nothing is dead, and nothing external is looked at.
+    const valid = deadAnchors({ README, a: docA(['old-name', 'set-max_bitrate', 'the-whip-api']), b });
+    assert.deepStrictEqual(valid.dead, [], `valid links reported:\n  ${valid.dead.join('\n  ')}`);
+
+    // The heading is renamed: every form is reported, from the page and from the twin, at the destination it lands on.
+    const renamed = deadAnchors({ README, a: docA(['old-name']), b: docB('New name') }).dead;
+    const want = FORMS.flatMap(([, pageHref, pageKind, twinHref, twinKind]) => [
+        `/docs/a: ${pageHref.replace('@', 'old-name')} → ${pageKind} b#old-name (no heading)`,
+        `/docs/a.md: ${twinHref.replace('@', 'old-name')} → ${twinKind} b#old-name (no heading)`,
+    ]);
+    assert.deepStrictEqual([...renamed].sort(), want.sort(), 'a renamed heading is reported in every form, page and twin');
+
+    // A link to an id only one side has is judged at its destination: the old non-GitHub id is dead on both.
+    const stale = deadAnchors({ README, a: '# A\n\n[p](/docs/b#set-maxbitrate) [t](/docs/b.md#set-maxbitrate) [n](c.md#x)\n', b }).dead;
+    assert.deepStrictEqual(stale.sort(), [
+        '/docs/a.md: /docs/b#set-maxbitrate → page b#set-maxbitrate (no heading)',
+        '/docs/a.md: /docs/b.md#set-maxbitrate → twin b#set-maxbitrate (no heading)',
+        '/docs/a.md: /docs/c.md#x → twin c#x (no doc c)',
+        '/docs/a: /docs/b#set-maxbitrate → page b#set-maxbitrate (no heading)',
+        '/docs/a: /docs/b.md#set-maxbitrate → twin b#set-maxbitrate (no heading)',
+        '/docs/a: /docs/c#x → page c#x (no doc c)',
+    ].sort());
+    console.log(`✅ docs-anchors::destination-matrix-and-renamed-target: ${FORMS.length} link forms land where a browser takes them`);
 }
 
 // ── Every shipped doc: page and twin ──
@@ -93,14 +196,21 @@ const docs = {};
 for (const file of fs.readdirSync(docsDir).filter(f => f.endsWith('.md'))) {
     docs[file.slice(0, -3)] = fs.readFileSync(path.join(docsDir, file), 'utf8');
 }
-const { dead, pageIds } = deadAnchors(docs);
+const { dead, sets } = deadAnchors(docs);
 assert.deepStrictEqual(dead, [], `docs links whose anchor is no heading:\n  ${dead.join('\n  ')}`);
+// Anchors copied from GitHub work on the site and back: each page's heading ids are GitHub's, in order.
+for (const [name, md] of Object.entries(docs)) {
+    assert.deepStrictEqual(headingIdsOf(render(md).html), githubIds(md), `docs/${name}.md: page heading ids are GitHub's`);
+}
 // The anchors linked from outside the site stay (the publisher page, llms.txt and the README point here).
-assert.ok(pageIds.whip.has('publishing-from-a-browser'), 'whip keeps #publishing-from-a-browser');
+assert.ok(sets.page.whip.has('publishing-from-a-browser'), 'whip keeps #publishing-from-a-browser');
 console.log(`✅ ${Object.keys(docs).length} docs: every anchor on each page and each Markdown twin names a real heading`);
 
 // ── Links into the docs from the rest of the site ──
-const DOC_LINK = /(?<![\w.-])(?:https?:\/\/openvibe\.live)?\/?docs\/([a-z0-9-]+)(?:\.md)?#([\w%-]+)/gi;
+// A URL, a site path (/docs…) or a repository path (docs/…, as READMEs and comments write them) that carries an anchor.
+// An ellipsis ends a URL in prose (AGENTS.md writes https://openvibe.live/docs/whip#… for "any anchor").
+const STOP = '\\s"\'`<>()\\[\\]{}\\\\|…';
+const LINKISH = new RegExp(`https?://[^${STOP}]+|(?<![\\w.\\/~-])(?:\\.{1,2}/)*/?docs(?:\\.md)?(?:[/?][^${STOP}]*)?#[^${STOP}]*`, 'g');
 // The renderer's own comments use made-up names (other-doc.md#x) to describe the rewrite rules.
 const SKIP = new Set(['server/docs/routes.js']);
 function* sourceFiles(dir) {
@@ -110,16 +220,29 @@ function* sourceFiles(dir) {
         else if (/\.(?:html|js|json|txt|md)$/.test(entry.name) && !SKIP.has(rel)) yield rel;
     }
 }
+/** The links into the docs a file's text holds, each resolved: a site path on the site, a repository path on GitHub. */
+function docLinksIn(text) {
+    const out = [];
+    for (const m of String(text).matchAll(LINKISH)) {
+        const href = m[0].replace(/[.,;:!?*]+$/, '');
+        const base = /^(?:https?:|\/)/.test(href) ? `${SITE}/` : REPO_BLOB;
+        if (destination(href, base)) out.push({ href, base });
+    }
+    return out;
+}
+// The scan's own matrix: what counts as a link into the docs, and what is someone else's.
+assert.deepStrictEqual(docLinksIn([
+    'href="/docs/whip#a" `${b}/docs/whip/?x=1#a` (docs/whip.md#a) see ./docs/whip.md#a. https://openvibe.live/docs.md#a,',
+    'https://openvibe.network/docs/whip#a https://github.com/OpenVibers/OpenVibe.Chat/blob/main/docs/whip.md#a /api/docs/x#a docs/whip.md',
+].join('\n')).map(l => l.href), ['/docs/whip#a', '/docs/whip/?x=1#a', 'docs/whip.md#a', './docs/whip.md#a', 'https://openvibe.live/docs.md#a']);
+
 const outside = [];
 let linked = 0;
 for (const rel of [...sourceFiles('public'), ...sourceFiles('server'), ...sourceFiles('scripts'), 'README.md', 'AGENTS.md', 'SETUP.md']) {
-    const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-    for (const m of text.matchAll(DOC_LINK)) {
+    for (const { href, base } of docLinksIn(fs.readFileSync(path.join(ROOT, rel), 'utf8'))) {
         linked++;
-        let anchor = m[2];
-        try { anchor = decodeURIComponent(anchor); } catch { /* as written */ }
-        if (!pageIds[m[1]]) outside.push(`${rel}: ${m[0]} (no doc ${m[1]})`);
-        else if (!pageIds[m[1]].has(anchor)) outside.push(`${rel}: ${m[0]} (no heading #${anchor})`);
+        const miss = judge(sets, rel, href, base);
+        if (miss) outside.push(miss);
     }
 }
 assert.ok(linked >= 5, `the scan found the site's docs links (${linked})`);

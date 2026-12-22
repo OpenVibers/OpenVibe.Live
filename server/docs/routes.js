@@ -34,13 +34,13 @@ function escapeHtml(text) {
         .replace(/"/g, '&quot;');
 }
 
-// GitHub-style heading anchor: lowercase, drop punctuation, spaces → hyphens.
+// GitHub-style heading anchor (github-slugger): lowercase, drop punctuation but keep "_" and "-", each space a hyphen.
+// It is made from the heading's rendered label, as GitHub does: a link in a heading counts by its text, code by its
+// characters, so "The [WHIP](whip.md) API" is "the-whip-api" and "`max_bitrate`" is "max_bitrate" on both sites.
 function slugify(text, used) {
     const base = String(text)
         .toLowerCase()
-        .replace(/<[^>]+>/g, '')
-        .replace(/&[a-z]+;|&#\d+;/g, '')
-        .replace(/[^\p{L}\p{N}\s-]/gu, '')
+        .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\s-]/gu, '')
         .trim()
         // Each space becomes a hyphen — GitHub does not collapse runs, so "VODs & Clips"
         // is "vods--clips" there, and anchors must round-trip between the two.
@@ -52,20 +52,29 @@ function slugify(text, used) {
     return slug;
 }
 
+/** The text a reader sees for rendered inline HTML: tags dropped, the escapes undone. */
+function labelOf(html) {
+    return String(html).replace(/<[^>]+>/g, '')
+        .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+
+// A relative link to another doc: name.md, ./name.md or ../docs/name.md, with any query and anchor after it.
+const LOCAL_DOC = /^(?:\.\/|\.\.\/docs\/)?([a-z0-9-]+)\.md((?:\?[^#]*)?(?:#.*)?)$/i;
+
 /**
  * Rewrite a link target from the Markdown source so it works from /docs/<name>:
- *   other-doc.md#x     → /docs/other-doc#x   (served here)
+ *   other-doc.md#x     → /docs/other-doc#x   (served here; also ./other-doc.md, ../docs/other-doc.md, ?query)
  *   ../public/x.html   → /x.html             (served from the web root)
  *   ../SETUP.md, hardware/README.md, …       → the GitHub blob URL
  * Absolute URLs and same-page anchors pass through untouched.
  */
 function rewriteHref(href) {
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(href)) return href;
+    const docMatch = href.match(LOCAL_DOC);
+    if (docMatch) return `/docs/${docMatch[1]}${docMatch[2]}`;
     const [target, hash] = href.split('#');
     const anchor = hash ? `#${hash}` : '';
     const clean = target.replace(/^\.\//, '');
-    const docMatch = clean.match(/^([a-z0-9-]+)\.md$/i);
-    if (docMatch) return `/docs/${docMatch[1]}${anchor}`;
     const publicMatch = clean.match(/^\.\.\/public\/(.+)$/);
     if (publicMatch) return `/${publicMatch[1]}${anchor}`;
     const repoPath = clean.startsWith('../') ? clean.slice(3) : `docs/${clean}`;
@@ -139,7 +148,7 @@ function renderMarkdown(markdown) {
             flushParagraph(para);
             const level = heading[1].length;
             const html = renderInline(escapeHtml(heading[2]));
-            const id = slugify(heading[2], usedSlugs);
+            const id = slugify(labelOf(html), usedSlugs);
             if (level === 1 && title === null) title = heading[2];
             if (level === 2) headings.push({ id, text: heading[2] });
             out.push(`<h${level} id="${id}">${html}<a class="anchor" href="#${id}" aria-label="Link to this section">#</a></h${level}>`);
@@ -351,9 +360,8 @@ function sendDoc(req, res, name) {
 /** A relative link in a doc's Markdown as its twin serves it: another doc is that doc's twin (whip.md → /docs/whip.md). */
 function twinHref(href) {
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(href)) return href;
-    const [target, hash] = href.split('#');
-    const doc = target.replace(/^\.\//, '').match(/^([a-z0-9-]+)\.md$/i);
-    return doc ? `${pagePath(doc[1])}.md${hash ? `#${hash}` : ''}` : rewriteHref(href);
+    const doc = href.match(LOCAL_DOC);
+    return doc ? `${pagePath(doc[1])}.md${doc[2]}` : rewriteHref(href);
 }
 
 /** A doc's own Markdown with its relative links made absolute; links inside fenced code are text and stay. */
