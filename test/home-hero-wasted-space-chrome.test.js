@@ -49,7 +49,10 @@ function measure() {
         positions: [box('.hero-tagline').top, box('.hero-tagline').height, say.getBoundingClientRect().top, controls.top, go.top, grid.offsetTop, note.top],
         fill: style.backgroundColor, image: style.backgroundImage, border: style.borderWidth, shadow: style.boxShadow,
         lines: rows.size,
-        tails: box('#hero-tagline-generated').bottom - title.bottom,   // the font's descent inside the box that clips
+        cut: ['#hero-tagline-generated', '#hero-quip'].filter(s => {   // a box that hides part of its words
+            const el = document.querySelector(s);
+            return getComputedStyle(el).overflowY !== 'visible' && el.scrollHeight > el.clientHeight;
+        }),
         phrase: get('#hero-rotate').textContent, chips, viewport: document.documentElement.clientWidth, grid: getComputedStyle(grid).display,
         bottom: note.bottom, bar: get('.ovnav-appbar')?.getBoundingClientRect().top
     };
@@ -102,7 +105,7 @@ function cardsOverHeadline() {
                 assert.ok(m.gaps.every(g => g >= -1 && g <= 32), width + 'px visible gaps: ' + m.gaps);
                 assert.deepEqual([m.fill, m.image, m.border, m.shadow], ['rgba(0, 0, 0, 0)', 'none', '0px', 'none']);
                 assert.ok(m.lines <= 2, 'full headline fits in two lines: ' + m.phrase);
-                assert.ok(m.tails >= 0, 'the tails of g, p and y are not cut off: ' + m.tails);
+                assert.deepEqual(m.cut, [], 'no word and no tail of g, p or y is cut off');
                 assert.deepEqual(m.positions, positions || m.positions, 'rotating copy keeps its neighbours still');
                 positions = m.positions;
                 seen.add(m.phrase);

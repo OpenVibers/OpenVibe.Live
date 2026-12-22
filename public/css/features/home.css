@@ -1954,19 +1954,16 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero .hero-tagline {
     font-size: clamp(1.65rem, 4vw, 2.5rem); font-weight: 750; letter-spacing: -.035em; line-height: 1.1;
     color: var(--text-primary); text-wrap: balance; overflow-wrap: anywhere;
-    height: 2lh; width: 100%; max-width: 26ch; margin: 0 auto 8px;
-    display: grid; grid-template-rows: minmax(0, 1fr); align-items: center;
+    min-height: calc(2lh + 1px); width: 100%; max-width: 26ch; margin: 0 auto 8px;   /* 1px: two real lines round up a hair */
+    display: grid;
 }
-.hero-tagline > span, .hero .hero-quip {
-    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
-    block-size: 100%; align-content: center;
-}
-/* The clamp cuts at the padding edge: this much room keeps the tails of g, p and y, and moves nothing. */
-.hero-tagline > span { padding-block: .2em; margin-block: -.2em; block-size: calc(100% + .4em); }
+/* Two lines are kept free; a longer line shrinks, then takes the room it needs (app-home.js). It's never cut. The line
+   fills its place and centres its words, so a one-line headline after a two-line one moves no box. */
+.hero-tagline > span { display: block; align-content: center; }
 .hero-tagline > [hidden], .hero-tagline .is-standby { display: none; }
 .hero-rotate { color: var(--accent-light); }
 .hero-say {
-    display: grid; grid-template-rows: 2.6em 24px; align-items: center;
+    display: grid; grid-template-rows: minmax(2.6em, auto) 24px; align-items: center;
     font-size: 15px; margin: 0 auto 16px; max-width: 56ch;
 }
 .hero .hero-quip {

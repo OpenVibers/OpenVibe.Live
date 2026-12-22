@@ -159,6 +159,9 @@ function _setHeroAudience(copy, phrase) {
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
     if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
+    // screen moves (Chrome counted the old " for " as a layout shift).
+    for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);
     copy.authored.classList.toggle('is-standby', !!phrase);
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
@@ -166,22 +169,39 @@ function _setHeroAudience(copy, phrase) {
     _fitHeroHeadline(copy);
 }
 
-// Measure the visible span at the current column width, including the loaded theme font.
+// Shrink the visible line until it sits in two lines at the current column width and theme font. A long or localized
+// line stops at a readable size and wraps on: it's never cut.
 function _fitHeroHeadline(copy) {
     const line = copy.generated?.hidden ? copy.authored : copy.generated;
     if (!line?.clientWidth) return;
     line.style.removeProperty('font-size');
+    line.style.alignSelf = 'center';   // its own height, not its place's
     const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05;
-    line.style.webkitLineClamp = 'unset';
-    line.style.blockSize = 'max-content';
     const style = getComputedStyle(line);
     let size = parseFloat(style.fontSize);
-    while (size > floor && line.offsetHeight > 2.6 * parseFloat(style.lineHeight)) {   // two lines and the padding, not a third line
+    while (size > floor && line.offsetHeight > 2.5 * parseFloat(style.lineHeight)) {   // a third line
         size = Math.max(floor, size - 2);
         line.style.fontSize = size + 'px';
     }
-    line.style.removeProperty('block-size');
-    line.style.removeProperty('-webkit-line-clamp');
+    line.style.removeProperty('align-self');
+}
+
+// Keep room for the tallest line of the whole batch, so that a rotation never moves what is below. An ordinary batch
+// needs no more than the two lines the styles keep free.
+function _reserveHeroCopy(copy) {
+    const boxes = [[copy.audience, copy.authored?.parentElement], [copy.quip, copy.quip.node]];
+    for (const [track, box] of boxes) {
+        // A page someone comes back to shows its last batch: its room stays until an answer brings another, or none.
+        if (!box || (!track.values.length && track.kept === track.values)) continue;
+        track.kept = track.values;
+        box.style.removeProperty('min-height');
+        if (!track.values.length) continue;
+        const shown = track.node.textContent;
+        const heights = track.values.map((value) => { track.show(value); return box.getBoundingClientRect().height; });
+        track.show(track.values.includes(shown) ? shown : track.values[track.index]);
+        const tallest = Math.max(...heights);
+        if (tallest > Math.min(...heights) + 1) box.style.minHeight = tallest + 'px';
+    }
 }
 
 function _stopHeroCopyTimers(copy) {
@@ -197,7 +217,8 @@ function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
     const motion = document.documentElement.dataset.ovMotion;
-    const calm = motion === 'reduced' || window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // The device's own setting decides only for Auto: someone who chose Full gets Full.
+    const calm = motion === 'reduced' || (motion !== 'full' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     const stopped = _heroCopyPaused || motion === 'off';
     for (const track of copy.tracks) {
         if (!track.node) continue;
@@ -230,6 +251,7 @@ function _syncHeroCopy(view) {
             }
         }, track.interval * (calm ? 2 : 1));
     }
+    if (copy.tracks.some(t => t.node && t.kept !== t.values)) _reserveHeroCopy(copy);
     if (copy.button) {
         copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
@@ -239,7 +261,8 @@ function _syncHeroCopy(view) {
 
 function _mountHeroCopy(view) {
     const find = id => view.page.querySelector('#' + id);
-    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: [], index: 0 });
+    const none = [];
+    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: none, kept: none, index: 0 });
     const audience = track('hero-rotate', 3000, 1);
     const quip = track('hero-quip', 5000, .92);
     const copy = view.copy = {
@@ -247,8 +270,13 @@ function _mountHeroCopy(view) {
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
     if (copy.authored) {
-        const fit = () => _fitHeroHeadline(copy);
-        copy.resize = new ResizeObserver(fit);
+        let width = 0;
+        const fit = () => { _fitHeroHeadline(copy); _reserveHeroCopy(copy); };
+        copy.resize = new ResizeObserver(([box]) => {   // a new height is its own doing: only a new width is news
+            if (box.contentRect.width === width) return;
+            width = box.contentRect.width;
+            fit();
+        });
         copy.resize.observe(copy.authored.parentElement);
         document.fonts.ready.then(() => { if (_heroSlogansCurrent(view)) fit(); });
     }
@@ -1554,7 +1582,8 @@ function _ovnetOpenMenu(line) {
     if (!menu) return;
     const bar = document.querySelector('.openvibe-navbar.ovnav-hide');
     if (bar) bar.classList.remove('ovnav-hide');
-    const still = document.documentElement.dataset.ovMotion === 'off' || (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const motion = document.documentElement.dataset.ovMotion;
+    const still = motion === 'off' || (motion !== 'full' && window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
     const press = () => {
         menu.classList.add('ovnet-point');
         setTimeout(() => { menu.classList.remove('ovnet-point'); }, 900);
