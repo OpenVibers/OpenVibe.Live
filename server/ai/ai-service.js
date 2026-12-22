@@ -56,12 +56,14 @@ let _lastProblem = null;
 function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
-async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null) {
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, why = null) {
+    // `why` (optional) keeps the status and AI's own code and words when the answer is null, whatever they say (AI-ROUTE-02).
+    const note = (o) => { if (why) Object.assign(why, { status: 0, code: '', detail: '', retry_after_seconds: null, sent: false }, o); };
     let headers;
-    try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return null; }
+    try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); note({ code: 'ai.no_token', detail: e.message }); return null; }
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
     // billable run POST (nor its 401 retry).
-    if (guard && !await guard()) return null;
+    if (guard && !await guard()) { note({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
     let res;
     try {
         res = await fetch(`${baseUrl()}${path}`, {
@@ -70,19 +72,32 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
             body: body ? JSON.stringify(body) : undefined,
             signal: AbortSignal.timeout(timeoutMs),
         });
-    } catch (e) { warn(`${method} ${path} failed: ${e.message}`); return null; }
+    } catch (e) {
+        warn(`${method} ${path} failed: ${e.message}`);
+        // A timeout means the request went out and nobody knows how it ended; a refused connection sent nothing.
+        const timedOut = !!e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+        note({ code: timedOut ? 'ai.timeout' : 'ai.unreachable', detail: String(e && e.message || e).slice(0, 300), sent: timedOut });
+        return null;
+    }
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
-        if (guard && !await guard()) return null;
+        if (guard && !await guard()) { note({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true, guard);
+        return await _fetchJson(method, path, body, timeoutMs, true, guard, why);
     }
-    if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); return null; }
+    const answered = () => note({
+        status: res.status, sent: true,
+        code: String((json && json.code) || (res.status === 429 ? 'quota.exceeded' : `http.${res.status}`)).slice(0, 80),
+        detail: String((json && (json.detail || json.message)) || `HTTP ${res.status}`).slice(0, 400),
+        retry_after_seconds: Number(res.headers.get('retry-after')) || null,
+    });
+    if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); answered(); return null; }
     if (!res.ok && res.status !== 202) {
         // AI is resting (ai.resting): keep its sentence so a product can show it instead of "could not answer".
         if (res.status === 503 && json && json.code === 'ai.resting') _lastProblem = { ...RESTING, retry_after_seconds: Number(res.headers.get('retry-after')) || null };
         // The code and AI's own detail (it names the workflow a 403 refused, 11-15: nine namespace_denied a day, unnamed).
         warn(`${method} ${path} returned ${res.status} ${(json && json.code) || ''}${json && json.detail ? `: ${String(json.detail).slice(0, 160)}` : ''}`);
+        answered();
         return null;
     }
     return json;
@@ -90,27 +105,43 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
 
 /**
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
- * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
+ * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs, explain }
+ *
+ * `explain: true` (AI-ROUTE-02) never answers null for an AI that is on: a run that could not be created or read is
+ * { id, status: 'unanswered', phase: 'create'|'poll', in_flight, error: { status, code, detail, retry_after_seconds } }
+ * with AI's own status and code. in_flight is true when the work may still be running under the idempotency key (the
+ * run exists and its poll failed, or the create timed out): the caller asks again with the same key. A run still
+ * queued or running at the deadline comes back as it is, as before.
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, explain = false } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
+    const why = explain ? {} : null;
     const created = await _fetchJson('POST', `/api/v1/runs?wait=${wait}`, {
         workflow, input, target: target || undefined, attribution: attribution || undefined, idempotency_key: idempotencyKey || undefined,
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
-    }, wait + 15000, false, guard);
+    }, wait + 15000, false, guard, why);
     let r = created && created.run;
-    if (!r) return null;
+    if (!r) {
+        if (!explain) return null;
+        const error = why && why.code ? why : { status: 502, code: 'run.missing', detail: 'AI answered without a run', retry_after_seconds: null, sent: true };
+        return { id: null, status: 'unanswered', phase: 'create', in_flight: !!(error.sent && !error.status), error };
+    }
     // Still queued/running after the wait: poll (the service caps a wait at 60 s; pollMs keeps polling longer,
     // for work like a transcript window that takes minutes).
     const deadline = Date.now() + Math.max(wait, Math.min(30 * 60000, Number(pollMs) || 0));
     while (!TERMINAL.has(r.status) && Date.now() < deadline) {
         await new Promise(res => setTimeout(res, 1000));
-        const again = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(r.id)}`, null, 15000);
-        if (!again || !again.run) return null;
+        const pollWhy = explain ? {} : null;
+        const again = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(r.id)}`, null, 15000, false, null, pollWhy);
+        if (!again || !again.run) {
+            if (!explain) return null;
+            // The run exists and was not seen to end: it is still the caller's work, under the same key.
+            return { id: r.id, status: 'unanswered', phase: 'poll', in_flight: true, last_status: r.status, error: pollWhy && pollWhy.code ? pollWhy : { status: 502, code: 'run.missing', detail: 'AI answered without the run', retry_after_seconds: null, sent: true } };
+        }
         r = again.run;
     }
     if (r.error && r.error.code === 'ai.resting') _lastProblem = { ...RESTING, detail: r.error.detail || RESTING.detail };
@@ -214,16 +245,23 @@ async function image(o = {}) {
                 body: JSON.stringify(body),
                 signal: AbortSignal.timeout(Math.max(10_000, Math.min(300_000, Number(o.timeoutMs) || 150000))),
             });
-        } catch (e) { return { ok: false, status: 0, code: 'ai.unreachable', detail: e.message }; }
+        } catch (e) {
+            // A timeout: the request went out and the run may still be making the picture under the same key.
+            const timedOut = !!e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+            return { ok: false, status: 0, code: timedOut ? 'ai.timeout' : 'ai.unreachable', detail: String(e && e.message || e).slice(0, 400), in_flight: timedOut };
+        }
         if (res.status === 401 && !retried) { principal.invalidate(AUDIENCE); return await once(true); }
         const json = await res.json().catch(() => null);
         if (!res.ok || !json || !Array.isArray(json.data)) {
             const err = (json && (json.error && typeof json.error === 'object' ? json.error : json)) || {};
+            const code = String(err.code || (json && json.code) || 'ai.image_failed').slice(0, 80);
             return {
-                ok: false, status: res.status,
-                code: String(err.code || (json && json.code) || 'ai.image_failed').slice(0, 80),
+                ok: false, status: res.status, code,
                 detail: String(err.message || err.detail || `HTTP ${res.status}`).slice(0, 400),
                 retry_after_seconds: Number(res.headers.get('retry-after')) || null,
+                // AI's image route answers a run still running after its wait as 504 run.timeout, or as 503 run.failed with
+                // no error of the run's own: the run is not over, and the same key gets it back (AI-ROUTE-02).
+                in_flight: res.status === 504 || code === 'run.timeout' || (res.status === 503 && code === 'run.failed'),
             };
         }
         const img = json.data.find((d) => d && (d.b64_json || d.url));

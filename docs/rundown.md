@@ -73,12 +73,26 @@ the feed; until it exists (or when it is refused) the stream's own thumbnail is 
   it writes an episode; a second write never makes a second picture, and an episode deleted with its write-up takes
   its row with it.
 - **Due-based, not a loop.** `server/rundown/pictures.js` runs every minute and claims at most one due row. A network
-  failure waits 15 minutes, then 30, 60, 120 and is final after four attempts; the same `Idempotency-Key` is reused
-  while a picture is retried, so a storage failure never pays the provider twice. A provider's safety refusal is
-  final at once. A worker that dies after claiming a row releases it after five minutes.
-- **The month's cap.** `rundown_picture_monthly_cap_usd` is checked before each request against the USD that finished
-  pictures cost this UTC month; a cap that is reached leaves the row pending until the next month. The cap is also
-  sent as the run's ceiling, so the provider cannot be asked for more than is left.
+  failure waits 15 minutes, then 30, 60, 120 and is final after four attempts. A worker that dies after claiming a row
+  releases it after five minutes.
+- **What a failure means** is read from its code and HTTP status first and its words last, and the row's error keeps
+  both (`… [policy.floor_refused 503]`). A refusal by code (`policy.floor_refused`, OpenAI's `moderation_blocked` …) or
+  a provider's safety refusal is final at once and is never asked of another route. Waits are not tries: the month's
+  cap, a daily allowance (the next UTC day), any other spent allowance or rate limit (its `Retry-After`, or 15
+  minutes) and work still running.
+- **One key per piece of work** (migration `0079`). Each new ask gets a new `Idempotency-Key`; the row keeps it only
+  while that work is not over: a run still running after its wait, a poll that failed, or a request that timed out is
+  asked again with the same key two minutes later, uncounted, for up to an hour (then it is a counted try), and a
+  picture that was paid for but not stored is asked again under its key, so it is never bought twice. A key whose work
+  ended (refused, failed, unanswered) is never asked again: OpenVibe.AI keeps a run per key for good, failed ones too.
+  Each claim carries a token every write checks, so a result that comes back after an owner's remake or a desk rewrite
+  never lands on the newer row; a remake while work is still running answers 409 until it ends.
+- **The month's cap.** `rundown_picture_monthly_cap_usd` is checked before each request against what this UTC month
+  has paid for: `rundown_picture_charges`, one row per idempotency key written the moment the work is paid, so a
+  picture whose storing failed, or a row later remade or deleted, still counts, and a replay is never counted twice.
+  A cap that is reached leaves the row pending (or a picture waiting for its art) until the next month without using
+  a try. What is left of the cap is sent as the ceiling to the chosen model and to the network route alike, so neither
+  can be asked for more than is left.
 - **AI and Media.** The image is asked for through OpenVibe.AI's Exchange-compatible `POST /v1/images/generations`
   (model, size, `Idempotency-Key`), which routes the model the owner chose. When that route is not configured on the
   network yet, the job falls back once to the ordinary `ai.image` workflow; a later `AI_IMAGE_MODEL` turns it on
@@ -263,7 +277,7 @@ When an episode is written within 6 hours of its stream ending, it is announced 
 | `rundown_picture_monthly_cap_usd` | `5` | the month's cap in US dollars; empty means no cap |
 | `ai_timeline_enabled` | `false` | the speech-to-text the desk reads: must be on |
 
-Tests: `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
+Tests: `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, typed refusals and waits, work still running, the claim fence, paid work counted once, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
 
 ## The bar: search and filters
 

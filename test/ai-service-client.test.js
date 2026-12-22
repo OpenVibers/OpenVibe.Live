@@ -270,6 +270,53 @@ const run = (over = {}) => ({ id: 'run_01JAB2C3D4E5F6G7H8J9K0MNPA', status: 'suc
     assert.deepStrictEqual(inline, { data_url: 'data:image/jpeg;base64,AAAA', max_width: 768 });
     assert.strictEqual(await svc.imageInput('https://evil.example/x.png', { toVisionJpeg: async () => null }), null, 'other URLs are not forwarded');
 
+    // 7. AI-ROUTE-02: explain keeps AI's own status, code and words when there is no run to give, whatever they say,
+    //    and says when the work may still be running under its key (the Rundown picture job asks it again, uncounted).
+    script.next.push({ status: 429, headers: { 'Retry-After': '30' }, body: { code: 'quota.exceeded', detail: 'quota exceeded' } });
+    let ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-1', explain: true });
+    assert.deepStrictEqual([ex.status, ex.phase, ex.in_flight, ex.error.status, ex.error.code, ex.error.retry_after_seconds], ['unanswered', 'create', false, 429, 'quota.exceeded', 30]);
+    script.next.push({ status: 403, body: { code: 'policy.floor_refused', detail: '{"rule":"minors"}' } });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-2', explain: true });
+    assert.deepStrictEqual([ex.error.status, ex.error.code, ex.error.detail], [403, 'policy.floor_refused', '{"rule":"minors"}'], 'a typed refusal keeps its status and code');
+    // The run was made and its poll failed: the same work, still running, under its id.
+    script.next.push({ status: 202, body: { run: run({ status: 'running', output: null }) } });
+    script.next.push({ status: 500, body: { code: 'internal', detail: 'poll broke' } });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-3', waitMs: 5000, explain: true });
+    assert.deepStrictEqual([ex.id, ex.status, ex.phase, ex.in_flight, ex.error.status, ex.error.code], [run().id, 'unanswered', 'poll', true, 500, 'internal']);
+    // Nothing reached AI: no answer, nothing in flight.
+    const savedUrl = process.env.OV_AI_INTERNAL_URL;
+    process.env.OV_AI_INTERNAL_URL = 'http://127.0.0.1:1';
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-4', explain: true });
+    assert.deepStrictEqual([ex.status, ex.in_flight, ex.error.status, ex.error.code], ['unanswered', false, 0, 'ai.unreachable']);
+    // Without explain nothing changes for the other callers: still null.
+    assert.strictEqual(await svc.run('ai.image', { prompt: 'p' }), null);
+    process.env.OV_AI_INTERNAL_URL = savedUrl;
+    {
+        // The image route: a request that timed out, and AI's answer for a run still running after its wait, are in flight.
+        const principal = require('../server/net/network-principal');
+        const origHeaders = principal.serviceHeaders;
+        const origFetch = global.fetch;
+        principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+        try {
+            global.fetch = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+            let im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-1' });
+            assert.deepStrictEqual([im.ok, im.status, im.code, im.in_flight], [false, 0, 'ai.timeout', true], 'a timed-out ask may still be running');
+            global.fetch = async () => { throw new TypeError('fetch failed'); };
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2' });
+            assert.deepStrictEqual([im.code, im.in_flight], ['ai.unreachable', false]);
+            global.fetch = origFetch;
+            script.next.push({ status: 503, body: { error: { message: 'Image provider unavailable', code: 'run.failed' } } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-3' });
+            assert.deepStrictEqual([im.status, im.code, im.in_flight], [503, 'run.failed', true]);
+            script.next.push({ status: 503, body: { error: { message: 'Your request was rejected by the safety system.', code: 'provider.http' } } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-4' });
+            assert.deepStrictEqual([im.status, im.code, im.in_flight], [503, 'provider.http', false], 'an ended run keeps its status and code');
+        } finally {
+            global.fetch = origFetch;
+            principal.serviceHeaders = origHeaders;
+        }
+    }
+
     network.close();
     ai.close();
     console.log('ai service client: all checks passed');
