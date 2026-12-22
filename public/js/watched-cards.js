@@ -36,11 +36,11 @@ function isOwnMediaCard(item, kind, opts = {}) {
 function ownWatchedHTML(kind, item, opts = {}) {
     const key = _ovWatchedKey(kind, item && item.id);
     if (!key || !isOwnMediaCard(item, kind, opts)) return '';
-    return `<span class="ov-watched" data-ov-watched="${key}"></span>`;
+    return `<span class="ov-watched" data-ov-watched="${key}"${opts.line ? ' data-ov-line' : ''}></span>`;
 }
 function _ovWatchedFill(node, watched) {
     if (!node) return;
-    node.textContent = watched == null ? '' : ` · ${ovNumber(Math.max(0, Number(watched) || 0))} watched`;
+    node.textContent = watched == null ? '' : `${node.hasAttribute && node.hasAttribute('data-ov-line') ? '' : ' · '}${ovNumber(Math.max(0, Number(watched) || 0))} watched`;
 }
 async function hydrateOwnWatched(scope) {
     const root = scope && scope.querySelectorAll ? scope : document;
