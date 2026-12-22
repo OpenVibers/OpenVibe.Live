@@ -1061,6 +1061,7 @@ function _channelSlotAddress(username, slot) {
 // pages carry previous/next links, so today is the right landing even on a
 // quiet day. Linked from both chat headers (live and offline); the fragment's
 // placeholder href (the /logs index) stands until a channel loads.
+// Both links are hidden in the fragment while Chat keeps those pages off (they answer 404); show them the day it opens them.
 function chatHistoryUrlFor(username, when = new Date()) {
     const day = when.toISOString().slice(0, 10);
     return `https://openvibe.chat/logs/@${encodeURIComponent(String(username || ''))}/${day}`;
