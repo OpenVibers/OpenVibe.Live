@@ -40,18 +40,39 @@ assert.strictEqual(nearestFrame([f(null), f('x'), f(undefined)], 0), null, 'a fr
 assert.strictEqual(nearestFrame([f('130')], 100).offset_seconds, '130', 'a numeric string second is a second');
 assert.strictEqual(nearestFrame([f(100)], NaN), null, 'no moment second: none');
 assert.strictEqual(nearestFrame([f(100)], 150, 30), null, 'a caller may ask for a tighter window');
+assert.strictEqual(nearestFrame([f(0, 'The opening frame')], 20).offset_seconds, 0, 'a genuine second 0 is a second');
+assert.strictEqual(nearestFrame([f(''), f(false)], 0), null, 'an empty or false second is not 0 either');
+
+// ── The verifier's notes carry the frame the description came from ───
+const { linesNear } = moments._internals;
+{
+    const chosen = f(110, 'A red mug on the desk');
+    const ctx = { frames: [chosen], said: [], heard: [] };
+    assert.deepStrictEqual(linesNear(ctx, 200).timeline, [], 'the plain minute around 200 s has no note at 110 s');
+    assert.deepStrictEqual(linesNear(ctx, 200, 60, chosen).timeline, [{ t: 110, text: 'A red mug on the desk' }], 'the chosen frame 90 s away is among them');
+    const many = Array.from({ length: 40 }, (_, i) => f(170 + i, `note ${i}`));
+    const lines = linesNear({ frames: [chosen, ...many] }, 200, 60, chosen).timeline;
+    assert.strictEqual(lines.length, 30, 'still at most 30 notes');
+    assert.strictEqual(lines[0].t, 110, 'the chosen one kept, in time order');
+    assert.deepStrictEqual(linesNear({ frames: [f(null, 'A note with no second')] }, 0).timeline, [], 'a note with no second is not at 0');
+}
 
 // ── Through the picker (no AI: the objective signals) ─────────────────
-ai.isEnabled = async () => false;
 db.getStreamTranscriptSegments = async () => [];
 db.getTimeline = async () => [];
 db.get = async () => null;   // no stream row (no chat spikes), no recorded part
-history.partForVod = async () => null;
+let part = null;
+history.partForVod = async () => part;
 registry.usedOffsets = async () => [];
 let frames = [];
 db.getStreamMemories = async () => frames;
 let clipTimes = [];
 lookups.clipStartTimes = async () => clipTimes;
+const aiService = require('../server/ai/ai-service');
+let aiOn = false, answer = null, asked = null;
+ai.isEnabled = async () => aiOn;
+ai.bulkWithinBudget = async () => true;
+aiService.structured = async (template, input) => { asked = input; return answer; };
 const vod = { vod_id: 7, stream_id: 7, title: 'Fixture stream', duration: 7200 };
 
 (async () => {
@@ -72,6 +93,66 @@ const vod = { vod_id: 7, stream_id: 7, title: 'Fixture stream', duration: 7200 }
     assert.ok(moved, 'the next candidate with a frame is used');
     assert.strictEqual(moved.offset, 300);
     assert.strictEqual(moved.desc, 'A long and detailed note about the whiteboard drawing');
+
+    // A pick at 200 s described by the frame at 110 s (90 s away): the verifier is shown that frame.
+    frames = [f(110, 'A red mug on the desk beside the keyboard')];
+    clipTimes = [200];
+    const far = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.strictEqual(far.offset, 200);
+    assert.strictEqual(far.desc, 'A red mug on the desk beside the keyboard');
+    assert.ok(far.lines.timeline.some((l) => l.t === 110 && /red mug/.test(l.text)), 'the frame the description came from reaches the verifier');
+
+    // A reconnect part 350–375 s of the stream: the frame captured at 360 s (part-local 10 s) is left out of the
+    // stream-wide 45-frame sample, but a pick at local 15 s is still described by it.
+    frames = Array.from({ length: 61 }, (_, i) => f(i * 120, `Scene number ${i} on the board`));
+    part = { at: 350, end: 375 };
+    clipTimes = [15];
+    const short = { ...vod, duration: 25 };
+    const inPart = await moments.findBestMoment(short, { flavor: 'paste' });
+    assert.ok(inPart, 'the short part has a moment');
+    assert.strictEqual(inPart.offset, 15);
+    assert.strictEqual(inPart.desc, 'Scene number 3 on the board', 'the part-local 10 s frame describes it');
+    assert.ok(inPart.lines.timeline.some((l) => l.t === 10));
+
+    // A frame with no second (NULL) is not at second 0 of a part that starts at 0; a genuine 0 is.
+    part = { at: 0, end: 600 };
+    clipTimes = [5];
+    frames = [f(null, 'A note that has no second at all, long enough to rank'), f(300, 'Another scene')];
+    const nulled = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.ok(nulled, 'the next candidate with a real frame is used');
+    assert.notStrictEqual(nulled.desc, 'A note that has no second at all, long enough to rank', 'a NULL second does not describe second 5');
+    assert.strictEqual(nulled.offset, 300);
+    frames = [f(0, 'A genuine opening note at the zero second'), f(300, 'Another scene')];
+    const zero = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.strictEqual(zero.offset, 5);
+    assert.strictEqual(zero.desc, 'A genuine opening note at the zero second', 'a genuine 0 describes second 5');
+    part = null;
+
+    // Nor is it at 0 in what the AI picker is told.
+    aiOn = true;
+    answer = { abstain: true };
+    frames = [f(null, 'A note that has no second at all'), f(0, 'A genuine opening note'), f(200, 'Another scene')];
+    clipTimes = [];
+    await moments.findBestMoment(vod, { flavor: 'clip' });
+    assert.ok(asked && Array.isArray(asked.timeline), 'the picker was asked');
+    assert.ok(!asked.timeline.some((x) => /no second/.test(x.text)), 'a NULL second is not sent as second 0');
+    assert.ok(asked.timeline.some((x) => x.t === 0 && /genuine opening/.test(x.text)), 'a genuine 0 is sent');
+
+    // The AI picks 105 s and calls it a bicycle; the frame captured at 100 s shows a mug: the mug describes it.
+    frames = [f(100, 'A red mug sits on the desk beside the keyboard')];
+    answer = { t: 105, title: 'Mug On The Desk', desc: 'A bicycle jumps over a wooden ramp' };
+    const seen = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.strictEqual(seen.offset, 105);
+    assert.strictEqual(seen.desc, 'A red mug sits on the desk beside the keyboard', 'what was captured, not the model\'s words');
+    assert.ok(seen.lines.timeline.some((l) => l.t === 100));
+    // The AI picks 300 s, where nothing was captured: its description has nothing observed behind it, so the signals
+    // pick (a paste: the frame at 100 s; a clip: nothing, no chat or sound there).
+    answer = { t: 300, title: 'Bicycle Jump', desc: 'A bicycle jumps over a wooden ramp' };
+    const unseen = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.strictEqual(unseen.offset, 100, 'the paste falls back to the captured frame');
+    assert.strictEqual(unseen.desc, 'A red mug sits on the desk beside the keyboard');
+    assert.strictEqual(await moments.findBestMoment(vod, { flavor: 'clip' }), null, 'no clip described by nothing captured');
+    aiOn = false;
 
     process.stdout.write('moment-nearest-frame: ok\n');
     process.exit(0);

@@ -151,9 +151,16 @@ function _sample(arr, max) {
     for (let i = 0; i < max; i++) out.push(arr[Math.floor(i * step)]);
     return out;
 }
+// A row's second, or null when it has none: a NULL or empty offset is not second 0 (a genuine 0 is).
+function _sec(v) {
+    if (v == null || v === '' || typeof v === 'boolean') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+}
 async function _momentContext(streamId, vodId) {
-    // `frames`: every described capture, for the note of the frame at a chosen second (the sample has gaps of minutes).
-    const frames = (await db.getStreamMemories(streamId) || []).filter(m => m.description);
+    // `frames`: every described capture with a real second, for the note of the frame at a chosen second (the sample
+    // has gaps of minutes).
+    const frames = (await db.getStreamMemories(streamId) || []).filter(m => m && m.description && _sec(m.offset_seconds) != null);
     const memories = _sample(frames, 45);
     // The picker reads a sample spread over the stream; the evidence at the chosen second reads everything near it.
     const said = await db.getStreamTranscriptSegments(streamId) || [];
@@ -193,7 +200,8 @@ async function _momentContext(streamId, vodId) {
 /**
  * The signals above are in stream time. A VOD that is one part of a stream (its broadcaster reconnected) starts later
  * (streaming/stream-history.js): its moments are picked from the signals inside it, moved to its own time. Clip times are
- * the VOD's own already. A VOD with no part on record keeps the stream's times, as before.
+ * the VOD's own already. A VOD with no part on record keeps the stream's times, as before. The picker's samples of
+ * scene notes and speech are drawn from the part's own rows: the stream-wide sample can skip every row of a short part.
  */
 async function _inPart(ctx, vodId) {
     const history = require('../streaming/stream-history');
@@ -202,12 +210,14 @@ async function _inPart(ctx, vodId) {
     const len = part.end != null ? part.end - part.at : Infinity;
     const inside = (t) => Number.isFinite(t) && t >= part.at && t - part.at <= len;
     const move = (t) => Math.round((t - part.at) * 10) / 10;
+    const frames = (ctx.frames || ctx.memories || []).filter(m => m && m.description && inside(_sec(m.offset_seconds))).map(m => ({ ...m, offset_seconds: move(_sec(m.offset_seconds)) }));
+    const said = (ctx.said || ctx.transcript || []).filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) }));
     return {
         ...ctx,
-        memories: ctx.memories.filter(m => inside(Number(m.offset_seconds) || 0)).map(m => ({ ...m, offset_seconds: move(Number(m.offset_seconds) || 0) })),
-        frames: (ctx.frames || []).filter(m => inside(Number(m.offset_seconds))).map(m => ({ ...m, offset_seconds: move(Number(m.offset_seconds)) })),
-        transcript: ctx.transcript.filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) })),
-        said: (ctx.said || []).filter(t => inside(Number(t.start) || 0)).map(t => ({ ...t, start: move(Number(t.start) || 0), end: t.end == null ? null : move(Number(t.end)) })),
+        memories: _sample(frames, 45),
+        frames,
+        transcript: _sample(said, 60),
+        said,
         spikes: ctx.spikes.filter(sp => inside(Number(sp.offset))).map(sp => ({ ...sp, offset: move(Number(sp.offset)) })),
         sounds: ctx.sounds.filter(e => inside(Number(e.start_sec))).map(e => ({ ...e, start_sec: move(Number(e.start_sec)), end_sec: e.end_sec == null ? null : move(Number(e.end_sec)) })),
         heard: (ctx.heard || []).filter(e => inside(Number(e.start_sec))).map(e => ({ ...e, start_sec: move(Number(e.start_sec)), end_sec: e.end_sec == null ? null : move(Number(e.end_sec)) })),
@@ -225,9 +235,11 @@ function _nearestMemory(memories, offset, maxGap = NEAR_FRAME_SEC) {
     if (!Number.isFinite(at)) return null;
     let best = null, bestD = Infinity, bestT = Infinity;
     for (const m of memories || []) {
-        if (!m || !String(m.description || '').trim() || m.offset_seconds == null || m.offset_seconds === '') continue;
-        const t = Number(m.offset_seconds), d = Math.abs(t - at);
-        if (!Number.isFinite(t) || d > maxGap) continue;
+        if (!m || !String(m.description || '').trim()) continue;
+        const t = _sec(m.offset_seconds);
+        if (t == null) continue;
+        const d = Math.abs(t - at);
+        if (d > maxGap) continue;
         if (d < bestD || (d === bestD && t < bestT)) { best = m; bestD = d; bestT = t; }
     }
     return best;
@@ -254,13 +266,18 @@ function _evidenceAt(ctx, t, pickedBy) {
 /** Transcript text around a moment, so dedupe can tell a new conversation from a repeated scene. */
 /**
  * What is known about the minute around a moment (VOD time), for the verifier (C09) to check a clip's title and
- * description against: scene notes, speech and sounds, each with its second.
+ * description against: scene notes, speech and sounds, each with its second. `chosen`, the frame the moment's
+ * description came from (up to NEAR_FRAME_SEC away, past `span`), is always among the scene notes.
  */
-function _linesNear(ctx, offset, span = 60) {
+function _linesNear(ctx, offset, span = 60, chosen = null) {
     const t = Number(offset) || 0;
     const near = (x) => Number.isFinite(x) && Math.abs(x - t) <= span;
+    let notes = (ctx.frames || ctx.memories || []).filter((m) => m && m.description && near(_sec(m.offset_seconds))).slice(0, 30);
+    if (chosen && chosen.description && _sec(chosen.offset_seconds) != null && !notes.includes(chosen)) {
+        notes = [...notes.slice(0, 29), chosen].sort((a, b) => _sec(a.offset_seconds) - _sec(b.offset_seconds));
+    }
     return {
-        timeline: (ctx.frames || ctx.memories || []).filter((m) => near(Number(m.offset_seconds)) && m.description).slice(0, 30).map((m) => ({ t: Number(m.offset_seconds), text: _cleanText(_deJson(m.description), 300) })),
+        timeline: notes.map((m) => ({ t: _sec(m.offset_seconds), text: _cleanText(_deJson(m.description), 300) })),
         transcript: _rowsNear(ctx.said || ctx.transcript, t, span).map((r) => ({ t: r.start, text: _cleanText(r.text, 300) })),
         sounds: (ctx.heard || ctx.sounds || []).filter((e) => near(Number(e.start_sec)) && e.label).slice(0, 30).map((e) => ({ t: Number(e.start_sec), label: _cleanText(e.label, 80) })),
     };
@@ -293,7 +310,7 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
     const peopleClipped = flavor === 'clip' ? ctx.clipTimes : [];
     const avoidList = [...new Set([...(avoid || []), ...peopleClipped, ...await registry.usedOffsets(vod.vod_id, vod.stream_id)])].sort((a, b) => a - b);
     const farFromUsed = (t) => avoidList.every(a => Math.abs(a - t) >= registry.GAP_SEC);
-    if (!ctx.memories.length && !ctx.transcript.length) return null;
+    if (!ctx.memories.length && !ctx.transcript.length && !(ctx.frames || []).length && !(ctx.said || []).length) return null;
     const clamp = (t) => Math.max(1, Math.min(Math.floor(t || 0), dur > 3 ? dur - 2 : (t || 0)));
 
     if (await _aiOn()) {
@@ -323,8 +340,12 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
             if (!isNaN(t)) {
                 t = clamp(t);
                 if (!farFromUsed(t)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: pick at ${_mmss(t)} is next to a used moment — trying the objective signals instead`); throw new Error('near used'); }
+                // The moment is described by what was captured near it, never by the model's own words for the scene: a
+                // pick with no frame within NEAR_FRAME_SEC has nothing observed to show, so the signals pick instead.
                 const near = _nearestMemory(ctx.frames || ctx.memories, t);
-                const result = { offset: t, title: _publicTitle(j.title, vod, t, j.desc), desc: _cleanText(_deJson(j.desc), 400) || (near && _deJson(near.description)) || '', speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
+                if (!near) { console.log(`[AI-Moments] VOD ${vod.vod_id}: no frame was captured near the pick at ${_mmss(t)} — trying the objective signals instead`); if (explicit.isExplicit(j.desc, j.title)) return null; throw new Error('no frame'); }
+                const seen = _deJson(near.description);
+                const result = { offset: t, title: _publicTitle(j.title, vod, t, seen), desc: _cleanText(seen, 400), speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
                 if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
                 return _isEmptyScene(result.desc) ? null : result;
             }
@@ -349,7 +370,7 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
         if (!near) continue;
         const desc = _deJson(near.description);
         if (explicit.isExplicit(near.description)) return null;   // never a moment of sexual content (server/ai/explicit.js)
-        return _isEmptyScene(desc) ? null : { offset, title: _fallbackTitle(vod, offset, desc), desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, c.by) };
+        return _isEmptyScene(desc) ? null : { offset, title: _fallbackTitle(vod, offset, desc), desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, c.by) };
     }
     return null;
 }

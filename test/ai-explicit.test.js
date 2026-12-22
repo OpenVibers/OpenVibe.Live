@@ -108,7 +108,36 @@ const ok = (m) => { pass++; console.log(`  ✓ ${m}`); };
     const moments = read('server/ai/ai-moments-job.js');
     assert.ok(moments.includes("const explicit = require('./explicit');"));
     assert.ok(/explicit\.isExplicit\(j\.desc, j\.title, near && near\.description, result\.desc\)\) \{[^\n]*return null; \}/.test(moments), 'the AI pick is dropped');
-    assert.ok(moments.includes('if (near && explicit.isExplicit(near.description)) return null;'), 'the signal pick is dropped');
+    // The signal pick (no AI): a frame whose note says sex acts is never a moment; an ordinary one still is.
+    const db = require('../server/db/database');
+    const aiAnalysis = require('../server/ai/ai-analysis');
+    const lookups = require('../server/media-proxy/lookups');
+    const registry = require('../server/ai/moment-registry');
+    const history = require('../server/streaming/stream-history');
+    const job = require('../server/ai/ai-moments-job');
+    const saved = { isEnabled: aiAnalysis.isEnabled, segs: db.getStreamTranscriptSegments, timeline: db.getTimeline, get: db.get, mems: db.getStreamMemories, part: history.partForVod, used: registry.usedOffsets, clips: lookups.clipStartTimes };
+    let notes = [];
+    aiAnalysis.isEnabled = async () => false;
+    db.getStreamTranscriptSegments = async () => [];
+    db.getTimeline = async () => [];
+    db.get = async () => null;
+    db.getStreamMemories = async () => notes;
+    history.partForVod = async () => null;
+    registry.usedOffsets = async () => [];
+    lookups.clipStartTimes = async () => [105];
+    const vod = { vod_id: 9, stream_id: 9, title: 'Fixture stream', duration: 3600 };
+    const log = console.log; console.log = () => {};
+    try {
+        notes = [{ offset_seconds: 100, description: 'Two people having sex on a bed' }];
+        assert.strictEqual(await job.findBestMoment(vod, { flavor: 'paste' }), null, 'the signal pick is dropped');
+        notes = [{ offset_seconds: 100, description: 'A red mug sits on the desk beside the keyboard' }];
+        const plain = await job.findBestMoment(vod, { flavor: 'paste' });
+        assert.ok(plain && plain.offset === 105 && /red mug/.test(plain.desc), 'an ordinary frame is still a moment');
+    } finally {
+        console.log = log;
+        aiAnalysis.isEnabled = saved.isEnabled; db.getStreamTranscriptSegments = saved.segs; db.getTimeline = saved.timeline; db.get = saved.get;
+        db.getStreamMemories = saved.mems; history.partForVod = saved.part; registry.usedOffsets = saved.used; lookups.clipStartTimes = saved.clips;
+    }
     assert.ok(moments.includes("if (vis && explicit.isExplicit(vis.description, (vis.tags || []).join(' '))) sexual = true;") && /if \(sexual\) \{[\s\S]{0,400}continue;/.test(moments), 'a frame the vision pass calls sexual is neither posted nor clipped');
     const auto = read('server/ai/auto-clip-job.js');
     assert.ok(auto.includes("if (require('./explicit').isExplicit(verdict.desc, verdict.title))"), 'the live auto-clip skips it');
