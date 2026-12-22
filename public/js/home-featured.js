@@ -30,7 +30,7 @@
     const CHAT_POLL_MS = 5000;
     const CHAT_LIMIT = 6;
 
-    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, gen: 0, request: null, retryTimer: 0, retries: 0, broken: false,
+    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, playback: null, request: null, retryTimer: 0, retries: 0, broken: false,
         chat: { id: null, timer: 0, ctrl: null, gen: 0, messages: [], emotes: null, emotesFor: null, loading: false, ready: false } };
     const $ = (sel) => st.el && st.el.querySelector(sel);
     const escText = (v) => (typeof esc === 'function' ? esc(String(v == null ? '' : v)) : String(v == null ? '' : v));
@@ -49,27 +49,42 @@
         if (off) stop(); else boot(true);
     }
 
-    function loadScript(src) {
+    function loadScript(src, signal) {
+        let script = document.querySelector(`script[data-hf-src="${src}"]`);
+        if (script?.dataset.loaded) return Promise.resolve();
+        if (!script) {
+            script = document.createElement('script');
+            script.src = src;
+            script.async = true;
+            script.dataset.hfSrc = src;
+            script.onload = () => { script.dataset.loaded = '1'; };
+            script.onerror = () => script.remove();
+            document.head.appendChild(script);
+        }
         return new Promise((resolve, reject) => {
-            const have = document.querySelector(`script[data-hf-src="${src}"]`);
-            if (have) { if (have.dataset.loaded) resolve(); else { have.addEventListener('load', resolve); have.addEventListener('error', reject); } return; }
-            const s = document.createElement('script');
-            s.src = src; s.async = true; s.dataset.hfSrc = src;
-            s.onload = () => { s.dataset.loaded = '1'; resolve(); };
-            s.onerror = () => reject(new Error('script failed: ' + src));
-            document.head.appendChild(s);
+            script.addEventListener('load', resolve, { once: true, signal });
+            script.addEventListener('error', reject, { once: true, signal });
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
         });
     }
 
     // ── Players ────────────────────────────────────────────────────────────────
     function destroyPlayer() {
+        st.playback?.abort();
+        st.playback = null;
+        clearTimeout(st.retryTimer);
+        st.retryTimer = 0;
+        st.broken = false;
         const p = st.player;
         st.player = null;
+        st.unmuted = false;
+        syncSound();
         if (!p) return;
         try { p.destroy(); } catch { /* */ }
     }
-    async function playFlv(url, media) {
-        if (typeof flvjs === 'undefined') await loadScript('/js/vendor/flv-1.6.2.min.js');
+    async function playFlv(url, media, signal) {
+        if (typeof flvjs === 'undefined') await loadScript('/js/vendor/flv-1.6.2.min.js', signal);
+        signal.throwIfAborted();
         if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw new Error('flv unsupported');
         const video = document.createElement('video');
         video.muted = !st.unmuted; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
@@ -80,10 +95,11 @@
         // A dropped network or a source that went quiet leaves the picture standing still: the
         // player picks itself up (the owner's rule, 2026-10-31) instead of asking for a reload.
         player.on('error', (errType, errDetail) => {
+            if (signal.aborted) return;
             console.warn('[Featured] The live feed failed:', errType, errDetail);
             scheduleRetry();
         });
-        video.addEventListener('error', () => { console.warn('[Featured] The live video failed'); scheduleRetry(); });
+        video.addEventListener('error', () => { console.warn('[Featured] The live video failed'); scheduleRetry(); }, { signal });
         video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
         return {
             video,
@@ -104,7 +120,9 @@
     const gated = () => {
         const card = st.el && st.el.querySelector('.hf');
         if (!card || !card.hasAttribute('data-ov-labels')) return false;
-        return card.getAttribute('data-ov-labels-state') !== 'shown' && !card.hasAttribute('data-ov-gate-opened');
+        const state = card.dataset.ovLabelsState;
+        if (card.hasAttribute('data-ov-gate') && card.dataset.ovGateState !== 'open') return true;
+        return state !== 'show' && state !== 'shown';
     };
     function watchGate() {
         st.gateObs?.disconnect();
@@ -113,83 +131,94 @@
         let was = gated();
         st.gateObs = new MutationObserver(() => {
             const now = gated();
-            if (was && !now && st.current) startPlayer(st.current);
+            if (was !== now && st.current) startPlayer(st.current);
             was = now;
         });
-        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels-state', 'data-ov-gate-opened'] });
+        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
     }
     const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
-    async function playHls(url, media) {
-        if (typeof Hls === 'undefined') await loadScript(HLS_SRC).catch(() => { /* the phone's own HLS below */ });
+    async function playHls(url, media, signal) {
         const video = document.createElement('video');
-        video.muted = !st.unmuted; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
-        let hls = null, early = null;
-        const useJs = typeof Hls !== 'undefined' && Hls.isSupported();
-        if (!useJs && !video.canPlayType('application/vnd.apple.mpegurl')) throw new Error('hls unsupported');
-        media.appendChild(video);
-        const fail = () => { console.warn('[Featured] The live playlist failed'); scheduleRetry(); };
-        try {
-            if (useJs) {
-                hls = new Hls({ maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 2, startLevel: 0, capLevelToPlayerSize: true });
-                await new Promise((resolve, reject) => {
-                    const t = setTimeout(resolve, 8000);
-                    hls.once(Hls.Events.MANIFEST_PARSED, () => { clearTimeout(t); resolve(); });
-                    hls.on(Hls.Events.ERROR, early = (_e, data) => { if (data && data.fatal) { clearTimeout(t); reject(new Error('hls')); } });
-                    hls.loadSource(url);
-                    hls.attachMedia(video);
-                });
-                hls.off(Hls.Events.ERROR, early);   // only ours: hls.js's own controllers listen there too
-                hls.on(Hls.Events.ERROR, (_e, data) => { if (data && data.fatal) fail(); });
-                // 12-20 review: a playlist that parses but never gives a first frame (a silent start) is not a picture
-                if (video.readyState < 2) {
-                    await new Promise((resolve, reject) => {
-                        const t = setTimeout(() => reject(new Error('hls: no first frame')), 10000);
-                        video.addEventListener('loadeddata', () => { clearTimeout(t); resolve(); }, { once: true });
-                    });
-                }
-            } else {
-                // The phone's own HLS (iPhone): an EVENT playlist may open at its start, so go to the live edge.
-                video.src = url;
-                await new Promise((resolve, reject) => {
-                    const t = setTimeout(resolve, 8000);
-                    video.addEventListener('loadedmetadata', () => { clearTimeout(t); resolve(); }, { once: true });
-                    video.addEventListener('error', () => { clearTimeout(t); reject(new Error('hls')); }, { once: true });
-                });
-                const r = video.seekable;
-                if (r && r.length && r.end(r.length - 1) - video.currentTime > 12) video.currentTime = Math.max(0, r.end(r.length - 1) - 6);
-            }
-        } catch (err) {
-            if (hls) { try { hls.destroy(); } catch { /* */ } }
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        let hls = null;
+        function destroy() {
+            hls?.destroy();
+            video.removeAttribute('src');
+            video.load();
             video.remove();
-            throw err;
         }
-        video.addEventListener('error', fail);
-        video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
+        function seekLiveEdge() {
+            const r = video.seekable;
+            if (r.length && r.end(r.length - 1) - video.currentTime > 12) video.currentTime = Math.max(0, r.end(r.length - 1) - 6);
+        }
+        let deadline;
+        try {
+            await new Promise((resolve, reject) => {
+                const fail = () => {
+                    if (signal.aborted) return;
+                    if (st.player?.video === video) scheduleRetry();
+                    else reject(new Error('hls: playback failed'));
+                };
+                const frameReady = () => {
+                    if (video.readyState >= 2 && video.videoWidth && video.videoHeight) resolve();
+                };
+                deadline = setTimeout(() => reject(new Error('hls: no first frame')), 10000);
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                video.addEventListener('error', fail, { signal });
+                video.addEventListener('loadeddata', frameReady, { signal });
+                video.addEventListener('canplay', frameReady, { signal });
+                video.addEventListener('resize', frameReady, { signal });
+                async function attach() {
+                    if (typeof Hls === 'undefined') await loadScript(HLS_SRC, signal).catch(() => {});
+                    // The script may finish after the card or its first-frame deadline is gone.
+                    if (!deadline || signal.aborted) return;
+                    media.appendChild(video);
+                    if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+                        hls = new Hls({ maxBufferLength: 10, backBufferLength: 0, liveSyncDurationCount: 2, startLevel: 0, capLevelToPlayerSize: true });
+                        hls.on(Hls.Events.ERROR, (_e, data) => { if (data?.fatal) fail(); });
+                        hls.loadSource(url);
+                        hls.attachMedia(video);
+                    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+                        video.addEventListener('loadedmetadata', seekLiveEdge, { once: true, signal });
+                        video.src = url;
+                    } else throw new Error('hls unsupported');
+                    video.play().catch(fail);
+                }
+                attach().catch(reject);
+            });
+        } catch (err) {
+            destroy();
+            throw err;
+        } finally {
+            clearTimeout(deadline);
+            deadline = 0;
+        }
         return {
-            kind: 'hls',
             video,
-            pause() { try { video.pause(); } catch { /* */ } },
-            resume() { video.play().catch(() => { }); },
-            setMuted(m) { video.muted = m; if (!m) video.play().catch(() => { }); },
-            destroy() {
-                video.removeEventListener('error', fail);
-                if (hls) { try { hls.destroy(); } catch { /* */ } }
-                try { video.removeAttribute('src'); video.load(); } catch { /* */ }
-                video.remove();
-            },
+            pause() { video.pause(); },
+            resume() { video.play().catch(() => {}); },
+            setMuted(m) { video.muted = m; if (!m) video.play().catch(() => {}); },
+            destroy,
         };
     }
-    async function playJsmpeg(endpoint, media) {
-        if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js');
+    async function playJsmpeg(endpoint, media, signal) {
+        if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
+        signal.throwIfAborted();
         const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
         const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
         const canvas = document.createElement('canvas');
         media.appendChild(canvas);
-        const player = new JSMpeg.Player(url, { canvas, audio: st.unmuted, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
+        const player = new JSMpeg.Player(url, { canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
+        if (player.audioOut) player.audioOut.volume = 0;
         return {
             pause() { try { player.pause(); } catch { /* */ } },
             resume() { try { player.play(); } catch { /* */ } },
-            setMuted(m) { try { if (player.audioOut) player.audioOut.volume = m ? 0 : 1; if (!m && player.audioOut && player.audioOut.unlock) player.audioOut.unlock(); } catch { /* */ } },
+            setMuted: player.audioOut && (m => {
+                player.audioOut.volume = m ? 0 : 1;
+                if (!m) player.audioOut.unlock?.();
+            }),
             destroy() { try { player.destroy(); } catch { /* */ } canvas.remove(); },
         };
     }
@@ -207,7 +236,7 @@
             next.src = src;
         };
         st.frame = setInterval(tick, FRAME_MS);
-        return { pause() { }, resume() { }, setMuted() { }, destroy() { clearInterval(st.frame); st.frame = 0; img.remove(); } };
+        return { pause() { }, resume() { }, destroy() { clearInterval(st.frame); st.frame = 0; img.remove(); } };
     }
 
     // ── Live chat preview ─────────────────────────────────────────────────────
@@ -677,16 +706,16 @@
     }
 
     // ── Render ─────────────────────────────────────────────────────────────────
+    const labelsAttr = s => typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
     function render(d) {
         const s = d.stream;
         const viewers = Number(s.total_viewer_count ?? s.viewer_count ?? 0);
         const aiViewers = Math.max(0, Number(s.ai_viewer_count) || 0);
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
-        const canPlay = !constrained() && (s.protocol === 'rtmp' || s.protocol === 'jsmpeg' || playableHls(s));
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
         const inferred = s.ai_category && s.ai_category === s.category;
-        const labelAttr = typeof ovLabelsAttr === 'function' ? ovLabelsAttr(s) : '';
+        const labelAttr = st.labelAttr = labelsAttr(s);
         const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';
         const viewsBadge = typeof ovViewsBadge === 'function' && typeof cardViews === 'function' ? ovViewsBadge(cardViews(s)) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
@@ -700,10 +729,10 @@
                         <span class="hf-live" title="Featured live stream"><i class="hf-live-dot" aria-hidden="true"></i> LIVE</span>
                         <span class="hf-viewers" title="Watching now${aiViewers > 0 ? (s.ai_counted === false ? ` · ${aiViewers} AI viewers not counted` : ` · includes ${aiViewers} AI viewers`) : ''}"><i data-ov-icon="eye" aria-hidden="true"></i> ${viewers.toLocaleString()}${aiViewers > 0 ? ` <span class="hf-ai">· ${aiViewers} AI</span>` : ''}</span>
                         ${viewsBadge}
-                        ${canPlay || !constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
+                        ${!constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
                             <button type="button" class="hf-auto" hidden></button>
-                            ${canPlay ? `<button type="button" class="hf-sound" aria-pressed="${st.unmuted}" aria-label="${st.unmuted ? 'Mute' : 'Unmute'}" title="${st.unmuted ? 'Mute' : 'Unmute'}"><i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i></button>` : ''}
+                            <button type="button" class="hf-sound" hidden></button>
                             <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i data-ov-icon="close" aria-hidden="true"></i></button>
                         </span>
                     </div>
@@ -748,13 +777,12 @@
         }
         $('.hf-hide').addEventListener('click', () => setOff(true));
         const sound = $('.hf-sound');
-        if (sound) sound.addEventListener('click', () => {
+        sound.addEventListener('click', () => {
+            if (!st.player?.setMuted) return;
             st.unmuted = !st.unmuted;
             st.rotLast = Date.now();
-            if (st.player) st.player.setMuted(!st.unmuted);
-            sound.setAttribute('aria-pressed', String(st.unmuted));
-            sound.setAttribute('aria-label', st.unmuted ? 'Mute' : 'Unmute'); sound.title = st.unmuted ? 'Mute' : 'Unmute';
-            sound.innerHTML = `<i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i>`;
+            st.player.setMuted(!st.unmuted);
+            syncSound();
         });
         $('.hf-next').addEventListener('click', () => { if (st.count > 1) void load('next'); });
         $('.hf-auto').addEventListener('click', () => {
@@ -770,49 +798,68 @@
         startChat(s);
     }
 
+    function syncSound() {
+        const sound = $('.hf-sound');
+        if (!sound) return;
+        sound.hidden = !st.player?.setMuted;
+        if (sound.hidden) return;
+        const label = st.unmuted ? 'Mute' : 'Unmute';
+        sound.setAttribute('aria-pressed', String(st.unmuted));
+        sound.setAttribute('aria-label', label);
+        sound.title = label;
+        sound.innerHTML = `<i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i>`;
+    }
+
+    function canStart() {
+        return st.visible && !document.hidden && st.request?.leaving !== st.current;
+    }
+
+    function relayEndpoint(s) {
+        if (s.protocol === 'rtmp') return s.endpoint?.flvUrl;
+        if (s.protocol === 'jsmpeg') return s.endpoint;
+    }
+
     async function startPlayer(s) {
         destroyPlayer();
-        if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }   // 12-20 review: Next cancels a pending retry
         const media = $('.hf-media');
-        if (!media) return;
-        const gen = ++st.gen;
-        let p = null;
+        if (!media || !canStart()) return;
+        st.playback = new AbortController();
+        const { signal } = st.playback;
+        let p;
         try {
-            if (constrained()) p = playFrames(s, media);
-            else if (s.protocol === 'rtmp' && s.endpoint && s.endpoint.flvUrl) p = await playFlv(s.endpoint.flvUrl, media);
-            else if (s.protocol === 'jsmpeg' && s.endpoint) p = await playJsmpeg(s.endpoint, media);
-            else if (gated()) p = playFrames(s, media);   // 12-20 review: a gated stream shows frames until it is opened
-            else if (playableHls(s)) p = await playHls(s.preview_url, media);
+            const relay = relayEndpoint(s);
+            if (constrained() || gated()) p = playFrames(s, media);
+            else if (relay && s.protocol === 'rtmp') p = await playFlv(relay, media, signal);
+            else if (relay) p = await playJsmpeg(relay, media, signal);
+            else if (playableHls(s)) p = await playHls(s.preview_url, media, signal);
             else p = playFrames(s, media);
         } catch {
-            if (gen !== st.gen) return;   // gone stale meanwhile (Hide, Next, another page): nothing falls back on the old card
-            p = playFrames(s, media);
+            if (signal.aborted) return;
+            st.playback.abort();
+            st.playback = null;
+            st.player = playFrames(s, media);
+            return;
         }
-        if (gen !== st.gen) { try { p.destroy(); } catch { /* */ } return; }
+        if (signal.aborted) { p.destroy(); return; }
         st.player = p;
-        st.broken = false;
-        if (!st.visible || document.hidden) p.pause();
+        syncSound();
     }
 
     /**
      * The live feed failed (a dropped network, a source that went away): try again by ourselves,
-     * and fall back to the live frames when it keeps failing — a picture that stands still is
-     * better than a broken player, and the reader can always open the channel.
+     * showing live frames between attempts and keeping them after the last retry.
      */
     function scheduleRetry(delay = 4000) {
         if (st.retryTimer) return;
+        if (!st.current || !st.el || st.el.hidden) return;
+        destroyPlayer();
+        st.player = playFrames(st.current, $('.hf-media'));
         st.broken = true;
+        if (st.retries >= 4) return;
         st.retryTimer = setTimeout(() => {
             st.retryTimer = 0;
-            if (!st.current || !st.el || st.el.hidden) return;
+            if (!canStart()) return;
             st.retries++;
-            if (st.retries > 4) {
-                console.warn('[Featured] The live feed keeps failing — showing the live frames instead');
-                destroyPlayer();
-                st.player = playFrames(st.current, $('.hf-media'));
-                return;
-            }
-            console.warn(`[Featured] Trying the live feed again (${st.retries}/4)`);
             startPlayer(st.current);
         }, delay);
     }
@@ -821,11 +868,18 @@
     function update(d) {
         const s = d.stream;
         st.lastData = { ...(st.lastData || {}), ...d };
-        // 12-20 review: the same stream with a new playlist (a new recording part): the player follows it
-        if (st.current && s && String(s.id) === String(st.current.id) && s.preview_url !== st.current.preview_url) {
-            const wasHls = st.player && st.player.kind === 'hls';
+        if (labelsAttr(s) !== st.labelAttr) {
+            // A previous reveal belongs to the previous set of labels.
+            st.current = s;
+            render(d);
+            return;
+        }
+        if (s.preview_url !== st.current.preview_url) {
             st.current.preview_url = s.preview_url;
-            if (wasHls || (!st.player?.video && playableHls(s))) startPlayer(st.current);
+            if (!relayEndpoint(s)) {
+                st.retries = 0;
+                startPlayer(st.current);
+            }
         }
         syncRotateControls(d);
         const v = $('.hf-viewers');
@@ -857,6 +911,11 @@
         if (!st.el?.isConnected || isOff()) return;
         if (st.request && (reason !== 'next' || st.request.reason === 'next')) return;
         const request = st.request = { reason, el: st.el };
+        const leaveCurrent = () => {
+            request.leaving = st.current;
+            if (!st.player || st.retryTimer) destroyPlayer();
+        };
+        if (reason === 'next') leaveCurrent();
         const id = st.current?.id;
         const current = () => st.request === request && st.el === request.el && st.el.isConnected && !isOff();
         try {
@@ -867,6 +926,7 @@
             if (id != null && String(id) === String(d.stream.id)) { update(d); return; }
             // An older server ignores ?current=. Do not interpret a different default pick as our stream ending.
             if (id != null && reason === 'refresh' && d.current_live !== false) return;
+            if (id != null && reason !== 'next') leaveCurrent();
             const media = $('.hf-media');
             if (media && !reducedMotion()) {
                 media.classList.add('is-switching');
@@ -877,8 +937,6 @@
             const focused = document.activeElement;
             const actions = ['.hf-next', '.hf-auto', '.hf-watch', '.hf-sound', '.hf-hide', '.hf-media-link', '.hf-livechat', '.hf-head .hf-who'];
             const restore = st.el.contains(focused) && actions.find(sel => focused.matches(sel));
-            // the selected stream ended, or the reader moved on (Next, rotation): never start audio on another stream (12-20 review)
-            if (id != null) st.unmuted = false;
             st.current = d.stream;
             st.retries = 0;
             render(d);
@@ -890,7 +948,12 @@
             if (!st.chat.timer && !st.chat.loading && chatActive()) scheduleChat(0);
             markGrid();
         } catch { /* The current stream stays visible on a transient network failure. */ }
-        finally { if (st.request === request) st.request = null; }
+        finally {
+            if (st.request === request) {
+                st.request = null;
+                if (request.leaving === st.current && st.current && !st.player && !st.playback) startPlayer(st.current);
+            }
+        }
     }
 
     function watchVisibility() {
@@ -898,7 +961,13 @@
         if (!st.onVis) {
             st.onVis = () => {
                 st.rotLast = Date.now();
-                if (st.player) (document.hidden || !st.visible) ? st.player.pause() : st.player.resume();
+                if (document.hidden || !st.visible) {
+                    if (st.player) st.player.pause();
+                    else destroyPlayer();
+                } else if (st.current && canStart()) {
+                    if ((!st.player && !st.playback) || (st.broken && !st.retryTimer && st.retries < 4)) startPlayer(st.current);
+                    else st.player?.resume();
+                }
                 if (chatActive()) {
                     if (!st.chat.timer && !st.chat.loading) scheduleChat(0);
                 } else {
@@ -963,7 +1032,6 @@
         clearInterval(st.poll); st.poll = 0;
         stopRotate();
         st.request = null;
-        st.gen++;
         st.visibility?.abort();
         st.io?.disconnect();
         st.io = null;
@@ -971,7 +1039,6 @@
         st.hover = false;
         st.touchUntil = 0;
         st.keyboardPaused = false;
-        if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = 0; }
         st.gateObs?.disconnect(); st.gateObs = null;
         stopChat();
         destroyPlayer();

@@ -36,7 +36,7 @@
     transition: background var(--ov-dur-2, 0.15s), transform var(--ov-dur-2, 0.15s) var(--ov-ease-spring, ease);
 }
 .hf-auto:hover, .hf-sound:hover, .hf-hide:hover { background: rgba(0, 0, 0, 0.8); transform: translateY(-1px); }
-.hf-auto[hidden], .hf-next[hidden] { display: none; }
+.hf-auto[hidden], .hf-next[hidden], .hf-sound[hidden] { display: none; }
 .hf-auto:focus-visible, .hf-next:focus-visible { outline: 2px solid var(--accent-light, #7dd3fc); outline-offset: 2px; }
 .hf-sound[aria-pressed="true"] { background: var(--accent); border-color: transparent; }
 .hf-preview-note { padding: 4px 9px; border-radius: 999px; font-size: .75rem; color: #e5e7eb; background: rgba(0, 0, 0, 0.5); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); white-space: nowrap; }
