@@ -66,8 +66,9 @@ const director = require('../server/ai/viewers/director');
     db = new PGlite();
     try {
         await db.exec(`
-            CREATE TABLE streams (id int, user_id int, is_live int, is_nsfw int);
-            CREATE TABLE channels (user_id int, force_nsfw int);
+            CREATE TABLE streams (id int, user_id int, is_live int, is_nsfw int, managed_stream_id int);
+            CREATE TABLE channels (user_id int, force_nsfw int, default_vod_visibility text);
+            CREATE TABLE managed_streams (id int, default_vod_visibility text);
             CREATE TABLE rundown_segments (id int, stream_id int, user_id int, topic_id int, take text, score int, status text, end_sec int, vod_id int, quotes_json text);
             CREATE TABLE rundown_topics (id int, title text, status text);
             CREATE TABLE rundown_episodes (stream_id int, user_id int, status text, vod_id int);
@@ -98,6 +99,28 @@ const director = require('../server/ai/viewers/director');
         assert.equal(tail.delta.memoryId, 3, 'the engine still has a local scene-change signal');
         assert.deepEqual(tail.threads, [{ awaiting: true }], 'thread activity only, never its data');
         assert.doesNotMatch(JSON.stringify(envelope), /PRIVATE|HUMAN|human_\d|someperson|WRONG_STREAM|STALE_TRANSCRIPT|FUTURE_TRANSCRIPT/);
+        // The recording job stamps the VOD id on takes while the stream is still live (timeline-job.js, desk.js).
+        const takes = async () => (await context.viewerPlanTail(args)).data.rundown.map((r) => r.take);
+        const kept = ['The small change worked'];
+        await db.exec("UPDATE rundown_segments SET vod_id = 500 WHERE id = 1");
+        assert.deepEqual(await takes(), kept, 'a take linked to a public recording stays (nothing heard yet, created public)');
+        await db.exec("INSERT INTO rundown_episodes VALUES (11,7,'live',500)");
+        assert.deepEqual(await takes(), kept, 'and with its live episode linked to the recording too');
+        await db.exec("INSERT INTO rundown_visibility VALUES (11,'public')");
+        assert.deepEqual(await takes(), kept, 'the recording is heard as public');
+        for (const audience of ['private', 'link', 'people', null]) {
+            await db.query('UPDATE rundown_visibility SET vod_audience = $1', [audience]);
+            assert.deepEqual(await takes(), [], `a recording heard as ${audience} hides it`);
+        }
+        await db.exec("DELETE FROM rundown_visibility; INSERT INTO channels VALUES (7,0,'unlisted')");
+        assert.deepEqual(await takes(), [], 'before anything is heard, a recording the channel creates unlisted hides it');
+        await db.exec("UPDATE channels SET default_vod_visibility='public'; INSERT INTO managed_streams VALUES (40,'private'); UPDATE streams SET managed_stream_id=40 WHERE id=11");
+        assert.deepEqual(await takes(), [], "the slot's private recording wins over the channel's public default");
+        await db.exec("UPDATE managed_streams SET default_vod_visibility=NULL");
+        assert.deepEqual(await takes(), kept, "a slot with no default follows the channel's public one");
+        await db.exec("UPDATE channels SET default_vod_visibility='private'; DELETE FROM rundown_episodes; UPDATE rundown_segments SET vod_id = NULL");
+        assert.deepEqual(await takes(), kept, 'an unrecorded take does not depend on the recording default');
+        await db.exec("DELETE FROM channels; DELETE FROM managed_streams; UPDATE streams SET managed_stream_id=NULL");
         await db.exec("UPDATE shares SET audience='only_me' WHERE resource_id='11'");
         assert.deepEqual((await context.viewerPlanTail(args)).data.rundown, []);
         await db.exec("UPDATE shares SET audience='public'; INSERT INTO rundown_episodes VALUES (11,7,'hidden',NULL)");
@@ -149,6 +172,6 @@ const director = require('../server/ai/viewers/director');
         const count = calls.length;
         assert.equal((await director.plan({ ...planInput, maxLines: 0 })).plan.skip, true);
         assert.equal(calls.length, count, 'zero budget does not call an AI transport');
-        console.log('ai viewer planner: privacy projection, current scoped public Rundown, independent opt-outs, and real 0–8 cap');
+        console.log('ai viewer planner: privacy projection, current scoped public Rundown (recorded takes included), independent opt-outs, and real 0–8 cap');
     } finally { await db.close(); }
 })().catch((e) => { console.error(e.stack || e); process.exitCode = 1; });
