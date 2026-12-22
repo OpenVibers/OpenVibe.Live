@@ -142,7 +142,11 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 | **All my Rundown** | **Delete my Rundown** in Your Rundown | every take and episode of theirs, and the after-show reports, plus an offer to also "Keep me out" from now on (`keep_out`) |
 
 - **Deleted is deleted.** The rows are removed, not hidden. Topics recount and a topic left with nothing is removed, its page cleared. The sharing row goes with the episode.
-- **The receipt:** "Deleted 1 episode and 12 takes".
+- **The day's summaries go too.** "Today's rundown" card and the day's cited summary are stored per day. A card
+  written from a deleted take is removed, and so is that day's cited summary (a card lists the takes it read; one
+  from before it did is removed whenever a take of its day goes). Today's card is written again at the next check from
+  what is left; a past day keeps no card. A deleted VOD does the same (`today.forgetTakes`).
+- **The receipt:** "Deleted 1 episode and 12 takes", and "…, and cleared the summary of 1 day" when a summary went.
 - **The VOD stays.** Deleting a write-up never touches the recording.
 - **The desk does not write that stream up again** unless the streamer asks: `POST /api/rundown/restore` ("Write this stream up again") lets the desk read that stream once more.
 - **Staff hiding** (`status 'hidden'`) stays as it is, for moderation.

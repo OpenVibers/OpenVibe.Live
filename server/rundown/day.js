@@ -62,10 +62,13 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
     return { all, total: Number(countRow.n || 0) };
 }
 
+/** Where the day's cited summary is cached (deleting a take of that day drops it: server/rundown/today.js forgetTakes). */
+const summaryKey = (date) => `rundown_day_summary:${date}`;
+
 async function summary(date, takes) {
     if (takes.length < 3) return { status: 'too_few_takes', minimum: 3, takes: takes.length, sentences: [] };
     const ended = Date.parse(`${date}T23:59:59Z`) < Date.now();
-    const key = `rundown_day_summary:${date}`;
+    const key = summaryKey(date);
     let cached = null;
     try { cached = parseJson(await db.getSetting(key), null); } catch { /* cache is best effort */ }
     if (cached && (ended || Date.now() - Number(cached.generated_at) < 3600000)) return cached;
@@ -109,4 +112,4 @@ async function getDay(date, opts = {}) {
     return { date, summary: summaryData, timeline: { items: all, total, offset, limit, next_offset: offset + all.length < total ? offset + all.length : null } };
 }
 
-module.exports = { getDay, dayData, summary, validDate, splitSentences, watchIdMap };
+module.exports = { getDay, dayData, summary, summaryKey, validDate, splitSentences, watchIdMap };

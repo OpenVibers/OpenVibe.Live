@@ -12,6 +12,7 @@
  *   get(date)       the stored card for that UTC day, or null
  *   tick()          the job: today's card, at most once every 30 minutes, only while there are new takes
  *   ssrHtml(card)   the server-rendered card (kit markup); the page's script draws the same card in the browser
+ *   forgetTakes(t)  deleted takes leave the day's summaries too: a card written from one of them is dropped
  *
  * The job is due-based, not clock-based: the first three takes of the day make a card, then it is rewritten only
  * when at least REFRESH_MS has passed since the last one AND a take newer than the card's latest has arrived.
@@ -138,6 +139,9 @@ async function aiOn() {
     try { const llm = require('../ai/llm'); return await llm.isEnabled() && await llm.bulkWithinBudget(); } catch { return false; }
 }
 
+/** The takes a card was written from, so deleting one of them can find the card (forgetTakes). */
+const takeIds = (items) => (items || []).map((t) => Number(t && t.id)).filter((id) => Number.isInteger(id) && id > 0);
+
 /** A card from today's takes themselves, used only when the AI answers nothing usable: honest, if plainer. */
 function fallbackCard(date, items, total, now, latest) {
     const sample = sampleTakes(items, 3);
@@ -157,7 +161,7 @@ function fallbackCard(date, items, total, now, latest) {
         username: (t.channel && t.channel.username) || null, topic: (t.topic && t.topic.title) || null,
         url: takeUrl(t.stream_id, t.id),
     })).filter((h) => h.line);
-    return { status: 'ready', version: CARD_VERSION, written_by: 'live', date, headline, summary, highlights, generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length };
+    return { status: 'ready', version: CARD_VERSION, written_by: 'live', date, headline, summary, highlights, generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length, take_ids: takeIds(items) };
 }
 
 /**
@@ -181,12 +185,38 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     if (!out) { console.log(`[Rundown] today: no AI answer for ${date}`); return null; }
     const text = cardText(out);
     const card = text
-        ? { status: 'ready', version: CARD_VERSION, written_by: 'ai', date, ...enrich(text, sample, total), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length }
+        ? { status: 'ready', version: CARD_VERSION, written_by: 'ai', date, ...enrich(text, sample, total), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length, take_ids: takeIds(sample) }
         : fallbackCard(date, sample, total, now, latest);
     if (!card) { console.log(`[Rundown] today: the AI answer for ${date} was filtered and the takes cannot make a card`); return null; }
     if (!text) console.log(`[Rundown] today: no usable AI answer for ${date}; wrote the card from its takes`);
     try { await db.setSetting(KEY(date), JSON.stringify(card)); } catch { return null; }
     return card;
+}
+
+/**
+ * Deleted takes leave the day's words too (docs/rundown.md, Deleting): a stored Today card written from one of them,
+ * or a card from before cards listed their takes, is dropped, and so is that day's cited summary (its cache does not
+ * say what it read). Nothing is written again here: today's card is rewritten at the next check from the takes that
+ * are left, and a past day keeps no card. takes: [{ id, said_at }]. Returns the number of days whose summary went.
+ */
+async function forgetTakes(takes) {
+    const list = (Array.isArray(takes) ? takes : []).filter((t) => t && t.said_at);
+    const gone = new Set(takeIds(list));
+    const days = [...new Set(list.map((t) => String(t.said_at).slice(0, 10)))].filter(day.validDate);
+    let cleared = 0;
+    for (const date of days) {
+        let dropped = false;
+        const raw = await db.getSetting(KEY(date));
+        if (raw != null) {
+            let card = null;
+            try { card = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { card = null; }
+            const read = card && Array.isArray(card.take_ids) ? card.take_ids.map(Number) : null;
+            if (!read || read.some((id) => gone.has(id))) { await db.deleteSetting(KEY(date)); dropped = true; }
+        }
+        if (await db.getSetting(day.summaryKey(date)) != null) { await db.deleteSetting(day.summaryKey(date)); dropped = true; }
+        if (dropped) cleared++;
+    }
+    return cleared;
 }
 
 async function tick(now = Date.now()) {
@@ -221,6 +251,6 @@ function ssrHtml(card) {
 }
 
 module.exports = {
-    refresh, get, tick, start, stop, ssrHtml, isDue, sampleTakes, cardInput, cardText, fallbackCard, takesFor, utcDay,
+    refresh, get, tick, start, stop, ssrHtml, forgetTakes, isDue, sampleTakes, cardInput, cardText, fallbackCard, takesFor, utcDay,
     REFRESH_MS, CHECK_MS, MIN_TAKES, MAX_TAKES, CARD_VERSION, KEY,
 };
