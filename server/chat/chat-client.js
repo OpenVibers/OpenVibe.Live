@@ -16,6 +16,7 @@
  *   readTimeline(q)   GET  /internal/chat/timeline               chat.analysis.read          time-bucketed message counts
  *   readFirstChat(q)  GET  /internal/chat/first-chat             chat.analysis.read          has this identity ever chatted here
  *   readFirstChats(q) GET  /internal/chat/first-chats            chat.analysis.read          first-time chatters in a window
+ *   readModerationMessageScope(id) GET /internal/chat/moderation/message-scope chat.moderation.write stored delete authorization scope
  *   readPendingIp(q)  GET  /internal/chat/moderation/pending-ip  chat.moderation.queue.read  held IP-approval messages
  *   readRelayUsers(q) GET  /internal/chat/moderation/relay-users chat.moderation.queue.read  hidden relay users
  *   readRelayUser(id) GET  /internal/chat/moderation/relay-users/:id chat.moderation.queue.read one hidden relay user
@@ -188,6 +189,7 @@ const readMessages = async (params) => await read('messages', `/internal/chat/me
 const readTimeline = async (params) => await read('timeline', `/internal/chat/timeline${qs(params)}`);
 const readFirstChat = async (params) => await read('first-chat', `/internal/chat/first-chat${qs(params)}`);
 const readFirstChats = async (params) => await read('first-chats', `/internal/chat/first-chats${qs(params)}`);
+const readModerationMessageScope = async (id) => await read('moderation-message-scope', `/internal/chat/moderation/message-scope${qs({ id })}`);
 const readPendingIp = async (params) => await read('pending-ip', `/internal/chat/moderation/pending-ip${qs(params)}`);
 const readRelayUsers = async (params) => await read('relay-users', `/internal/chat/moderation/relay-users${qs(params)}`);
 const readRelayUser = async (id) => await read('relay-user', `/internal/chat/moderation/relay-users/${Number(id)}`);
@@ -266,7 +268,7 @@ module.exports = {
     moderation: async (body) => await send('moderation', body),
     invalidate: async (body) => await send('invalidate', body),
     presence,
-    readStats, readMessages, readTimeline, readFirstChat, readFirstChats, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
+    readStats, readMessages, readTimeline, readFirstChat, readFirstChats, readModerationMessageScope, readPendingIp, readRelayUsers, readRelayUser, readTtsOverride, readTtsVoice, previewTtsVoice,
     readSounds, readSoundByCommand, readDmBlockState, soundAsset, agentRoom, partyCount,
     _setRetryMs(ms) { retryMs = ms || RETRY_MS; },
 };

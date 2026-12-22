@@ -19,7 +19,7 @@ assert.ok(/v\.classList\.toggle\('bcs-mirror', mirrored\(\)\)/.test(studio), 'th
 assert.ok(!/classList\.toggle\('bcs-mirror', facing\(\)/.test(studio), 'a front camera alone no longer mirrors the preview');
 assert.ok(/function mirrored\(\) \{ return mirrorWanted\(\) && facing\(\) === 'user' && !screenSharing\(\); \}/.test(studio), 'asked for, a front camera, not a shared screen');
 assert.ok(/function mirrorWanted\(\) \{ try \{ return localStorage\.getItem\(MIRROR_KEY\) === '1'; \}/.test(studio), 'off unless the person turned it on');
-assert.ok(/tile\('fa-left-right', mirrorWanted\(\) \? 'Show it as viewers see it' : 'Mirror my preview'/.test(studio), 'the switch is in the More sheet, in plain words');
+assert.ok(/tile\('fa-left-right', mirrorWanted\(\) \? 'Mirror my preview: on' : 'Mirror my preview: off'/.test(studio), 'the switch is in the More sheet, saying what it is and whether it is on (12-20)');
 assert.ok(/'Preview mirrored: viewers see it the right way'/.test(studio), 'while mirrored, the picture says viewers see it right');
 // 11-29: it says so for a few seconds each time the mirror comes on, in calm glass, not a red fault pill for the whole stream.
 assert.ok(/isMirrored && now - st\.mirrorSince < MIRROR_NOTE_MS\) flags\.push\(\['fa-left-right', 'Preview mirrored: viewers see it the right way', 'info'\]\)/.test(studio), 'the mirror note is information and leaves after a while');

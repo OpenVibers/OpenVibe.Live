@@ -56,8 +56,8 @@ assert.ok(/\.bcs-live-dot \{[^}]*animation: bcs-pulse/.test(bcss) && /@keyframes
 // ── The light watch reads the preview on screen, every 2.5 s ──
 const bjs = read('public/js/broadcast.js');
 assert.ok(/const BC_LIGHT_READ = \{ everyMs: 2500, holdMs: 5000 \};/.test(bjs), 'the light watch reads every 2.5 s, a change held 5 s');
-assert.ok(/OVCapture\.light\(source, async \(d\) => \{[\s\S]*?\}, BC_LIGHT_READ\);/.test(bjs), 'it passes its pace to OVCapture.light');
-assert.ok(/const source = _bcLightPreview\(track\) \|\| stream;/.test(bjs), "the studio's own preview is read when it shows this camera");
+assert.ok(/OVCapture\.light\(watch\.video, async \(d\) => \{[\s\S]*?\}, BC_LIGHT_READ\);/.test(bjs), 'it passes its pace to OVCapture.light');
+assert.ok(/const source = _bcLightPreview\(track\);/.test(bjs), "the studio's own preview is read when it shows this camera");
 const pv = bjs.slice(bjs.indexOf('function _bcLightPreview('), bjs.indexOf('function _bcLightPreview(') + 600);
 assert.ok(/pv\.paused/.test(pv) && /getVideoTracks\(\)\[0\] !== track/.test(pv) && /offsetParent === null/.test(pv), 'only a preview that plays, shows this camera and is on screen');
 // The encoder's stats every other second; nothing while the tab is hidden.
