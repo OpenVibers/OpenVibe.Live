@@ -13,7 +13,9 @@ const router = express.Router();
 // the token. Identical cold reads share one upstream call; only successful responses are cached (a
 // valid empty list is a success; an error payload or a rejection is not). A list written by Validate,
 // Save or Login is authoritative: it supersedes any read still in flight for the same key, so a slow
-// GET that finishes later never puts its older answer back.
+// GET that finishes later never puts its older answer back, and one that fails answers that newer list.
+// A list that could not be read is answered as `robots_unavailable: true` (with an empty list for older
+// pages), never as a confirmed empty list.
 const ROBOTS_CACHE_MS = 5 * 60 * 1000;
 const ROBOTS_CACHE_MAX = 500;
 const robotsCache = new Map(); // `${userId}:${sha256(token).slice(0,16)}:${robotId}` -> { at, robots }
@@ -41,9 +43,18 @@ async function cachedRobots(userId, token, robotId) {
     const flight = { superseded: false, promise: null };
     flight.promise = (async () => {
         try {
-            const pageData = await robotStreamerService.robotPageLoad(token, robotId);
-            if (!pageData || typeof pageData !== 'object' || pageData.error) throw new Error('RobotStreamer read failed');
-            const robots = robotStreamerService.extractAvailableRobots(pageData);
+            let robots;
+            try {
+                const pageData = await robotStreamerService.robotPageLoad(token, robotId);
+                if (!pageData || typeof pageData !== 'object' || pageData.error) throw new Error('RobotStreamer read failed');
+                robots = robotStreamerService.extractAvailableRobots(pageData);
+            } catch (err) {
+                // A list confirmed while this read was in flight is newer than anything this read
+                // could have said: answer it rather than an unavailable (empty) list.
+                const confirmed = flight.superseded ? robotsCache.get(key) : null;
+                if (confirmed) return confirmed.robots;
+                throw err;
+            }
             if (flight.superseded) return robotsCache.get(key)?.robots || robots;
             storeRobots(key, robots);
             return robots;
@@ -124,6 +135,7 @@ router.get('/integration', requireAuth, async (req, res) => {
 
         const row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
         let availableRobots = [];
+        let robotsUnavailable = false;
 
         // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
         // (cached 5 minutes per person+token: a reload inside the window makes no outbound call).
@@ -131,14 +143,15 @@ router.get('/integration', requireAuth, async (req, res) => {
             try {
                 availableRobots = await cachedRobots(req.user.id, row.token, row.robot_id);
             } catch {
-                // Non-fatal — dropdown just stays empty, user can re-validate
+                // Non-fatal, but not an empty list: say the list is unknown so a page keeps the list
+                // it already has (or shows it as unavailable) instead of emptying its dropdown.
+                robotsUnavailable = true;
             }
         }
 
-        res.json({
-            integration: robotStreamerService.sanitizeIntegration(row, { available_robots: availableRobots }),
-            exists: !!row,
-        });
+        const integration = robotStreamerService.sanitizeIntegration(row, { available_robots: availableRobots });
+        if (robotsUnavailable) integration.robots_unavailable = true;
+        res.json({ integration, exists: !!row });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load RobotStreamer settings' });
     }
@@ -244,7 +257,8 @@ router.put('/integration', requireAuth, async (req, res) => {
             try {
                 result.integration.available_robots = await cachedRobots(req.user.id, result.row.token, result.row.robot_id);
             } catch {
-                // Non-fatal, as on GET: the list stays empty and the user can re-validate
+                // Non-fatal, as on GET: the list is unknown, not empty
+                result.integration.robots_unavailable = true;
             }
         }
         const affected = await liveStreamsForConfig(req.user.id, slotId);

@@ -4,6 +4,8 @@
  * in a minute is refused 429. Fails on main (every GET fetched, sign-ins unbounded).
  * Review round 2: metadata saves (the forms resend the unchanged robot) never count and keep the
  * list; Validate/Save/Login lists win over a slower GET; a provider refusal is never cached.
+ * Review round 3: a list that could not be read is "unavailable", never a confirmed empty list, and
+ * never replaces a confirmed one in either order (server answers, the Go Live sheet, the broadcast panel).
  *   node test/restream-rs-cache.test.js  (via ov test)
  */
 'use strict';
@@ -358,6 +360,198 @@ const check = (name, fn) => { try { fn(); console.error('ok - ' + name); } catch
             assert.equal(keptFresh, 0, 'robot 1000 was refreshed by Validate and must still be cached');
             assert.equal(evictedOld, 1, 'robot 1001 is the oldest entry and was evicted');
         });
+    }
+
+    // ── older-unavailable-after-confirmed-list-both-orders (review round 3) ──
+    // A list RobotStreamer could not read is unknown, not empty: it never replaces a confirmed list,
+    // whichever arrives first, on the server or in either page's dropdown.
+    {
+        const T = 'older-unavailable-after-confirmed-list-both-orders';
+        const p = await person();
+        // Server, order 1: a slow GET's upstream read fails after Validate confirmed the list.
+        const s1 = await p.slot('a', { token: 'tok9', robot_id: '80' });
+        const gate = deferred();
+        const started = deferred();
+        loadPlan.push(() => { started.resolve(); return gate.promise.then(() => ({ error: 'temporarily refused' })); });
+        const slow = p.as('GET', `/integration?managed_stream_id=${s1}`);
+        await started.promise;
+        listTag = 'fresh';
+        const v1 = await p.as('POST', '/integration/validate', { managed_stream_id: s1 });
+        gate.resolve();
+        const slowAnswer = await slow;
+        listTag = 'Botty';
+        check(`${T}: server, the failed read finishing after Validate answers the confirmed list`, () => {
+            assert.equal(v1.status, 200);
+            assert.equal(names(slowAnswer), 'fresh', JSON.stringify(slowAnswer.body.integration));
+            assert.ok(!slowAnswer.body.integration.robots_unavailable);
+        });
+        // Server, order 2: the failed read finishes first; it says "unknown", and Validate's list wins.
+        const s2 = await p.slot('b', { token: 'tok9', robot_id: '81' });
+        loadPlan.push(() => ({ error: 'temporarily refused' }));
+        const failed = await p.as('GET', `/integration?managed_stream_id=${s2}`);
+        listTag = 'fresh';
+        const v2 = await p.as('POST', '/integration/validate', { managed_stream_id: s2 });
+        const before = pageLoads;
+        const after = await p.as('GET', `/integration?managed_stream_id=${s2}`);
+        listTag = 'Botty';
+        check(`${T}: server, a failed read is marked unavailable (not a confirmed empty list); the later confirmed list stays`, () => {
+            assert.equal(failed.status, 200);
+            assert.equal(failed.body.integration.robots_unavailable, true);
+            assert.deepEqual(failed.body.integration.available_robots, []);
+            assert.equal(v2.status, 200);
+            assert.ok(!v2.body.integration.robots_unavailable);
+            assert.equal(names(after), 'fresh');
+            assert.ok(!after.body.integration.robots_unavailable);
+            assert.equal(pageLoads, before);
+        });
+        const s3 = await p.slot('c', { token: 'tok9', robot_id: '82' });
+        loadPlan.push(() => ({ error: 'temporarily refused' }));
+        const meta = await p.as('PUT', '/integration', { managed_stream_id: s3, mirror_chat: false });
+        check(`${T}: server, a metadata save whose list read fails says unavailable`, () => {
+            assert.equal(meta.status, 200, JSON.stringify(meta.body));
+            assert.equal(meta.body.integration.robots_unavailable, true);
+        });
+
+        // The pages: run their own functions against a minimal DOM.
+        const fs = require('fs');
+        const path = require('path');
+        const srcOf = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+        const extract = (src, name) => {
+            const m = new RegExp(`(?:async )?function ${name}\\(`).exec(src);
+            if (!m) return '';
+            let i = src.indexOf('{', src.indexOf(')', m.index));
+            let depth = 0;
+            for (; i < src.length; i++) {
+                if (src[i] === '{') depth++;
+                else if (src[i] === '}' && --depth === 0) return src.slice(m.index, i + 1);
+            }
+            throw new Error(`unbalanced ${name}`);
+        };
+        const load = (file, names, fixtures) => {
+            const scope = new Proxy({}, {
+                has: (t, k) => typeof k === 'string',
+                get: (t, k) => {
+                    if (k === Symbol.unscopables) return undefined;
+                    if (Object.prototype.hasOwnProperty.call(fixtures, k)) return fixtures[k];
+                    if (k in globalThis) return globalThis[k];
+                    return () => null;
+                },
+                set: (t, k, v) => { fixtures[k] = v; return true; },
+            });
+            const src = srcOf(file);
+            const found = names.filter((n) => extract(src, n));
+            // eslint-disable-next-line no-new-func
+            return new Function('scope', `with (scope) { ${found.map((n) => extract(src, n)).join('\n')}\n return { ${found.join(', ')} }; }`)(scope);
+        };
+        const fakeSelect = () => ({
+            options: [], placeholder: '', _value: '',
+            set innerHTML(h) { this.options = []; const m = /<option value="">([^<]*)<\/option>/.exec(h); this.placeholder = m ? m[1] : ''; },
+            appendChild(o) { this.options.push(o); },
+            set value(v) { this._value = this.options.some((o) => String(o.value) === String(v)) ? String(v) : ''; },
+            get value() { return this._value; },
+        });
+        const confirmed = [{ robot_id: '42', robot_name: 'Confirmed' }];
+        const unavailable = { exists: true, integration: { robot_id: '42', enabled: true, has_token: true, available_robots: [], robots_unavailable: true } };
+        const older = { exists: true, integration: { robot_id: '42', enabled: true, has_token: true, available_robots: [{ robot_id: '42', robot_name: 'Older' }] } };
+
+        // Go Live workspace (broadcast-workspace.js): the slot load, Validate, and reopening the sheet.
+        const workspace = () => {
+            const select = fakeSelect();
+            const els = {
+                'bc-ws-restream-list': { innerHTML: '', parentElement: null },
+                'ws-rs-rs-robot-select': select,
+                'ws-rs-platform': { value: 'robotstreamer' },
+                'ws-rs-rs-status': { style: {} },
+            };
+            const getAnswer = deferred();
+            const fixtures = {
+                document: { getElementById: (id) => els[id] || null, createElement: () => ({}) },
+                _wsState: { selectedId: 7 },
+                _wsSlotRsIntegration: null,
+                _wsSlotRsRobots: null,
+                _wsRsReqSeq: 0,
+                _wsRestreamPlatforms: { robotstreamer: { isRobotStreamer: true } },
+                api: async (url) => {
+                    if (url.startsWith('/robotstreamer/integration?')) return getAnswer.promise;
+                    if (url === '/robotstreamer/integration/validate') return { integration: { robot_id: '42', available_robots: confirmed } };
+                    if (url.startsWith('/restream/destinations')) return { destinations: [] };
+                    return null;
+                },
+            };
+            const fns = load('public/js/broadcast-workspace.js', ['_wsRsRobotsFor', '_wsRsNoteRobots', '_wsLoadRestreamDests', '_wsValidateSlotRs',
+                '_wsRestreamPlatformChanged', '_wsPopulateSlotRsRobotSelect', '_wsGetSlotRsFormData', '_wsSetSlotRsStatus'], fixtures);
+            const shown = () => select.options.map((o) => o.textContent.split(' (')[0]).join(',');
+            return { fns, select, getAnswer, shown };
+        };
+        for (const answer of [unavailable, older]) {
+            const w = workspace();
+            const loading = w.fns._wsLoadRestreamDests(7); // started before Validate
+            await w.fns._wsValidateSlotRs();
+            const afterValidate = w.shown();
+            w.getAnswer.resolve(answer);
+            await loading;
+            w.fns._wsRestreamPlatformChanged(); // the sheet reopened
+            check(`${T}: workspace, confirmed list first, then an older ${answer === older ? 'list' : 'unavailable answer'}: the confirmed list stays`, () => {
+                assert.equal(afterValidate, 'Confirmed');
+                assert.equal(w.shown(), 'Confirmed');
+                assert.equal(w.select.value, '42');
+            });
+        }
+        {
+            const w = workspace();
+            w.getAnswer.resolve(unavailable);
+            await w.fns._wsLoadRestreamDests(7);
+            w.fns._wsRestreamPlatformChanged();
+            const unknownShown = w.shown();
+            const unknownLabel = w.select.placeholder;
+            await w.fns._wsValidateSlotRs();
+            w.fns._wsRestreamPlatformChanged();
+            check(`${T}: workspace, unavailable answer first: shown as unknown, never as an empty list; then the confirmed list stays`, () => {
+                assert.equal(unknownShown, '');
+                assert.match(unknownLabel, /unavailable/i);
+                assert.equal(w.shown(), 'Confirmed');
+            });
+        }
+
+        // The broadcast page's RobotStreamer panel (broadcast.js): load, Validate and Save.
+        const panel = (putAnswer) => {
+            const fixtures = {
+                broadcastState: { robotStreamer: { loaded: true, managedStreamId: 7, availableRobots: [] }, streams: new Map() },
+                _rsSlotIntegrationCache: new Map(),
+                _restreamPanelSlotId: () => 7,
+                _rsNeedsSlot: () => false,
+                getRobotStreamerFormData: () => ({ managed_stream_id: 7, robot_input: '42', token: '' }),
+                api: async (url, opts) => {
+                    if (url === '/robotstreamer/integration/validate') return { integration: { robot_id: '42', available_robots: confirmed } };
+                    if (opts?.method === 'PUT') return putAnswer;
+                    return unavailable;
+                },
+            };
+            const fns = load('public/js/broadcast.js', ['_rsKnownRobots', 'loadRobotStreamerIntegration', 'validateRobotStreamerIntegration', 'saveRobotStreamerIntegration'], fixtures);
+            const shown = () => fixtures.broadcastState.robotStreamer.availableRobots.map((r) => r.robot_name).join(',');
+            return { fns, shown };
+        };
+        {
+            const b = panel(unavailable);
+            await b.fns.validateRobotStreamerIntegration();
+            await b.fns.loadRobotStreamerIntegration();
+            const afterLoad = b.shown();
+            await b.fns.saveRobotStreamerIntegration();
+            check(`${T}: broadcast panel, confirmed list first, then unavailable load and save answers: the confirmed list stays`, () => {
+                assert.equal(afterLoad, 'Confirmed');
+                assert.equal(b.shown(), 'Confirmed');
+            });
+        }
+        {
+            const b = panel(unavailable);
+            await b.fns.loadRobotStreamerIntegration();
+            const first = b.shown();
+            await b.fns.validateRobotStreamerIntegration();
+            check(`${T}: broadcast panel, unavailable load first, then Validate: the confirmed list`, () => {
+                assert.equal(first, '');
+                assert.equal(b.shown(), 'Confirmed');
+            });
+        }
     }
 
     server.close();
