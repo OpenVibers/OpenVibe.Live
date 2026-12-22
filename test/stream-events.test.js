@@ -194,6 +194,57 @@ const stub = http.createServer((req, res) => {
     assert.strictEqual(await outbox.pending(), 0);
     assert.strictEqual(published.at(-1).payload.title, 'while down');
 
+    // An OpenRestream reservation is not a public start or end until it has published.
+    const reserve = async title => Number((await db.createStream({
+        user_id: 501, managed_stream_id: slotId, title, protocol: 'rtmp', awaitOpenrePublication: true,
+    })).lastInsertRowid);
+    const lifecycleOf = id => published.filter(e => e.subject.id === String(id)).map(e => e.event_type);
+    const abandoned = await reserve('Unpublished reservation');
+    await outbox.flush();
+    assert.deepStrictEqual(lifecycleOf(abandoned), [], 'reserving an empty slot does not tell followers it started');
+    await db.endStream(abandoned, 'heartbeat_lost');
+    await outbox.flush();
+    assert.deepStrictEqual(lifecycleOf(abandoned), [], 'an empty slot must not emit an unmatched end');
+
+    const native = await reserve('Actual native payload after rollback');
+    assert.strictEqual(await db.noteStreamMedia(native), true);
+    assert.strictEqual(await db.noteStreamMedia(native), 'already');
+    await db.endStream(native, 'streamer');
+    await outbox.flush();
+    assert.deepStrictEqual(lifecycleOf(native), ['live.stream.started', 'live.stream.ended'], 'actual native media releases the old Events lifecycle just once');
+
+    const mirrored = await reserve('Actually attached publisher');
+    await db.run("UPDATE managed_streams SET ingest_authority = 'openre' WHERE id = ?", [slotId]);
+    const mirror = require('../server/openre/mirror');
+    const openre = require('../server/openre/openre-client');
+    const realEnabled = openre.enabled;
+    openre.enabled = () => true;
+    const sessionId = 'ses_01J0000000000000000000000Z';
+    const applyStart = () => mirror.apply({
+        source: 'openre', event_type: 'openre.session.started',
+        subject: { id: sessionId, revision: 1 },
+        payload: { session_id: sessionId, external_refs: [{ service: 'live', type: 'managed_stream', id: String(slotId) }],
+            mirror_to_live: true, protocol: 'rtmp', started_at: new Date().toISOString() },
+    });
+    try {
+        await assert.rejects(d.tx(async () => {
+            assert.strictEqual((await applyStart()).outcome, 'attached');
+            throw new Error('fixture abort');
+        }), /fixture abort/);
+        await outbox.flush();
+        assert.deepStrictEqual(lifecycleOf(mirrored), [], 'a rolled-back binding cannot publish');
+        assert.strictEqual((await d.tx(applyStart)).outcome, 'attached');
+        assert.strictEqual((await d.tx(applyStart)).outcome, 'stale');
+        assert.strictEqual(await db.noteStreamMedia(mirrored), true, 'the later media marker is independent');
+        await outbox.flush();
+        assert.deepStrictEqual(lifecycleOf(mirrored), ['live.stream.started'], 'a committed signed binding notifies once, before any media stamp is needed');
+        await db.endStream(mirrored, 'streamer');
+        await outbox.flush();
+        assert.deepStrictEqual(lifecycleOf(mirrored), ['live.stream.started', 'live.stream.ended']);
+    } finally {
+        openre.enabled = realEnabled;
+    }
+
     // Shutdown: after stop() the relay sends nothing; a stream that ends while the process drains is queued for
     // the next boot.
     await outbox.flush();
