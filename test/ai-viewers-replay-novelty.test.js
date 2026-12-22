@@ -1,9 +1,9 @@
 'use strict';
 // Plan item 11 (plan-ai-viewers-1219 point 2): novelty and echo control replayed deterministically
-// with the configured room cooldown. The scheduler accepts an injected clock/timers/random and
-// slow-mode hook, so a scripted room runs without real time; lines that repeat, echo another bot,
-// agree with a bot, reuse a fatigued topic or exceed the configured bot-to-bot share never post,
-// and posted lines keep the configured minimum gap / per-minute ceiling / slow mode.
+// with the configured room cooldown. The scheduler accepts an injected clock/timers/random, so a
+// scripted room runs without real time; lines that repeat, echo another bot, agree with a bot,
+// reuse a fatigued topic or exceed the configured bot-to-bot share never post, and posted lines
+// keep the configured minimum gap / per-minute ceiling / room slow mode from Chat's presence map.
 const assert = require('node:assert/strict');
 const { Scheduler } = require('../server/ai/viewers/scheduler');
 const { createNovelty } = require('../server/ai/viewers/novelty');
@@ -32,7 +32,7 @@ function fakeClock(start = 1_000_000) {
     };
 }
 
-function rig(settings = {}, { slowModeMs = null } = {}) {
+function rig(settings = {}) {
     const clock = fakeClock();
     const posted = [];
     const dropped = [];
@@ -41,7 +41,7 @@ function rig(settings = {}, { slowModeMs = null } = {}) {
         post: (line) => posted.push({ bot: line.bot, text: line.text, target: line.target, at: clock.now() }),
         dropped: (line, why) => dropped.push({ bot: line.bot, text: line.text, why }),
         now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
-        rand: () => 0.5, novelty, ...(slowModeMs ? { slowModeMs } : {}),
+        rand: () => 0.5, novelty,
     });
     return { clock, posted, dropped, novelty, scheduler };
 }
@@ -97,16 +97,21 @@ try {
         scheduler.stop();
     }
     {
-        const { clock, posted, scheduler } = rig({ min_gap_sec: 4, lines_per_min: 60, bot_to_bot_ratio: 0.3 }, { slowModeMs: () => 9000 });
-        scheduler.enqueue([
-            L('ana', 'meadow lanterns glow tonight'),
-            L('bo', 'river rapids rush loudly'),
-            L('cy', 'mountain summit catches snow'),
-        ]);
-        clock.advance(120000);
-        assert.equal(posted.length, 3, 'slow-mode lines post');
-        for (let i = 1; i < posted.length; i++) assert.ok(posted[i].at - posted[i - 1].at >= 9000, 'slow-mode gap holds');
-        scheduler.stop();
+        // The room's configured slow mode comes from Chat's presence map, as in production.
+        const chatDelivery = require('../server/chat/chat-delivery');
+        chatDelivery.slowModeByStream.set(7, 9000);
+        try {
+            const { clock, posted, scheduler } = rig({ min_gap_sec: 4, lines_per_min: 60, bot_to_bot_ratio: 0.3 });
+            scheduler.enqueue([
+                L('ana', 'meadow lanterns glow tonight'),
+                L('bo', 'river rapids rush loudly'),
+                L('cy', 'mountain summit catches snow'),
+            ]);
+            clock.advance(120000);
+            assert.equal(posted.length, 3, 'slow-mode lines post');
+            for (let i = 1; i < posted.length; i++) assert.ok(posted[i].at - posted[i - 1].at >= 9000, `room slow-mode gap holds: ${posted[i].at - posted[i - 1].at}`);
+            scheduler.stop();
+        } finally { chatDelivery.slowModeByStream.delete(7); }
     }
 
     // Echo control: bot-to-bot replies below the configured share; stale bot↔bot chatter is dropped.

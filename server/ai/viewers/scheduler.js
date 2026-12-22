@@ -10,7 +10,7 @@ function rint(a, b, rand = Math.random) { return a + Math.floor(rand() * (b - a 
 class Scheduler {
     constructor(worker, deps) {
         this.worker = worker;           // { streamId, settings, ... }
-        this.deps = deps || {};         // { post(line), now(), setTimeout(), clearTimeout(), rand(), dropped?(line, reason), novelty?, slowModeMs? }
+        this.deps = deps || {};         // { post(line), now(), setTimeout(), clearTimeout(), rand(), dropped?(line, reason), novelty? }
         // Deterministic clock/timers/random for replay tests (defaults are production behavior).
         this.now = typeof this.deps.now === 'function' ? this.deps.now : Date.now;
         this.setTimeoutFn = typeof this.deps.setTimeout === 'function' ? this.deps.setTimeout : setTimeout;
@@ -83,9 +83,6 @@ class Scheduler {
     linesLastMinute() { const cut = this.now() - 60000; return this.recent.filter(r => r.at > cut).length; }
 
     _slowModeMs() {
-        if (this.deps && typeof this.deps.slowModeMs === 'function') {
-            try { return this.deps.slowModeMs() || 0; } catch { return 0; }
-        }
         try { const cs = require('../../chat/chat-delivery'); return cs.slowModeByStream ? (cs.slowModeByStream.get(this.worker.streamId) || 0) : 0; } catch { return 0; }
     }
 
