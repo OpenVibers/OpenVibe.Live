@@ -465,7 +465,9 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
             forceIgnoreCooldown: true,
         });
 
-        res.json({ ok: true, status: session?.status || 'starting' });
+        // The attempt this Start made (or joined) and the point at which it took effect: the page shows no status
+        // read before it and no older attempt of this destination.
+        res.json({ ok: true, status: session?.status || 'starting', attempt: session?.attempt || null, ...restreamManager.statusSample() });
     } catch (err) {
         console.error('[Restream] Start restream error:', err.message);
         res.status(500).json({ error: 'Could not start the restream. Try again or check the destination settings.' });
@@ -486,7 +488,8 @@ router.post('/destinations/:id/stop', requireAuth, async (req, res) => {
             restreamManager.stopRestream(stream.id, dest.id);
         }
 
-        res.json({ ok: true });
+        // The point at which the Stop took effect: a status read before it would put the stopped run back on screen.
+        res.json({ ok: true, ...restreamManager.statusSample() });
     } catch (err) {
         console.error('[Restream] Stop restream error:', err.message);
         res.status(500).json({ error: err.message || 'Failed to stop restream' });
@@ -502,6 +505,8 @@ router.get('/status', requireAuth, async (req, res) => {
         // Each live stream's slot, so a destination's row shows only its own slot's attempt (never one borrowed from
         // a second slot or an unbound older row), and the server's clock, so retry countdowns use the same clock.
         const slots = {};
+        // Everything below is read without a pause, so this one sample orders the whole answer.
+        const sample = restreamManager.statusSample();
         for (const stream of liveStreams) {
             allStatuses[stream.id] = restreamManager.getStreamStatus(stream.id);
             slots[stream.id] = stream.managed_stream_id || null;
@@ -509,7 +514,7 @@ router.get('/status', requireAuth, async (req, res) => {
             try { robotstreamer[stream.id] = require('../integrations/rs-passthrough-relay').status(stream.id); } catch { robotstreamer[stream.id] = null; }
         }
         res.set('Cache-Control', 'no-store');
-        res.json({ statuses: allStatuses, robotstreamer, slots, serverTime: Date.now() });
+        res.json({ statuses: allStatuses, robotstreamer, slots, serverTime: Date.now(), ...sample });
     } catch (err) {
         console.error('[Restream] Status error:', err.message);
         res.status(500).json({ error: 'Failed to get restream status' });

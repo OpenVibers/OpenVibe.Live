@@ -149,15 +149,15 @@ function assignRsRestreamToStream(streamId) {
 /** Stop RS restream and clear the slot */
 function stopRsRestream() {
     const slot = getRsRestreamSlotStreamId();
-    if (slot) {
-        stopRobotStreamerRestream(slot).catch(() => {});
-        // The video actually leaves from the server: tell it to close the robot session, or
-        // RobotStreamer keeps showing the robot live with a black picture.
-        if (rsServerPassthrough()) {
-            api('/robotstreamer/restream/stop', { method: 'POST', body: { stream_id: slot } })
-                .then(() => { _lastRsServerStatuses[slot] = null; setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus'); updateRestreamControlPanel(); })
-                .catch(err => toast(err?.message || 'Could not stop the RobotStreamer restream', 'error'));
-        }
+    if (slot) stopRobotStreamerRestream(slot).catch(() => {});
+    // The video actually leaves from the server: tell it to close the robot session, or
+    // RobotStreamer keeps showing the robot live with a black picture. The session stopped is the
+    // one whose Live the panel showed (the RS slot's, else the panel slot's), never a sibling's.
+    const target = slot || (rsServerPassthrough() ? rsServerStreamIdFor(null) : null);
+    if (target && rsServerPassthrough()) {
+        api('/robotstreamer/restream/stop', { method: 'POST', body: { stream_id: target } })
+            .then(() => { _lastRsServerStatuses[target] = null; setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus'); updateRestreamControlPanel(); })
+            .catch(err => toast(err?.message || 'Could not stop the RobotStreamer restream', 'error'));
     }
     setRsRestreamSlot(null);
     updateRsRestreamSlotUI();
@@ -4416,6 +4416,7 @@ const RESTREAM_PLATFORM_META = {
 
 /** Client-side cache of loaded destinations */
 let _restreamDestinations = [];
+let _restreamDestinationsLoads = 0;
 let _restreamStatusPollInterval = null;
 
 /** The slot the restream panel is showing: the active stream's, else the one picked in the form. */
@@ -4430,13 +4431,22 @@ async function loadRestreamDestinations() {
     try {
         // Slot-only, like the server's restream control: a slot lists its own destinations;
         // no slot lists only the unbound (legacy) ones — never the whole account's.
-        const managedStreamId = _restreamPanelSlotId();
+        const managedStreamId = _restreamPanelSlotId() || null;
+        const load = ++_restreamDestinationsLoads;
         const url = managedStreamId ? `/restream/destinations?managed_stream_id=${managedStreamId}` : '/restream/destinations';
         const data = await api(url);
-        _restreamDestinations = (data.destinations || []).filter(d => (d.managed_stream_id || null) === (managedStreamId || null));
+        // A slower load overtaken by a newer one, or for a slot the panel has left, is not this slot's list.
+        if (load !== _restreamDestinationsLoads || (_restreamPanelSlotId() || null) !== managedStreamId) return;
+        _restreamDestinations = (data.destinations || []).filter(d => (d.managed_stream_id || null) === managedStreamId);
     } catch (err) {
         console.warn('[Restream] Failed to load destinations:', err.message);
     }
+}
+
+/** The loaded destinations that belong to the slot the panel shows now (none while another slot's list is loaded). */
+function _restreamPanelDestinations() {
+    const slot = Number(_restreamPanelSlotId()) || null;
+    return _restreamDestinations.filter((d) => (Number(d.managed_stream_id) || null) === slot);
 }
 
 // An issue belongs to the exact row shown on Go Live, not Studio's selected-slot cache.
@@ -4447,26 +4457,32 @@ function restreamIssueDestination(destId) {
 
 /** Start restream for a specific destination */
 async function startRestreamDest(destId) {
+    let answer = null;
     try {
         const payload = broadcastState.activeStreamId ? { streamId: broadcastState.activeStreamId } : {};
-        await api(`/restream/destinations/${destId}/start`, { method: 'POST', body: payload });
+        answer = await api(`/restream/destinations/${destId}/start`, { method: 'POST', body: payload });
         toast('Restream starting…', 'info');
-        // Poll status immediately
-        await pollRestreamStatus();
     } catch (err) {
         toast(err.message || 'Failed to start restream', 'error');
+    } finally {
+        _restreamIntentFence(answer, destId);
     }
+    // Poll status immediately
+    await pollRestreamStatus();
 }
 
 /** Stop restream for a specific destination */
 async function stopRestreamDest(destId) {
+    let answer = null;
     try {
-        await api(`/restream/destinations/${destId}/stop`, { method: 'POST' });
+        answer = await api(`/restream/destinations/${destId}/stop`, { method: 'POST' });
         toast('Restream stopped', 'info');
-        await pollRestreamStatus();
     } catch (err) {
         toast(err.message || 'Failed to stop restream', 'error');
+    } finally {
+        _restreamIntentFence(answer, destId, { stopped: !!answer });
     }
+    await pollRestreamStatus();
 }
 
 /**
@@ -4480,18 +4496,84 @@ let _lastRsServerStatuses = {};
 let _lastRestreamSlots = null;
 /** Server clock minus this browser's, so retry countdowns follow the server's clock. */
 let _restreamClockSkewMs = 0;
-let _restreamPollSent = 0, _restreamPollShown = 0;
+let _restreamPollSent = 0;
+/** The answer on screen: when the server read it ({ boot, sample }) and which request it answered (sent). */
+let _restreamShown = { boot: 0, sample: 0, sent: 0 };
+/** The last Start or Stop: nothing read before it is shown ({ boot, sample } from its answer, else by request). */
+let _restreamFloor = { boot: 0, sample: 0, sent: 0 };
+/** destId → the newest attempt this page has seen for it (Start's answer or a shown poll), in `_restreamAttemptBoot`. */
+let _restreamAttemptFloor = {};
+let _restreamAttemptBoot = 0;
+
+/** Whether the server read `a` after the point `b` (both { boot, sample }); null when either has no order. */
+function _restreamReadAfter(a, b) {
+    if (!(a.boot > 0 && a.sample > 0) || !(b.boot > 0 && b.sample > 0)) return null;
+    return a.boot !== b.boot ? a.boot > b.boot : a.sample > b.sample;
+}
+
+/**
+ * A Start or Stop took effect (or may have): any status read before it describes the earlier attempt, so it is
+ * never shown, even when the poll sent after it fails and an older one lands later. Its answer says when the server
+ * applied it and which attempt it made; without one (a failed or older server) every request sent before now counts.
+ */
+function _restreamIntentFence(answer, destId, { stopped = false } = {}) {
+    const point = { boot: Number(answer?.boot) || 0, sample: Number(answer?.sample) || 0 };
+    // Two actions' answers can land in either order: the floor only ever moves forward.
+    const later = _restreamReadAfter(point, _restreamFloor) === false ? _restreamFloor : point;
+    _restreamFloor = { boot: later.boot, sample: later.sample, sent: _restreamPollSent + 1 };
+    const attempt = Number(answer?.attempt) || 0;
+    if (attempt > 0 && _restreamAttemptsFor(point.boot)) {
+        _restreamAttemptFloor[Number(destId)] = Math.max(_restreamAttemptFloor[Number(destId)] || 0, attempt);
+    }
+    if (stopped) {
+        // The server confirmed the Stop: the run on screen is over, whatever the next read brings (or fails to).
+        _lastRestreamStatuses = Object.fromEntries(Object.entries(_lastRestreamStatuses)
+            .map(([streamId, list]) => [streamId, (list || []).filter((s) => Number(s.destId) !== Number(destId))]));
+        updateRestreamControlPanel();
+    }
+}
+
+/** The attempt floors belong to one server process: a newer one numbers attempts from 1 again. */
+function _restreamAttemptsFor(boot) {
+    if (!(boot > 0)) return false;
+    if (boot !== _restreamAttemptBoot) { _restreamAttemptFloor = {}; _restreamAttemptBoot = boot; }
+    return true;
+}
+
+/** The attempts a shown answer puts on screen become their destinations' floors: an older one never comes back. */
+function _restreamNoteAttempts(boot, shown) {
+    if (!_restreamAttemptsFor(boot)) return;
+    for (const [id, s] of Object.entries(shown || {})) {
+        const attempt = Number(s.attempt) || 0;
+        if (attempt > (_restreamAttemptFloor[id] || 0)) _restreamAttemptFloor[id] = attempt;
+    }
+}
+
+/** Whether a status answer is newer than what is on screen and than the last Start or Stop. */
+function _restreamAnswerIsCurrent(data, sent) {
+    const read = { boot: Number(data?.boot) || 0, sample: Number(data?.sample) || 0 };
+    // Ordered by when the server read it: a poll sent later can be read earlier (and the reverse).
+    const afterShown = _restreamReadAfter(read, _restreamShown);
+    if (afterShown === false || (afterShown === null && sent <= _restreamShown.sent)) return false;
+    const afterIntent = _restreamReadAfter(read, _restreamFloor);
+    if (afterIntent === false || (afterIntent === null && sent < _restreamFloor.sent)) return false;
+    return true;
+}
+
 async function pollRestreamStatus() {
     const sent = ++_restreamPollSent;
     try {
         const data = await api('/restream/status');
-        // An answer to an older request that lands after a newer one (a slow poll overtaken by the one a Start or
-        // Stop sends) would put an earlier attempt back on screen: it is dropped.
-        if (sent < _restreamPollShown) return;
-        _restreamPollShown = sent;
+        // An answer read before the one on screen, or before the Start or Stop the streamer pressed, would put an
+        // earlier attempt back on screen: it is dropped.
+        if (!_restreamAnswerIsCurrent(data, sent)) return;
+        _restreamShown = { boot: Number(data.boot) || 0, sample: Number(data.sample) || 0, sent };
         _lastRestreamStatuses = data.statuses || {};
         _lastRestreamSlots = data.slots && typeof data.slots === 'object' ? data.slots : null;
         _restreamClockSkewMs = Number.isFinite(data.serverTime) ? data.serverTime - Date.now() : 0;
+        if (_restreamAttemptsFor(_restreamShown.boot)) {
+            _restreamNoteAttempts(_restreamShown.boot, restreamStatusMap(_restreamDestinations, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor));
+        }
         _lastRsServerStatuses = data.robotstreamer || {};
         updateRestreamControlPanel();
         updateRsRestreamSlotUI();
@@ -4505,14 +4587,27 @@ function rsServerPassthrough() {
     return !!broadcastState.robotStreamer?.passthrough;
 }
 
-/** Server passthrough status for the RS slot's stream (or the active stream). */
-function rsServerStatusFor(streamId) {
-    const id = streamId || getRsRestreamSlotStreamId() || broadcastState.activeStreamId;
-    if (id && _lastRsServerStatuses[id]) return _lastRsServerStatuses[id];
-    // The server auto-starts the passthrough on go-live (OBS/WHIP sources never assign a
-    // browser-side slot), so fall back to whichever of the user's live streams has a session.
-    for (const v of Object.values(_lastRsServerStatuses)) if (v) return v;
+/**
+ * The stream whose server passthrough the panel shows: the RS slot's stream (or the one asked for) when it has a
+ * relay session; with none picked, the stream live on the panel's own slot (the server auto-starts the passthrough
+ * on go-live, and OBS/WHIP sources never assign a browser-side slot). Never a sibling slot's stream: its Live and
+ * Stop belong to that slot.
+ */
+function rsServerStreamIdFor(streamId) {
+    const id = streamId || getRsRestreamSlotStreamId();
+    if (id) return _lastRsServerStatuses[id] ? id : null;
+    if (!_lastRestreamSlots) return null;
+    const slot = Number(_restreamPanelSlotId()) || null;
+    for (const [sid, v] of Object.entries(_lastRsServerStatuses)) {
+        if (v && Object.prototype.hasOwnProperty.call(_lastRestreamSlots, sid) && (Number(_lastRestreamSlots[sid]) || null) === slot) return Number(sid);
+    }
     return null;
+}
+
+/** Server passthrough status for the RS slot's stream (or the panel slot's live stream). */
+function rsServerStatusFor(streamId) {
+    const id = rsServerStreamIdFor(streamId);
+    return id ? _lastRsServerStatuses[id] : null;
 }
 
 function fmtUptime(ms) {
@@ -4597,16 +4692,21 @@ function rsBadgeFor(rs, clientFallback) {
 /**
  * destId → the status of its current attempt. A destination bound to a slot takes it only from that slot's stream,
  * an unbound one only from a stream with no slot, so a second slot or older unbound settings never lend a row their
- * badge, link or buttons. When several still answer, the newest attempt wins.
+ * badge, link or buttons; a stream the answer gives no slot for lends nothing. A status older than the newest attempt
+ * this page has seen for the destination (`attemptFloor`) is an earlier run's. When several still answer, the newest
+ * attempt wins.
  */
-function restreamStatusMap(dests, statuses, slots) {
+function restreamStatusMap(dests, statuses, slots, attemptFloor) {
     const slotOf = new Map((dests || []).map((d) => [Number(d.id), Number(d.managed_stream_id) || null]));
     const map = {};
+    if (!slots || typeof slots !== 'object') return map;
     for (const [streamId, list] of Object.entries(statuses || {})) {
+        if (!Object.prototype.hasOwnProperty.call(slots, streamId)) continue;
         for (const s of (list || [])) {
             const id = Number(s.destId);
             if (!slotOf.has(id)) continue;
-            if (slots && (Number(slots[streamId]) || null) !== slotOf.get(id)) continue;
+            if ((Number(slots[streamId]) || null) !== slotOf.get(id)) continue;
+            if (attemptFloor && (Number(s.attempt) || 0) < (attemptFloor[id] || 0)) continue;
             const prev = map[id];
             if (!prev || (Number(s.attempt) || 0) > (Number(prev.attempt) || 0)) map[id] = s;
         }
@@ -4637,7 +4737,7 @@ function updateRestreamControlPanel() {
     const panel = document.getElementById('bc-restream-control');
     if (!panel) return;
 
-    const enabledDests = _restreamDestinations.filter(d => d.enabled);
+    const enabledDests = _restreamPanelDestinations().filter(d => d.enabled);
     const hasRs = canUseRobotStreamerRestream();
 
     if (enabledDests.length === 0 && !hasRs) {
@@ -4645,7 +4745,7 @@ function updateRestreamControlPanel() {
         return;
     }
 
-    const statusMap = restreamStatusMap(enabledDests, _lastRestreamStatuses, _lastRestreamSlots);
+    const statusMap = restreamStatusMap(enabledDests, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor);
 
     let html = '';
 

@@ -181,6 +181,38 @@ class RestreamManager extends EventEmitter {
         this._roomCheckTimers = new Map();
         /** The last attempt number handed out: every start, restart and FFmpeg run gets a newer one. */
         this._attempts = 0;
+        /**
+         * Status answers are ordered by when the server read them, not by when a request left or landed: `boot` tells
+         * this process from an earlier one (attempts and samples start again at 1 after a restart), `_samples` counts
+         * reads and actions within it.
+         */
+        this.boot = Date.now();
+        this._samples = 0;
+        /** @type {Map<string, { cancelled: boolean, streamId: number }>} key → the start in flight (Stop or End cancels it) */
+        this._startTokens = new Map();
+        /** @type {Map<number, Set<{ cancelled: boolean }>>} streamId → its auto-starts and resumes still walking destinations */
+        this._streamRuns = new Map();
+    }
+
+    /**
+     * The point in this process's order at which a status was read or a Start/Stop took effect. The page shows no
+     * answer read before the newest one it has shown, nor before the Start or Stop the streamer pressed.
+     */
+    statusSample() {
+        return { boot: this.boot, sample: ++this._samples };
+    }
+
+    /**
+     * Stop or End landed while a start was still preparing (reading the cooldown, refreshing the ingest from the
+     * linked account): that start must not create a session or spawn FFmpeg afterwards. A later Start begins anew.
+     */
+    _cancelPendingStart(key) {
+        const token = this._startTokens.get(key);
+        if (!token) return false;
+        token.cancelled = true;
+        this._startTokens.delete(key);
+        this._starting.delete(key);
+        return true;
     }
 
     /**
@@ -467,16 +499,19 @@ class RestreamManager extends EventEmitter {
             console.log(`[Restream] Start already in progress: ${key}`);
             return running;
         }
-        const start = this._startRestream(key, streamId, destination, streamInfo);
+        const token = { cancelled: false, streamId };
+        const start = this._startRestream(key, streamId, destination, streamInfo, token);
         this._starting.set(key, start);
+        this._startTokens.set(key, token);
         try {
             return await start;
         } finally {
             if (this._starting.get(key) === start) this._starting.delete(key);
+            if (this._startTokens.get(key) === token) this._startTokens.delete(key);
         }
     }
 
-    async _startRestream(key, streamId, destination, streamInfo) {
+    async _startRestream(key, streamId, destination, streamInfo, token = { cancelled: false }) {
 
         // Already running for this exact stream+dest?
         if (this.sessions.has(key)) {
@@ -511,6 +546,7 @@ class RestreamManager extends EventEmitter {
                 return null;
             }
         } catch { /* */ }
+        if (token.cancelled) return null;
 
         const { protocol, streamKey } = streamInfo;
 
@@ -527,6 +563,11 @@ class RestreamManager extends EventEmitter {
         // never push with a stale key — and, for YouTube, spin up the broadcast
         // that makes it actually go live.
         destination = await this._refreshDestFromConnection(destination, streamId);
+        // Stop or End while the ingest was being prepared: nothing may start for it now.
+        if (token.cancelled) {
+            console.log(`[Restream] Start cancelled while preparing the ingest: ${key}`);
+            return null;
+        }
 
         const destUrl = this._buildDestUrl(destination);
         if (!destUrl) {
@@ -1457,8 +1498,12 @@ class RestreamManager extends EventEmitter {
      */
     stopRestream(streamId, destId) {
         const key = this._key(streamId, destId);
+        const cancelled = this._cancelPendingStart(key);
         const session = this.sessions.get(key);
-        if (!session) return;
+        if (!session) {
+            if (cancelled) this.emit('status-change', { streamId, destId, status: 'idle' });
+            return;
+        }
 
         session.status = 'stopped';
         this._killProcess(session);
@@ -1470,6 +1515,14 @@ class RestreamManager extends EventEmitter {
      * Stop all restreams for a stream.
      */
     stopAllForStream(streamId) {
+        // The stream ended: starts still preparing for it, and any auto-start or resume still walking its
+        // destinations, start nothing more.
+        for (const run of this._streamRuns.get(streamId) || []) run.cancelled = true;
+        this._streamRuns.delete(streamId);
+        let cancelled = 0;
+        for (const [key, token] of [...this._startTokens]) {
+            if (token.streamId === streamId && this._cancelPendingStart(key)) cancelled++;
+        }
         const stopped = [];
         for (const [key, session] of this.sessions) {
             if (session.streamId === streamId) {
@@ -1479,8 +1532,8 @@ class RestreamManager extends EventEmitter {
             }
         }
         for (const key of stopped) this.sessions.delete(key);
-        if (stopped.length > 0) {
-            console.log(`[Restream] Stopped ${stopped.length} restream(s) for stream ${streamId}`);
+        if (stopped.length > 0 || cancelled > 0) {
+            console.log(`[Restream] Stopped ${stopped.length} restream(s) for stream ${streamId}${cancelled ? `, cancelled ${cancelled} starting` : ''}`);
             this.emit('status-change', { streamId, destId: null, status: 'idle' });
         }
     }
@@ -1560,9 +1613,13 @@ class RestreamManager extends EventEmitter {
      * Check if a platform has confirmed the restream is actually live.
      * Returns true/false if we have a recent signal, null if unknown.
      */
-    isPlatformLive(destId) {
+    isPlatformLive(destId, { since = null } = {}) {
         const cached = this._viewerCountCache.get(destId);
         if (!cached || Date.now() - cached.fetchedAt > 180000) return null;
+        // A platform answer read before `since` (the current attempt's confirmation) is about an earlier run: it says
+        // nothing about this one (nor does one read in the same millisecond). A throttled poll keeps `fetchedAt` fresh,
+        // never `liveSampledAt`.
+        if (since && !((cached.liveSampledAt || 0) > since)) return null;
         if (cached.platformLive != null) return cached.platformLive;
         return null;
     }
@@ -1572,11 +1629,13 @@ class RestreamManager extends EventEmitter {
      */
     setViewerCount(destId, count, platformLive) {
         const existing = this._viewerCountCache.get(destId);
+        const now = Date.now();
         this._viewerCountCache.set(destId, {
             count,
-            fetchedAt: Date.now(),
-            // Preserve existing platformLive if not explicitly provided
+            fetchedAt: now,
+            // Preserve existing platformLive (and when it was read) if not explicitly provided
             platformLive: platformLive != null ? platformLive : (existing?.platformLive ?? null),
+            liveSampledAt: platformLive != null ? now : (existing?.liveSampledAt ?? null),
         });
     }
 
@@ -1675,6 +1734,9 @@ class RestreamManager extends EventEmitter {
 
         // Get destination details from DB
         for (const destId of activeDests) {
+            // When this destination's platform was asked: the answer describes the platform at that moment, so it
+            // cannot speak for an attempt confirmed while the request was out (see isPlatformLive's `since`).
+            const sampledAt = Date.now();
             try {
                 const dest = await db.getRestreamDestinationById(destId);
                 if (!dest?.channel_url) continue;
@@ -1733,11 +1795,12 @@ class RestreamManager extends EventEmitter {
                         count: count ?? existing?.count ?? null,
                         fetchedAt: now,
                         platformLive,
+                        liveSampledAt: sampledAt,
                     });
                 } else {
                     // If there's no existing cache entry at all, set null so getCachedViewerCount returns null
                     if (!this._viewerCountCache.has(destId)) {
-                        this._viewerCountCache.set(destId, { count: null, fetchedAt: now, platformLive: null });
+                        this._viewerCountCache.set(destId, { count: null, fetchedAt: now, platformLive: null, liveSampledAt: null });
                     }
                 }
             } catch (e) {
@@ -2117,9 +2180,10 @@ class RestreamManager extends EventEmitter {
                 let effectiveStatus = session.status;
                 let effectiveError = session.lastError;
 
-                // If we think we're live, cross-check cached platform signal
+                // If we think we're live, cross-check cached platform signal — one read after this attempt went live:
+                // an older "offline" (taken before a restart or a new Start was confirmed) never downgrades it.
                 if (effectiveStatus === 'live') {
-                    const platformLive = this.isPlatformLive(session.destId);
+                    const platformLive = this.isPlatformLive(session.destId, { since: session.liveAt || session.startedAt || 0 });
                     const platform = session.destination?.platform || null;
                     // Kick live-state signals can lag or be unavailable even when ingest is healthy.
                     // Do not force-downgrade Kick to error based solely on platform polling.
@@ -2226,11 +2290,32 @@ class RestreamManager extends EventEmitter {
         return await db.getRestreamDestinationsForSlot(stream.user_id || userId, stream.managed_stream_id || null) || [];
     }
 
-    async autoStartForStream(streamId, userId, streamInfo) {
+    /**
+     * Run `fn(run)` as one walk over a stream's destinations; the end of the stream (stopAllForStream) sets
+     * `run.cancelled`, so the walk starts nothing after it.
+     */
+    async _streamRun(streamId, fn) {
+        const run = { cancelled: false };
+        if (!this._streamRuns.has(streamId)) this._streamRuns.set(streamId, new Set());
+        this._streamRuns.get(streamId).add(run);
+        try {
+            return await fn(run);
+        } finally {
+            const runs = this._streamRuns.get(streamId);
+            if (runs) { runs.delete(run); if (!runs.size) this._streamRuns.delete(streamId); }
+        }
+    }
+
+    autoStartForStream(streamId, userId, streamInfo) {
+        return this._streamRun(streamId, (run) => this._autoStartForStream(streamId, userId, streamInfo, run));
+    }
+
+    async _autoStartForStream(streamId, userId, streamInfo, run) {
         const destinations = await this._getDestinationsForStream(streamId, userId);
         if (!destinations?.length) return;
 
         for (const dest of destinations) {
+            if (run.cancelled) return;   // the stream ended meanwhile
             if (!dest.enabled || !dest.auto_start) continue;
             if (!dest.server_url || !dest.stream_key) continue;
 
@@ -2243,12 +2328,17 @@ class RestreamManager extends EventEmitter {
         }
     }
 
-    async resumeForStream(streamId, userId, streamInfo) {
+    resumeForStream(streamId, userId, streamInfo) {
+        return this._streamRun(streamId, (run) => this._resumeForStream(streamId, userId, streamInfo, run));
+    }
+
+    async _resumeForStream(streamId, userId, streamInfo, run) {
         const destinations = await this._getDestinationsForStream(streamId, userId);
         if (!destinations?.length) return;
 
         let resumed = 0;
         for (const dest of destinations) {
+            if (run.cancelled) break;   // the stream ended meanwhile
             if (!dest.enabled || !dest.server_url || !dest.stream_key) continue;
 
             // Skip if already running
@@ -2274,6 +2364,9 @@ class RestreamManager extends EventEmitter {
      */
     stopAll() {
         console.log(`[Restream] Stopping all ${this.sessions.size} active restream(s)`);
+        for (const key of [...this._startTokens.keys()]) this._cancelPendingStart(key);
+        for (const runs of this._streamRuns.values()) for (const run of runs) run.cancelled = true;
+        this._streamRuns.clear();
         for (const [, session] of this.sessions) {
             session.status = 'stopped';
             this._killProcess(session);
