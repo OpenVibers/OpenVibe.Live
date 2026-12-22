@@ -847,6 +847,88 @@ const server = http.createServer((req, res) => {
             media.getObjectV2 = realObject975;
             assert.strictEqual(stale975, 'stale', 'a generation change during the object lookup is stale');
             assert.strictEqual(calls.slice(before975s).filter((c) => c && Array.isArray(c.events)).length, 0, 'and writes nothing');
+
+            // Seam keeps both fitting cues (Live review): an 8.303 s join, ordinary music and
+            // laughter just after the seam, a laugh burst in part 1. Dropping the burst's tail
+            // (4.65 s) is enough for the 3.3 s laugh to stay its own cue beside part 2's 9 s
+            // laugh; dropping the burst's opener lost every part-1 laugh. Source and translated
+            // tracks read this one stored track, so what AI stores is what both show.
+            const joined977 = { id: 977, status: 'ready', user_id: 7, duration_seconds: 16, stream_id: 55, object_id: 'med_desc000000000000000019',
+                recording: { vod_id: 977, hls_url: 'https://example.test/hls.m3u8', duration_ms: 15803, parts: [{ vod_id: 977 }, { vod_id: 978 }] } };
+            recordings.presentParts = async () => ([
+                { vod_id: 977, start_sec: 0, duration_sec: 8.303, stream_offset_sec: 0 },
+                { vod_id: 978, start_sec: 8.303, duration_sec: 7.5, stream_offset_sec: 20 },
+            ]);
+            const seam977 = [{ start: 0, end: 8.303 }, { start: 8.303, end: 15.803 }];
+            const fitting977 = [
+                { start_sec: 0.5, end_sec: 0.9, label: 'Music', confidence: 0.9 },
+                { start_sec: 3.3, end_sec: 3.6, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 4.65, end_sec: 5, label: 'Laughter', confidence: 0.9 },
+                { start_sec: 20.007, end_sec: 20.4, label: 'Music', confidence: 0.9 },
+                { start_sec: 20.7, end_sec: 21.2, label: 'Laughter', confidence: 0.9 },
+            ];
+            db.getTimeline = async () => fitting977.map((e) => ({ ...e }));
+            const before977 = calls.length;
+            assert.strictEqual(await remote.publishDescriptions('vod', joined977, 'en'), 'done');
+            const desc977 = calls.slice(before977).filter((c) => c && Array.isArray(c.events));
+            assert.strictEqual(desc977.length, 1, 'one joined track');
+            const stored977 = aiStoredCues(desc977[0].events);
+            assert.deepStrictEqual(stored977.map((c) => [c.sound, c.start, c.end]),
+                [['music', 0.5, 3.5], ['laughter', 3.3, 4.8], ['music', 8.31, 11.31], ['laughter', 9, 10.5]],
+                'music and laughter in part 1 and right after the seam in part 2, each its own cue');
+            assert.ok(insideSegments(stored977, seam977), 'no stored cue crosses the cut');
+
+            // seam-empty-refit-both-orders (Live review): the newer generation's refit keeps
+            // nothing (its only sound is a part-1 tail that cannot fit), so it CLEARS the stored
+            // sound cues; and an older generation's write still in flight lands before the newer
+            // one writes, never after. A fake AI store: last write wins, as AI's does.
+            const tail977 = [{ start_sec: 7.5, end_sec: 8.3, label: 'Laughter', confidence: 0.9 }];
+            const store977 = new Map();
+            let held977 = null;
+            const aiService = require('../server/ai/ai-service');
+            const realPost977 = aiService.postAudioRoute;
+            aiService.postAudioRoute = async (path, body) => {
+                if (held977) { const h = held977; held977 = null; h.started(); await h.landing; }
+                store977.set(body.object_id, aiStoredCues(body.events));
+                return { status: 200, body: {} };
+            };
+            const storedNow = () => store977.get(joined977.object_id);
+            try {
+                // Order 1: the older write lands first, then the newer empty refit.
+                let gen = 1;
+                db.getTimeline = async () => fitting977.map((e) => ({ ...e }));
+                assert.strictEqual(await remote.publishDescriptions('vod', joined977, 'en', async () => gen === 1), 'done');
+                assert.strictEqual(storedNow().length, 4, 'the older generation stored its cues');
+                gen = 2;
+                db.getTimeline = async () => tail977.map((e) => ({ ...e }));
+                assert.strictEqual(await remote.publishDescriptions('vod', joined977, 'en', async () => gen === 2), 'done', 'the empty refit is a write');
+                assert.deepStrictEqual(storedNow(), [], 'the empty refit cleared the older cues');
+
+                // Order 2: the older write is still in flight when the newer generation lands.
+                store977.clear();
+                gen = 1;
+                db.getTimeline = async () => fitting977.map((e) => ({ ...e }));
+                let landOlder;
+                const olderStarted = new Promise((started) => {
+                    held977 = { started, landing: new Promise((resolve) => { landOlder = resolve; }) };
+                });
+                const olderP = remote.publishDescriptions('vod', joined977, 'en', async () => gen === 1);
+                await olderStarted;   // the older generation passed its check; its write is on the wire
+                gen = 2;
+                db.getTimeline = async () => tail977.map((e) => ({ ...e }));
+                let newerChecked;
+                const newerAtTurn = new Promise((resolve) => { newerChecked = resolve; });
+                const newerP = remote.publishDescriptions('vod', joined977, 'en', async () => { newerChecked(); return gen === 2; });
+                await Promise.race([newerAtTurn, newerP]);
+                for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+                assert.strictEqual(store977.has(joined977.object_id), false, 'the newer write waits for the older one in flight');
+                landOlder();
+                assert.strictEqual(await olderP, 'done');
+                assert.strictEqual(await newerP, 'done');
+                assert.deepStrictEqual(storedNow(), [], 'the latest generation prevails: no older cue survives');
+            } finally {
+                aiService.postAudioRoute = realPost977;
+            }
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
         }

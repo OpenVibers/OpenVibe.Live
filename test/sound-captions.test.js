@@ -38,4 +38,15 @@ const partEvents = [ev(99, 'Laughter', 0.9, 100.5), ev(102, 'Laughter', 0.9, 103
 assert.deepStrictEqual(sc.cues(partEvents), [{ start: 99, end: 103.5, text: '[laughter]' }], 'unbounded: the stream-wide merge it always was');
 assert.deepStrictEqual(sc.cues(partEvents, { bounds: [{ start: 0, end: 100 }, { start: 102, end: 200 }] }),
     [{ start: 99, end: 100.5, text: '[laughter]' }, { start: 102, end: 103.5, text: '[laughter]' }], 'bounded: part 2 opens with its own cue');
+// The track AI stores (fitToSegments, Live review): an 8.303 s join. A laugh burst's tail drops so its 3.3 s opener
+// keeps its cue beside part 2's laugh; part-1 music whose cue would swallow part 2's opening music gives way to it.
+const { aiStoredCues, insideSegments } = require('./helpers/ai-sound-cues');
+const seam = [{ start: 0, end: 8.303 }, { start: 8.303, end: 15.803 }];
+const burst = sc.fitToSegments([ev(3.3, 'Laughter', 0.9, 3.6), ev(4.65, 'Laughter', 0.9, 5), ev(9, 'Laughter', 0.9, 9.5)], seam);
+assert.deepStrictEqual(aiStoredCues(burst).map((c) => [c.sound, c.start, c.end]), [['laughter', 3.3, 4.8], ['laughter', 9, 10.5]],
+    'both laughs keep a cue; only the 4.65 s tail that bridged the seam drops');
+const bed = sc.fitToSegments([ev(5, 'Music', 0.9, 5.4), ev(8.31, 'Music', 0.9, 8.7)], seam);
+assert.deepStrictEqual(aiStoredCues(bed).map((c) => [c.sound, c.start, c.end]), [['music', 8.31, 11.31]],
+    'part 2 opens with its own music cue: part 1\'s cue (to 8.0) would have swallowed it, and both cannot stay');
+assert.ok(insideSegments(aiStoredCues(burst), seam) && insideSegments(aiStoredCues(bed), seam), 'every stored cue inside its part');
 console.log('sound captions: all checks passed');
