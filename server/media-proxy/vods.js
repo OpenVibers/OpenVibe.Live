@@ -1120,6 +1120,10 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             // A viewer who rewound: the last stretch up to where they are watching, not the live edge.
             const playhead = Number.parseFloat(req.body.playhead);
             if (playheadClips() && Number.isFinite(playhead) && playhead >= 0) return await rewoundClip(req, res, stream, playhead, sanitizedTitle);
+            // Rewound, but the player could not tell where ('unknown'): not the live edge in its place.
+            if (playheadClips() && req.body.playhead != null && req.body.playhead !== '') {
+                return res.status(409).json({ error: 'Where you are watching could not be found. Go back to that moment and clip again.', playhead_unknown: true });
+            }
             const rec = recorder.getActiveRecording(parsedStreamId);
             if (!rec || !rec.vodId) {
                 let starting = false;
@@ -1248,24 +1252,35 @@ async function rewoundClip(req, res, stream, playhead, title) {
 /**
  * Where a rewound window goes: the part holding its end (clipPlace) when the window fits in it; when it began in an
  * earlier part, the stream's joined Media recording in recording time. With no joined recording yet, or a start that
- * fell in the gap between parts, the part alone holds everything recorded in the window.
+ * fell in the gap between parts, the part alone holds everything recorded in the window. A window that ends at, or less
+ * than a second after, a part's start (the part holding its end recorded under a second of it) is still clipped: on the
+ * joined recording, else from the part before, which recorded the rest.
  */
 async function playheadPlace(stream, start, end) {
-    const place = await clipPlace(stream, start, end);
-    if (!place || place.end - place.start >= end - start - 0.15) return place;
+    let place = await clipPlace(stream, start, end);
+    if (place && place.end - place.start >= end - start - 0.15) return place;
     const recordings = require('../streaming/recordings');
     let rec = null;
     let parts = [];
     try {
         rec = await media.getRecording(recordings.keyOf(stream.id));
         parts = await recordings.presentParts(rec);
-    } catch { return place; }
-    if (!rec || !(Number(rec.vod_id) > 0) || parts.length < 2) return place;
-    const from = recordings.toRecordingTime(parts, start);
-    const to = recordings.toRecordingTime(parts, end);
-    if (from == null || to == null || to - from < 1) return place;
-    const r = (n) => Math.round(n * 10) / 10;
-    return { vodId: Number(rec.vod_id), part: null, start: r(from), end: r(to), recording: true };
+    } catch { rec = null; }
+    if (rec && Number(rec.vod_id) > 0 && parts.length >= 2) {
+        const from = recordings.toRecordingTime(parts, start);
+        const to = recordings.toRecordingTime(parts, end);
+        if (from != null && to != null && to - from >= 1) {
+            const r = (n) => Math.round(n * 10) / 10;
+            return { vodId: Number(rec.vod_id), part: null, start: r(from), end: r(to), recording: true };
+        }
+    }
+    if (!place) {
+        // The part holding the end recorded under a second of the window: what the part before it recorded.
+        const history = require('../streaming/stream-history');
+        const holding = await history.partAt(stream.id, end);
+        if (holding && holding.at > start) place = await clipPlace(stream, start, holding.at - 0.001);
+    }
+    return place;
 }
 
 /**

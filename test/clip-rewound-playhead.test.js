@@ -50,7 +50,7 @@ async function check(name, fn) {
         `INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
          VALUES (?, ?, ?, ?, 'x', ?, '2025-01-01 00:00:00')`).run(id, username, username, `${username}@x`, role);
     await addUser(3, 'alice', 'streamer');
-    for (let i = 0; i < 12; i++) await addUser(20 + i, `viewer${i}`, 'user');   // one per clip: the per-person cooldown
+    for (let i = 0; i < 20; i++) await addUser(20 + i, `viewer${i}`, 'user');   // one per clip: the per-person cooldown
     let viewer = 20;
     const nextViewer = () => viewer++;
     await db.ensureChannel(3);
@@ -200,12 +200,47 @@ async function check(name, fn) {
         } finally { VODS[7001].visibility = 'public'; VODS[7001].is_public = 1; }
     });
 
+    // At, and just after, part 2's start (stream 610): part 2 recorded under a second of the window, part 1 the rest.
+    // The valid stretch stays: one recording-time clip on the joined recording, else part 1's last seconds.
+    await check('joined-at-and-just-after-boundary: the window ending at part 2\u2019s start keeps what was recorded', async () => {
+        for (const [playhead, from, to] of [[610, 580, 600], [610.5, 580.5, 600.5]]) {
+            const r = await clip(playhead);
+            assert.strictEqual(r.status, 201, `${playhead} → ${r.status} ${r.text}`);
+            assert.strictEqual(made.length, 1, `${playhead}: one clip`);
+            assert.strictEqual(Number(made[0].vod_id), 7001, `${playhead}: the recording\u2019s own VOD`);
+            assert.strictEqual(Number(made[0].recording_time), 1, `${playhead}: on the joined recording`);
+            near(made[0].start_s, from, `${playhead} start`); near(made[0].end_s, to, `${playhead} end`);
+        }
+        joined = false;
+        try {
+            for (const playhead of [610, 610.5]) {
+                const r = await clip(playhead);
+                assert.strictEqual(r.status, 201, `${playhead} without a join → ${r.status} ${r.text}`);
+                assert.strictEqual(Number(made[0].vod_id), 7001, `${playhead} without a join: part 1 recorded it`);
+                assert.ok(!made[0].recording_time);
+                near(made[0].end_s, 600, `${playhead} without a join: end`);
+                assert.ok(Number(made[0].end_s) - Number(made[0].start_s) >= 1, 'a real stretch');
+            }
+        } finally { joined = true; }
+    });
+
+    await check('known-replaced-and-unknown-playhead (server): a rewound player that cannot tell where gets no live-edge clip', async () => {
+        const r = await clip('unknown');
+        assert.strictEqual(r.status, 409, `→ ${r.status} ${r.text}`);
+        assert.strictEqual(r.json.playhead_unknown, true);
+        assert.ok(!r.json.no_recording, 'the player must not fall back to its live-edge buffer');
+        assert.strictEqual(made.length, 0, 'nothing cut');
+    });
+
     await check('switch off: the playhead is ignored and the live edge is clipped, as before', async () => {
         delete process.env.LIVE_DVR_PLAYHEAD_CLIPS;
         const r = await clip(400);
         assert.strictEqual(r.status, 201, `→ ${r.status} ${r.text}`);
         assert.strictEqual(Number(made[0].vod_id), 7002, 'the active recording');
         assert.ok(Number(made[0].end_s) > 380, `the live edge, got ${made[0].end_s}`);
+        const u = await clip('unknown');
+        assert.strictEqual(u.status, 201, `an unknown playhead with the switch off → ${u.status} ${u.text}`);
+        assert.strictEqual(Number(made[0].vod_id), 7002, 'the live edge, as before');
     });
 
     server.close();
@@ -215,23 +250,53 @@ async function check(name, fn) {
     await check('the player sends the rewound playhead in stream seconds, and none while live', async () => {
         const fn = src.match(/function _clipPlayhead\(\) \{[\s\S]*?\n\}/);
         assert.ok(fn, '_clipPlayhead must exist');
+        const OVDvrTime = require('../public/js/dvr-time.js');
         const video = { currentTime: 42.34 };
-        const earlier = { vodId: 7001, at: 0, end: 600 };
+        const earlier = { vodId: 7001, at: 0, end: 600, playable: true };
+        const dvrState = { active: true, isLive: false, playingPart: earlier, activeAt: 610, earlier: [earlier] };
         const ctx = {
-            Number, Math,
-            dvrState: { active: true, isLive: false, playingPart: earlier },
+            Number, Math, OVDvrTime, dvrState,
             document: { getElementById: (id) => (id === 'video-element' ? video : null) },
-            _dvrModel: () => ({ at: (part, local) => (part === earlier ? 0 : 610) + local }),
+            _dvrModel: () => OVDvrTime.model({ parts: dvrState.earlier, recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0, recorded: 300, liveEdge: 1000 }),
         };
         vm.createContext(ctx);
-        vm.runInContext(`${fn[0]}; this.out = _clipPlayhead();`, ctx);
-        assert.strictEqual(ctx.out, 42.3, 'an earlier part\u2019s own time is its stream time');
-        ctx.dvrState.playingPart = null;
-        vm.runInContext('this.out = _clipPlayhead();', ctx);
-        assert.strictEqual(ctx.out, 652.3, 'the recording part starts at 610');
-        ctx.dvrState.isLive = true;
-        vm.runInContext('this.out = _clipPlayhead();', ctx);
-        assert.strictEqual(ctx.out, null, 'live: no playhead, the live edge');
+        const run = () => { vm.runInContext('this.out = _clipPlayhead();', ctx); return ctx.out; };
+        vm.runInContext(fn[0], ctx);
+        assert.strictEqual(run(), 42.3, 'an earlier part\u2019s own time is its stream time');
+        dvrState.playingPart = null;
+        assert.strictEqual(run(), 652.3, 'the recording part starts at 610');
+        dvrState.isLive = true;
+        assert.strictEqual(run(), null, 'live: no playhead, the live edge');
+    });
+
+    await check('known-replaced-and-unknown-playhead (player): an unknown place is unknown, never another time', async () => {
+        const fn = src.match(/function _clipPlayhead\(\) \{[\s\S]*?\n\}/);
+        const OVDvrTime = require('../public/js/dvr-time.js');
+        const video = { currentTime: 42.34 };
+        const first = { vodId: 7001, at: 100, end: 600, playable: true };
+        const dvrState = { active: true, isLive: false, playingPart: first, activeAt: 610, earlier: [first] };
+        const ctx = {
+            Number, Math, OVDvrTime, dvrState,
+            document: { getElementById: (id) => (id === 'video-element' ? video : null) },
+            _dvrModel: () => OVDvrTime.model({ parts: dvrState.earlier, recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0, recorded: 300, liveEdge: 1000 }),
+        };
+        vm.createContext(ctx);
+        vm.runInContext(fn[0], ctx);
+        const run = () => { vm.runInContext('this.out = _clipPlayhead();', ctx); return ctx.out; };
+        assert.strictEqual(run(), 142.3, 'known: the part\u2019s place plus its own time');
+        dvrState.earlier = [{ vodId: 7001, at: 100, end: 600, playable: true }];   // a poll rebuilt the parts
+        assert.strictEqual(run(), 142.3, 'replaced: the same VOD in a new object is the same place');
+        dvrState.earlier = [{ vodId: 7005, at: 300, end: 600, playable: true }];   // the playing part is no longer reported
+        assert.strictEqual(run(), 'unknown', 'a part the stream no longer reports: unknown, not the recording part\u2019s time');
+        dvrState.earlier = [];
+        dvrState.playingPart = { vodId: null, at: 100, end: 600 };
+        assert.strictEqual(run(), 'unknown', 'an earlier part with no VOD that is not among the parts: unknown');
+        dvrState.playingPart = null;
+        dvrState.activeAt = null;
+        assert.strictEqual(run(), 'unknown', 'the recording part with no start in the history: unknown, not its own seconds');
+        dvrState.activeAt = 610;
+        video.currentTime = NaN;
+        assert.strictEqual(run(), 'unknown', 'no playable time: unknown');
         const attempt = src.match(/async function _serverLiveClipAttempt[\s\S]*?\n\}/);
         assert.ok(attempt && /_clipPlayhead\(\)/.test(attempt[0]) && /\{ playhead \}/.test(attempt[0]), 'the request must carry the playhead');
         assert.ok(/data\.pending/.test(attempt[0]), 'a pending join must be told, not retried as a live clip');

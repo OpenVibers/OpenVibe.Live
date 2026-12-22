@@ -135,7 +135,9 @@ how the history is used:
 - **Clips from a rewound player** (`LIVE_DVR_PLAYHEAD_CLIPS=1`, off by default): the Clip button sends the playhead
   (`playhead`, stream seconds) with `live: true`, and the clip ends there, not at the live edge. Inside one part it is
   that part's clip in its own time. A window that reaches back across a reconnect goes to the stream's joined Media
-  recording (`recording_time`), so it crosses the join. A join Media has not prepared yet answers 409 `pending: true`.
+  recording (`recording_time`), so it crosses the join; one that ends at, or just after, a part's start keeps what the
+  part before recorded. A join Media has not prepared yet answers 409 `pending: true`. A rewound player that cannot tell
+  where it is in the stream sends `playhead: "unknown"` and gets 409 `playhead_unknown: true`, not a live-edge clip.
 - **Transcripts, the Rundown, Vibe's voice clips and AI moments** move stream-time lines into the VOD's own time. The
   speech capture's offsets are stream time across a capture restart (they used to fall behind by every gap).
 - **The rewind** above.
