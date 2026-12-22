@@ -61,6 +61,18 @@ async function liveStreamsForConfig(userId, slotId) {
     return liveStreams.filter(s => s.managed_stream_id === slotId);
 }
 
+/** A revision the client says it is acting on (optional); '' when absent. */
+function clientRevision(value) {
+    return typeof value === 'string' ? value.trim() : '';
+}
+
+/** A changed slot is a 409 the client retries after reloading; other errors keep their route's answer. */
+function sendSlotChanged(res, err) {
+    if (err?.code !== 'RS_SLOT_CHANGED') return false;
+    res.status(409).json({ error: err.message, code: 'RS_SLOT_CHANGED' });
+    return true;
+}
+
 // GET without a slot answers what does not depend on one (the server passthrough capability),
 // with exists:false — never the legacy account-level row, which applies to no stream.
 router.get('/integration', requireAuth, async (req, res) => {
@@ -72,21 +84,23 @@ router.get('/integration', requireAuth, async (req, res) => {
         let availableRobots = [];
 
         // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload.
-        // Bound to the current slot (Network#1572 (2)): if reuse/relink/remove
-        // rebound the slot while targets loaded, answer for the CURRENT row.
-        if (row?.token && row?.robot_id) {
-            try {
-                availableRobots = await robotStreamerService.cachedRobots(row.token, row.robot_id);
-                const again = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-                if (again && ((again.token || '') !== row.token || String(again.robot_id || '') !== String(row.robot_id))) {
-                    row = again;
-                    availableRobots = (again.token && again.robot_id)
-                        ? await robotStreamerService.cachedRobots(again.token, again.robot_id)
-                        : [];
+        // Bound to the slot revision (Network#1572 (2)): the robots are only
+        // served with the row they were fetched for. If the slot changed while
+        // they loaded (removed, reused, relinked, edited), answer for the
+        // CURRENT row — no row means no robots — and never mix the two.
+        for (let attempt = 0; attempt < 3 && row; attempt++) {
+            availableRobots = [];
+            if (row.token && row.robot_id) {
+                try {
+                    availableRobots = await robotStreamerService.cachedRobots(row.token, row.robot_id);
+                } catch {
+                    // Non-fatal — dropdown just stays empty, user can re-validate
                 }
-            } catch {
-                // Non-fatal — dropdown just stays empty, user can re-validate
             }
+            const again = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+            if (robotStreamerService.slotRevision(again) === robotStreamerService.slotRevision(row)) break;
+            row = again;
+            availableRobots = [];
         }
 
         // Accounts this person already used on any slot, deduped by token, so a new
@@ -103,7 +117,7 @@ router.get('/integration', requireAuth, async (req, res) => {
             }
             for (const r of byToken.values()) {
                 const cached = r.robot_id ? robotStreamerService.cachedRobotsIfFresh(r.token, r.robot_id) : null;
-                accounts.push({ owner_name: r.owner_name || '', managed_stream_id: r.managed_stream_id, robot_count: cached ? cached.length : null, has_token: true });
+                accounts.push({ owner_name: r.owner_name || '', managed_stream_id: r.managed_stream_id, robot_count: cached ? cached.length : null, has_token: true, revision: robotStreamerService.slotRevision(r) });
             }
         } catch { /* the account list is a convenience; the slot config above still answers */ }
 
@@ -123,11 +137,21 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
         if (slotId === false) return;
 
         const existing = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        const asked = clientRevision(req.body?.revision);
+        if (asked && asked !== robotStreamerService.slotRevision(existing)) throw robotStreamerService.slotChangedError();
         const token = typeof req.body.token === 'string' && req.body.token.trim()
             ? req.body.token.trim()
             : existing?.token;
         const robotInput = req.body.robot_input || req.body.robot_id || existing?.robot_id;
         const validated = await robotStreamerService.validateConfiguration({ token, robotInput });
+
+        // Bound to the slot revision read above (Network#1572 (2)): if the slot
+        // changed while validating, its settings in this answer and the count
+        // below would describe a binding that is gone — refuse instead.
+        const current = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        if (robotStreamerService.slotRevision(current) !== robotStreamerService.slotRevision(existing)) {
+            throw robotStreamerService.slotChangedError();
+        }
 
         // Cache RS viewer count for this user's active robot
         const robotId = robotStreamerService.normalizeRobotInput(robotInput);
@@ -138,15 +162,16 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
 
         res.json({
             integration: robotStreamerService.sanitizeIntegration({
-                ...(existing || {}),
+                ...(current || {}),
                 managed_stream_id: slotId,
-                enabled: existing?.enabled || 0,
-                mirror_chat: existing?.mirror_chat ?? 1,
+                enabled: current?.enabled || 0,
+                mirror_chat: current?.mirror_chat ?? 1,
                 token,
                 ...validated.fields,
-            }, { available_robots: validated.availableRobots }),
+            }, { available_robots: validated.availableRobots, revision: robotStreamerService.slotRevision(current) }),
         });
     } catch (err) {
+        if (sendSlotChanged(res, err)) return;
         res.status(400).json({ error: err.message || 'Failed to validate RobotStreamer settings' });
     }
 });
@@ -158,35 +183,57 @@ router.post('/integration/login', requireAuth, async (req, res) => {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
+        // The slot as it was before signing in: the relink is bound to it.
+        const prior = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        const asked = clientRevision(req.body?.revision);
+        if (asked && asked !== robotStreamerService.slotRevision(prior)) throw robotStreamerService.slotChangedError();
+
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
-        // Relinking to a (possibly different) account supersedes the former
-        // account's cached target list for this slot.
-        const prior = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-        if (prior?.token && prior.token !== login.token) robotStreamerService.invalidateRobotsCache(prior.token);
-
-        // Persist the fetched token (write-only) so the user never has to paste it.
-        await db.upsertRobotStreamerIntegration(req.user.id, {
+        // Relinking to a DIFFERENT account replaces the slot's binding: the old
+        // account's robot, endpoints and validation are cleared and the slot is
+        // disabled until a robot of the new account is chosen and saved, so an
+        // enabled slot never streams the old robot under new credentials
+        // (Network#1572 (1)). The same account signing in again keeps its robot.
+        const sameAccount = !!prior?.token && (prior.token === login.token
+            || (!!prior.owner_id && !!login.user_id && String(prior.owner_id) === String(login.user_id)));
+        const cutover = !!prior && !sameAccount && !!(prior.robot_id || prior.enabled);
+        // Failure-safe: the slot's live streams are known BEFORE any write.
+        const streamsToStop = cutover ? await liveStreamsForConfig(req.user.id, slotId) : [];
+        const fields = {
             token: login.token,
-            owner_id: login.user_id || undefined,
-            owner_name: login.user_name || undefined,
-        }, slotId);
+            owner_id: login.user_id || '',
+            owner_name: login.user_name || '',
+        };
+        if (cutover) {
+            Object.assign(fields, {
+                enabled: 0, robot_id: '', chat_url: '', control_url: '', rtc_sfu_url: '', stream_name: '', last_validated_at: null,
+            });
+        }
+        // Persist the fetched token (write-only) so the user never has to paste it,
+        // bound to the slot as read: a reuse/save/remove that landed meanwhile wins (409).
+        const written = await robotStreamerService.writeBoundToSlot(req.user.id, slotId, prior, fields);
+        if (prior?.token && prior.token !== login.token) robotStreamerService.invalidateRobotsCache(prior.token);
+        for (const stream of streamsToStop) {
+            robotStreamerService.stopForStream(stream.id);
+        }
 
         // If the account has exactly one robot, fully configure + validate it now so
         // the user only has to hit Save (or nothing, if they enable it).
         let integration = null;
         if (login.robots.length === 1) {
             try {
+                // Bound to the row just written: nothing that landed since is overwritten.
                 const result = await robotStreamerService.upsertIntegration(
-                    req.user.id, { robot_input: login.robots[0].robot_id }, slotId);
+                    req.user.id, { robot_input: login.robots[0].robot_id, revision: robotStreamerService.slotRevision(written) }, slotId);
                 integration = result.integration;
             } catch (err) {
                 console.warn('[RS] Auto-select single robot failed:', err.message);
             }
         }
         if (!integration) {
-            const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-            integration = robotStreamerService.sanitizeIntegration(row, { available_robots: login.robots });
+            // The row this sign-in wrote (no further read that could fail after the write).
+            integration = robotStreamerService.sanitizeIntegration(written, { available_robots: login.robots });
         }
 
         res.json({
@@ -197,6 +244,7 @@ router.post('/integration/login', requireAuth, async (req, res) => {
             integration,
         });
     } catch (err) {
+        if (sendSlotChanged(res, err)) return;
         res.status(400).json({ error: err.message || 'RobotStreamer login failed' });
     }
 });
@@ -225,27 +273,42 @@ router.post('/integration/reuse', requireAuth, async (req, res) => {
             return res.status(404).json({ error: 'No RobotStreamer account saved on that slot' });
         }
         const targetRow = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-        const wasEnabled = !!targetRow?.enabled;
+        // Bound to the revisions chosen (Network#1572 (1)): the source account
+        // the person picked (from_revision, as listed by GET) and the target
+        // slot they were looking at (revision). Either moved on: 409.
+        const fromAsked = clientRevision(req.body?.from_revision);
+        const targetAsked = clientRevision(req.body?.revision);
+        if ((fromAsked && fromAsked !== robotStreamerService.slotRevision(source))
+            || (targetAsked && targetAsked !== robotStreamerService.slotRevision(targetRow))) {
+            throw robotStreamerService.slotChangedError();
+        }
         // Failure-safe cutover (Network#1572 (3)): resolve the target slot's
         // live streams BEFORE any write — a lookup failure aborts with the
         // account untouched instead of stranding the old stream on the old
-        // robot after a 500.
-        const streamsToStop = wasEnabled ? await liveStreamsForConfig(req.user.id, slotId) : [];
+        // robot after a 500. Only the target slot's streams are touched.
+        const streamsToStop = await liveStreamsForConfig(req.user.id, slotId);
         // The reused token replaces the slot's binding: deactivate it and clear
         // the old robot/endpoints/validation until the replacement validates,
-        // so an enabled slot never streams under the old account's robot. The
-        // source is re-read and locked inside the transaction, so a source
-        // superseded mid-request is never copied; absent owner metadata is
-        // cleared ('', not undefined) rather than retaining the old account's.
+        // so an enabled slot never streams under the old account's robot. Both
+        // rows are locked inside the transaction and must still be exactly the
+        // revisions read above: a source replaced mid-request is never copied,
+        // and a target saved meanwhile is not silently overwritten. Absent owner
+        // metadata is cleared ('', not undefined) rather than retaining the old account's.
         await db.tx(async () => {
             const fromSlotNow = await db.getManagedStreamById(fromId);
             if (!fromSlotNow || fromSlotNow.user_id !== req.user.id) {
                 throw Object.assign(new Error('Not your stream slot'), { status: 403 });
             }
-            const src = await db.getDb().prepare('SELECT token, owner_id, owner_name FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ? FOR UPDATE')
-                .get(req.user.id, fromId);
+            const src = await robotStreamerService.lockSlot(req.user.id, fromId);
             if (!src?.token) {
                 throw Object.assign(new Error('No RobotStreamer account saved on that slot'), { status: 404 });
+            }
+            if (robotStreamerService.slotRevision(src) !== robotStreamerService.slotRevision(source)) {
+                throw robotStreamerService.slotChangedError();
+            }
+            const target = await robotStreamerService.lockSlot(req.user.id, slotId);
+            if (robotStreamerService.slotRevision(target) !== robotStreamerService.slotRevision(targetRow)) {
+                throw robotStreamerService.slotChangedError();
             }
             await db.upsertRobotStreamerIntegration(req.user.id, {
                 token: src.token,
@@ -267,7 +330,7 @@ router.post('/integration/reuse', requireAuth, async (req, res) => {
         const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         res.json({ success: true, integration: robotStreamerService.sanitizeIntegration(row) });
     } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, ...(err.code ? { code: err.code } : {}) });
         console.warn('[RS] Reuse failed:', err.message);
         res.status(500).json({ error: 'Failed to reuse RobotStreamer account' });
     }
@@ -278,28 +341,32 @@ router.put('/integration', requireAuth, async (req, res) => {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
-        const result = await robotStreamerService.upsertIntegration(req.user.id, req.body || {}, slotId);
+        // Failure-safe cutover (Network#1572 (3)): the slot's live streams are
+        // resolved BEFORE the save writes, so a lookup failure answers an
+        // error with nothing changed — never a failure after the binding moved.
         const affected = await liveStreamsForConfig(req.user.id, slotId);
+        const result = await robotStreamerService.upsertIntegration(req.user.id, req.body || {}, slotId);
+        const before = result.previous;
+        const after = result.row;
+        const rebound = !before || before.token !== after?.token || String(before.robot_id || '') !== String(after?.robot_id || '');
 
-        if (!result.row?.enabled) {
-            for (const stream of affected) {
-                robotStreamerService.stopForStream(stream.id);
-            }
-        } else {
-            for (const stream of affected) {
-                if (result.row?.mirror_chat === 0) {
-                    robotStreamerService.stopChatBridge(stream.id);
-                }
-                // startForStream handles both the native video publish and
-                // (when mirror_chat is on) the chat bridge.
-                robotStreamerService.startForStream(stream).catch((err) => {
-                    console.warn(`[RS] Failed to start RS integration for stream ${stream.id}:`, err.message);
-                });
-            }
+        // Cut over the affected slot's streams only, all to the saved binding:
+        // disabled stops video and chat; a new token or robot stops what still
+        // runs on the old one before starting the new; mirror off stops chat.
+        for (const stream of affected) {
+            if (!after?.enabled || rebound) robotStreamerService.stopForStream(stream.id);
+            else if (after.mirror_chat === 0) robotStreamerService.stopChatBridge(stream.id);
+            if (!after?.enabled) continue;
+            // startForStream handles both the native video publish and
+            // (when mirror_chat is on) the chat bridge, from one binding.
+            robotStreamerService.startForStream(stream, { rebind: true }).catch((err) => {
+                console.warn(`[RS] Failed to start RS integration for stream ${stream.id}:`, err.message);
+            });
         }
 
         res.json({ integration: result.integration });
     } catch (err) {
+        if (sendSlotChanged(res, err)) return;
         res.status(400).json({ error: err.message || 'Failed to save RobotStreamer settings' });
     }
 });
@@ -352,12 +419,15 @@ router.delete('/integration', requireAuth, async (req, res) => {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
-        for (const stream of await liveStreamsForConfig(req.user.id, slotId)) {
-            robotStreamerService.stopForStream(stream.id);
-        }
+        // Streams first (a lookup failure removes nothing), then the row, then
+        // stop: a start that checked the slot before the delete is stopped too.
+        const affected = await liveStreamsForConfig(req.user.id, slotId);
         const removed = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         await db.deleteRobotStreamerIntegrationForSlot(req.user.id, slotId);
         if (removed?.token) robotStreamerService.invalidateRobotsCache(removed.token);
+        for (const stream of affected) {
+            robotStreamerService.stopForStream(stream.id);
+        }
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message || 'Failed to remove RobotStreamer settings' });

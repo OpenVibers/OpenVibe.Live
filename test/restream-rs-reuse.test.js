@@ -6,6 +6,14 @@
  * refused; a slot with no saved account is 404. Self-selection and fractional
  * ids are refused; the cutover is failure-safe (stream lookup before write);
  * late refresh/save/read stay bound to the current slot across reuse.
+ * Every operation is bound to the slot revision it read (Network#1572 round 2):
+ * reuse never copies a replaced source, a delayed first save never overwrites a
+ * reuse, refresh never reverses a disable or mirror-off, a relink to another
+ * account clears and disables the old robot; GET and Validate answer for the
+ * current row only; Save refuses before writing when the cutover cannot run;
+ * Start runs video and chat from one binding and a re-save replaces only the
+ * affected slot's relay; a body with no roster never validates. Upstream calls
+ * are held with explicit gates (no sleeps).
  *
  *   node test/restream-rs-reuse.test.js
  */
@@ -33,6 +41,20 @@ auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
 const robotStreamerService = require('../server/integrations/robotstreamer-service');
 const pageLoadTokens = [];
 robotStreamerService.robotPageLoad = async (token) => { pageLoadTokens.push(token); return { robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 1 }, { robot_id: 'r2', robot_name: 'Two', status: 'offline', viewers: 0 }] }] }; };
+
+// An upstream answer held until the test releases it: `reached` resolves when
+// the call arrives, so the test acts exactly mid-flight (no sleeps, no polling).
+function held() {
+    const h = {};
+    h.reached = new Promise((r) => { h.arrive = r; });
+    h.call = (value) => new Promise((resolve) => { h.release = () => resolve(value); h.arrive(); });
+    h.release = () => {};
+    return h;
+}
+// Wait for the held call — or for the operation to settle without making it
+// (then the check below fails instead of the test hanging).
+const arrival = (h, op) => Promise.race([h.reached, Promise.resolve(op).then(() => {}, () => {})]);
+const roster = (ids, extra = {}) => ({ robots: [{ robots: ids.map((id) => ({ robot_id: id, robot_name: id, status: 'online', viewers: 42 })) }], ...extra });
 
 const results = [];
 const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? '✓' : '✗'} ${name}`); };
@@ -156,27 +178,23 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? '�
     // A late refresh must not resurrect/re-enable the old robot over a mid-flight reuse.
     const slotR = await slot('reuse-refresh', 51, chan51.id);
     await db.upsertRobotStreamerIntegration(51, { token: 'tok-r', robot_id: 'r1', owner_id: '7', owner_name: 'owner', enabled: 1 }, slotR);
-    let releaseRefresh = null;
-    robotStreamerService.robotPageLoad = () => new Promise((resolve) => {
-        releaseRefresh = () => resolve({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 0 }] }], title_data: { owner_id: '7', robot_name: 'One', owner_name: 'owner' }, chat_service: { host: 'chat.example', port: 443 } });
-    });
+    const hRefresh = held();
+    robotStreamerService.robotPageLoad = () => hRefresh.call({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 0 }] }], title_data: { owner_id: '7', robot_name: 'One', owner_name: 'owner' }, chat_service: { host: 'chat.example', port: 443 } });
     const refreshing = robotStreamerService.refreshIntegration(51, slotR);
-    for (let i = 0; i < 200 && !releaseRefresh; i++) await new Promise((r) => setTimeout(r, 5));
+    await arrival(hRefresh, refreshing);
     await db.upsertRobotStreamerIntegration(51, { token: 'tok-new', robot_id: '', enabled: 0 }, slotR); // reuse lands mid-refresh
-    releaseRefresh();
+    hRefresh.release();
     await refreshing;
     const rowR = await db.getRobotStreamerIntegrationBySlot(51, slotR);
     check('late refresh wrote nothing over the new binding', rowR?.token === 'tok-new' && rowR.enabled === 0 && rowR.robot_id === '');
 
     // A late save likewise refuses instead of overwriting the new binding.
-    let releaseSave = null;
-    robotStreamerService.robotPageLoad = () => new Promise((resolve) => {
-        releaseSave = () => resolve({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 0 }] }], title_data: { owner_id: '7', robot_name: 'One', owner_name: 'owner' }, chat_service: { host: 'chat.example', port: 443 } });
-    });
+    const hSave = held();
+    robotStreamerService.robotPageLoad = () => hSave.call({ robots: [{ robots: [{ robot_id: 'r1', robot_name: 'One', status: 'online', viewers: 0 }] }], title_data: { owner_id: '7', robot_name: 'One', owner_name: 'owner' }, chat_service: { host: 'chat.example', port: 443 } });
     const saving = robotStreamerService.upsertIntegration(51, { token: 'tok-late', robot_input: 'r1', enabled: true }, slotR);
-    for (let i = 0; i < 200 && !releaseSave; i++) await new Promise((r) => setTimeout(r, 5));
+    await arrival(hSave, saving);
     await db.upsertRobotStreamerIntegration(51, { token: 'tok-newer', robot_id: '', enabled: 0 }, slotR);
-    releaseSave();
+    hSave.release();
     let saveCode = null;
     try { await saving; } catch (err) { saveCode = err.code; }
     const rowR2 = await db.getRobotStreamerIntegrationBySlot(51, slotR);
@@ -185,17 +203,205 @@ const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? '�
     // A delayed GET answers for the CURRENT row, not the superseded token.
     const slotGet = await slot('reuse-getbind', 51, chan51.id);
     await db.upsertRobotStreamerIntegration(51, { token: 'tok-getbind', robot_id: 'rg', owner_id: '7', owner_name: 'owner' }, slotGet);
-    let releaseGet = null;
+    const hGet = held();
     robotStreamerService.robotPageLoad = async (token) => {
-        if (token === 'tok-getbind') return new Promise((resolve) => { releaseGet = () => resolve({ robots: [{ robots: [{ robot_id: 'oldbot', robot_name: 'Old', status: 'online', viewers: 0 }] }] }); });
+        if (token === 'tok-getbind') return hGet.call({ robots: [{ robots: [{ robot_id: 'oldbot', robot_name: 'Old', status: 'online', viewers: 0 }] }] });
         return { robots: [{ robots: [{ robot_id: 'newbot', robot_name: 'New', status: 'online', viewers: 0 }] }] };
     };
     const getInflight = call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotGet}`);
-    for (let i = 0; i < 200 && !releaseGet; i++) await new Promise((r) => setTimeout(r, 5));
+    await arrival(hGet, getInflight);
     await db.upsertRobotStreamerIntegration(51, { token: 'tok-getnew', robot_id: 'r9', owner_id: '7', owner_name: 'owner' }, slotGet);
-    releaseGet();
+    hGet.release();
     const getBound = await getInflight;
     check('delayed GET answers for the current binding', (getBound.body?.integration?.available_robots || [])[0]?.robot_id === 'newbot');
+
+    // ── Round 2: every operation bound to the slot revision it read ──────────
+    const realLive = db.getLiveStreamsByUserId;
+    const stops = [];
+    const realStop = robotStreamerService.stopForStream.bind(robotStreamerService);
+    robotStreamerService.stopForStream = (id) => { stops.push(id); return realStop(id); };
+
+    // (1) Reuse never copies a source replaced after it was chosen.
+    const slotSrc = await slot('r2-src', 51, chan51.id);
+    const slotDst = await slot('r2-dst', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-chosen', robot_id: 'r1', owner_id: '1', owner_name: 'chosen' }, slotSrc);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-dst', robot_id: 'r1', owner_id: '2', owner_name: 'dst', enabled: 1 }, slotDst);
+    db.getLiveStreamsByUserId = async (...a) => { // runs between the route's read and its write
+        await db.upsertRobotStreamerIntegration(51, { token: 'tok-replacement', owner_id: '6', owner_name: 'replacement' }, slotSrc);
+        return realLive(...a);
+    };
+    const reuseReplaced = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotDst, from_managed_stream_id: slotSrc });
+    db.getLiveStreamsByUserId = realLive;
+    const rowDst = await db.getRobotStreamerIntegrationBySlot(51, slotDst);
+    check('(1) reuse refuses a source replaced mid-request (409, target untouched)', reuseReplaced.status === 409 && rowDst?.token === 'tok-dst' && rowDst.enabled === 1);
+    // ...and a stale from_revision (the account the person picked is gone) is refused too.
+    const listed = (await call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotDst}`)).body?.accounts?.find((a) => a.managed_stream_id === slotSrc);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-second', owner_name: 'again' }, slotSrc);
+    const reuseStale = await call(51, 'POST', '/api/robotstreamer/integration/reuse', { managed_stream_id: slotDst, from_managed_stream_id: slotSrc, from_revision: listed?.revision });
+    check('(1) reuse refuses a stale from_revision', !!listed?.revision && reuseStale.status === 409 && (await db.getRobotStreamerIntegrationBySlot(51, slotDst))?.token === 'tok-dst');
+
+    // (1) A delayed FIRST save never overwrites a reuse that landed meanwhile.
+    const slotFirst = await slot('r2-first', 51, chan51.id);
+    const hFirst = held();
+    robotStreamerService.robotPageLoad = () => hFirst.call(roster(['r1']));
+    const firstSave = robotStreamerService.upsertIntegration(51, { token: 'tok-first', robot_input: 'r1', enabled: true }, slotFirst);
+    await arrival(hFirst, firstSave);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-reused', enabled: 0 }, slotFirst); // reuse creates the row
+    hFirst.release();
+    let firstCode = null;
+    try { await firstSave; } catch (err) { firstCode = err.code; }
+    const rowFirst = await db.getRobotStreamerIntegrationBySlot(51, slotFirst);
+    check('(1) delayed first save refused, reuse intact', firstCode === 'RS_SLOT_CHANGED' && rowFirst?.token === 'tok-reused' && rowFirst.enabled === 0);
+
+    // (1) A refresh never reverses a disable or a mirror-off made while it ran.
+    for (const [label, change, ok] of [
+        ['disable', { enabled: 0 }, (r) => r.enabled === 0],
+        ['mirror-off', { mirror_chat: 0 }, (r) => r.mirror_chat === 0 && r.enabled === 1],
+    ]) {
+        const s = await slot(`r2-refresh-${label}`, 51, chan51.id);
+        await db.upsertRobotStreamerIntegration(51, { token: `tok-rf-${label}`, robot_id: 'r1', enabled: 1, mirror_chat: 1 }, s);
+        const h = held();
+        robotStreamerService.robotPageLoad = () => h.call(roster(['r1'], { chat_service: { host: 'chat.example', port: 443 } }));
+        const refreshing2 = robotStreamerService.refreshIntegration(51, s);
+        await arrival(h, refreshing2);
+        await db.upsertRobotStreamerIntegration(51, change, s);
+        h.release();
+        await refreshing2;
+        check(`(1) refresh does not reverse a ${label}`, ok(await db.getRobotStreamerIntegrationBySlot(51, s)));
+    }
+
+    // (1)+(2) Relinking to ANOTHER account clears and disables the old robot
+    // (stopping the slot's stream), so GET never shows the old account's robots
+    // under the new owner; the same account signing in again keeps its robot.
+    const slotLink = await slot('r2-relink', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-alpha', robot_id: 'alpha-r', owner_id: '3', owner_name: 'alpha', enabled: 1, chat_url: 'wss://alpha.example/', stream_name: 'Alpha' }, slotLink);
+    const realLogin = robotStreamerService.loginWithCredentials;
+    robotStreamerService.loginWithCredentials = async () => ({ token: 'tok-bravo', user_name: 'bravo', user_id: '4', stream_key: '', robots: [{ robot_id: 'b1' }, { robot_id: 'b2' }] });
+    robotStreamerService.robotPageLoad = async (token, robotId) => roster(robotId === 'alpha-r' ? ['alpha-bot'] : ['b1', 'b2']);
+    db.getLiveStreamsByUserId = async () => [{ id: 9301, managed_stream_id: slotLink }, { id: 9302, managed_stream_id: slotDst }];
+    stops.length = 0;
+    const relink = await call(51, 'POST', '/api/robotstreamer/integration/login', { managed_stream_id: slotLink, user_name: 'bravo', password: 'x' });
+    db.getLiveStreamsByUserId = realLive;
+    const rowLink = await db.getRobotStreamerIntegrationBySlot(51, slotLink);
+    check('(1) relink to another account disables and clears the old robot', relink.status === 200 && rowLink?.token === 'tok-bravo' && rowLink.enabled === 0 && rowLink.robot_id === '' && rowLink.chat_url === '' && rowLink.stream_name === '' && rowLink.owner_name === 'bravo');
+    check('(3) relink stops only the relinked slot\'s stream', stops.includes(9301) && !stops.includes(9302));
+    const afterLink = await call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotLink}`);
+    check('(2) GET after relink never mixes the old robots with the new owner', afterLink.body?.integration?.owner_name === 'bravo' && !(afterLink.body?.integration?.available_robots || []).some((r) => r.robot_id === 'alpha-bot'));
+    await db.upsertRobotStreamerIntegration(51, { robot_id: 'b1', enabled: 1 }, slotLink);
+    robotStreamerService.loginWithCredentials = async () => ({ token: 'tok-bravo-2', user_name: 'bravo', user_id: '4', stream_key: '', robots: [{ robot_id: 'b1' }, { robot_id: 'b2' }] });
+    const relogin = await call(51, 'POST', '/api/robotstreamer/integration/login', { managed_stream_id: slotLink, user_name: 'bravo', password: 'x' });
+    const rowRelogin = await db.getRobotStreamerIntegrationBySlot(51, slotLink);
+    check('(1) the same account signing in again keeps its robot', relogin.status === 200 && rowRelogin?.token === 'tok-bravo-2' && rowRelogin.robot_id === 'b1' && rowRelogin.enabled === 1);
+    robotStreamerService.loginWithCredentials = realLogin;
+
+    // (2) GET reports nothing for a binding removed while its robots loaded.
+    const slotGone = await slot('r2-gone', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-gone', robot_id: 'rg', owner_name: 'gone', enabled: 1 }, slotGone);
+    const hGone = held();
+    robotStreamerService.robotPageLoad = () => hGone.call(roster(['gone-bot']));
+    const getGone = call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotGone}`);
+    await arrival(hGone, getGone);
+    await db.deleteRobotStreamerIntegrationForSlot(51, slotGone);
+    hGone.release();
+    const gone = await getGone;
+    check('(2) GET after a mid-flight removal reports no binding', gone.status === 200 && gone.body?.exists === false && (gone.body?.integration?.available_robots || []).length === 0 && !gone.body?.integration?.has_token);
+
+    // (2) GET answers the current switches, not the ones it started with.
+    const slotSw = await slot('r2-switch', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-switch', robot_id: 'rs', owner_name: 'sw', enabled: 1 }, slotSw);
+    const hSw = held();
+    robotStreamerService.robotPageLoad = () => hSw.call(roster(['rs']));
+    const getSw = call(51, 'GET', `/api/robotstreamer/integration?managed_stream_id=${slotSw}`);
+    await arrival(hSw, getSw);
+    await db.upsertRobotStreamerIntegration(51, { enabled: 0 }, slotSw);
+    hSw.release();
+    const sw = await getSw;
+    check('(2) GET answers the current row\'s switches', sw.body?.integration?.enabled === false && sw.body?.integration?.available_robots?.[0]?.robot_id === 'rs');
+
+    // (2) Validate refuses (and caches no count) when the slot changed meanwhile.
+    const slotVal = await slot('r2-validate', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-val', robot_id: '701', owner_name: 'val', enabled: 1 }, slotVal);
+    const hVal = held();
+    robotStreamerService.robotPageLoad = () => hVal.call(roster(['701']));
+    const validating = call(51, 'POST', '/api/robotstreamer/integration/validate', { managed_stream_id: slotVal });
+    await arrival(hVal, validating);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-val-new', robot_id: '', enabled: 0 }, slotVal); // relinked meanwhile
+    hVal.release();
+    const val = await validating;
+    check('(2) validate after a mid-flight relink is 409 with no stale settings or count', val.status === 409 && !val.body?.integration && robotStreamerService.getRsViewerCount(51, slotVal) === 0);
+
+    // (3) Save resolves the cutover BEFORE writing: a failing stream lookup changes nothing.
+    const slotSave = await slot('r2-save', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-save', robot_id: 'r1', enabled: 1, mirror_chat: 1 }, slotSave);
+    db.getLiveStreamsByUserId = async () => { throw new Error('streams table unavailable'); };
+    const saveBoom = await call(51, 'PUT', '/api/robotstreamer/integration', { managed_stream_id: slotSave, mirror_chat: false });
+    db.getLiveStreamsByUserId = realLive;
+    const rowSave = await db.getRobotStreamerIntegrationBySlot(51, slotSave);
+    check('(3) a save that cannot cut over leaves the binding untouched', saveBoom.status >= 400 && rowSave?.mirror_chat === 1);
+
+    // (3) Start runs video and chat from ONE binding, even when the slot is
+    // rebound while the start refreshes its endpoints.
+    const relay = require('../server/integrations/rs-passthrough-relay');
+    const relayReal = { start: relay.start, stop: relay.stop, sessions: relay.sessions };
+    const relayStarts = [];
+    relay.sessions = new Map();
+    relay.start = async (stream, integ) => { // like the real relay: a running session is kept
+        relayStarts.push({ id: stream.id, token: integ.token, robot: String(integ.robot_id) });
+        if (!relay.sessions.has(stream.id)) relay.sessions.set(stream.id, { token: integ.token, robotId: integ.robot_id });
+        return true;
+    };
+    relay.stop = (id) => { relay.sessions.delete(id); };
+    const realPassthrough = robotStreamerService._passthroughEnabledFor;
+    robotStreamerService._passthroughEnabledFor = () => true;
+    require('../server/chat/chat-delivery').event = async () => {};
+
+    const slotStart = await slot('r2-start', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-start-a', robot_id: '901', enabled: 1, mirror_chat: 1, chat_url: '' }, slotStart);
+    const hStart = held();
+    robotStreamerService.robotPageLoad = () => hStart.call(roster(['901'], { chat_service: { host: '127.0.0.1', port: 9 } }));
+    const stream = { id: 9401, user_id: 51, managed_stream_id: slotStart, protocol: 'webrtc' };
+    const starting = robotStreamerService.startForStream(stream);
+    await arrival(hStart, starting);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-start-b', robot_id: '902', enabled: 1, mirror_chat: 1, chat_url: 'ws://127.0.0.1:9/' }, slotStart);
+    hStart.release();
+    const bridge = await starting;
+    const videoOn = relay.sessions.get(9401);
+    check('(3) start runs video and chat on the same (current) binding', !!bridge && !!videoOn && videoOn.token === bridge.token && String(videoOn.robotId) === bridge.robotId && bridge.token === 'tok-start-b');
+    robotStreamerService.stopChatBridge(9401);
+
+    // (3) Re-saving the slot onto another robot replaces that slot's running
+    // relay; another slot's stream is left alone.
+    const slotCut2 = await slot('r2-cutover', 51, chan51.id);
+    await db.upsertRobotStreamerIntegration(51, { token: 'tok-cut2', robot_id: '801', enabled: 1, mirror_chat: 0 }, slotCut2);
+    relay.sessions.set(9501, { token: 'tok-cut2', robotId: '801' });
+    relay.sessions.set(9502, { token: 'tok-other-slot', robotId: 'o1' });
+    robotStreamerService.robotPageLoad = async () => roster(['801', '802']);
+    db.getLiveStreamsByUserId = async () => [
+        { id: 9501, user_id: 51, managed_stream_id: slotCut2, protocol: 'webrtc', is_live: 1 },
+        { id: 9502, user_id: 51, managed_stream_id: slotDst, protocol: 'webrtc', is_live: 1 },
+    ];
+    const resave = await call(51, 'PUT', '/api/robotstreamer/integration', { managed_stream_id: slotCut2, robot_input: '802' });
+    db.getLiveStreamsByUserId = realLive;
+    const pendingStart = robotStreamerService._startingStreams.get(9501);
+    if (pendingStart) await pendingStart;
+    check('(3) re-save moves the slot\'s relay to the new robot', resave.status === 200 && String(relay.sessions.get(9501)?.robotId) === '802');
+    check('(3) another slot\'s relay is untouched', relay.sessions.get(9502)?.robotId === 'o1');
+    Object.assign(relay, relayReal);
+    robotStreamerService._passthroughEnabledFor = realPassthrough;
+
+    // (4) A successful-looking answer without a roster never validates; a
+    // genuine empty roster still does.
+    robotStreamerService.robotPageLoad = async () => ({ status: 'ok', title_data: { owner_id: '7', robot_name: 'x' } });
+    let noRosterThrew = false;
+    try { await robotStreamerService.validateConfiguration({ token: 'tok-noroster', robotInput: 'r1' }); } catch { noRosterThrew = true; }
+    check('(4) a body with no roster does not validate', noRosterThrew);
+    robotStreamerService.robotPageLoad = async () => ({ robots: [] });
+    const emptyOk = await robotStreamerService.validateConfiguration({ token: 'tok-emptyroster', robotInput: 'r1' });
+    check('(4) a genuine empty roster still validates', Array.isArray(emptyOk.availableRobots) && emptyOk.availableRobots.length === 0);
+    robotStreamerService.robotPageLoad = async () => ({ status: 'ok' });
+    let cacheNoRosterThrew = false;
+    try { await robotStreamerService.cachedRobots('tok-noroster-cache', 'r1'); } catch { cacheNoRosterThrew = true; }
+    check('(4) a body with no roster is never cached', cacheNoRosterThrew && !robotStreamerService.cachedRobotsIfFresh('tok-noroster-cache', 'r1'));
     robotStreamerService.robotPageLoad = realPageLoad;
 
     server.close();

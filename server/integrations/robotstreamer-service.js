@@ -61,6 +61,27 @@ const RS_UPSTREAM_PING_INTERVAL_MS = 25000;
 // Skip refreshIntegration() if last validation was within this window (avoids 870KB API call on every reconnect)
 const RS_REFRESH_CACHE_MS = 5 * 60 * 1000;
 
+// A slot's binding revision: an opaque keyed hash over the whole row (identity,
+// token, robot, switches, endpoints, owner, validation). Any write, delete or
+// re-create changes it, so an operation bound to the revision it read refuses
+// when anything about the slot moved underneath it. Keyed per process, so it
+// reveals nothing about the token; a restart only makes old revisions stale.
+const RS_REVISION_KEY = crypto.randomBytes(32);
+const RS_REVISION_FIELDS = ['id', 'managed_stream_id', 'enabled', 'mirror_chat', 'token', 'robot_id', 'owner_id',
+    'chat_url', 'control_url', 'rtc_sfu_url', 'stream_name', 'owner_name', 'last_validated_at', 'updated_at'];
+function slotRevision(row) {
+    if (!row) return 'none';
+    const values = RS_REVISION_FIELDS.map((k) => (row[k] === undefined || row[k] === null ? null : String(row[k])));
+    return crypto.createHmac('sha256', RS_REVISION_KEY).update(JSON.stringify(values)).digest('hex').slice(0, 24);
+}
+
+function slotChangedError() {
+    const err = new Error('RobotStreamer slot changed while saving — please retry');
+    err.code = 'RS_SLOT_CHANGED';
+    err.status = 409;
+    return err;
+}
+
 class RobotStreamerService {
     constructor() {
         this.chatBridges = new Map();
@@ -100,6 +121,7 @@ class RobotStreamerService {
                 if (bridge.stopped || !bridge.token || !bridge.robotId) continue;
                 try {
                     const pageData = await this.robotPageLoad(bridge.token, bridge.robotId);
+                    if (this.robotsRosterInvalid(pageData)) continue; // a failure is not "0 viewers"
                     const viewers = this._extractRobotViewers(pageData, bridge.robotId);
                     this.setRsViewerCount(bridge.userId, viewers, bridge.managedStreamId || null);
                 } catch { /* transient — keep the last cached value */ }
@@ -200,6 +222,16 @@ class RobotStreamerService {
         return cached.count;
     }
 
+    slotRevision(row) { return slotRevision(row); }
+
+    slotChangedError() { return slotChangedError(); }
+
+    /** The slot's row, locked for the rest of the ambient db.tx(). */
+    async lockSlot(userId, slotId) {
+        return (await db.getDb().prepare('SELECT * FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ? FOR UPDATE')
+            .get(userId, slotId)) || null;
+    }
+
     sanitizeIntegration(row, extras = {}) {
         if (!row) {
             return {
@@ -219,6 +251,7 @@ class RobotStreamerService {
                 // Whether the server relays the video (a property of this server, not of a row):
                 // the broadcast page needs it even before a slot has a RobotStreamer row.
                 passthrough: this._passthroughEnabledFor(null),
+                revision: slotRevision(null),
                 ...extras,
             };
         }
@@ -238,6 +271,9 @@ class RobotStreamerService {
             last_validated_at: row.last_validated_at || null,
             available_robots: extras.available_robots || [],
             passthrough: this._passthroughEnabledFor(row),
+            // The revision this answer describes; a write may send it back to be
+            // refused (409) if the slot changed since.
+            revision: extras.revision !== undefined ? extras.revision : slotRevision(row),
         };
     }
 
@@ -346,6 +382,13 @@ class RobotStreamerService {
         return false;
     }
 
+    // A usable robot_page_load answer: no failure marker AND a robots roster
+    // (an array, possibly empty). A "successful-looking" body with no roster
+    // ({status:'ok'}, {}) is a failure, never an empty account.
+    robotsRosterInvalid(pageData) {
+        return this.robotsPageFailed(pageData) || !Array.isArray(pageData?.robots);
+    }
+
     invalidateRobotsCache(token) {
         if (!token) return;
         this._robotsGen = (this._robotsGen || 0) + 1; // fences every in-flight reply, not just stores
@@ -368,7 +411,7 @@ class RobotStreamerService {
             for (let attempt = 0; attempt < 3; attempt++) {
                 const gen = this._robotsGen || 0;
                 const pageData = await this.robotPageLoad(token, robotId);
-                if (this.robotsPageFailed(pageData) || !Array.isArray(pageData?.robots)) {
+                if (this.robotsRosterInvalid(pageData)) {
                     throw new Error('RobotStreamer returned an invalid robot list');
                 }
                 const robots = this.extractAvailableRobots(pageData);
@@ -528,9 +571,10 @@ class RobotStreamerService {
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
-        // A provider failure returned as HTTP 200 (even carrying robots:[])
-        // must not validate or enable anything (Network#1572 (4)).
-        if (this.robotsPageFailed(pageData)) throw new Error('RobotStreamer returned an invalid robot list');
+        // A provider failure returned as HTTP 200 (even carrying robots:[]),
+        // or a successful-looking body with no roster at all, must not
+        // validate or enable anything (Network#1572 (4)).
+        if (this.robotsRosterInvalid(pageData)) throw new Error('RobotStreamer returned an invalid robot list');
         this.invalidateRobotsCache(resolvedToken); // validation just refreshed upstream truth
         const tokenPayload = this.decodeToken(resolvedToken) || {};
         const endpoints = this.parseEndpoints(pageData);
@@ -556,6 +600,11 @@ class RobotStreamerService {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
+        // A caller that names the revision it edited is refused before any
+        // upstream call when the slot has moved on since.
+        if (typeof payload.revision === 'string' && payload.revision && payload.revision !== slotRevision(existing)) {
+            throw slotChangedError();
+        }
         const updates = {
             enabled: normalizeBoolean(payload.enabled, existing ? !!existing.enabled : false) ? 1 : 0,
             mirror_chat: normalizeBoolean(payload.mirror_chat, existing ? existing.mirror_chat !== 0 : true) ? 1 : 0,
@@ -584,26 +633,21 @@ class RobotStreamerService {
         this.invalidateRobotsCache(providedToken || existing?.token || updates.token);
         return {
             row,
+            previous: existing,
             integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
         };
     }
 
-    // Bind a write to the slot as read: inside one transaction, re-read the
-    // row under lock and refuse when token/robot changed underneath us (a
-    // reuse/relink/remove landed while upstream work was in flight), so a
-    // late refresh or save can never resurrect or re-enable the old robot
-    // over the current binding (Network#1572 (2)).
+    // Bind a write to the slot revision as read: inside one transaction, lock
+    // the row and refuse (RS_SLOT_CHANGED) when ANYTHING about it changed since
+    // `expected` was read — a reuse/relink/remove, a disable, a mirror switch,
+    // another save — or when a row appeared where none was (a first save
+    // racing a reuse). A late refresh or save can then never overwrite,
+    // resurrect or re-enable a binding it did not see (Network#1572 (1)).
     async writeBoundToSlot(userId, slotId, expected, fields) {
         return db.tx(async () => {
-            if (expected) {
-                const cur = await db.getDb().prepare('SELECT token, robot_id FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ? FOR UPDATE')
-                    .get(userId, slotId);
-                if (!cur || (cur.token || '') !== (expected.token || '') || String(cur.robot_id || '') !== String(expected.robot_id || '')) {
-                    const err = new Error('RobotStreamer slot changed while saving — please retry');
-                    err.code = 'RS_SLOT_CHANGED';
-                    throw err;
-                }
-            }
+            const cur = await this.lockSlot(userId, slotId);
+            if (slotRevision(cur) !== slotRevision(expected)) throw slotChangedError();
             return db.upsertRobotStreamerIntegration(userId, fields, slotId);
         });
     }
@@ -615,11 +659,9 @@ class RobotStreamerService {
         if (!existing?.token || !existing?.robot_id) return existing;
         const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
         try {
-            return await this.writeBoundToSlot(userId, slotId, existing, {
-                ...validated.fields,
-                enabled: existing.enabled,
-                mirror_chat: existing.mirror_chat,
-            });
+            // Endpoints and labels only: the switches (enabled, mirror_chat)
+            // are the person's, never rewritten by a refresh.
+            return await this.writeBoundToSlot(userId, slotId, existing, validated.fields);
         } catch (err) {
             if (err.code !== 'RS_SLOT_CHANGED') throw err;
             return db.getRobotStreamerIntegrationBySlot(userId, slotId); // rebound mid-refresh: serve the current row, write nothing
@@ -642,7 +684,12 @@ class RobotStreamerService {
     async startForStream(stream, opts = {}) {
         if (!stream?.id || !stream?.user_id) return;
         const inflight = this._startingStreams.get(stream.id);
-        if (inflight) return inflight;
+        if (inflight) {
+            // A cutover (the slot was just re-saved) must not ride on a start
+            // that may have resolved the previous binding: run again after it.
+            if (opts.rebind) return inflight.catch(() => null).then(() => this.startForStream(stream));
+            return inflight;
+        }
         const p = this._startForStream(stream, opts).finally(() => {
             if (this._startingStreams.get(stream.id) === p) this._startingStreams.delete(stream.id);
         });
@@ -653,10 +700,33 @@ class RobotStreamerService {
     async _startForStream(stream, opts = {}) {
         if (!stream?.id || !stream?.user_id) return;
 
-        let integration = await this.getIntegrationForStream(stream);
-        if (!integration?.enabled || !integration.token || !integration.robot_id) {
-            return null;
+        // One binding for video AND chat (Network#1572 (3)): resolve the slot's
+        // row first (refreshing its endpoints when the chat mirror needs them),
+        // re-read it, and only when its revision held start both from that one
+        // snapshot. A slot rebound or disabled mid-start is re-resolved, never
+        // started from the binding it no longer has.
+        const usable = (r) => !!(r?.enabled && r.token && r.robot_id);
+        let integration = null;
+        let chatReady = false;
+        for (let attempt = 0; attempt < 3 && !integration; attempt++) {
+            let snap = await this.getIntegrationForStream(stream);
+            if (!usable(snap)) return null;
+            let refreshFailed = false;
+            if (snap.mirror_chat !== 0 && !snap.chat_url) {
+                try {
+                    snap = await this.refreshIntegration(stream.user_id, snap.managed_stream_id || null);
+                } catch (err) {
+                    console.warn(`[RS] Failed refreshing integration for stream ${stream.id}:`, err.message);
+                    refreshFailed = true;
+                }
+                if (!usable(snap)) return null;
+            }
+            const current = await this.getIntegrationForStream(stream);
+            if (slotRevision(current) !== slotRevision(snap)) continue;
+            integration = snap;
+            chatReady = !refreshFailed && snap.mirror_chat !== 0 && !!snap.chat_url;
         }
+        if (!integration) return null;
 
         // RAW passthrough relay (zero re-encode) is the ONLY restream path now: the server
         // forwards the source's already-encoded RTP straight to RobotStreamer, replacing both
@@ -667,7 +737,16 @@ class RobotStreamerService {
             console.log(`[RS] Video passthrough skipped for stream ${stream.id}: ${stream.protocol} ingest has no SFU producer (browser/WHIP sources only)`);
         } else if (this._passthroughEnabledFor(integration)) {
             try {
-                require('./rs-passthrough-relay').start(stream, integration);
+                const relay = require('./rs-passthrough-relay');
+                // A relay still publishing to another binding (the slot was
+                // relinked or reused) is replaced, never kept on the old robot.
+                const running = relay.sessions?.get?.(stream.id);
+                if (running && (running.token !== integration.token || String(running.robotId) !== String(integration.robot_id))) {
+                    relay.stop(stream.id);
+                }
+                Promise.resolve(relay.start(stream, integration)).catch((err) => {
+                    console.warn(`[RS] Passthrough relay start failed for stream ${stream.id}:`, err.message);
+                });
                 console.log(`[RS] Raw passthrough relay started for stream ${stream.id} (robot ${integration.robot_id})`);
             } catch (err) {
                 console.warn(`[RS] Passthrough relay start failed for stream ${stream.id}:`, err.message);
@@ -676,30 +755,20 @@ class RobotStreamerService {
             console.warn(`[RS] Passthrough relay unavailable — RobotStreamer video restream disabled for stream ${stream.id} (chat mirror still active). Install werift or unset RS_PASSTHROUGH=0.`);
         }
 
-        if (integration.mirror_chat === 0) return null;
-
-        const existingBridge = this.chatBridges.get(stream.id);
-        if (existingBridge) return existingBridge;
-
-        if (!integration.chat_url) {
-            try {
-                integration = await this.refreshIntegration(stream.user_id, integration.managed_stream_id || null);
-            } catch (err) {
-                console.warn(`[RS] Failed refreshing integration for stream ${stream.id}:`, err.message);
-                return null;
-            }
-        }
-
-        // Bind start to the current slot (Network#1572 (2)): if reuse/relink/
-        // removal rebound or disabled the slot while the refresh above was in
-        // flight, do not bridge (or keep relaying) the old robot.
-        const current = await this.getIntegrationForStream(stream);
-        if (!current?.enabled || !current.token || !current.robot_id
-            || current.token !== integration.token || String(current.robot_id) !== String(integration.robot_id)) {
-            try { require('./rs-passthrough-relay').stop(stream.id); } catch { /* relay not started */ }
+        if (integration.mirror_chat === 0) {
+            this.stopChatBridge(stream.id);
             return null;
         }
-        integration = current;
+
+        const existingBridge = this.chatBridges.get(stream.id);
+        if (existingBridge) {
+            if (existingBridge.token === integration.token && existingBridge.robotId === String(integration.robot_id)
+                && existingBridge.ownerId === String(integration.owner_id || '')) {
+                return existingBridge;
+            }
+            this.stopChatBridge(stream.id); // mirroring another binding's chat: replace it
+        }
+        if (!chatReady) return null;
 
         const bridge = {
             streamId: stream.id,
