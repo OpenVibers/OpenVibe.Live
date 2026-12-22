@@ -76,6 +76,16 @@ const H = 3600_000, D = 24 * H;
     assert.deepEqual(w, { hours: 168, before: 0 }, 'a fully sampled week with nobody watching is a measured zero');
     w = await watchedWith(WEEK, { n: WEEK, viewers: 2 });
     assert.deepEqual(w, { hours: 168, before: 336 }, 'two fully sampled weeks compare');
+    // home-pulse-more::distinct-slots (W3-USAGE-02 review C1): coverage is distinct five-minute slots, not rows. A
+    // restart samples again at once: 1,728 sampled slots and 288 repeats in them are 2,016 rows but a week missing a day.
+    await raw.prepare('DELETE FROM viewer_samples').run();
+    await grid(1, WEEK - 288, 1);
+    await raw.prepare(`INSERT INTO viewer_samples (sampled_at, viewers, live_streams)
+        SELECT sampled_at, viewers, live_streams FROM viewer_samples ORDER BY sampled_at DESC LIMIT 288`).run();
+    await grid(WEEK_MIN + 1, WEEK, 1);
+    const rows = await db.get(`SELECT COUNT(*)::int AS n FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days')`);
+    assert.equal(rows.n, WEEK, 'the week has a full week of rows');
+    assert.equal((await db.getHomePulse()).watchedWeek.before, null, 'distinct-slots: 1,728 slots and 288 repeats are not a covered week');
 
     await raw.prepare('DELETE FROM viewer_samples').run();
     await grid(1, WEEK, 0);
@@ -187,6 +197,15 @@ const H = 3600_000, D = 24 * H;
     assert.match(document.querySelector('.pulse-fact-card').textContent.replace(/\s+/g, ' '), /BUSIEST CHAT.*8.*messages in the last hour/);
     context.render({ busiestChat: { username: 'annpulse', messages: 0, messages_per_minute: 0, window: 'last hour' } });
     assert.equal(document.querySelectorAll('.pulse-fact-card').length, 0, 'a quiet chat (an old cached zero) is no card');
+    // ::common-window-low-count (C2): the last hour's card is its actual count, not the rate rounded to a whole minute.
+    for (const n of [40, 59]) {
+        context.render({ busiestChat: { username: 'annpulse', messages: n, messages_per_minute: 1, window: 'last hour' } });
+        const t = document.querySelector('.pulse-fact-card').textContent.replace(/\s+/g, ' ');
+        assert.match(t, new RegExp(`BUSIEST CHAT.*${n}.*messages in the last hour`), `common-window-low-count: ${n} in the hour: ${t}`);
+        assert.doesNotMatch(t, /a minute/, `common-window-low-count: ${n} in the hour is no rounded minute`);
+    }
+    context.render({ busiestChat: { username: 'annpulse', messages_per_minute: 1, window: 'last hour' } });
+    assert.equal(document.querySelectorAll('.pulse-fact-card').length, 0, 'an hour with no count (a stored pulse) is no card');
 
     // The server side (buildPulse): only counts their source answered are shown or compared; unknown is never a zero.
     const routes = require('../server/home/routes');
@@ -244,6 +263,27 @@ const H = 3600_000, D = 24 * H;
     b = (await routes._buildPulse()).busiestChat;
     assert.equal(b.username, 'benpulse', 'the busier of two quiet hours');
     assert.equal(b.messages, 20);
+    // ::common-window-low-count (C2): every channel is ranked over one window Chat confirmed for all of them, never one
+    // channel's last minute against another's last hour, and the hour's card carries the hour's count.
+    const asked = [];
+    const countingReads = reads.knownWindowStats;
+    reads.knownWindowStats = async (o) => { asked.push(o); return countingReads(o); };
+    chat = { 9301: { minute: null, hour: 40 }, 9303: { minute: 2, hour: 59 } };
+    b = (await routes._buildPulse()).busiestChat;
+    assert.equal(b.username, 'benpulse', 'common-window-low-count: no minute for one channel, so both by the hour');
+    assert.equal(b.window, 'last hour');
+    assert.equal(b.messages, 59, 'common-window-low-count: the hour\'s actual count');
+    const hourAsks = asked.filter((o) => Date.now() - o.since > 120_000);
+    assert.equal(hourAsks.length, 2);
+    assert.equal(new Set(hourAsks.map((o) => o.since)).size, 1, 'common-window-low-count: one window for every channel');
+    chat = { 9301: { minute: 1, hour: 1 }, 9303: { minute: 0, hour: 90 } };
+    b = (await routes._buildPulse()).busiestChat;
+    assert.deepEqual([b.username, b.window, b.messages], ['annpulse', 'now', 1], 'common-window-low-count: both confirmed for the minute, ranked by the minute');
+    chat = { 9301: { minute: 0, hour: 40 }, 9303: { minute: 0, hour: 0 } };
+    b = (await routes._buildPulse()).busiestChat;
+    assert.deepEqual([b.username, b.window, b.messages], ['annpulse', 'last hour', 40], 'common-window-low-count: 40 in the hour');
+    assert.ok(b.messages_per_minute < 1, 'an older page reads the hour as a rate under one a minute, not 1');
+    reads.knownWindowStats = countingReads;
     liveChannels = [ann];
     // Through chat-reads, against Chat's client: its whole-number answer, zero included, is a count; no answer, a
     // failure, or a null/missing count is null. windowStats still fills zeros in for its other callers, and what it

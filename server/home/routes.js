@@ -609,21 +609,29 @@ async function buildPulse() {
     pulse.busiestChat = null;
     if (channels.length) {
         // Each channel's chat is a positive count, a zero or unknown, and only Chat's own answers count
-        // (knownWindowStats; W3-USAGE-02 review). The last minute when it had messages, else the last hour: `messages`
-        // is the window's count and `rate` its messages a minute, so eight messages in the last hour is a busy chat
-        // of 8, not a rate rounded to zero. A channel Chat did not answer for might be the busiest, so then there is no
-        // card; nor is there when every chat was quiet.
+        // (knownWindowStats; W3-USAGE-02 review). Every channel is measured over one common window that Chat confirmed
+        // for all of them: the last minute when Chat answered it for every channel and one had messages, else the last
+        // hour when Chat answered that for every channel. One channel's last minute is never ranked against another's
+        // last hour, and the hour's card carries its actual count (40 messages, not a rate rounded to "1 a minute").
+        // A channel Chat did not answer for might be the busiest, so then there is no card; nor is there when every
+        // chat was quiet.
         const reads = require('../chat/chat-reads');
-        const recent = await Promise.all(channels.map(async (c) => {
-            const minute = await reads.knownWindowStats({ since: Date.now() - 60_000, streamId: c.stream_id }).catch(() => null);
-            if (minute && minute.messages > 0) return { ...c, messages: minute.messages, rate: minute.messages, messages_per_minute: minute.messages, window: 'now' };
-            const hour = await reads.knownWindowStats({ since: Date.now() - 3600_000, streamId: c.stream_id }).catch(() => null);
-            if (!hour) return null;
-            return { ...c, messages: hour.messages, rate: hour.messages / 60, messages_per_minute: Math.round(hour.messages / 60), window: 'last hour' };
-        }));
-        if (recent.every(Boolean)) {
-            const top = recent.sort((a, b) => b.rate - a.rate)[0];
-            if (top && top.messages > 0) { delete top.rate; pulse.busiestChat = top; }
+        const at = Date.now();
+        const over = (ms) => Promise.all(channels.map((c) => reads.knownWindowStats({ since: at - ms, streamId: c.stream_id }).catch(() => null)));
+        const confirmed = (counts) => counts.every((x) => x && Number.isSafeInteger(x.messages) && x.messages >= 0);
+        let window = null, counts = await over(60_000);
+        if (confirmed(counts) && counts.some((x) => x.messages > 0)) window = 'now';
+        else {
+            counts = await over(3600_000);
+            if (confirmed(counts)) window = 'last hour';
+        }
+        if (window) {
+            let top = 0;
+            for (let i = 1; i < counts.length; i++) if (counts[i].messages > counts[top].messages) top = i;
+            const messages = counts[top].messages;
+            // messages_per_minute stays for a page from before `messages` (N-1): the minute's count, or the hour's rate
+            // to a tenth, never rounded to a whole minute.
+            if (messages > 0) pulse.busiestChat = { ...channels[top], messages, messages_per_minute: window === 'now' ? messages : Math.round(messages / 6) / 10, window };
         }
     }
     delete pulse.liveChannels;

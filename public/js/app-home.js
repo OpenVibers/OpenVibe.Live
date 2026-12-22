@@ -2058,10 +2058,12 @@ function _renderHomePulse(p) {
     }
     if (p.chatDay) add('CHAT TODAY', { name: 'Stream chat' }, p.chatDay.messages, `messages from ${plural(Number(p.chatDay.chatters) || 0, 'person', 'people')}`, '/chat', { icon: 'chat' });
     if (p.topStreamer) add('TOP STREAMER THIS WEEK', p.topStreamer, p.topStreamer.hours, 'hours streamed · peak ' + Number(p.topStreamer.peak_viewers || 0) + ' viewers', '/@' + encodeURIComponent(p.topStreamer.username));
-    // Under one message a minute the last hour's count is shown as it is, never a rate rounded to zero.
+    // The last hour's card is the hour's actual count, never a rate rounded to a whole minute (40 messages is not "1 a
+    // minute"); a stored pulse from before `messages` has no count to show for its hour, so it has no card.
     const chatty = p.busiestChat;
-    if (chatty && chatty.window === 'last hour' && Number(chatty.messages_per_minute) < 1 && Number(chatty.messages) > 0) {
-        add('BUSIEST CHAT', chatty, Number(chatty.messages), `${Number(chatty.messages) === 1 ? 'message' : 'messages'} in the last hour`, '/@' + encodeURIComponent(chatty.username));
+    if (chatty && chatty.window === 'last hour') {
+        const n = Number(chatty.messages);
+        if (Number.isSafeInteger(n) && n > 0) add('BUSIEST CHAT', chatty, n, `${n === 1 ? 'message' : 'messages'} in the last hour`, '/@' + encodeURIComponent(chatty.username));
     } else if (chatty && Number(chatty.messages_per_minute) > 0) {
         add('BUSIEST CHAT', chatty, chatty.messages_per_minute, 'messages a minute · ' + chatty.window, '/@' + encodeURIComponent(chatty.username));
     }

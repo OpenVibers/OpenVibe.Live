@@ -2247,8 +2247,8 @@ async function getHomePulse() {
         // and ai_viewers its AI part, so the human part is viewers - ai_viewers (Task CO review).
         safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS hours,
                 ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before,
-                COUNT(*) FILTER (WHERE sampled_at >= datetime('now','-7 days')) AS samples,
-                COUNT(*) FILTER (WHERE sampled_at < datetime('now','-7 days')) AS samples_before
+                COUNT(DISTINCT floor(extract(epoch FROM ov_ts(sampled_at)) / 300)) FILTER (WHERE sampled_at >= datetime('now','-7 days')) AS samples,
+                COUNT(DISTINCT floor(extract(epoch FROM ov_ts(sampled_at)) / 300)) FILTER (WHERE sampled_at < datetime('now','-7 days')) AS samples_before
             FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
         safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0))::numeric, 1)::float8 AS viewers
             FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers - COALESCE(ai_viewers, 0) > 0
@@ -2315,7 +2315,9 @@ async function getHomePulse() {
 }
 
 // The viewer sampler writes one row every five minutes, 2016 a week; a week with fewer than 98 % of them (about 40
-// minutes missing) is not covered well enough to compare with another (getHomePulse's watchedWeek).
+// minutes missing) is not covered well enough to compare with another (getHomePulse's watchedWeek). Coverage is the
+// distinct five-minute slots with a row, not the rows: a restart samples again at once, so 1,728 slots and 288
+// repeats are 2,016 rows but a week missing a day.
 const WEEK_SAMPLES = 7 * 24 * 12;
 const sampledWeek = (n) => Number(n) >= 0.98 * WEEK_SAMPLES;
 
