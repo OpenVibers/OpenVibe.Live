@@ -714,6 +714,19 @@ function setRobotStreamerStatus(message, tone = 'info', targetId = 'bc-rsStatus'
     el.style.color = colors[tone] || colors.info;
 }
 
+/**
+ * The robot choices to show after a RobotStreamer answer: the server's list when it refreshed
+ * it just now (robots_refreshed, even when genuinely empty), else the choices already loaded for
+ * the same slot. A local save (Disable, Mirror chat off) checks nothing upstream, so its empty
+ * list means "not refreshed", never "no robots".
+ */
+function rsRobotChoices(integration, previous, sameSlot) {
+    const fresh = Array.isArray(integration?.available_robots) ? integration.available_robots : [];
+    if (integration?.robots_refreshed) return fresh;
+    if (sameSlot && Array.isArray(previous) && previous.length) return previous;
+    return fresh;
+}
+
 function populateRobotStreamerSelect(robots = [], selectedRobotId = '') {
     const select = document.getElementById('bc-rsRobotSelect');
     if (!select) return;
@@ -787,6 +800,8 @@ async function loadRobotStreamerIntegration() {
             const managedStreamId = _restreamPanelSlotId();
             const data = await api(managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration');
             const integration = data.integration || {};
+            const prev = broadcastState.robotStreamer || {};
+            const sameSlot = !!managedStreamId && !!prev.loaded && Number(prev.managedStreamId) === Number(managedStreamId);
             broadcastState.robotStreamer = {
                 loaded: true,
                 managedStreamId: managedStreamId || null,
@@ -797,7 +812,7 @@ async function loadRobotStreamerIntegration() {
                 ownerId: integration.owner_id || '',
                 streamName: integration.stream_name || '',
                 ownerName: integration.owner_name || '',
-                availableRobots: integration.available_robots || [],
+                availableRobots: rsRobotChoices(integration, prev.availableRobots, sameSlot),
                 passthrough: !!integration.passthrough,
             };
             console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
@@ -873,7 +888,8 @@ async function saveRobotStreamerIntegration() {
             ownerId: integration.owner_id || '',
             streamName: integration.stream_name || '',
             ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || broadcastState.robotStreamer.availableRobots || [],
+            availableRobots: rsRobotChoices(integration, broadcastState.robotStreamer.availableRobots,
+                !!payload.managed_stream_id && Number(broadcastState.robotStreamer.managedStreamId) === Number(payload.managed_stream_id)),
         };
         const tokenEl = document.getElementById('bc-rsToken');
         if (tokenEl) tokenEl.value = '';

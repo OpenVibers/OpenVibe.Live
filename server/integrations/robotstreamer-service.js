@@ -216,6 +216,7 @@ class RobotStreamerService {
                 last_validated_at: null,
                 managed_stream_id: null,
                 available_robots: [],
+                robots_refreshed: false,
                 // Whether the server relays the video (a property of this server, not of a row):
                 // the broadcast page needs it even before a slot has a RobotStreamer row.
                 passthrough: this._passthroughEnabledFor(null),
@@ -236,7 +237,11 @@ class RobotStreamerService {
             stream_name: row.stream_name || '',
             owner_name: row.owner_name || '',
             last_validated_at: row.last_validated_at || null,
-            available_robots: extras.available_robots || [],
+            available_robots: Array.isArray(extras.available_robots) ? extras.available_robots : [],
+            // true only when available_robots comes from an upstream answer just now (it may
+            // genuinely be empty); false means no refresh ran and the client keeps the list it
+            // has. available_robots stays an array for older clients.
+            robots_refreshed: extras.robots_refreshed === true,
             passthrough: this._passthroughEnabledFor(row),
         };
     }
@@ -410,10 +415,13 @@ class RobotStreamerService {
      * plus the user's robots. The password is used ONLY for this request and is never
      * stored. (Each robot's OBS RTMP key is `<robot_id>?key=<stream_key>`.)
      */
-    async loginWithCredentials(userName, password) {
+    async loginWithCredentials(userName, password, { rateLimitUserId } = {}) {
         const name = String(userName || '').trim();
         const pass = String(password || '');
         if (!name || !pass) throw new Error('RobotStreamer username and password are required');
+        // Metered here, on the exact values about to be sent: a check before this point
+        // could read the inputs differently (a number password) and let a request through.
+        if (rateLimitUserId != null) this.consumeRsUpstreamCheck(rateLimitUserId);
 
         const login = await this._rsApiPost('/v1/login', { user_name: name, password: pass });
         if (!login || login.status !== 'ok' || !login.token) {
@@ -453,23 +461,24 @@ class RobotStreamerService {
     }
 
     // Shared per-person budget for ACTUAL upstream RobotStreamer checks
-    // (10/min): consumed by the routes for login/validate/validating saves,
-    // and by a live save whose start refreshes a missing chat endpoint.
-    // Local failures (incomplete setup) and saves that skip validation never
-    // reach this. Throws with code RS_RATE_LIMITED when the bucket is spent.
+    // (10/min). Consumed only at the point of dispatch — loginWithCredentials and
+    // validateConfiguration, after their local input checks, when the caller
+    // passes rateLimitUserId — so what is metered is exactly what is sent.
+    // Throws with code RS_RATE_LIMITED (nothing consumed) when the bucket is spent.
     consumeRsUpstreamCheck(userId) {
         if (userId == null || userId === '') return;
+        const key = String(userId);   // 8 and '8' are one person
         const now = Date.now();
         const buckets = (this._rsUpstreamBuckets ||= new Map());
-        const stamps = (buckets.get(userId) || []).filter((t) => now - t < 60_000);
+        const stamps = (buckets.get(key) || []).filter((t) => now - t < 60_000);
         if (stamps.length >= 10) {
-            buckets.set(userId, stamps);
+            buckets.set(key, stamps);
             const err = new Error('Too many RobotStreamer sign-in attempts — try again in a minute');
             err.code = 'RS_RATE_LIMITED';
             throw err;
         }
         stamps.push(now);
-        buckets.set(userId, stamps);
+        buckets.set(key, stamps);
         if (buckets.size > 256) {
             for (const [id, list] of buckets) {
                 if (!list.length || now - list[list.length - 1] >= 60_000) buckets.delete(id);
@@ -505,24 +514,36 @@ class RobotStreamerService {
         };
     }
 
-    // Would saving this payload run an ACTUAL upstream check? Only these count
-    // against the shared limiter. An unchanged resend (the editors send the
-    // saved token/robot back on purely local saves such as Disable) skips
-    // validation entirely, and an incomplete setup fails locally before any
-    // upstream work — neither consumes quota.
+    // Do the effective credentials of a save differ from the stored ones? Unchanged
+    // resends (the editors send the saved robot back on purely local saves such as
+    // Disable or Mirror chat off) are not a change.
+    _credentialsChanged(existing, effToken, effRobot) {
+        return !existing?.token || !existing?.robot_id
+            || effToken !== existing.token
+            || effRobot !== this.normalizeRobotInput(existing.robot_id);
+    }
+
+    // Would saving this payload run an upstream check? Yes when the effective
+    // credentials are complete and either changed or never validated (a re-login
+    // stores a rotated token unvalidated). An incomplete setup fails locally and
+    // an unchanged, validated resend skips validation: neither reaches upstream.
     needsValidation(existing, payload = {}) {
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
         const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
         const effToken = providedToken || (existing?.token || '');
         const effRobot = providedRobot || this.normalizeRobotInput(existing?.robot_id || '');
         if (!effToken || !effRobot) return false;
-        if (existing?.token && existing?.robot_id
-            && effToken === existing.token
-            && effRobot === this.normalizeRobotInput(existing.robot_id)) return false;
-        return !!providedToken || !!providedRobot || !existing?.token || !existing?.robot_id;
+        return this._credentialsChanged(existing, effToken, effRobot) || !existing?.last_validated_at;
     }
 
-    async upsertIntegration(userId, payload = {}, managedStreamId = null) {
+    /**
+     * Save a slot's settings. `rateLimitUserId` meters the validation on the same
+     * row this call compares against (one read, so an overlapping save cannot
+     * make the check and the action disagree). Changed credentials at full quota
+     * throw RS_RATE_LIMITED and save nothing; a save whose credentials are
+     * unchanged but unvalidated still saves its local fields and stays unvalidated.
+     */
+    async upsertIntegration(userId, payload = {}, managedStreamId = null, { rateLimitUserId } = {}) {
         const slotId = managedStreamId || null;
         if (!slotId) throw new Error('Choose a stream slot: RobotStreamer is set up per stream slot');
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
@@ -533,8 +554,7 @@ class RobotStreamerService {
 
         const providedToken = typeof payload.token === 'string' ? payload.token.trim() : '';
         const providedRobot = this.normalizeRobotInput(payload.robot_input || payload.robot_id || '');
-        // An intended setup that stays incomplete still fails locally (as
-        // before) — it just never consumes upstream-check quota.
+        // An intended setup that stays incomplete fails locally, before any upstream work.
         const effToken = providedToken || (existing?.token || '');
         const effRobot = providedRobot || this.normalizeRobotInput(existing?.robot_id || '');
         const setupIntended = !!providedToken || !!providedRobot
@@ -544,22 +564,32 @@ class RobotStreamerService {
                 ? 'RobotStreamer token is required'
                 : 'RobotStreamer robot ID or stream URL is required');
         }
-        const needsValidation = this.needsValidation(existing, payload);
 
         let availableRobots = [];
-        if (needsValidation) {
-            const validated = await this.validateConfiguration({
-                token: providedToken || existing?.token,
-                robotInput: providedRobot || existing?.robot_id,
-            });
-            Object.assign(updates, validated.fields);
-            availableRobots = validated.availableRobots;
+        let robotsRefreshed = false;
+        if (this.needsValidation(existing, payload)) {
+            const changed = this._credentialsChanged(existing, effToken, effRobot);
+            try {
+                const validated = await this.validateConfiguration({
+                    token: effToken,
+                    robotInput: effRobot,
+                    rateLimitUserId,
+                });
+                Object.assign(updates, validated.fields);
+                availableRobots = validated.availableRobots;
+                robotsRefreshed = true;
+            } catch (err) {
+                // Changed credentials must validate. Unchanged ones that were never
+                // validated (or whose check is refused) still save the local fields:
+                // the row stays unvalidated and the next save or live start checks it.
+                if (changed) throw err;
+            }
         }
 
         const row = await db.upsertRobotStreamerIntegration(userId, updates, slotId);
         return {
             row,
-            integration: this.sanitizeIntegration(row, { available_robots: availableRobots }),
+            integration: this.sanitizeIntegration(row, { available_robots: availableRobots, robots_refreshed: robotsRefreshed }),
         };
     }
 

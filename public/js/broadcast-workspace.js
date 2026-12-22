@@ -4357,6 +4357,19 @@ const _wsRestreamPlatforms = {
 
 let _wsRestreamDests = []; // cached for current slot
 let _wsSlotRsIntegration = null; // slot-specific RobotStreamer config (null = none for this slot)
+let _wsSlotRsFormRobots = []; // the robot choices loaded in the open RobotStreamer editor
+
+/**
+ * The robot choices to keep after a RobotStreamer answer: the server's list when it refreshed it
+ * just now (robots_refreshed, even when genuinely empty), else the choices already loaded for the
+ * same slot. A local save (Disable, Mirror chat off) checks nothing upstream and must not clear them.
+ */
+function _wsSlotRsRobots(integration, previous) {
+    const fresh = Array.isArray(integration?.available_robots) ? integration.available_robots : [];
+    if (integration?.robots_refreshed) return fresh;
+    if (Array.isArray(previous) && previous.length) return previous;
+    return fresh;
+}
 
 async function _wsLoadRestreamDests(managedStreamId) {
     const container = document.getElementById('bc-ws-restream-list');
@@ -4369,7 +4382,11 @@ async function _wsLoadRestreamDests(managedStreamId) {
             _wsLoadOAuthStatus(),
         ]);
         _wsRestreamDests = data.destinations || [];
+        const prevRs = _wsSlotRsIntegration;
         _wsSlotRsIntegration = (rsData && rsData.exists) ? rsData.integration : null;
+        if (_wsSlotRsIntegration && prevRs && Number(prevRs.managed_stream_id) === Number(_wsSlotRsIntegration.managed_stream_id)) {
+            _wsSlotRsIntegration.available_robots = _wsSlotRsRobots(_wsSlotRsIntegration, prevRs.available_robots);
+        }
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
     } catch (err) {
@@ -4538,6 +4555,7 @@ function _wsApplySlotRsToLiveStreams(managedStreamId, integration) {
 function _wsPopulateSlotRsRobotSelect(robots = [], selectedRobotId = '') {
     const select = document.getElementById('ws-rs-rs-robot-select');
     if (!select) return;
+    _wsSlotRsFormRobots = Array.isArray(robots) ? robots : [];
     select.innerHTML = '<option value="">Validate to load your robots</option>';
     (Array.isArray(robots) ? robots : []).forEach((robot) => {
         const option = document.createElement('option');
@@ -4611,6 +4629,33 @@ async function _wsValidateSlotRs() {
         _wsSetSlotRsStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`} as ${integration.owner_name || integration.owner_id || 'unknown owner'}.`, 'success');
     } catch (err) {
         _wsSetSlotRsStatus(err?.message || 'RobotStreamer validation failed', 'error');
+    }
+}
+
+/** Save the slot's RobotStreamer settings from the open editor. */
+async function _wsSaveSlotRs(overlay) {
+    const payload = _wsGetSlotRsFormData();
+    if (!payload.token && !_wsSlotRsIntegration?.has_token) {
+        toast('Paste your RobotStreamer token first', 'error');
+        return;
+    }
+    if (!payload.robot_input && !_wsSlotRsIntegration?.robot_id) {
+        toast('Enter or select a robot', 'error');
+        return;
+    }
+    try {
+        const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
+        const integration = data.integration || null;
+        // A save that refreshed nothing upstream keeps the choices loaded in this editor.
+        if (integration) integration.available_robots = _wsSlotRsRobots(integration, _wsSlotRsFormRobots);
+        _wsSlotRsIntegration = integration;
+        _wsApplySlotRsToLiveStreams(_wsState.selectedId, _wsSlotRsIntegration);
+        _wsRenderRestreamList();
+        overlay.remove();
+        toast('RobotStreamer configured for this stream slot', 'success');
+    } catch (err) {
+        _wsSetSlotRsStatus(err?.message || 'Failed to save RobotStreamer settings', 'error');
+        toast(err?.message || 'Failed to save RobotStreamer settings', 'error');
     }
 }
 
@@ -4844,26 +4889,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
 
         // RobotStreamer — saved as a per-slot integration, not an RTMP destination row
         if (plat && plat.isRobotStreamer) {
-            const payload = _wsGetSlotRsFormData();
-            if (!payload.token && !_wsSlotRsIntegration?.has_token) {
-                toast('Paste your RobotStreamer token first', 'error');
-                return;
-            }
-            if (!payload.robot_input && !_wsSlotRsIntegration?.robot_id) {
-                toast('Enter or select a robot', 'error');
-                return;
-            }
-            try {
-                const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
-                _wsSlotRsIntegration = data.integration || null;
-                _wsApplySlotRsToLiveStreams(_wsState.selectedId, _wsSlotRsIntegration);
-                _wsRenderRestreamList();
-                overlay.remove();
-                toast('RobotStreamer configured for this stream slot', 'success');
-            } catch (err) {
-                _wsSetSlotRsStatus(err?.message || 'Failed to save RobotStreamer settings', 'error');
-                toast(err?.message || 'Failed to save RobotStreamer settings', 'error');
-            }
+            await _wsSaveSlotRs(overlay);
             return;
         }
 

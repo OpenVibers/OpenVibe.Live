@@ -41,26 +41,14 @@ async function requireSlotId(req, res) {
     return slotId;
 }
 
-// Only ACTUAL upstream RobotStreamer checks count against the shared
-// per-person budget (10/min, in the service so the live-save refresh shares
-// it): login/validate count when the request is complete enough to reach
-// upstream, and a PUT counts only when needsValidation says it will validate
-// (changed credentials — unchanged resends and incomplete setups never
-// count). Slot resolution runs first, so malformed requests (400/403) never
-// consume the bucket.
-function tryConsumeRsCheck(userId) {
-    try {
-        robotStreamerService.consumeRsUpstreamCheck(userId);
-        return true;
-    } catch {
-        return false;
-    }
-}
-
-function rsAuthGuard(req, res) {
-    if (tryConsumeRsCheck(req.user.id)) return false;
+// Only ACTUAL upstream RobotStreamer checks count against the shared per-person
+// budget (10/min). The routes pass rateLimitUserId and the service meters at the
+// point of dispatch, after its own input checks, on the very values and row it
+// acts on: incomplete inputs and unchanged saves never reach it, and the 11th
+// check throws RS_RATE_LIMITED before anything is sent. Slot resolution runs
+// first, so malformed requests (400/403) never consume the bucket.
+function sendRsRateLimited(res) {
     res.set('Retry-After', '60').status(429).json({ error: 'Too many RobotStreamer sign-in attempts — try again in a minute' });
-    return true;
 }
 
 /** Live streams on the slot whose RS config this is (a slot's row applies to that slot only). */
@@ -78,19 +66,21 @@ router.get('/integration', requireAuth, async (req, res) => {
 
         const row = slotId ? await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId) : null;
         let availableRobots = [];
+        let robotsRefreshed = false;
 
         // If a saved token + robot exists, re-fetch available robots so the dropdown populates on reload
         if (row?.token && row?.robot_id) {
             try {
                 const pageData = await robotStreamerService.robotPageLoad(row.token, row.robot_id);
                 availableRobots = robotStreamerService.extractAvailableRobots(pageData);
+                robotsRefreshed = true;
             } catch {
                 // Non-fatal — dropdown just stays empty, user can re-validate
             }
         }
 
         res.json({
-            integration: robotStreamerService.sanitizeIntegration(row, { available_robots: availableRobots }),
+            integration: robotStreamerService.sanitizeIntegration(row, { available_robots: availableRobots, robots_refreshed: robotsRefreshed }),
             exists: !!row,
         });
     } catch (err) {
@@ -108,10 +98,7 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
             ? req.body.token.trim()
             : existing?.token;
         const robotInput = req.body.robot_input || req.body.robot_id || existing?.robot_id;
-        // Count only a complete request — an incomplete one fails locally in
-        // validateConfiguration without any upstream work.
-        if (token && robotStreamerService.normalizeRobotInput(robotInput || '') && rsAuthGuard(req, res)) return;
-        const validated = await robotStreamerService.validateConfiguration({ token, robotInput });
+        const validated = await robotStreamerService.validateConfiguration({ token, robotInput, rateLimitUserId: req.user.id });
 
         // Cache RS viewer count for this user's active robot
         const robotId = robotStreamerService.normalizeRobotInput(robotInput);
@@ -128,9 +115,10 @@ router.post('/integration/validate', requireAuth, async (req, res) => {
                 mirror_chat: existing?.mirror_chat ?? 1,
                 token,
                 ...validated.fields,
-            }, { available_robots: validated.availableRobots }),
+            }, { available_robots: validated.availableRobots, robots_refreshed: true }),
         });
     } catch (err) {
+        if (err?.code === 'RS_RATE_LIMITED') return sendRsRateLimited(res);
         res.status(400).json({ error: err.message || 'Failed to validate RobotStreamer settings' });
     }
 });
@@ -142,44 +130,42 @@ router.post('/integration/login', requireAuth, async (req, res) => {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
-        // Count only a complete sign-in attempt; missing credentials fail
-        // locally in loginWithCredentials without upstream work.
-        const loginName = typeof req.body?.user_name === 'string' ? req.body.user_name.trim() : '';
-        const loginPass = typeof req.body?.password === 'string' ? req.body.password : '';
-        if (loginName && loginPass && rsAuthGuard(req, res)) return;
-
-        const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
+        // The slot's row before this sign-in: a rotated token is compared against it,
+        // not against the row this route is about to write.
+        const before = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
+        const login = await robotStreamerService.loginWithCredentials(
+            req.body?.user_name, req.body?.password, { rateLimitUserId: req.user.id });
 
         // Persist the fetched token (write-only) so the user never has to paste it.
+        // A new token is stored unvalidated: the endpoints and timestamp on the row
+        // came from the old one, so the next save (or the auto-select below) checks it.
+        const tokenChanged = !before?.token || before.token !== login.token;
         await db.upsertRobotStreamerIntegration(req.user.id, {
             token: login.token,
             owner_id: login.user_id || undefined,
             owner_name: login.user_name || undefined,
+            last_validated_at: tokenChanged ? null : undefined,
         }, slotId);
 
         // If the account has exactly one robot, fully configure + validate it now so
-        // the user only has to hit Save (or nothing, if they enable it).
+        // the user only has to hit Save (or nothing, if they enable it). That
+        // validation is a second actual upstream check, metered like the first; it is
+        // skipped only when the token and robot are the saved, validated ones. Refused
+        // at full quota, the robot is saved unvalidated and the next save checks it.
         let integration = null;
         if (login.robots.length === 1) {
             try {
-                // The auto-select validation is a second actual upstream check:
-                // meter it too (skipped when the robot is already the saved one).
-                const current = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-                if (robotStreamerService.needsValidation(current, { robot_input: login.robots[0].robot_id })
-                    && !tryConsumeRsCheck(req.user.id)) {
-                    console.warn('[RS] Auto-select validation rate limited; robot not pre-validated');
-                } else {
-                    const result = await robotStreamerService.upsertIntegration(
-                        req.user.id, { robot_input: login.robots[0].robot_id }, slotId);
-                    integration = result.integration;
-                }
+                const result = await robotStreamerService.upsertIntegration(
+                    req.user.id, { robot_input: login.robots[0].robot_id }, slotId, { rateLimitUserId: req.user.id });
+                integration = result.integration;
+                if (!integration.last_validated_at) console.warn('[RS] Auto-select validation refused; robot saved unvalidated');
             } catch (err) {
                 console.warn('[RS] Auto-select single robot failed:', err.message);
             }
         }
-        if (!integration) {
+        if (!integration || !integration.robots_refreshed) {
             const row = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-            integration = robotStreamerService.sanitizeIntegration(row, { available_robots: login.robots });
+            integration = robotStreamerService.sanitizeIntegration(row, { available_robots: login.robots, robots_refreshed: true });
         }
 
         res.json({
@@ -190,6 +176,7 @@ router.post('/integration/login', requireAuth, async (req, res) => {
             integration,
         });
     } catch (err) {
+        if (err?.code === 'RS_RATE_LIMITED') return sendRsRateLimited(res);
         res.status(400).json({ error: err.message || 'RobotStreamer login failed' });
     }
 });
@@ -199,12 +186,9 @@ router.put('/integration', requireAuth, async (req, res) => {
         const slotId = await requireSlotId(req, res);
         if (slotId === false) return;
 
-        // A save that runs upstream validation counts against the same bucket;
-        // a tokenless save that skips validation does not.
-        const existing = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
-        if (robotStreamerService.needsValidation(existing, req.body || {}) && rsAuthGuard(req, res)) return;
-
-        const result = await robotStreamerService.upsertIntegration(req.user.id, req.body || {}, slotId);
+        // The service meters the save's validation on the row it compares and writes.
+        const result = await robotStreamerService.upsertIntegration(
+            req.user.id, req.body || {}, slotId, { rateLimitUserId: req.user.id });
         const affected = await liveStreamsForConfig(req.user.id, slotId);
 
         if (!result.row?.enabled) {
@@ -227,6 +211,7 @@ router.put('/integration', requireAuth, async (req, res) => {
 
         res.json({ integration: result.integration });
     } catch (err) {
+        if (err?.code === 'RS_RATE_LIMITED') return sendRsRateLimited(res);
         res.status(400).json({ error: err.message || 'Failed to save RobotStreamer settings' });
     }
 });
@@ -254,7 +239,8 @@ router.post('/restream/start', requireAuth, async (req, res) => {
         if (!['webrtc', 'whip'].includes(stream.protocol) && !require('../streaming/webrtc-sfu').hasProducers(`stream-${stream.id}`)) {
             return res.status(400).json({ error: `RobotStreamer passthrough needs a browser or OBS/WHIP source; this stream is ${stream.protocol}` });
         }
-        await robotStreamerService.startForStream(stream);
+        // A start that refreshes a missing chat endpoint is an upstream check: meter it.
+        await robotStreamerService.startForStream(stream, { rateLimitUserId: req.user.id });
         const relay = require('./rs-passthrough-relay');
         res.json({ ok: true, status: relay.status(stream.id) });
     } catch (err) {
