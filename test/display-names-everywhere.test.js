@@ -98,11 +98,11 @@ const { parseHTML } = require('linkedom');
     const t3 = await take(await stream(7705), 7705);
     const prose = 'alexdn fixed the bike while oldbike said "plainbob is my cat"; cy laughed.';
     const stale = { status: 'ready', version: today.CARD_VERSION, date: '2026-12-19', written_by: 'ai', headline: 'Bikes and fog', summary: prose,
+        take_ids: [t1, t2, t3],
         highlights: [
             { take_id: t1, line: 'it rides', stream_id: 5, username: 'alexdn', topic: 'Bikes', url: '/rundown/e/5#rd-take-1' },
             { take_id: t2, line: 'old handle', stream_id: 6, username: 'oldbike', display_name: 'Old Bike', topic: null, url: '/x' },
             { take_id: t3, line: 'short', stream_id: 7, username: 'cy', display_name: 'cy', topic: null, url: '/y' },
-            { take_id: 999999, line: 'gone', stream_id: 8, username: 'oldbike', display_name: 'Was Written', topic: null, url: '/z' },
         ] };
     await db.setSetting(today.KEY('2026-12-19'), JSON.stringify(stale));
     const back = await today.get('2026-12-19');
@@ -110,8 +110,11 @@ const { parseHTML } = require('linkedom');
         ['alexdn', 'Alex D'],              // named at read time
         ['bikeguy', 'Bike Guy'],           // the take's owner, renamed: never the old handle's new holder
         ['cy', 'Cy Short'],                // a short handle is named too
-        ['oldbike', 'Was Written'],        // the take is gone: the credit the card was written with, not a lookup by handle
     ], 'each highlight credits its take\'s owner');
+    // A take that is gone withholds the card (12-21 second review): never a credit by handle, never words from a deleted take.
+    await db.setSetting(today.KEY('2026-12-19'), JSON.stringify({ ...stale, take_ids: [t1, t2, t3, 999999] }));
+    assert.equal(await today.get('2026-12-19'), null, 'a deleted take withholds the card');
+    await db.setSetting(today.KEY('2026-12-19'), JSON.stringify(stale));
     assert.equal(back.summary, prose, 'the approved prose is kept word for word');
     assert.match(today.ssrHtml(back), /Alex D · Bikes/, 'the server-rendered highlight names the person');
     assert.match(today.ssrHtml(back), /Bike Guy/);

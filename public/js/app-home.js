@@ -1884,12 +1884,19 @@ function loadHomeFeedGlimpse() {
 }
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
+let _homePulseRequest = 0;
 async function loadHomePulse() {
+    // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
+    // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
+    // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
+    const request = ++_homePulseRequest;
+    const latest = () => request === _homePulseRequest;
+    homeMomentsWithhold(document.getElementById('home-moments-row'));
     try {
         await apiSWR('/home/pulse', (pulse, cached) => {
-            if (cached) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
-        }, { ttl: 10 * 60 * 1000, onFresh: _renderHomePulse });
-    } catch { /* keep the cached activity */ }
+            if (cached && latest()) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        }, { ttl: 10 * 60 * 1000, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
+    } catch { /* keep the cached activity; the picks stay without a name */ }
 }
 function _renderHomePulse(p) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
@@ -2205,6 +2212,13 @@ function homeMomentsPicks(row, ms) {
         const card = cards[i];
         if (card && card.getAttribute('href') === m.href) homeMomentWho(card, m.display_name || m.username || '');
     });
+}
+/** The AI picks keep their cards, nodes and focus, but lose their credit line until a fresh answer names them again. */
+function homeMomentsWithhold(row) {
+    if (!row || !row.dataset.picks) return;
+    const hrefs = row.dataset.picks.split('|');
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    hrefs.forEach((href, i) => { if (cards[i] && cards[i].getAttribute('href') === href) homeMomentWho(cards[i], ''); });
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {

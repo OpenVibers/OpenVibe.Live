@@ -478,9 +478,27 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         const today = require('../server/rundown/today');
         const date = today.utcDay();
         const stream = (await db.run("INSERT INTO streams (user_id, title, protocol) VALUES (3, 'Workshop', 'rtmp') RETURNING id")).lastInsertRowid;
-        const take = (await db.run(`INSERT INTO rundown_segments (stream_id, user_id, start_sec, end_sec, title, what, said_at)
+        const addTake = async () => (await db.run(`INSERT INTO rundown_segments (stream_id, user_id, start_sec, end_sec, title, what, said_at)
             VALUES (?, 3, 0, 10, 'Take', 'Paint', ?) RETURNING id`, [stream, date + ' 09:00:00'])).lastInsertRowid;
-        await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date,
+        const take = await addTake();
+        const other = await addTake();   // the summary drew on it too, though it is no highlight
+        await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date, take_ids: [take, other],
+            headline: 'Workshop card', summary: 'Paint dried.', highlights: [{ take_id: take, stream_id: stream, line: 'Dry paint' }] }));
+        assert.match((await get('/rundown')).body, /Workshop card/);
+        for (const [withdraw, restore] of [
+            ["UPDATE rundown_segments SET status='out' WHERE id=?", "UPDATE rundown_segments SET status='live' WHERE id=?"],
+            ['DELETE FROM rundown_segments WHERE id=?', null],
+        ]) {
+            await db.run(withdraw, [other]);
+            assert.doesNotMatch((await get('/rundown')).body, /Workshop card/, 'a contributing take withdrawn or deleted: no server-rendered card');
+            assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today, null, 'and none in the day JSON');
+            if (restore) {
+                await db.run(restore, [other]);
+                assert.match((await get('/rundown')).body, /Workshop card/);
+            }
+        }
+        await db.run("UPDATE rundown_segments SET status='live' WHERE id=?", [take]);
+        await db.setSetting(today.KEY(date), JSON.stringify({ status: 'ready', version: today.CARD_VERSION, date, take_ids: [take],
             headline: 'Workshop card', summary: 'Paint dried.', highlights: [{ take_id: take, stream_id: stream, line: 'Dry paint' }] }));
         assert.match((await get('/rundown')).body, /Workshop card/);
         assert.equal(JSON.parse((await get('/api/rundown/day/today')).body).today.highlights[0].display_name, 'Alice');

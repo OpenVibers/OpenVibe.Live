@@ -28,7 +28,8 @@ const CHECK_MS = 5 * 60 * 1000;      // how often the job looks for a due day
 const MIN_TAKES = 1;                 // one take is a day: the card says what was said, and grows with the day
 const MAX_TAKES = 30;                // the workflow takes at most 30 takes
 const MAX_FETCH = 400;               // a very busy day is sampled, not read whole
-const CARD_VERSION = 2;              // 2: the day's takes are listed for the model, and a card that denies them is dropped
+const CARD_VERSION = 3;              // 2: the day's takes are listed for the model, and a card that denies them is dropped;
+                                     // 3: the card lists every take it was written from (take_ids), and is served only while all are public
 const KEY = (date) => `rundown_today:${date}`;
 
 const utcDay = (now = Date.now()) => new Date(now).toISOString().slice(0, 10);
@@ -137,23 +138,31 @@ async function get(date) {
     return withNames(await storedCard(date));
 }
 
+/** The ids of the takes a card was written from (its headline and summary may draw on any of them). */
+function takeIds(items) {
+    return [...new Set((items || []).map((t) => Number(t && t.id)).filter((n) => Number.isInteger(n) && n > 0))];
+}
+
 /**
  * 12-20 review: a card written before names were carried (or a person renamed since) still said "alexdn". 12-21 review: a
  * handle can change hands, so a highlight is credited to its take's owner by account id (rundown_segments.user_id), with
- * the name they set now; a take that is gone keeps the credit the card was written with (never the handle's current
- * holder). The summary and headline are the approved words as stored: they are not rewritten here and no AI is asked.
+ * the name they set now. The summary and headline are the approved words as stored: they are not rewritten here and no
+ * AI is asked. 12-21 second review: the headline and summary can draw on any of the (up to 30) takes the card was written
+ * from, not only its three highlights, so the card is served (JSON and server-rendered alike) only while every one of
+ * them is still there and public: one withdrawn or deleted take withholds the whole card until the desk writes the next.
  */
 async function withNames(card) {
     if (!card) return null;
     const hs = Array.isArray(card.highlights) ? card.highlights : [];
-    const ids = [...new Set(hs.map((h) => Number(h && h.take_id)).filter((n) => Number.isInteger(n) && n > 0))];
-    if (!ids.length) return card;
+    if (!Array.isArray(card.take_ids) || !card.take_ids.length) return null;
+    const ids = [...new Set([...card.take_ids, ...hs.map((h) => h && h.take_id)].map(Number))];
+    if (ids.some((n) => !Number.isInteger(n) || n <= 0)) return null;
     const rows = await day.highlightCredits(card.date, ids).catch(() => null);
-    if (!rows || rows.some((row) => !row.username)) return null;
+    if (!rows || rows.length !== ids.length || rows.some((row) => !row.username)) return null;
     const byTake = new Map(rows.map((row) => [Number(row.id), row]));
     return { ...card, highlights: hs.map((h) => {
-        const who = h && byTake.get(Number(h.take_id));
-        return who ? { ...h, username: who.username, display_name: who.display_name?.trim() || who.username } : h;
+        const who = byTake.get(Number(h.take_id));
+        return { ...h, username: who.username, display_name: who.display_name?.trim() || who.username };
     }) };
 }
 
@@ -187,7 +196,7 @@ function fallbackCard(date, items, total, now, latest) {
         username: (t.channel && t.channel.username) || null, display_name: nameOf(t), topic: (t.topic && t.topic.title) || null,
         url: takeUrl(t.stream_id, t.id),
     })).filter((h) => h.line);
-    return { status: 'ready', version: CARD_VERSION, written_by: 'live', date, headline, summary, highlights, generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length };
+    return { status: 'ready', version: CARD_VERSION, written_by: 'live', date, headline, summary, highlights, take_ids: takeIds(items), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length };
 }
 
 /**
@@ -212,7 +221,7 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     if (!out) { console.log(`[Rundown] today: no AI answer for ${date}`); return null; }
     const text = cardText(out);
     const card = text
-        ? { status: 'ready', version: CARD_VERSION, written_by: 'ai', date, ...enrich(text, sample, total), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length }
+        ? { status: 'ready', version: CARD_VERSION, written_by: 'ai', date, ...enrich(text, sample, total), take_ids: takeIds(sample), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length }
         : fallbackCard(date, sample, total, now, latest);
     if (!card) { console.log(`[Rundown] today: the AI answer for ${date} was filtered and the takes cannot make a card`); return null; }
     if (!text) console.log(`[Rundown] today: no usable AI answer for ${date}; wrote the card from its takes`);

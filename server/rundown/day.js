@@ -35,7 +35,7 @@ const AUDIENCE_JOINS = `LEFT JOIN shares sh ON sh.service='live' AND sh.kind='ru
 const PUBLIC_AUDIENCE = "COALESCE(sh.audience,'public')='public' AND COALESCE(vis.vod_audience,'public')='public'";
 const LIVE_ON_DATE = "s.status='live' AND DATE(s.said_at)=?";
 
-/** A missing take keeps its historical credit. An existing, withdrawn take withholds the card. */
+/** One row per take that still exists; username is null when it is no longer public on that day (the card is withheld). */
 async function highlightCredits(date, ids) {
     return db.all(`SELECT s.id, u.username, u.display_name
         FROM rundown_segments s JOIN streams st ON st.id=s.stream_id
