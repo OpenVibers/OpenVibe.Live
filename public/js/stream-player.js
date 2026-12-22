@@ -4584,20 +4584,25 @@ function setClipButtonBusy(isBusy) {
         : '<i class="fa-solid fa-scissors"></i>';
 }
 
+function sameClipSession(session) {
+    return session.actor === currentUser?.id && session.token === getStoredAuthToken();
+}
+
 async function createLiveClip() {
     if (liveClipRequestInFlight) {
         toast('A clip is already being created — please wait a moment', 'info');
         return;
     }
     if (!streamRef || !streamRef.id) { toast('No stream selected', 'error'); return; }
+    const session = { actor: currentUser?.id, token: getStoredAuthToken() };
     liveClipRequestInFlight = true;
     setClipButtonBusy(true);
     try {
         // Prefer server clips even if server_clip is stale; use the buffer only when no recording exists.
-        const result = await _serverLiveClipAttempt(false);
-        if (result === 'no_recording') await _clientLiveClip();
+        const result = await _serverLiveClipAttempt(false, session);
+        if (result === 'no_recording' && sameClipSession(session)) await _clientLiveClip(session);
     } catch (err) {
-        toast('Failed to create clip: ' + (err.message || 'error'), 'error');
+        if (sameClipSession(session)) toast('Failed to create clip: ' + (err.message || 'error'), 'error');
     } finally {
         liveClipRequestInFlight = false;
         setClipButtonBusy(false);
@@ -4606,7 +4611,7 @@ async function createLiveClip() {
 
 // Fallback: assemble a clip from the browser's rolling MediaRecorder buffer and upload it.
 // Used only when the server has no recording for this stream. Caller owns busy/in-flight state.
-async function _clientLiveClip() {
+async function _clientLiveClip(session) {
     // Use current cycle if it has enough data, otherwise fall back to previous
     let header = clipHeaderChunk;
     let chunks = clipChunks;
@@ -4680,7 +4685,8 @@ async function _clientLiveClip() {
         formData.append('start_time', String(startTime));
         formData.append('end_time', String(endTime));
 
-        const token = localStorage.getItem('token');
+        if (!sameClipSession(session)) return;
+        const token = session.token;
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}` },
@@ -4694,6 +4700,7 @@ async function _clientLiveClip() {
         }
 
         const data = await resp.json();
+        if (!sameClipSession(session)) return;
         const clipId = data.clip?.id;
         toast(`Clip created! (${Math.round(duration)}s) — Trim & title it`, 'success');
 
@@ -4702,7 +4709,7 @@ async function _clientLiveClip() {
             openClipTrimEditor(clipId);
         }
     } catch (err) {
-        toast('Failed to create clip: ' + err.message, 'error');
+        if (sameClipSession(session)) toast('Failed to create clip: ' + err.message, 'error');
     }
 }
 
@@ -4710,17 +4717,18 @@ async function _clientLiveClip() {
 // Returns 'ok' | 'no_recording' | 'handled'. Shows escalating progress while the cut is
 // slow, and auto-retries once when the recording is just spinning back up (e.g. after a
 // server restart). Caller owns busy/in-flight state.
-async function _serverLiveClipAttempt(isRetry) {
+async function _serverLiveClipAttempt(isRetry, session) {
     let slow1, slow2;
     const startProgress = (label) => {
         toast(label, 'info');
-        slow1 = setTimeout(() => toast('Still processing your clip… hang tight', 'info'), 6000);
-        slow2 = setTimeout(() => toast('Almost there — finalizing the clip…', 'info'), 14000);
+        slow1 = setTimeout(() => sameClipSession(session) && toast('Still processing your clip… hang tight', 'info'), 6000);
+        slow2 = setTimeout(() => sameClipSession(session) && toast('Almost there — finalizing the clip…', 'info'), 14000);
     };
     const clearSlow = () => { clearTimeout(slow1); clearTimeout(slow2); };
+    if (!sameClipSession(session)) return 'handled';
     startProgress(isRetry ? 'Retrying clip…' : 'Creating clip…');
     try {
-        const token = localStorage.getItem('token');
+        const token = session.token;
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -4728,12 +4736,13 @@ async function _serverLiveClipAttempt(isRetry) {
         });
         const data = await resp.json().catch(() => ({}));
         clearSlow();
+        if (!sameClipSession(session)) return 'handled';
         if (!resp.ok) {
             // Recording is warming back up (post-restart heal) — auto-retry once.
             if (data.recording_starting && !isRetry) {
                 toast('Recording is warming up — retrying in a few seconds…', 'info');
                 await new Promise(r => setTimeout(r, 5000));
-                return _serverLiveClipAttempt(true);
+                return _serverLiveClipAttempt(true, session);
             }
             if (data.no_recording) return 'no_recording'; // caller falls back to the browser buffer
             if (resp.status === 429) { toast(data.error || 'You are clipping too fast — wait a moment', 'warning'); return 'handled'; }
@@ -4754,7 +4763,7 @@ async function _serverLiveClipAttempt(isRetry) {
         return 'ok';
     } catch (err) {
         clearSlow();
-        toast('Failed to create clip: ' + (err.message || 'error'), 'error');
+        if (sameClipSession(session)) toast('Failed to create clip: ' + (err.message || 'error'), 'error');
         return 'handled';
     }
 }
@@ -4766,7 +4775,7 @@ const _clipCutHandlers = {
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
-function _followClipCut(clipId, jobId) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers); }
+function _followClipCut(clipId, jobId) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, null, currentUser?.id); }
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {
@@ -4775,270 +4784,13 @@ const _clipTrimHandlers = {
     onRetry: (job) => _clipCutHandlers.onRetry(job),
 };
 
-/**
- * Show a modal prompt for the user to title their clip after creation.
- * @param {number} clipId - The newly created clip's ID
- */
-function promptClipTitle(clipId) {
-    // Exit fullscreen first — the browser top layer hides body-appended overlays
-    const showOverlay = () => {
-        const overlay = document.createElement('div');
-        overlay.id = 'clip-title-overlay';
-        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:10000;display:flex;align-items:center;justify-content:center;';
-        _buildClipTitleModal(overlay, clipId);
-    };
-    if (document.fullscreenElement) {
-        document.exitFullscreen().then(showOverlay).catch(showOverlay);
-    } else {
-        showOverlay();
-    }
-}
-
-function _buildClipTitleModal(overlay, clipId) {
-    const modal = document.createElement('div');
-    modal.style.cssText = 'background:var(--bg-card);border:1px solid var(--border, #333);border-radius:12px;padding:24px;max-width:400px;width:90%;text-align:center;';
-    modal.innerHTML = `
-        <h3 style="margin:0 0 8px 0"><i class="fa-solid fa-scissors"></i> Name Your Clip</h3>
-        <p style="margin:0 0 16px 0;opacity:0.7;font-size:0.9rem">Say what happened, or skip it and the AI names it from what was said and shown.</p>
-        <input type="text" id="live-clip-title-input" class="form-input" placeholder="What happened?" aria-label="Clip name"
-               maxlength="200" style="width:100%;box-sizing:border-box;margin-bottom:16px;font-size:1rem;padding:10px 12px">
-        <div style="display:flex;gap:8px;justify-content:center">
-            <button id="live-clip-title-save" class="btn btn-primary" style="flex:1">
-                <i class="fa-solid fa-check"></i> Save Title
-            </button>
-            <button id="live-clip-title-skip" class="btn" style="flex:0.6;opacity:0.7">
-                Skip
-            </button>
-        </div>
-    `;
-    overlay.appendChild(modal);
-    document.body.appendChild(overlay);
-
-    const input = document.getElementById('live-clip-title-input');
-    input.focus();
-
-    const saveTitle = async () => {
-        const title = input.value.trim();
-        if (!title) return skip();   // nothing typed: the AI names it (server/ai/clip-title.js)
-        try {
-            const token = localStorage.getItem('token');
-            const resp = await fetch(`/api/clips/${clipId}/title`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                body: JSON.stringify({ title }),
-            });
-            if (!resp.ok) throw new Error('Failed to save');
-            toast('Clip titled!', 'success');
-        } catch (err) {
-            toast('Failed to save title: ' + err.message, 'error');
-        }
-        overlay.remove();
-    };
-
-    const skip = () => { overlay.remove(); toast('Skipped: the AI will name it', 'info'); };
-
-    document.getElementById('live-clip-title-save').onclick = saveTitle;
-    document.getElementById('live-clip-title-skip').onclick = skip;
-    input.onkeydown = (e) => { if (e.key === 'Enter') saveTitle(); if (e.key === 'Escape') skip(); };
-    overlay.onclick = (e) => { if (e.target === overlay) skip(); };
-}
-
-const openClipEditors = new Set();
-
-// Preview/trim reuses the clip ID; Media stores only the final cut. No preview or source means title-only.
 async function openClipTrimEditor(clipId) {
-    clipId = Number(clipId);
-    if (openClipEditors.has(clipId)) return;
-    openClipEditors.add(clipId);
-    const actor = currentUser?.id;
-    let clip;
+    const session = { actor: currentUser?.id, token: getStoredAuthToken() };
+    const opener = document.activeElement;
     try {
-        ({ clip } = await api(`/clips/${clipId}`));
-    } catch { /* */ }
-    if (!clip || !clip.file_path || !clip.vod_id || !(clip.duration_seconds > 0)) {
-        // Can't preview or trim — fall back to the simple title prompt.
-        openClipEditors.delete(clipId);
-        return promptClipTitle(clipId);
-    }
-    const dur = Number(clip.duration_seconds);
-
-    const show = () => {
-        const deleteActor = clip.can_delete === true && actor === currentUser?.id ? actor : null;
-        _buildClipTrimModal(clipId, dur, clip.title || '', deleteActor);
-    };
-    if (document.fullscreenElement) document.exitFullscreen().then(show).catch(show);
-    else show();
-}
-
-function _buildClipTrimModal(clipId, dur, defaultTitle, deleteActor) {
-    const fmt = (s) => {
-        s = Math.max(0, s);
-        const m = Math.floor(s / 60);
-        const sec = (s % 60).toFixed(1).padStart(4, '0');
-        return `${m}:${sec}`;
-    };
-
-    let startT = 0, endT = dur;
-
-    const overlay = document.createElement('div');
-    overlay.id = 'clip-trim-overlay';
-    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;';
-    const modal = document.createElement('div');
-    modal.style.cssText = 'background:var(--bg-card);border:1px solid var(--border,#333);border-radius:14px;padding:22px;max-width:600px;width:100%;box-sizing:border-box;max-height:92vh;overflow:auto;';
-    modal.innerHTML = `
-        <h3 style="margin:0 0 4px 0"><i class="fa-solid fa-scissors"></i> Trim &amp; Name Your Clip</h3>
-        <p style="margin:0 0 14px 0;opacity:0.7;font-size:0.88rem">Drag the handles to trim the start and end. Only the final cut is saved.</p>
-        <div style="position:relative;background:#000;border-radius:10px;overflow:hidden;margin-bottom:14px">
-            <video id="clip-trim-video" src="/api/clips/${Number(clipId)}/file" muted playsinline autoplay
-                   style="width:100%;max-height:46vh;display:block;background:#000"></video>
-        </div>
-        <div style="margin-bottom:10px">
-            <div id="clip-trim-track" style="position:relative;height:8px;border-radius:6px;background:var(--border,#333);margin:6px 2px 4px">
-                <div id="clip-trim-region" style="position:absolute;top:0;bottom:0;left:0;right:0;background:var(--accent,#8b5cf6);border-radius:6px;opacity:0.65"></div>
-            </div>
-            <div style="display:flex;justify-content:space-between;font-size:0.8rem;opacity:0.85;margin-bottom:8px">
-                <span>Start: <strong id="clip-trim-start-lbl">0:00.0</strong></span>
-                <span>Length: <strong id="clip-trim-len-lbl">${fmt(dur)}</strong></span>
-                <span>End: <strong id="clip-trim-end-lbl">${fmt(dur)}</strong></span>
-            </div>
-            <label style="display:block;font-size:0.78rem;opacity:0.7;margin:2px 0">Start</label>
-            <input type="range" id="clip-trim-start" min="0" max="${dur}" step="0.1" value="0" style="width:100%">
-            <label style="display:block;font-size:0.78rem;opacity:0.7;margin:6px 0 2px">End</label>
-            <input type="range" id="clip-trim-end" min="0" max="${dur}" step="0.1" value="${dur}" style="width:100%">
-        </div>
-        <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
-               maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
-        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
-            ${deleteActor ? '<button type="button" id="clip-trim-delete" class="btn btn-small btn-outline" style="margin-inline-end:auto;min-height:var(--ovk-tap,44px)"><i data-ov-icon="trash" aria-hidden="true"></i> <span>Delete</span></button>' : ''}
-            <button id="clip-trim-skip" class="btn btn-small" style="opacity:0.7">Skip</button>
-            <button id="clip-trim-save" class="btn btn-primary"><i class="fa-solid fa-check"></i> Save Clip</button>
-        </div>
-        <div role="status"></div>
-    `;
-    overlay.appendChild(modal);
-    document.body.appendChild(overlay);
-
-    const video = modal.querySelector('#clip-trim-video');
-    const startSl = modal.querySelector('#clip-trim-start');
-    const endSl = modal.querySelector('#clip-trim-end');
-    const region = modal.querySelector('#clip-trim-region');
-    const startLbl = modal.querySelector('#clip-trim-start-lbl');
-    const endLbl = modal.querySelector('#clip-trim-end-lbl');
-    const lenLbl = modal.querySelector('#clip-trim-len-lbl');
-    const titleInput = modal.querySelector('#clip-trim-title');
-    const saveBtn = modal.querySelector('#clip-trim-save');
-    const skipBtn = modal.querySelector('#clip-trim-skip');
-    const deleteBtn = modal.querySelector('#clip-trim-delete');
-    const onAuth = () => { if (currentUser?.id !== deleteActor) deleteBtn?.remove(); };
-    window.addEventListener('openvibe-auth-changed', onAuth);
-    // A default name (a Clip button's, or "Clip: <stream title>") stays out of the box: empty means the AI names it.
-    if (defaultTitle && !/^(clip from stream|untitled clip|clip: .*)$/i.test(defaultTitle.trim())) titleInput.value = defaultTitle;
-
-    const MIN_LEN = 1;
-    const refresh = () => {
-        startLbl.textContent = fmt(startT);
-        endLbl.textContent = fmt(endT);
-        lenLbl.textContent = fmt(endT - startT);
-        region.style.left = (dur > 0 ? (startT / dur) * 100 : 0) + '%';
-        region.style.right = (dur > 0 ? (1 - endT / dur) * 100 : 0) + '%';
-    };
-    refresh();
-
-    startSl.addEventListener('input', () => {
-        startT = parseFloat(startSl.value);
-        if (startT > endT - MIN_LEN) { startT = Math.max(0, endT - MIN_LEN); startSl.value = startT; }
-        try { video.currentTime = startT; } catch { /* */ }
-        refresh();
-    });
-    endSl.addEventListener('input', () => {
-        endT = parseFloat(endSl.value);
-        if (endT < startT + MIN_LEN) { endT = Math.min(dur, startT + MIN_LEN); endSl.value = endT; }
-        try { video.currentTime = Math.max(startT, endT - 0.15); } catch { /* */ }
-        refresh();
-    });
-
-    // Loop playback within the selected [start, end] window.
-    video.addEventListener('timeupdate', () => {
-        if (video.currentTime >= endT - 0.04 || video.currentTime < startT - 0.4) {
-            try { video.currentTime = startT; } catch { /* */ }
-        }
-    });
-    video.play().catch(() => {});
-
-    const close = () => {
-        if (!overlay.isConnected) return;
-        window.removeEventListener('openvibe-auth-changed', onAuth);
-        video.pause();
-        overlay.remove();
-        if (!saveBtn.disabled) openClipEditors.delete(clipId);
-    };
-    // Closing during a write releases this clip's editor only after the request settles.
-    const releaseIfClosed = () => { if (!overlay.isConnected) openClipEditors.delete(clipId); };
-
-    const doSave = async () => {
-        // Enter in the title field also saves: a second press while the first save runs would trim the narrowed clip again.
-        if (saveBtn.disabled) return;
-        const title = titleInput.value.trim();
-        saveBtn.disabled = true;
-        if (deleteBtn) deleteBtn.disabled = true;
-        saveBtn.innerHTML = '<span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Saving...';
-        try {
-            const token = localStorage.getItem('token');
-            const resp = await fetch(`/api/clips/${clipId}/trim`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                body: JSON.stringify({ start: startT, end: endT, title }),
-            });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok) throw new Error(data.error || 'Failed to save');
-            close();
-            // A trim is cut again on the server: follow that cut like the first one.
-            if (data.job_id && window.OVClipJobs) {
-                toast('Saving your trimmed clip…', 'info');
-                window.OVClipJobs.follow(clipId, data.job_id, _clipTrimHandlers, 'trim');
-            } else {
-                toast(data.unchanged ? 'Clip saved!' : 'Clip trimmed & saved!', 'success');
-            }
-        } catch (err) {
-            toast('Failed to save clip: ' + (err.message || 'error'), 'error');
-            saveBtn.disabled = false;
-            if (deleteBtn) deleteBtn.disabled = false;
-            saveBtn.innerHTML = '<i class="fa-solid fa-check"></i> Save Clip';
-        } finally { releaseIfClosed(); }
-    };
-
-    if (deleteBtn) deleteBtn.onclick = async () => {
-        if (saveBtn.disabled || !deleteBtn.isConnected || currentUser?.id !== deleteActor) return;
-        saveBtn.disabled = deleteBtn.disabled = true;
-        const label = deleteBtn.querySelector('span');
-        const status = modal.querySelector('[role="status"]');
-        status.textContent = '';
-        label.textContent = 'Deleting…';
-        let gone = false;
-        try {
-            await api(`/clips/${clipId}`, { method: 'DELETE', _retried: true, signal: AbortSignal.timeout(20000) });
-        } catch (err) {
-            gone = err.status === 404;
-            if (!gone) {
-                const message = err.status ? err.message : 'No answer from the server. Deletion could not be confirmed.';
-                if (overlay.isConnected) status.textContent = message;
-                else toast(message, 'error');
-                label.textContent = 'Delete';
-                saveBtn.disabled = deleteBtn.disabled = false;
-                releaseIfClosed();
-                return;
-            }
-        }
-        close();
-        releaseIfClosed();
-        document.dispatchEvent(new CustomEvent('ov-clip-delete', { detail: { id: clipId, state: gone ? 'gone' : 'deleted' } }));
-        toast(gone ? 'That clip is no longer there' : 'Clip deleted', gone ? 'info' : 'success');
-    };
-    saveBtn.onclick = doSave;
-    skipBtn.onclick = close;
-    overlay.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); });
-    titleInput.onkeydown = (e) => { if (e.key === 'Enter' && !e.repeat) doSave(); if (e.key === 'Escape') close(); };
-    overlay.onclick = (e) => { if (e.target === overlay) close(); };
+        await loadClipEdits();
+        await showClipEditor(Number(clipId), session, opener);
+    } catch { toast('Could not open the clip editor', 'error'); }
 }
 
 /** Whether this browser lets a page set a media element's volume (an iPhone's Safari does not: only mute). */

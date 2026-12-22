@@ -26,9 +26,10 @@
     }
     function save(list) { try { localStorage.setItem(KEY, JSON.stringify(list.slice(-10))); } catch (e) { /* storage off: this page still follows */ } }
     function forget(jobId) { save(load().filter(function (e) { return e.jobId !== jobId; })); delete followed[jobId]; }
-    function remember(clipId, jobId, kind) {
+    function remember(clipId, jobId, kind, actor) {
         var list = load().filter(function (e) { return e.jobId !== jobId; });
         var entry = { clipId: clipId, jobId: jobId, at: Date.now() };
+        if (actor != null) entry.actor = actor;
         if (kind) entry.kind = String(kind);
         list.push(entry);
         save(list);
@@ -39,19 +40,26 @@
         return t ? { Authorization: 'Bearer ' + t } : {};
     }
 
-    function follow(clipId, jobId, h, kind) {
+    function follow(clipId, jobId, h, kind, actor) {
         h = h || {};
         if (!clipId || !jobId || followed[jobId]) return;
-        followed[jobId] = String(clipId);
-        remember(clipId, jobId, kind);
+        if (actor != null && currentUser?.id !== actor) return;
+        const bound = actor == null ? null : getStoredAuthToken();
+        if (actor != null && !bound) return;
+        const mine = () => actor == null || (currentUser?.id === actor && getStoredAuthToken() === bound);
+        const watch = { clipId: String(clipId) };
+        followed[jobId] = watch;
+        remember(clipId, jobId, kind, actor);
         var started = Date.now(), tries = 0, retried = 0;
         (function poll() {
-            if (!followed[jobId]) return;
+            if (followed[jobId] !== watch) return;
+            if (!mine()) { delete followed[jobId]; return; }
             if (Date.now() - started > MAX_AGE_MS) { forget(jobId); return; }
-            fetch('/api/clips/' + encodeURIComponent(clipId) + '/job?job=' + encodeURIComponent(jobId), { headers: headers(), credentials: 'same-origin' })
+            fetch('/api/clips/' + encodeURIComponent(clipId) + '/job?job=' + encodeURIComponent(jobId), { headers: bound ? { Authorization: 'Bearer ' + bound, 'X-Clip-Actor': String(actor) } : headers(), credentials: bound ? 'omit' : 'same-origin' })
                 .then(function (r) { return r.status === 404 || r.status === 403 ? { gone: true } : (r.ok ? r.json() : null); })
                 .then(function (d) {
-                    if (!followed[jobId]) return;
+                    if (followed[jobId] !== watch) return;
+                    if (!mine()) { delete followed[jobId]; return; }
                     if (d && d.gone) { forget(jobId); return; }
                     var job = d && d.job;
                     if (job && job.status === 'succeeded') { forget(jobId); if (h.onReady) h.onReady(d.clip || { id: clipId }); return; }
@@ -67,17 +75,18 @@
 
     function stop(clipId) {
         Object.keys(followed).forEach(function (jobId) {
-            if (followed[jobId] === String(clipId)) delete followed[jobId];
+            if (followed[jobId].clipId === String(clipId)) delete followed[jobId];
         });
         var pending = load();
         var keep = pending.filter(function (entry) { return String(entry.clipId) !== String(clipId); });
         if (keep.length !== pending.length) save(keep);
     }
 
-    function resume(h, byKind) {
+    function resume(h, byKind, onlyKind) {
         load().forEach(function (e) {
+            if (onlyKind && e.kind !== onlyKind) return;
             var own = e.kind && byKind && Object.prototype.hasOwnProperty.call(byKind, e.kind) ? byKind[e.kind] : null;
-            follow(e.clipId, e.jobId, own || h, e.kind);
+            follow(e.clipId, e.jobId, own || h, e.kind, e.actor);
         });
     }
 

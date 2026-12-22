@@ -13,6 +13,7 @@ const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
 const purge = require('./purge');
+const edits = require('./clip-edit-receipts');
 const contentLabels = require('../labels');
 const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
@@ -308,7 +309,9 @@ router.get('/:id/descriptions.vtt', optionalAuth, async (req, res) => {
     }
 });
 
-router.get('/:id', optionalAuth, async (req, res) => {
+router.get('/:id/edits/:operation', requireAuth, edits.sameActor, edits.receipt);
+
+router.get('/:id', optionalAuth, edits.sameActor, async (req, res) => {
     try {
         if (!/^\d+$/.test(req.params.id)) return clipNotFound(res);
         // Fetched with the app's authority: Live applies the visibility rule (./access), so staff and
@@ -454,7 +457,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
 });
 
 // ── Title / visibility / bulk / delete ───────────────────────
-router.put('/:id/title', requireAuth, async (req, res) => {
+router.put('/:id/title', requireAuth, edits.sameActor, edits.recorded(async (req, res) => {
     try {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
@@ -471,7 +474,7 @@ router.put('/:id/title', requireAuth, async (req, res) => {
     } catch (err) {
         mediaErr(res, err, 'Failed to update clip title');
     }
-});
+}));
 
 // L1: the creator (or a channel moderator) labels the clip. Media stores `{ labels, suggested }`; a suggestion the
 // creator confirms leaves the suggested list. A label never hides the clip from anyone by itself.
@@ -543,7 +546,7 @@ router.post('/bulk', requireAuth, async (req, res) => {
     }
 });
 
-router.delete('/:id', requireAuth, async (req, res) => {
+router.delete('/:id', requireAuth, edits.sameActor, edits.recorded(async (req, res) => {
     try {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
@@ -555,7 +558,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
     } catch (err) {
         mediaErr(res, err, 'Failed to delete clip');
     }
-});
+}));
 
 /**
  * The clip editor's Save (trim & name a clip just made): the title, then, when the kept part is not the whole clip,
@@ -567,7 +570,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
  *   body { start, end, title? }, seconds into the clip → { id, title, unchanged, status, job_id }; a job_id is the cut
  *   the editor follows (GET /api/clips/:id/job).
  */
-router.post('/:id/trim', requireAuth, async (req, res) => {
+router.post('/:id/trim', requireAuth, edits.sameActor, edits.recorded(async (req, res) => {
     try {
         if (!/^\d+$/.test(req.params.id)) return clipNotFound(res);
         let clip;
@@ -595,7 +598,7 @@ router.post('/:id/trim', requireAuth, async (req, res) => {
     } catch (err) {
         mediaErr(res, err, 'Failed to save clip');
     }
-});
+}));
 
 /**
  * Retry a failed clip cut. Same permission rule as deleting one: whoever may remove a
@@ -621,7 +624,7 @@ router.post('/:id/recut', requireAuth, async (req, res) => {
  * its job, and only a clip.cut job of that very clip; anything else is 404.
  *   GET /api/clips/:id/job?job=<mjob_…>  → { job: { id, status, attempts, max_attempts, error, run_after }, clip: { id, status, title, duration_seconds } }
  */
-router.get('/:id/job', requireAuth, async (req, res) => {
+router.get('/:id/job', requireAuth, edits.sameActor, async (req, res) => {
     try {
         const jobId = String(req.query.job || '');
         if (!/^mjob_[0-9A-Za-z]{10,40}$/.test(jobId)) return res.status(400).json({ error: 'job is required' });

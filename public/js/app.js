@@ -473,7 +473,8 @@ function toast(msg, type = 'info') {
         warning: 'fa-triangle-exclamation',
         info: 'fa-info-circle',
     };
-    while (c.children.length >= 3) c.firstChild?.remove();
+    const ordinary = c.querySelectorAll('.toast:not(.clip-undo)');
+    for (let i = 0; i <= ordinary.length - 3; i++) ordinary[i].remove();
     const text = msg == null ? '' : String(msg);
     const isPassiveEarnToast = /\+\d+\s+OpenVibe\s+(Coins|OpenCoins)\s+earned/i.test(text);
     const durations = { success: 2400, info: 2400, warning: 3000, error: 3400 };
@@ -1346,8 +1347,24 @@ function videoHref(kind, id, t = null) {
     return `${base}/${kind === 'clip' ? 'c' : 'v'}/${encodeURIComponent(String(id))}${at}`;
 }
 
-document.addEventListener('ov-clip-delete', ({ detail: { id, state } }) => {
-    if (state !== 'deleted' && state !== 'gone') return;
+function loadClipEdits() {
+    return Promise.all([window.ov.load('clipJobs'), window.ov.loadScript('/js/clip-editor.js')]);
+}
+
+// A pending edit can land on any route, including one without a player.
+function resumeClipEdits() {
+    try {
+        if (currentUser && Object.keys(localStorage).some(k => k.startsWith('ov.clip-edit.' + currentUser.id + '.'))) {
+            loadClipEdits().then(() => clipEdits.resume()).catch(() => {});
+        }
+    } catch { /* storage unavailable */ }
+}
+window.addEventListener('openvibe-auth-changed', resumeClipEdits);
+window.addEventListener('pageshow', resumeClipEdits);
+window.addEventListener('storage', e => { if (e.key?.startsWith('ov.clip-edit.') && typeof clipEdits === 'undefined') resumeClipEdits(); });
+
+document.addEventListener('ov-clip-delete', ({ detail: { id, actor, state } }) => {
+    if (state !== 'deleted' || actor !== currentUser?.id) return;
     id = Number(id);
     const cards = document.querySelectorAll(`[data-clip-id="${id}"], [data-ov-view="media:clip:${id}"],
         [data-sel-type="clip"][data-sel-id="${id}"], a[href="${videoHref('clip', id)}"]`);
