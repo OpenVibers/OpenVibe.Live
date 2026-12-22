@@ -269,9 +269,9 @@ function _mountHeroCopy(view) {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
+    const fit = () => { if (copy.authored) { _fitHeroHeadline(copy); _reserveHeroCopy(copy); } };
     if (copy.authored) {
         let width = 0;
-        const fit = () => { _fitHeroHeadline(copy); _reserveHeroCopy(copy); };
         copy.resize = new ResizeObserver(([box]) => {   // a new height is its own doing: only a new width is news
             if (box.contentRect.width === width) return;
             width = box.contentRect.width;
@@ -285,7 +285,8 @@ function _mountHeroCopy(view) {
     copy.sync = () => _syncHeroCopy(view);
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
-    window.addEventListener('ov:display', copy.sync);
+    copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
+    window.addEventListener('ov:display', copy.display);
 }
 
 
@@ -1029,7 +1030,7 @@ function _stopHeroSlogans(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
     copy.resize?.disconnect();
-    window.removeEventListener('ov:display', copy.sync);
+    window.removeEventListener('ov:display', copy.display);
     copy.button?.removeEventListener('click', copy.toggle);
     if (copy.button) copy.button.hidden = true;
 }
