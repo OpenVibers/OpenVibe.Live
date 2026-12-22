@@ -9,6 +9,7 @@ const http = require('node:http');
 const { createHash } = require('node:crypto');
 const h = require('openvibe-shared/browser-harness');
 const shared = require('openvibe-shared/files');
+const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
 const { localChromeArgs, captureTimer } = require('./helpers/chrome-ready');
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
@@ -109,12 +110,25 @@ const server = http.createServer((req, res) => {
 });
 const pixels = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC';
 const count = (n) => 'document.querySelectorAll("#home-feed-glimpse-list .ovfd-list > article").length === ' + n;
-const scroll = (page) => page.evaluate("document.getElementById('home-feed-glimpse').scrollIntoView({block:'start'})");
+async function scrollToGlimpse(page) {
+    // Returning to Home restores its layout after a hidden route collapsed the scroll range.
+    // Scroll the fixture into the viewport and wait for Chromium to report the intersection.
+    await page.evaluate(`new Promise(resolve => {
+        const section = document.getElementById('home-feed-glimpse');
+        const observer = new IntersectionObserver(entries => {
+            if (!entries.some(entry => entry.isIntersecting)) return;
+            observer.disconnect();
+            resolve();
+        });
+        observer.observe(section);
+        section.scrollIntoView({ block: 'start', behavior: 'instant' });
+    })`, 20000);
+}
 async function wait(page, js) {
     try {
         return await h.eventually(async () => {
             assert.ok(await page.evaluate(js), js);
-        }, { timeout: 5500, every: 35 });
+        }, { timeout: 20000, every: 35 });   // 12-20: 5.5 s ran out on loaded CI runners; the counts stay exact
     } catch (error) {
         const state = await page.evaluate(`(() => {
             const box = document.getElementById('home-feed-glimpse-list');
@@ -124,8 +138,11 @@ async function wait(page, js) {
                 images: Array.from(box?.querySelectorAll('img') || [], img => [img.src, img.naturalWidth]),
                 titles: box?.textContent.trim().slice(0, 300) };
         })()`).catch(() => null);
-        error.message += ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')';
-        throw error;
+        // 12-20: the state went into error.message after the stack had been captured, and Node prints the stack, so the CI
+        // log of the :116 flake (#1646, #1652, #1661) never showed it: a new error carries it into the printed line
+        const shown = new Error(error.message + ' (browser state: ' + JSON.stringify(state) + '; errors: ' + JSON.stringify(page.state.errors) + ')');
+        shown.cause = error;
+        throw shown;
     }
 }
 async function imageFixture(page) {
@@ -153,6 +170,7 @@ async function checkCard(page, width) {
         return {
             // Shared 4.473 moves a site-owned card's headline into its header, while person posts keep a body title.
             titles: posts.map(x => (x.querySelector('.ovfd-title') || x.querySelector('.ovfd-who > b')).textContent),
+            rendered: posts.length,
             templated: !!first.querySelector('a.ovfd-card') && !root.querySelector('.home-fg-card'),
             sharedMounted: !!window.OpenVibeHome?.glimpse,
             columns: getComputedStyle(list).gridTemplateColumns.split(' ').length,
@@ -167,7 +185,9 @@ async function checkCard(page, width) {
             clipped: list.scrollWidth > list.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1,
         };
     }).toString() + ')()');
-    assert.deepEqual(info.titles, expectedTitles.slice(0, width === 390 ? 3 : 6));
+    // Settled state: exactly the slice for this width, titles in feed order.
+    assert.equal(info.rendered, width === 390 ? 3 : 6, 'settled glimpse renders exactly its slice');
+    assert.deepEqual(info.titles.slice(0, width === 390 ? 3 : 6), expectedTitles.slice(0, width === 390 ? 3 : 6));
     assert.ok(info.templated && info.sharedMounted && info.photo, 'the actual Shared card and loaded picture');
     assert.equal(info.columns, width === 390 ? 1 : 2);
     assert.equal(info.actualMark, 'live', 'actual Shared OpenVibe.Live mark variant');
@@ -190,10 +210,36 @@ async function checkCard(page, width) {
             await imageFixture(page);
             await page.goto(base + '/', { maxMs: 5500 });
             assert.deepEqual(await page.evaluate('[window.__feedRequests.length, !!window.OpenVibeHome]'), [0, false], 'below the first screen plus 800px, no requests or bundle');
-            await scroll(page);
+            await scrollToGlimpse(page);
             const n = width === 390 ? 3 : 6;
             await wait(page, count(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
             await checkCard(page, width);
+            for (const { id, variables } of BUILTIN_THEMES.filter(theme => theme.id === 'paper' || theme.id === 'vibe')) {
+                const result = await page.evaluate(`(() => {
+                    for (const [name, value] of Object.entries(${JSON.stringify(variables)})) {
+                        document.documentElement.style.setProperty(name, value);
+                    }
+                    const list = document.querySelector('#home-feed-glimpse-list .ovfd-list');
+                    const card = list.querySelector('.ovfd-post');
+                    card.style.maxWidth = '238px';
+                    const chip = card.querySelector('.ov-site-chip.is-badge');
+                    const long = chip.querySelector('.ovsc-long');
+                    const range = document.createRange();
+                    range.selectNodeContents(long);
+                    const label = range.getBoundingClientRect();
+                    const header = card.querySelector('.ovfd-head').getBoundingClientRect();
+                    const targets = [...card.querySelectorAll('.ovfd-acts button')];
+                    const info = { name: getComputedStyle(long).display === 'none' ? '' : long.textContent,
+                        readable: label.width > 0 && label.right <= header.right + 1,
+                        mark: chip.querySelector('.ov-mark').dataset.variant,
+                        minTarget: Math.min(...targets.map(button => button.offsetHeight)) };
+                    card.style.maxWidth = '';
+                    return info;
+                })()`);
+                assert.deepEqual([result.name, result.readable, result.mark], ['OpenVibe.Live', true, 'live'],
+                    width + 'px ' + id + ': narrow cards keep the full site name and mark');
+                assert.ok(result.minTarget >= 44, width + 'px ' + id + ': Feed actions are at least 44px high');
+            }
             assert.deepEqual(page.state.urls.filter(url => url.startsWith(base + feedScript)), [base + feedScript + '?v=' + feedHash], 'one hashed Shared script load');
             console.log('home-feed-glimpse-chrome: ' + width + 'px canonical cards and layout');
             assert.deepEqual(await page.evaluate('window.__feedRequests'), width === 390 ? [''] : ['', 'p2']);
@@ -207,7 +253,7 @@ async function checkCard(page, width) {
             assert.equal(await page.evaluate('document.getElementById("home-feed-glimpse-list").children.length'), 0, 'navigate away releases the active mount');
             await wait(page, '!document.querySelector(".ovfd-sheet-wrap")');
             await page.evaluate('enterHome();');
-            await scroll(page);
+            await scrollToGlimpse(page);
             await wait(page, count(n));
             assert.equal(await page.evaluate('window.__feedRequests.length'), before, 'same-width revisit reuses its one fresh Shared instance');
             if (width === 390) {
@@ -234,12 +280,12 @@ async function checkCard(page, width) {
         await imageFixture(held);
         await captureTimer(held, { kind: 'timeout', contains: 'finish(false)', period: 8000 });
         await held.goto(base + '/held', { maxMs: 5500 });
-        await scroll(held);
+        await scrollToGlimpse(held);
         await wait(held, '!!window.__held');
         assert.equal(await held.evaluate('advanceFixtureTimer()'), true);
         await wait(held, 'document.getElementById("home-feed-glimpse").hidden');
         await held.evaluate('leaveHome(); endHold(); enterHome();');
-        await scroll(held);
+        await scrollToGlimpse(held);
         await wait(held, count(3));
         assert.equal(await held.evaluate('document.getElementById("home-feed-glimpse-list").textContent.includes("Detached stale result")'), false);
         assert.deepEqual(await held.evaluate('window.__feedRequests'), ['', ''], 'retry after a real failure, not for ordinary revisits');
