@@ -159,18 +159,39 @@ function buildVtt(cues) {
     return lines.join('\n');
 }
 
+/**
+ * The VOD's timeline rows in stream time: its linked timeline or the stream's own. The two are views of the same
+ * audio and either can be the more complete (late-transcribed spool rows land after the vod.ready link). Take the
+ * one with more speech, exactly as the transcript endpoint does, so a cue never talks over a line only one view knows.
+ */
+async function vodTimeline(vod) {
+    let linked = [], streamRows = [];
+    try { linked = await db.getTimelineByVod(vod.id) || []; } catch { linked = []; }
+    try { streamRows = await db.getTimeline(Number(vod.stream_id), { limit: 20000 }) || []; } catch { streamRows = []; }
+    const spoken = (list) => list.reduce((n, r) => n + (r.kind === 'speech' ? String(r.text || '').trim().length : 0), 0);
+    return spoken(linked) >= spoken(streamRows) && linked.length ? linked : streamRows;
+}
+
+/** The VOD's speech as [{ start, end }] in the video's own time ([] for a VOD without a stream or a timeline). */
+async function vodSpeech(vod) {
+    if (!vod || vod.stream_id == null) return [];
+    const spans = (await vodTimeline(vod)).filter((r) => r.kind === 'speech' && Number.isFinite(Number(r.start_sec)))
+        .map((r) => {
+            const start = Number(r.start_sec);
+            const end = Number(r.end_sec);
+            return { start, end: Number.isFinite(end) && end > start ? end : start + 2 };
+        });
+    if (!spans.length) return [];
+    // Keyed on `start` with an `end`, so a recording in parts moves (and clips) both ends of a line.
+    const { inVodTime } = require('../media-proxy/vod-time');
+    return inVodTime(vod, spans, 'start', { round: false });
+}
+
 /** The VOD's rows in its own time: speech from its linked timeline (or the stream's), scene notes from the stream. */
 async function vodVtt(vod) {
     if (!vod || vod.stream_id == null) return '';
     const streamId = Number(vod.stream_id);
-    // The linked timeline and the stream's own are two views of the same audio and either can be the more
-    // complete (late-transcribed spool rows land after the vod.ready link). Take the one with more speech,
-    // exactly as the transcript endpoint does, so a description never talks over a line only one view knows.
-    let linked = [], streamRows = [];
-    try { linked = await db.getTimelineByVod(vod.id) || []; } catch { linked = []; }
-    try { streamRows = await db.getTimeline(streamId, { limit: 20000 }) || []; } catch { streamRows = []; }
-    const spoken = (list) => list.reduce((n, r) => n + (r.kind === 'speech' ? String(r.text || '').trim().length : 0), 0);
-    const rows = spoken(linked) >= spoken(streamRows) && linked.length ? linked : streamRows;
+    const rows = await vodTimeline(vod);
     let memories = [];
     try { memories = await db.getStreamMemories(streamId) || []; } catch { memories = []; }
     const duration = Number(vod.duration_seconds || vod.duration) || (rows.concat(memories.map((m) => ({ start_sec: m.offset_seconds }))).reduce((max, r) => Math.max(max, Number(r.start_sec || r.offset_seconds) || 0), 0) + 10);
@@ -208,4 +229,4 @@ async function clipVtt(clip) {
     return buildVtt(cueList(notes, speech, duration));
 }
 
-module.exports = { cueList, buildVtt, vodVtt, clipVtt, plainText, gapStart, timestamp };
+module.exports = { cueList, buildVtt, vodVtt, vodSpeech, clipVtt, plainText, gapStart, speechSpans, timestamp };

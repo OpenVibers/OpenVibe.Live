@@ -17,6 +17,13 @@
  *
  * A burst becomes one cue (same tag within 4 s), 1.5 to 6 seconds long. Background music (audio-events.js spans,
  * label "Music") gives one "[music]" cue where it starts, not one under every line.
+ *
+ *   fitToSpeech(cues, speech, duration) → [{ start, end, text }]   speech: [{ start, end }], all in the video's time
+ *
+ * Moves each cue into a gap between spoken lines, the way audio descriptions are placed (descriptions.js gapStart),
+ * so "[laughter]" never covers what someone says. A cue keeps its length if a gap near it holds it, else shrinks to
+ * 1.5 s; it may start at most 1 s early (a sound is not named before it happens) and FIT_SHIFT_SEC late. A sound with
+ * no silence that near is dropped: the speech captions carry that moment.
  */
 
 const clipScore = require('./clip-score');
@@ -41,6 +48,8 @@ const MERGE_GAP = 4;
 const MIN_LEN = 1.5;
 const MAX_LEN = 6;
 const MUSIC_LEN = 3;
+const FIT_SHIFT_SEC = 8;   // a sound named later than this reads as a different moment
+const FIT_EARLY_SEC = 1;
 
 function tagOf(label) {
     const l = String(label || '').trim();
@@ -81,6 +90,30 @@ function cues(events, { spanSec = 0 } = {}) {
     return out.map((c) => ({ start: Math.round(c.start * 100) / 100, end: Math.round(c.end * 100) / 100, text: c.text }));
 }
 
+function fitToSpeech(cueList, speech, duration) {
+    const { gapStart, speechSpans } = require('./descriptions');
+    const list = (Array.isArray(cueList) ? cueList : [])
+        .filter((c) => c && c.text && Number.isFinite(Number(c.start)))
+        .map((c) => ({ start: Number(c.start), end: Number(c.end), text: c.text }))
+        .sort((a, b) => a.start - b.start);
+    const spans = speechSpans((Array.isArray(speech) ? speech : []).slice().sort((a, b) => Number(a.start) - Number(b.start)));
+    const total = Number(duration) > 0 ? Number(duration) : Infinity;
+    const out = [];
+    let lastEnd = 0;
+    for (const c of list) {
+        const want = Math.min(MAX_LEN, Math.max(MIN_LEN, Number.isFinite(c.end) ? c.end - c.start : MIN_LEN));
+        for (const len of want > MIN_LEN ? [want, MIN_LEN] : [MIN_LEN]) {
+            const start = gapStart(c.start, len, spans, total, lastEnd + (out.length ? 0.1 : 0));
+            if (start == null || start < c.start - FIT_EARLY_SEC || start > c.start + FIT_SHIFT_SEC) continue;
+            const cue = { start: Math.round(start * 100) / 100, end: Math.round((start + len) * 100) / 100, text: c.text };
+            out.push(cue);
+            lastEnd = cue.end;
+            break;
+        }
+    }
+    return out;
+}
+
 /**
  * The sounds an AI prompt may hear (2026-11-07: a rare misheard "Livestock" in a trading stream became the moment
  * "Live chaos: farm noises clash"). Only a label with a tag above that tag's bar passes, a rare-only tag (explosion,
@@ -108,4 +141,4 @@ function evidence(events, { spanSec } = {}) {
     return out;
 }
 
-module.exports = { cues, tagOf, evidence, TAGS };
+module.exports = { cues, fitToSpeech, tagOf, evidence, TAGS };

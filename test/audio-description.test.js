@@ -64,6 +64,9 @@ function cuesOf(vtt) {
     await db.addTimelineEvents([
         { stream_id: s500, user_id: alice, vod_id: 100, kind: 'speech', start_sec: 0, end_sec: 4, text: 'Hello and welcome.' },
         { stream_id: s500, user_id: alice, vod_id: 100, kind: 'speech', start_sec: 8, end_sec: 12, text: 'Today we build a table.' },
+        // What the classifier heard, both during speech.
+        { stream_id: s500, user_id: alice, vod_id: 100, kind: 'sound', start_sec: 2, end_sec: 3, label: 'Applause', confidence: 0.8 },
+        { stream_id: s500, user_id: alice, vod_id: 100, kind: 'sound', start_sec: 9, end_sec: 10, label: 'Laughter', confidence: 0.9 },
     ]);
 
     // ── The cue builder on its own: gaps, no overlap, dedupe, and the explicit fail-closed rule ──
@@ -152,6 +155,19 @@ function cuesOf(vtt) {
     assert.ok(clipCues.find((c) => /red coat/.test(c.text)).start <= 2.1, 'a note moves into the clip time');
     assert.strictEqual((await get('/api/clips/201/descriptions.vtt')).status, 404, 'a private clip needs its owner');
     assert.strictEqual((await get('/api/clips/201/descriptions.vtt', { 'x-test-user': '3' })).status, 200);
+
+    // Sound captions: as heard by default; `?fit=speech` moves them into the silences, as the descriptions are.
+    const heard = JSON.parse((await get('/api/vods/100/sounds')).body).cues;
+    assert.deepStrictEqual(heard.map((c) => [c.start, c.text]), [[2, '[applause]'], [9, '[laughter]']], 'unchanged without the opt-in');
+    const fit = await get('/api/vods/100/sounds?fit=speech');
+    assert.strictEqual(fit.status, 200);
+    const fitCues = JSON.parse(fit.body).cues;
+    assert.deepStrictEqual(fitCues.map((c) => c.text), ['[applause]', '[laughter]']);
+    for (const cue of fitCues) {
+        for (const s of speech) assert.ok(cue.end <= s.start || cue.start >= s.end, `${cue.text} ${cue.start}-${cue.end} stays off speech ${s.start}-${s.end}`);
+    }
+    assert.deepStrictEqual(fitCues.map((c) => c.start), [4.35, 12.35], 'each waits for the next silence');
+    assert.strictEqual((await get('/api/vods/101/sounds?fit=speech')).status, 404, 'a private VOD stays private');
 
     server.close();
     console.log('audio description: all checks passed');

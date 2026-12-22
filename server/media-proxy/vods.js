@@ -486,7 +486,8 @@ router.get('/:id/memories', optionalAuth, async (req, res) => {
  * GET /api/vods/:id/sounds — what was heard in the VOD, as caption cues in its own time: "[laughter]", "[applause]",
  * "[music]" (item 151, C15; server/ai/sound-captions.js: a short list of tags, each above its own bar, nothing written
  * by a model). OpenVibe.Video puts them in the VOD's captions between the spoken lines. Empty for a stream recorded
- * before the timeline, or with nothing worth a tag.
+ * before the timeline, or with nothing worth a tag. `?fit=speech` (a caller opts in) moves each cue into a gap between
+ * the VOD's spoken lines, as its audio description is placed, and drops one with no silence near it.
  */
 router.get('/:id/sounds', optionalAuth, async (req, res) => {
     try {
@@ -496,8 +497,11 @@ router.get('/:id/sounds', optionalAuth, async (req, res) => {
         if (!streamId) return res.json({ cues: [] });
         const events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000 }) || [];
         const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
-        const cues = require('../ai/sound-captions').cues(events, { spanSec: last });
-        res.json({ cues: await inVodTime(vod, cues, 'start', { round: false }) });
+        const soundCaptions = require('../ai/sound-captions');
+        const cues = await inVodTime(vod, soundCaptions.cues(events, { spanSec: last }), 'start', { round: false });
+        if (req.query.fit !== 'speech' || !cues.length) return res.json({ cues });
+        const speech = await require('../ai/descriptions').vodSpeech(vod);
+        res.json({ cues: soundCaptions.fitToSpeech(cues, speech, Number(vod.duration_seconds) || 0) });
     } catch {
         res.status(500).json({ error: 'Failed to load the sounds' });
     }

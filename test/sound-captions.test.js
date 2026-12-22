@@ -32,4 +32,21 @@ assert.deepStrictEqual(heard.map((e) => [e.start_sec, e.label]), [[20, 'laughter
 assert.deepStrictEqual(sc.evidence(shooter, { spanSec: 3600 }), [], 'a shooter\'s constant explosions are not evidence');
 assert.deepStrictEqual(sc.evidence(null), []);
 assert.strictEqual(sc.evidence([ev(5, 'Applause', 0.8)]).length, 1, 'no span given: the events\' own range');
+// Fitted into the silences between speech (AI-MEDIA-01), the way audio descriptions are: a sound never covers a line.
+const speech = [{ start: 0, end: 4 }, { start: 8, end: 12 }, { start: 20, end: 60 }];
+const clear = (list) => list.every((c) => speech.every((s) => c.end <= s.start || c.start >= s.end));
+const fitted = sc.fitToSpeech([{ start: 2, end: 3.5, text: '[applause]' }, { start: 9, end: 12, text: '[laughter]' }], speech, 120);
+assert.deepStrictEqual(fitted, [{ start: 4.35, end: 5.85, text: '[applause]' }, { start: 12.35, end: 15.35, text: '[laughter]' }],
+    'a sound during speech moves to the next silence and keeps its length');
+assert.ok(clear(fitted), 'no fitted cue covers speech');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 5, end: 7, text: '[music]' }], speech, 120), [{ start: 5, end: 7, text: '[music]' }],
+    'a sound already in a silence stays where it is');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 17, end: 23, text: '[cheering]' }], speech, 120), [{ start: 17, end: 18.5, text: '[cheering]' }],
+    'a long sound shrinks to fit the silence it starts in');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 30, end: 32, text: '[laughter]' }], speech, 120), [],
+    'with no silence within 8 s the sound is dropped; the speech captions carry that moment');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 40, end: 42, text: '[laughter]' }, { start: 40, end: 43, text: '[applause]' }], [], 0),
+    [{ start: 40, end: 42, text: '[laughter]' }, { start: 42.1, end: 45.1, text: '[applause]' }], 'no speech: cues stay, never overlapping');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 61, end: 64, text: '[applause]' }], speech, 61), [], 'a cue never runs past the video');
+assert.deepStrictEqual(sc.fitToSpeech(null, speech, 60), []);
 console.log('sound captions: all checks passed');
