@@ -153,12 +153,12 @@ const fakePage = (containerId) => {
     assert.ok(note, 'the viewer gets a note');
     assert.strictEqual(note.attrs.role, 'status');
     assert.ok(note.className.includes('camera-dark-note'));
-    assert.strictEqual(words(), 'Camera is black · sound on');
-    assert.strictEqual(full(), 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.');
+    assert.strictEqual(words(), 'Camera is black');
+    assert.strictEqual(full(), 'The streamer\'s camera shows only black right now. Your player is fine.');
     ctx.show(true);
     assert.strictEqual(page.container.children.length, 1, 'still one note');
-    assert.strictEqual(words(), 'Screen share is black · sound on', 'a screen share is named as one');
-    assert.strictEqual(full(), 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.');
+    assert.strictEqual(words(), 'Screen share is black', 'a screen share is named as one');
+    assert.strictEqual(full(), 'The streamer\'s screen share shows only black right now. Your player is fine.');
     ctx.hide();
     assert.strictEqual(words(), null, 'and it goes when the picture is back');
     ctx.show();

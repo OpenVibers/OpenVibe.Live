@@ -43,6 +43,20 @@ assert.strictEqual(ctx.lightOf(frame([[0.96, 4], [0.04, 10]])), 'dark', 'nothing
 assert.strictEqual(ctx.lightOf(frame([[1, 3]])), 'black');
 assert.strictEqual(ctx.lightOf(frame([[1, 1]])), 'black');
 assert.strictEqual(ctx.lightOf(frame([[0.97, 2], [0.03, 40]])), 'dark', 'a light anywhere in the picture is not black (12-20): very dark');
+// 12-21: a lit window across a dark room, 4 x 4 of the 2304 pixels, is a picture; the same light scattered as single
+// pixels, or a covered lens's noise, is not.
+const lit = (at) => {
+    const px = [];
+    for (let i = 0; i < 2304; i++) { const v = at(i % 64, Math.floor(i / 64), i); px.push(v, v, v, 255); }
+    return ctx.stats(px);
+};
+const windowLit = lit((x, y) => (x >= 30 && x < 34 && y >= 10 && y < 14 ? 160 : 2));
+assert.ok(windowLit.p99 < 8, 'the window is under a hundredth of the picture');
+assert.strictEqual(ctx.lightOf(windowLit), 'dark', 'a small bright patch is not only black');
+assert.strictEqual(ctx.lightOf(lit((x, y) => (x % 63 === 0 && y > 9 && y < 13 ? 160 : 2))), 'black', 'two edges of a row are no neighbours');
+assert.strictEqual(ctx.lightOf(lit((x, y) => (x % 16 === 5 && y % 9 === 4 ? 200 : 2))), 'black', 'hot pixels one by one are noise');
+assert.strictEqual(ctx.lightOf(lit((x, y, i) => (i * 7919) % 6)), 'black', "a covered lens's noise");
+assert.strictEqual(ctx.lightOf(lit((x, y) => (x > 20 && x < 40 && y > 8 ? 30 : 6))), 'ok', 'a face just visible in a dim room');
 // A normal picture.
 assert.strictEqual(ctx.lightOf(frame([[0.5, 60], [0.5, 150]])), 'ok');
 // An average alone (an older reading).
@@ -67,6 +81,7 @@ const stop = src.slice(src.indexOf('function _stopBroadcastLight('), src.indexOf
 const pv = ws.slice(ws.indexOf('function _glPvLight('), ws.indexOf("/** The preview's microphone meter"));
 const TRUE_BLACK = { mean: 1, p90: 1, p95: 1, p99: 1 };
 const DARK = { mean: 4, p90: 7, p95: 7, p99: 7 };
+const LIT_PATCH = { mean: 3, p90: 2, p95: 2, p99: 4, patch: 160 };
 const DIM_FACE = { mean: 7, p90: 10, p95: 11, p99: 14 };
 function fixture(screen, video, usePreview = false) {
     let now = 100000, callback, seen, reads = 0, note = '', mutedUntil = 0;
@@ -174,7 +189,7 @@ test('a coarse ok cannot contradict the fresh frame for a standing warning', asy
             f[mode]();
             const state = () => mode === 'preview' ? f.hint.dataset.state : f.sent.at(-1)?.state;
             await f.tick('dark', DARK);
-            for (const [frame, expected] of [[DARK, 'dark'], [TRUE_BLACK, 'black'], [DARK, 'dark'], [DIM_FACE, 'ok']]) {
+            for (const [frame, expected] of [[DARK, 'dark'], [TRUE_BLACK, 'black'], [LIT_PATCH, 'dark'], [TRUE_BLACK, 'black'], [DARK, 'dark'], [DIM_FACE, 'ok']]) {
                 await f.tick('ok', frame, 1000);
                 assert.equal(state(), expected, mode + ' uses the fresh frame on a coarse ok');
             }

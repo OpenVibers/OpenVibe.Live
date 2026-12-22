@@ -2718,15 +2718,23 @@ function _bcVideoLuma(video) {
     } catch { return null; }
 }
 
-/** A frame's pixels (RGBA) → { mean, p90, p95 } of their brightness, 0-255. */
-function _bcLumaStats(px) {
+/**
+ * A frame's pixels (RGBA, `width` to a row) → { mean, p90, p95, p99, patch } of their brightness, 0-255. `patch` is the
+ * brightest two-by-two block, taken at its darkest pixel: something in the picture lights neighbours together, while a
+ * sensor's noise lights single pixels.
+ */
+function _bcLumaStats(px, width = 64) {
     const v = [];
     for (let i = 0; i < px.length; i += 4) v.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
     if (!v.length) return null;
+    let patch = 0;
+    for (let i = width + 1; i < v.length; i++) {
+        if (i % width) patch = Math.max(patch, Math.min(v[i], v[i - 1], v[i - width], v[i - width - 1]));
+    }
     const mean = v.reduce((a, b) => a + b, 0) / v.length;
     v.sort((a, b) => a - b);
     const at = (q) => v[Math.min(v.length - 1, Math.floor(q * v.length))];
-    return { mean, p90: at(0.9), p95: at(0.95), p99: at(0.99) };
+    return { mean, p90: at(0.9), p95: at(0.95), p99: at(0.99), patch };
 }
 /**
  * Black, very dark or fine (the same rule as OVCapture.light, openvibe-shared 4.441.0). 12-15, the owner on Go Live: "dark
@@ -2742,11 +2750,12 @@ function _bcLumaStats(px) {
 // "dark" at averages 9-18 (brightest tenth 14-30), flipping dark/ok every 20-100 s through a whole night walk. So: black
 // is a covered lens or a dead camera (average under 4 and even the brightest hundredth under 8: a light anywhere in the
 // picture is not black), and very dark is a picture with almost nothing in it (average under 6, the brightest twentieth
-// under 12). A dim room, a face lit by a phone, a street at night: fine.
+// under 12). A dim room, a face lit by a phone, a street at night: fine. 12-21: a lit window or a screen across a dark
+// room is smaller than a hundredth of the picture, so a lit patch of any size is not black either.
 function _bcLightOf(v) {
     const s = typeof v === 'number' ? { mean: v, p95: null, p99: null } : (v || {});
     if (!Number.isFinite(s.mean)) return 'ok';
-    if (s.mean < 4 && Number.isFinite(s.p99) && s.p99 < 8) return 'black';
+    if (s.mean < 4 && Number.isFinite(s.p99) && s.p99 < 8 && !(s.patch >= 12)) return 'black';
     if (s.mean < 6 && (s.p95 == null || s.p95 < 12)) return 'dark';
     return 'ok';
 }

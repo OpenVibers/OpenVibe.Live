@@ -812,11 +812,11 @@ function _showCameraPausedNote() {
  */
 function _showCameraDarkNote(screen) {
     // 12-20 (the owner: "the black detection is bad and in the way"): a short pill at the foot of the picture; the whole
-    // sentence is its title and what a screen reader hears
-    const text = screen ? 'Screen share is black · sound on' : 'Camera is black · sound on';
+    // sentence is its title and what a screen reader hears. Only the picture: this viewer may have the sound off.
+    const text = screen ? 'Screen share is black' : 'Camera is black';
     const full = screen
-        ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
-        : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+        ? 'The streamer\'s screen share shows only black right now. Your player is fine.'
+        : 'The streamer\'s camera shows only black right now. Your player is fine.';
     const shown = document.getElementById('camera-dark-note');
     if (shown) { shown.querySelector('span').textContent = text; shown.title = full; shown.setAttribute('aria-label', full); return; }
     const container = document.getElementById('video-container');
