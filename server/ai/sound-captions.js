@@ -21,9 +21,11 @@
  *   fitToSpeech(cues, speech, duration) → [{ start, end, text }]   speech: [{ start, end }], all in the video's time
  *
  * Moves each cue into a gap between spoken lines, the way audio descriptions are placed (descriptions.js gapStart),
- * so "[laughter]" never covers what someone says. A cue keeps its length if a gap near it holds it, else shrinks to
- * 1.5 s; it may start at most 1 s early (a sound is not named before it happens) and FIT_SHIFT_SEC late. A sound with
- * no silence that near is dropped: the speech captions carry that moment.
+ * so "[laughter]" never covers what someone says. Only a start inside the cue's window counts: at most 1 s early (a
+ * sound is not named before it happens) and FIT_SHIFT_SEC late, so a closer gap outside it never hides one inside it.
+ * The cue keeps its length unless a 1.5 s cue could start closer to the sound, then it shrinks: a short "[laughter]"
+ * on the laugh beats a full one seconds later. A sound with no silence in its window is dropped: the speech captions
+ * carry that moment. No cue ends past `duration` (the VOD's playable end); none given, there is no end bound.
  */
 
 const clipScore = require('./clip-score');
@@ -102,14 +104,18 @@ function fitToSpeech(cueList, speech, duration) {
     let lastEnd = 0;
     for (const c of list) {
         const want = Math.min(MAX_LEN, Math.max(MIN_LEN, Number.isFinite(c.end) ? c.end - c.start : MIN_LEN));
+        const bounds = { earliest: c.start - FIT_EARLY_SEC, latest: c.start + FIT_SHIFT_SEC };
+        let best = null;
         for (const len of want > MIN_LEN ? [want, MIN_LEN] : [MIN_LEN]) {
-            const start = gapStart(c.start, len, spans, total, lastEnd + (out.length ? 0.1 : 0));
-            if (start == null || start < c.start - FIT_EARLY_SEC || start > c.start + FIT_SHIFT_SEC) continue;
-            const cue = { start: Math.round(start * 100) / 100, end: Math.round((start + len) * 100) / 100, text: c.text };
-            out.push(cue);
-            lastEnd = cue.end;
-            break;
+            const start = gapStart(c.start, len, spans, total, lastEnd + (out.length ? 0.1 : 0), bounds);
+            if (start == null) continue;
+            // Strictly closer only: the full length wins a tie.
+            if (!best || Math.abs(start - c.start) < Math.abs(best.start - c.start)) best = { start, len };
         }
+        if (!best) continue;
+        const cue = { start: Math.round(best.start * 100) / 100, end: Math.min(Math.round((best.start + best.len) * 100) / 100, total), text: c.text };
+        out.push(cue);
+        lastEnd = cue.end;
     }
     return out;
 }

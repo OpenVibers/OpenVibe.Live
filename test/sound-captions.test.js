@@ -49,4 +49,43 @@ assert.deepStrictEqual(sc.fitToSpeech([{ start: 40, end: 42, text: '[laughter]' 
     [{ start: 40, end: 42, text: '[laughter]' }, { start: 42.1, end: 45.1, text: '[applause]' }], 'no speech: cues stay, never overlapping');
 assert.deepStrictEqual(sc.fitToSpeech([{ start: 61, end: 64, text: '[applause]' }], speech, 61), [], 'a cue never runs past the video');
 assert.deepStrictEqual(sc.fitToSpeech(null, speech, 60), []);
+
+// fit-bounded-before-after-and-shrink (review of 05582e96, C2): only a start inside the cue's window counts.
+// A closer silence 1.4 s early (outside the 1 s allowance) used to hide the one 5.6 s later, and the cue was dropped.
+const busy = [{ start: 4.88, end: 10.35 }, { start: 12.88, end: 17.74 }, { start: 21.41, end: 22.91 }];
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 12.44, end: 15.61, text: '[laughter]' }], busy, 120), [{ start: 18.09, end: 19.59, text: '[laughter]' }],
+    'a closer gap outside the window never hides the one inside it');
+// A silence that holds the cue starting exactly 1 s early is inside the window (it used to fall off by a rounding hair).
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 2.93, end: 5.05, text: '[applause]' }], [{ start: 3.78, end: 7.94 }], 120), [{ start: 1.93, end: 3.43, text: '[applause]' }],
+    'the earlier gap at the edge of the 1 s allowance keeps the cue, shrunk to fit it');
+// Full length 7.35 s late, or 1.5 s right on the sound: the closer one wins.
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 2, end: 7, text: '[cheering]' }], [{ start: 4.5, end: 9 }], 120), [{ start: 2, end: 3.5, text: '[cheering]' }],
+    'a cue shrinks rather than move seconds away from its sound');
+// Equally close: the full length stays.
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 3.5, end: 6.5, text: '[music]' }], [{ start: 4.2, end: 6 }], 120), [{ start: 6.35, end: 9.35, text: '[music]' }],
+    'a tie keeps the cue\'s length');
+// Every fitted cue, over many cases: inside its window, off padded speech, inside the video, in order.
+let seed = 11;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+let placed = 0;
+for (let t = 0; t < 3000; t++) {
+    const lines = [];
+    let x = rnd() * 3;
+    for (let i = 0; i < 5; i++) { const a = x + rnd() * 4; const b = a + 0.5 + rnd() * 5; lines.push({ start: a, end: b }); x = b; }
+    const total = 20 + rnd() * 20;
+    const input = [0, 1, 2].map(() => { const a = rnd() * total; return { start: a, end: a + rnd() * 7, text: '[laughter]' }; });
+    const out = sc.fitToSpeech(input, lines, total);
+    const byStart = input.slice().sort((a, b) => a.start - b.start);
+    let prevEnd = -Infinity;
+    for (const c of out) {
+        const src = byStart.find((i) => c.start >= i.start - 1.006 && c.start <= i.start + 8.006);
+        assert.ok(src, `cue ${c.start} is within 1 s before / 8 s after a heard sound`);
+        assert.ok(c.end - c.start >= 1.48 && c.end <= total + 1e-9, `cue ${c.start}-${c.end} is at least 1.5 s and inside the ${total} s video`);
+        assert.ok(lines.every((l) => c.end <= l.start - 0.34 || c.start >= l.end + 0.34), `cue ${c.start}-${c.end} stays off speech`);
+        assert.ok(c.start >= prevEnd, 'fitted cues never overlap');
+        prevEnd = c.end;
+        placed++;
+    }
+}
+assert.ok(placed > 500, 'the sweep placed real cues');
 console.log('sound captions: all checks passed');

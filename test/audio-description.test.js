@@ -21,6 +21,12 @@ const VODS = {
     101: { id: 101, app_id: 'live', user_id: 3, stream_id: 500, title: 'Private VOD', visibility: 'private', is_public: 0, status: 'ready', duration_seconds: 60 },
     102: { id: 102, app_id: 'live', user_id: 3, stream_id: 501, title: 'Explicit VOD', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
     103: { id: 103, app_id: 'games', user_id: 3, stream_id: 500, title: 'Another app', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
+    // Sound-caption fitting (review of 05582e96): two complementary views, a silent one, one with no duration field but
+    // a closed history part, and one whose spoken line has no end.
+    104: { id: 104, app_id: 'live', user_id: 3, stream_id: 502, title: 'Two views', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
+    105: { id: 105, app_id: 'live', user_id: 3, stream_id: 504, title: 'Nobody speaks', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
+    106: { id: 106, app_id: 'live', user_id: 3, stream_id: 505, title: 'History only', visibility: 'public', is_public: 1, status: 'ready' },
+    107: { id: 107, app_id: 'live', user_id: 3, stream_id: 506, title: 'No end', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
 };
 const CLIPS = {
     200: { id: 200, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Public clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
@@ -50,7 +56,8 @@ function cuesOf(vtt) {
     await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`)
         .run(4, 'bob', 'bob', 'b'.repeat(32));
     const alice = 3;
-    for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream']]) {
+    for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream'], [502, 'Two views'], [503, 'Re-pointed'],
+        [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end']]) {
         await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'irl', 'rtmp', 1, ov_now())`)
             .run(id, alice, title);
     }
@@ -68,6 +75,28 @@ function cuesOf(vtt) {
         { stream_id: s500, user_id: alice, vod_id: 100, kind: 'sound', start_sec: 2, end_sec: 3, label: 'Applause', confidence: 0.8 },
         { stream_id: s500, user_id: alice, vod_id: 100, kind: 'sound', start_sec: 9, end_sec: 10, label: 'Laughter', confidence: 0.9 },
     ]);
+
+    await db.addTimelineEvents([
+        // VOD 104: its linked view holds the longer text (a row stamped 104 from stream 503), its stream's own view a
+        // late line the link never saw; a laugh is heard during that late line.
+        { stream_id: 503, user_id: alice, vod_id: 104, kind: 'speech', start_sec: 0, end_sec: 4, text: 'A long opening line that has far more words in it than the late line does, by a lot.' },
+        { stream_id: 502, user_id: alice, kind: 'speech', start_sec: 20, end_sec: 26, text: 'Late line.' },
+        { stream_id: 502, user_id: alice, kind: 'sound', start_sec: 21, end_sec: 22, label: 'Laughter', confidence: 0.9 },
+        // VOD 105: sounds, and it is known that nobody spoke.
+        { stream_id: 504, user_id: alice, kind: 'sound', start_sec: 10, end_sec: 11, label: 'Laughter', confidence: 0.9 },
+        // VOD 106 (stream time; its part is 100-130 s): a line that starts before the part and runs into it, a laugh
+        // inside that line, a laugh in a silence, and applause during the last line, 3 s before the part ends.
+        { stream_id: 505, user_id: alice, kind: 'speech', start_sec: 95, end_sec: 102, text: 'Starting soon, and here we go.' },
+        { stream_id: 505, user_id: alice, kind: 'sound', start_sec: 101, end_sec: 101.5, label: 'Laughter', confidence: 0.9 },
+        { stream_id: 505, user_id: alice, kind: 'sound', start_sec: 110, end_sec: 111, label: 'Laughter', confidence: 0.9 },
+        { stream_id: 505, user_id: alice, kind: 'speech', start_sec: 124, end_sec: 129.9, text: 'And that is the end of it.' },
+        { stream_id: 505, user_id: alice, kind: 'sound', start_sec: 127, end_sec: 128, label: 'Applause', confidence: 0.8 },
+        // VOD 107: a spoken line with no end, and a laugh right after it starts.
+        { stream_id: 506, user_id: alice, kind: 'speech', start_sec: 0, end_sec: null, text: 'Hello there.' },
+        { stream_id: 506, user_id: alice, kind: 'sound', start_sec: 1, end_sec: 2, label: 'Laughter', confidence: 0.9 },
+    ]);
+    await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail) VALUES (?, 'part', ?, ?, ?, ?)`,
+        [505, 100, 130, 106, JSON.stringify({ part: 1 })]);
 
     // ── The cue builder on its own: gaps, no overlap, dedupe, and the explicit fail-closed rule ──
     const { cueList, buildVtt, gapStart } = require('../server/ai/descriptions');
@@ -168,6 +197,59 @@ function cuesOf(vtt) {
     }
     assert.deepStrictEqual(fitCues.map((c) => c.start), [4.35, 12.35], 'each waits for the next silence');
     assert.strictEqual((await get('/api/vods/101/sounds?fit=speech')).status, 404, 'a private VOD stays private');
+
+    // fit-complementary-empty-unavailable-timings (review of 05582e96, C1).
+    const fitOf = async (id) => { const r = await get(`/api/vods/${id}/sounds?fit=speech`); assert.strictEqual(r.status, 200); return { ...JSON.parse(r.body), headers: r.headers }; };
+    // Complementary views: both count. The linked view alone (it has more text) knew only 0-4 s, so the laugh sat on
+    // the late line at 20-26 s; with the union it waits for the silence after it.
+    const both = await fitOf(104);
+    assert.strictEqual(both.fit, 'speech');
+    assert.deepStrictEqual(both.cues, [{ start: 26.35, end: 27.85, text: '[laughter]' }], 'a line only the stream view knows is still speech');
+    const { vodSpeech } = require('../server/ai/descriptions');
+    assert.deepStrictEqual(await vodSpeech(VODS[104]), [{ start: 0, end: 4 }, { start: 20, end: 26 }], 'the speech is the union of both views');
+    // Known silence is [], and the cues stay where they were heard.
+    assert.deepStrictEqual(await vodSpeech(VODS[105]), [], 'verified: nobody spoke');
+    const silent = await fitOf(105);
+    assert.deepStrictEqual([silent.fit, silent.cues], ['speech', [{ start: 10, end: 11.5, text: '[laughter]' }]], 'empty speech: fitted as silence');
+    // A spoken line with no end is not silence: unknown, so no cue is fitted as if nobody spoke.
+    assert.strictEqual(await vodSpeech(VODS[107]), null, 'a line without an end is unknown timing');
+    const noEnd = await fitOf(107);
+    assert.deepStrictEqual([noEnd.fit, noEnd.cues], ['unknown', []], 'unknown speech: no fitted cues');
+    assert.match(noEnd.headers['cache-control'], /no-store/, 'an unknown answer is asked again, never cached');
+    assert.deepStrictEqual(JSON.parse((await get('/api/vods/107/sounds')).body).cues.map((c) => c.start), [1], 'without the opt-in: as heard');
+    // A failed timeline read is unknown too, never an empty timeline (either view).
+    const realByVod = db.getTimelineByVod, realTimeline = db.getTimeline;
+    try {
+        db.getTimelineByVod = async () => { throw new Error('read failed'); };
+        assert.strictEqual(await vodSpeech(VODS[104]), null, 'the linked view failed: unknown');
+        assert.deepStrictEqual((await fitOf(104)).fit, 'unknown');
+        db.getTimelineByVod = realByVod;
+        db.getTimeline = async (id, opts = {}) => { if (opts.kind !== 'sound') throw new Error('read failed'); return realTimeline(id, opts); };
+        assert.strictEqual(await vodSpeech(VODS[104]), null, 'the stream view failed: unknown');
+        const failed = await fitOf(104);
+        assert.deepStrictEqual([failed.fit, failed.cues], ['unknown', []], 'a failed read never fits cues as if nobody spoke');
+    } finally {
+        db.getTimelineByVod = realByVod;
+        db.getTimeline = realTimeline;
+    }
+
+    // fit-history-only-duration-and-end-bound (C3): VOD 106 has no duration field, but its history part ends 30 s in.
+    const hist = await fitOf(106);
+    assert.strictEqual(hist.fit, 'speech');
+    assert.deepStrictEqual(hist.cues, [{ start: 2.35, end: 3.85, text: '[laughter]' }, { start: 10, end: 11.5, text: '[laughter]' }],
+        'the line that started before the part still covers 0-2 s; the applause has no silence before the end, so it is dropped');
+    assert.ok(hist.cues.every((c) => c.end <= 30), 'no cue past the verified playable end');
+    const vodTime = require('../server/media-proxy/vod-time');
+    assert.strictEqual(vodTime.playableEnd(VODS[106], await vodTime.resolveMapping(VODS[106])), 30, 'the history part bounds a VOD with no duration');
+    assert.strictEqual(vodTime.playableEnd(VODS[105], { part: null }), 60, 'no part: the duration');
+    assert.strictEqual(vodTime.playableEnd({ id: 1, stream_id: 1 }, { part: null }), null, 'nothing verifies an end');
+    // A joined recording: a line across the join is cut at both parts, a line in the recording gap is not in the video,
+    // and a part with no stream offset leaves the speech unknown.
+    const joined = { id: 300, stream_id: 600, recording: { vod_id: 300, hls_url: 'x.m3u8', parts: [{}, {}] } };
+    const parts = [{ start_sec: 0, duration_sec: 50, stream_offset_sec: 0 }, { start_sec: 50, duration_sec: 40, stream_offset_sec: 70 }];
+    assert.deepStrictEqual(vodTime.spansInVodTime(joined, [{ start: 45, end: 75 }, { start: 55, end: 60 }], { parts }), [{ start: 45, end: 50 }, { start: 50, end: 55 }]);
+    assert.strictEqual(vodTime.playableEnd(joined, { parts }), 90);
+    assert.strictEqual(vodTime.spansInVodTime(joined, [{ start: 1, end: 2 }], { parts: [parts[0], { ...parts[1], stream_offset_sec: null }] }), null);
 
     server.close();
     console.log('audio description: all checks passed');
