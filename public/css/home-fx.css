@@ -21,22 +21,9 @@
    2026-10-18: "whole area is kinda messy and spacing is weird"). Six equal buttons used to wrap 5 + 1 with
    "Build & Mod" alone on a second row and the no-OBS line floating between the rows. */
 #page-home .hero-cta {
-    display: flex; flex-direction: column; align-items: center; gap: 22px;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
     width: 100%; max-width: min(760px, 96vw); margin-inline: auto;
 }
-#page-home .hero-primary { display: flex; flex-direction: column; align-items: center; gap: 12px; width: 100%; }
-#page-home .hero-primary .hb-stream {
-    width: auto; min-width: min(330px, 100%); min-height: 56px; gap: 12px; justify-content: center;
-    padding: 7px 28px 7px 8px; font-size: 1.06rem;
-}
-#page-home .hero-primary .hb-stream .hb-ico { width: 40px; height: 40px; font-size: 1rem; }
-#page-home .hero-primary .hb-label { flex: 0 0 auto; white-space: nowrap; }
-#page-home .hero-primary .hb-label small { margin-left: 4px; font-size: .75rem; font-weight: 600; opacity: 0.82; }
-#page-home .hero-golive-note { margin: 0; gap: 6px 18px; font-size: 0.86rem; }
-/* A 44 px place to tap without moving the line (12-13, UI note #690: "How it works" was 19 px tall on a phone). */
-#page-home .hero-golive-note a { display: inline-flex; align-items: center; gap: 6px; padding-block: 12px; margin-block: -12px; }
-#page-home .hero-golive-note a i { color: inherit; font-size: .75rem; transition: transform var(--ov-dur-2, 0.2s); }
-#page-home .hero-golive-note a:hover i, #page-home .hero-golive-note a:focus-visible i { transform: translateX(3px); }
 /* The rest: sized to their labels on one centred row (it fits from tablets up). */
 #page-home .hero-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; width: 100%; }
 #page-home .hero-links > .hb { flex: 0 0 auto; width: auto; min-height: 42px; gap: 8px; padding: 5px 17px 5px 5px; font-size: 0.9rem; }
@@ -115,31 +102,15 @@
 @keyframes hbOrbit { to { --a: 360deg; } }
 @keyframes hbWave { 0% { transform: translateX(0); } 22%, 100% { transform: translateX(330%); } }
 @keyframes hbPulse { 0%, 100% { transform: scale(1); } 7% { transform: scale(1.11); } 20% { transform: scale(1); } }
-.hb-stream { --c: var(--accent); color: #fff;
-    background: linear-gradient(180deg, rgba(255,255,255,0.14), rgba(255,255,255,0) 50%), linear-gradient(160deg, color-mix(in srgb, var(--accent) 80%, #000) 0%, color-mix(in srgb, var(--accent) 58%, #000) 100%);
-    border-color: color-mix(in srgb, var(--accent) 65%, transparent);
-    box-shadow: 0 2px 0 0 color-mix(in srgb, var(--accent) 45%, transparent), 0 10px 26px rgba(0,0,0,0.38), inset 0 1px 0 rgba(255,255,255,0.18); }
-/* White words need a dark enough button (12-13, UI note #942: Abyss's silver gave 3.6:1, and 11 more built-in themes with a
-   light accent were under 4.5:1, Matrix 2.2:1). Each stop keeps its hue and colour but no more than OKLCH lightness 0.525 at
-   the top and 0.44 at the foot: at least 4.5:1 for white (Matrix green, the lightest for its lightness). The default Vibe
-   blue, Midnight and every light theme look the same; Neon Tokyo and Ember darken a touch. */
-@supports (color: oklch(from red l c h)) {
-    .hb-stream { background: linear-gradient(180deg, rgba(255,255,255,0.14), rgba(255,255,255,0) 50%), linear-gradient(160deg, oklch(from color-mix(in srgb, var(--accent) 80%, #000) min(l, 0.525) c h) 0%, oklch(from color-mix(in srgb, var(--accent) 58%, #000) min(l, 0.44) c h) 100%); }
-}
-.hb-stream .hb-ico { background: rgba(255,255,255,0.16); border-color: rgba(255,255,255,0.32); color: #fff; }
-.hb-stream:hover .hb-ico, .hb-stream:focus-visible .hb-ico { background: #fff; color: color-mix(in srgb, var(--accent) 70%, #000); }
 .hb-tools { --c: #2dd4bf; } .hb-game { --c: #4ade80; } .hb-github { --c: #e5e7eb; } .hb-discord { --c: #5865f2; } .hb-vibe { --c: #f472b6; }
 /* 12-15 (the owner: "some icons are hard to see"; a scan of the sites in Gruvbox Light): these colours are for a dark page.
    On a light one GitHub's #e5e7eb was 1.08:1 and the Game's green 1.46:1 against the cream; each takes a shade of 4.5:1 or more. */
 html[data-theme-mode="light"] .hb-tools { --c: #0f766e; } html[data-theme-mode="light"] .hb-game { --c: #166534; }
 html[data-theme-mode="light"] .hb-github { --c: #1f2937; } html[data-theme-mode="light"] .hb-discord { --c: #4752c4; }
 html[data-theme-mode="light"] .hb-vibe { --c: #be185d; }
-/* Phones: Go live full width, and the five others as a dock (icon over a short label, every tile the same
-   width) instead of a 2 + 2 + 1 wrap. Landscape keeps the single row. */
+/* Phones: five equal directory tiles with the glyph above the label. */
 @media (max-width: 560px) {
-    #page-home .hero-cta { gap: 18px; max-width: 420px; }
-    #page-home .hero-primary .hb-stream { width: 100%; min-height: 54px; }
-    #page-home .hero-golive-note { gap: 4px 12px; font-size: 0.8rem; }
+    #page-home .hero-cta { max-width: 420px; }
     #page-home .hero-links { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
     #page-home .hero-links > .hb {
         flex-direction: column; justify-content: center; gap: 5px; min-height: 66px; padding: 8px 4px;
@@ -155,12 +126,6 @@ html[data-theme-mode="light"] .hb-vibe { --c: #be185d; }
     .hb { min-height: 40px; }
 }
 @keyframes hfxPulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent); } 70% { box-shadow: 0 0 0 14px color-mix(in srgb, var(--accent) 0%, transparent); } 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent); } }
-
-/* Headline: subtle breathing glow (the sweeping sheen rendered as a block over gradient text, so it is gone) */
-.hfx-shimmer { animation: hfxBreathe 4s var(--ov-ease-in-out, ease-in-out) infinite; }
-@keyframes hfxBreathe { 0%,100% { filter: drop-shadow(0 0 0 rgba(139,92,246,0)); } 50% { filter: drop-shadow(0 0 18px rgba(139,92,246,0.45)); } }
-.hfx-glow { text-shadow: 0 0 22px color-mix(in srgb, var(--accent) 55%, transparent), 0 0 44px color-mix(in srgb, var(--accent) 25%, transparent); animation: hfxGlow 3s var(--ov-ease-in-out, ease-in-out) infinite; }
-@keyframes hfxGlow { 0%,100% { filter: brightness(1); } 50% { filter: brightness(1.18); } }
 
 /* Scroll reveal */
 .hfx-reveal { opacity: 0; transform: translateY(18px) scale(0.985); transition: opacity var(--ov-dur-4, 0.6s) var(--ov-ease-out, ease) var(--d, 0ms), transform var(--ov-dur-4, 0.7s) var(--ov-ease-spring, cubic-bezier(.2,1.2,.3,1)) var(--d, 0ms); }
@@ -186,7 +151,7 @@ html[data-theme-mode="light"] .hb-vibe { --c: #be185d; }
 html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display: none}html[data-ov-motion=off] .hfx-reveal{opacity: 1;transform: none}
 
 .rs-lite .hfx-sparks, .rs-lite .hfx-spot { display: none; }
-.rs-lite .hfx-shimmer, .rs-lite .hfx-glow, .rs-lite .hb::after, .rs-lite #page-home .section-header h2 .live-dot, .rs-lite #page-home .section-header h2 .live-dot::after { animation: none !important; text-shadow: none; }
+.rs-lite .hb::after, .rs-lite #page-home .section-header h2 .live-dot, .rs-lite #page-home .section-header h2 .live-dot::after { animation: none !important; text-shadow: none; }
 .rs-lite .hb { --hb-wave: 8s; }
 .rs-lite #page-home .stream-card { transition: none; }
 
@@ -265,10 +230,7 @@ html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display:
 #page-home .hero-cta .hb-vibe { animation-play-state: paused; }
 #page-home .hero-cta.fx-live .hb-vibe { animation-play-state: running; }
 #page-home .hero-cta.fx-live .hb-vibe .hb-ico::after { animation: hbSpark 4.4s var(--ov-ease-out, ease-out) 3; }
-@media (max-width: 520px) { .hb-label small { display: none; } #page-home .hero-primary .hb-label small { display: inline; } }
-/* The very narrowest phones: Go live alone, so the label never squeezes. */
-@media (max-width: 340px) { #page-home .hero-primary .hb-label small { display: none; } }
-
+@media (max-width: 520px) { .hb-label small { display: none; } }
 /* Touch devices get no hover, so the one button on the row that has something extra to say needs
    to advertise it. A small pulsing dot marks it as tappable-for-more; it is pointer-events:none
    so it never eats the tap itself. */
@@ -355,10 +317,6 @@ html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display:
         radial-gradient(55% 45% at 50% 118%, color-mix(in srgb, var(--accent-light, var(--accent)) 55%, #ffd479) 0%, transparent 75%) !important;
     opacity: 0.34 !important;
 }
-
-/* Headline: a steady glow instead of a filter animation. */
-.hfx-shimmer { animation: none !important; filter: drop-shadow(0 0 14px color-mix(in srgb, var(--accent) 32%, transparent)); }
-.hfx-glow { animation: none !important; }
 
 /* Lite: nothing in the hero moves on its own. */
 .rs-lite .hero-float { animation: heroFloatIn var(--ov-dur-4, 0.6s) var(--ov-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) var(--in-delay, 0s) forwards !important; }
