@@ -2,6 +2,8 @@
  * RobotStreamer reads are cached and sign-ins bounded (plan-restream-accounts A2): a second
  * GET within 5 minutes makes no outbound robotstreamer.com call, and the 11th login/validate
  * in a minute is refused 429. Fails on main (every GET fetched, sign-ins unbounded).
+ * Review round 2: metadata saves (the forms resend the unchanged robot) never count and keep the
+ * list; Validate/Save/Login lists win over a slower GET; a provider refusal is never cached.
  *   node test/restream-rs-cache.test.js  (via ov test)
  */
 'use strict';
@@ -23,15 +25,23 @@ const svc = require('../server/integrations/robotstreamer-service');
 let pageLoads = 0;
 let logins = 0;
 let failNextLoad = false;
+let listTag = 'Botty'; // robot_name in the next default answer: tells an old list from a fresh one
+const loadPlan = []; // one-shot overrides for the next upstream loads: (token, robotId) => answer
+const page = (robotId, name = listTag) => ({ robots: [{ robots: [{ robot_id: String(robotId), robot_name: name }] }] });
 svc.robotPageLoad = async (token, robotId) => {
     pageLoads += 1;
     if (failNextLoad) { failNextLoad = false; return { error: 'temporarily refused' }; }
-    return { robots: [{ robots: [{ robot_id: String(robotId || '42'), name: 'Botty' }] }] };
+    const next = loadPlan.shift();
+    if (next) return next(token, robotId);
+    return page(robotId || '42');
 };
-svc.loginWithCredentials = async () => {
+let loginRobots = [{ robot_id: '42' }, { robot_id: '43' }];
+svc.loginWithCredentials = async (userName, password) => {
+    if (!userName || !password) throw new Error('RobotStreamer username and password are required');
     logins += 1;
-    return { token: 'tok', user_id: '9', user_name: 'alex', robots: [{ robot_id: '42' }, { robot_id: '43' }] };
+    return { token: 'tok', user_id: '9', user_name: 'alex', robots: loginRobots };
 };
+const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 
 let failures = 0;
 const check = (name, fn) => { try { fn(); console.error('ok - ' + name); } catch (e) { failures += 1; console.error('FAIL - ' + name + ': ' + e.message); } };
@@ -117,8 +127,238 @@ const check = (name, fn) => { try { fn(); console.error('ok - ' + name); } catch
     for (let i = 0; i < 8; i += 1) await call2('POST', '/integration/login', { managed_stream_id: slotB, user_name: 'a', password: 'p' });
     const metaSave = await call2('PUT', '/integration', { managed_stream_id: slotB, mirror_chat: false });
     check('metadata-only save runs with a full bucket (not counted)', () => assert.equal(metaSave.status, 200));
-    const credSave = await call2('PUT', '/integration', { managed_stream_id: slotB, token: 'tok-secret', robot_input: '43' });
-    check('credential save with a full bucket is 429', () => assert.equal(credSave.status, 429));
+    const beforeCred = pageLoads;
+    const credSave = await call2('PUT', '/integration', { managed_stream_id: slotB, token: 'tok-secret', robot_input: '47' });
+    check('a save that changes the robot, with a full bucket, is 429 and calls nothing', () => {
+        assert.equal(credSave.status, 429);
+        assert.equal(pageLoads, beforeCred);
+    });
+
+    // ── Review round 2 (one person per block, so every block starts with an empty bucket) ──
+    let nextUser = 3;
+    const person = async () => {
+        const id = nextUser++;
+        await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (${id}, 'u${id}', 'u${id}', 'u${id}@x', 'x', 'streamer')`).run();
+        await db.ensureChannel(id);
+        const ch = await db.getChannelByUserId(id);
+        const slot = async (slug, row) => {
+            const sid = Number((await db.createManagedStream({ user_id: id, channel_id: ch.id, slug, title: 't', stream_key: `k${id}-${slug}` })).lastInsertRowid);
+            if (row) await db.upsertRobotStreamerIntegration(id, row, sid);
+            return sid;
+        };
+        const as = async (method, path, body) => {
+            const r = await fetch(base + path, { method, headers: { 'x-test-user': String(id), 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+            return { status: r.status, body: await r.json().catch(() => ({})) };
+        };
+        // Logins store their token on the slot they name: fill the bucket on a throwaway slot.
+        const fillBucket = async () => { const sid = await slot(`fill${Date.now()}`); for (let i = 0; i < 10; i += 1) await as('POST', '/integration/login', { managed_stream_id: sid, user_name: 'a', password: 'p' }); };
+        return { id, slot, as, fillBucket };
+    };
+    const names = (r) => (r.body.integration?.available_robots || []).map((x) => x.robot_name).join(',');
+
+    // (1) Both forms resend the unchanged robot ID; disabled "false"/"0" payloads; only real checks count.
+    {
+        const p = await person();
+        const s1 = await p.slot('a', { token: 'tok3', robot_id: '50', enabled: 1 });
+        await p.as('GET', `/integration?managed_stream_id=${s1}`);
+        await p.fillBucket();
+        const before = pageLoads;
+        const formSave = await p.as('PUT', '/integration', { managed_stream_id: s1, token: '', robot_input: '50', enabled: true, mirror_chat: false });
+        check('(1) a form save resending the unchanged robot is not a sign-in: 200 with a full bucket, no upstream call', () => {
+            assert.equal(formSave.status, 200, JSON.stringify(formSave.body));
+            assert.equal(formSave.body.integration.mirror_chat, false);
+            assert.equal(pageLoads, before);
+        });
+        const sameToken = await p.as('PUT', '/integration', { managed_stream_id: s1, token: 'tok3', robot_input: 'https://robotstreamer.com/robot/50', enabled: false });
+        check('(1) retyping the same token and robot URL is still a metadata save', () => {
+            assert.equal(sameToken.status, 200, JSON.stringify(sameToken.body));
+            assert.equal(sameToken.body.integration.enabled, false);
+        });
+        const s2 = await p.slot('b');
+        const off1 = await p.as('PUT', '/integration', { managed_stream_id: s2, enabled: 'false' });
+        const off2 = await p.as('PUT', '/integration', { managed_stream_id: s2, enabled: '0', mirror_chat: '0' });
+        check('(1) disabled "false" / "0" payloads are saved, not refused 429', () => {
+            assert.equal(off1.status, 200, JSON.stringify(off1.body));
+            assert.equal(off2.status, 200, JSON.stringify(off2.body));
+            assert.equal(off2.body.integration.enabled, false);
+            assert.equal(off2.body.integration.mirror_chat, false);
+        });
+        const noPassword = await p.as('POST', '/integration/login', { managed_stream_id: s1, user_name: 'a', password: '' });
+        const noRobot = await p.as('POST', '/integration/validate', { managed_stream_id: s2, token: 'x' });
+        check('(1) attempts that never reach RobotStreamer are 400, not 429', () => {
+            assert.equal(noPassword.status, 400);
+            assert.equal(noRobot.status, 400);
+        });
+        const realCheck = await p.as('PUT', '/integration', { managed_stream_id: s1, robot_input: '51' });
+        check('(1) a real re-check (other robot) still meets the full bucket', () => assert.equal(realCheck.status, 429));
+    }
+
+    // (2) A metadata save keeps the robot list (warm and cold).
+    {
+        const p = await person();
+        const s1 = await p.slot('a', { token: 'tok4', robot_id: '52' });
+        const g = await p.as('GET', `/integration?managed_stream_id=${s1}`);
+        const before = pageLoads;
+        const meta = await p.as('PUT', '/integration', { managed_stream_id: s1, mirror_chat: false });
+        const after = await p.as('GET', `/integration?managed_stream_id=${s1}`);
+        check('(2) warm: a metadata save answers the cached list and leaves it cached', () => {
+            assert.equal(g.body.integration.available_robots.length, 1);
+            assert.equal(meta.status, 200);
+            assert.deepEqual(meta.body.integration.available_robots, g.body.integration.available_robots);
+            assert.deepEqual(after.body.integration.available_robots, g.body.integration.available_robots);
+            assert.equal(pageLoads, before);
+        });
+        const s2 = await p.slot('b', { token: 'tok4', robot_id: '53' });
+        const coldBefore = pageLoads;
+        const coldMeta = await p.as('PUT', '/integration', { managed_stream_id: s2, enabled: true });
+        const coldAfter = await p.as('GET', `/integration?managed_stream_id=${s2}`);
+        check('(2) cold: a metadata save reads the list once (like a reload) and the next reload is warm', () => {
+            assert.equal(coldMeta.status, 200);
+            assert.equal(coldMeta.body.integration.available_robots[0].robot_id, '53');
+            assert.equal(coldAfter.body.integration.available_robots[0].robot_id, '53');
+            assert.equal(pageLoads, coldBefore + 1);
+        });
+    }
+
+    // (3) Completion order between a slow GET and Validate; single-robot Login refreshes the list.
+    {
+        const p = await person();
+        const s1 = await p.slot('a', { token: 'tok5', robot_id: '60' });
+        const gate = deferred();
+        const started = deferred();
+        loadPlan.push((t, r) => { started.resolve(); return gate.promise.then(() => page(r, 'old')); });
+        const slow = p.as('GET', `/integration?managed_stream_id=${s1}`);
+        await started.promise;
+        listTag = 'fresh';
+        const v = await p.as('POST', '/integration/validate', { managed_stream_id: s1 });
+        const during = await p.as('GET', `/integration?managed_stream_id=${s1}`);
+        gate.resolve();
+        const slowAnswer = await slow;
+        const before = pageLoads;
+        const later = await p.as('GET', `/integration?managed_stream_id=${s1}`);
+        listTag = 'Botty';
+        check('(3) Validate finishing before a slow GET: the GET does not overwrite the fresher list', () => {
+            assert.equal(v.status, 200);
+            assert.equal(names(during), 'fresh', 'a GET during the slow one sees the validated list');
+            assert.equal(names(slowAnswer), 'fresh', 'the slow GET answers the newer list');
+            assert.equal(names(later), 'fresh');
+            assert.equal(pageLoads, before);
+        });
+
+        const s2 = await p.slot('b', { token: 'tok5', robot_id: '61' });
+        listTag = 'old';
+        const first = await p.as('GET', `/integration?managed_stream_id=${s2}`);
+        listTag = 'fresh';
+        const v2 = await p.as('POST', '/integration/validate', { managed_stream_id: s2 });
+        const before2 = pageLoads;
+        const after2 = await p.as('GET', `/integration?managed_stream_id=${s2}`);
+        listTag = 'Botty';
+        check('(3) GET finishing before Validate: the validated list wins', () => {
+            assert.equal(names(first), 'old');
+            assert.equal(v2.status, 200);
+            assert.equal(names(after2), 'fresh');
+            assert.equal(pageLoads, before2);
+        });
+
+        const s3 = await p.slot('c', { token: 'tok5', robot_id: '62' });
+        const gate3 = deferred();
+        const started3 = deferred();
+        loadPlan.push((t, r) => { started3.resolve(); return gate3.promise.then(() => page(r)); });
+        const reads = [0, 1, 2].map(() => p.as('GET', `/integration?managed_stream_id=${s3}`));
+        await started3.promise;
+        const before3 = pageLoads;
+        gate3.resolve();
+        const answers = await Promise.all(reads);
+        check('(3) coalescing: simultaneous cold reads share the one call in flight', () => {
+            assert.equal(pageLoads, before3);
+            for (const a of answers) assert.equal(a.body.integration.available_robots[0].robot_id, '62');
+        });
+
+        const q = await person();
+        const s4 = await q.slot('a', { token: 'tok', robot_id: '42' });
+        listTag = 'old';
+        const primed = await q.as('GET', `/integration?managed_stream_id=${s4}`);
+        listTag = 'fresh';
+        loginRobots = [{ robot_id: '42' }];
+        const login = await q.as('POST', '/integration/login', { managed_stream_id: s4, user_name: 'a', password: 'p' });
+        loginRobots = [{ robot_id: '42' }, { robot_id: '43' }];
+        const before4 = pageLoads;
+        const after4 = await q.as('GET', `/integration?managed_stream_id=${s4}`);
+        listTag = 'Botty';
+        check('(3) a single-robot Login replaces the cached list', () => {
+            assert.equal(names(primed), 'old');
+            assert.equal(login.status, 200);
+            assert.equal(names({ body: login.body }), 'fresh');
+            assert.equal(names(after4), 'fresh');
+            assert.equal(pageLoads, before4);
+        });
+    }
+
+    // (4) A provider refusal is a failure, never a cached empty success; a genuine empty list is.
+    {
+        const p = await person();
+        const s1 = await p.slot('a', { token: 'tok7', robot_id: '70' });
+        loadPlan.push(() => ({ error: 'invalid token' }));
+        const refused = await p.as('POST', '/integration/validate', { managed_stream_id: s1 });
+        const before = pageLoads;
+        const recovered = await p.as('GET', `/integration?managed_stream_id=${s1}`);
+        check('(4) Validate: a refusal is 400 and is not cached; the next read asks again', () => {
+            assert.equal(refused.status, 400, JSON.stringify(refused.body));
+            assert.equal(pageLoads, before + 1);
+            assert.equal(recovered.body.integration.available_robots[0].robot_id, '70');
+        });
+
+        loadPlan.push(() => ({ error: 'invalid token' }));
+        const refusedSave = await p.as('PUT', '/integration', { managed_stream_id: s1, token: 'tok7b', robot_input: '71' });
+        const row = await db.getRobotStreamerIntegrationBySlot(p.id, s1);
+        const goodSave = await p.as('PUT', '/integration', { managed_stream_id: s1, token: 'tok7b', robot_input: '71' });
+        const before2 = pageLoads;
+        const afterSave = await p.as('GET', `/integration?managed_stream_id=${s1}`);
+        check('(4) credential Save: a refusal is 400 and saves nothing; the retry succeeds and caches', () => {
+            assert.equal(refusedSave.status, 400, JSON.stringify(refusedSave.body));
+            assert.equal(row.robot_id, '70');
+            assert.equal(goodSave.status, 200, JSON.stringify(goodSave.body));
+            assert.equal(goodSave.body.integration.available_robots[0].robot_id, '71');
+            assert.equal(afterSave.body.integration.available_robots[0].robot_id, '71');
+            assert.equal(pageLoads, before2);
+        });
+
+        const s2 = await p.slot('b', { token: 'tok7', robot_id: '72' });
+        loadPlan.push(() => ({ robots: [] }));
+        const empty = await p.as('POST', '/integration/validate', { managed_stream_id: s2 });
+        const before3 = pageLoads;
+        const emptyAfter = await p.as('GET', `/integration?managed_stream_id=${s2}`);
+        check('(4) a genuine empty list is a success and is cached', () => {
+            assert.equal(empty.status, 200);
+            assert.deepEqual(empty.body.integration.available_robots, []);
+            assert.deepEqual(emptyAfter.body.integration.available_robots, []);
+            assert.equal(pageLoads, before3);
+        });
+    }
+
+    // Many distinct robots: the cache stays bounded and evicts the least recently written entry.
+    {
+        const p = await person();
+        const s1 = await p.slot('a', { token: 'tok8', robot_id: '1000' });
+        const readRobot = async (robotId) => {
+            await db.upsertRobotStreamerIntegration(p.id, { robot_id: String(robotId) }, s1);
+            return p.as('GET', `/integration?managed_stream_id=${s1}`);
+        };
+        for (let i = 0; i < 500; i += 1) await readRobot(1000 + i);
+        await db.upsertRobotStreamerIntegration(p.id, { robot_id: '1000' }, s1);
+        const v = await p.as('POST', '/integration/validate', { managed_stream_id: s1 });
+        await readRobot(1500);
+        const before = pageLoads;
+        await readRobot(1000);
+        const keptFresh = pageLoads - before;
+        await readRobot(1001);
+        const evictedOld = pageLoads - before - keptFresh;
+        check('(cache) 501 distinct robots: bounded, the just-validated entry kept, the oldest evicted', () => {
+            assert.equal(v.status, 200);
+            assert.equal(keptFresh, 0, 'robot 1000 was refreshed by Validate and must still be cached');
+            assert.equal(evictedOld, 1, 'robot 1001 is the oldest entry and was evicted');
+        });
+    }
 
     server.close();
     if (failures) { console.error(failures + ' check(s) failed'); process.exit(1); }
