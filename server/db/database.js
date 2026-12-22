@@ -1396,6 +1396,14 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
                 ORDER BY id DESC LIMIT ?`, [streamId, afterId || 0, Math.min(200, Math.max(1, limit))])).reverse();
 }
 
+/** The newest speech rows at or before a cursor id (oldest first): the live captions feed re-reads them for late translations. */
+async function getTimelineSpeechUpTo(streamId, upToId, limit = 10) {
+    return (await all(`SELECT id, start_sec, end_sec, text, lang, text_en, created_at
+                FROM stream_timeline_events
+                WHERE stream_id = ? AND kind = 'speech' AND id <= ?
+                ORDER BY id DESC LIMIT ?`, [streamId, upToId || 0, Math.min(50, Math.max(1, limit))])).reverse();
+}
+
 /**
  * Eligible live-viewer timeline rows after a stable row-id cursor, oldest id first.
  * Only speech and sound rows are returned; text_en/lang ride along so translated speech reaches English
@@ -4618,6 +4626,7 @@ module.exports = {
     scheduleClipNotifyState, bumpClipNotifyNowState, markClipNotifiedState, getDueClipNotifies, clipAiWindow, setClipAiWindow,
     getDb, initDb, bootstrapOwner, run, get, all, tx, close,
     getTimelineSpeechSince,
+    getTimelineSpeechUpTo,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
     createDonationGoal, updateDonationGoal, deleteDonationGoal, addToDonationGoal,

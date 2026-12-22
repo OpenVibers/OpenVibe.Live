@@ -40,6 +40,7 @@ const OWN_PAGE_ONLY = new Set(['/js/popout-guests.js', '/css/popout-guests.css']
 const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/notification-ui.js', '/shared/ov-icons.js',
     '/shared/history.js', '/shared/sso-client.js', '/shared/shipped.js', '/shared/ov-linkcard.js', '/shared/ov-timeline.js', '/shared/player-prefs.js', '/shared/ov-terms.js'];
 // The first-paint subset of style.css (server/web/critical-css.js): generated, not a file in public/.
+const homeAppRow = require('./home-app-row');
 const critical = require('./critical-css');
 const glyphHtml = require('./glyphs-html');
 const CORE_CSS = '/css/style.core.css';
@@ -434,7 +435,8 @@ function fragment(name) {
     try { st = fs.statSync(file); } catch { return null; }
     const hit = _fragments.get(name);
     if (hit && hit.mtimeMs === st.mtimeMs) return hit.html;
-    const html = rewriteHtml(fs.readFileSync(file, 'utf8'));
+    const raw = fs.readFileSync(file, 'utf8');
+    const html = rewriteHtml(name === 'home' ? homeAppRow.fill(raw) : raw);
     _fragments.set(name, { html, mtimeMs: st.mtimeMs });
     return html;
 }
@@ -473,7 +475,7 @@ function document(relPath) {
  * by the hash of their exact contents instead of 'unsafe-inline'. The enforced policy (helmet in
  * server/index.js) still allows unsafe-inline; this runs alongside it so violations are reported to
  * /api/csp-report before anything is enforced. Inline event handlers (onclick=…) are still allowed
- * here — they are the next thing to remove (docs/security.md#csp).
+ * here — they are the next thing to remove (SECURITY_AUDIT.md#3-content-security-policy-status).
  */
 const _cspCache = new Map();
 function cspReportOnly(html) {
