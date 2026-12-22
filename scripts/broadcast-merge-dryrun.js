@@ -13,13 +13,22 @@
  * Live's own ancestry proof (previewBroadcastProof in server/db/database.js, the read-only twin of
  * resolveStreamBroadcastId) derives: an unlinked restart it would join, a stored join it cannot
  * prove, a join it proves but the store missed, or a part still waiting on an unresolved session.
- * Exit 0 only when the window is clean.
+ * Exit 0 only when evidence is complete and the window is clean. This report never enables joins.
  *
  *   node scripts/broadcast-merge-dryrun.js [--days 30] [--json]
  *
  * analyzeRows (pure) and collectRows (the database reads) are exported for tests.
  */
 const MAX_HOPS = 64; // mirrors BROADCAST_MAX_HOPS in server/db/database.js
+
+function usableProof(proof, id) {
+    return proof != null && typeof proof === 'object' && proof.rootId != null
+        && typeof proof.awaiting === 'boolean' && typeof proof.capped === 'boolean'
+        && Array.isArray(proof.path) && proof.path.length > 0 && proof.path.length <= MAX_HOPS + 1
+        && String(proof.path[0]) === String(id)
+        && (proof.path.length === 1 ? proof.predecessorId == null : proof.predecessorId != null
+            && String(proof.path[1]) === String(proof.predecessorId));
+}
 
 // Both timestamp shapes in the wild normalize to UTC instants: ISO with an offset is absolute,
 // but a naive 'YYYY-MM-DD HH:MM:SS' is UTC wall time (PostgreSQL text form), NOT the reader's
@@ -39,30 +48,45 @@ const msOf = (v) => {
  * rows: [{ id, user_id, managed_stream_id, broadcast_id, started_at, ended_at, created_at }]
  * (times as ms or ISO strings), closed under broadcast_id (every parent present).
  * proofs (optional): Map or object, stream id -> previewBroadcastProof(id)
- * ({ predecessorId, rootId, path, awaiting, capped }). Without one a part is checked structurally only.
+ * ({ predecessorId, rootId, path, awaiting, capped, timingBasis }). Missing proof is incomplete.
+ * Mirrored joins can be proved while their occurrence-clock durations and gaps remain unavailable.
  * Returns { chains: [{rootId, parts:[ids], minutes, spanMinutes, gapsMinutes}],
- *           anomalies: [{type, streamId, detail}], notes: [{type, streamId, detail}], ok }.
+ *           anomalies: [{type, streamId, detail}], notes: [{type, streamId, detail}], complete, ok }.
  */
 function analyzeRows(rows, proofs = null) {
-    const proofOf = (id) => (proofs instanceof Map ? proofs.get(String(id)) ?? proofs.get(Number(id)) : proofs?.[id]) || null;
+    const knownIds = new Set((rows || []).map((r) => String(r.id)));
+    const proofOf = (id) => {
+        const proof = proofs instanceof Map ? proofs.get(String(id)) ?? proofs.get(Number(id))
+            : proofs != null && Object.hasOwn(proofs, id) ? proofs[id] : null;
+        return usableProof(proof, id) && knownIds.has(String(proof.rootId))
+            && proof.path.every((part) => knownIds.has(String(part)))
+            && (proof.predecessorId == null || knownIds.has(String(proof.predecessorId))) ? proof : null;
+    };
     const anomalies = [];
     const notes = [];
     const byId = new Map();
     const norm = (rows || []).map((r) => {
+        const proof = proofOf(r.id);
+        const nativeTiming = proof?.timingBasis === 'stream-row';
+        const useRowTimes = !proof || nativeTiming;
         const o = {
             id: r.id,
             userId: r.user_id != null ? String(r.user_id) : null,
             slot: r.managed_stream_id != null ? String(r.managed_stream_id) : null,
             stored: r.broadcast_id != null ? r.broadcast_id : null,
             parent: r.broadcast_id != null && String(r.broadcast_id) !== String(r.id) ? r.broadcast_id : null,
-            start: msOf(r.started_at) ?? msOf(r.created_at),
-            end: msOf(r.ended_at),
+            start: useRowTimes ? (msOf(r.started_at) ?? msOf(r.created_at)) : null,
+            end: useRowTimes ? msOf(r.ended_at) : null,
+            proof, nativeTiming,
             endReason: r.end_reason != null ? String(r.end_reason) : null,
             deliberateEnd: r.deliberate_end != null ? Number(r.deliberate_end) : null,
         };
         byId.set(String(o.id), o);
         return o;
     });
+    const missing = norm.filter((o) => !o.proof);
+    if (missing.length) notes.push({ type: 'missing-proof', streamId: missing[0].id, count: missing.length,
+        detail: `${missing.length} part(s) lack complete ancestry evidence; this report cannot certify their joins` });
     const children = new Map();
     for (const o of norm) {
         if (o.end != null && o.start != null && o.end < o.start) {
@@ -94,6 +118,7 @@ function analyzeRows(rows, proofs = null) {
     const state = new Map(); // id -> 'visiting' | 'done'
     const walkFrom = (root) => {
         const parts = [];
+        let omittedParts = 0;
         const visit = (node, depth) => {
             const key = String(node.id);
             if (state.get(key) === 'visiting') {
@@ -105,11 +130,17 @@ function analyzeRows(rows, proofs = null) {
                 anomalies.push({ type: 'depth-capped', streamId: node.id, detail: `chain deeper than the ${MAX_HOPS}-hop walker cap` });
                 // Mark the whole tail done: it is capped, not cyclic — the leftover sweep below
                 // must never relabel an over-cap acyclic tail a closed loop.
-                const markDone = (n) => {
-                    state.set(String(n.id), 'done');
-                    for (const kid of children.get(String(n.id)) || []) if (state.get(String(kid.id)) !== 'done') markDone(kid);
-                };
-                markDone(node);
+                const remaining = [node];
+                while (remaining.length) {
+                    const n = remaining.pop();
+                    const id = String(n.id);
+                    if (state.get(id) === 'done') continue;
+                    state.set(id, 'done');
+                    omittedParts++;
+                    for (const kid of children.get(id) || []) {
+                        if (state.get(String(kid.id)) !== 'done') remaining.push(kid);
+                    }
+                }
                 return;
             }
             state.set(key, 'visiting');
@@ -118,14 +149,17 @@ function analyzeRows(rows, proofs = null) {
             state.set(key, 'done');
         };
         visit(root, 0);
-        return parts;
+        return { parts, omittedParts };
     };
 
     const roots = norm.filter((o) => o.parent == null || !byId.has(String(o.parent)));
     for (const root of roots) {
         if (state.get(String(root.id)) === 'done') continue;
-        const parts = walkFrom(root);
+        const { parts, omittedParts } = walkFrom(root);
         if (!parts.length) continue;
+        const timingAvailable = omittedParts === 0 && parts.every((p) => p.nativeTiming && p.start != null);
+        if (!timingAvailable) notes.push({ type: 'timing-unavailable', streamId: root.id,
+            detail: 'complete occurrence-clock timing was not established; no recorded minutes, span, or gaps are reported' });
         const sorted = parts.slice().sort((a, b) => (a.start ?? 0) - (b.start ?? 0));
         let minutes = 0;
         const gapsMinutes = [];
@@ -139,9 +173,11 @@ function analyzeRows(rows, proofs = null) {
                     gapsMinutes.push(Math.round(gap * 10) / 10);
                     // Live's proof decides overlap on its own clocks (an OpenRestream session's
                     // occurrence times, not the local rows' receipt times): an edge it proved is not one.
-                    const proved = proofOf(p.id)?.predecessorId != null && String(proofOf(p.id).predecessorId) === String(prev.id);
-                    if (gap < 0 && !proved) anomalies.push({ type: 'overlap', streamId: p.id, detail: `part ${p.id} starts ${-gap} min before part ${prev.id} ends` });
-                } else if (prev.end == null && p.start != null) {
+                    const proved = p.proof?.predecessorId != null && String(p.proof.predecessorId) === String(prev.id);
+                    if (gap < 0 && !proved) anomalies.push({ type: 'overlap', streamId: p.id, detail: p.nativeTiming && prev.nativeTiming
+                        ? `part ${p.id} starts ${-gap} min before part ${prev.id} ends`
+                        : `row clocks put part ${p.id} before part ${prev.id} ends; occurrence timing is unverified` });
+                } else if (prev.nativeTiming && prev.end == null && p.start != null) {
                     notes.push({ type: 'open-part', streamId: prev.id, detail: `part ${prev.id} has no ended_at but part ${p.id} follows it` });
                 }
             }
@@ -149,17 +185,19 @@ function analyzeRows(rows, proofs = null) {
         chains.push({
             rootId: root.id,
             parts: parts.map((p) => p.id),
-            minutes: Math.round(minutes * 10) / 10,
-            spanMinutes: parts[0].start != null && sorted[sorted.length - 1].end != null
+            timing: timingAvailable ? (parts.some((p) => p.end == null) ? 'ended-parts-only' : 'available') : 'unavailable',
+            minutes: timingAvailable ? Math.round(minutes * 10) / 10 : null,
+            spanMinutes: timingAvailable && sorted[sorted.length - 1].end != null
                 ? Math.round(((sorted[sorted.length - 1].end - sorted[0].start) / 60000) * 10) / 10 : null,
-            gapsMinutes,
+            gapsMinutes: timingAvailable ? gapsMinutes : null,
+            omittedParts,
         });
     }
     // Live's own ancestry proof, per part: what resolveStreamBroadcastId would issue (or has issued)
     // against what is stored. Its clocks, end markers, intervening fences and pending sessions are
     // the runtime's, not an approximation of them.
     for (const o of norm) {
-        const proof = proofOf(o.id);
+        const proof = o.proof;
         if (!proof) continue;
         const root = proof.rootId != null ? String(proof.rootId) : null;
         const via = proof.predecessorId != null ? ` (proved predecessor ${proof.predecessorId})` : '';
@@ -193,7 +231,7 @@ function analyzeRows(rows, proofs = null) {
         }
         if (cur && at.has(String(cur.id))) {
             const loop = trail.slice(at.get(String(cur.id)));
-            const members = loop.map((m) => m.id).join(' -> ');
+            const members = loop.slice(0, MAX_HOPS).map((m) => m.id).join(' -> ') + (loop.length > MAX_HOPS ? ` (and ${loop.length - MAX_HOPS} more)` : '');
             for (const m of loop) {
                 onCycle.add(String(m.id));
                 anomalies.push({ type: 'cycle', streamId: m.id, detail: `stream ${m.id} is in a closed loop with no root (${members})` });
@@ -206,7 +244,9 @@ function analyzeRows(rows, proofs = null) {
         state.set(String(o.id), 'done');
     }
     anomalies.sort((a, b) => String(a.type).localeCompare(String(b.type)) || String(a.streamId).localeCompare(String(b.streamId)));
-    return { chains, anomalies, notes, ok: anomalies.length === 0 };
+    const complete = missing.length === 0 && chains.every((c) => c.timing !== 'unavailable')
+        && !anomalies.some((a) => a.type === 'orphan' || a.type === 'awaiting-proof' || a.type === 'depth-capped');
+    return { chains, anomalies, notes, complete, ok: complete && anomalies.length === 0 };
 }
 
 const CLOSE_ROUNDS = MAX_HOPS * 2;
@@ -239,7 +279,7 @@ async function collectRows(db, since) {
                 edges.push([r.broadcast_id, r]);
             }
             const proof = proofs.get(String(r.id));
-            if (!proof) continue;
+            if (!usableProof(proof, r.id)) continue;
             for (const id of proof.path) want.add(String(id));
             if (proof.rootId != null) want.add(String(proof.rootId));
             if (proof.predecessorId != null) edges.push([proof.predecessorId, r]);
@@ -282,16 +322,24 @@ async function main() {
     const report = analyzeRows(rows, proofs);
     if (!closed) {
         report.anomalies.push({ type: 'window-unclosed', streamId: null, detail: `the window's ancestry did not close within ${CLOSE_ROUNDS} rounds: parts are missing from this report` });
+        report.complete = false;
         report.ok = false;
     }
     report.window = { days, since, rows: rows.length };
     if (asJson) console.log(JSON.stringify(report, null, 1));
     else {
         console.log(`broadcast merge dry run: ${rows.length} streams in ${days} days, ${report.chains.length} chains`);
-        for (const c of report.chains) console.log(`  chain ${c.rootId}: ${c.parts.length} parts, ${c.minutes} min recorded, gaps ${JSON.stringify(c.gapsMinutes)}`);
+        for (const c of report.chains) {
+            const size = `${c.parts.length} parts${c.omittedParts ? ` shown, ${c.omittedParts} outside the depth cap` : ''}`;
+            const timing = c.timing === 'unavailable' ? 'recording timing unavailable'
+                : `${c.minutes} min recorded${c.timing === 'ended-parts-only' ? ' in ended parts' : ''}, gaps ${JSON.stringify(c.gapsMinutes)}`;
+            console.log(`  chain ${c.rootId}: ${size}, ${timing}`);
+        }
         for (const a of report.anomalies) console.log(`  ANOMALY ${a.type} stream ${a.streamId}: ${a.detail}`);
         for (const n of report.notes) console.log(`  note ${n.type} stream ${n.streamId}: ${n.detail}`);
-        console.log(report.ok ? 'dry run clean: automatic joins may be enabled' : 'dry run NOT clean: do not enable automatic joins yet');
+        console.log(report.ok ? 'dry run clean: this report does not enable automatic joins'
+            : report.complete ? 'dry run NOT clean: keep automatic joins disabled'
+                : 'dry run INCOMPLETE: keep automatic joins disabled');
     }
     await db.close().catch(() => {});
     process.exit(report.ok ? 0 : 1);

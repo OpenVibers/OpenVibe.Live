@@ -98,14 +98,19 @@ const assert = require('node:assert/strict');
     assert.deepEqual(of(9263), [], 'an intervening part fences the earlier native part');
     assert.deepEqual(of(9272), ['unlinked-restart'], 'the session clocks prove the mirrored join');
     assert.equal(proofs.get('9272').predecessorId, 9271);
-    assert.deepEqual([...of(9281), ...of(9282)], [], 'a proved, issued mirrored chain is clean despite local receipt-time overlap');
+    assert.deepEqual([...of(9281), ...of(9282)], [], 'receipt clocks do not prove overlap in a mirrored join');
+    const mirroredChain = report.chains.find((c) => c.parts.some((id) => Number(id) === 9282));
+    assert.equal(mirroredChain.timing, 'unavailable');
+    assert.equal(mirroredChain.minutes, null);
+    assert.equal(mirroredChain.gapsMinutes, null);
     assert.deepEqual(of(9292), ['awaiting-proof'], 'an unresolved predecessor session cannot be certified');
     assert.deepEqual([...of(9301), ...of(9302)], [], 'a proved issued native chain is clean');
     assert.equal(report.ok, false);
 
-    // Only the clean chains: the window certifies clean.
-    const cleanOnly = rows.filter((r) => [9281, 9282, 9301, 9302].includes(Number(r.id)));
-    assert.equal(analyzeRows(cleanOnly, proofs).ok, true);
+    const nativeOnly = rows.filter((r) => [9301, 9302].includes(Number(r.id)));
+    assert.equal(analyzeRows(nativeOnly, proofs).ok, true);
+    const withMirror = rows.filter((r) => [9281, 9282, 9301, 9302].includes(Number(r.id)));
+    assert.equal(analyzeRows(withMirror, proofs).complete, false);
 
     console.log('broadcast-merge-dryrun-db: UTC cutoff, open parts, inferred predecessors and intervening parts read; native and mirrored joins follow Live\'s proof; read-only: passed');
     process.exit(0);

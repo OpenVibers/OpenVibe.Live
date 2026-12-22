@@ -841,7 +841,7 @@ async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
 const MERGE_DRYRUN_COLS = 's.id, s.user_id, s.managed_stream_id, s.broadcast_id, s.started_at, s.ended_at, s.created_at, s.end_reason, s.deliberate_end';
 async function previewBroadcastProof(streamId) {
     const rows = await all(`${broadcastPath(true)}
-        SELECT p.id, p.depth,
+        SELECT p.id, p.depth, p.openre_bound,
                CASE WHEN oldest.depth = 0 THEN oldest.id ELSE COALESCE(oldest.broadcast_id, oldest.id) END AS root_id,
                oldest.openre_session_id IS NOT NULL AND oldest.openre_state NOT IN ('ended', 'failed') AS awaiting,
                oldest.depth = ${BROADCAST_MAX_HOPS} AND oldest.broadcast_id IS NULL AS capped
@@ -855,6 +855,8 @@ async function previewBroadcastProof(streamId) {
         path: rows.map((r) => Number(r.id)),
         awaiting: Boolean(last.awaiting),
         capped: Boolean(last.capped),
+        // A mirrored edge can be proved even when this report does not carry both occurrence endpoints.
+        timingBasis: rows[0].openre_bound === false ? 'stream-row' : 'unavailable',
     };
 }
 /**

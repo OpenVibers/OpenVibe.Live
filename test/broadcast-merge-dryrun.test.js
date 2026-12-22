@@ -15,12 +15,13 @@ const row = (id, over = {}) => ({
     started_at: T(id * 100), ended_at: T(id * 100 + 50), created_at: T(id * 100), ...over,
 });
 const types = (r) => r.anomalies.map((a) => a.type);
+const proof = (id, predecessorId, rootId, extra = {}) => [String(id), { id, predecessorId, rootId, path: predecessorId == null ? [id] : [id, predecessorId], awaiting: false, capped: false, timingBasis: 'stream-row', ...extra }];
 
 let r = analyzeRows([
     row(1),
     row(2, { broadcast_id: 1, started_at: T(160), ended_at: T(210) }),
-    row(3, { broadcast_id: 2, started_at: T(220), ended_at: T(400) }),
-]);
+    row(3, { broadcast_id: 1, started_at: T(220), ended_at: T(400) }),
+], new Map([proof(1, null, 1), proof(2, 1, 1), proof(3, 2, 1)]));
 assert.strictEqual(r.ok, true, `a clean restarted chain merges (${JSON.stringify(r.anomalies)})`);
 assert.strictEqual(r.chains.length, 1);
 assert.deepStrictEqual(r.chains[0].parts, [1, 2, 3]);
@@ -57,10 +58,20 @@ assert.ok(!r.anomalies.some((a) => a.type === 'cycle'), `an over-cap acyclic tai
 // part's stored broadcast with the proof's root, it no longer guesses candidates from local times.
 // The database side (previewBroadcastProof on real native and OpenRestream rows) is
 // test/broadcast-merge-dryrun-db.test.js.
-const proof = (id, predecessorId, rootId, extra = {}) => [String(id), { id, predecessorId, rootId, path: predecessorId == null ? [id] : [id, predecessorId], awaiting: false, capped: false, ...extra }];
 const unlinked = [row(1, { started_at: T(100), ended_at: T(150) }), row(2, { started_at: T(160), ended_at: T(210) })];
 r = analyzeRows(unlinked);
-assert.strictEqual(r.ok, true, 'without a proof a pair of unlinked parts is never guessed into one broadcast');
+assert.equal(r.ok, false, 'no proof cannot certify an unlinked pair');
+assert.equal(r.complete, false);
+assert.equal(r.chains.length, 2, 'unproved links are not invented');
+assert.equal(r.notes.find((n) => n.type === 'missing-proof').count, 2);
+assert.equal(r.chains[0].minutes, null, 'an unproved row clock is not presented as recorded minutes');
+const oneProof = analyzeRows(unlinked, new Map([proof(1, null, 1), ['2', null]]));
+assert.equal(oneProof.complete, false);
+assert.equal(oneProof.notes.find((n) => n.type === 'missing-proof').count, 1);
+const missingReference = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, 1, 1, { path: [2, 999, 1] })]));
+assert.equal(missingReference.ok, false, 'proof references outside the collected window are incomplete');
+const malformed = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, 1, 1, { path: [2], awaiting: undefined })]));
+assert.equal(malformed.complete, false, 'partial proof fields cannot certify a result');
 r = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, 1, 1)]));
 assert.deepStrictEqual(types(r), ['unlinked-restart'], `an unlinked part the proof joins fails (${JSON.stringify(r.anomalies)})`);
 r = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, null, 2)]));
@@ -72,9 +83,16 @@ assert.deepStrictEqual(types(r), ['missed-join'], `a part stored as new that the
 r = analyzeRows(unlinked, new Map([proof(1, null, 1), proof(2, 1, 1, { awaiting: true })]));
 assert.deepStrictEqual(types(r), ['awaiting-proof'], 'a part waiting on an unresolved session cannot be certified');
 // Overlap on local receipt times is not an overlap when the proof (session clocks) proved the edge.
-const mirrored = [row(1), row(2, { broadcast_id: 1, started_at: T(140), ended_at: T(190) })];
+// Occurrence was 10:00–10:30 and 10:32–11:00 (+2 minutes, 58 min total), but only topology is proved.
+const mirrored = [row(1, { broadcast_id: 1, started_at: T(600), ended_at: T(635) }),
+    row(2, { broadcast_id: 1, started_at: T(630), ended_at: T(660) })];
 assert.deepStrictEqual(types(analyzeRows(mirrored)), ['overlap']);
-assert.strictEqual(analyzeRows(mirrored, new Map([proof(1, null, 1), proof(2, 1, 1)])).ok, true, 'a proved edge is not an overlap');
+const mirrorReport = analyzeRows(mirrored, new Map([proof(1, null, 1, { timingBasis: 'unavailable' }), proof(2, 1, 1, { timingBasis: 'unavailable' })]));
+assert.deepStrictEqual(types(mirrorReport), [], 'unavailable occurrence clocks do not imply overlap');
+assert.deepStrictEqual(mirrorReport.chains[0], { rootId: 1, parts: [1, 2], timing: 'unavailable', minutes: null, spanMinutes: null, gapsMinutes: null, omittedParts: 0 });
+assert.equal(mirrorReport.complete, false);
+assert.equal(mirrorReport.ok, false);
+assert.ok(mirrorReport.notes.some((n) => n.type === 'timing-unavailable'));
 
 // Cycles name their members only; a part that links into a loop is acyclic (noted, not marked).
 r = analyzeRows([row(1, { broadcast_id: 2 }), row(2, { broadcast_id: 1 }), row(3, { broadcast_id: 1 }), row(4, { broadcast_id: 3 })]);
@@ -96,21 +114,30 @@ assert.ok(types(r).includes('forward-link'), `linking forward to a later stream 
 r = analyzeRows([
     row(1, { started_at: '2026-01-01 01:40:00', ended_at: '2026-01-01 02:24:00', created_at: '2026-01-01 01:40:00' }),
     row(2, { broadcast_id: 1, started_at: '2026-01-01 02:28:00', ended_at: '2026-01-01 03:00:00', created_at: '2026-01-01 02:28:00' }),
-]);
+], new Map([proof(1, null, 1), proof(2, 1, 1)]));
 assert.strictEqual(r.ok, true, `naive-UTC rows merge cleanly (${JSON.stringify(r.anomalies)})`);
 assert.deepStrictEqual(r.chains[0].gapsMinutes, [4], 'the 4-minute gap reads as 4 minutes, not a zone-skewed hour count');
 r = analyzeRows([row(1, { started_at: '2026-01-01T03:00:00Z', ended_at: '2026-01-01 02:00:00' })]);
 assert.deepStrictEqual(types(r), ['negative-duration'], 'a mixed-format negative duration is flagged, not skipped');
 
 r = analyzeRows([]);
-assert.deepStrictEqual(r, { chains: [], anomalies: [], notes: [], ok: true }, 'an empty window is clean');
+assert.deepStrictEqual(r, { chains: [], anomalies: [], notes: [], complete: true, ok: true }, 'an empty window is clean');
 
-r = analyzeRows([row(1, { ended_at: null }), row(2, { broadcast_id: 1, started_at: T(160), ended_at: T(210) })]);
+r = analyzeRows([row(1, { ended_at: null }), row(2, { broadcast_id: 1, started_at: T(160), ended_at: T(210) })], new Map([proof(1, null, 1), proof(2, 1, 1)]));
 assert.strictEqual(r.ok, true, 'a still-open part with a successor is a note, not a failure');
 assert.ok(r.notes.some((n) => n.type === 'open-part'), `open part noted (${JSON.stringify(r.notes)})`);
 
-r = analyzeRows([row(1), row(2, { broadcast_id: 1 }), row(3, { broadcast_id: 1 })]);
+r = analyzeRows([row(1), row(2, { broadcast_id: 1 }), row(3, { broadcast_id: 1 })], new Map([proof(1, null, 1), proof(2, 1, 1), proof(3, 2, 1)]));
 assert.strictEqual(r.ok, true);
 assert.ok(r.notes.some((n) => n.type === 'fan-out'), 'two parts on one parent is noted');
 
-console.log('broadcast-merge-dryrun: clean chain merges with gaps; orphan/cycle members/cross-link/overlap/negative/depth/proof disagreements fail; open-part and fan-out noted; empty window clean: passed');
+const long = Array.from({ length: 14000 }, (_, i) => row(i + 1, { broadcast_id: i || null, started_at: i * 60000, ended_at: i * 60000 + 30000 }));
+const bounded = analyzeRows(long);
+assert.equal(bounded.ok, false);
+assert.equal(bounded.complete, false);
+assert.deepStrictEqual(types(bounded), ['depth-capped']);
+assert.equal(bounded.chains[0].parts.length, MAX_HOPS + 1);
+assert.equal(bounded.chains[0].omittedParts, 14000 - MAX_HOPS - 1);
+assert.equal(bounded.chains[0].minutes, null);
+assert.ok(JSON.stringify(bounded).length < 3000, 'structured output stays bounded for a 14,000-part history');
+console.log('broadcast-merge-dryrun: deep bounds, incomplete evidence, native timing and anomaly controls passed');
