@@ -140,7 +140,7 @@ const refuse = (name, message) => () => Promise.reject(err(name, message));
 const cam = (opts) => new FakeStream([track('video', opts)]);
 const mic = (opts) => new FakeStream([track('audio', opts)]);
 const both = (v, a) => new FakeStream([track('video', v), track('audio', a)]);
-const black = () => ({ mean: 2, p90: 4, p95: 5 });
+const black = () => ({ mean: 2, p90: 4, p95: 5, p99: 7 });
 const soundOnlyGum = (c) => (c.video ? Promise.reject(err('NotReadableError', 'Could not start video source')) : Promise.resolve(mic()));
 const defaultGum = (c) => Promise.resolve(c.video ? (c.audio ? both({ frames: 30 }, {}) : cam({ frames: 30 })) : mic());
 
@@ -442,6 +442,9 @@ async function check(name, fn) {
         const cantReadPixels = studio({ luma: () => null });
         await cantReadPixels.createNewStream();
         assert.strictEqual(cantReadPixels.calls.posts.length, 1, 'a decoded frame with unreadable pixels is not called black');
+        const coarseOnly = studio({ luma: () => ({ mean: 2, p90: 4, p95: 5 }) });
+        await coarseOnly.createNewStream();
+        assert.strictEqual(coarseOnly.calls.posts.length, 1, 'a low average without black-percentile evidence is not called black');
     });
 
     await check('a camera that works with a dead microphone goes out, and says it has no sound', async () => {
