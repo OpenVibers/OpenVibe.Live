@@ -85,6 +85,8 @@ function fixture() {
 
 const app = express();
 app.get('/featured.js', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/js/home-featured.js')));
+// flv.js's script request never answers: a stalled load is the start deadline's to end.
+app.get('/js/vendor/flv-1.6.2.min.js', () => {});
 app.get('/featured.css', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/css/features/featured.css')));
 for (const file of ['ov-labels.js', 'ov-labels.css']) {
     app.get('/' + file, (_req, res) => res.sendFile(path.join(path.dirname(require.resolve('openvibe-shared')), file)));
@@ -377,6 +379,93 @@ async function exercise() {
                 await settle();
                 check(video() !== pending, 'a fresh relay after visibility recovery');
                 await playable();
+            }
+        });
+    }
+    // 12-22 review (2): flv.js's script load is part of the start, so a load that stalls ends at the 10 s deadline.
+    await run('FLV stalled script load obeys the start deadline', async () => {
+        const flv = window.flvjs;
+        try {
+            delete window.flvjs;
+            await mount(null, '', false, 'rtmp');
+            const script = one('script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]');
+            check(script && !video(), 'the relay waits for flv.js');
+            fire(10000);
+            await settle();
+            still();
+            fire(4000);
+            await settle();
+            check(document.querySelectorAll('script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]').length === 1 && !video(), 'the retry waits on the same script');
+            window.flvjs = flv;
+            script.dispatchEvent(new Event('load'));
+            await settle();
+            await playable();
+        } finally {
+            window.flvjs = flv;
+            one('script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]')?.remove();
+        }
+    });
+    // 12-22 review (3): a refused play() keeps the still (no paused frame with a sound control) and the card retries.
+    await run('FLV autoplay refusal keeps the still', async () => {
+        const proto = HTMLMediaElement.prototype;
+        const play = proto.play;
+        try {
+            proto.play = async function () { window.refused = this; throw new DOMException('autoplay refused', 'NotAllowedError'); };
+            await mount(null, '', false, 'rtmp');
+            await settle();
+            const pending = window.refused;
+            check(pending?.engine, 'the relay asked to play');
+            check(!pending?.isConnected && pending.engine.destroyed, 'a refused start is released');
+            still();
+            await frame(pending);
+            still();
+            proto.play = play;
+            fire(4000);
+            await settle();
+            await playable();
+        } finally {
+            proto.play = play;
+        }
+    });
+    // 12-22 review (4): a decoder that throws while it is built or torn down leaves nothing behind.
+    await run('FLV decoder construction failure', async () => {
+        const create = flvjs.createPlayer;
+        try {
+            flvjs.createPlayer = () => { throw new Error('decoder construction failed'); };
+            await mount(null, '', false, 'rtmp');
+            check(!one('.hf-media video'), 'no hidden video is left behind');
+            still();
+            flvjs.createPlayer = create;
+            fire(4000);
+            await settle();
+            await playable();
+        } finally {
+            flvjs.createPlayer = create;
+        }
+    });
+    for (const cause of ['Hide', 'deadline']) {
+        await run('FLV unload failure on ' + cause, async () => {
+            const create = flvjs.createPlayer;
+            try {
+                flvjs.createPlayer = (...args) => Object.assign(create(...args), {
+                    unload() { throw new Error('unload failed'); },
+                    detachMediaElement() { this.detached = true; },
+                });
+                await mount(null, '', false, 'rtmp');
+                const pending = video();
+                if (cause === 'Hide') one('.hf-hide').click();
+                else fire(10000);
+                await settle();
+                check(!pending.isConnected && pending.engine.detached && pending.engine.destroyed, 'every teardown step runs past a failing unload');
+                flvjs.createPlayer = create;
+                if (cause === 'deadline') {
+                    still();
+                    fire(4000);
+                    await settle();
+                    await playable();
+                }
+            } finally {
+                flvjs.createPlayer = create;
             }
         });
     }

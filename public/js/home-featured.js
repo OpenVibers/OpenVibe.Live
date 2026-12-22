@@ -95,16 +95,23 @@
     // still until the relay delivers a picture; a relay that errors or sends nothing for 10 s is released and retried
     // (startPlayer); and any cancellation (Next, Hide, page exit, a hidden tab, scrolled away) releases it at once, so a
     // late frame can neither show a black box nor install a sound control.
+    // 12-22 review: the 10 s deadline covers the whole start, flv.js's script load included (a script that never
+    // arrives is a start that never arrives); a refused play() is a failed start, so the still stays the picture and
+    // the card retries instead of showing a paused frame with a sound control; and a decoder that throws while it is
+    // built or torn down still leaves no hidden video, network reader or listener behind.
+    const FLV_SRC = '/js/vendor/flv-1.6.2.min.js';
     async function playFlv(url, media, signal) {
-        if (typeof flvjs === 'undefined') await loadScript('/js/vendor/flv-1.6.2.min.js', signal);
-        signal.throwIfAborted();
-        if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw Object.assign(new Error('flv unsupported'), { permanent: true });
-        const video = document.createElement('video');
-        video.muted = true; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
-        video.className = 'hf-pending';
-        media.appendChild(video);
-        const player = flvjs.createPlayer({ type: 'flv', url, isLive: true }, { enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 20, autoCleanupMinBackwardDuration: 8 });
-        function destroy() { try { player.pause(); player.unload(); player.detachMediaElement(); player.destroy(); } catch { /* */ } video.remove(); }
+        let video = null;
+        let player = null;
+        function destroy() {
+            const p = player;
+            player = null;
+            // Each step on its own: a step that throws (flv.js's unload on a half-open source) must not skip the rest.
+            for (const step of ['pause', 'unload', 'detachMediaElement', 'destroy']) {
+                try { p?.[step](); } catch { /* the next step still runs */ }
+            }
+            video?.remove();
+        }
         let deadline;
         try {
             await new Promise((resolve, reject) => {
@@ -113,7 +120,7 @@
                 const fail = (detail) => {
                     if (signal.aborted) return;
                     console.warn('[Featured] The live feed failed:', detail || 'video error');
-                    if (st.player?.video === video) scheduleRetry();
+                    if (video && st.player?.video === video) scheduleRetry();
                     else reject(new Error('flv: playback failed'));
                 };
                 const frameReady = () => {
@@ -121,20 +128,34 @@
                 };
                 deadline = setTimeout(() => reject(new Error('flv: no first frame')), 10000);
                 signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-                player.on('error', (errType, errDetail) => fail(`${errType} ${errDetail || ''}`.trim()));
-                video.addEventListener('error', () => fail(), { signal });
-                video.addEventListener('loadeddata', frameReady, { signal });
-                video.addEventListener('canplay', frameReady, { signal });
-                video.addEventListener('resize', frameReady, { signal });
-                player.attachMediaElement(video);
-                player.load();
-                video.play().catch(() => { /* muted autoplay is allowed; a refusal only means no sound */ });
+                async function attach() {
+                    if (typeof flvjs === 'undefined') await loadScript(FLV_SRC, signal);
+                    // The script may finish after the card or its first-frame deadline is gone.
+                    if (!deadline || signal.aborted) return;
+                    if (typeof flvjs === 'undefined' || !flvjs.isSupported()) throw Object.assign(new Error('flv unsupported'), { permanent: true });
+                    video = document.createElement('video');
+                    video.muted = true; video.autoplay = true; video.playsInline = true; video.setAttribute('playsinline', '');
+                    video.className = 'hf-pending';
+                    media.appendChild(video);
+                    player = flvjs.createPlayer({ type: 'flv', url, isLive: true }, { enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 20, autoCleanupMinBackwardDuration: 8 });
+                    player.on('error', (errType, errDetail) => fail(`${errType} ${errDetail || ''}`.trim()));
+                    video.addEventListener('error', () => fail(), { signal });
+                    video.addEventListener('loadeddata', frameReady, { signal });
+                    video.addEventListener('canplay', frameReady, { signal });
+                    video.addEventListener('resize', frameReady, { signal });
+                    player.attachMediaElement(video);
+                    player.load();
+                    // A refusal is a start that did not happen (an AbortError is only a pause or teardown cutting it short).
+                    video.play().catch((err) => { if (err?.name !== 'AbortError') fail(`play refused: ${err?.name || err}`); });
+                }
+                attach().catch(reject);
             });
         } catch (err) {
             destroy();
             throw err;
         } finally {
             clearTimeout(deadline);
+            deadline = 0;
         }
         video.classList.remove('hf-pending');
         return {
