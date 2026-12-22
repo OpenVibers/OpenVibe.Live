@@ -3,8 +3,9 @@
  * A Kick/Twitch/YouTube viewer's !word reaches the channel's robot stage (12-10, Maticus's write-up: chat commands as
  * inputs "in Kick/Twitch chat through the relay"). A relayed line that starts with !word, on a stream whose channel is
  * bound to a robot, goes to OpenVibe.Bot's POST /robots/:id/stage/chat as { word, relay: { platform, name } } with no
- * X-OV-Subject (Bot plays it as a guest player). At most one a second per name; other lines and robot-less channels send
- * nothing; a relay line still reaches Chat as before.
+ * X-OV-Subject (Bot plays it as a guest player). The robot is the one the stream's slot shows (its own, none, or the
+ * channel's). At most one a second per name; other lines and robot-less streams send nothing; a relay line still reaches
+ * Chat as before.
  *
  *   node test/relay-stage-words.test.js
  */
@@ -35,8 +36,12 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     Object.assign(process.env, { OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_NETWORK_INTERNAL_URL: url, LIVE_BOT_INTERNAL_URL: url });
     const db = require('../server/db/database');
     const lookups = [];
-    db.getStreamById = async (id) => { lookups.push(id); return id === 7 ? { id: 7, user_id: 70 } : id === 8 ? { id: 8, user_id: 80 } : null; };
+    // Stream 7 follows the channel's robot; 9 and 10 are the same channel's other slots: 9 shows no robot, 10 another one.
+    const STREAMS = { 7: { id: 7, user_id: 70 }, 8: { id: 8, user_id: 80 }, 9: { id: 9, user_id: 70, managed_stream_id: 90 }, 10: { id: 10, user_id: 70, managed_stream_id: 100 } };
+    const SLOTS = { 90: { bot_attach: JSON.stringify({ robot_id: null }) }, 100: { bot_attach: JSON.stringify({ robot_id: 'rob_crab2' }) } };
+    db.getStreamById = async (id) => { lookups.push(id); return STREAMS[id] || null; };
     db.getChannelByUserId = async (uid) => (uid === 70 ? { user_id: 70, bot_robot_id: 'rob_tank1' } : uid === 80 ? { user_id: 80, bot_robot_id: null } : null);
+    db.get = async (sql, params) => (/FROM managed_streams/.test(sql) ? SLOTS[params[0]] || null : null);
     const relay = require('../server/integrations/chat-relay-service');
     const bridge = { platform: 'kick', streamId: 7 };
     try {
@@ -61,6 +66,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             for (const line of ['hello !left', '!', '! left', '!' + 'x'.repeat(41), '!left!now']) assert.strictEqual(await relay._relayStageWord(bridge, 'Third', line), null, line);
             assert.strictEqual(await relay._relayStageWord({ platform: 'twitch', streamId: 8 }, 'Fourth', '!left'), null, 'no robot on that channel');
             assert.strictEqual(seen.length, n);
+        });
+
+        await check('the robot the stream\'s slot shows: none sends nothing, another robot gets the word (robots per stream)', async () => {
+            const n = seen.length;
+            assert.strictEqual(await relay._relayStageWord({ platform: 'kick', streamId: 9 }, 'SlotFan', '!left'), null, 'a slot with no robot');
+            assert.strictEqual(seen.length, n, 'the channel\'s robot heard nothing');
+            assert.ok(await relay._relayStageWord({ platform: 'kick', streamId: 10 }, 'SlotFan', '!left'));
+            assert.strictEqual(seen.at(-1).url, '/api/v1/robots/rob_crab2/stage/chat');
         });
 
         await check('a relayed line still reaches Chat, and its !word reaches the stage', async () => {

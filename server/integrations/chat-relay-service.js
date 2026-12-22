@@ -37,7 +37,8 @@ const welcomedRelayUsers = new Set();
 const WELCOMED_MAX = 5000;
 // A relay viewer's !word on the channel's robot stage (12-10, Maticus's write-up: chat commands as inputs "in Kick/Twitch
 // chat through the relay"). OpenVibe.Bot plays it as a guest player named by platform and name, where the game lets
-// guests play. At most one a second per name; a stream's robot is looked up at most once a minute.
+// guests play. At most one a second per name; a stream's robot (its slot's, else the channel's) is looked up at most once
+// a minute.
 const RELAY_WORD_MS = 1000;
 const relayWordAt = new Map();
 const STREAM_ROBOT_MS = 60 * 1000;
@@ -440,7 +441,10 @@ class ChatRelayService {
         if (!hit || now - hit.at > STREAM_ROBOT_MS) {
             const stream = await db.getStreamById(bridge.streamId);
             const channel = stream && stream.user_id ? await db.getChannelByUserId(stream.user_id) : null;
-            hit = { robotId: (channel && channel.bot_robot_id) || null, at: now };
+            // The robot this stream's slot shows (12-12, robots per stream): its own, none, or the channel's. A word from
+            // a stream whose slot shows no robot, or another one, never plays the channel's robot's stage.
+            const slot = channel && stream.managed_stream_id ? await db.get('SELECT bot_attach FROM managed_streams WHERE id = ?', [stream.managed_stream_id]) : null;
+            hit = { robotId: channel ? require('../bot/embed').robotFor(channel, slot) : null, at: now };
             streamRobot.set(bridge.streamId, hit);
             if (streamRobot.size > 2000) streamRobot.delete(streamRobot.keys().next().value);
         }
