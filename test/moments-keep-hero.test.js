@@ -27,7 +27,7 @@ console.warn = () => {};
 
     // The save goes through it.
     const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'ai', 'ai-moments-job.js'), 'utf8');
-    assert.match(src, /const shown = keepHeroFull\(moments\.map\(\(m\) => heroStamp\(m, poolByVod\.get\(m\.vodId\)\)\), prev\.moments, TARGET_N, stillFresh\);\s*await db\.setState\(SETTING, JSON\.stringify\(\{ moments: shown,/);
+    assert.match(src, /const carried = await _rejudge\(prev\.moments, \{ healthy: true \}\);\s*const savedAt = Date\.now\(\);\s*const shown = keepHeroFull\(moments\.map\(\(m\) => heroStamp\(m, poolByVod\.get\(m\.vodId\), savedAt\)\), carried, TARGET_N, \(m\) => Number\(m\.freshUntil\) > savedAt\);\s*await db\.setState\(SETTING, JSON\.stringify\(\{ moments: shown,/);
 
     // Every job's command line opens the database first, as a script: the serving pool, no migrations, no boot recovery.
     for (const f of ['ai-moments-job.js', 'auto-clip-job.js']) {

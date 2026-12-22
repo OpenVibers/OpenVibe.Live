@@ -133,17 +133,11 @@ async function heroMedia() {
         }
     } catch { /* */ }
     // AI "crazy moments" — daily-rotated standout frames from the AI memory data, deep-linking
-    // to the exact VOD timestamp (populated by ai-moments-job).
-    try {
-        const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        for (const m of (hm.moments || [])) {
-            if (!m || !m.vodId) continue;
-            items.push({
-                kind: 'moment', title: m.title || 'AI Moment', thumbnail: _loadableShot(m.thumbnail, m.pasteSlug),
-                href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username,
-            });
-        }
-    } catch { /* */ }
+    // to the exact VOD timestamp (populated by ai-moments-job). Only those heroMoments may show; this collage is kept
+    // for a while (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments).
+    for (const m of await heroMoments()) {
+        items.push({ kind: 'moment', title: m.title, thumbnail: m.thumbnail, href: m.href, username: m.username, expires_in: m.expires_in });
+    }
     // The front page keeps its titles clean (owner, 2026-10-31: profanity is fine everywhere but the home page); an item
     // with a sweary title is simply not in the collage. Then shuffle for variety per request.
     const { frontPageOk } = require('./front-page-text');
@@ -152,14 +146,44 @@ async function heroMedia() {
 
 // The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used
 // for the full-bleed hero BACKGROUND that cross-fades through them.
-async function heroMoments() {
+//
+// Read from the stored set at every call, never from a kept copy, and only what may be shown at this instant: a moment
+// the job confirmed (ai-moments-job.js stamps freshUntil: the freshness policy's deadline, 48 hours after its stream
+// ended, and at most 15 minutes past its last confirmation that the VOD and its paste are still up), whose channel has
+// not turned the AI off since (read now; an unreadable opt-out shows nothing). A moment without freshUntil has no known
+// age and is not shown. Each carries expires_in (ms from now), so a page drawn from it retires it on time (app-home.js).
+async function heroMoments({ now = Date.now() } = {}) {
     try {
         const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        return (hm.moments || [])
-            .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
-            .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''))
-            .map(m => ({ title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username }));
+        const due = (Array.isArray(hm && hm.moments) ? hm.moments : [])
+            .filter((m) => m && m.vodId && m.userId != null && Number.isFinite(Number(m.freshUntil)) && Number(m.freshUntil) > now);
+        if (!due.length) return [];
+        const channels = await db.getChannelsByUserIds(due.map((m) => Number(m.userId)));
+        const optedIn = (m) => { const c = channels[Number(m.userId)]; return !c || c.ai_derivation_enabled == null || Number(c.ai_derivation_enabled) !== 0; };
+        return due.filter(optedIn)
+            .map(m => ({ ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) }))
+            .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''))
+            .map(m => ({ title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username, expires_in: Number(m.freshUntil) - now }));
     } catch { return []; }
+}
+
+/**
+ * A kept hero or pulse answer with its AI moments as they are now (heroMoments): a moment that left the stored set,
+ * ran out or was opted out since the answer was built leaves the background and the collage, an emptied set is empty,
+ * and every moment's expires_in is counted from this answer.
+ */
+function _withLiveMoments(payload, moments) {
+    const live = new Map(moments.map((m) => [m.href, m]));
+    const media = Array.isArray(payload.media)
+        ? payload.media.filter((it) => !it || it.kind !== 'moment' || live.has(it.href))
+            .map((it) => (it && it.kind === 'moment' ? { ...it, expires_in: live.get(it.href).expires_in } : it))
+        : payload.media;
+    return { ...payload, media, moments };
+}
+/** Seconds a shared cache may keep an answer: no longer than its first AI moment may still be shown. */
+function _momentsMaxAge(moments, seconds) {
+    const soonest = Math.min(...moments.map((m) => m.expires_in));
+    return Number.isFinite(soonest) ? Math.max(0, Math.min(seconds, Math.floor(soonest / 1000))) : seconds;
 }
 
 const { publicOk } = require('../ai/hero-copy');
@@ -464,7 +488,7 @@ async function buildHero(timing) {
     let a = Date.now();
     // 24h viewer trend for the hero sparkline (sampled every 5 min by the sampler).
     try { stats.viewerTrend = await db.getViewerTrend(24, 48); } catch { stats.viewerTrend = []; }
-    const payload = { stats, media: mediaItems, moments: await heroMoments() };
+    const payload = { stats, media: mediaItems };   // the moments are read when the answer is sent (_withLiveMoments)
     if (timing) { timing.local = Date.now() - a; timing.total = Date.now() - t0; }
     return payload;
 }
@@ -491,11 +515,11 @@ router.get('/hero', async (req, res) => {
         res.set('Cache-Control', 'no-store');
         // An older client still expects numeric Chat fields during mixed-version deploys.
         const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
-        const [hit, slogans, chatCounts] = await Promise.all([heroPayload(), heroSlogans(), counts]);
+        const [hit, slogans, chatCounts, moments] = await Promise.all([heroPayload(), heroSlogans(), counts, heroMoments()]);
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
         const stats = { ...hit.payload.stats, ...chatCounts };
-        res.json({ ...hit.payload, stats, slogans });
+        res.json({ ..._withLiveMoments(hit.payload, moments), stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -568,15 +592,20 @@ let _pulseCache = { at: 0, data: null };
 let _pulseBuilding = null;
 router.get('/pulse', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=30');
+        // A kept pulse is sent with its AI moments as they are now, and no cache keeps it past the first one's deadline.
+        const send = async (data) => {
+            const moments = (await heroMoments()).slice(0, 10);
+            res.set('Cache-Control', `public, max-age=${_momentsMaxAge(moments, 30)}`);
+            return res.json({ ...data, moments });
+        };
         const age = Date.now() - _pulseCache.at;
-        if (_pulseCache.data && age < 30_000) return res.json(_pulseCache.data);
+        if (_pulseCache.data && age < 30_000) return await send(_pulseCache.data);
         if (!_pulseBuilding) {
             _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
             _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
         }
-        if (_pulseCache.data && age < 10 * 60_000) return res.json(_pulseCache.data);
-        res.json(await _pulseBuilding);
+        if (_pulseCache.data && age < 10 * 60_000) return await send(_pulseCache.data);
+        await send(await _pulseBuilding);
     } catch (err) {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
@@ -667,7 +696,7 @@ async function buildPulse() {
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
     pulse.dailyFinished = Number(quest && quest.quest && quest.quest.finished_today) || 0;
-    pulse.moments = (await heroMoments()).slice(0, 10);
+    // pulse.moments: read when the pulse is sent (GET /pulse), not kept with it.
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,

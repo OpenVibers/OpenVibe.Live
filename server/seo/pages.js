@@ -745,11 +745,8 @@ async function _homeMeta() {
         }),
         ...lists,
     ];
-    // The hero's first AI-moment frame is the page's largest paint; named here, it is fetched with the HTML and
-    // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
-    let heroImage = null;
-    try { const first = (await require('../home/routes').heroMoments())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
-    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
+    // The hero's first AI-moment frame is put in when the page is sent (_homeHeroFrame), never kept with this cached page.
+    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
@@ -1123,6 +1120,29 @@ function _summary(meta) {
     return seo.pageSummary({ title: meta.title, summary: meta.description, url: abs(meta.ogUrlPath || meta.canonicalPath || '/') }).html;
 }
 
+/**
+ * The home's first AI-moment frame, the page's largest paint: named in the HTML, it is fetched with it and painted with
+ * the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP). It is read for each page
+ * sent (home/routes.js heroMoments: only a moment that may be shown at this instant), never kept with the cached page,
+ * so a moment past its 48 hours, withdrawn or opted out is not painted from a page built before. → a plain https URL or
+ * null.
+ */
+async function _homeHeroImage() {
+    try {
+        const first = (await require('../home/routes').heroMoments())[0];
+        return first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null;
+    } catch { return null; }
+}
+/** The first hero layer showing a frame (the same background app-home.js gives it). */
+function _heroLayer(html, image) {
+    return html.replace('<div class="hero-bg-layer"></div>', () => `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${esc(image)}&quot;)"></div>`);
+}
+/** The home page as sent: its first hero frame preloaded in the head and on the first layer, when there is one. */
+function _homeHeroFrame(html, image) {
+    if (!image) return html;
+    return _heroLayer(html.replace(/<\/head>/i, () => `    <link rel="preload" as="image" href="${esc(image)}" fetchpriority="high">\n</head>`), image);
+}
+
 function _homeHero(html, batch, stats) {
     if (batch?.state === 'disabled') {
         html = html.replace('id="hero-tagline-static"', `id="hero-tagline-static" data-hero-observed-at="${batch.observed_at}" data-hero-withdrawn="true"`);
@@ -1252,7 +1272,7 @@ function render(meta, urlPath) {
     // it summarises the same content the SPA renders.
     if (meta.snapshot) html = _prerender(html, meta.snapshot + _summary(meta));
     // The first hero layer shows that frame already (the same background app-home.js gives it).
-    if (meta.heroImage) html = html.replace('<div class="hero-bg-layer"></div>', `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${esc(meta.heroImage)}&quot;)"></div>`);
+    if (meta.heroImage) html = _heroLayer(html, meta.heroImage);
     return html;
 }
 
@@ -1395,6 +1415,7 @@ async function middleware(req, res, next) {
     const noStore = req.liveIdentity || req.liveLocalProfile;
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
+    const homeFrame = homeCopy ? _within(_homeHeroImage(), LIST_WAIT_MS) : null;
     const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
@@ -1402,6 +1423,8 @@ async function middleware(req, res, next) {
             const batch = await homeCopy;
             const stats = homeStats ? { ...homeStats, ...await homeCounts } : null;
             html = _homeHero(html, batch, stats);
+            const frame = await homeFrame;
+            html = _homeHeroFrame(html, frame === _TIMED_OUT ? null : frame);
         }
         const csp = assets.cspReportOnly(html);
         // Rendering (or preparing a cached page) may have crossed the glossary's
@@ -1453,4 +1476,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
