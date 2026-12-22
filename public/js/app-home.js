@@ -2025,15 +2025,18 @@ function _renderHomePulse(p) {
             // The two clocks start when the picture is asked for (the review, 12-22): a lazy picture off screen is not
             // requested until it nears the view, so counting from the render made its first request the retry, and a stuck
             // one was then never asked again. A lazy picture is requested before it is in view, so in view = asked for.
+            // Loaded means the load event or a complete image, not a width (the review, 12-22): the width is known as soon
+            // as the picture's header arrives, so a picture whose body stalled after it read as loaded and was never asked
+            // again.
             const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
-            let late = 0, stuck = 0, started = false, seen = null;
+            let late = 0, stuck = 0, started = false, seen = null, loaded = false;
             const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
-            const shown = () => { settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            const shown = () => { loaded = true; settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
             const asked = () => {
                 if (started) return;
                 started = true;
                 late = setTimeout(standIn, 1000);
-                stuck = setTimeout(() => { if (img.isConnected && !img.naturalWidth) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
+                stuck = setTimeout(() => { if (img.isConnected && !loaded && !(img.complete && img.naturalWidth)) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
             };
             _faceTint(face, person);
             img.onload = shown;

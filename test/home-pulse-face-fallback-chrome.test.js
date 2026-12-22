@@ -28,6 +28,15 @@ assert.ok(start >= 0 && end > start, '_renderHomePulse is in app-home.js');
 const slice = source.slice(start, end);
 // a 2x2 opaque PNG
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==', 'base64');
+// a 96x96 opaque PNG of noise (stored, not squeezed), big enough that half of it carries its size and a few rows
+const BIG_PNG = (() => {
+    const zlib = require('zlib');
+    const chunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const body = Buffer.concat([Buffer.from(type), data]);
+        const crc = Buffer.alloc(4); crc.writeUInt32BE(zlib.crc32(body)); return Buffer.concat([len, body, crc]); };
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(96, 0); ihdr.writeUInt32BE(96, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const rows = Buffer.alloc(96 * (1 + 96 * 3)); for (let i = 0; i < rows.length; i++) rows[i] = i % (1 + 96 * 3) ? (i * 7919) & 255 : 0;
+    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(rows, { level: 0 })), chunk('IEND', Buffer.alloc(0))]);
+})();
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <script src="/theme-loader.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/home.css">
 <style>
@@ -55,9 +64,14 @@ const server = http.createServer((req, res) => {
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/home.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/home.css'))); }
     if (p === '/missing-avatar.png') { res.writeHead(404); return res.end(); }
-    // the first request for this one never gets its body; only a second request is answered
-    if (p === '/stuck-avatar.png' && !url.searchParams.has('again')) { res.writeHead(200, { 'content-type': 'image/png', 'content-length': PNG.length }); hanging.push(res); return res.flushHeaders(); }
-    if (p === '/stuck-avatar.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG); }
+    // the first request for these never gets its whole body; only a second request is answered. stuck: the headers and
+    // no byte of the picture (empty). half: the first half of a 96x96 PNG (its size and some rows) and then nothing,
+    // so the browser knows the picture's size while the picture never arrives (partial; the review, 12-22).
+    if ((p === '/stuck-avatar.png' || p === '/half-avatar.png') && !url.searchParams.has('again')) {
+        res.writeHead(200, { 'content-type': 'image/png', 'content-length': (p === '/half-avatar.png' ? BIG_PNG : PNG).length }); hanging.push(res); res.flushHeaders();
+        return void (p === '/half-avatar.png' && res.write(BIG_PNG.subarray(0, BIG_PNG.length >> 1)));
+    }
+    if (p === '/stuck-avatar.png' || p === '/half-avatar.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(p === '/half-avatar.png' ? BIG_PNG : PNG); }
     if (p === '/ok-avatar.png' || (p === '/api/img-proxy' && url.searchParams.get('url') === twitchAvatar)) {
         res.writeHead(200, { 'content-type': 'image/png' });
         return res.end(PNG);
@@ -143,33 +157,47 @@ const server = http.createServer((req, res) => {
         const shut = () => { while (hanging.length) hanging.pop().destroy(); };
         const COLOUR = { text: '', hasPic: false, colour: true }, INITIAL = { text: 'S', hasPic: false, colour: true }, PICTURE = { text: '', hasPic: true, colour: false };
 
-        // leading, stuck, then recovered: the colour at once, the initial after a second, a new request after six
-        assert.deepEqual(await life.evaluate(`(_renderHomePulse(${person('/stuck-avatar.png?case=lead')}), __look())`), COLOUR, 'at first the colour, no letter that would flash');
-        assert.deepEqual(await askedFor('case=lead'), ['/stuck-avatar.png?case=lead'], 'a picture in view is asked for once, at once');
-        assert.ok(await life.evaluate(`__until(() => __pending().join() === '1000,6000')`), 'the face in view starts its clocks: ' + await life.evaluate('__pending().join()'));
-        assert.deepEqual(await life.evaluate(`(__fire(), __look())`), INITIAL, 'a slow picture shows the initial on the colour');
-        assert.deepEqual(await askedFor('case=lead&again'), ['/stuck-avatar.png?case=lead&again=1'], 'a picture stuck for six seconds is asked for again');
-        assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), 'the picture, asked for again, arrives');
-        assert.deepEqual(await life.evaluate('__look()'), PICTURE, 'the picture, asked for again, takes its place');
-        shut();
+        // Each stall twice: empty (headers, no byte) and partial (the size arrives, the picture does not; the review, 12-22:
+        // the size made naturalWidth nonzero, which read as loaded, so a picture stalled after its size was never asked
+        // again). Until the picture has really loaded, a stuck one is asked for once more.
+        const sized = async (needle) => { // partial: the browser has the size and the picture is still incomplete
+            assert.ok(await life.evaluate(`__until(() => { const i = __face().querySelector('img'); return i && i.naturalWidth > 0; })`), needle + ': the size arrives');
+            assert.deepEqual(await life.evaluate(`(() => { const i = __face().querySelector('img'); return { width: i.naturalWidth, complete: i.complete }; })()`),
+                { width: 96, complete: false }, needle + ': the size is known, the picture is not loaded');
+        };
+        for (const [kind, file] of [['empty', '/stuck-avatar.png'], ['partial', '/half-avatar.png']]) {
+            // leading, stuck, then recovered: the colour at once, the initial after a second, a new request after six
+            const lead = `case=lead-${kind}`;
+            assert.deepEqual(await life.evaluate(`(_renderHomePulse(${person(file + '?' + lead)}), __look())`), COLOUR, kind + ': at first the colour, no letter that would flash');
+            assert.deepEqual(await askedFor(lead), [file + '?' + lead], kind + ': a picture in view is asked for once, at once');
+            assert.ok(await life.evaluate(`__until(() => __pending().join() === '1000,6000')`), kind + ': the face in view starts its clocks: ' + await life.evaluate('__pending().join()'));
+            if (kind === 'partial') await sized(lead);
+            assert.deepEqual(await life.evaluate(`(__fire(), __look())`), INITIAL, kind + ': a slow picture shows the initial on the colour');
+            assert.deepEqual(await askedFor(lead + '&again'), [file + '?' + lead + '&again=1'], kind + ': a picture stuck for six seconds is asked for again');
+            assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), kind + ': the picture, asked for again, arrives');
+            assert.deepEqual(await life.evaluate('__look()'), PICTURE, kind + ': the picture, asked for again, takes its place');
+            shut();
 
-        // lazy: far below the view, nothing is asked for and no clock runs; time passes; scrolled to, the first request
-        // is the picture itself, and when it sticks the retry still comes
-        await life.evaluate(`(() => { const gap = document.createElement('div'); gap.id = 'gap'; gap.style.height = '9000px';
-            document.body.prepend(gap); scrollTo(0, 0); _renderHomePulse(${person('/stuck-avatar.png?case=lazy')}); })()`);
-        await life.evaluate('__frames(6)');
-        assert.deepEqual(asked.filter((x) => x.includes('case=lazy')), [], 'a face far below the view is not asked for yet');
-        assert.deepEqual(await life.evaluate('__pending()'), [], 'and its clocks do not run before it is asked for');
-        await life.evaluate('__fire()');
-        await life.evaluate(`document.getElementById('home-pulse-section').scrollIntoView()`);
-        assert.deepEqual(await askedFor('case=lazy'), ['/stuck-avatar.png?case=lazy'], 'scrolled into view after the six seconds, its first request is the picture, not the retry');
-        assert.ok(await life.evaluate(`__until(() => __pending().join() === '1000,6000')`), 'its clocks start when it is asked for: ' + await life.evaluate('__pending().join()'));
-        assert.deepEqual(await life.evaluate(`(__fire(), __look())`), INITIAL, 'the lazy face, stuck, shows its initial');
-        assert.deepEqual(await askedFor('case=lazy&again'), ['/stuck-avatar.png?case=lazy&again=1'], 'the stuck lazy picture is asked for again');
-        assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), 'and the lazy picture arrives');
-        assert.deepEqual(await life.evaluate('__look()'), PICTURE, 'the lazy picture takes its place');
-        shut();
-        await life.evaluate(`(document.getElementById('gap').remove(), scrollTo(0, 0))`);
+            // lazy: far below the view, nothing is asked for and no clock runs; time passes; scrolled to, the first request
+            // is the picture itself, and when it sticks the retry still comes
+            const lazy = `case=lazy-${kind}`;
+            await life.evaluate(`(() => { const gap = document.createElement('div'); gap.id = 'gap'; gap.style.height = '9000px';
+                document.body.prepend(gap); scrollTo(0, 0); _renderHomePulse(${person(file + '?' + lazy)}); })()`);
+            await life.evaluate('__frames(6)');
+            assert.deepEqual(asked.filter((x) => x.includes(lazy)), [], kind + ': a face far below the view is not asked for yet');
+            assert.deepEqual(await life.evaluate('__pending()'), [], kind + ': and its clocks do not run before it is asked for');
+            await life.evaluate('__fire()');
+            await life.evaluate(`document.getElementById('home-pulse-section').scrollIntoView()`);
+            assert.deepEqual(await askedFor(lazy), [file + '?' + lazy], kind + ': scrolled into view after the six seconds, its first request is the picture, not the retry');
+            assert.ok(await life.evaluate(`__until(() => __pending().join() === '1000,6000')`), kind + ': its clocks start when it is asked for: ' + await life.evaluate('__pending().join()'));
+            if (kind === 'partial') await sized(lazy);
+            assert.deepEqual(await life.evaluate(`(__fire(), __look())`), INITIAL, kind + ': the lazy face, stuck, shows its initial');
+            assert.deepEqual(await askedFor(lazy + '&again'), [file + '?' + lazy + '&again=1'], kind + ': the stuck lazy picture is asked for again');
+            assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), kind + ': and the lazy picture arrives');
+            assert.deepEqual(await life.evaluate('__look()'), PICTURE, kind + ': the lazy picture takes its place');
+            shut();
+            await life.evaluate(`(document.getElementById('gap').remove(), scrollTo(0, 0))`);
+        }
 
         // fast: the picture, and no clock left to ask again
         await life.evaluate(`_renderHomePulse(${person('/ok-avatar.png?case=fast')})`);
@@ -188,16 +216,21 @@ const server = http.createServer((req, res) => {
         // missing: no picture at all is the initial at once
         assert.deepEqual(await life.evaluate(`(_renderHomePulse(${person('')}), __look())`), INITIAL, 'no picture is the initial at once');
 
-        // replaced: a stuck face's clocks do not reach the person drawn in its place
-        await life.evaluate(`_renderHomePulse(${person('/stuck-avatar.png?case=old')})`);
-        assert.deepEqual(await askedFor('case=old'), ['/stuck-avatar.png?case=old']);
-        assert.ok(await life.evaluate(`__until(() => __pending().length === 2)`), 'the stuck face is counting');
-        await life.evaluate(`_renderHomePulse({ liveNow: { username: 'new', display_name: 'New', viewer_count: 5, avatar_url: '/ok-avatar.png?case=new' } })`);
-        assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), 'the new picture shows');
-        await life.evaluate('(__fire(), __frames(3))');
-        assert.deepEqual(await life.evaluate('__look()'), PICTURE, 'the replaced face leaves the new one alone');
-        assert.deepEqual(asked.filter((x) => x.includes('case=old')), ['/stuck-avatar.png?case=old'], 'a replaced face is not asked for again');
-        shut();
+        // replaced: a stuck face's clocks, empty or partial, do not reach the person drawn in its place
+        for (const [kind, file] of [['empty', '/stuck-avatar.png'], ['partial', '/half-avatar.png']]) {
+            const old = `case=old-${kind}`;
+            await life.evaluate(`_renderHomePulse(${person(file + '?' + old)})`);
+            assert.deepEqual(await askedFor(old), [file + '?' + old]);
+            assert.ok(await life.evaluate(`__until(() => __pending().length === 2)`), kind + ': the stuck face is counting');
+            if (kind === 'partial') await sized(old);
+            await life.evaluate(`_renderHomePulse({ liveNow: { username: 'new', display_name: 'New', viewer_count: 5, avatar_url: '/ok-avatar.png?case=new-${kind}' } })`);
+            assert.ok(await life.evaluate(`__until(() => __face().classList.contains('has-pic'))`), kind + ': the new picture shows');
+            await life.evaluate('(__fire(), __frames(3))');
+            assert.deepEqual(await life.evaluate('__look()'), PICTURE, kind + ': the replaced face leaves the new one alone');
+            assert.deepEqual(asked.filter((x) => x.includes(old)), [file + '?' + old], kind + ': a replaced face is not asked for again');
+            assert.deepEqual(asked.filter((x) => x.includes(`case=new-${kind}`)), [`/ok-avatar.png?case=new-${kind}`], kind + ': the new face is asked for once');
+            shut();
+        }
         await life.close();
 
         // A card is as tall as its words: the number and what it counts are one line, nothing is cut.
