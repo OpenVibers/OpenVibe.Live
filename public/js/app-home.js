@@ -151,6 +151,11 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
+// A picture asked for at its shown size that did not come: the whole one, once (Media answers 404 for what it cannot resize).
+function _wholeOnce(img, url) {
+    if (img.dataset.whole || ovImgW(url, 96) === url) return false;
+    img.dataset.whole = '1'; img.src = url; return true;
+}
 let _heroCopyPaused = false;
 
 function _setHeroAudience(copy, phrase) {
@@ -1763,7 +1768,21 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
+// The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
+async function _heroAppsRow() {
+    const place = document.getElementById('hero-apps');
+    if (!place || place.dataset.filled != null) return;
+    place.dataset.filled = '';
+    try {
+        const r = await fetch('/fragments/home-app-row.html');
+        if (!r.ok) throw new Error(String(r.status));
+        place.innerHTML = await r.text();   // our own server's markup, the same the page itself is sent with
+        window.OVAppRow?.mount(place.firstElementChild);
+    } catch { delete place.dataset.filled; }
+}
+
 async function loadHome() {
+    _heroAppsRow();
     initHomeNetwork();    // the OpenVibe network: every site, alive (no tabs: everything shows)
     demoteHomeIntroSections();
     void loadHomeChangelog();
@@ -2044,12 +2063,12 @@ function _renderHomePulse(p, at = Date.now()) {
             // Legacy Twitch pictures use the same image proxy as the home digest.
             img.src = avatar.startsWith('https://static-cdn.jtvnw.net/')
                 ? `/api/img-proxy?url=${encodeURIComponent(avatar)}`
-                : avatar;
+                : ovImgW(avatar, 96);   // shown at 34 px: the whole 512 px picture was 80 KB, this is 4 (12-22)
             img.alt = '';
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
             // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
-            img.onerror = () => { img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
+            img.onerror = () => { if (_wholeOnce(img, avatar)) return; img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
             face.append(img);
             face.classList.add('has-pic');
         } else { face.textContent = initial; _faceTint(face, person); }
@@ -2421,8 +2440,8 @@ function renderRecentlyOnline(containerId, streamers, append) {
         face.addEventListener('contextmenu', (e) => ovUserMenu(e));
         face.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ovUserMenu(e); } });
         if (s.avatar_url) {
-            const img = el('img'); img.src = s.avatar_url; img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
-            img.onerror = () => img.remove(); face.append(img);
+            const img = el('img'); img.src = ovImgW(s.avatar_url, 160); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
+            img.onerror = () => { if (!_wholeOnce(img, s.avatar_url)) img.remove(); }; face.append(img);
         }
         const who = el('span', 'recent-streamer-who');
         // Their name as they set it, wearing what they have equipped (12-15); the @handle on hover when it differs.
