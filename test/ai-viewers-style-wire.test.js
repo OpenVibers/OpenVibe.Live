@@ -252,6 +252,56 @@ const mock = http.createServer(async (req, res) => {
             assert.equal(posts.length + chatQueries.length + aiHeaders - headersBefore, 0, 'denied budget never calls Chat or AI');
         }
 
+        // Live's last DB snapshot follows the last (confirming) Chat read of every attempt.
+        // Each change below lands only during that confirming read, on Preview, the live tick
+        // and the fresh attempt after a real 401 retry.
+        const retry = async () => { mutateFirstPost = async () => {}; await tick(); };
+        const hide = (visibility, curtain) => async () => {
+            await db.run("UPDATE managed_streams SET kind = 'agent' WHERE id = ?", [slot]);
+            await db.run("INSERT INTO agent_streams(managed_stream_id, task, visibility, curtain_up) VALUES (?, '{}'::jsonb, ?, ?)", [slot, visibility, curtain]);
+        };
+        const kill = () => db.run("INSERT INTO site_settings(key,value,type) VALUES ('ai_viewers_enabled','false','boolean')");
+        const attempts = [['Preview', preview, 0], ['tick', tick, 0], ['retry', retry, 1]];
+        for (const [name, enter, earlier] of attempts) {
+            const confirmingRead = 2 * (earlier + 1);
+            for (const [label, change, sends] of [
+                ['creator opt-out', optOut, true], ['end', stop, false], ['replacement', supersede, false],
+                ['private', hide('private', 0), false], ['unlisted', hide('unlisted', 0), false],
+                ['curtain', hide('public', 1), false], ['global Kill', kill, false],
+            ]) {
+                await reset();
+                gateChat = async () => { if (chatQueries.length === confirmingRead) await change(); };
+                await enter();
+                const what = `${name}: ${label} during the confirming Chat read`;
+                assert.equal(chatQueries.length, confirmingRead, what + ' was reached');
+                if (earlier) assert.ok(posts[0].includes(heading), what + ': the first attempt was styled');
+                if (sends) {
+                    assert.equal(posts.length, earlier + 1, what + ' still plans');
+                    assert.ok(!posts[earlier].includes(heading), what + ' sends no style');
+                } else assert.equal(posts.length, earlier, what + ' sends no billable plan');
+            }
+            // Chat's answer is judged at dispatch: stale confirmation or a retained line that
+            // expired while Live's last snapshot was read means unstyled.
+            for (const [label, shift, rows] of [
+                ['stale Chat confirmation', 5000, () => eligible()],
+                ['expiry at dispatch', 1500, () => [row(3, 203, { auto_delete_at: new Date(Date.now() + 1000).toISOString() }), ...eligible().slice(1)]],
+            ]) {
+                await reset();
+                chatRows = rows();
+                const original = db.getCurrentViewerDirectorStream, realNow = Date.now;
+                let reads = 0;
+                db.getCurrentViewerDirectorStream = async (...args) => {
+                    const value = await original(...args);
+                    if (++reads === 3 * (earlier + 1)) { const at = realNow() + shift; Date.now = () => at; }
+                    return value;
+                };
+                try { await enter(); } finally { db.getCurrentViewerDirectorStream = original; Date.now = realNow; }
+                assert.equal(posts.length, earlier + 1, `${name}: ${label} still plans`);
+                if (earlier) assert.ok(posts[0].includes(heading), `${name}: ${label}: the first attempt was styled`);
+                assert.ok(!posts[earlier].includes(heading), `${name}: ${label} sends no style`);
+            }
+        }
+
         await reset();
         gateChat = async () => {
             await db.run("INSERT INTO site_settings(key,value,type) VALUES ('ai_viewers_enabled','false','boolean')");

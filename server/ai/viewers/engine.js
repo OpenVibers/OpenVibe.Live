@@ -26,6 +26,7 @@ const { Scheduler } = require('./scheduler');
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
+const STYLE_CHAT_FRESH_MS = 2000; // a Chat style confirmation older than this at dispatch is stale: unstyled
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
@@ -972,6 +973,10 @@ class AiViewersEngineV3 {
             const before = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
             if (!live() || !before || Number(before.id) !== streamId) return null;
             if (before.style_allowed !== true) return text;
+            // The same broadcast as the first snapshot, still current, not private/unlisted/curtained,
+            // no Kill (all one DB snapshot); anything else is no dispatch at all.
+            const sameBroadcast = (row) => !!row && Number(row.id) === streamId && row.started_at === before.started_at
+                && row.broadcast_id === before.broadcast_id;
             const scope = { streamId, broadcasterId };
             const readScoped = async () => {
                 try {
@@ -982,15 +987,23 @@ class AiViewersEngineV3 {
             const retainedViewers = styleGuide.retainViewers(await readScoped(), scope);
             if (!live() || (guard && !await guard())) return null;
             const current = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
-            if (!live() || !current || Number(current.id) !== streamId || current.started_at !== before.started_at
-                || current.broadcast_id !== before.broadcast_id) return null;
+            if (!live() || !sameBroadcast(current)) return null;
             if (current.style_allowed !== true || !retainedViewers.size) return text;
             // Chat can withdraw a retained line while the Live guards are awaiting. Refresh
-            // at handoff and count only the same eligible authors/rows. Keep the worker fence
-            // synchronous after this read; this is not a cross-service transaction.
+            // at handoff and count only the same eligible authors/rows.
             const confirmed = await readScoped();
-            if (!live()) return null;
-            const lines = styleGuide.styleGuidance(styleGuide.aggregate(confirmed, { ...scope, retainedViewers }));
+            const readAt = Date.now();
+            if (!live() || (guard && !await guard())) return null;
+            // Live's last DB snapshot follows the last Chat read: an end, replacement, private/
+            // unlisted/curtain or Kill during that read sends nothing, a creator opt-out sends
+            // no style. Nothing is awaited between here and the POST.
+            const final = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
+            if (!live() || !sameBroadcast(final)) return null;
+            const now = Date.now();
+            // Not a cross-service transaction: Chat's answer must still be fresh at dispatch,
+            // and expiry and the recency window are judged at dispatch time.
+            if (final.style_allowed !== true || !(now - readAt >= 0 && now - readAt <= STYLE_CHAT_FRESH_MS)) return text;
+            const lines = styleGuide.styleGuidance(styleGuide.aggregate(confirmed, { ...scope, retainedViewers, now }));
             return lines.length ? text + '\n\nChannel style (from real chat):\n' + lines.join('\n') : text;
         } catch { return null; } // no billable plan for a broadcast we cannot confirm still exists
     }
