@@ -159,10 +159,49 @@ function _setHeroAudience(copy, phrase) {
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
     if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
+    // screen moves (Chrome counted the old " for " as a layout shift).
+    for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);
     copy.authored.classList.toggle('is-standby', !!phrase);
     if (phrase) copy.authored.setAttribute('aria-hidden', 'true');
     else copy.authored.removeAttribute('aria-hidden');
     copy.generated.hidden = !phrase;
+    _fitHeroHeadline(copy);
+}
+
+// Shrink the visible line until it sits in two lines at the current column width and theme font. A long or localized
+// line stops at a readable size and wraps on: it's never cut.
+function _fitHeroHeadline(copy) {
+    const line = copy.generated?.hidden ? copy.authored : copy.generated;
+    if (!line?.clientWidth) return;
+    line.style.removeProperty('font-size');
+    line.style.alignSelf = 'center';   // its own height, not its place's
+    const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05;
+    const style = getComputedStyle(line);
+    let size = parseFloat(style.fontSize);
+    while (size > floor && line.offsetHeight > 2.5 * parseFloat(style.lineHeight)) {   // a third line
+        size = Math.max(floor, size - 2);
+        line.style.fontSize = size + 'px';
+    }
+    line.style.removeProperty('align-self');
+}
+
+// Keep room for the tallest line of the whole batch, so that a rotation never moves what is below. An ordinary batch
+// needs no more than the two lines the styles keep free.
+function _reserveHeroCopy(copy) {
+    const boxes = [[copy.audience, copy.authored?.parentElement], [copy.quip, copy.quip.node]];
+    for (const [track, box] of boxes) {
+        // A page someone comes back to shows its last batch: its room stays until an answer brings another, or none.
+        if (!box || (!track.values.length && track.kept === track.values)) continue;
+        track.kept = track.values;
+        box.style.removeProperty('min-height');
+        if (!track.values.length) continue;
+        const shown = track.node.textContent;
+        const heights = track.values.map((value) => { track.show(value); return box.getBoundingClientRect().height; });
+        track.show(track.values.includes(shown) ? shown : track.values[track.index]);
+        const tallest = Math.max(...heights);
+        if (tallest > Math.min(...heights) + 1) box.style.minHeight = tallest + 'px';
+    }
 }
 
 function _stopHeroCopyTimers(copy) {
@@ -178,7 +217,8 @@ function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
     const motion = document.documentElement.dataset.ovMotion;
-    const calm = motion === 'reduced' || (!motion && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    // The device's own setting decides only for Auto: someone who chose Full gets Full.
+    const calm = motion === 'reduced' || (motion !== 'full' && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     const stopped = _heroCopyPaused || motion === 'off';
     for (const track of copy.tracks) {
         if (!track.node) continue;
@@ -211,27 +251,42 @@ function _syncHeroCopy(view) {
             }
         }, track.interval * (calm ? 2 : 1));
     }
+    if (copy.tracks.some(t => t.node && t.kept !== t.values)) _reserveHeroCopy(copy);
     if (copy.button) {
         copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
+        copy.button.firstElementChild.dataset.ovIcon = _heroCopyPaused ? 'play' : 'pause';
     }
 }
 
 function _mountHeroCopy(view) {
     const find = id => view.page.querySelector('#' + id);
-    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: [], index: 0 });
+    const none = [];
+    const track = (id, interval, opacity) => ({ node: find(id), interval, opacity, values: none, kept: none, index: 0 });
     const audience = track('hero-rotate', 3000, 1);
     const quip = track('hero-quip', 5000, .92);
     const copy = view.copy = {
         audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
+    const fit = () => { if (copy.authored) { _fitHeroHeadline(copy); _reserveHeroCopy(copy); } };
+    if (copy.authored) {
+        let width = 0;
+        copy.resize = new ResizeObserver(([box]) => {   // a new height is its own doing: only a new width is news
+            if (box.contentRect.width === width) return;
+            width = box.contentRect.width;
+            fit();
+        });
+        copy.resize.observe(copy.authored.parentElement);
+        document.fonts.ready.then(() => { if (_heroSlogansCurrent(view)) fit(); });
+    }
     audience.show = phrase => _setHeroAudience(copy, phrase);
     quip.show = phrase => { quip.node.textContent = phrase; };
     copy.sync = () => _syncHeroCopy(view);
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
-    window.addEventListener('ov:display', copy.sync);
+    copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
+    window.addEventListener('ov:display', copy.display);
 }
 
 
@@ -512,8 +567,6 @@ function _renderHeroStats(stats) {
     // Seven live numbers, three to a row. These are the ones that move — every other number on
     // the board is an all-time total that changes once an hour at best, so it lives under the
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
-    // 12-19 (the owner: "redesign and reorganize cards, make easier to see"): three groups of three
-    const HERO_STAT_GROUPS = [['Right now', ['liveNow', 'viewersNow', 'weeklyActive']], ['People', ['anons', 'users', 'streamers']], ['All time', ['liveSessions', 'chatMessages', 'hoursWatched']]];
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
         { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
@@ -525,12 +578,27 @@ function _renderHeroStats(stats) {
         { key: 'users', metric: 'users', icon: 'fa-user-group', num: stats.users, label: 'Accounts', title: 'People with an account on OpenVibe.Live', recent: R.users },
         { key: 'hoursWatched', metric: 'hoursWatched', icon: 'fa-couch', num: stats.hoursWatched, label: 'Watch hrs', title: 'Hours people have spent watching streams here', recent: R.hoursWatched, unit: 'h' },
     ];
+    // 12-20 (the owner: "now super ugly and too long and not showing all the cool stats it used to show … improve, add
+    // more stats, organize and think about layout better and improve both desktop and mobile"): one compact dashboard.
+    // "Right now" (live, watching, chatted this week and the 24-hour viewers line) sits beside a dense grid of twelve
+    // totals, each with its week, instead of nine tall tiles in three labelled rows; the full board stays one tap away.
+    const byKey = (k) => HEADLINE.find((x) => x.key === k);
+    const byLabel = (label) => groups.flatMap((g) => g.rows).find((r) => r && r.label === label);
+    const spark = now.find((r) => r.spark);
+    const GRID = [byKey('anons'), byKey('users'), byKey('streamers'), byLabel('Follows'), byKey('chatMessages'), byKey('hoursWatched'),
+        byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
+        // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
+        // that number exists; never a zero for a number nobody answered (12-20 review).
+        (Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
+            || (stats.coinsEarned != null && byLabel('Coins earned'))
+            || (stats.pointsEarned != null && byLabel('Points earned'))
+            || null].filter(Boolean);
     // Always starts collapsed. Persisting "expanded" meant every reload rendered and counted up
     // two dozen extra chips before the page had finished loading, for a view the reader asked for
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip">${HERO_STAT_GROUPS.map(([title, keys]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${keys.map((k) => HEADLINE.find((x) => x.key === k)).filter(Boolean).map(chip).join('')}</div></section>`).join('')}</div>
+        <div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join('')}</div>${spark ? spark.html : ''}</section><section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
@@ -862,17 +930,20 @@ function _heroFloatFill(el, item) {
     el.classList.remove('hero-float--live', 'hero-float--vod', 'hero-float--clip', 'hero-float--paste');
     el.classList.add('hero-float', 'hero-float--' + (item.kind || 'vod'));
 }
-function _heroCollagePositions(n) {
+// Cards stay out of the copy: the middle of the hero, and beside the headline (its top quarter) the whole text column.
+function _heroCollagePositions(n, width) {
+    const card = 18200 / width, column = Math.min(40, 38000 / width);   // the widest card and half the column, in %
     const pos = [];
     let guard = 0;
     while (pos.length < n && guard++ < 500) {
         const left = Math.random() * 90 + 2;
         const top = Math.random() * 80 + 2;
-        if (left > 25 && left < 75 && top > 20 && top < 78) continue; // keep the center clear for the copy
+        if (left > 25 && left < 75 && top > 20 && top < 78) continue;
+        if (top < 26 && left + card > 50 - column && left < 50 + column) continue;
         if (pos.some(p => Math.hypot(p.left - left, (p.top - top) * 0.65) < 13)) continue;
         pos.push({ left, top });
     }
-    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: Math.random() * 82 + 2 });
+    while (pos.length < n) pos.push({ left: Math.random() * 88 + 3, top: 80 + Math.random() * 6 });
     return pos;
 }
 // One AI moment frame at a time as the full-bleed hero background, cross-fading (Ken Burns)
@@ -926,7 +997,7 @@ function renderHeroCollage(media) {
     const reduce = window.matchMedia && (document.documentElement.getAttribute('data-ov-motion') === 'off');
     const w = window.innerWidth || 1200;
     const count = Math.min(media.length, w < 640 ? 5 : w < 1024 ? 8 : 12);
-    const positions = _heroCollagePositions(count);
+    const positions = _heroCollagePositions(count, w);
     const cards = [];
     for (let i = 0; i < count; i++) {
         const el = document.createElement('a');
@@ -1004,7 +1075,8 @@ function _stopHeroSlogans(view) {
     clearTimeout(view.overdue);
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
-    window.removeEventListener('ov:display', copy.sync);
+    copy.resize?.disconnect();
+    window.removeEventListener('ov:display', copy.display);
     copy.button?.removeEventListener('click', copy.toggle);
     if (copy.button) copy.button.hidden = true;
 }
@@ -1032,7 +1104,6 @@ function _applyHeroSlogans(view, input) {
         copy.audience.show('');
         if (copy.quip.node) copy.quip.show(copy.quip.node.dataset.authoredCopy);
         say?.classList.remove('is-ai');
-        say?.querySelector('.hero-say-bar')?.removeAttribute('style');
         _syncHeroCopy(view);
         startSloganCountdown(view, null);
         return true;
@@ -1065,25 +1136,10 @@ function _applyHeroSlogans(view, input) {
     }
     _syncHeroCopy(view);
     startSloganCountdown(view, batch.next_at);
-    _markHeroSay(view, batch);
+    say?.classList.toggle('is-ai', batch.quips.length > 0);
     return true;
 }
 
-// 12-19 (the owner, phone shot of the old hero: "You never finish improving"): the quip is a line from the AI in a card;
-// its thin bar is the time from this batch to the next, set once per batch (a CSS animation, no per-second writes),
-// resting at its place under Off.
-function _markHeroSay(view, batch) {
-    const say = view.page.querySelector('#hero-say');
-    if (!say) return;
-    say.classList.toggle('is-ai', !!(view.copy.quip.values.length || view.copy.quip.next?.length));
-    const bar = say.querySelector('.hero-say-bar');
-    if (!bar) return;
-    const span = batch.next_at - batch.updated_at, done = Math.min(Math.max(Date.now() - batch.updated_at, 0), span);
-    bar.style.setProperty('--p', (done / span).toFixed(4));
-    bar.style.animation = 'none';
-    void bar.offsetWidth;
-    bar.style.animation = `hero-say-bar ${span}ms linear -${done}ms both`;
-}
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
@@ -1217,7 +1273,7 @@ function startSloganCountdown(view, nextAt) {
                 return;
             }
             _showSloganTimer(el, true);
-            el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> brewing fresh slogans…`;
+            el.textContent = 'brewing fresh slogans…';
             if (view.overdue === null) {
                 view.overdue = setTimeout(tick, Math.max(1000, nextAt + OVHomeHeroCopy.overdueHideMs - now + 50));
             }
@@ -1225,11 +1281,9 @@ function startSloganCountdown(view, nextAt) {
         }
         _showSloganTimer(el, true);
         const clock = OVHomeHeroCopy.clock(ms);
-        // Rebuild the line once, then only touch the clock's text. Replacing the whole innerHTML every
-        // second re-created the icon element and was the largest remaining source of idle DOM churn
-        // on the home page (20 of 82 mutations in a 20s idle sample).
+        // Keep one clock text node for the whole countdown.
         let b = el.querySelector('b[data-clock]');
-        if (!b) { el.innerHTML = `<i class="fa-solid fa-fire" aria-hidden="true"></i> new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
+        if (!b) { el.innerHTML = `new memes in <b data-clock></b>`; b = el.querySelector('b[data-clock]'); }
         if (b.firstChild && b.firstChild.nodeType === 3) { if (b.firstChild.data !== clock) b.firstChild.data = clock; }
         else b.textContent = clock;
     };
@@ -1579,7 +1633,8 @@ function _ovnetOpenMenu(line) {
     if (!menu) return;
     const bar = document.querySelector('.openvibe-navbar.ovnav-hide');
     if (bar) bar.classList.remove('ovnav-hide');
-    const still = document.documentElement.dataset.ovMotion === 'off' || (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const motion = document.documentElement.dataset.ovMotion;
+    const still = motion === 'off' || (motion !== 'full' && window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
     const press = () => {
         menu.classList.add('ovnet-point');
         setTimeout(() => { menu.classList.remove('ovnet-point'); }, 900);
