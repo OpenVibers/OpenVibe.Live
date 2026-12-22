@@ -64,7 +64,7 @@ function planBurstOffsets(lines, rand = Math.random) {
 class Scheduler {
     constructor(worker, deps) {
         this.worker = worker;           // { streamId, settings, ... }
-        this.deps = deps;               // { post(line), now() }
+        this.deps = deps;               // { post(line), now(), dropped?(line, reason), novelty? }
         this.queue = [];                // [{ bot, text, target, replyTo, threadId, postAt, prio, reason }]
         this.recent = [];               // [{ at, target, bot }] last 40 posted
         this.lastPostAt = 0;
