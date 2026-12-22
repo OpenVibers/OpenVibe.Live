@@ -351,15 +351,32 @@ async function entitlementOf(member, creator, trace = null) {
 
 function viewerOrNull(fn) { return fn().catch((e) => { if (e instanceof BillingCallError && e.kind === 'no_subject') return null; throw e; }); }
 
-async function subscribe(req, { streamer, provider, autoRenewRaw }) {
+/**
+ * The tier-1 price Billing will charge, confirmed before anything is bought. Without Billing's answer there is no
+ * price to buy at (the site setting is only something to show), and a price the buyer was shown that is not Billing's
+ * any more is refused: a $12 channel is never bought from a dialog that said $5.
+ */
+async function confirmedPrice(to, quotedCents) {
+    const cents = tierOnePrice(await api.tiers(to).catch(() => null));
+    if (!cents) return { refusal: { status: 503, body: { error: 'The price of this subscription could not be confirmed right now. Nothing was charged; try again in a moment.', price_unconfirmed: true } } };
+    if (quotedCents != null && Number(quotedCents) !== cents) {
+        return { refusal: { status: 409, body: { error: `This subscription costs $${(cents / 100).toFixed(2)}/month now. Nothing was charged; check the price and subscribe again.`, price_changed: true, price_cents: cents } } };
+    }
+    return { cents };
+}
+
+async function subscribe(req, { streamer, provider, autoRenewRaw, quotedCents = null }) {
     const subscriber = await subjectFor(req.user.id);
     const to = await subjectFor(streamer.id, { role: 'recipient' });
     const ent = await api.entitlement(subscriber, to, { trace: req.headers, assertion: await assertionFor(req.headers, subscriber) });
     if (ent && ent.active) return { status: 409, body: { error: 'Already subscribed' } };
+    const price = await confirmedPrice(to, quotedCents);
+    if (price.refusal) return price.refusal;
 
     if (provider === 'bucks') {
         const autoRenew = autoRenewRaw === undefined ? true : !!autoRenewRaw;
-        const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
+        // tier 1: the tier whose price was just confirmed (else Billing would price a lapsed membership's old tier).
+        const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', tier: 1, auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
         const { out, replayed } = await perform({ action: 'subscribe', path: '/subscriptions', body, key: actionKey('subscribe', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         const sub = out.subscription || {};
         if (!replayed) {

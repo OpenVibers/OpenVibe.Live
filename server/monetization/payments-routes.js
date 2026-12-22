@@ -84,7 +84,10 @@ router.post('/subscribe', requireAuth, money.guardWrite, async (req, res) => {
     if (!streamer) return res.status(404).json({ error: 'Streamer not found' });
     if (streamer.id === req.user.id) return res.status(400).json({ error: 'You cannot subscribe to yourself' });
     try {
-        const r = await billingActions.subscribe(req, { streamer, provider, autoRenewRaw: req.body.auto_renew });
+        // The price the buyer was shown (the dialog sends it); Billing's own tier-1 price is confirmed either way.
+        const quoted = req.body.price_cents;
+        if (quoted !== undefined && quoted !== null && !(Number.isSafeInteger(quoted) && quoted > 0)) return res.status(400).json({ error: 'price_cents must be a whole number of cents' });
+        const r = await billingActions.subscribe(req, { streamer, provider, autoRenewRaw: req.body.auto_renew, quotedCents: quoted ?? null });
         return res.status(r.status).json(r.body);
     } catch (err) {
         if (billingActions.sendError(res, err, { insufficientStatus: 402, insufficient: (d) => `Not enough Vibes${d.required ? ` (need ${d.required})` : ''}`, self: 'You cannot subscribe to yourself' })) return;
@@ -110,7 +113,8 @@ router.get('/channel/:username/elsewhere', async (req, res) => {
 });
 
 // Am I subscribed to this channel? + subscriber count + what Billing charges for tier 1 (the creator's price on VIP,
-// else Billing's default; the site setting only while Billing does not answer).
+// else Billing's default; the site setting only while Billing does not answer, and then priceConfirmed is false:
+// the dialog shows it but offers no way to buy, since Billing charges its own price).
 router.get('/channel/:username', optionalAuth, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     const streamer = await require('../auth/usernames').activeUser(req.params.username);
@@ -125,7 +129,8 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
     const siteFeeUsd = Math.round(priceUsd * 100 * feePct / 100) / 100;
     res.json({
         subject_id: await require('../auth/identity-sync').subjectOf(streamer.id),
-        subscribed, subscriberCount, priceUsd, ...(billingUnavailable ? { unavailable: true } : {}),
+        subscribed, subscriberCount, priceUsd, priceConfirmed: !!billingPriceCents, priceCents: billingPriceCents || null,
+        ...(billingUnavailable ? { unavailable: true } : {}),
         powerchat: { ...powerchat, feePct, siteFeeUsd, siteTotalUsd: Math.round((priceUsd + siteFeeUsd) * 100) / 100 },
     });
 });

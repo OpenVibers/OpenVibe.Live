@@ -16,18 +16,29 @@ function openvibeSubscribeModal(username) {
 async function _initSubscribe() {
     const box = document.getElementById('subscribe-options');
     if (!box) return;
+    // The heading and the options belong to this dialog: both are taken before the wait, and nothing is written once
+    // the dialog was replaced (a reply for the channel opened before must not price the one open now).
+    const priceLine = document.getElementById('sub-price-line');
     const username = box.dataset.streamer;
     let cfg, info;
     try { [cfg, info] = await Promise.all([api('/payments/config'), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
-    catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
+    catch { if (box.isConnected) box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
+    if (!box.isConnected) return;
     box.dataset.subject = info.subject_id || '';
-    const priceLine = document.getElementById('sub-price-line');
-    if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2)}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
+    // Only a price Billing confirmed can be bought: it is the price Billing charges. The site's fallback stays visible.
+    const confirmedCents = info.priceConfirmed && Number(info.priceCents) > 0 ? Number(info.priceCents) : 0;
+    box.dataset.priceCents = confirmedCents ? String(confirmedCents) : '';
+    if (priceLine) priceLine.textContent = `$${Number(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2)}/month${confirmedCents || info.subscribed ? '' : ' (not confirmed)'} · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
-    const price = Number(info.priceUsd || cfg.subPriceUsd || 5);
+    const price = confirmedCents / 100;
     const anyPowerchat = !!(pc.direct || pc.site);
     if (!cfg.enabled && !anyPowerchat) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
+    if (!confirmedCents) {
+        box.innerHTML = '<p class="muted" style="text-align:center">This channel’s price couldn’t be confirmed right now, so subscribing is paused. Try again in a moment.</p>';
+        if (typeof _appendTiers === 'function') _appendTiers(box, username);
+        return;
+    }
     let html = '';
     const name = (typeof esc === 'function' ? esc(username) : String(username || ''));
     if (cfg.paymentsMaster && cfg.providers && cfg.providers.stripe) {
@@ -61,7 +72,10 @@ async function doSubscribe(username, provider) {
     try {
         const box = document.getElementById('subscribe-options');
         if (box?.dataset.streamer !== username) return;
-        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew } });
+        // The price this dialog showed; the server refuses it unless it is still what Billing charges.
+        const priceCents = Number(box.dataset.priceCents) || 0;
+        if (!priceCents) return toast('This channel’s price couldn’t be confirmed. Try again in a moment.', 'error');
+        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents } });
         if (data.powerchat && data.url) {
             window.open(data.url, '_blank', 'noopener');
             toast(data.note || 'Complete your tip on PowerChat — your subscription activates automatically once it confirms.', 'success');
@@ -70,7 +84,10 @@ async function doSubscribe(username, provider) {
         }
         if (data.url) { window.location.href = data.url; return; }
         if (data.ok) { toast('Subscribed! 🎉', 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
-    } catch (e) { toast(e.message || 'Subscription failed', 'error'); }
+    } catch (e) {
+        toast(e.message || 'Subscription failed', 'error');
+        if (e && e.data && e.data.price_changed) _initSubscribe();   // show the price Billing charges now
+    }
 }
 
 function showSubscribeModal(username) {

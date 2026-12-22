@@ -182,6 +182,7 @@ console.warn = () => {};
     billing.subjectFor = async () => 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1';
     billing.request = async () => ({ transaction: { id: 'txn_sub_1' }, subscription: { id: 'sub_1', current_period_end: null } });
     billing.api.entitlement = async () => null;
+    billing.api.tiers = async () => ({ tiers: [], default_price_cents: 500 });   // the price is confirmed before a purchase
     const billingActions = require('../server/monetization/billing-actions');
     const subscription = await billingActions.subscribe({ user: await db.getUserById(2), headers: {} }, { streamer: await db.getUserById(3), provider: 'bucks' });
     assert.strictEqual(subscription.status, 200, JSON.stringify(subscription.body));

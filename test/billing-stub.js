@@ -10,7 +10,7 @@
  *                   capability per route, Idempotency-Key on every POST (replay returns the stored
  *                   answer with Idempotent-Replayed: true), problem+json errors, funds checks,
  *                   self-dealing refused by subject. Every call is recorded in `calls`.
- *                   state: { delayMs, fail500, closed } to simulate trouble.
+ *                   state: { delayMs, fail500, closed, tiersFail } to simulate trouble.
  */
 const http = require('http');
 const crypto = require('crypto');
@@ -176,7 +176,9 @@ async function startBilling({ network }) {
             return send(res, 200, { subject: { type: 'user', id: m[1] }, streamer: { type: 'user', id: q.get('streamer') }, active: !!s, expires_at: s ? s.current_period_end : null });
         }
         if (method === 'GET' && (m = path.match(/^\/tiers\/([^/]+)$/))) {
-            // A creator's tier prices (contracts 0.201.0): state.tierOne sets every creator's tier-1 price.
+            // A creator's tier prices (contracts 0.201.0): state.tierOne sets every creator's tier-1 price; state.tiersFail
+            // makes the lookup fail on its own (the rest of Billing answering).
+            if (state.tiersFail) return problem(res, 503, 'billing.unavailable', 'tiers unavailable');
             return send(res, 200, { streamer: { type: 'user', id: m[1] }, tiers: state.tierOne ? [{ tier: 1, price_cents: state.tierOne, status: 'active' }] : [], default_price_cents: 499, min_price_cents: 100, max_price_cents: 50000, max_tiers: 10 });
         }
         if (method === 'GET' && (m = path.match(/^\/balances\/([^/]+)$/))) {
