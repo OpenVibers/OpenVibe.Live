@@ -77,6 +77,10 @@ async function main() {
         if (['/js/clip-editor.js', '/js/ov-clip-jobs.js'].includes(url)) return send(200, 'text/javascript', read(url));
         const actor = Number(req.headers.authorization?.slice(7));
         if (url === '/api/auth/me') return json(200, { user: { id: actor } });
+        if (url === '/api/clips/42' && req.method === 'GET' && state.load) {
+            state.loading++;
+            await state.load.promise;
+        }
         if (url === '/api/clips/42' && req.method === 'GET') return json(200, { clip: { id: 42, can_delete: actor === 7 && state.canDelete,
             file_path: state.preview ? 'file' : null, vod_id: 1, duration_seconds: 30 } });
         if (url.startsWith('/api/clips/42/edits/')) {
@@ -114,7 +118,7 @@ async function main() {
     const failures = [];
     async function check(name, fn) {
         const context = await chrome.newContext();
-        state = { canDelete: true, writes: [], receipts: new Map(), status: 200, preview: true, job: defer() };
+        state = { canDelete: true, writes: [], receipts: new Map(), status: 200, preview: true, job: defer(), loading: 0 };
         const tab = async (route = '/channel', width = 390) => {
             const page = await browser.openPage(chrome, context, { width });
             await gotoReady(page, base + route);
@@ -124,6 +128,7 @@ async function main() {
         catch (err) { failures.push(name + ': ' + err.message); }
         finally {
             state.pause?.resolve();
+            state.load?.resolve();
             state.job.resolve();
             await context.dispose();
         }
@@ -156,6 +161,45 @@ async function main() {
             await waitFor(p, "document.activeElement.id === 'app' && !undo()");
             assert.equal(state.writes.length, 0);
         });
+        await check('A slow editor load never mounts over another tab’s Undo, which stays usable', async tab => {
+            const p = await tab();
+            const other = await tab();
+            await other.evaluate('openEditor()');
+            state.load = defer();
+            await p.evaluate('window.opening = openEditor(); 0');
+            await browser.eventually(() => assert.equal(state.loading, 1));
+            await other.evaluate("item('delete').click()");
+            await waitFor(p, '!!undo()');
+            state.load.resolve();
+            await p.evaluate('opening');
+            // Nothing covers Undo and nothing took the focus into an editor.
+            assert.deepEqual(await p.evaluate(`[!!document.querySelector('#clip-trim-overlay'), document.activeElement.id,
+                (() => { const r = undo().getBoundingClientRect(); return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === undo(); })()]`),
+            [false, 'opener', true]);
+            await p.evaluate("undo().click()");
+            await waitFor(p, "notices.includes('Clip kept') && !undo()");
+            await waitFor(other, '!undo()');
+            await p.evaluate('openEditor()');
+            assert.equal(await p.evaluate("!!item('save')"), true, 'the editor reopens after Undo');
+            await Promise.all([p.evaluate('advance(6000)'), other.evaluate('advance(6000)')]);
+            assert.equal(state.writes.length, 0);
+        });
+        await check('A refreshed token for the same account can Undo; another account cannot', async tab => {
+            const p = await tab();
+            await p.evaluate('openEditor()');
+            await p.evaluate("item('delete').click()");
+            await waitFor(p, '!!undo()');
+            // The Undo handler holds the clip's lock until it has decided: a later request waits for it.
+            const press = token => p.evaluate(`localStorage.setItem('token', '${token}'); undo().click();
+                navigator.locks.request('ov.clip-edit.42', () => 0)`);
+            await press('8');
+            assert.deepEqual(await p.evaluate(`[notices.includes('Clip kept'), !!undo(),
+                JSON.parse(localStorage.getItem('ov.clip-edit.7.42')).state]`), [false, true, 'waiting']);
+            await press('07');
+            await waitFor(p, "notices.includes('Clip kept') && !undo() && !localStorage.getItem('ov.clip-edit.7.42')");
+            await p.evaluate('advance(6000)');
+            assert.equal(state.writes.length, 0);
+        });
         await check('Playerless reload, two tabs and Back deliver one durable deletion', async tab => {
             const p = await tab();
             const other = await tab();
@@ -163,7 +207,8 @@ async function main() {
             await other.evaluate('openEditor()');
             await p.evaluate("item('delete').click()");
             await waitFor(p, '!!undo()');
-            await other.evaluate("item('save').click()");
+            // The other tab's editor gives way to the queued deletion's Undo instead of covering it.
+            await waitFor(other, "!item('save') && !!undo()");
             await gotoReady(p, base + '/clips');
             await waitFor(p, "typeof openClipTrimEditor === 'undefined' && !!undo()");
             await p.evaluate('location.reload()');

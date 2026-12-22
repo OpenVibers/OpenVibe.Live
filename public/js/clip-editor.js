@@ -6,7 +6,6 @@ const clipEdits = (() => {
     const timers = new Map();
     const notices = new Map();
     const observed = new Set();
-    const waitingSessions = new Map();
     const drafts = new Map();
     const key = (actor, id) => prefix + actor + '.' + id;
     const read = k => JSON.parse(localStorage.getItem(k) || 'null');
@@ -46,7 +45,6 @@ const clipEdits = (() => {
     function clearNotice(k) {
         clearTimeout(timers.get(k));
         timers.delete(k);
-        waitingSessions.delete(k);
         const notice = notices.get(k);
         if (!notice) return;
         const focused = notice.el.contains(document.activeElement);
@@ -74,9 +72,13 @@ const clipEdits = (() => {
             undo.className = 'btn btn-small';
             undo.textContent = 'Undo';
             undo.style.cssText = 'min-width:44px;min-height:44px';
-            undo.onclick = () => lock(r.id, () => {
+            // Whoever is signed in now cancels, once verified as the initiating account:
+            // a refreshed token for the same account keeps Undo working, another account never can.
+            undo.onclick = () => lock(r.id, async () => {
+                const now = session();
+                if (now.actor !== r.actor || !await verify(now)) return;
                 const row = read(k);
-                if (!active(s) || row?.op !== r.op || row.state !== 'waiting') return;
+                if (!active(now) || row?.op !== r.op || row.state !== 'waiting') return;
                 localStorage.removeItem(k);
                 drafts.delete(k);
                 clearNotice(k);
@@ -85,6 +87,9 @@ const clipEdits = (() => {
             el.append(message, undo);
             document.getElementById('toast-container').appendChild(el);
             notices.set(k, { el, opener });
+            // An editor of this clip (another tab queued the deletion, or its load is still
+            // running) would cover Undo and could not save anyway.
+            openClipEditors.get(r.id)?.close();
             if (opener || document.activeElement === document.body) undo.focus({ preventScroll: true });
         }
         later(k, () => resumeOne(k), Math.max(0, r.until - Date.now()));
@@ -170,8 +175,7 @@ const clipEdits = (() => {
                 return;
             }
             if (r.state === 'waiting') {
-                const pinned = waitingSessions.get(k);
-                if ((pinned && !active(pinned)) || !await verify(s)) { clearNotice(k); return; }
+                if (!await verify(s)) { clearNotice(k); return; }
                 if (Date.now() < r.until) waiting(s, r);
                 else await send(s, r);
                 return;
@@ -217,7 +221,6 @@ const clipEdits = (() => {
             if (!onWaiting) return send(s, r, body);
             Object.assign(r, { state: 'waiting', until: r.at + 5000 });
             write(r);
-            waitingSessions.set(key(s.actor, id), s);
             const draft = onWaiting();
             drafts.set(key(s.actor, id), { ...draft, op: r.op, url: location.href });
             waiting(s, r, draft.opener);
@@ -247,12 +250,13 @@ async function showClipEditor(clipId, session, opener, draft) {
     const previous = clipEdits.record(session, clipId);
     if (clipEdits.busy(previous) || previous?.state === 'deleted') { clipEdits.resume(); return; }
     const overlay = document.createElement('div');
-    openClipEditors.set(clipId, overlay);
+    const entry = { overlay, close };
+    openClipEditors.set(clipId, entry);
     function close() {
         overlay.querySelector('video')?.pause();
         const focused = overlay.contains(document.activeElement);
         overlay.remove();
-        if (openClipEditors.get(clipId) === overlay) openClipEditors.delete(clipId);
+        if (openClipEditors.get(clipId) === entry) openClipEditors.delete(clipId);
         window.removeEventListener('openvibe-auth-changed', checkAccount);
         window.removeEventListener('pagehide', close);
         window.removeEventListener('popstate', close);
@@ -297,7 +301,11 @@ async function showClipEditor(clipId, session, opener, draft) {
     try {
         const { clip } = await clipEdits.request(session, '/clips/' + clipId);
         if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
-        if (openClipEditors.get(clipId) !== overlay || !clipEdits.active(session)) { close(); return; }
+        if (openClipEditors.get(clipId) !== entry || !clipEdits.active(session)) { close(); return; }
+        // Another tab may have queued an edit while this one loaded: never mount over its
+        // Undo or take the focus from it. Show that edit's state instead.
+        const latest = clipEdits.record(session, clipId);
+        if (clipEdits.busy(latest) || latest?.state === 'deleted') { close(); clipEdits.resume(); return; }
         if (clip?.file_path && clip.vod_id && clip.duration_seconds > 0) {
             _buildClipTrimModal(clipId, Number(clip.duration_seconds), clip.title || '', clip.can_delete === true, edit);
             if (draft) {

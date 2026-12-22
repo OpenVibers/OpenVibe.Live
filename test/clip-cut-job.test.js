@@ -6,7 +6,8 @@
  *     a job that is not a clip.cut gets 404; a malformed job id 400.
  *   - public/js/ov-clip-jobs.js (run here with a stand-in fetch, localStorage and timers) follows a job
  *     to ready or failed, says so once per retry, keeps the pending cut across a "reload" and resumes it
- *     (a trim's cut with the trim handlers, by its kind), and forgets a job the server no longer knows.
+ *     (a trim's cut with the trim handlers, by its kind), keeps a cut through an ambiguous 403/404 and ends
+ *     it only on a terminal status or a confirmed deletion.
  *   - the editor's receipt remembers one write per operation and belongs only to its authenticated actor.
  *
  *   node test/clip-cut-job.test.js
@@ -210,14 +211,33 @@ console.error = () => {};
     assert.deepEqual(boundHeaders.map(headers => [headers.Authorization, headers['X-Clip-Actor']]),
         [['Bearer maker', '3'], ['Bearer renewed', '3']]);
 
-    // A job the server no longer knows (or no longer shows this person) is dropped silently.
+    // A 403/404 is ambiguous (hidden from this account for now, or Media missing briefly): the cut stays
+    // pending and is asked again until a terminal status says how it ended.
     const w3 = makeWindow();
     vm.runInNewContext(src, w3);
-    script.mjob_3 = [{ status: 404, body: { error: 'Job not found' } }];
+    polls.length = 0;
+    script.mjob_3 = [{ status: 404, body: { error: 'Job not found' } }, { status: 403, body: { error: 'Forbidden' } },
+        { status: 200, body: { job: { status: 'succeeded' }, clip: { id: 13 } } }];
     const seen3 = [];
     w3.OVClipJobs.follow(13, 'mjob_3', { onReady: () => seen3.push('ready'), onFailed: () => seen3.push('failed') });
-    await settle(); await drain();
-    assert.deepStrictEqual([seen3, plain(w3.OVClipJobs.pending())], [[], []]);
+    await settle();
+    assert.deepStrictEqual(plain(w3.OVClipJobs.pending().map((e) => e.jobId)), ['mjob_3'], 'a 404 does not forget the cut');
+    await drain();
+    assert.deepStrictEqual([seen3, polls, plain(w3.OVClipJobs.pending())], [['ready'], ['mjob_3', 'mjob_3', 'mjob_3'], []]);
+
+    // A confirmed deletion ends it, also in another tab that is still being answered 404.
+    const w7 = makeWindow(), w8 = makeWindow();
+    vm.runInNewContext(src, w7);
+    vm.runInNewContext(src, w8);
+    polls.length = 0;
+    script.mjob_7 = [{ status: 404, body: { error: 'Clip not found' } }, { status: 404, body: { error: 'Clip not found' } }];
+    const seen7 = [];
+    w7.OVClipJobs.follow(17, 'mjob_7', { onReady: () => seen7.push('ready'), onFailed: () => seen7.push('failed') });
+    await settle();
+    assert.deepStrictEqual(plain(w7.OVClipJobs.pending().map((e) => e.jobId)), ['mjob_7']);
+    w8.OVClipJobs.stop(17);                              // the deleting tab confirmed the deletion
+    await drain();
+    assert.deepStrictEqual([seen7, polls, timers.length], [[], ['mjob_7', 'mjob_7'], 0], 'the 404 after the deletion stops polling');
 
     // Following the same job twice polls it once.
     const w4 = makeWindow();

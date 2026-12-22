@@ -3,7 +3,8 @@
  *
  * A clip the server cuts answers with its job id. The page follows the job until the clip is ready
  * and survives a reload: pending cuts are kept in localStorage (ov_clip_jobs, 30 minutes at most) and
- * the next page that loads this reattaches to them.
+ * the next page that loads this reattaches to them. A 403/404 answer does not end the cut: only a terminal job
+ * status or stop(clipId) after a confirmed deletion does (or the 30 minutes).
  *
  *   OVClipJobs.follow(clipId, jobId, { onReady(clip), onFailed(message), onRetry(job) }, kind?)
  *   OVClipJobs.resume({ onReady, onFailed, onRetry }, byKind?)   follow what an earlier page left pending
@@ -50,17 +51,27 @@
         const watch = { clipId: String(clipId) };
         followed[jobId] = watch;
         remember(clipId, jobId, kind, actor);
+        function stored() { return load().some(function (e) { return e.jobId === jobId; }); }
+        var kept = stored();       // storage off: no other tab can end it, so only a terminal status does
         var started = Date.now(), tries = 0, retried = 0;
         (function poll() {
             if (followed[jobId] !== watch) return;
             if (!mine()) { delete followed[jobId]; return; }
             if (Date.now() - started > MAX_AGE_MS) { forget(jobId); return; }
             fetch('/api/clips/' + encodeURIComponent(clipId) + '/job?job=' + encodeURIComponent(jobId), { headers: bound ? { Authorization: 'Bearer ' + bound, 'X-Clip-Actor': String(actor) } : headers(), credentials: bound ? 'omit' : 'same-origin' })
-                .then(function (r) { return r.status === 404 || r.status === 403 ? { gone: true } : (r.ok ? r.json() : null); })
+                .then(function (r) { return r.status === 404 || r.status === 403 ? { hidden: true } : (r.ok ? r.json() : null); })
                 .then(function (d) {
                     if (followed[jobId] !== watch) return;
                     if (!mine()) { delete followed[jobId]; return; }
-                    if (d && d.gone) { forget(jobId); return; }
+                    // A 403/404 is ambiguous: the server hides clips this account may not see, and Media can
+                    // miss briefly. Only a terminal status or a confirmed deletion (stop(), from this tab
+                    // or another one through storage) ends the cut; otherwise back off and ask again.
+                    if (d && d.hidden) {
+                        if (kept && !stored()) { delete followed[jobId]; return; }
+                        tries++;
+                        setTimeout(poll, Math.min(15000, 2000 * tries));
+                        return;
+                    }
                     var job = d && d.job;
                     if (job && job.status === 'succeeded') { forget(jobId); if (h.onReady) h.onReady(d.clip || { id: clipId }); return; }
                     if (job && (job.status === 'failed' || job.status === 'cancelled')) { forget(jobId); if (h.onFailed) h.onFailed(job.error || 'The clip could not be cut'); return; }
