@@ -14,7 +14,7 @@ const _DASH_TAB_CARDS = {
     home:       ['dash-card-profile', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
     chatai:     ['dash-card-vibe', 'dash-aibot-card', 'dash-bench-stream', 'dash-card-chatlogs'],
     // 12-16 (the owner: "their own overlays tab"): everything you add to OBS or a phone app as a browser source.
-    overlays:   ['dash-card-ovl-guide', 'dash-card-overlay', 'dash-card-viewers', 'dash-card-alerts', 'dash-card-scenes'],
+    overlays:   ['dash-card-ovl-guide', 'dash-card-overlay', 'dash-card-viewers', 'dash-card-alerts', 'dash-card-stream-source', 'dash-card-scenes'],
     moderation: [],  // injected by dashboard-moderation.js into #dash-grid-moderation
     controls:   ['dash-card-elements', 'dash-card-bot-embed', 'dash-card-tokens'],
     money:      ['dash-card-bucks', 'dash-card-goals', 'dash-card-tips-page', 'dash-powerchat-card'],
@@ -344,6 +344,12 @@ function dashOverlayUrl(kind) {
         if (off('dash-ovl-shadow')) q.set('shadow', '0');
         return `${window.location.origin}/overlay/chat/${user}${q.toString() ? `?${q}` : ''}`;
     }
+    if (kind === 'stream') {
+        // Your stream as a source (plan 176): the popout's modes, each off unless switched on (server/streaming/channel-embed.js presentation()).
+        if (field('dash-ovl-sclean')?.checked) q.set('overlay', '1');
+        if (field('dash-ovl-sbare')?.checked) q.set('controls', '0');
+        return `${window.location.origin}/@${user}/popout${q.toString() ? `?${q}` : ''}`;
+    }
     if (kind === 'alerts') {
         // The alerts' defaults (public/obs/alerts.html): the Vibe theme, at the top.
         const theme = field('dash-ovl-atheme')?.value;
@@ -411,7 +417,10 @@ function updateDashOverlays() {
     const viewers = document.getElementById('dash-obs-viewers-url');
     if (viewers) viewers.value = viewersUrl;
     setPreview(document.querySelector('.dash-ovl[data-ovl="viewers"]'), viewersUrl);
+    const stream = document.getElementById('dash-obs-stream-url');
+    if (stream) stream.value = dashOverlayUrl('stream');
 }
+const DASH_OVL_COPIED = { chat: 'Chat overlay link copied', viewers: 'Viewer count link copied', alerts: 'Alerts link copied', stream: 'Stream link copied' };
 
 // The guide's app picker: the steps for the app you use, remembered on this device.
 function initDashOverlayGuide() {
@@ -448,7 +457,7 @@ function initDashOverlays() {
             if (e.target.closest('[data-ovl-copy]')) {
                 const url = dashOverlayUrl(kind);
                 if (!url) return toast('Sign in to get your link', 'error');
-                copyWords(url, kind === 'chat' ? 'Chat overlay link copied' : 'Viewer count link copied');
+                copyWords(url, DASH_OVL_COPIED[kind] || 'Link copied');
             } else if (e.target.closest('[data-ovl-open]')) {
                 const url = dashOverlayUrl(kind);
                 if (url) window.open(url, '_blank', 'noopener');
