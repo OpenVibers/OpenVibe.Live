@@ -410,6 +410,31 @@ const waitFor = async (pred, what, ms = 3000) => {
         assert.ok(!('stream_key' in s.stream));
         const active = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
         assert.ok(active.some((r) => r.id === streamId && r.is_live === 1));
+        // Only actually published public streams confirm channel chat archive eligibility.
+        const endedRes = await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Ended public' });
+        const endedId = Number(endedRes.lastInsertRowid);
+        await db.endStream(endedId, 'streamer');
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${endedId}`, { token: READ })).body.stream.archive_public, 1, 'an ended public stream stays eligible');
+        const reserved = await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Never published', awaitOpenrePublication: true });
+        const reservedId = Number(reserved.lastInsertRowid);
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${reservedId}`, { token: READ })).body.stream.archive_public, 0, 'an unpublished OpenRestream reservation is not public');
+        const agentSlot = async (slotId, visibility) => {
+            await db.run("INSERT INTO managed_streams (id, user_id, channel_id, title, kind, public_id) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 'agent', ?)", [slotId, streamer, channel.id, `Agent ${slotId}`, `ags_01J0000000000000000000${slotId}`]);
+            await db.run("INSERT INTO agent_streams (managed_stream_id, task, visibility, mode, state) VALUES (?, '{}'::jsonb, ?, 'watch', 'idle')", [slotId, visibility]);
+            return Number((await db.createStream({ user_id: streamer, channel_id: channel.id, managed_stream_id: slotId, title: `Agent stream ${slotId}` })).lastInsertRowid);
+        };
+        const privateId = await agentSlot(9301, 'private');
+        const unlistedId = await agentSlot(9302, 'unlisted');
+        const publicId = await agentSlot(9303, 'public');
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${privateId}`, { token: READ })).body.stream.archive_public, 0, 'private agent stream stays hidden');
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${unlistedId}`, { token: READ })).body.stream.archive_public, 0, 'unlisted agent stream stays hidden');
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 1, 'a public agent stream is confirmed');
+        await db.run("UPDATE agent_streams SET visibility = 'private' WHERE managed_stream_id = 9303");
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 0, 'a withdrawn public agent stream stops being eligible');
+        const paged = (await call('GET', '/internal/chat-context/streams?after_id=0&limit=500', { token: READ })).body.rows;
+        const byId = new Map(paged.map((r) => [Number(r.id), Number(r.archive_public)]));
+        assert.deepStrictEqual([byId.get(streamId), byId.get(endedId), byId.get(reservedId), byId.get(privateId), byId.get(unlistedId), byId.get(publicId)], [1, 1, 0, 0, 0, 0], 'paged reads apply the same eligibility');
+        assert.strictEqual((await call('GET', '/internal/chat-context/streams/999999', { token: READ })).body.stream, null, 'a missing stream is not confirmed');
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them
         // locally; Live answers only the channel row and the language it owns.

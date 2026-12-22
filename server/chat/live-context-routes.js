@@ -12,7 +12,7 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id   (rows carry archive_public: 1 — every Live stream is a public broadcast, so its channel chat is archived by OpenVibe.Chat)
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id   (rows carry archive_public computed from actual public publication: unpublished OpenRestream reservations, private/unlisted agent streams and withdrawn accounts are 0; active/ended public streams are 1)
  *   GET  /managed-streams?after_id&limit, /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
@@ -55,7 +55,20 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
 // Every Live stream is a public broadcast, so the projection tells Chat that its channel chat belongs in the public archive (plan-public-chat-1218).
-const STREAM_SQL = 'SELECT id, user_id, channel_id, managed_stream_id, title, is_live, started_at, ended_at, created_at, 1 AS archive_public FROM streams';
+// A stream row is archive-public only when it is actually published to the public:
+//   - not an unpublished OpenRestream reservation (a Go Live placeholder is not a broadcast),
+//   - not a withdrawn account (deleted user tombstone),
+//   - a normal stream, or an agent stream whose visibility is public (private/unlisted stay out);
+// active and ended public streams both stay eligible so the public channel chat archive keeps history.
+const ARCHIVE_PUBLIC_SQL = `CASE WHEN
+    NOT EXISTS (SELECT 1 FROM stream_openre_reservations r WHERE r.stream_id = s.id AND r.published_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.deleted_at IS NOT NULL)
+    AND (
+        NOT EXISTS (SELECT 1 FROM managed_streams ms WHERE ms.id = s.managed_stream_id AND ms.kind = 'agent')
+        OR EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id AND a.visibility = 'public')
+    )
+ THEN 1 ELSE 0 END`;
+const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;
 const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 
