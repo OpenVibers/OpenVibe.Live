@@ -44,7 +44,7 @@ assert(!html.includes('id="cosmetics-modal"'));
 assert(!fs.existsSync(path.join(root, 'public/js/cosmetics-ui.js')));
 const vibes = fs.readFileSync(path.join(root, 'public/js/vibes.js'), 'utf8');
 assert(!vibes.includes('openvibeBucksBuyModal') && !vibes.includes('/payments/bucks/checkout'));
-assert(vibes.includes('window.OpenVibeNavbar.openWallet()'));
+assert(/window\.OpenVibeNavbar\.openWallet\(/.test(vibes), 'buying Vibes is the shared Wallet');
 const security = fs.readFileSync(path.join(root, 'server/index.js'), 'utf8');
 assert(!security.includes('"https://billing.openvibe.network"') && !security.includes('"https://inventory.openvibe.network"'),
     'the shared wallet asks Network\'s relays, so connect-src needs neither host');
