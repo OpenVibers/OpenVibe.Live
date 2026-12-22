@@ -77,6 +77,32 @@ window.destroyPlayer = () => { window.__destroyed++; };
 window.fetch = async () => ({ ok: true, json: async () => ({ streams: ${JSON.stringify(embedStreams)}, channel: { username: 'alex', display_name: 'Alex', avatar_url: '' } }) });
 `;
 
+// Install fake media in the document that uses it; a child document need not inherit the top page’s CDP preload.
+function seedAudio() {
+    localStorage.setItem('openvibe_player_muted', '1');
+    localStorage.setItem('openvibe_player_volume', '0');
+    window.__audio = { id: 900, started: [], writes: [], blocked: location.search.includes('&blocked=1') };
+    window.OVPlayerPrefs = { _state: () => ({ v: { mute: true, volume: 0 } }),
+        get: (key) => key === 'mute' ? true : 0, set: (...args) => window.__audio.writes.push(args) };
+    const fetchNative = window.fetch.bind(window);
+    window.fetch = (url, ...args) => String(url).startsWith('/api/streams/channel/')
+        ? Promise.resolve(Response.json({ streams: [{ id: window.__audio.id, is_live: true,
+            managed_stream_id: 222, protocol: 'rtmp', endpoint: { flv_url: '/camera.flv' } }],
+            channel: { username: 'alex' } })) : fetchNative(url, ...args);
+    window.flvjs = { isSupported: () => true, Events: { ERROR: 'error' },
+        createPlayer() {
+            let video;
+            return { attachMediaElement(el) {
+                video = el;
+                Object.defineProperty(video, 'currentSrc', { get: () => location.origin + '/camera.flv', configurable: true });
+                video.play = () => !video.muted && window.__audio.blocked
+                    ? Promise.reject(new DOMException('No gesture yet', 'NotAllowedError')) : Promise.resolve();
+            }, load() { video.style.display = 'block'; },
+            play() { window.__audio.started.push(window.__audio.id); return video.play(); },
+            pause() {}, unload() {}, detachMediaElement() {}, destroy() {} };
+        } };
+}
+
 const themes = BUILTIN_THEMES.filter(({ id }) => id === 'paper' || id === 'vibe');
 const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -86,9 +112,15 @@ const server = http.createServer((req, res) => {
     }
     if (url.pathname.startsWith('/embed/')) {
         res.setHeader('Content-Type', 'text/html');
-        return res.end(embedHtml());
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        const html = embedHtml();
+        if (!url.searchParams.has('audioFixture')) return res.end(html);
+        // Pick the real player assets from the request itself, not an optional Referer header.
+        return res.end(html.replace('</head>', '<script>(' + seedAudio.toString() + ')();</script></head>')
+            .replace('/js/dvr-time.js', '/js/dvr-time.js?audioFixture=1')
+            .replace('/js/stream-player.js', '/js/stream-player.js?audioFixture=1'));
     }
-    const audioFixture = req.headers.referer?.includes('audioFixture=1');
+    const audioFixture = url.searchParams.has('audioFixture');
     const js = {
         '/js/dvr-time.js': audioFixture ? dvrJs : '',
         '/js/stream-player.js': audioFixture ? playerJs : embedFixture(),
@@ -112,31 +144,6 @@ async function audioFlow(width, theme, base, context, browser, handoffs) {
     try {
         if (width === 390) await p.send('Emulation.setTouchEmulationEnabled', { enabled: true });
         await captureTimer(p, { kind: 'interval', name: 'load', period: 15000, manual: true });
-        await p.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${(() => {
-            if (!new URLSearchParams(location.search).has('audioFixture')) return;
-            localStorage.setItem('openvibe_player_muted', '1');
-            localStorage.setItem('openvibe_player_volume', '0');
-            window.__audio = { id: 900, started: [], writes: [], blocked: location.search.includes('&blocked=1') };
-            window.OVPlayerPrefs = { _state: () => ({ v: { mute: true, volume: 0 } }),
-                get: (key) => key === 'mute' ? true : 0, set: (...args) => window.__audio.writes.push(args) };
-            const fetchNative = window.fetch.bind(window);
-            window.fetch = (url, ...args) => String(url).startsWith('/api/streams/channel/')
-                ? Promise.resolve(Response.json({ streams: [{ id: window.__audio.id, is_live: true,
-                    managed_stream_id: 222, protocol: 'rtmp', endpoint: { flv_url: '/camera.flv' } }],
-                    channel: { username: 'alex' } })) : fetchNative(url, ...args);
-            window.flvjs = { isSupported: () => true, Events: { ERROR: 'error' },
-                createPlayer() {
-                    let video;
-                    return { attachMediaElement(el) {
-                        video = el;
-                        Object.defineProperty(video, 'currentSrc', { get: () => location.origin + '/camera.flv', configurable: true });
-                        video.play = () => !video.muted && window.__audio.blocked
-                            ? Promise.reject(new DOMException('No gesture yet', 'NotAllowedError')) : Promise.resolve();
-                    }, load() { video.style.display = 'block'; },
-                    play() { window.__audio.started.push(window.__audio.id); return video.play(); },
-                    pause() {}, unload() {}, detachMediaElement() {}, destroy() {} };
-                } };
-        }).toString()})()` });
         const snap = (frame = false) => ev(p, `(() => {
             const w = ${frame ? "document.querySelector('iframe')?.contentWindow" : 'window'}, v = w?.document.getElementById('video-element');
             if (!v || !w.__audio) return null;
@@ -210,7 +217,8 @@ async function audioFlow(width, theme, base, context, browser, handoffs) {
         await gotoReady(p, new URL('/framed', base).href);
         await wait(async () => {
             const view = await snap(true);
-            assert.deepEqual(view?.started, [900]);
+            assert.ok(view, `${L}: framed embed loaded its in-document audio fixture`);
+            assert.deepEqual(view.started, [900], `${L}: framed embed started the requested camera`);
             assert.deepEqual(quiet(view), [true, true, [], ['1', '0']], `${L}: framed embed ignores popup Listen parameter`);
         });
         assert.deepEqual((p.state.errors || []).filter((e) => e.source === 'exception'), [], `${L}: no uncaught audio exceptions`);

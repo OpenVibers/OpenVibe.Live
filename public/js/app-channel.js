@@ -1056,6 +1056,24 @@ function _channelSlotAddress(username, slot) {
     return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
 }
 
+// Public chat archive (OpenVibe.Chat /logs, plan-public-chat-1218 piece 5): the
+// channel's day page for today — the archive's day key is the UTC date, and day
+// pages carry previous/next links, so today is the right landing even on a
+// quiet day. Linked from both chat headers (live and offline); the fragment's
+// placeholder href (the /logs index) stands until a channel loads.
+// Both links are hidden in the fragment while Chat keeps those pages off (they answer 404); show them the day it opens them.
+function chatHistoryUrlFor(username, when = new Date()) {
+    const day = when.toISOString().slice(0, 10);
+    return `https://openvibe.chat/logs/@${encodeURIComponent(String(username || ''))}/${day}`;
+}
+function _applyChatHistoryLinks(username) {
+    const href = chatHistoryUrlFor(username);
+    for (const id of ['ch-chat-history-live', 'ch-chat-history-offline']) {
+        const el = document.getElementById(id);
+        if (el) el.href = href;
+    }
+}
+
 async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null) {
     _restoreChannelChat();
     _watchTabsClip();
@@ -1063,6 +1081,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
     try {
         const isNewChannel = currentChannelUsername !== username;
         currentChannelUsername = username;
+        _applyChatHistoryLinks(username);
         if (isNewChannel) {
             _channelReady(false);
             channelVodsPageByUser[username] = 1;
@@ -4484,7 +4503,7 @@ function _renderOfflineScreen(ch, data) {
             <p class="ch-offline-state"><span class="ch-offline-dot" aria-hidden="true"></span>Offline${when}</p>
             <a class="ch-last-hero"${typeof ovViewAttr === 'function' ? ovViewAttr('vod', v.id) : ''} href="${href}" onclick="return handleLinkClick(event, '${href}')">
                 <span class="ch-last-hero-thumb">${thumbImg(v.thumbnail_url, 'fa-video', v.title, `/api/thumbnails/generate/vod/${v.id}`).replace('loading="lazy"', 'fetchpriority="high"')}
-                    <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play"></i></span>
+                    <span class="ch-last-hero-play" aria-hidden="true"><i data-ov-icon="play" class="ovg-solid"></i></span>
                     ${secs ? `<span class="ch-last-hero-dur">${esc(formatDuration(secs))}</span>` : ''}</span>
                 <span class="ch-last-hero-info">
                     <span class="ch-last-hero-label">${isLast ? 'the last stream' : 'latest recording'}</span>
@@ -4672,9 +4691,9 @@ function _offlineTopCard(kind, item) {
         <div class="off-top-info">
             <div class="off-top-title">${esc(item.title || label)}</div>
             <div class="off-top-meta">
-                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, item, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : '') }) : ''}
+                <span><i data-ov-icon="eye" aria-hidden="true"></i> ${_fmtCount ? _fmtCount(cardViews(item) || 0) : (cardViews(item) || 0)}</span>
                 <span class="off-top-dot">·</span>
-                <span>${timeAgo(item.created_at)}</span>
+                <span>${timeAgo(item.created_at)}</span>${typeof ownWatchedHTML === 'function' ? ownWatchedHTML(kind, item, { channelOwner: (typeof currentChannelUsername === 'string' ? currentChannelUsername : ''), line: true }) : ''}
             </div>
         </div>
     </a>`;
