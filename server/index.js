@@ -171,7 +171,7 @@ const server = http.createServer(app);
 // SIGTERM/SIGINT (non-drill) run this once: stop steps, beforeDrain (sockets and child processes stop while the
 // HTTP server still takes connections), a 4 s drain, then the close steps; past 5 s the process exits 1.
 // signals: false: shutdown() below installs the handlers, because a drill stops its own way.
-const { gracefulStop, telemetry } = require('openvibe-sdk/service');
+const { gracefulStop, telemetry, within } = require('openvibe-sdk/service');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 let telemetryRetention = null;   // request telemetry's 14-day retention, started in start() (never under LIVE_DRILL)
 const stopper = gracefulStop({
@@ -605,6 +605,10 @@ function renderBannedPage(req, res, { name, reason } = {}) {
     res.status(403).set('Cache-Control', 'no-store').type('html').send(html);
 }
 
+// How long a request waits for its network ban check (OPS-06). The read takes milliseconds; a stalled database
+// pool waits up to 5 s for a connection, and every page (the home, /docs) waited with it. Past this the request
+// goes through, as it always has when the read fails. The sticky ban cookie below needs no database and still holds.
+const BAN_CHECK_WAIT_MS = 1000;
 app.use(async (req, res, next) => {
     // Skip health check so monitoring still works
     if (req.url === '/api/health') return next();
@@ -613,7 +617,7 @@ app.use(async (req, res, next) => {
     // admin passes; SSO + assets pass so an admin can sign in from a banned network and the ban
     // page can render. Everyone else on that network gets the ban screen (API: 403).
     try {
-        const ipBan = await db.getIpBan(req.ip, null);
+        const ipBan = await within(BAN_CHECK_WAIT_MS, db.getIpBan(req.ip, null));   // undefined on a timeout or an error
         if (ipBan && !banPassPath(req.path) && !await isBanExemptAdmin(req)) {
             if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) {
                 return res.status(403).json({ error: 'Access denied' });
