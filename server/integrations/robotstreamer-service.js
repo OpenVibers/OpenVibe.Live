@@ -12,6 +12,13 @@ const API_HOST = 'api.robotstreamer.com';
 const API_PORT = 443;
 const RS_ORIGIN = 'https://robotstreamer.com';
 
+// One robot, one ID: RobotStreamer IDs are numbers, so a stored or typed 011, '11' and 11
+// all name robot 11. Compare and show IDs in this form; anything non-numeric is kept as is.
+function canonicalRobotId(id) {
+    const value = String(id ?? '').trim();
+    return /^\d+$/.test(value) ? value.replace(/^0+(?=\d)/, '') : value;
+}
+
 /** What follows a mirrored RobotStreamer line once it has an id: AI viewers hear it, PowerChat's overlay shows it. */
 async function rsFollowUps(stream, username, rawUsername, message, avatar, id, which = 'all') {
     if (which !== 'powerchat') {
@@ -80,7 +87,7 @@ class RobotStreamerService {
     _extractRobotViewers(pageData, robotId) {
         for (const owner of pageData?.robots || []) {
             for (const r of owner?.robots || []) {
-                if (String(r.robot_id) === String(robotId)) return Number(r.viewers || 0);
+                if (canonicalRobotId(r.robot_id) === canonicalRobotId(robotId)) return Number(r.viewers || 0);
             }
         }
         return 0;
@@ -129,11 +136,11 @@ class RobotStreamerService {
             const robots = (settings.robots || [])
                 .map(r => (typeof r === 'string' ? safeJsonParse(r, null) : r))
                 .filter(Boolean);
-            if (!robots.some(r => String(r.robot_id) === String(robotId))) return false;   // robot not on this account
+            if (!robots.some(r => canonicalRobotId(r.robot_id) === canonicalRobotId(robotId))) return false;   // robot not on this account
 
             const sendRobots = robots.map(r => ({
                 robot_id: r.robot_id,
-                robot_name: String(r.robot_id) === String(robotId) ? title : r.robot_name,
+                robot_name: canonicalRobotId(r.robot_id) === canonicalRobotId(robotId) ? title : r.robot_name,
                 robot_desc: r.robot_desc || '',
                 tts_price: r.tts_price != null ? r.tts_price : '0',
                 pip_camera_id: r.pip_camera_id || '',
@@ -228,7 +235,7 @@ class RobotStreamerService {
             mirror_chat: row.mirror_chat !== 0,
             has_token: !!row.token,
             managed_stream_id: row.managed_stream_id || null,
-            robot_id: row.robot_id || '',
+            robot_id: canonicalRobotId(row.robot_id),
             owner_id: row.owner_id || '',
             chat_url: row.chat_url || '',
             control_url: row.control_url || '',
@@ -268,12 +275,12 @@ class RobotStreamerService {
         if (!raw) return '';
 
         const urlMatch = raw.match(/robot\/(\d+)/i);
-        if (urlMatch) return urlMatch[1];
+        if (urlMatch) return canonicalRobotId(urlMatch[1]);
 
         const idMatch = raw.match(/^(\d{1,12})$/);
-        if (idMatch) return idMatch[1];
+        if (idMatch) return canonicalRobotId(idMatch[1]);
 
-        return raw.replace(/[^0-9]/g, '');
+        return canonicalRobotId(raw.replace(/[^0-9]/g, ''));
     }
 
     decodeToken(token) {
@@ -293,9 +300,8 @@ class RobotStreamerService {
         const seen = new Set();
         for (const owner of pageData?.robots || []) {
             for (const robot of owner?.robots || []) {
-                let robotId = String(robot.robot_id || '').trim();
                 // One target per robot: 011, '11' and 11 are the same RobotStreamer ID.
-                if (/^\d+$/.test(robotId)) robotId = robotId.replace(/^0+(?=\d)/, '');
+                const robotId = canonicalRobotId(robot.robot_id || '');
                 if (!robotId || seen.has(robotId)) continue;
                 seen.add(robotId);
                 robots.push({
@@ -498,9 +504,12 @@ class RobotStreamerService {
             for (const raw of (settings?.robots || [])) {
                 const robot = typeof raw === 'string' ? safeJsonParse(raw, null) : raw;
                 if (!robot || robot.robot_id === undefined || robot.robot_id === null) continue;
+                const robotId = canonicalRobotId(robot.robot_id);
+                // The count the login reports is the picker's: one entry per robot.
+                if (!robotId || robots.some((r) => r.robot_id === robotId)) continue;
                 robots.push({
-                    robot_id: String(robot.robot_id),
-                    robot_name: robot.robot_name || `Robot ${robot.robot_id}`,
+                    robot_id: robotId,
+                    robot_name: robot.robot_name || `Robot ${robotId}`,
                     video_type: robot.video_type || '',
                     status: 'offline',
                     viewers: 0,
@@ -520,13 +529,15 @@ class RobotStreamerService {
         };
     }
 
-    async validateConfiguration({ token, robotInput }) {
+    async validateConfiguration({ token, robotInput, requireSuccess = false }) {
         const resolvedToken = String(token || '').trim();
         const robotId = this.normalizeRobotInput(robotInput);
         if (!resolvedToken) throw new Error('RobotStreamer token is required');
         if (!robotId) throw new Error('RobotStreamer robot ID or stream URL is required');
 
         const pageData = await this.robotPageLoad(resolvedToken, robotId);
+        // A background refresh must not store the blanks of a provider failure sent as HTTP 200.
+        if (requireSuccess && this.robotsPageFailed(pageData)) throw new Error('RobotStreamer returned an error page');
         this.invalidateRobotsCache(resolvedToken); // validation just refreshed upstream truth
         const tokenPayload = this.decodeToken(resolvedToken) || {};
         const endpoints = this.parseEndpoints(pageData);
@@ -604,11 +615,16 @@ class RobotStreamerService {
         if (!slotId) return null;   // per slot only: there is no account-level row to refresh
         const existing = await db.getRobotStreamerIntegrationBySlot(userId, slotId);
         if (!existing?.token || !existing?.robot_id) return existing;
-        const validated = await this.validateConfiguration({ token: existing.token, robotInput: existing.robot_id });
-        // The provider wait can overlap a save, robot change, relink or removal. Write the
-        // endpoints only over the binding read above; otherwise return the slot's current row
-        // (null once removed) and let the caller decide again from it.
-        return await this.writeIntegration(userId, validated.fields, slotId, { ifUnchanged: existing });
+        const validated = await this.validateConfiguration({
+            token: existing.token, robotInput: existing.robot_id, requireSuccess: true,
+        });
+        // The provider wait can overlap a save, robot change, relink, removal or another
+        // refresh. Write only over the exact row read above (its binding and its metadata), so
+        // retired work never replaces anything committed since; otherwise return the slot's
+        // current row (null once removed) and let the caller decide again from it. The binding
+        // (account and robot ID) is kept as saved: only the endpoints and names are refreshed.
+        const { token: _token, robot_id: _robotId, ...fields } = validated.fields;
+        return await this.writeIntegration(userId, fields, slotId, { ifUnchanged: existing });
     }
 
     // What a stream may still do with a row after a refresh: the slot may have changed meanwhile.
@@ -735,7 +751,7 @@ class RobotStreamerService {
                 }
 
                 if (data.message === undefined) return;
-                if (data.robot_id && String(data.robot_id) !== bridge.robotId) return;
+                if (data.robot_id && canonicalRobotId(data.robot_id) !== canonicalRobotId(bridge.robotId)) return;
 
                 const msgText = String(data.message || '');
 
@@ -1014,7 +1030,18 @@ class RobotStreamerService {
                 });
             } catch (err) {
                 console.warn('[RS Publish] Refresh failed:', err.message);
-                if (!integration?.rtc_sfu_url) {
+                // The slot may have changed during the wait: carry on with what it holds now,
+                // never with the row read before the refresh.
+                try {
+                    integration = await db.getRobotStreamerIntegrationBySlot(ctx.user.id, integration.managed_stream_id || null);
+                } catch {
+                    integration = null;
+                }
+                if (!this.usableIntegration(integration)) {
+                    ws.close(1011, 'RobotStreamer settings changed');
+                    return;
+                }
+                if (!integration.rtc_sfu_url) {
                     ws.close(1011, `refresh failed: ${err.message}`);
                     return;
                 }

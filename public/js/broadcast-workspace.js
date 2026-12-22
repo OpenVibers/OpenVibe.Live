@@ -4636,18 +4636,24 @@ function _wsApplySlotRsToLiveStreams(managedStreamId, integration) {
     if (typeof updateRsRestreamSlotUI === 'function') updateRsRestreamSlotUI();
 }
 
+// RobotStreamer robot IDs are numbers: a stored 011 is robot 11, the picker's option.
+function _wsCanonicalRsRobotId(id) {
+    const value = String(id ?? '').trim();
+    return /^\d+$/.test(value) ? value.replace(/^0+(?=\d)/, '') : value;
+}
+
 function _wsPopulateSlotRsRobotSelect(robots = [], selectedRobotId = '') {
     const select = document.getElementById('ws-rs-rs-robot-select');
     if (!select) return;
     select.innerHTML = '<option value="">Validate to load your robots</option>';
     (Array.isArray(robots) ? robots : []).forEach((robot) => {
         const option = document.createElement('option');
-        option.value = robot.robot_id;
+        option.value = _wsCanonicalRsRobotId(robot.robot_id);
         const viewers = Number(robot.viewers || 0);
         option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'offline'} • ${viewers} viewer${viewers === 1 ? '' : 's'}`;
         select.appendChild(option);
     });
-    if (selectedRobotId) select.value = String(selectedRobotId);
+    if (selectedRobotId) select.value = _wsCanonicalRsRobotId(selectedRobotId);
 }
 
 function _wsSetSlotRsStatus(message, tone = 'info') {

@@ -25,8 +25,9 @@ const results = [];
 const check = (name, cond) => { results.push([name, !!cond]); quiet(`${cond ? '✓' : '✗'} ${name}`); };
 
 // Nothing leaves the process: the page load is a fixture, and its endpoints point at a closed port.
-const page = (robots = [{ robot_id: '11' }, { robot_id: '22' }]) => ({
-    status: 'ok', title_data: { robot_name: 'R', owner_name: 'owner', owner_id: 7 },
+let pageName = 'R';   // the robot name the next unheld page load reports
+const page = (robots = [{ robot_id: '11' }, { robot_id: '22' }], name = pageName) => ({
+    status: 'ok', title_data: { robot_name: name, owner_name: 'owner', owner_id: 7 },
     chat_service: { host: '127.0.0.1', port: 9 }, rtc_sfu: { host: '127.0.0.1', port: 9 },
     robots: [{ robots }],
 });
@@ -36,7 +37,10 @@ rs.robotPageLoad = async () => {
         const gate = held;
         held = null;
         gate.entered();
-        await gate.wait;
+        // A held load can be released with its own page, or fail with an error.
+        const reply = await gate.wait;
+        if (reply instanceof Error) throw reply;
+        if (reply) return reply;
     }
     return page();
 };
@@ -131,7 +135,7 @@ const binding = (row) => !row ? null : [row.token, String(row.robot_id), Number(
         // With nothing changed, overlapping refreshes both write the same endpoints.
         const quietSlot = await boundSlot();
         const [q1, q2] = await Promise.all([rs.refreshIntegration(43, quietSlot), rs.refreshIntegration(43, quietSlot)]);
-        check('overlapping refreshes of an unchanged slot both write',
+        check('overlapping refreshes of an unchanged slot both return the stored endpoints',
             q1?.chat_url === 'wss://127.0.0.1:9/' && q2?.chat_url === 'wss://127.0.0.1:9/'
             && (await current(quietSlot)).chat_url === 'wss://127.0.0.1:9/');
     }
@@ -190,6 +194,104 @@ const binding = (row) => !row ? null : [row.token, String(row.robot_id), Number(
         rs._activePublish.delete(stream.id);
         check(`publish refresh after ${name} closes the socket and restores nothing`,
             closed.length === 1 && closed[0][0] === 1011 && binding(await current(slot)) === expected);
+    }
+
+    // current-binding-and-both-orders: older metadata and ordinary refresh failures keep the
+    // slot's current saved binding, and retired work never overwrites it, in either order.
+    {
+        const named = (name) => page(undefined, name);
+        // A validated save commits newer metadata while an older refresh waits: the save wins.
+        let slot = await boundSlot();
+        let gate = holdNextLoad();
+        let late = rs.refreshIntegration(43, slot);
+        await gate.started;
+        pageName = 'newer';
+        await rs.upsertIntegration(43, { robot_input: '11' }, slot);
+        pageName = 'R';
+        gate.release(named('older'));
+        let returned = await late;
+        check('current-binding-and-both-orders: an older refresh does not overwrite a newer validated save',
+            (await current(slot)).stream_name === 'newer' && returned?.stream_name === 'newer');
+        // ...and in the other order the save simply lands on top.
+        slot = await boundSlot();
+        gate = holdNextLoad();
+        late = rs.refreshIntegration(43, slot);
+        await gate.started;
+        gate.release(named('older'));
+        await late;
+        pageName = 'newer';
+        await rs.upsertIntegration(43, { robot_input: '11' }, slot);
+        pageName = 'R';
+        check('current-binding-and-both-orders: a refresh before the save is replaced by the save',
+            (await current(slot)).stream_name === 'newer');
+
+        // Two refreshes read the same row; whichever finishes second is retired, in both orders.
+        for (const order of [['first', 'second'], ['second', 'first']]) {
+            slot = await boundSlot();
+            const g1 = holdNextLoad();
+            const one = rs.refreshIntegration(43, slot);
+            await g1.started;
+            const g2 = holdNextLoad();
+            const two = rs.refreshIntegration(43, slot);
+            await g2.started;
+            const gates = { first: [g1, one], second: [g2, two] };
+            const [winnerGate, winner] = gates[order[0]];
+            const [loserGate, loser] = gates[order[1]];
+            winnerGate.release(named(order[0]));
+            const won = await winner;
+            loserGate.release(named(order[1]));
+            const lost = await loser;
+            const after = await current(slot);
+            check(`current-binding-and-both-orders: refresh "${order[0]}" commits, the later "${order[1]}" is retired`,
+                after.stream_name === order[0] && won?.stream_name === order[0] && lost?.stream_name === order[0]
+                && after.last_validated_at === won.last_validated_at && binding(after) === `${A}|11|1|1`);
+        }
+
+        // A provider failure sent as HTTP 200 is a failed refresh: the saved endpoints stay.
+        slot = await boundSlot();
+        const validated = await rs.refreshIntegration(43, slot);
+        gate = holdNextLoad();
+        late = rs.refreshIntegration(43, slot).then(() => 'wrote', (err) => err);
+        await gate.started;
+        gate.release({ status: 'error', error: 'robot page unavailable' });
+        const outcome = await late;
+        const kept = await current(slot);
+        check('current-binding-and-both-orders: an error page fails the refresh and keeps the saved row',
+            outcome instanceof Error && kept.chat_url === validated.chat_url && kept.rtc_sfu_url === validated.rtc_sfu_url
+            && kept.stream_name === validated.stream_name && kept.last_validated_at === validated.last_validated_at
+            && binding(kept) === `${A}|11|1|1`);
+
+        // The publish socket: a refresh that fails after the slot changed continues with the
+        // slot's current row (or stops), never with the row read before the refresh.
+        const logged = [];
+        console.log = (...args) => logged.push(args.join(' '));
+        for (const [name, mutate, expectRoom] of [
+            ['nothing changed', async () => {}, '11'],
+            ['robot change', (s) => rs.upsertIntegration(43, { robot_input: '22' }, s), '22'],
+            ['Save with RobotStreamer off', (s) => rs.upsertIntegration(43, { enabled: false }, s), null],
+            ['removal', (s) => rs.removeIntegration(43, s), null],
+        ]) {
+            slot = await boundSlot();
+            await rs.refreshIntegration(43, slot);   // endpoints saved, as a working slot has
+            const before = await current(slot);
+            const stream = { id: ++streamId, user_id: 43, managed_stream_id: slot };
+            const closed = [];
+            const ws = { readyState: 1, on() {}, send() {}, close: (code, reason) => { closed.push([code, String(reason)]); ws.readyState = 3; } };
+            gate = holdNextLoad();
+            logged.length = 0;
+            const handled = rs._handlePublishConnection(ws, {}, { user: { id: 43 }, stream,
+                integration: { ...before, last_validated_at: null } });   // stale: it refreshes
+            await gate.started;
+            await mutate(slot);
+            gate.release(new Error('RobotStreamer API timed out'));
+            await handled;
+            rs._activePublish.delete(stream.id);
+            const upstream = logged.find((line) => line.includes('Connecting upstream:'));
+            const room = upstream ? new URL(upstream.split('Connecting upstream:')[1].trim()).searchParams.get('roomId') : null;
+            check(`current-binding-and-both-orders: publish refresh fails after ${name}: ${expectRoom ? `robot ${expectRoom}` : 'nothing'} is published`,
+                expectRoom ? room === expectRoom : (!upstream && closed.length === 1 && closed[0][0] === 1011));
+        }
+        console.log = () => {};
     }
 
     const failed = results.filter(([, ok]) => !ok);

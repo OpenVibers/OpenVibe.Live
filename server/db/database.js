@@ -2867,12 +2867,15 @@ async function deleteRobotStreamerIntegrationForSlot(userId, managedStreamId, { 
     });
 }
 
-// A background refresh writes only over the binding it read: the same row (a removal and
-// relink makes a new one), account, robot and switches. Anything committed meanwhile wins.
-const RS_BINDING_FIELDS = ['token', 'robot_id', 'enabled', 'mirror_chat'];
+// A background refresh writes only over the exact row it read: the same row (a removal and
+// relink makes a new one), account, robot and switches, and the same validated metadata (a
+// save or another refresh that committed meanwhile changes last_validated_at or the endpoints).
+// Anything committed meanwhile wins; updated_at has whole seconds only, so it is not used.
+const RS_SNAPSHOT_FIELDS = ['token', 'robot_id', 'enabled', 'mirror_chat', 'owner_id', 'owner_name',
+    'stream_name', 'chat_url', 'control_url', 'rtc_sfu_url', 'last_validated_at'];
 function sameRobotStreamerBinding(row, expected) {
     if (!row || !expected || String(row.id) !== String(expected.id)) return false;
-    return RS_BINDING_FIELDS.every((key) => String(row[key] ?? '') === String(expected[key] ?? ''));
+    return RS_SNAPSHOT_FIELDS.every((key) => String(row[key] ?? '') === String(expected[key] ?? ''));
 }
 
 async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = null, { onCommit, ifUnchanged } = {}) {

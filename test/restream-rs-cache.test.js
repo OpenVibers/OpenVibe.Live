@@ -16,6 +16,9 @@
 'use strict';
 const assert = require('assert');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 const express = require('express');
 
 process.env.NODE_ENV = 'test';
@@ -437,6 +440,63 @@ const TTL = 5 * 60_000;
     check('concurrent first links serialize on the slot, each returning its own row',
         linked[0]?.token === original && linked[1]?.token === replacement
         && oneBinding.length === 1 && [original, replacement].includes(oneBinding[0].token));
+
+    // padded-id: a robot ID stored as 011 is robot 11 wherever it is matched or shown: the
+    // served ID, the picker's selection, the viewer count and the login's robot count.
+    {
+        const paddedSlot = await addSlot('cache-padded');
+        await db.upsertRobotStreamerIntegration(41, { token: 'fixture-padded-account', robot_id: '011', enabled: 0, mirror_chat: 1 }, paddedSlot);
+        const paddedPage = { status: 'ok', title_data: { robot_name: 'Eleven', owner_name: 'owner' },
+            robots: [{ robots: [{ robot_id: 11, robot_name: 'Eleven', status: 'online', viewers: 4 },
+                { robot_id: '22', robot_name: 'Twenty-two', status: 'offline', viewers: 1 }] }] };
+        pageLoadImpl = async () => paddedPage;
+        const served = (await send('GET', '', null, paddedSlot)).body.integration;
+        const ids = served.available_robots.map((robot) => robot.robot_id);
+        check('padded-id: a stored 011 is served as robot 11, one of the picker targets',
+            served.robot_id === '11' && JSON.stringify(ids) === '["11","22"]');
+
+        // The workspace picker selects it, both from the served row and from a raw 011.
+        const source = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
+        const fn = (name) => {
+            const start = source.indexOf(`function ${name}(`);
+            return start < 0 ? '' : source.slice(start, source.indexOf('\n}\n', start) + 3);
+        };
+        const select = { options: [], selected: '',
+            set innerHTML(_) { this.options = []; },
+            appendChild(option) { this.options.push(option); },
+            get value() { return this.selected; },
+            set value(v) { this.selected = this.options.some((o) => o.value === v) ? v : ''; } };
+        const sandbox = { document: { getElementById: (id) => (id === 'ws-rs-rs-robot-select' ? select : null),
+            createElement: () => ({ value: '', textContent: '' }) } };
+        vm.runInNewContext(fn('_wsCanonicalRsRobotId') + fn('_wsPopulateSlotRsRobotSelect')
+            + '\nthis.populate = _wsPopulateSlotRsRobotSelect;', sandbox);
+        sandbox.populate(served.available_robots, served.robot_id);
+        const fromServed = select.value;
+        sandbox.populate(served.available_robots, '011');
+        check('padded-id: the picker selects robot 11 for a stored 011', fromServed === '11' && select.value === '11');
+
+        // Validating the stored 011 counts robot 11's viewers; so does the viewer poll.
+        robotStreamerService._rsViewerCounts.clear();
+        const validated = await send('POST', '/validate', {}, paddedSlot);
+        check('padded-id: validating a stored 011 counts robot 11 and its viewers',
+            validated.status === 200 && validated.body.integration.robot_id === '11'
+            && robotStreamerService.getRsViewerCount(41, paddedSlot) === 4
+            && robotStreamerService._extractRobotViewers(paddedPage, '011') === 4);
+
+        // A login whose account lists 011 and 11 has one robot, so it is selected for the user.
+        const apiPost = robotStreamerService._rsApiPost;
+        robotStreamerService._rsApiPost = async (route) => {
+            if (route === '/v1/login') return { status: 'ok', user_id: 7, user_name: 'padded', token: 'fixture-padded-account' };
+            if (route === '/v1/get_user_settings') return { robots: [{ robot_id: '011' }, { robot_id: 11 }] };
+            throw new Error('unexpected provider operation');
+        };
+        const login = await send('POST', '/login', { user_name: 'fixture', password: 'fixture-value' }, paddedSlot);
+        robotStreamerService._rsApiPost = apiPost;
+        check('padded-id: a login listing 011 and 11 counts one robot and selects it',
+            login.status === 200 && login.body.robot_count === 1
+            && JSON.stringify(login.body.available_robots.map((robot) => robot.robot_id)) === '["11"]'
+            && login.body.integration.robot_id === '11');
+    }
 
     await new Promise((resolve) => server.close(resolve));
 
