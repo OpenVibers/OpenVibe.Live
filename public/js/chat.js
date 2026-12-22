@@ -5049,21 +5049,43 @@ async function loadContextMenuProfile(menu, username, userId, isAnon) {
         // At most eight seconds: a profile that takes longer leaves the basic card, which already works.
         const profile = await api(`/chat/user/${encodeURIComponent(username)}/profile`, { signal: AbortSignal.timeout(8000) });
         if (!menu.isConnected || menu._profileAttempt !== attempt) return;   // dismissed or retried meanwhile
-        renderContextMenu(menu, profile, username);
+        redrawContextCardKeepingFocus(menu, () => renderContextMenu(menu, profile, username));
     } catch (err) {
         if (!menu.isConnected || menu._profileAttempt !== attempt) return;
         // A timeout, a dropped connection or a server error (Chat restarting in a deploy) can pass: offer to try
         // again. A 4xx answer (no such person, not allowed) will not change, so the plain card stays.
         const status = Number(err && err.status) || 0;
         const canRetry = !(status >= 400 && status < 500 && status !== 408 && status !== 429);
-        menu.innerHTML = basicContextCard(username, { retry: canRetry });
+        redrawContextCardKeepingFocus(menu, () => { menu.innerHTML = basicContextCard(username, { retry: canRetry }); });
         const btn = menu.querySelector('.ctx-retry');
         if (btn) btn.addEventListener('click', () => {
-            btn.disabled = true;
+            // aria-disabled, not disabled: a disabled button gives the keyboard focus back to the page.
+            if (btn.getAttribute('aria-disabled') === 'true') return;
+            btn.setAttribute('aria-disabled', 'true');
             btn.lastChild.textContent = ' Trying again…';
             loadContextMenuProfile(menu, username, userId, false);
         });
     }
+}
+
+/**
+ * Redraw the name card without losing the keyboard focus. The redraw replaces the button that had it (Try again, or
+ * Message while the profile loads), and the browser would hand the focus to the page: it goes to the same action in
+ * the new card, else to Try again, else to the card's first button. A card the focus had already left is not taken
+ * over, and a closed card is never redrawn (the callers return first).
+ */
+function redrawContextCardKeepingFocus(menu, draw) {
+    const had = document.activeElement;
+    const inside = !!had && had !== menu && menu.contains(had);
+    const action = inside ? had.getAttribute('onclick') : null;
+    draw();
+    if (!inside || menu.contains(document.activeElement)) return;
+    const target = (action && Array.from(menu.querySelectorAll('[onclick]')).find((el) => el.getAttribute('onclick') === action))
+        || menu.querySelector('.ctx-retry')
+        || menu.querySelector('button:not([disabled]), a[href]');
+    if (target) { target.focus(); return; }
+    menu.tabIndex = -1;
+    menu.focus();
 }
 
 /**

@@ -13,18 +13,36 @@ const pick = (re, what) => { const m = re.exec(src); assert.ok(m, `${what} exist
 const code = [
     pick(/async function loadContextMenuProfile\(menu, username, userId, isAnon\) \{[\s\S]*?\n\}/, 'loadContextMenuProfile'),
     pick(/function basicContextCard\(username[^)]*\) \{[\s\S]*?\n\}/, 'basicContextCard'),
+    pick(/function redrawContextCardKeepingFocus\(menu, draw\) \{[\s\S]*?\n\}/, 'redrawContextCardKeepingFocus'),
 ].join('\n');
 
-const { document } = parseHTML('<!doctype html><html><body></body></html>');
+const { window, document } = parseHTML('<!doctype html><html><body><input id="composer"></body></html>');
+// linkedom keeps no focus: model the browser's rule that matters here. A focused node that leaves the page (replaced by
+// innerHTML or removed) or becomes disabled gives the focus back to the body.
+let focused = null;
+Object.defineProperty(document, 'activeElement', {
+    configurable: true,
+    get: () => (focused && focused.isConnected && !focused.disabled ? focused : document.body),
+});
+for (let proto = window.HTMLElement.prototype; proto; proto = Object.getPrototypeOf(proto)) {
+    if (Object.prototype.hasOwnProperty.call(proto, 'focus')) proto.focus = function focus() { focused = this; };
+}
+window.HTMLElement.prototype.focus = function focus() { focused = this; };
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const tick = () => new Promise((r) => setImmediate(r));
 
 function harness() {
     const calls = [];
     const ctx = {
-        esc, AbortSignal,
+        esc, AbortSignal, document,
         api: (url) => new Promise((resolve, reject) => calls.push({ url, resolve, reject })),
-        renderContextMenu: (menu, profile) => { menu.innerHTML = `<div class="full">${esc(profile.username)}</div>`; },
+        // The full card's shape (chat-shared.js buildUserMenu): Reply first, then the same Message and Channel actions.
+        renderContextMenu: (menu, profile) => {
+            menu.innerHTML = `<div class="full">${esc(profile.username)}</div><div class="ctx-actions">
+                <button class="ctx-btn" onclick="ctxReply()">Reply</button>
+                <button class="ctx-btn" data-username="${esc(profile.username)}" onclick="ctxWhisper(this.dataset.username)">Message</button>
+                <button class="ctx-btn" data-username="${esc(profile.username)}" onclick="ctxViewChannel(this.dataset.username)">Channel</button></div>`;
+        },
         renderAnonContextMenu: () => { throw new Error('not anon'); },
     };
     vm.createContext(ctx);
@@ -55,7 +73,10 @@ function harness() {
         // Try again asks once more and the full card replaces the basic one when it arrives.
         btn.dispatchEvent(new document.defaultView.Event('click'));
         assert.strictEqual(calls.length, 2, 'Try again asks for the profile again');
-        assert.ok(btn.disabled, 'the button waits while it tries');
+        assert.strictEqual(btn.getAttribute('aria-disabled'), 'true', 'the button waits while it tries');
+        assert.ok(!btn.disabled, 'without the disabled attribute, which would drop the keyboard focus');
+        btn.dispatchEvent(new document.defaultView.Event('click'));
+        assert.strictEqual(calls.length, 2, 'a second press while it tries asks nothing more');
         assert.match(btn.textContent, /Trying again/);
         calls[1].resolve({ username: 'maticus' });
         await tick();
@@ -103,6 +124,96 @@ function harness() {
         h.calls[0].reject(new Error('timeout'));
         await tick();
         assert.strictEqual(h.menu.querySelector('.ctx-retry'), null, 'a dismissed card is not redrawn');
+    }
+
+    // chat-card-retry::keyboard-focus-after-outcomes. Tab to Try again, Enter: whatever the answer, the focus stays in
+    // the open card (the redraw replaces the focused button, which would hand the focus to the page). A card that was
+    // closed, or that the focus left, is not taken over.
+    {
+        const enter = (el) => { assert.strictEqual(document.activeElement, el, 'Enter goes to the focused button'); el.dispatchEvent(new window.Event('click')); };
+        const { ctx, calls, menu } = harness();
+        ctx.load(menu, 'maticus', '7', false);
+        calls[0].reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+        await tick();
+        menu.querySelector('.ctx-retry').focus();
+        enter(menu.querySelector('.ctx-retry'));
+        assert.strictEqual(document.activeElement, menu.querySelector('.ctx-retry'), 'the focus stays on Try again while it tries');
+
+        // Another failure: the focus is on the new Try again.
+        calls[1].reject({ status: 503 });
+        await tick();
+        assert.ok(menu.querySelector('.ctx-retry-note'));
+        assert.strictEqual(document.activeElement, menu.querySelector('.ctx-retry'), 'after a failure the focus is on the new Try again');
+
+        // An answer that will not change: no Try again any more, the focus goes to the card's first action.
+        enter(menu.querySelector('.ctx-retry'));
+        calls[2].reject({ status: 404 });
+        await tick();
+        assert.strictEqual(menu.querySelector('.ctx-retry'), null);
+        assert.strictEqual(document.activeElement, menu.querySelector('.ctx-actions .ctx-btn'), 'after a 4xx the focus is on Message');
+        assert.ok(menu.contains(document.activeElement));
+    }
+    {
+        // Success: the full card replaces the basic one and the focus is on its first action.
+        const { ctx, calls, menu } = harness();
+        ctx.load(menu, 'maticus', '7', false);
+        calls[0].reject({ status: 502 });
+        await tick();
+        menu.querySelector('.ctx-retry').focus();
+        menu.querySelector('.ctx-retry').dispatchEvent(new window.Event('click'));
+        calls[1].resolve({ username: 'maticus' });
+        await tick();
+        assert.ok(menu.querySelector('.full'));
+        assert.strictEqual(document.activeElement, menu.querySelector('.ctx-actions .ctx-btn'), 'after success the focus is on the full card\'s first action');
+    }
+    {
+        // On Message while the profile loads: the focus stays on Message in the full card.
+        const { ctx, calls, menu } = harness();
+        ctx.load(menu, 'maticus', '7', false);
+        const message = menu.querySelector('[onclick^="ctxWhisper"]');
+        message.focus();
+        calls[0].resolve({ username: 'maticus' });
+        await tick();
+        assert.ok(menu.querySelector('.full'), 'the full card arrived');
+        assert.strictEqual(document.activeElement, menu.querySelector('[onclick^="ctxWhisper"]'), 'the focus stays on Message');
+    }
+    {
+        // Closed while it tries: nothing is drawn and the focus is not taken.
+        const { ctx, calls, menu } = harness();
+        ctx.load(menu, 'maticus', '7', false);
+        calls[0].reject({ status: 502 });
+        await tick();
+        menu.querySelector('.ctx-retry').focus();
+        menu.querySelector('.ctx-retry').dispatchEvent(new window.Event('click'));
+        menu.remove();
+        const composer = document.getElementById('composer');
+        composer.focus();
+        calls[1].resolve({ username: 'maticus' });
+        await tick();
+        assert.strictEqual(document.activeElement, composer, 'a closed card takes no focus');
+        assert.strictEqual(menu.querySelector('.full'), null);
+    }
+    {
+        // The focus left the open card while it tried: the card redraws but leaves the focus where it went.
+        const { ctx, calls, menu } = harness();
+        ctx.load(menu, 'maticus', '7', false);
+        calls[0].reject({ status: 502 });
+        await tick();
+        menu.querySelector('.ctx-retry').focus();
+        menu.querySelector('.ctx-retry').dispatchEvent(new window.Event('click'));
+        const composer = document.getElementById('composer');
+        composer.focus();
+        calls[1].reject({ status: 503 });
+        await tick();
+        assert.ok(menu.querySelector('.ctx-retry'));
+        assert.strictEqual(document.activeElement, composer, 'focus elsewhere is not stolen by the redraw');
+        // And nothing in an untouched card is focused by its redraw either.
+        const h = harness();
+        focused = null;
+        h.ctx.load(h.menu, 'maticus', '7', false);
+        h.calls[0].resolve({ username: 'maticus' });
+        await tick();
+        assert.strictEqual(document.activeElement, document.body, 'a card nobody was in takes no focus');
     }
 
     // The buttons are 44 px targets on touch screens.
