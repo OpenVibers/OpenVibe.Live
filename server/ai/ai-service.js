@@ -161,10 +161,14 @@ async function meter(r, m) {
     try { await _recorder(r, m); } catch { /* metering is best-effort */ }
 }
 
-/** opts: run() options plus meter: { kind, role, ownerUserId, source } for Live's ai_usage row. */
+/**
+ * opts: run() options plus meter: { kind, role, ownerUserId, source } for Live's ai_usage row, and onSettled(run), told
+ * the run once its row is written (a payer's hold on the spend is given back then: viewers/budget.js reserveLook).
+ */
 async function structured(workflow, input, opts = {}) {
     const r = await run(workflow, input, { ...opts, attribution: opts.attribution || ownerRef(opts.meter && opts.meter.ownerUserId) });
     await meter(r, opts.meter);
+    if (typeof opts.onSettled === 'function') { try { opts.onSettled(r); } catch { /* the caller's bookkeeping */ } }
     // The hard floor refused the input: the same input is refused again, so the caller may remember it (onRefused).
     const rule = refusalRule(r);
     if (rule && typeof opts.onRefused === 'function') {

@@ -88,8 +88,19 @@ function _stableThumb(url) {
 }
 
 async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', meter = null } = {}) {
+    // A capture is queued (two at a time) and each step awaits, so the start's admission does not hold for the steps.
+    // 12-21 (review of #1612 on e5386dfa): Stream Memory and, for a payer, its guard (ownership, slot, consent, Pause,
+    // Stop, Kill, budget) are asked again right before the frame's RTMP decode or SFU consumer, before the audio
+    // chunk's capture and its decode, and before each billed run (ai-analysis _payer, and ai-service before the POST).
+    const memoryOn = async () => { try { return await ai.streamMemoryEnabled() === true; } catch { return false; } };
+    const admit = async () => {
+        if (!await memoryOn()) return false;
+        if (!meter) return true;
+        try { return typeof meter.guard === 'function' && await meter.guard() === true; } catch { return false; }
+    };
+    const gate = { beforeCapture: admit };
     let image = null;
-    if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ } }
+    if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream, gate); } catch { /* */ } }
     const frameObservedAt = image ? Date.now() : null;
     if (!image) {
         // Fall back to the freshest thumbnail file on disk. These bytes have no verified
@@ -102,7 +113,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', me
     }
     if (!image) return false;
 
-    const r = await ai.analyzeStreamFrame(image, meter);
+    const r = await ai.analyzeStreamFrame(image, meter, { guard: memoryOn });
     if (!r || !r.description) return false;
 
     const startedMs = stream.started_at ? new Date(String(stream.started_at).replace(' ', 'T') + 'Z').getTime() : Date.now();
@@ -132,9 +143,10 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', me
                     : null;
             } catch { /* fall through to empty */ }
             console.log(`[AI-Hear] stream ${stream.id}: from timeline transcript=${JSON.stringify((heard || '').slice(0, 100))}`);
-        } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled()) {
-            const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC) : null;
-            if (audio) {
+        } else if (ai.transcriptionEnabled && await ai.transcriptionEnabled() && await admit()) {
+            const audio = require('./stream-audio').captureAudioChunk ? await require('./stream-audio').captureAudioChunk(stream, CHUNK_SEC, gate) : null;
+            if (audio && !await admit()) { try { require('fs').unlinkSync(audio); } catch { /* */ } }
+            else if (audio) {
                 const transcribe = require('./transcribe');
                 // Live audio: the live lane and this stream's turn (12-21: it took the batch slot and waited behind VOD
                 // backfill, and could decode beside this stream's Studio captions).
@@ -189,7 +201,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', me
             const grew = (memories.length - last.count) >= SUMMARY_MIN_NEW;
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
             if (memories.length > 1 && (!last.at || grew || stale)) {
-                const summary = await ai.summarizeStreamMemories(memories, stream.id, meter);
+                const summary = await ai.summarizeStreamMemories(memories, stream.id, meter, { guard: memoryOn });
                 if (summary && summary.overview) {
                     await db.updateStreamAiOverview(stream.id, summary.overview);
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);

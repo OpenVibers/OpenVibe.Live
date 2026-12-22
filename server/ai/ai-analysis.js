@@ -64,31 +64,52 @@ async function analyzeTextPaste(content, title) {
 
 /**
  * Who pays for a stream-memory run: the site's stream-memory budget (no payer), or a payer such as the AI viewers
- * ({ ownerUserId, source, credentialSubject, guard }): on the site's AI it is metered to that owner and source (so their
- * daily cap counts it); with a credentialSubject it runs on that person's own key in OpenVibe.AI (metered 'byo').
+ * ({ ownerUserId, source, credentialSubject, guard, reserve }): on the site's AI it is metered to that owner and source
+ * (so their daily cap counts it); with a credentialSubject it runs on that person's own key in OpenVibe.AI (metered 'byo').
  * A payer's guard is its admission (12-21: OpenVibe.AI's per-streamer cap covers only live.viewers.* workflows, so a
  * look's live.stream.* runs are held to the streamer's cap here): it is asked before the run is built and again by
- * ai-service right before the run is sent, and a payer without one is refused.
+ * ai-service right before the run is sent, and a payer without one is refused. Its reserve takes a hold on the spend
+ * (viewers/budget.js reserveLook) that is kept until the run has settled into ai_usage, so runs in flight at the same
+ * time count against the caps too; a payer without one is refused. `gate`: a further admission for any payer (the
+ * stream-memory job's own switch), asked at the same points.
  */
-function _payer(payer) {
-    if (!payer || typeof payer !== 'object') return { ready: bulkKeyReady, opts: (kind, role) => ({ meter: { kind, role } }) };
+function _payer(payer, gate = null) {
+    const extra = typeof gate === 'function' ? gate : null;
+    if (!payer || typeof payer !== 'object') {
+        return {
+            ready: async () => await bulkKeyReady() && (!extra || await extra()),
+            spend: async (fn) => await fn(() => {}),
+            opts: (kind, role) => ({ meter: { kind, role }, ...(extra ? { guard: extra } : {}) }),
+        };
+    }
     const own = payer.credentialSubject ? String(payer.credentialSubject) : null;
-    const guard = typeof payer.guard === 'function' ? payer.guard : async () => false;
+    const base = typeof payer.guard === 'function' ? payer.guard : async () => false;
+    const guard = extra ? async () => await base() && await extra() : base;
+    const reserve = typeof payer.reserve === 'function' ? payer.reserve : async () => null;
     const meter = (kind, role) => ({ kind, role, ownerUserId: payer.ownerUserId || null, source: payer.source || null, provider: own ? 'byo' : 'openvibe-ai' });
     return {
         ready: async () => (own ? aiService.enabled() : await sharedKeyReady()) && await guard(),
+        // The hold is taken right before the run and given back once structured() has metered it, or the run failed.
+        spend: async (fn) => {
+            let ticket = null;
+            try { ticket = await reserve(); } catch { ticket = null; }
+            if (!ticket || typeof ticket.release !== 'function') return null;
+            let cost;
+            try { return await fn((r) => { cost = r && r.usage ? Number(r.usage.cost_usd) : undefined; }); }
+            finally { ticket.release(cost); }
+        },
         opts: (kind, role) => ({ meter: meter(kind, role), credentialSubject: own, attribution: aiService.ownerRef(payer.ownerUserId), guard }),
     };
 }
 
-/** Analyze a live-stream frame → { description, tags }. `payer`: see _payer (default: the site's stream memory). */
-async function analyzeStreamFrame(image, payer = null) {
+/** Analyze a live-stream frame → { description, tags }. `payer`, `guard`: see _payer (default: the site's stream memory). */
+async function analyzeStreamFrame(image, payer = null, { guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
-    const pay = _payer(payer);
+    const pay = _payer(payer, guard);
     if (!await pay.ready()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
-    const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, pay.opts('stream_memory', 'vision')) : null;
+    const o = img ? await pay.spend((settled) => aiService.structured('live.stream.describe_frame', { image: img }, { ...pay.opts('stream_memory', 'vision'), onSettled: settled })) : null;
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
 }
 
@@ -97,11 +118,11 @@ const CATEGORIES = ['outdoors', 'travel', 'building', 'music', 'gaming', 'robot'
 function normalizeCategory(c) { const t = String(c || '').toLowerCase().trim(); if (!t) return null; if (CATEGORIES.includes(t)) return t; const map = { 'just chatting': 'irl', chatting: 'irl', talk: 'irl', coding: 'desktop', programming: 'desktop', software: 'desktop', tech: 'desktop', art: 'building', craft: 'building', diy: 'building', cooking: 'irl', hiking: 'outdoors', driving: 'travel', 'road trip': 'travel', robotics: 'robot', game: 'gaming', games: 'gaming', dj: 'music' }; return map[t] || null; }
 
 /** Condense a stream's memories into a one-line "AI Overview" for the home card. */
-async function summarizeStreamMemories(memories, streamId = null, payer = null) {
+async function summarizeStreamMemories(memories, streamId = null, payer = null, { guard = null } = {}) {
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
     const observations = (memories || []).slice(-80).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
-    const pay = _payer(payer);
+    const pay = _payer(payer, guard);
     if (!observations.length || !await pay.ready()) return null;
     // The audio timeline, when one exists, goes along with its timestamps: what was SAID and what
     // was HEARD, both anchored in time.
@@ -116,7 +137,7 @@ async function summarizeStreamMemories(memories, streamId = null, payer = null) 
     }
     // The same run also classifies the stream: the category is inferred from what is actually on
     // screen / said, never from the streamer's go-live selector.
-    const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, ...pay.opts('stream_memory', 'legacy') });
+    const o = await pay.spend((settled) => aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, ...pay.opts('stream_memory', 'legacy'), onSettled: settled }));
     return o && o.overview ? { overview: o.overview, category: normalizeCategory(o.category), tags: Array.isArray(o.tags) ? o.tags.map(String).slice(0, 6) : [] } : null;
 }
 

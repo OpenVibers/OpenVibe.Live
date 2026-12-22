@@ -108,4 +108,67 @@ async function status(userId) {
     return { ...st, mode, reason, active: st.active && mode !== 'silent' };
 }
 
-module.exports = { budgetStatus, status, byoUsable, byoProvider, globalViewerSpendToday, SOURCE };
+// ── Holds on the AI viewers' looks (12-21, review of #1612 on e5386dfa) ───────────────
+// A look's runs (live.stream.describe_frame, live.stream.summarize) are not capped by OpenVibe.AI, and their cost is
+// known only once they settle into ai_usage. Admission read only settled spend, so two slots of one streamer looking
+// at once both passed under a $0.01 cap and settled $0.012. Each run now takes a hold before it is sent and gives it
+// back once it has settled (its ai_usage row is written) or failed:
+//   - per streamer (the site's AI, a daily cap set): one run at a time; an unsettled run holds the rest of the day's
+//     cap, since what it costs is not known yet
+//   - across all streamers (the global viewers cap): an unsettled run holds the largest look run settled so far (at
+//     least LOOK_HOLD_FLOOR_USD); a run is admitted beside others only while settled + held + its own hold fits
+// A streamer's own key is billed by their provider, under no Live cap, so it holds nothing here.
+const LOOK_HOLD_FLOOR_USD = 0.01;
+const _ownerHolds = new Set();   // owner ids with an unsettled look run
+let _globalHeld = 0;
+let _lookEstimate = LOOK_HOLD_FLOOR_USD;
+let _settledGen = 0;             // bumped on every settle/release: a spend read from before it may miss that run
+
+function _ticket(ownerId, globalHold) {
+    let open = true;
+    return {
+        /** The run settled (its ai_usage row is written) or never ran: give the hold back. `costUsd`: what it cost. */
+        release(costUsd) {
+            if (!open) return;
+            open = false;
+            if (ownerId != null) _ownerHolds.delete(ownerId);
+            _globalHeld = Math.max(0, _globalHeld - globalHold);
+            const c = Number(costUsd);
+            if (Number.isFinite(c) && c > _lookEstimate) _lookEstimate = c;
+            _settledGen++;
+        },
+    };
+}
+
+/**
+ * Take a hold for one run of an AI viewers' look, right before it is sent. → a ticket (release it once the run has
+ * settled or failed) or null: the streamer's budget or the global viewers cap has no room for it now.
+ */
+async function reserveLook(userId) {
+    const uid = Number(userId);
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const gen = _settledGen;
+        let st, gcap = 0, gSpent = 0;
+        try {
+            st = await status(uid);
+            if (!st || !st.active || st.mode === 'silent') return null;
+            if (st.useShared) {
+                gcap = parseFloat(await db.getSetting('ai_viewers_global_cap_usd_per_day')) || 0;
+                if (gcap > 0) gSpent = await globalViewerSpendToday();
+            }
+        } catch { return null; }
+        if (gen !== _settledGen) continue;           // a run settled while we read: its row may be missing from the read
+        // From here on nothing awaits: the check and the hold are one step.
+        if (!st.useShared) return _ticket(null, 0);
+        if (st.capUsd > 0 && _ownerHolds.has(uid)) return null;
+        const est = _lookEstimate;
+        if (gcap > 0 && (gSpent >= gcap || (_globalHeld > 0 && gSpent + _globalHeld + est > gcap))) return null;
+        if (st.capUsd > 0) _ownerHolds.add(uid);
+        const hold = gcap > 0 ? est : 0;
+        _globalHeld += hold;
+        return _ticket(st.capUsd > 0 ? uid : null, hold);
+    }
+    return null;
+}
+
+module.exports = { budgetStatus, status, byoUsable, byoProvider, globalViewerSpendToday, reserveLook, LOOK_HOLD_FLOOR_USD, SOURCE };

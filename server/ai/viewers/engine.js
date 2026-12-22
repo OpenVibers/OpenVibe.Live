@@ -898,6 +898,10 @@ class AiViewersEngineV3 {
     // 12-21: the look runs in the background, so it carries its own admission (_lookGuard), asked before the frame
     // grab and before each run it pays for: a look that was pending when the streamer paused, the worker stopped,
     // Kill was turned on, the channel turned its viewers or seeing off, or the budget ran out never starts or bills.
+    // 12-21 (review of #1612 on e5386dfa): the guard is also asked at the capture boundaries (before the RTMP decode or
+    // the SFU consumer of the frame, before the audio chunk and its decode), and each billed run holds its spend until
+    // it settles (budget.reserveLook), so two slots of one streamer, or many streamers, looking at once stay under the
+    // streamer's cap and the global viewers cap.
     async _maybeVision(w, addressed, { mode = 'normal' } = {}) {
         const s = w.settings;
         const policy = s.vision_policy;
@@ -915,7 +919,8 @@ class AiViewersEngineV3 {
         if (provider && !provider.credentialSubject) return;            // no usable payer: never the site's AI by accident
         const allowFfmpeg = policy !== 'thumbnail';
         const credentialSubject = provider ? provider.credentialSubject : null;
-        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard: this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject }) };
+        const meter = { ownerUserId: w.userId, source: budget.SOURCE, credentialSubject, guard: this._lookGuard(w, { addressed, allowFfmpeg, credentialSubject }),
+            reserve: () => budget.reserveLook(w.userId) };
         if (periodicDue) w.lastPeriodicVisionAt = now;
         const p = Promise.resolve().then(() => context.wantFreshFrame(w.stream, { maxAgeSec: bar, allowFfmpeg, meter })).catch(() => false);
         if (!addressed) {
