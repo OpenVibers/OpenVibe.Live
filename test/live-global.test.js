@@ -10,7 +10,7 @@
 //   node test/live-global.test.js
 const assert = require('assert');
 const db = require('../server/db/database');
-const { createLiveGlobal, DELAY_MS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR } = require('../server/streaming/live-global');
+const { createLiveGlobal, DELAY_MS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR, ATTEMPT_TTL_MS } = require('../server/streaming/live-global');
 
 // public/js/chat.js's go-live row (_CHAT_EV_LIVE_RE): the card is drawn from this text when metadata is missing.
 const CARD_RE = /^\s*\u{1F534}\s*(.+?) is live\. Share the stream:\s*(https?:\/\/\S+)\s*$/u;
@@ -92,22 +92,90 @@ const CARD_RE = /^\s*\u{1F534}\s*(.+?) is live\. Share the stream:\s*(https?:\/\
 
     await check('a resumed part in the same broadcast finds the live part and keeps the broadcast global key', async () => {
         await d.prepare('INSERT INTO users (id, username, display_name, password_hash, is_banned) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 0)').run(35, 'resumer', 'Resumer', '$sso$');
-        await stream(161, 35, { live: false, ended: new Date().toISOString() });
-        await stream(162, 35);
-        await d.prepare('UPDATE streams SET broadcast_id = 161 WHERE id IN (161, 162)').run();
+        await stream(170, 35, { live: false, ended: new Date().toISOString() });
+        await stream(171, 35);
+        await d.prepare('UPDATE streams SET broadcast_id = 170 WHERE id IN (170, 171)').run();
         const got = [];
         const g3 = createLiveGlobal({ db, deliver: async (b) => { got.push(b); return 1; }, base: 'https://openvibe.live/', now: () => t + 7_200_000, log: { warn() {} } });
-        assert.deepStrictEqual(await g3.post(161, 161), { posted: true });
+        assert.deepStrictEqual(await g3.post(170, 170), { posted: true });
         assert.strictEqual(got.length, 1);
-        assert.strictEqual(got[0].key, 'live:link:161:global');
+        // Distinct part (171) and broadcast (170) ids: key, thumbnail and title all follow the right one.
+        assert.strictEqual(got[0].key, 'live:link:170:global');
+        assert.strictEqual(got[0].metadata.thumb, 'https://openvibe.live/api/thumbnails/first-171.jpg');
         assert.strictEqual(got[0].metadata.username, 'resumer');
-        assert.strictEqual(got[0].metadata.title, 'Stream 162');
+        assert.strictEqual(got[0].metadata.title, 'Stream 171');
+    });
+
+    await check('an unacknowledged Chat send is not counted and retries under the same dedupe key', async () => {
+        const calls = [];
+        let ack = false;
+        const gUn = createLiveGlobal({ db, deliver: async (b) => { calls.push(b); return ack ? 77 : null; }, base: 'https://openvibe.live/', now: () => t + 7_200_000, log: { warn() {} } });
+        assert.deepStrictEqual(await gUn.post(100), { posted: false, why: 'delivery failed' });
+        assert.strictEqual(calls.length, 1);
+        ack = true;
+        assert.deepStrictEqual(await gUn.post(100), { posted: true });
+        assert.strictEqual(calls.length, 2);
+        assert.strictEqual(calls[0].key, 'live:link:100:global');
+        assert.strictEqual(calls[1].key, 'live:link:100:global');
+        assert.deepStrictEqual(await gUn.post(101), { posted: false, why: 'heard lately' });
+    });
+
+    await check('one global attempt per broadcast across early/late resumes and restarts, expiring stale broadcasts', async () => {
+        await d.prepare('INSERT INTO users (id, username, display_name, password_hash, is_banned) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 0)').run(60, 'resumer2', 'Resumer Two', '$sso$');
+        await d.prepare('INSERT INTO users (id, username, display_name, password_hash, is_banned) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 0)').run(61, 'resumer3', 'Resumer Three', '$sso$');
+        await stream(180, 60, { live: false, ended: new Date().toISOString() });
+        await stream(182, 60);
+        await d.prepare('UPDATE streams SET broadcast_id = 180 WHERE id IN (180, 182)').run();
+        const now = { value: t + 9_000_000 };
+        const timers = [];
+        const cards = [];
+        const gR = createLiveGlobal({
+            db, base: 'https://openvibe.live/', now: () => now.value, log: { warn() {} },
+            deliver: async (b) => { cards.push(b); return cards.length; },
+            setTimer: (fn, ms) => { const tm = { fn, ms, unrefd: false, unref() { this.unrefd = true; } }; timers.push(tm); return tm; },
+        });
+        const early = gR.schedule(180, 180);
+        const earlyResume = gR.schedule(182, 180);
+        assert.strictEqual(timers.length, 1, 'an early resumed part keeps the one pending attempt');
+        assert.strictEqual(earlyResume, early);
+        await timers[0].fn();
+        assert.strictEqual(cards.length, 1);
+        assert.strictEqual(cards[0].key, 'live:link:180:global');
+        assert.strictEqual(cards[0].metadata.thumb, 'https://openvibe.live/api/thumbnails/first-182.jpg');
+        assert.strictEqual(gR.schedule(182, 180), null, 'a restart after the post does not schedule another attempt');
+        assert.strictEqual(timers.length, 1);
+
+        await stream(190, 61, { live: false, ended: new Date().toISOString() });
+        gR.schedule(190, 190);
+        assert.strictEqual(timers.length, 2);
+        await timers[1].fn();
+        assert.strictEqual(cards.length, 1, 'nothing was live at the first minute check');
+        await stream(191, 61);
+        await d.prepare('UPDATE streams SET broadcast_id = 190 WHERE id IN (190, 191)').run();
+        gR.schedule(191, 190);
+        assert.strictEqual(timers.length, 3, 'a late resumed part re-arms the broadcast attempt');
+        await timers[2].fn();
+        assert.strictEqual(cards.length, 2);
+        assert.strictEqual(cards[1].key, 'live:link:190:global');
+        assert.strictEqual(cards[1].metadata.thumb, 'https://openvibe.live/api/thumbnails/first-191.jpg');
+        assert.strictEqual(gR.schedule(191, 190), null);
+        assert.strictEqual(timers.length, 3);
+
+        await stream(200, 61, { live: false, ended: new Date().toISOString() });
+        gR.schedule(200, 200);
+        assert.strictEqual(timers.length, 4);
+        await timers[3].fn();
+        now.value += ATTEMPT_TTL_MS + 1000;
+        await stream(201, 61);
+        await d.prepare('UPDATE streams SET broadcast_id = 200 WHERE id IN (200, 201)').run();
+        assert.strictEqual(gR.schedule(201, 200), null, 'an expired broadcast gets no new attempt');
+        assert.strictEqual(timers.length, 4);
     });
 
     await check('schedule waits the minute on a timer that lets the process exit, then posts', async () => {
         const timers = [];
         const sent2 = [];
-        const g2 = createLiveGlobal({ db, deliver: async (b) => { sent2.push(b); }, now: () => t, log: { warn() {} },
+        const g2 = createLiveGlobal({ db, deliver: async (b) => { sent2.push(b); return 1; }, now: () => t, log: { warn() {} },
             setTimer: (fn, ms) => { const tm = { fn, ms, unrefd: false, unref() { this.unrefd = true; } }; timers.push(tm); return tm; } });
         g2.schedule(100);
         assert.strictEqual(timers.length, 1);

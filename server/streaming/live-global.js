@@ -19,10 +19,22 @@
 const DELAY_MS = 60 * 1000;
 const GLOBAL_GAP_MS = 30 * 60 * 1000;
 const GLOBAL_PER_HOUR = 10;
+const ATTEMPT_TTL_MS = 30 * 60 * 1000; // one pending attempt per broadcast; abandoned/ended broadcasts expire
+const TERMINAL_WHY = new Set(['18+', 'banned', 'an agent stream', 'no name', 'no id', 'heard lately', 'the hour is full']);
 
 function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = () => Date.now(), log = console, delayMs = DELAY_MS, setTimer = setTimeout } = {}) {
     const lastByChannel = new Map();   // channel user id → when it last went to global chat
     let times = [];                    // when each go-live of the last hour went to global chat
+    const attempts = new Map();        // broadcast key → one pending/settled go-live attempt across resumes
+    const attemptKey = (streamId, broadcastId) => {
+        const b = Number(broadcastId);
+        if (Number.isSafeInteger(b) && b > 0) return b;
+        const id = Number(streamId);
+        return Number.isSafeInteger(id) && id > 0 ? id : null;
+    };
+    function pruneAttempts(t) {
+        for (const [key, state] of attempts) if (state.expiresAt <= t) attempts.delete(key);
+    }
 
     const SELECT = `SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, s.broadcast_id, COALESCE(ms.kind, 'normal') AS slot_kind,
             u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw,
@@ -63,16 +75,20 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
         const name = String(s.display_name || s.username).replace(/\s+/g, ' ').trim().slice(0, 60) || s.username;
         // The card's picture: the stream's first frame, kept 30 days (12-16: a live frame named here is replaced within
         // minutes, and the card showed an empty box); the address answers with the frame now until the first is kept.
-        const thumb = `${String(base).replace(/\/+$/, '')}/api/thumbnails/first-${id}.jpg`;
-        lastByChannel.set(s.user_id, t);
-        times.push(t);
+        // Build the card for the live part actually chosen (a resumed part's own first frame, never the ended one's).
+        const thumb = `${String(base).replace(/\/+$/, '')}/api/thumbnails/first-${s.id}.jpg`;
         try {
-            await deliver({
+            const result = await deliver({
                 user_id: null, username: 'OpenVibe.Live', message: `\u{1F534} ${name} is live. Share the stream: ${url}`.slice(0, 480),
                 // 12-16 (the owner: "it just says 'openvibe.live is live' incorrectly"): the line is posted by OpenVibe.Live, so
                 // the card reads the streamer's name and the stream's title from here.
                 message_type: 'system', metadata: { kind: 'live_link', url, thumb, name, username: s.username, streamer_subject: /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(String(s.subject_id || '')) ? s.subject_id : null, ...(s.title ? { title: String(s.title).replace(/\s+/g, ' ').trim().slice(0, 140) } : {}) }, is_global: true, key: `live:link:${keyBroadcast}:global`,
             });
+            // An unacknowledged Chat send (null/false/0/undefined; Chat unavailable or refused) is not a post:
+            // do not count it or block the retry, and reuse the same key for Chat's dedupe.
+            if (!result) return { posted: false, why: 'delivery failed' };
+            lastByChannel.set(s.user_id, t);
+            times.push(t);
             return { posted: true };
         } catch (e) {
             if (log && log.warn) log.warn(`[LiveGlobal] go-live line for stream ${id} failed: ${e.message}`);
@@ -82,9 +98,73 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
 
     /** Look at the stream again in a minute, and say it in global chat if it is still live. */
     function schedule(streamId, broadcastId = null) {
-        const timer = setTimer(() => { post(streamId, broadcastId).catch((e) => { if (log && log.warn) log.warn(`[LiveGlobal] ${e.message}`); }); }, delayMs);
+        const id = Number(streamId);
+        const key = attemptKey(streamId, broadcastId);
+        if (!Number.isSafeInteger(id) || id <= 0 || key == null) return null;
+        const t = now();
+        let state = attempts.get(key);
+        if (state && state.expiresAt <= t) {
+            // The broadcast expired/ended/was abandoned before any resumed part came back; ignore stale schedules.
+            attempts.delete(key);
+            return null;
+        }
+        pruneAttempts(t);
+        if (state) {
+            // Keep one attempt per broadcast across early/late resumes and restarts.
+            state.expiresAt = Math.max(state.expiresAt, t + ATTEMPT_TTL_MS);
+            if (state.running) { state.rerun = id; return state.timer; }
+            if (state.timer) return state.timer;
+            if (state.posted || state.terminal) return null;
+        }
+        state = state || { expiresAt: t + ATTEMPT_TTL_MS, posted: false, terminal: false, running: false, timer: null, rerun: 0, token: 0, streamId: id };
+        state.streamId = id;
+        const token = ++state.token;
+        const timer = setTimer(() => runAttempt(key, state, token), delayMs);
+        state.timer = timer;
+        attempts.set(key, state);
         if (timer && typeof timer.unref === 'function') timer.unref();
         return timer;
+    }
+
+    async function runAttempt(key, state, token) {
+        if (state.token !== token) return null;
+        state.timer = null;
+        if (attempts.get(key) !== state) return null;
+        const t = now();
+        if (state.expiresAt <= t) {
+            attempts.delete(key);
+            return null;
+        }
+        state.running = true;
+        let result;
+        try { result = await post(state.streamId, key); }
+        catch (e) {
+            if (log && log.warn) log.warn(`[LiveGlobal] ${e.message}`);
+            result = { posted: false, why: 'delivery failed' };
+        }
+        state.running = false;
+        if (result.posted) {
+            state.posted = true;
+            state.rerun = 0;
+            return result;
+        }
+        if (TERMINAL_WHY.has(result.why)) {
+            state.terminal = true;
+            state.rerun = 0;
+            return result;
+        }
+        // Abandoned/unavailable attempt: keep the broadcast record until it expires, and re-arm if a
+        // resumed part/restart arrived while this lookup was running.
+        if (state.rerun) {
+            const id = state.rerun;
+            state.rerun = 0;
+            state.streamId = id;
+            const nextToken = ++state.token;
+            const timer = setTimer(() => runAttempt(key, state, nextToken), delayMs);
+            state.timer = timer;
+            if (timer && typeof timer.unref === 'function') timer.unref();
+        }
+        return result;
     }
 
     return { post, schedule };
@@ -101,4 +181,4 @@ function schedule(streamId, broadcastId = null) {
     return _default.schedule(streamId, broadcastId);
 }
 
-module.exports = { createLiveGlobal, schedule, DELAY_MS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR };
+module.exports = { createLiveGlobal, schedule, DELAY_MS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR, ATTEMPT_TTL_MS };

@@ -159,7 +159,11 @@ async function announceResolved(db, job, stream, onlyCurrent = false) {
     emitLive(stream, job.streamer, repeat, broadcastId);
     console.log(`[LiveEvents] Announced go-live: ${(job.streamer && job.streamer.username) || stream.username} (${clients.size} subscribers)`);
     if (!repeat) await postLiveLink(stream, job.streamer, broadcastId);
-    else if (broadcastId !== job.id) await postResumeCard(stream, job.streamer, broadcastId, db);
+    else if (broadcastId !== job.id) {
+        await postResumeCard(stream, job.streamer, broadcastId, db);
+        // A resumed part (early or late, within the broadcast chain) gets the same single global attempt.
+        try { require('./live-global').schedule(stream.id, broadcastId); } catch (e) { console.warn('[LiveEvents] global go-live line:', e.message); }
+    }
 }
 
 /**
