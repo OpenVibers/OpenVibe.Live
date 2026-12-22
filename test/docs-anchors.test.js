@@ -51,21 +51,33 @@ function destination(href, base) {
     return null;
 }
 
+/** The character a Markdown character reference names, as CommonMark decodes it: a numeric one that is 0, past
+ *  U+10FFFF or a surrogate is U+FFFD (never a throw); a named one this renderer does not know is dropped, as the page does. */
+function referenceChar(dec, hex, name) {
+    if (name) return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name] || '';
+    const code = dec ? Number(dec) : parseInt(hex, 16);
+    return code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF) ? String.fromCodePoint(code) : '\uFFFD';
+}
+
 /** A heading's label as GitHub renders it: code by its characters, a link or image by its text, emphasis dropped,
- *  a character reference (&amp;, &#38;) outside code as the character it names. */
+ *  a character reference (&amp;, &#38;) outside code as the character it names. A reference is text, never syntax:
+ *  "&#95;&#95;init&#95;&#95;" is "__init__", not emphasis, so it is held out until the inline structure is read. */
 function markdownLabel(src) {
     const codes = [];
+    const refs = [];
     return String(src)
         .replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, __, code) => { codes.push(code.trim()); return `\u0000${codes.length - 1}\u0000`; })
+        .replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z][a-zA-Z0-9]*));/g, (_, dec, hex, name) => {
+            refs.push(referenceChar(dec, hex, name));
+            return `\u0001${refs.length - 1}\u0001`;
+        })
         .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
         .replace(/<(https?:\/\/[^>\s]+)>/g, '$1')
         .replace(/<[^>]+>/g, '')
-        .replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z][a-zA-Z0-9]*));/g, (_, dec, hex, name) => (name
-            ? ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[name] || ''
-            : String.fromCodePoint(dec ? Number(dec) : parseInt(hex, 16))))
         .replace(/(\*\*|__)(.+?)\1/g, '$2')
         .replace(/(^|[^\w*])[*_]([^*_\s][^*_]*?)[*_](?=[^\w*]|$)/g, '$1$2')
         .replace(/\\([!-/:-@[-`{-~])/g, '$1')
+        .replace(/\u0001(\d+)\u0001/g, (_, i) => refs[Number(i)])
         .replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)])
         .trim();
 }
@@ -226,6 +238,28 @@ function deadAnchors(docs) {
         '/docs/a: /docs/b.md#vods--clips → twin b#vods--clips (no heading)',
     ].sort(), 'a renamed entity heading is reported on the page and the twin');
     console.log('✅ docs-anchors::entity-labels-and-renamed-target: character references slug as the characters they name');
+}
+
+// ── docs-anchors::entities-keep-inline-structure-and-invalid-reference ──
+// A character reference is text, never Markdown syntax: "&#95;draft&#95;" shows "_draft_" (no emphasis), so its
+// underscores stay in the id GitHub and the page give it. A numeric reference that names no character (0, past U+10FFFF,
+// a surrogate) is U+FFFD, which the slug drops: it never throws.
+{
+    const docB = (heading) => `# B\n\n## ${heading}\n\n## Call &#95;&#95;init&#95;&#95; once\n\n`
+        + '## Bad &#9999999; &#0; &#x110000; &#xD800; refs\n\n## Real *emphasis* and &#95;text&#95;\n';
+    const b = docB('The &#95;draft&#95; flag');
+    const want = ['b', 'the-_draft_-flag', 'call-__init__-once', 'bad-----refs', 'real-emphasis-and-_text_'];
+    assert.deepStrictEqual(headingIdsOf(render(b).html), want, 'page ids keep entity-escaped underscores');
+    assert.deepStrictEqual(githubIds(b), want, 'GitHub ids keep entity-escaped underscores; an invalid reference does not throw');
+    const a = '# A\n\n[d](b.md#the-_draft_-flag) [i](/docs/b#call-__init__-once) [x](/docs/b.md#bad-----refs) '
+        + '[r](./b.md#real-emphasis-and-_text_)\n';
+    const README = '# Docs\n';
+    assert.deepStrictEqual(deadAnchors({ README, a, b }).dead, [], 'links to entity-underscore headings are live');
+    assert.deepStrictEqual(deadAnchors({ README, a, b: docB('The &#95;final&#95; flag') }).dead.sort(), [
+        '/docs/a.md: /docs/b.md#the-_draft_-flag → twin b#the-_draft_-flag (no heading)',
+        '/docs/a: /docs/b#the-_draft_-flag → page b#the-_draft_-flag (no heading)',
+    ].sort(), 'a renamed entity-underscore heading is reported on the page and the twin');
+    console.log('✅ docs-anchors::entities-keep-inline-structure-and-invalid-reference: references are text, invalid ones are U+FFFD');
 }
 
 // ── Every shipped doc: page and twin ──
