@@ -22,6 +22,22 @@ const featuredChat = require('./featured-chat');
 
 const router = express.Router();
 const SLOGAN_INTERVAL_MS = 6 * 60 * 60 * 1000; // must match slogan-job INTERVAL_MS
+const VIEW_COUNTS_WAIT_MS = 150;
+/** Optional view counts: wait at most ms (plus a hair for the client timeout), then carry on without them. */
+function _boundedCounts(tasks, ms = VIEW_COUNTS_WAIT_MS) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        };
+        const timer = setTimeout(() => done([]), ms + 25);
+        Promise.all((tasks || []).map((task) => Promise.resolve(task).catch(() => null)))
+            .then((results) => done(results), () => done([]));
+    });
+}
 
 // ── Static fallback slogans (used until the AI job fills site_settings, or if AI is off) ──
 const FALLBACK_AUDIENCES = [
@@ -146,42 +162,28 @@ async function heroMoments() {
     } catch { return []; }
 }
 
-// An audience must be JUST the noun phrase that completes "Live streaming for ___" — strip any
-// baked-in "(live) streaming for" / "for" prefix (some LLM outputs include it → "Live streaming
-// for live streaming for nomads") and trailing punctuation.
-function _cleanAudience(raw) {
-    return String(raw == null ? '' : raw)
-        .replace(/^\s*(live\s+)?streaming\s+for\s+/i, '')
-        .replace(/^\s*for\s+/i, '')
-        .replace(/^["'‘’“”\-\s]+|["'‘’“”\s]+$/g, '')
-        .replace(/[.!,;:]+$/, '')
-        .trim();
-}
-
-// What the hero may say: server/ai/hero-copy.js (no "free", nothing about looks, nothing crude, no keyboard-mash names).
 const { publicOk } = require('../ai/hero-copy');
+const homeCopy = require('../../public/js/home-hero-copy');
 
 async function heroSlogans() {
-    let s = null;
+    const fallback = (state) => ({
+        state, observed_at: Date.now(), ai: false, updated_at: null, next_at: null,
+        audiences: _shuffle([...FALLBACK_AUDIENCES]), quips: _shuffle([...FALLBACK_QUIPS]),
+    });
     try {
-        s = await db.getState('home_hero_slogans');
-        if (typeof s === 'string') s = JSON.parse(s);
-    } catch { s = null; }
-    // The hero-copy rules again here, so a batch stored before a rule existed is cleaned when it is served.
-    const aiAud = (s && Array.isArray(s.audiences)) ? s.audiences.map(_cleanAudience).filter(a => a && a.length <= 60 && publicOk(a)) : [];
-    const aiQuips = (s && Array.isArray(s.quips)) ? s.quips.filter(q => q && String(q).length <= 120 && publicOk(q)) : [];
-    const hasAi = aiAud.length >= 4 || aiQuips.length >= 4;
-    const updatedAt = (s && Number(s.updated_at)) || 0;
-    // The slogan job regenerates every 12h; next_at is when the current batch is due to refresh.
-    const nextAt = updatedAt ? updatedAt + SLOGAN_INTERVAL_MS : 0;
-    // Purely AI once we have a batch; the static set is only the cold-start / AI-off default.
-    return {
-        audiences: _shuffle(Array.from(new Set(hasAi ? aiAud : FALLBACK_AUDIENCES))),
-        quips: _shuffle(Array.from(new Set(hasAi ? aiQuips : FALLBACK_QUIPS))),
-        ai: hasAi,
-        updated_at: updatedAt || null,
-        next_at: nextAt || null,
-    };
+        if (!await require('../ai/ai-analysis').isEnabled()) return fallback('disabled');
+        const value = await db.getState('home_hero_slogans');
+        const stored = typeof value === 'string' ? JSON.parse(value) : value;
+        const updated_at = stored?.updated_at;
+        const batch = homeCopy.parse({ ...stored, ai: true, updated_at, next_at: updated_at + SLOGAN_INTERVAL_MS }, publicOk);
+        if (!batch || (batch.audiences.length < 4 && batch.quips.length < 4)) return fallback('unavailable');
+        return {
+            ...batch, state: 'ready', observed_at: Date.now(), ai: true,
+            audiences: _shuffle(batch.audiences), quips: _shuffle(batch.quips),
+        };
+    } catch {
+        return fallback('unavailable');
+    }
 }
 
 // ── Archive counters (VODs, clips, hours from OpenVibe.Media; pastes from OpenVibe.Community):
@@ -315,6 +317,20 @@ router.get('/featured', async (req, res) => {
         const pick = live[idx];
         const { publicStream } = require('../web/serializers');
         const stream = publicStream(pick);
+        // The featured live card's public views (the same live:stream ref as the grid and player; never real numbers).
+        // Optional and bounded: it never holds the card past the deadline, and a restore drill makes no Media call.
+        stream.counts = null;
+        let viewsTask = null;
+        if (!require('../drill').enabled) {
+            try {
+                const mc = require('../media-client');
+                const countsTask = mc.viewCounts([{ service: 'live', kind: 'stream', id: String(pick.id) }], { timeoutMs: VIEW_COUNTS_WAIT_MS });
+                viewsTask = _boundedCounts([countsTask], VIEW_COUNTS_WAIT_MS).then((results) => {
+                    const c = results[0] && results[0][`live:stream:${pick.id}`];
+                    stream.counts = c ? require('../media-proxy/views-shape').publicCounts(c) : null;
+                }).catch(() => { stream.counts = null; });
+            } catch { stream.counts = null; }
+        }
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
         if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
         else if (pick.protocol === 'jsmpeg') {
@@ -343,6 +359,7 @@ router.get('/featured', async (req, res) => {
         const overviewShort = String(pick.ai_overview_short || '').trim();
         const now = overviewShort ? { kind: 'overview', text: overviewShort.slice(0, 240) }
             : topic ? { kind: 'topic', text: topic.title } : null;
+        if (viewsTask) await viewsTask;
         res.json({ stream, moment, topic, now, count: live.length, index: idx, ...(current > 0 ? { current_live: currentAt >= 0 } : {}), next_in_ms: FEATURED_ROTATE_MS - (Date.now() % FEATURED_ROTATE_MS) });
     } catch (err) {
         res.status(500).json({ error: 'featured unavailable' });
@@ -397,8 +414,10 @@ router.get('/featured/chat', require('../auth/auth').optionalAuth, async (req, r
 let _liveStats = { at: 0, data: null };
 router.get('/stats-live', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=5');
-        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json(_liveStats.data);
+        const freshChat = req.query.chat === 'fresh';
+        res.set('Cache-Control', freshChat ? 'no-store' : 'public, max-age=5');
+        const counts = freshChat ? require('../chat/chat-reads').homeCounts() : null;
+        if (_liveStats.data && Date.now() - _liveStats.at < 5000) return res.json({ ..._liveStats.data, ...await counts });
         const s = { ...await db.getHomeStats() };
         try {
             const vt = require('../streaming/viewer-totals');
@@ -429,7 +448,7 @@ router.get('/stats-live', async (req, res) => {
             },
         };
         _liveStats = { at: Date.now(), data };
-        res.json(data);
+        res.json({ ...data, ...await counts });
     } catch (err) {
         res.status(500).json({ error: 'stats unavailable' });
     }
@@ -445,7 +464,7 @@ async function buildHero(timing) {
     let a = Date.now();
     // 24h viewer trend for the hero sparkline (sampled every 5 min by the sampler).
     try { stats.viewerTrend = await db.getViewerTrend(24, 48); } catch { stats.viewerTrend = []; }
-    const payload = { stats, media: mediaItems, moments: await heroMoments(), slogans: await heroSlogans() };
+    const payload = { stats, media: mediaItems, moments: await heroMoments() };
     if (timing) { timing.local = Date.now() - a; timing.total = Date.now() - t0; }
     return payload;
 }
@@ -469,11 +488,14 @@ function heroPayload() {
 
 router.get('/hero', async (req, res) => {
     try {
-        res.set('Cache-Control', 'public, max-age=20');
-        const hit = await heroPayload();
+        res.set('Cache-Control', 'no-store');
+        // An older client still expects numeric Chat fields during mixed-version deploys.
+        const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
+        const [hit, slogans, chatCounts] = await Promise.all([heroPayload(), heroSlogans(), counts]);
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
-        res.json(hit.payload);
+        const stats = { ...hit.payload.stats, ...chatCounts };
+        res.json({ ...hit.payload, stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });

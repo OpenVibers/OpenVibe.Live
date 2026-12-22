@@ -175,6 +175,7 @@ console.warn = () => {};
     answers[late.session_id] = { state: 'ended', live_at: '2026-12-15T18:11:49Z', ended_at: '2026-12-15T18:11:53Z', recording: { state: 'finalized', mode: 'vod', media: { app: 'live', vod_id: '6849' } } };
     for (const s of sessions) s.state = 'ended';   // no live row is left by now
     db.all = async (sql) => {
+        if (/o\.state = 'detached'/.test(sql)) return sessions.filter((s) => s.state === 'detached' && s.stream_id && s.recent);
         if (/state = 'live'/.test(sql)) return sessions.filter((s) => s.state === 'live' && s.stream_id);
         if (/state IN/.test(sql)) return sessions.filter((s) => s.stream_id && s.recent);   // the reconcile's recently ended rows
         if (/FROM openre_sessions/.test(sql)) return sessions.filter((s) => s.stream_id);   // the backfill's

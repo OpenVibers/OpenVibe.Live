@@ -24,6 +24,7 @@ const shared = path.join(base, 'shared');
 fs.mkdirSync(path.join(pub, 'js'), { recursive: true });
 fs.mkdirSync(shared, { recursive: true });
 fs.writeFileSync(path.join(pub, 'js', 'app.js'), 'console.log("app");');
+fs.copyFileSync(path.join(__dirname, '../public/features.json'), path.join(pub, 'features.json'));
 fs.writeFileSync(path.join(pub, 'index.html'), '<script src="/js/app.js"></script><!--ov:asset-manifest-->');
 fs.writeFileSync(path.join(shared, 'ov-home.js'), 'window.OpenVibeHome = { v: 2 };');
 fs.writeFileSync(path.join(shared, 'shipped.js'), 'window.OVShipped = {};');
@@ -58,7 +59,9 @@ for (const f of fs.readdirSync(jsDir).filter((x) => x.endsWith('.js'))) {
 }
 assert.deepStrictEqual(bare, [], `a Shared script set bare (use ov.url): ${bare.join(', ')}`);
 for (const u of used) assert.ok(listed.has(u), `${u} is loaded by public/js but not in SHARED_LOADED (server/web/assets.js)`);
-assert.ok(!used.has('/shared/ov-home.js'), 'the home feed glimpse fetches the feed itself now, no Shared ov-home loader');
+assert.ok(!used.has('/shared/ov-home.js'), 'the home uses the feature resolver, not a hand-inserted Feed script');
+assert.deepStrictEqual(block.features.homeFeedGlimpse.js, ['/shared/ov-home.js'], 'the hashed registry gives the lazy feature the canonical renderer');
+assert.ok(!assets.routeAssets('/').js.includes('/shared/ov-home.js'), 'home HTML does not load the lazy renderer at first paint');
 
 fs.rmSync(base, { recursive: true, force: true });
 console.log('shared urls: the Shared files public/js loads carry their hash (manifest + ov.url), none bare');
