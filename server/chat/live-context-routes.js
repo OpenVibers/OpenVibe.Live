@@ -54,18 +54,37 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     FROM users u
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
-// Every Live stream is a public broadcast, so the projection tells Chat that its channel chat belongs in the public archive (plan-public-chat-1218).
-// A stream row is archive-public only when it is actually published to the public:
-//   - not an unpublished OpenRestream reservation (a Go Live placeholder is not a broadcast),
-//   - not a withdrawn account (deleted user tombstone),
-//   - a normal stream, or an agent stream whose visibility is public (private/unlisted stay out);
-// active and ended public streams both stay eligible so the public channel chat archive keeps history.
+// Archive eligibility is separate from the stream projection itself. Require publication
+// evidence for this row and a known, currently public classification, including for ended streams.
 const ARCHIVE_PUBLIC_SQL = `CASE WHEN
     NOT EXISTS (SELECT 1 FROM stream_openre_reservations r WHERE r.stream_id = s.id AND r.published_at IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.deleted_at IS NOT NULL)
+    AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.deleted_at IS NULL AND u.is_banned = 0 AND u.is_test = 0)
     AND (
-        NOT EXISTS (SELECT 1 FROM managed_streams ms WHERE ms.id = s.managed_stream_id AND ms.kind = 'agent')
-        OR EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id AND a.visibility = 'public')
+        EXISTS (SELECT 1 FROM stream_openre_reservations r
+                WHERE r.stream_id = s.id AND ov_ts(r.published_at) IS NOT NULL)
+        OR EXISTS (SELECT 1 FROM openre_sessions os
+                   WHERE os.stream_id = s.id AND os.managed_stream_id = s.managed_stream_id
+                     AND os.state IN ('live', 'ended', 'failed') AND ov_ts(os.confirmed_at) IS NOT NULL)
+        -- Migration 0058 copied started_at to media_seen_at for older rows. A copy is not evidence.
+        OR ov_ts(s.media_seen_at) > ov_ts(s.started_at)
+    )
+    AND (
+        -- Native personal-key sessions may have no slot. Only the protocols that are
+        -- not agent protocols identify these rows; an untyped WebRTC row stays unknown.
+        (s.managed_stream_id IS NULL AND s.protocol IN ('rtmp', 'jsmpeg'))
+        OR EXISTS (
+            SELECT 1 FROM managed_streams ms
+            WHERE ms.id = s.managed_stream_id AND ms.user_id = s.user_id
+              AND (
+                  (ms.kind = 'normal' AND NOT EXISTS (
+                      SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = ms.id))
+                  OR (ms.kind = 'agent' AND EXISTS (
+                      SELECT 1 FROM agent_streams a
+                      JOIN stream_dataset_eligibility prior ON prior.stream_id = s.id
+                      WHERE a.managed_stream_id = ms.id AND a.visibility = 'public' AND a.curtain_up = 0
+                        AND prior.eligible_at_start IS TRUE AND prior.public_whole_session IS TRUE))
+              )
+        )
     )
  THEN 1 ELSE 0 END`;
 const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;

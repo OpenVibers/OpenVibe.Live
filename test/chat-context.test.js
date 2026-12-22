@@ -327,7 +327,16 @@ const waitFor = async (pred, what, ms = 3000) => {
     await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', '501', 'usr_01J9ZZZZZZZZZZZZZZZZZZZZZZ')").run(viewer);
     await db.createChannel({ user_id: streamer, title: 'Streamer TV' });
     const channel = await db.getChannelByUserId(streamer);
-    const streamId = Number((await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Live now' })).lastInsertRowid);
+    const normalSlot = (await db.createManagedStream({
+        user_id: streamer, channel_id: channel.id, slug: 'archive-fixture',
+        title: 'Archive fixture', protocol: 'webrtc', stream_key: 'archive-fixture-key',
+    })).lastInsertRowid;
+    const streamId = Number((await db.createStream({
+        user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title: 'Live now',
+    })).lastInsertRowid);
+    const fixtureMedia = async (id) => db.run(
+        "UPDATE streams SET media_seen_at = datetime(started_at, '+1 second') WHERE id = ?", [id]);
+    await fixtureMedia(streamId);
     await d.prepare('INSERT INTO channel_moderators (channel_id, user_id, added_by) VALUES (?, ?, ?)').run(channel.id, mod, streamer);
     await d.prepare('INSERT INTO follows (follower_id, streamer_id) VALUES (?, ?)').run(viewer, streamer);
     await db.setSetting('tts_enabled', 'true');
@@ -411,11 +420,27 @@ const waitFor = async (pred, what, ms = 3000) => {
         const active = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
         assert.ok(active.some((r) => r.id === streamId && r.is_live === 1));
         // Only actually published public streams confirm channel chat archive eligibility.
-        const endedRes = await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Ended public' });
+        const endedRes = await db.createStream({
+            user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title: 'Ended public',
+        });
         const endedId = Number(endedRes.lastInsertRowid);
+        await fixtureMedia(endedId);
         await db.endStream(endedId, 'streamer');
         assert.strictEqual((await call('GET', `/internal/chat-context/streams/${endedId}`, { token: READ })).body.stream.archive_public, 1, 'an ended public stream stays eligible');
-        const reserved = await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Never published', awaitOpenrePublication: true });
+        const createOrdinary = async (title) => Number((await db.createStream({
+            user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title,
+        })).lastInsertRowid);
+        const pendingId = await createOrdinary('Waiting for first media');
+        const legacyId = await createOrdinary('Old placeholder');
+        await db.run('UPDATE streams SET media_seen_at = started_at WHERE id = ?', [legacyId]);
+        for (const [id, expected] of [[pendingId, 0], [legacyId, 0]]) {
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${id}`, { token: READ })).body.stream.archive_public,
+                expected, 'a start timestamp or its legacy copy does not prove publication');
+        }
+        const reserved = await db.createStream({
+            user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot,
+            title: 'Never published', awaitOpenrePublication: true,
+        });
         const reservedId = Number(reserved.lastInsertRowid);
         assert.strictEqual((await call('GET', `/internal/chat-context/streams/${reservedId}`, { token: READ })).body.stream.archive_public, 0, 'an unpublished OpenRestream reservation is not public');
         const agentSlot = async (slotId, visibility) => {
@@ -428,12 +453,20 @@ const waitFor = async (pred, what, ms = 3000) => {
         const publicId = await agentSlot(9303, 'public');
         assert.strictEqual((await call('GET', `/internal/chat-context/streams/${privateId}`, { token: READ })).body.stream.archive_public, 0, 'private agent stream stays hidden');
         assert.strictEqual((await call('GET', `/internal/chat-context/streams/${unlistedId}`, { token: READ })).body.stream.archive_public, 0, 'unlisted agent stream stays hidden');
-        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 1, 'a public agent stream is confirmed');
+        await fixtureMedia(publicId);
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 0, 'current visibility alone cannot prove the session was public');
+        await db.run('INSERT INTO stream_dataset_eligibility (stream_id, eligible_at_start, public_whole_session) VALUES (?, true, true)', [publicId]);
+        assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 1, 'a proven and still-public agent stream is confirmed');
         await db.run("UPDATE agent_streams SET visibility = 'private' WHERE managed_stream_id = 9303");
         assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 0, 'a withdrawn public agent stream stops being eligible');
         const paged = (await call('GET', '/internal/chat-context/streams?after_id=0&limit=500', { token: READ })).body.rows;
         const byId = new Map(paged.map((r) => [Number(r.id), Number(r.archive_public)]));
-        assert.deepStrictEqual([byId.get(streamId), byId.get(endedId), byId.get(reservedId), byId.get(privateId), byId.get(unlistedId), byId.get(publicId)], [1, 1, 0, 0, 0, 0], 'paged reads apply the same eligibility');
+        const archiveCases = [streamId, endedId, pendingId, legacyId, reservedId, privateId, unlistedId, publicId];
+        const archiveExpected = [1, 1, 0, 0, 0, 0, 0, 0];
+        assert.deepStrictEqual(archiveCases.map((id) => byId.get(id)), archiveExpected, 'paged reads apply the same eligibility');
+        const activeArchive = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
+        const byActiveId = new Map(activeArchive.map((r) => [Number(r.id), Number(r.archive_public)]));
+        assert.deepStrictEqual(archiveCases.map((id) => byActiveId.get(id)), archiveExpected, 'active and recently ended reads apply the same eligibility');
         assert.strictEqual((await call('GET', '/internal/chat-context/streams/999999', { token: READ })).body.stream, null, 'a missing stream is not confirmed');
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them

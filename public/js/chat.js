@@ -7084,10 +7084,10 @@ function toggleMobileChat() {
     if (siteFooter) siteFooter.hidden = _mobileChatOpen;
 
     if (fab) {
-        // The channel's sheet button turns through its glyphs and only marks itself open (12-15); an older button swaps
+        // The channel's sheet button turns through its own marks and only says it is open (12-15); a plain button swaps
         // its one icon for a close mark.
         fab.classList.toggle('is-open', _mobileChatOpen);
-        const icon = fab.querySelector('.ch-fab-icons') ? null : fab.querySelector('i');
+        const icon = fab.classList.contains('ch-fab') ? null : fab.querySelector('i');
         if (icon) icon.className = _mobileChatOpen ? 'fa-solid fa-xmark' : 'fa-solid fa-comment';
     }
 
@@ -7215,7 +7215,8 @@ const _origAddChatMessage = typeof addChatMessage === 'function' ? addChatMessag
             document.body.classList.remove('mobile-chat-visible');
             const fab = document.getElementById('mobile-chat-toggle');
             if (fab) {
-                const icon = fab.querySelector('i');
+                fab.classList.remove('is-open');
+                const icon = fab.classList.contains('ch-fab') ? null : fab.querySelector('i');
                 if (icon) icon.className = 'fa-solid fa-comment';
             }
         }
