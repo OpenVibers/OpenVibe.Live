@@ -1252,7 +1252,7 @@ const waitFor = async (pred, what, ms = 3000) => {
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'head_up' })).body.ok, true);
                 await new Promise((r) => setTimeout(r, 700));
                 assert.deepStrictEqual(seen.slice(n1).map((x) => [x.body.kind, x.body.value, x.body.ms]), [
-                    ['actuator', { name: 'head', value: 1 }, 600], ['button', { name: 'head_up' }, undefined],
+                    ['actuator', { name: 'head', value: 1 }, undefined], ['button', { name: 'head_up' }, undefined],
                     ['button', { name: 'head_up', state: 'down' }, 600], ['button', { name: 'head_up', state: 'up' }, undefined]]);
                 const n2 = seen.length;
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'head_up' })).body.ok, true);
@@ -1270,6 +1270,25 @@ const waitFor = async (pred, what, ms = 3000) => {
                 const n4 = seen.length;
                 assert.strictEqual((await hw({ from_user_id: viewer, command: 'say:hi' })).body.reason, 'bot.command_not_allowed');
                 assert.strictEqual(seen.length - n4, 1, 'say is never pressed as a button');
+                // The camera words on a pan-tilt head (plan 177, the owner's Adeept): !headup tilts it, !lookleft pans it,
+                // each a place with no pulse, and on a robot of buttons !lookleft is still its button of that name.
+                answer = (b) => (b.kind === 'actuator' && ['pan', 'tilt'].includes(b.value.name) ? { status: 200, body: { result: 'ack' } }
+                    : b.kind === 'actuator' ? { status: 422, body: { code: 'bot.unknown_actuator', detail: 'no such actuator' } } : NOT_ALLOWED);
+                await pause();
+                const nLook = seen.length;
+                const sLook = stageSeen.length;
+                assert.strictEqual((await hw({ from_user_id: viewer, command: 'head_up' })).body.ok, true);
+                await pause();
+                assert.strictEqual((await hw({ from_user_id: viewer, command: 'button:lookleft' })).body.ok, true);
+                assert.deepStrictEqual(seen.slice(nLook).map((x) => [x.body.kind, x.body.value, x.body.ms]), [
+                    ['actuator', { name: 'head', value: 1 }, undefined], ['actuator', { name: 'tilt', value: 1 }, undefined],
+                    ['actuator', { name: 'pan', value: -1 }, undefined]]);
+                assert.strictEqual(stageSeen.length, sLook, 'a camera word is not a stage word');
+                answer = (b) => (b.kind === 'button' && b.value.name === 'lookleft' ? { status: 200, body: { result: 'ack' } } : NOT_ALLOWED);
+                await pause();
+                const nLook2 = seen.length;
+                assert.strictEqual((await hw({ from_user_id: viewer, command: 'button:lookleft' })).body.ok, true);
+                assert.deepStrictEqual(seen.slice(nLook2).map((x) => [x.body.kind, x.body.value]), [['actuator', { name: 'pan', value: -1 }], ['button', { name: 'lookleft' }]]);
                 // !drive / !join / !line / !turn get in the robot's line and !leave gets out (11-23): Bot's queue route as
                 // the viewer, its answer in chat words; on a robot that takes no turns the word is pressed as a button.
                 answer = (b) => ({ status: 200, body: { robot_id: ROBOT, queue: { active: false, position: 3, turn_ends_at: null } } });

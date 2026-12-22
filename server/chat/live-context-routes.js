@@ -534,9 +534,8 @@ const CHAT_ROBOT_COMMANDS = {
     turn_right: { kind: 'drive', value: { steer: 0.7 } },
     lift_up: { kind: 'actuator', value: { name: 'lift', value: 1 } },
     lift_down: { kind: 'actuator', value: { name: 'lift', value: -1 } },
-    head_up: { kind: 'actuator', value: { name: 'head', value: 1 } },
-    head_down: { kind: 'actuator', value: { name: 'head', value: -1 } },
 };
+// The camera words (!headup, !lookleft, !lookcenter …) point the head at a fixed spot on any head: server/bot/chat-look.js.
 // A robot made of buttons (OpenVibe.Bot's generic relay, or a local profile: Maticus's Cozmo Hobo, 2026-10-26, "chat
 // commands do nothing on my button robot") has no drive or actuator, and Bot refuses those as bot.command_not_allowed
 // before anything is spent. The chat word is then pressed as the robot's button of the same name (forward, turn_left,
@@ -638,7 +637,9 @@ effectsRouter.post('/hardware', async (req, res) => {
     const say = /^say:([\s\S]{1,200})$/.exec(command);
     const button = /^button:(.+)$/.exec(command);
     if (button && !BUTTON_NAME_RE.test(button[1])) return fail(res, 400, 'unknown command');
-    const mapped = say ? { kind: 'say', value: { text: say[1] } } : button ? { kind: 'button', name: button[1] } : CHAT_ROBOT_COMMANDS[command];
+    const where = require('../bot/chat-look').wordOf(command);
+    const mapped = say ? { kind: 'say', value: { text: say[1] } } : where ? { kind: 'look', where, name: button ? button[1] : command }
+        : button ? { kind: 'button', name: button[1] } : CHAT_ROBOT_COMMANDS[command];
     if (!mapped) return fail(res, 400, 'unknown command');
     const user = await db.getUserById(int(req.body.streamer_user_id));
     if (!user) return res.json({ ok: false, reason: 'no_user' });
@@ -667,11 +668,12 @@ effectsRouter.post('/hardware', async (req, res) => {
         }
         else {
             try {
-                out = await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
+                out = mapped.kind === 'look' ? await require('../bot/chat-look').look(bot, robotId, subject, mapped.where)
+                    : await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
             } catch (err) {
                 if (!(err instanceof bot.BotRefusal) || err.code !== 'bot.command_not_allowed' || mapped.kind === 'say') throw err;
                 // No drive or actuator here: its button of the same name, if it has one; else the first refusal stands.
-                out = await pressButton(bot, robotId, subject, command).catch((again) => { throw again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed' ? err : again; });
+                out = await pressButton(bot, robotId, subject, mapped.name || command).catch((again) => { throw again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed' ? err : again; });
             }
         }
         return res.json({ ok: true, result: out.result || null });
