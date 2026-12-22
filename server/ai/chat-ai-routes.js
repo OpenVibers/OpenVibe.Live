@@ -190,11 +190,13 @@ router.get('/timeline/:username', async (req, res) => {
 /**
  * Live captions feed for a channel: the newest speech rows of the current live stream, with
  * the English rendering for non-English streamers. Poll with ?after=<last id>.
- *   { language:{code,name,flag}, languages:[{code,name,flag}], target?:{code,name,flag},
+ *   { language:{code,name,flag}, languages:[{code,name,flag}], target?:{code,name,flag}, revised?:[{id,text_to}],
  *     available, live, stream_id, lines:[{id,t,text,text_en,lang,text_to?}] }
  * `?to=<lang>` (any language in `languages`) adds each line's `text_to` in the viewer's chosen language —
  * same-language lines and stored English reuse the row, other lines go through Live's cached i18n batch
- * (never invented text). `available` is false when the AI timeline is off, whisper is missing, or a
+ * (never invented text), waiting up to LIVE_CAPTION_DEADLINE_MS (4 s) per poll. With `to`, `revised:[{id,text_to}]`
+ * carries lines at or before `after` (the last 10) whose translation is now cached, so one that missed its
+ * first poll's deadline still arrives: replace that line's text by id. `available` is false when the AI timeline is off, whisper is missing, or a
  * non-English channel has no multilingual model — the client hides the panel rather than showing an
  * empty one.
  */
@@ -214,17 +216,22 @@ router.get('/live-captions/:username', async (req, res) => {
         const available = timelineOn && whisperOk && (code === 'en' || multi);
         const live = (await db.getLiveStreamsByUserId(user.id) || [])[0] || null;
         const after = Math.max(0, parseInt(req.query.after, 10) || 0);
-        const rows = (live && available) ? (await db.getTimelineSpeechSince(live.id, after, 40)).map(l => ({
+        const shape = (l) => ({
             id: l.id, t: l.start_sec, text: l.text, text_en: l.text_en || null, lang: l.lang || 'en', at: l.created_at,
-        })) : [];
+        });
+        const rows = (live && available) ? (await db.getTimelineSpeechSince(live.id, after, 40)).map(shape) : [];
         // An implicit HEAD is still a read-only header probe: never start model translation for it.
         const target = req.method === 'HEAD' ? null : wanted.target;
         const lines = target ? await liveCaptions.localizeLines(rows, target, { i18n }) : rows;
+        // Lines sent on an earlier poll whose translation landed after that poll's deadline (cache only, no model call).
+        const revised = (target && live && available && after > 0)
+            ? await liveCaptions.lateTranslations((await db.getTimelineSpeechUpTo(live.id, after, liveCaptions.REVISE_WINDOW)).map(shape), target, { i18n })
+            : [];
         res.set('Cache-Control', 'no-store');
         res.json({
             language: { code, name: i18n.langName(code), flag: i18n.langFlag(code) },
             languages: liveCaptions.supportedLanguages(i18n),
-            ...(target ? { target: { code: target, name: i18n.langName(target), flag: i18n.langFlag(target) } } : {}),
+            ...(target ? { target: { code: target, name: i18n.langName(target), flag: i18n.langFlag(target) }, revised } : {}),
             available, live: !!live, stream_id: live ? live.id : null, lines,
         });
     } catch (err) {

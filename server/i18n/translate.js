@@ -205,18 +205,22 @@ async function translateChatMessage(message, channelUserId) {
     return text ? { from, to, text } : null;
 }
 
-// Failed/cold batches: overlapping callers share one model job and a failed batch pauses retries briefly. The
+// Cold batches: overlapping callers of the same work share one model job. A job that produced nothing (model down,
+// refused, shed) pauses model calls for that target language and context briefly: keyed by (to, context), not by the
+// batch's lines, so a down model is not called again on every poll just because a new line joined the batch. The
 // deadline for a live-caption render is enforced by the caller (server/ai/live-captions.js), while the job still
 // fills the per-line cache for the next poll. Both maps are bounded.
 const BATCH_RETRY_MS = 5000;
 const _batchInflight = new Map();
 const _batchFailedAt = new Map();
-function _batchKey(to, context, entries) {
+function _batchKey(to, context, perLineFallback, entries) {
     const lines = entries.map((n) => `${n.from}\u0000${n.t}`).sort();
-    return crypto.createHash('sha1').update(JSON.stringify([to, context, lines])).digest('hex');
+    return crypto.createHash('sha1').update(JSON.stringify([to, context, !!perLineFallback, lines])).digest('hex');
 }
+function _cooldownKey(to, context) { return `${to}\u0000${context}`; }
 function _noteBatchFailure(key, failed) {
     if (failed) {
+        _batchFailedAt.delete(key);
         _batchFailedAt.set(key, Date.now());
         if (_batchFailedAt.size > 500) _batchFailedAt.delete(_batchFailedAt.keys().next().value);
     } else {
@@ -226,10 +230,13 @@ function _noteBatchFailure(key, failed) {
 
 /**
  * Translate an array of speech lines (one LLM call), returning an array aligned to the
- * input (null where a line could not be translated). A drifted multiline answer fails the
- * batch instead of fanning out into one serial model call per line.
+ * input (null where a line could not be translated). When the answer's line count drifts, the
+ * first 8 lines are retried one call each (the recorder's English text for non-English speech,
+ * server/ai/timeline-job.js, is saved once and never redone); `perLineFallback: false` skips that
+ * retry for a caller on a deadline (live captions), whose lines then stay untranslated.
  */
-async function translateLines(lines, { from, to = 'en', context = 'speech' } = {}) {
+const PER_LINE_FALLBACK_MAX = 8;
+async function translateLines(lines, { from, to = 'en', context = 'speech', perLineFallback = true } = {}) {
     const src = (lines || []).map(l => String(l || '').trim());
     const out = new Array(src.length).fill(null);
     const idx = src.map((l, i) => translatable(l) ? i : -1).filter(i => i >= 0);
@@ -239,6 +246,9 @@ async function translateLines(lines, { from, to = 'en', context = 'speech' } = {
     if (!t) return out;
     const parts = t.split('\n').map(x => x.trim()).filter(Boolean);
     if (parts.length === idx.length) { idx.forEach((i, k) => { out[i] = parts[k]; }); return out; }
+    if (!perLineFallback) return out;
+    // Line count drifted — fall back to one call per line (bounded).
+    for (const i of idx.slice(0, PER_LINE_FALLBACK_MAX)) out[i] = await translate(src[i], { from, to, context });
     return out;
 }
 
@@ -246,11 +256,13 @@ async function translateLines(lines, { from, to = 'en', context = 'speech' } = {
  * Many chat lines to one language, for a viewer (the batch endpoint behind auto-translate). Each line is checked
  * before any model call: nothing to translate → null; already in `to` → { same: true }; cached → the cached text.
  * `froms` may supply known source languages per line (stored speech rows), so a short line the detector cannot
- * place still reaches translation. What is left goes to the model in grouped calls (translateLines), overlapping
- * callers of the same work share one job, failed jobs cool down, and each line is cached on its own.
+ * place still reaches translation. What is left goes to the model in grouped calls (translateLines, with its capped
+ * per-line retry unless `perLineFallback: false`), overlapping callers of the same work share one job, a job that
+ * produced nothing pauses that target and context for a few seconds, and each line is cached on its own.
+ * `cacheOnly: true` answers from the cache and never calls the model.
  * @returns {Promise<Array<{from:string,text:string}|{same:true,from:string}|null>>} aligned to `texts`
  */
-async function translateMany(texts, { to = 'en', context = 'chat', froms = null } = {}) {
+async function translateMany(texts, { to = 'en', context = 'chat', froms = null, perLineFallback = true, cacheOnly = false } = {}) {
     const list = Array.isArray(texts) ? texts : [];
     const out = list.map(() => null);
     const need = [];
@@ -273,10 +285,11 @@ async function translateMany(texts, { to = 'en', context = 'chat', froms = null 
         if (hit !== undefined) { out[i] = hit ? { from, text: hit } : { same: true, from }; continue; }
         need.push({ i, t, from });
     }
-    if (!need.length || !await available()) return out;
-    const key = _batchKey(to, context, need);
-    const failedAt = _batchFailedAt.get(key);
+    if (cacheOnly || !need.length || !await available()) return out;
+    const cooldown = _cooldownKey(to, context);
+    const failedAt = _batchFailedAt.get(cooldown);
     if (failedAt && Date.now() - failedAt < BATCH_RETRY_MS) return out;
+    const key = _batchKey(to, context, perLineFallback, need);
     let job = _batchInflight.get(key);
     if (!job) {
         const run = async () => {
@@ -294,7 +307,7 @@ async function translateMany(texts, { to = 'en', context = 'chat', froms = null 
                 const distinctFrom = new Set(g.map((n) => n.from));
                 const from = distinctFrom.size === 1 ? [...distinctFrom][0] : 'auto';
                 let lines = [];
-                try { lines = await translateLines(g.map((n) => n.t), { from, to, context }); } catch { lines = []; }
+                try { lines = await translateLines(g.map((n) => n.t), { from, to, context, perLineFallback }); } catch { lines = []; }
                 for (const [k, n] of g.entries()) {
                     if (!lines[k]) continue;
                     await remember(n.t, n.from, to, lines[k]);
@@ -304,10 +317,10 @@ async function translateMany(texts, { to = 'en', context = 'chat', froms = null 
             return results;
         };
         job = run().then((results) => {
-            _noteBatchFailure(key, results.size === 0);
+            _noteBatchFailure(cooldown, results.size === 0);
             return results;
         }).catch(() => {
-            _noteBatchFailure(key, true);
+            _noteBatchFailure(cooldown, true);
             return new Map();
         }).finally(() => {
             if (_batchInflight.get(key) === job) _batchInflight.delete(key);

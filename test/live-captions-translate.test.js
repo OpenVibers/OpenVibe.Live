@@ -13,7 +13,7 @@ const express = require('express');
     const aiService = require('../server/ai/ai-service');
     const saved = {
         get: db.get, run: db.run, getSetting: db.getSetting, getLiveStreamsByUserId: db.getLiveStreamsByUserId,
-        getTimelineSpeechSince: db.getTimelineSpeechSince, channelLanguage: i18n.channelLanguage,
+        getTimelineSpeechSince: db.getTimelineSpeechSince, getTimelineSpeechUpTo: db.getTimelineSpeechUpTo, channelLanguage: i18n.channelLanguage,
         translateMany: i18n.translateMany, available: transcribe.available, multilingualModel: transcribe.multilingualModel,
         structured: aiService.structured,
     };
@@ -29,6 +29,9 @@ const express = require('express');
     db.getLiveStreamsByUserId = async () => [{ id: 701 }];
     let speechRows = rows;
     db.getTimelineSpeechSince = async (id, after, limit) => { reads.speech++; speechCalls.push({ id, after, limit }); return speechRows; };
+    let recentRows = [];
+    const recentCalls = [];
+    db.getTimelineSpeechUpTo = async (id, upTo, limit) => { reads.speech++; recentCalls.push({ id, upTo, limit }); return recentRows; };
     i18n.channelLanguage = async () => 'es';
     const translateCalls = [];
     let translateImpl = async (texts, opts) => {
@@ -76,7 +79,9 @@ const express = require('express');
         assert.strictEqual(r.body.lines[0].text_en, 'Hello friends');
         assert.strictEqual(translateCalls.length, 1);
         assert.deepStrictEqual(translateCalls[0].texts, ['Hola amigos', 'Hello world']);
-        assert.deepStrictEqual(translateCalls[0].opts, { to: 'fr', context: 'speech', froms: ['es', 'en'] });
+        assert.deepStrictEqual(translateCalls[0].opts, { to: 'fr', context: 'speech', froms: ['es', 'en'], perLineFallback: false });
+        assert.deepStrictEqual(r.body.revised, [], 'after=0 has nothing to revise');
+        assert.strictEqual(recentCalls.length, 0, 'after=0 re-reads nothing');
 
         // English reuses stored text_en and source English without any model call.
         translateCalls.length = 0;
@@ -97,7 +102,7 @@ const express = require('express');
         r = await get('?to=JA');
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.body.target.code, 'ja');
-        assert.deepStrictEqual(translateCalls[0].opts, { to: 'ja', context: 'speech', froms: ['es', 'en'] });
+        assert.deepStrictEqual(translateCalls[0].opts, { to: 'ja', context: 'speech', froms: ['es', 'en'], perLineFallback: false });
 
         // Unavailable or failing translation returns null targets instead of invented words, and still 200.
         translateImpl = async () => rows.map(() => null);
@@ -171,39 +176,86 @@ const express = require('express');
         assert.ok(r.body.lines.every((l) => l.text_to === null), 'a drifted batch leaves lines untranslated');
         assert.ok(aiCalls.length <= 3, `drifted 18-line batch stays at one call per group (${aiCalls.length})`);
 
+        // A down model cools down per language: a new line joining the batch does not call it again (Live#1596
+        // follow-up: the cooldown used to be keyed by the batch's lines, so every new line meant a fresh call).
         speechRows = [{ id: 200, start_sec: 3, text: 'Buenas noches amigos del canal', text_en: null, lang: 'es', created_at: '2026-12-19 10:00:00' }];
         aiCalls.length = 0;
         aiImpl = async () => { throw new Error('model down'); };
-        r = await get('?to=fr');
+        r = await get('?to=de');
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.body.lines[0].text_to, null);
         assert.strictEqual(aiCalls.length, 1);
-        r = await get('?to=fr');
-        assert.strictEqual(r.status, 200);
+        r = await get('?to=de');
         assert.strictEqual(r.body.lines[0].text_to, null);
         assert.strictEqual(aiCalls.length, 1, 'a failed batch is not retried immediately');
+        speechRows = [...speechRows, { id: 202, start_sec: 6, text: 'Ahora vamos a jugar otra partida', text_en: null, lang: 'es', created_at: '2026-12-19 10:00:06' }];
+        r = await get('?to=de');
+        assert.deepStrictEqual(r.body.lines.map((l) => l.text_to), [null, null]);
+        assert.strictEqual(aiCalls.length, 1, 'a new line joining the batch does not call a down model again');
 
-        speechRows = [{ id: 201, start_sec: 4, text: 'Hola a todos los amigos presentes', text_en: null, lang: 'es', created_at: '2026-12-19 10:00:00' }];
+        // A normal model answer slower than the old 1 s deadline lands on the line's first poll (the client polls
+        // ?after=<last id>, so this is the only time the line is sent in `lines`).
+        speechRows = [{ id: 250, start_sec: 7, text: 'Gracias a todos por estar aquí esta noche', text_en: null, lang: 'es', created_at: '2026-12-19 10:00:07' }];
         aiCalls.length = 0;
-        aiImpl = async () => {
-            await new Promise((resolve) => { const t = setTimeout(resolve, 3000); if (t.unref) t.unref(); });
-            return { text: 'too late' };
+        aiImpl = async (_wf, input) => {
+            await new Promise((resolve) => { const t = setTimeout(resolve, 1200); if (t.unref) t.unref(); });
+            return { text: `${input.to}:${input.text}` };
         };
+        r = await get('?to=it');
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(r.body.lines[0].text_to, 'it:Gracias a todos por estar aquí esta noche', 'a 1.2 s model answer is not cut off');
+        assert.strictEqual(aiCalls.length, 1);
+
+        // Past the deadline, the line answers null; the model call goes on, and the next poll (?after=) resends the
+        // late translation in `revised` from the cache, with no new model call.
+        const line = { id: 300, start_sec: 9, text: 'Hola a todos los amigos presentes', text_en: null, lang: 'es', created_at: '2026-12-19 10:00:09' };
+        speechRows = [line];
+        aiCalls.length = 0;
+        let release = null;
+        const answered = new Promise((resolve) => { release = resolve; });
+        aiImpl = async (_wf, input) => { await answered; return { text: `${input.to}:${input.text}` }; };
+        process.env.LIVE_CAPTION_DEADLINE_MS = '100';
         const started = Date.now();
-        r = await get('?to=fr');
+        try {
+            r = await get('?to=pt');
+        } finally {
+            delete process.env.LIVE_CAPTION_DEADLINE_MS;
+        }
         const elapsed = Date.now() - started;
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.body.lines[0].text_to, null, 'a slow model leaves targets null at the deadline');
-        assert.ok(elapsed < 1800, `caption response obeys its deadline (${elapsed} ms)`);
-        // Let the timed-out background promise settle before the process exits.
-        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.ok(elapsed < 1500, `caption response obeys its deadline (${elapsed} ms)`);
+        release();
+        // Join the same in-flight job (same lines, target and options) to wait for it to fill the cache.
+        await i18n.translateMany([line.text], { to: 'pt', context: 'speech', froms: ['es'], perLineFallback: false });
+        assert.strictEqual(aiCalls.length, 1);
+        speechRows = [];
+        recentRows = [line, { id: 299, start_sec: 8, text: 'Olá pessoal', text_en: null, lang: 'pt', created_at: '2026-12-19 10:00:08' }];
+        recentCalls.length = 0;
+        r = await get('?to=pt&after=300');
+        assert.strictEqual(r.status, 200);
+        assert.deepStrictEqual(r.body.lines, []);
+        assert.deepStrictEqual(recentCalls, [{ id: 701, upTo: 300, limit: 10 }]);
+        assert.deepStrictEqual(r.body.revised, [{ id: 300, text_to: 'pt:Hola a todos los amigos presentes' }],
+            'the late translation is resent; a same-language line needed no model and is not');
+        assert.strictEqual(aiCalls.length, 1, 'resending reads the cache only');
+        // Lines still uncached are not resent, and re-reading them starts no model call.
+        recentRows = [{ id: 301, start_sec: 10, text: 'Nadie ha traducido esta frase todavía', text_en: null, lang: 'es', created_at: '2026-12-19 10:00:10' }];
+        r = await get('?to=pt&after=301');
+        assert.deepStrictEqual(r.body.revised, []);
+        assert.strictEqual(aiCalls.length, 1);
+        // Without ?to= nothing is re-read and the response keeps its old shape.
+        recentCalls.length = 0;
+        r = await get('?after=300');
+        assert.strictEqual('revised' in r.body, false);
+        assert.strictEqual(recentCalls.length, 0);
 
-        console.log('live captions translate: target languages, stored English reuse, refusals, null fallback, coalescing and deadlines');
+        console.log('live captions translate: target languages, stored English reuse, refusals, null fallback, coalescing, per-language cooldown, deadlines and late resends');
     } finally {
         await new Promise((resolve) => server.close(resolve));
         Object.assign(db, {
             get: saved.get, run: saved.run, getSetting: saved.getSetting, getLiveStreamsByUserId: saved.getLiveStreamsByUserId,
-            getTimelineSpeechSince: saved.getTimelineSpeechSince,
+            getTimelineSpeechSince: saved.getTimelineSpeechSince, getTimelineSpeechUpTo: saved.getTimelineSpeechUpTo,
         });
         i18n.channelLanguage = saved.channelLanguage;
         i18n.translateMany = saved.translateMany;
