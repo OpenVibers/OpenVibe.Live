@@ -2999,7 +2999,6 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
     white-space: nowrap; pointer-events: none;
     opacity: 0; z-index: 60;
     box-shadow: 0 8px 22px rgba(0,0,0,0.4);
-    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
     transition: opacity var(--ov-dur-2, 0.18s) var(--ov-ease-out, ease), transform var(--ov-dur-2, 0.2s) var(--ov-ease-out, cubic-bezier(.2,.9,.3,1.25));
 }
 .chat-badge[data-tip]::before {
@@ -3009,7 +3008,8 @@ html[data-theme-mode="light"] .chat-crossfeed-stream { color: color-mix(in srgb,
     opacity: 0; pointer-events: none; z-index: 60;
     transition: opacity var(--ov-dur-2, 0.18s) var(--ov-ease-out, ease), transform var(--ov-dur-2, 0.2s) var(--ov-ease-out, cubic-bezier(.2,.9,.3,1.25));
 }
-.chat-badge[data-tip]:hover::after  { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+/* The blur only while it shows: unseen, it was a layer of its own on every badge, redrawn over a playing video (12-22). */
+.chat-badge[data-tip]:hover::after  { opacity: 1; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); transform: translateX(-50%) translateY(0) scale(1); }
 .chat-badge[data-tip]:hover::before { opacity: 1; transform: translateX(-50%) translateY(0); }
 
 /* Staff badge for channel pages / general use (Staff · Admin / Staff · Mod) */
