@@ -69,7 +69,14 @@ function vcRenderChannelList() {
         let node;
         if (old) {
             have.delete(String(ch.id));
-            if (old.dataset.sig !== fresh.dataset.sig) { old.replaceWith(fresh); node = fresh; } else node = old;
+            if (old.dataset.sig !== fresh.dataset.sig) {
+                // A chip pressed from the keyboard is redrawn as it joins: the new one keeps the focus, or it would
+                // fall to the page and the next Tab would start from the top.
+                const hadFocus = document.activeElement === old;
+                old.replaceWith(fresh);
+                if (hadFocus) fresh.focus({ preventScroll: true });
+                node = fresh;
+            } else node = old;
         } else {
             fresh.classList.add('is-entering');
             node = fresh;
@@ -219,6 +226,9 @@ async function vcJoinChannel(ch) {
 
     const channelLabel = document.getElementById('vc-connected-channel');
     if (channelLabel) channelLabel.textContent = ch.name;
+    // Leave names the room it leaves, so after a switch a screen reader hears the new one.
+    const leaveBtn = document.getElementById('vc-btn-leave');
+    if (leaveBtn) { leaveBtn.setAttribute('aria-label', `Leave ${ch.name}`); leaveBtn.title = `Leave ${ch.name}`; }
 
     // Show/hide camera button based on channel mode
     const camBtn = document.getElementById('vc-btn-camera');
@@ -366,6 +376,10 @@ function vcOnVadChange(value) {
 /* ── Join / Leave ──────────────────────────────────────────── */
 
 function vcLeave(opts = {}) {
+    const leftId = callState.channelId;
+    const connPanelEl = document.getElementById('vc-connected-panel');
+    // Leave pressed from the keyboard hides its own panel: the focus goes back to the channel's chip, where Join was.
+    const focusBack = !!(connPanelEl && document.activeElement && connPanelEl.contains(document.activeElement));
     vcState.joinSeq++;
     leaveCall();
     callState.channelId = null;
@@ -387,12 +401,22 @@ function vcLeave(opts = {}) {
 
     vcState.selectedChannelId = null;
     vcRenderChannelList();
+    if (focusBack) vcFocusChip(leftId);
 
     // Switching channels keeps the chat where it is; a real leave goes back to global.
     if (!opts.switching && typeof updateChatModeVoiceOption === 'function') updateChatModeVoiceOption(false);
 
     // Hide mini VC bar
     vcUpdateMiniBar();
+}
+
+/** Focus a channel's chip, or the first one when that channel is gone (a private call that ended with you). */
+function vcFocusChip(channelId) {
+    const list = document.getElementById('vc-channel-list');
+    if (!list) return;
+    const chips = [...list.querySelectorAll(':scope > .vc-channel-item:not(.is-leaving)')];
+    const chip = chips.find((el) => el.dataset.channelId === String(channelId)) || chips[0];
+    if (chip) chip.focus({ preventScroll: true });
 }
 
 /** Status pill: connecting / connected / reconnecting. */
