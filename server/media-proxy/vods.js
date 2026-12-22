@@ -900,6 +900,37 @@ async function onlyRecording(vod) {
     } catch { return false; }
 }
 
+// Media's own preview of the delete (GET /vods/:id/deletion-preview, plan 16), behind LIVE_VOD_DELETE_PREVIEW=1 (off by
+// default): the owner and the exact UTC time it was made, that it cannot be undone, a retention hold that blocks it, a
+// recording it would stop, and the clips that would stop playing or could not finish. Media is asked as the VOD's owner,
+// so a clip someone else keeps private is not even counted. Anything Media cannot answer leaves the sheet as it was.
+const deletePreviewOn = () => process.env.LIVE_VOD_DELETE_PREVIEW === '1';
+const ONGOING = new Set(['active', 'stale', 'unknown', 'none']);
+async function deletionPreviewOf(vod, ownerId) {
+    if (!deletePreviewOn() || !ownerId) return null;
+    let p;
+    try { p = await media.vodDeletionPreview(vod.id, { actingUser: ownerId, timeoutMs: 5000 }); } catch { return null; }
+    if (!p || !p.vod || Number(p.vod.id) !== Number(vod.id)) return null;
+    const at = Date.parse(p.vod.created_at);
+    const ownerUserId = Number(p.vod.owner_user_id) || ownerId;
+    const owner = await db.getUserById(ownerUserId).catch(() => null);
+    const recording = p.ongoing && p.ongoing.recording && ONGOING.has(p.ongoing.recording.state) ? p.ongoing.recording.state : 'none';
+    const n = (v) => Math.max(0, Number(v) || 0);
+    const clips = p.clips || {};
+    return {
+        owner: { id: ownerUserId, username: owner ? owner.username : null },
+        created_at: Number.isFinite(at) ? new Date(at).toISOString() : null,
+        timezone: 'UTC',
+        irreversible: true,
+        can_delete: p.can_delete !== false,
+        held: !!(p.blocked && p.blocked.code === 'media.object.held'),
+        recording,
+        // true: deleting stops it; null: Media cannot tell; false: nothing is running.
+        stops_on_delete: p.ongoing ? (p.ongoing.stops_on_delete === null ? null : !!p.ongoing.stops_on_delete) : false,
+        clips: { total: n(clips.total), stops_playing: n(clips.stops_playing), cannot_finish: n(clips.cannot_finish), keeps_playing: n(clips.keeps_playing) },
+    };
+}
+
 router.get('/:id/related', requireAuth, async (req, res) => {
     const vod = await ownVodOrModerator(req, res);
     if (!vod) return;
@@ -912,6 +943,7 @@ router.get('/:id/related', requireAuth, async (req, res) => {
         pastes: r.pastes.length,
         // Always removed with it (server/media-proxy/purge.js).
         goes_with_it: { comments: true, ai: r.ai, rundown: true },
+        preview: await deletionPreviewOf(vod, r.ownerId),
     });
 });
 

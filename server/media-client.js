@@ -546,6 +546,14 @@ async function updateVod(vodId, fields, opts = {}) {
     return await request('PUT', `/vods/${vodId}`, { body: fields, ...opts });
 }
 
+/**
+ * GET /vods/:id/deletion-preview: what deleting it would do, before anyone does it (Media reads only). Its owner and UTC
+ * creation time, irreversible, a retention hold that blocks it, a recording it would stop, and each clip's fate.
+ */
+async function vodDeletionPreview(vodId, opts = {}) {
+    return await request('GET', `/vods/${encodeURIComponent(vodId)}/deletion-preview`, { query: { clips_limit: 1 }, ...opts });
+}
+
 /** DELETE /vods/:id */
 async function deleteVod(vodId, opts = {}) {
     return await request('DELETE', `/vods/${vodId}`, opts);
@@ -831,7 +839,7 @@ module.exports = {
     // vods
     createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
-    transcriptAccess, rundownSourceAuthority, getVod, listVods, wholeVideo, updateVod, deleteVod,
+    transcriptAccess, rundownSourceAuthority, getVod, listVods, wholeVideo, updateVod, deleteVod, vodDeletionPreview,
     // recordings
     putRecording, getRecording, closeRecording,
     // clips

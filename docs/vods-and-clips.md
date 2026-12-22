@@ -188,6 +188,11 @@ From the dashboard:
 - Every delete (one, bulk, by age, or from the admin storage page) ends in `server/media-proxy/purge.js`
   once Media confirmed it: the comment thread is hidden, Live's own rows about the item go
   (`vod_ai_state`/`clip_ai_state`, `content_views`) and its Search document is re-read at once
+- Deleting one video opens a sheet (`public/js/vod-delete.js`) that offers what came from it. With
+  `LIVE_VOD_DELETE_PREVIEW=1` (off by default) it also shows Media's preview of the delete
+  (`GET /vods/:id/deletion-preview`, asked as the video's owner): the owner and the UTC time it was made, that it
+  can't be undone, a hold that blocks it (Delete is then off), a recording it would stop, and clips that would stop
+  playing or can't finish
 - **Thumbnails** are auto-generated; broken thumbnails auto-regenerate on load
 
 ## Recordings and clips are watched on OpenVibe.Video
