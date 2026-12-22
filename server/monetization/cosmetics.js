@@ -201,11 +201,14 @@ async function getUnlocked(userId) {
 }
 
 // ── Get equipped cosmetics for a user ────────────────────────
-async function getEquipped(userId) {
-    return await quietly(async () => {
+async function getEquipped(userId, { strict = false } = {}) {
+    try {
         const subject = await inventory.subjectOf(userId);
         return subject ? await inventory.equipped(subject) : {};
-    }, {});
+    } catch (err) {
+        if (!(err instanceof inventory.InventoryUnavailable)) console.warn(`[Cosmetics] ${err.message}`);
+        return strict ? null : {};
+    }
 }
 
 /**
@@ -272,8 +275,18 @@ function profileOf(equipped, defs = null) {
 const definitions = async () => await quietly(async () => (await inventory.catalog()).byAlias, null);
 
 // ── Get full cosmetic profile (for chat messages) ────────────
-async function getCosmeticProfile(userId) {
-    return profileOf(await getEquipped(userId), await definitions());
+// strict: null when Inventory could not be read (an outage is not a verified empty profile), for announcements.
+async function getCosmeticProfile(userId, { strict = false } = {}) {
+    const equipped = await getEquipped(userId, { strict });
+    if (equipped == null) return null;
+    if (!strict) return profileOf(equipped, await definitions());
+    try {
+        const defs = (await inventory.catalog()).byAlias;
+        return profileOf(equipped, defs);
+    } catch (err) {
+        if (!(err instanceof inventory.InventoryUnavailable)) console.warn(`[Cosmetics] ${err.message}`);
+        return null;
+    }
 }
 
 /**

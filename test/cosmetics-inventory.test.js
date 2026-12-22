@@ -141,6 +141,7 @@ function stub() {
         state.down = true;
         inventory.forget(A);
         assert.deepStrictEqual(await cosmetics.getCosmeticProfile(70), {});
+        assert.strictEqual(await cosmetics.getCosmeticProfile(70, { strict: true }), null, 'strict: unavailable is not a verified empty profile');
         assert.match((await cosmetics.equipCosmetic(70, 'px_sparkle')).error, /unavailable|own/i);
         inventory.reset();
         assert.deepStrictEqual(await cosmetics.getCosmeticProfiles([70]), { 70: {} }, 'down: an empty profile, not an error');

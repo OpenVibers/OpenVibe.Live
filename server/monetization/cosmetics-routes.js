@@ -15,11 +15,29 @@ const chatDelivery = require('../chat/chat-delivery');
 
 const router = express.Router();
 
+/** Rollout gate: off until Chat scopes decor updates to eligible viewers and strips non-display fields. */
+function decorAnnounceEnabled() {
+    if (String(process.env.LIVE_DECOR_ANNOUNCE || '') !== '1') return false;
+    try { return !require('../drill').enabled; } catch { return true; }
+}
+
+// One sequence per person: an equip/unequip announcement whose profile read finishes after a newer
+// operation (or after Inventory became unreadable) must not overwrite the newer verified state.
+let decorSeq = 0;
+const decorLatest = new Map();
+
 /** Tell Chat right away when someone equips/unequips: its decor cache and every open chat redraw. */
 async function announceDecor(userId) {
+    if (!decorAnnounceEnabled()) return;
+    const id = Number(userId);
+    if (!id) return;
+    const seq = ++decorSeq;
+    decorLatest.set(id, seq);
+    if (decorLatest.size > 5000) decorLatest.delete(decorLatest.keys().next().value);
     try {
-        const profile = await cosmetics.getCosmeticProfile(userId);
-        await chatDelivery.invalidate({ user: userId, decor: profile });
+        const profile = await cosmetics.getCosmeticProfile(id, { strict: true });
+        if (profile == null || decorLatest.get(id) !== seq) return;
+        await chatDelivery.invalidate({ user: id, decor: profile });
     } catch (err) {
         console.warn(`[Cosmetics] decor announce failed: ${err.message}`);
     }
