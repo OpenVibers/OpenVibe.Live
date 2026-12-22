@@ -1,9 +1,13 @@
 'use strict';
 /*
  * Plan card 46 VP-03: one genuine negotiated-playback consumer on the channel page.
- * Runs the real public/js/stream-offers.js, the pinned Shared OVStreamPlayer and the real
- * initPlayer/_startOffersPlayback dispatch against a deterministic media/WebSocket fixture.
- * On main the offered stream still goes to the legacy initWebRTC stub and no offer socket opens.
+ * Runs the real public/js/stream-offers.js, the pinned Shared OVStreamPlayer, the real initPlayer dispatch and the real
+ * WebRTC session (initWebRTC with its message handler, _takeEarlySocket, sendPlayerSignal) against a deterministic
+ * WebSocket fixture. Only the SFU consume itself (handleSfuViewerReady, tested elsewhere) is a recording stub.
+ *
+ * The offered path sets the session up (watch, the server's readiness, falling back over the offers) and hands the
+ * socket to the channel's session, so everything the server says after playback starts is still handled: a moved
+ * source, the stream's end, the source's status, the viewer count, the network and the page coming back.
  */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -15,7 +19,17 @@ const offersPath = path.join(root, 'public/js/stream-offers.js');
 const playerPath = path.join(root, 'public/js/stream-player.js');
 const features = JSON.parse(fs.readFileSync(path.join(root, 'public/features.json'), 'utf8'));
 const playerSrc = fs.readFileSync(playerPath, 'utf8');
+const offersSrc = fs.readFileSync(offersPath, 'utf8');
 const destroySrc = playerSrc.slice(playerSrc.indexOf('function destroyPlayer()'), playerSrc.indexOf('function showStreamEnded()'));
+
+/** One top-level function of stream-player.js, as written. */
+function fnSrc(name) {
+    const m = new RegExp(`^(?:async )?function ${name}\\(`, 'm').exec(playerSrc);
+    assert.ok(m, `stream-player.js defines ${name}`);
+    const end = playerSrc.indexOf('\n}\n', m.index);
+    assert.ok(end > m.index, `${name} ends`);
+    return playerSrc.slice(m.index, end + 2);
+}
 
 const offer = (url, overrides = {}) => ({
     tech: 'webrtc', url, latency_class: 'realtime', path: 'passthrough', container: 'rtp',
@@ -24,14 +38,16 @@ const offer = (url, overrides = {}) => ({
 const streamFor = (id, offers, extra = {}) => ({
     id, protocol: 'webrtc', is_live: 1, title: `Fixture ${id}`, username: 'ada',
     playback: { stream_id: String(id), live: true, audience: 'public', offers },
+    endpoint: { roomId: `stream-${id}` },
     ...extra,
 });
 const W = 'wss://live.example/ws/broadcast';
 const W2 = 'wss://next.example/ws/broadcast';
+const scopedUrl = (base, id) => `${base}?streamId=${id}&role=viewer`;
 const flush = (ms = 15) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeHarness({ search = '', location = null, behavior = () => 'ok', offersScript = true } = {}) {
-    const log = { calls: [], statuses: [], sockets: [], devices: [], transports: [], tracks: [], history: [] };
+function makeHarness({ search = '', behavior = () => 'ok' } = {}) {
+    const log = { calls: [], statuses: [], sockets: [], ready: [], history: [], winListeners: new Map(), docListeners: new Map() };
     class FakeWS {
         static OPEN = 1; static CLOSING = 2; static CLOSED = 3; static CONNECTING = 0;
         constructor(url) {
@@ -55,6 +71,7 @@ function makeHarness({ search = '', location = null, behavior = () => 'ok', offe
             this.listeners.set(type, list.filter((x) => x.fn !== fn));
         }
         _fire(type, ev) {
+            if (typeof this['on' + type] === 'function') this['on' + type](ev);
             const list = [...(this.listeners.get(type) || [])];
             for (const { fn, once } of list) {
                 if (once) this.removeEventListener(type, fn);
@@ -75,6 +92,7 @@ function makeHarness({ search = '', location = null, behavior = () => 'ok', offe
             this.sent.push(msg);
             setTimeout(() => this._handle(msg), 0);
         }
+        watches() { return this.sent.filter((m) => m.type === 'watch').length; }
         _handle(msg) {
             if (this.readyState !== 1) return;
             if (msg.type === 'watch') {
@@ -84,72 +102,25 @@ function makeHarness({ search = '', location = null, behavior = () => 'ok', offe
                 return this._message({ type: 'sfu-viewer-ready', rtpCapabilities: { codecs: [] },
                     producers: [{ id: 'v1', kind: 'video' }, { id: 'a1', kind: 'audio' }] });
             }
+            // The consume steps, for a client that runs them on this socket itself (the first offered path did).
             if (msg.type === 'sfu-viewer-create-transport') {
-                return this._message({ type: 'sfu-viewer-transport-created', id: 't1',
-                    iceParameters: {}, iceCandidates: [], dtlsParameters: {}, iceServers: [] });
-            }
-            if (msg.type === 'sfu-viewer-connect-transport') {
-                return this._message({ type: 'sfu-viewer-transport-connected', transportId: 't1' });
+                return this._message({ type: 'sfu-viewer-transport-created', id: 't1', iceParameters: {}, iceCandidates: [], dtlsParameters: {}, iceServers: [] });
             }
             if (msg.type === 'sfu-viewer-consume') {
-                return this._message({ type: 'sfu-viewer-consumed', id: `c-${msg.producerId}`,
-                    producerId: msg.producerId, kind: msg.producerId.startsWith('a') ? 'audio' : 'video', rtpParameters: {} });
+                return this._message({ type: 'sfu-viewer-consumed', id: `c-${msg.producerId}`, producerId: msg.producerId,
+                    kind: msg.producerId.startsWith('a') ? 'audio' : 'video', rtpParameters: {} });
             }
         }
         close() {
             if (this.readyState === 3) return;
             this.readyState = 3;
             this.closed = true;
-            setTimeout(() => this._fire('close', {}), 0);
+            setTimeout(() => this._fire('close', { code: 1000 }), 0);
         }
-    }
-    class FakeTrack {
-        constructor(kind) { this.kind = kind; this.stopped = false; this.listeners = new Map(); log.tracks.push(this); }
-        addEventListener(type, fn, opts) { const list = this.listeners.get(type) || []; list.push({ fn, once: !!(opts && opts.once) }); this.listeners.set(type, list); }
-        stop() { this.stopped = true; }
-        end() { this._fire('ended', {}); }
-        _fire(type, ev) {
-            const list = [...(this.listeners.get(type) || [])];
-            if (type === 'ended') this.listeners.set('ended', []);
-            for (const x of list) x.fn(ev);
-        }
-    }
-    class FakeTransport {
-        constructor(params) {
-            this.id = params.id || 't1';
-            this.params = params;
-            this.closed = false;
-            this.handlers = {};
-            this.connected = false;
-            log.transports.push(this);
-        }
-        on(event, fn) { this.handlers[event] = fn; }
-        close() { this.closed = true; }
-        async consume(params) {
-            this._fireConnect();
-            return { id: params.id, producerId: params.producerId, kind: params.kind, track: new FakeTrack(params.kind), rtpReceiver: {} };
-        }
-        _fireConnect() {
-            if (this.connected) return;
-            this.connected = true;
-            const fn = this.handlers.connect;
-            if (!fn) return;
-            setTimeout(() => fn({ dtlsParameters: { role: 'auto' } }, () => {}, () => {}), 0);
-        }
-    }
-    class FakeDevice {
-        constructor() { this.rtpCapabilities = { codecs: [] }; log.devices.push(this); }
-        async load() {}
-        createRecvTransport(params) { return new FakeTransport(params); }
-    }
-    class FakeMediaStream {
-        constructor() { this.tracks = []; }
-        addTrack(track) { this.tracks.push(track); }
-        getTracks() { return this.tracks; }
     }
     const listeners = new Map();
     const video = {
-        style: {}, srcObject: null, muted: false, volume: 1, readyState: 4, paused: false, currentTime: 0,
+        style: {}, srcObject: null, muted: false, volume: 1, readyState: 4, paused: false, ended: false, currentTime: 0,
         addEventListener(type, fn, opts) { const list = listeners.get(type) || []; list.push({ fn, once: !!(opts && opts.once) }); listeners.set(type, list); },
         removeEventListener(type, fn) { listeners.set(type, (listeners.get(type) || []).filter((x) => x.fn !== fn)); },
         play() { return Promise.resolve(); },
@@ -157,181 +128,316 @@ function makeHarness({ search = '', location = null, behavior = () => 'ok', offe
     };
     const box = { querySelector: (sel) => (sel === '#video-element' || sel === 'video' ? video : null) };
     const elements = { 'video-container': box, 'video-element': video };
+    const record = (map) => ({
+        add(type, fn) { const list = map.get(type) || []; list.push(fn); map.set(type, list); },
+        remove(type, fn) { map.set(type, (map.get(type) || []).filter((x) => x !== fn)); },
+    });
+    const win = record(log.winListeners), doc = record(log.docListeners);
     const document = {
+        hidden: false, visibilityState: 'visible',
         getElementById: (id) => elements[id] || null,
         querySelector: () => null,
-        addEventListener() {}, removeEventListener() {},
+        addEventListener: doc.add, removeEventListener: doc.remove,
     };
-    const loc = location || { href: `https://openvibe.live/@ada${search}`, pathname: '/@ada', search, hostname: 'openvibe.live', protocol: 'https:', port: '' };
+    const loc = { href: `https://openvibe.live/@ada${search}`, pathname: '/@ada', search, hostname: 'openvibe.live', protocol: 'https:', port: '' };
+    // Timers of a second or more (watch timeouts, reconnect backoffs, startup deadlines) never hold the test process open.
+    const timeout = (fn, ms, ...a) => { const t = setTimeout(fn, ms, ...a); if (ms >= 1000 && t.unref) t.unref(); return t; };
     const sandbox = {
-        console, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+        console: { log() {}, info() {}, warn() {}, error: (...a) => log.calls.push(['console.error', ...a]) },
+        URL, URLSearchParams, AbortController, setTimeout: timeout, clearTimeout, setInterval, clearInterval,
         Promise, JSON, Map, Set, WeakMap, Symbol, Error, TypeError, Number, String, Boolean, Array, Object, Date, Math, RegExp,
         parseInt, parseFloat, isNaN, document, location: loc, navigator: {},
-        RTCPeerConnection: function () {}, MediaStream: FakeMediaStream, WebSocket: FakeWS,
+        RTCPeerConnection: function () {}, MediaStream: class { constructor() { this.tracks = []; } addTrack(t) { this.tracks.push(t); } }, WebSocket: FakeWS,
         history: { pushState: (...a) => log.history.push(['push', ...a]), replaceState: (...a) => log.history.push(['replace', ...a]) },
         performance: { now: () => 0, getEntriesByType: () => [] },
-        addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
+        addEventListener: win.add, removeEventListener: win.remove, dispatchEvent() {},
         localStorage: { getItem: () => null, setItem() {} },
         fetch: (...a) => { log.calls.push(['fetch', a[0]]); throw new Error('no network expected'); },
-        __ovPlayerStartAt: 0, streamPip: { attach: () => {} },
+        __ovPlayerStartAt: 0, streamPip: { attach: () => {} }, __log: log,
     };
     sandbox.window = sandbox;
     const ctx = vm.createContext(sandbox);
     vm.runInContext('var window = globalThis;', ctx);
     const load = (file) => vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: file });
     load(sharedPlayerPath);
-    const sharedPlayer = sandbox.OVStreamPlayer;
-    assert.ok(sharedPlayer && typeof sharedPlayer.play === 'function', 'Shared OVStreamPlayer loaded');
-    vm.runInContext(`var player = null, playerType = null, _offersCtl = null, streamRef = null, _playerGen = 0;`, ctx);
-    if (offersScript && fs.existsSync(offersPath)) load(offersPath);
-    const s = playerSrc.indexOf('function _startOffersPlayback(');
+    assert.ok(sandbox.OVStreamPlayer && typeof sandbox.OVStreamPlayer.play === 'function', 'Shared OVStreamPlayer loaded');
+    vm.runInContext(`var player = null, playerType = null, streamRef = null, _playerGen = 0, _sfuViewerSetupInProgress = false,
+        _totalIceFailures = 0, MAX_ICE_FAILURES = 25, PLAYER_SIGNALING_MAX_BUFFERED_AMOUNT = 256 * 1024, dvrState = { isLive: true };`, ctx);
+    // The real session: what the old path did for every WebRTC viewer, and what the offered path hands its socket to.
+    vm.runInContext(['_takeEarlySocket', '_guardSocket', 'sendPlayerSignal', '_watchedJustNow', 'initWebRTC'].map(fnSrc).join('\n'), ctx, { filename: 'stream-player.js' });
+    // The SFU consume is its own (long, separately tested) step: here it records which socket and stream it ran for.
+    vm.runInContext(`async function handleSfuViewerReady(msg, ws, video) {
+        __log.ready.push({ ws, streamId: streamRef && streamRef.id, producers: msg.producers });
+        if (player) player._sfuRecvTransport = { connectionState: 'connected', close() {} };
+        video.srcObject = { producers: msg.producers }; video.style.display = 'block';
+    }`, ctx, { filename: 'handleSfuViewerReady.stub.js' });
+    load(offersPath);
     const i = playerSrc.indexOf('function initPlayer(stream) {');
     const e = playerSrc.indexOf('function initJSMPEG(', i);
     assert.ok(i > 0 && e > i, 'initPlayer exists');
-    vm.runInContext(playerSrc.slice(s >= 0 ? s : i, e), ctx, { filename: 'stream-player.js' });
+    vm.runInContext(playerSrc.slice(i, e), ctx, { filename: 'stream-player.js' });
+    const realInit = sandbox.initWebRTC;
+    const note = (name) => (...a) => log.calls.push([name, ...a]);
     Object.assign(sandbox, {
-        destroyPlayer() { log.calls.push(['destroy']); if (sandbox.OVLiveStreamOffers) sandbox.OVLiveStreamOffers.stop(); vm.runInContext('player = null; playerType = null; streamRef = null; _offersCtl = null;', ctx); },
-        initWebRTC(stream, ...rest) { log.calls.push(['initWebRTC', stream.id, ...rest]); },
-        initJSMPEG() { log.calls.push(['jsmpeg']); },
-        initHLS() { log.calls.push(['hls']); },
+        initWebRTC(stream, options) { log.calls.push(['initWebRTC', stream.id, options]); return realInit(stream, options); },
+        // What the real destroyPlayer does to a WebRTC session: the offers controller first, then a new generation and
+        // the session's socket closed (its close handler sees the new generation and does not reconnect).
+        destroyPlayer() {
+            log.calls.push(['destroy']);
+            if (sandbox.OVLiveStreamOffers) sandbox.OVLiveStreamOffers.stop();
+            vm.runInContext('_playerGen++; if (player && player.ws) player.ws.close(); player = null; playerType = null; streamRef = null;', ctx);
+        },
+        initJSMPEG: note('jsmpeg'), initHLS: note('hls'),
         _ovViewsLivePlayer(stream) { log.calls.push(['views', stream.id]); },
-        setViewerPausedIntent(v) { log.calls.push(['paused', v]); },
+        setViewerPausedIntent: note('paused'), viewerWantsPaused: () => false,
         ovMarkLabels() {}, ovLabelChips: () => '',
         _resetPlayerRevealState() {}, _applyLoaderThumb() {}, _resetPlayerLoadState() {},
         _setPlayerStatus(next) { log.statuses.push(next); log.state = next; },
-        setupVideoControls() { log.calls.push(['controls']); },
+        setupVideoControls: note('controls'),
         initDVR(stream) { log.calls.push(['dvr', stream.id]); },
-        _clearStreamError() { log.calls.push(['clear-error']); },
+        _clearStreamError: note('clear-error'),
         showStreamError(msg) { log.calls.push(['showStreamError', msg]); log.state = { phase: 'error', severity: 'error', detail: msg }; },
-        _maybeHidePlayerPlaceholderForLiveVideo() { log.calls.push(['hide-placeholder']); },
+        showStreamEnded: note('showStreamEnded'),
+        setLiveViewerCount: note('setLiveViewerCount'),
+        _setSourceFlag: note('_setSourceFlag'),
+        _showCameraPausedNote: note('camera-paused'), _hideCameraPausedNote: note('camera-resumed'),
+        _showCameraDarkNote: note('camera-dark'), _hideCameraDarkNote: note('camera-light'),
+        _showReconnectingIndicator: note('reconnecting'), _hideReconnectingIndicator() {},
+        _pushPlayerDiagnostic() {}, _rtcMark() {}, _pushLiveCaption: note('caption'), showUnmuteOverlay() {},
+        _maybeHidePlayerPlaceholderForLiveVideo: note('hide-placeholder'),
         getSavedPlayerAudioState: () => ({ muted: true, volume: 0 }),
-        loadMediasoupClient: async () => ({ Device: FakeDevice }),
-        _loadSfuViewerDevice: async (Device, caps) => { const d = new Device(); await d.load({ routerRtpCapabilities: caps }); return d; },
-        sanitizeIceServers: (x) => Array.isArray(x) ? x : [],
-        createRecvTransportWithIceFallback: (device, params, ice) => device.createRecvTransport({ ...params, iceServers: ice }),
+        loadMediasoupClient: async () => ({ Device: function () {} }),
+        // What a client consuming on its own would call (the first offered path did): a recording receive transport.
+        _loadSfuViewerDevice: async () => ({ rtpCapabilities: { codecs: [] } }),
+        sanitizeIceServers: (x) => (Array.isArray(x) ? x : []),
+        createRecvTransportWithIceFallback: () => ({
+            id: 't1', on() {}, close() {},
+            async consume(p) { return { id: p.id, producerId: p.producerId, kind: p.kind, track: { kind: p.kind, addEventListener() {}, stop() {} } }; },
+        }),
     });
     const state = () => vm.runInContext('({ player, playerType, streamRef, _playerGen })', ctx);
-    const waitUntil = async (pred, label, ms = 500) => {
+    const waitUntil = async (pred, label, ms = 1000) => {
         const end = Date.now() + ms;
         while (Date.now() < end) { if (pred()) return; await flush(5); }
         assert.fail(`timed out waiting for ${label}`);
     };
-    return { ctx, sandbox, video, box, log, state, waitUntil, offersApi: sandbox.OVLiveStreamOffers };
+    const handOffs = () => log.calls.filter((c) => c[0] === 'initWebRTC');
+    const fire = (map, type) => { for (const fn of [...(map.get(type) || [])]) fn({ type }); };
+    return { ctx, sandbox, video, box, log, state, waitUntil, handOffs, fire, offersApi: sandbox.OVLiveStreamOffers };
 }
 
 (async () => {
-    // 1. Compatible offered path plays through OVStreamPlayer; the offered URL is the only connection,
-    //    the timestamp query stays put, and the live MediaStream is never advertised as seekable.
+    // 1. A compatible offer: the offered URL is the only connection, the server's readiness hands that socket to the
+    //    channel's WebRTC session (no second connection, no second watch), the timestamp query stays put, and the live
+    //    MediaStream is never advertised as seekable.
     const a = makeHarness({ search: '?t=2026-12-17T07:40:12Z' });
-    const s1 = streamFor(1601, [offer(W)], { endpoint: { roomId: 'stream-1601' } });
+    const s1 = streamFor(1601, [offer(W)]);
     assert.equal(a.ctx.initPlayer(s1), true);
     assert.equal(a.ctx.initPlayer(s1), true, 'initPlayer can be called again safely');
-    await a.waitUntil(() => a.log.sockets.length === 1 && a.video.srcObject, 'compatible offer playback');
+    await a.waitUntil(() => a.log.ready.length === 1, 'the offered session starts the consume');
     await flush(15);
-    assert.deepEqual(a.log.sockets.map((ws) => new URL(ws.url).origin + new URL(ws.url).pathname), ['wss://live.example/ws/broadcast']);
-    const opened = new URL(a.log.sockets[0].url);
+    const live = a.log.sockets.filter((ws) => !ws.closed);
+    assert.equal(live.length, 1, 'one viewer connection');
+    const opened = new URL(live[0].url);
+    assert.equal(opened.origin + opened.pathname, W);
     assert.equal(opened.searchParams.get('streamId'), '1601');
     assert.equal(opened.searchParams.get('role'), 'viewer');
     assert.equal(opened.searchParams.size, 2, 'anonymous public viewer adds no token or extension');
-    assert.equal(a.log.sockets[0].closed, false, 'the current offer stays connected');
-    assert.equal(a.video.style.display, 'block');
-    assert.equal(a.video.srcObject.tracks.length, 2, 'video and audio tracks are attached to the existing video element');
-    assert.ok(a.log.tracks.every((t) => !t.stopped));
+    assert.equal(live[0].watches(), 1, 'the server is asked to watch once');
+    assert.equal(a.log.ready[0].ws, live[0], 'the session consumes on the offered socket');
+    const [handed] = a.handOffs();
+    assert.equal(handed[1], 1601);
+    assert.equal(handed[2].signalingUrl, scopedUrl(W, 1601), 'the session keeps the offered address for its reconnects');
+    assert.equal(handed[2].socket.ws, live[0], 'the offered socket is handed over, not reopened');
+    assert.equal(a.state().player._offeredUrl, scopedUrl(W, 1601));
+    assert.equal(a.state().player.ws, live[0]);
+    assert.equal(a.state().playerType, 'webrtc');
+    assert.ok(a.state().player._offerHandle, 'the active offer handle is attached to the player state');
     assert.ok(a.log.calls.some((c) => c[0] === 'dvr' && c[1] === 1601), 'the canonical DVR/time context still initialises');
-    assert.ok(a.log.calls.some((c) => c[0] === 'hide-placeholder'), 'the loader clears on media readiness');
-    assert.deepEqual(a.log.calls.filter((c) => c[0] === 'initWebRTC'), [], 'an offered stream does not take the legacy WebRTC path');
     assert.deepEqual(a.log.history, [], 'the timestamp link and history stay untouched');
-    assert.equal(a.sandbox.location.search, '?t=2026-12-17T07:40:12Z');
     assert.equal(a.sandbox.location.href, 'https://openvibe.live/@ada?t=2026-12-17T07:40:12Z');
     const ctlA = a.offersApi.current();
-    assert.equal(a.state().playerType, 'webrtc', 'the player exposes the offer session to shared player hooks');
-    assert.ok(a.state().player && a.state().player._offerHandle, 'the active offer handle is attached to the player state');
     assert.equal(ctlA.current.tech, 'webrtc');
     assert.equal(ctlA.capabilities.seek, false, 'a live MediaStream offer is not seekable');
     assert.equal(ctlA.capabilities.clock, 'media');
     assert.equal(a.video.currentTime, 0, 'nothing fakes a live-edge seek');
     assert.equal(a.log.calls.filter((c) => c[0] === 'fetch').length, 0, 'no extra URL request is made');
 
-    // Teardown releases the socket, transport, tracks and video attachment.
-    a.ctx.destroyPlayer();
+    // 2. After playback starts the server keeps talking on that socket, and the session answers as it always did
+    //    (stream-player.js's handler; the review of #1707: the first offered path ignored all of it).
+    const ws1 = live[0];
+    // The streamer flipped camera or changed network: a new producer. Watching again gets it (the stream 3407 freeze).
+    ws1._message({ type: 'sfu-source-moved' });
+    await a.waitUntil(() => a.log.ready.length === 2, 'sfu-source-moved re-consumes the current producers');
+    assert.equal(ws1.watches(), 2, 'sfu-source-moved asks to watch again on the same socket');
+    assert.equal(a.log.ready[1].ws, ws1);
+    ws1._message({ type: 'viewer-count', count: 7 });
+    ws1._message({ type: 'video-paused', paused: true });
+    ws1._message({ type: 'picture-dark', black: true, screen: false });
+    ws1._message({ type: 'caption-cue', text: 'hello' });
+    assert.ok(a.log.calls.some((c) => c[0] === 'setLiveViewerCount' && c[1] === 'socket' && c[2] === 7), 'the live count comes from the socket');
+    assert.ok(a.log.calls.some((c) => c[0] === 'camera-paused'), 'video-paused shows the paused-camera note');
+    assert.ok(a.log.calls.some((c) => c[0] === 'camera-dark'), 'picture-dark shows the dark-picture note');
+    assert.ok(a.log.calls.some((c) => c[0] === 'caption'), 'captions still arrive');
+    ws1._message({ type: 'sfu-source-unavailable', reason: 'producer_removed' });
+    assert.ok(a.log.calls.some((c) => c[0] === '_setSourceFlag' && c[1] === '_sourceGone' && c[2] === true), 'a lost source is shown');
+    assert.ok(a.log.calls.some((c) => c[0] === 'reconnecting'), 'and the reconnecting indicator with it');
+    assert.equal(a.log.state.title, 'Hang tight — reconnecting');
+    // The stream ends: endStream only sends stream-ended and leaves the socket open.
+    ws1._message({ type: 'stream-ended' });
+    assert.ok(a.log.calls.some((c) => c[0] === 'showStreamEnded'), 'stream-ended shows that the stream has ended');
+    const before = a.log.statuses.length;
+    ws1.close();
+    await a.waitUntil(() => ws1.listeners.size === 0 || ws1.closed, 'socket closed');
     await flush(10);
-    assert.equal(a.log.sockets[0].closed, true, 'destroyPlayer closes the offered signaling socket');
-    assert.equal(a.log.transports[0].closed, true, 'destroyPlayer closes the receive transport');
-    assert.ok(a.log.tracks.every((t) => t.stopped), 'destroyPlayer stops the consumed tracks');
-    assert.equal(a.video.srcObject, null, 'destroyPlayer detaches the track stream');
+    assert.ok(!a.log.statuses.slice(before).some((st) => st.title === 'Reconnecting'), 'an ended stream does not reconnect');
 
-    // 2. Incompatible offers are refused before any connection. With no legacy endpoint the error card is
-    //    actionable (error phase/hint via showStreamError); with an endpoint legacy recovery still runs.
+    // 3. The network and the page: a phone that changed network or came back to the tab watches again on its own.
+    const n = makeHarness();
+    assert.equal(n.ctx.initPlayer(streamFor(1611, [offer(W)])), true);
+    await n.waitUntil(() => n.log.ready.length === 1, 'offered session plays');
+    const wsN = n.state().player.ws;
+    const age = () => vm.runInContext('if (player && player._watchSentAt) player._watchSentAt.at -= 60000;', n.ctx);
+    vm.runInContext("player._sfuRecvTransport.connectionState = 'failed';", n.ctx);
+    age();
+    n.fire(n.log.winListeners, 'online');
+    assert.equal(wsN.watches(), 2, 'back online with a dead transport: watch again');
+    await n.waitUntil(() => n.log.ready.length === 2, 'the fresh transport is consumed');
+    vm.runInContext("player._sfuRecvTransport.connectionState = 'disconnected';", n.ctx);
+    age();
+    n.fire(n.log.docListeners, 'visibilitychange');
+    assert.equal(wsN.watches(), 3, 'back to the tab with a dead transport: watch again');
+    vm.runInContext("player._sfuRecvTransport.connectionState = 'closed';", n.ctx);
+    age();
+    n.fire(n.log.winListeners, 'pageshow');
+    assert.equal(wsN.watches(), 4, 'a page shown again from the back/forward cache watches again');
+    // The signaling socket drops: the session reconnects (to the offered address, after its backoff).
+    const statusesBefore = n.log.statuses.length;
+    wsN.close();
+    await n.waitUntil(() => n.log.statuses.slice(statusesBefore).some((st) => st.title === 'Reconnecting'), 'a dropped socket reconnects');
+
+    // Teardown: destroyPlayer stops the offer controller and closes the offered socket for good.
+    a.ctx.destroyPlayer();
+    assert.equal(a.offersApi.current(), null);
+    n.ctx.destroyPlayer();
+
+    // 4. Incompatible offers are refused before any connection. With no legacy endpoint the error card is actionable;
+    //    with an endpoint the old session runs on Live's own address.
     const badOffers = [
         offer(W, { authorization: 'signed' }),
         offer('http://insecure.example/ws/broadcast'),
         { ...offer('https://live.example/ws/broadcast'), tech: 'whep' },
         offer(W + '?token=leak'),
+        offer(W + '?streamId=1602&role=viewer'),
     ];
     const b1 = makeHarness();
-    const s2 = streamFor(1602, badOffers);
-    assert.equal(b1.ctx.initPlayer(s2), true);
+    assert.equal(b1.ctx.initPlayer(streamFor(1602, badOffers, { endpoint: undefined })), true);
     await flush(40);
     assert.equal(b1.log.sockets.length, 0, 'incompatible offers never open a socket');
     assert.ok(b1.log.calls.some((c) => c[0] === 'showStreamError' && /No playable path/.test(c[1])), 'no playable offer renders the actionable error');
     assert.equal(b1.log.state.phase, 'error');
-    assert.equal(b1.log.state.severity, 'error');
-    assert.equal(b1.log.calls.filter((c) => c[0] === 'initWebRTC').length, 0, 'without an endpoint there is no legacy retry');
+    assert.equal(b1.handOffs().length, 0, 'without an endpoint there is no legacy retry');
 
     const b2 = makeHarness();
-    const s2b = streamFor(1603, badOffers, { endpoint: { roomId: 'stream-1603' } });
-    assert.equal(b2.ctx.initPlayer(s2b), true);
-    await flush(40);
-    assert.equal(b2.log.sockets.length, 0, 'no unoffered connection was attempted');
-    assert.ok(b2.log.calls.some((c) => c[0] === 'initWebRTC' && c[1] === 1603), 'existing legacy recovery is retained when offered paths are unusable');
+    assert.equal(b2.ctx.initPlayer(streamFor(1603, badOffers)), true);
+    await b2.waitUntil(() => b2.handOffs().length === 1, 'legacy session');
+    assert.equal(b2.handOffs()[0][2], undefined, 'the old session runs on its own address');
+    assert.deepEqual(b2.log.sockets.map((ws) => ws.url), ['wss://openvibe.live/ws/broadcast?streamId=1603&role=viewer&token='], 'no offered address was opened');
 
-    // 3. Failed startup (queue/no-source, explicit SFU error) falls back to an independent next offer;
-    //    only the offered URLs open, and the failed attempts are closed.
+    // 5. Failed startup (queue/no-source, explicit SFU error) falls back to an independent next offer; only the offered
+    //    URLs open, the failed attempts are closed, and only the playing one is handed to the session.
     const c = makeHarness({ behavior: (url) => { const base = url.split('?')[0]; return base === W ? 'queued' : base === W2 ? 'error' : 'ok'; } });
     const W3 = 'wss://third.example/ws/broadcast';
-    const s3 = streamFor(1604, [offer(W), offer(W2), offer(W3)]);
-    assert.equal(c.ctx.initPlayer(s3), true);
-    await c.waitUntil(() => c.video.srcObject && c.log.sockets.length === 3, 'fallback to independent next offer');
+    assert.equal(c.ctx.initPlayer(streamFor(1604, [offer(W), offer(W2), offer(W3)])), true);
+    await c.waitUntil(() => c.log.ready.length === 1, 'fallback to independent next offer');
     await flush(20);
     assert.deepEqual(c.log.sockets.map((ws) => new URL(ws.url).hostname), ['live.example', 'next.example', 'third.example']);
-    assert.equal(c.log.sockets.filter((ws) => ws.url.includes('live.example'))[0].closed, true, 'first failed offer socket closed');
-    assert.equal(c.log.sockets.filter((ws) => ws.url.includes('next.example'))[0].closed, true, 'second failed offer socket closed');
-    assert.equal(c.log.sockets.filter((ws) => ws.url.includes('third.example'))[0].closed, false, 'the independent next offer plays');
-    assert.equal(c.offersApi.current().current.offer.url, W3);
-    assert.equal(c.log.calls.filter((x) => x[0] === 'initWebRTC').length, 0, 'fallback stayed on offered paths');
+    assert.deepEqual(c.log.sockets.map((ws) => ws.closed), [true, true, false], 'failed offer sockets closed, the playing one open');
+    assert.equal(c.offersApi.current().current.offer.url, scopedUrl(W3, 1604));
+    assert.equal(c.handOffs().length, 1);
+    assert.equal(c.handOffs()[0][2].signalingUrl, scopedUrl(W3, 1604), 'fallback stayed on offered paths');
     assert.equal(c.log.calls.filter((x) => x[0] === 'fetch').length, 0, 'no URL outside the offer list was requested');
-    assert.ok(c.log.tracks.every((t) => t.kind === 'audio' || t.kind === 'video'));
 
-    // 4. User changes source before the first offer is ready: the old socket is torn down, its late
-    //    results cannot publish, and only the new source attaches to the video element.
+    // 6. User changes source before the first offer is ready: the old socket is torn down, its late results cannot
+    //    publish, and only the new source plays.
     const d = makeHarness({ behavior: (url) => url.includes('slow.example') ? 'hold' : 'ok' });
     const slow = streamFor(1605, [offer('wss://slow.example/ws/broadcast')]);
     const fast = streamFor(1606, [offer(W)]);
     assert.equal(d.ctx.initPlayer(slow), true);
-    await d.waitUntil(() => d.log.sockets.length === 1 && d.log.sockets[0].sent.some((m) => m.type === 'watch'), 'slowed source requested watch');
+    await d.waitUntil(() => d.log.sockets.length === 1 && d.log.sockets[0].watches() === 1, 'slowed source requested watch');
     const first = d.log.sockets[0];
     assert.equal(d.ctx.initPlayer(fast), true, 'source switch before readiness starts the new source');
-    await d.waitUntil(() => d.video.srcObject && d.log.sockets.length === 2, 'new source plays');
+    await d.waitUntil(() => d.log.ready.length === 1, 'new source plays');
     await flush(20);
     assert.equal(first.closed, true, 'the old source socket closed before readiness');
     assert.equal(d.state().streamRef.id, 1606);
-    assert.equal(d.offersApi.current().current.offer.url, W);
-    assert.deepEqual(d.log.sockets.slice(1).map((ws) => new URL(ws.url).searchParams.get('streamId')), ['1606']);
-    assert.equal(d.video.srcObject.tracks.length, 2);
-    assert.ok(!d.log.calls.some((c) => c[0] === 'showStreamError'), 'the replaced source does not surface an error on the new one');
-    assert.ok(!d.offersApi.current().stopped, 'the new controller stays live');
+    assert.equal(d.log.ready[0].streamId, 1606);
+    assert.deepEqual(d.handOffs().map((h) => h[1]), [1606], 'only the new source reaches the session');
+    assert.ok(!d.log.calls.some((x) => x[0] === 'showStreamError'), 'the replaced source does not surface an error on the new one');
 
-    // 5. An offer claiming dvr:true still cannot make this live MediaStream seekable; the tech reports no seek.
+    // 7. An offer claiming dvr:true still cannot make this live MediaStream seekable.
     const e = makeHarness();
-    const s5 = streamFor(1607, [offer(W, { dvr: true })]);
-    assert.equal(e.ctx.initPlayer(s5), true);
-    await e.waitUntil(() => e.video.srcObject, 'dvr-labelled offered stream plays');
+    assert.equal(e.ctx.initPlayer(streamFor(1607, [offer(W, { dvr: true })])), true);
+    await e.waitUntil(() => e.log.ready.length === 1, 'dvr-labelled offered stream plays');
     assert.equal(e.offersApi.current().capabilities.seek, false, 'a live MediaStream never claims seek');
-    assert.equal(e.video.currentTime, 0);
+
+    // 8. The page head's early viewer socket (server/seo/pages.js VIEWER_EARLY) for this stream is taken over: one
+    //    connection and one watch per viewer, not a second socket held for 20 s.
+    const f = makeHarness();
+    const earlyUrl = 'wss://live.example/ws/broadcast?streamId=1610&role=viewer&token=';
+    const headSocket = (h, url) => {
+        const w = new h.sandbox.WebSocket(url);
+        const k = { url, ws: w, at: Date.now(), buf: [], openAt: 0, watchAt: 0 };
+        w.onopen = () => { k.openAt = 1; };
+        w.onmessage = (ev) => {
+            const t = JSON.parse(ev.data).type;
+            k.buf.push({ ev, t: 0, answered: !k.watchAt && t === 'broadcaster-ready' });
+            if (!k.watchAt && (t === 'broadcaster-ready' || t === 'welcome')) { w.send('{"type":"watch"}'); k.watchAt = Date.now(); }
+        };
+        h.sandbox.__ovEarly = { ws: k };
+        return w;
+    };
+    const early = headSocket(f, earlyUrl);
+    await f.waitUntil(() => early.watches() === 1, 'the head asked to watch');
+    assert.equal(f.ctx.initPlayer(streamFor(1610, [offer(W)])), true);
+    await f.waitUntil(() => f.log.ready.length === 1, 'the early socket plays');
+    await flush(15);
+    assert.deepEqual(f.log.sockets, [early], 'the early socket is the only connection');
+    assert.equal(early.watches(), 1, 'the head\'s watch is the only one');
+    assert.equal(f.log.ready[0].ws, early);
+    assert.equal(f.handOffs()[0][2].socket.ws, early);
+    assert.equal(f.sandbox.__ovEarly.ws, undefined, 'the early slot is emptied');
+    // One for another address (another stream) is closed at once, not after 20 s.
+    const g = makeHarness();
+    const stale = headSocket(g, 'wss://live.example/ws/broadcast?streamId=999&role=viewer&token=');
+    assert.equal(g.ctx.initPlayer(streamFor(1612, [offer(W)])), true);
+    await g.waitUntil(() => g.log.ready.length === 1, 'offered session plays');
+    assert.equal(stale.closed, true, 'an early socket for another address is closed when the offered path starts');
+    assert.equal(g.log.sockets.filter((ws) => !ws.closed).length, 1);
+
+    // 9. One stream's failed offer does not skip the offered path for every later stream on this page: every stream
+    //    here is offered the same signaling URL, and OVStreamPlayer remembers failures by tech and URL.
+    const q = makeHarness({ behavior: (url) => new URL(url).searchParams.get('streamId') === '1620' ? 'queued' : 'ok' });
+    assert.equal(q.ctx.initPlayer(streamFor(1620, [offer(W)])), true);
+    await q.waitUntil(() => q.handOffs().length === 1, 'the queued stream falls back to the old session');
+    assert.equal(q.handOffs()[0][2], undefined);
+    assert.equal(q.ctx.initPlayer(streamFor(1621, [offer(W)])), true);
+    await q.waitUntil(() => q.handOffs().length === 2, 'the next stream starts');
+    assert.equal(q.handOffs()[1][1], 1621);
+    assert.equal(q.handOffs()[1][2] && q.handOffs()[1][2].signalingUrl, scopedUrl(W, 1621), 'the next stream still plays its offered path');
+
+    // 10. Each statement on its own line (review of #1707: an if shared a line with a try).
+    offersSrc.split('\n').forEach((line, n) => {
+        assert.doesNotMatch(line, /catch \{[^}\n]*\}[ \t]+\S/, `stream-offers.js:${n + 1} has a statement after a try/catch on the same line`);
+    });
 
     assert.ok(features.features.player.js.includes('/shared/ov-stream-player.js'), 'the channel player feature loads the Shared player core');
     assert.ok(features.features.player.js.includes('/js/stream-offers.js'), 'the channel player feature loads the offer consumer');
+    assert.ok(features.features.player.js.indexOf('/js/stream-player.js') < features.features.player.js.indexOf('/js/stream-offers.js'), 'the session is defined before the offer consumer');
     assert.match(destroySrc, /OVLiveStreamOffers\?\.stop/, 'destroyPlayer stops the offer controller');
+    assert.match(playerSrc, /rebuild: \(\) => \{[\s\S]{0,900}initWebRTC\(stream, offeredUrl \? \{ signalingUrl: offeredUrl \} : undefined\)/, 'a rebuilt offered session stays on its offered address');
+    const errors = [a, n, b1, b2, c, d, e, f, g, q].flatMap((h) => h.log.calls.filter((x) => x[0] === 'console.error'));
+    assert.deepEqual(errors, [], 'the session logged no errors');
 
-    console.log('stream-offer-consumer: channel page consumes streaming.offer@1 through OVStreamPlayer, falls back and tears down');
+    console.log('stream-offer-consumer: channel page sets up streaming.offer@1 through OVStreamPlayer, hands the socket to the WebRTC session (recovery included), takes the early socket, falls back and tears down');
 })().catch((err) => { console.error(err); process.exitCode = 1; });

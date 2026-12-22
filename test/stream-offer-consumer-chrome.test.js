@@ -3,8 +3,10 @@
  * Plan card 46 VP-03: the channel page as one genuine negotiated-playback consumer, in real Chrome at
  * 390 and 1280 px in Paper and Vibe. The fixture serves the real channel fragment/CSS, dvr-time.js,
  * Shared ov-stream-player.js, stream-player.js and stream-offers.js with an inert WebSocket/media
- * fixture: the first offered URL queues (no source), the independent next offer plays onto the real
- * video element. The no-playable-offer error card is checked separately.
+ * fixture: the first offered URL queues (no source), the independent next offer is handed to the
+ * channel's WebRTC session and plays onto the real video element. After playback starts the server
+ * moves the source (the session watches and consumes again) and ends the stream (the ended card).
+ * The no-playable-offer error card is checked separately.
  *
  *   node test/stream-offer-consumer-chrome.test.js
  *   OV_SHOT_DIR=/tmp/shots node test/stream-offer-consumer-chrome.test.js
@@ -45,12 +47,12 @@ const files = {
     '/shared/items.css': 'node_modules/openvibe-shared/items.css',
 };
 const fakeWs = `
-window.__wsUrls = [];
+window.__wsUrls = []; window.__ws = [];
 (function () {
     class FakeWS {
         constructor(url) {
             this.url = url; this.readyState = 0; this.listeners = new Map(); this.sent = [];
-            this.closed = false; window.__wsUrls.push(url);
+            this.closed = false; window.__wsUrls.push(url); window.__ws.push(this);
             setTimeout(() => this._open(), 5);
         }
         addEventListener(type, fn, opts) {
@@ -62,6 +64,7 @@ window.__wsUrls = [];
             this.listeners.set(type, (this.listeners.get(type) || []).filter((x) => x.fn !== fn));
         }
         _fire(type, ev) {
+            if (typeof this['on' + type] === 'function') this['on' + type](ev);
             for (const { fn, once } of [...(this.listeners.get(type) || [])]) {
                 if (once) this.removeEventListener(type, fn);
                 fn(ev);
@@ -90,7 +93,7 @@ window.__wsUrls = [];
         close() {
             if (this.readyState === 3) return;
             this.readyState = 3; this.closed = true;
-            setTimeout(() => this._fire('close', {}), 5);
+            setTimeout(() => this._fire('close', { code: 1000 }), 5);
         }
     }
     FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3;
@@ -101,9 +104,9 @@ const fakeVendor = `export class Device {
     async load() {}
     createRecvTransport(params) {
         return {
-            id: params.id, params, handlers: {}, closed: false,
-            on(ev, fn) { this.handlers[ev] = fn; },
-            close() { this.closed = true; },
+            id: params.id, params, handlers: {}, closed: false, connectionState: 'new',
+            on(ev, fn) { (this.handlers[ev] = this.handlers[ev] || []).push(fn); },
+            close() { this.closed = true; this.connectionState = 'closed'; },
             async consume({ id, producerId, kind }) {
                 const c = document.createElement('canvas'); c.width = 1280; c.height = 720;
                 const ctx = c.getContext('2d'); let t = 0;
@@ -121,7 +124,13 @@ const fakeVendor = `export class Device {
                 const stream = c.captureStream(12); const iv = setInterval(draw, 100);
                 const track = stream.getVideoTracks()[0]; const stop = track.stop.bind(track);
                 track.stop = () => { clearInterval(iv); stop(); };
-                this.handlers.connect && this.handlers.connect({ dtlsParameters: { role: 'auto' } }, () => {}, () => {});
+                if (this.connectionState === 'new') {
+                    this.connectionState = 'connecting';
+                    for (const fn of this.handlers.connect || []) fn({ dtlsParameters: { role: 'auto' } }, () => {
+                        this.connectionState = 'connected';
+                        for (const f of this.handlers.connectionstatechange || []) f('connected');
+                    }, () => {});
+                }
                 return { id, producerId, kind, track, rtpReceiver: {}, paused: false };
             },
         };
@@ -210,12 +219,12 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                             tech: window.OVLiveStreamOffers && window.OVLiveStreamOffers.current() && window.OVLiveStreamOffers.current().current ? window.OVLiveStreamOffers.current().current.tech : null,
                             search: location.search, scrollW: document.documentElement.scrollWidth, innerW: innerWidth,
                             initRet: window.__initRet,
-                            session: !!(player && player._offerHandle) && playerType === 'webrtc',
+                            session: !!(player && player._offerHandle && player._offeredUrl === 'wss://live.example/ws/broadcast?streamId=1601&role=viewer') && playerType === 'webrtc',
                         };
                     })()`);
                     assert.equal(info.theme, theme, `${theme} ${width}: theme applies`);
                     assert.equal(info.initRet, true);
-                    assert.equal(info.session, true, 'the channel player session is the offered Webrtc handle');
+                    assert.equal(info.session, true, 'the channel WebRTC session runs on the offered address');
                     assert.equal(info.src, true);
                     assert.equal(info.paused, false);
                     assert.ok(info.vw > 0 && info.vh > 0, `${theme} ${width}: decoded frames have dimensions`);
@@ -224,7 +233,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                     assert.ok(parseFloat(info.overlayOpacity) > 0.9, 'player controls are visible');
                     assert.equal(info.seek, false, 'a live MediaStream offer is never seekable');
                     assert.equal(info.tech, 'webrtc');
-                    assert.equal(info.offer, 'wss://live.example/ws/broadcast', 'the independent next offer won after the queue failure');
+                    assert.equal(info.offer, 'wss://live.example/ws/broadcast?streamId=1601&role=viewer', 'the independent next offer won after the queue failure');
                     assert.ok(info.search.includes('t=2026-12-17T07%3A40%3A12Z') || info.search.includes('t=2026-12-17T07:40:12Z'), 'the ?t timestamp link stays in the address');
                     assert.equal(info.scrollW <= info.innerW + 1, true, `${theme} ${width}: no horizontal overflow (${info.scrollW}/${info.innerW})`);
                     assert.ok(info.controls[2] > 200 && info.controls[3] >= 40, 'the controls row has a usable size');
@@ -237,6 +246,38 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
                     if (shots) fs.writeFileSync(path.join(shots, `channel-offer-${theme}-${width}.png`), Buffer.from(shot.data, 'base64'));
                 } finally { await p.close(); }
             }
+        }
+
+        // After playback starts: the streamer's source moves (a camera flip, a new network), then the stream ends. The
+        // offered socket stays open in both (the server does not close it), so only its messages can recover the viewer.
+        {
+            const p = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            try {
+                await p.goto(`${base}/?theme=vibe`, { maxMs: 8000 });
+                await p.evaluate(`initPlayer(${JSON.stringify(streamWith([OFFER('wss://live.example/ws/broadcast')]))})`);
+                const look = () => p.evaluate(`(() => {
+                    const ws = window.__ws.filter((w) => !w.closed), v = document.getElementById('video-element');
+                    const t = document.querySelector('.player-loader-title');
+                    return { open: ws.length, watches: ws[0] ? ws[0].sent.filter((m) => m.type === 'watch').length : 0,
+                        consumes: ws[0] ? ws[0].sent.filter((m) => m.type === 'sfu-viewer-consume').length : 0,
+                        playing: !!(v && v.srcObject && v.readyState >= 2 && !v.paused), title: t && t.textContent, urls: window.__wsUrls };
+                })()`);
+                const until = async (pred, label, ms = 8000) => {
+                    let s;
+                    for (const end = Date.now() + ms; Date.now() < end;) { s = await look(); if (pred(s)) return s; await wait(80); }
+                    assert.fail(`${label}: ${JSON.stringify(s)}`);
+                };
+                const s0 = await until((s) => s.playing && s.consumes === 1, 'the offered stream plays');
+                assert.equal(s0.open, 1, 'one viewer connection');
+                assert.equal(s0.watches, 1);
+                await p.evaluate(`window.__ws.find((w) => !w.closed)._msg({ type: 'sfu-source-moved' })`);
+                const s1 = await until((s) => s.watches === 2 && s.consumes === 2 && s.playing, 'sfu-source-moved: watch and consume again');
+                assert.equal(s1.open, 1, 'the same socket carries the new consume');
+                await p.evaluate(`window.__ws.find((w) => !w.closed)._msg({ type: 'stream-ended' })`);
+                const s2 = await until((s) => s.title === 'Stream has ended', 'stream-ended shows the ended card');
+                assert.deepEqual(s2.urls, ['wss://live.example/ws/broadcast?streamId=1601&role=viewer'], 'no other socket was opened');
+                assert.deepEqual(p.state.errors.filter((e) => !/favicon/.test(e.url || '')).map((e) => e.source + ': ' + e.text), [], 'the recovery runs cleanly');
+            } finally { await p.close(); }
         }
 
         // No playable offer, without a legacy endpoint: actionable empty state, no socket request.
@@ -259,6 +300,6 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
             assert.equal(state.seek, null, 'no offer controller publishes a fake capability');
             assert.deepEqual(p.state.errors.filter((e) => !/favicon/.test(e.url || '')).map((e) => e.source + ': ' + e.text), [], 'the empty state renders cleanly');
         } finally { await p.close(); }
-        console.log(`stream-offer-consumer-chrome: negotiated offers play at 390/1280 in Paper and Vibe, fall back and show the error state${shots ? `; shots in ${shots}` : ''}`);
+        console.log(`stream-offer-consumer-chrome: negotiated offers play at 390/1280 in Paper and Vibe, fall back, recover after a moved source, end, and show the error state${shots ? `; shots in ${shots}` : ''}`);
     } finally { await browser.close(); server.close(); }
 })().catch((err) => { console.error(err); process.exitCode = 1; });

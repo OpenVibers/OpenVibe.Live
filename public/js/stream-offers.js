@@ -1,11 +1,17 @@
 /* Channel-page negotiated-playback consumer (plan card 46 VP-03): OVStreamPlayer validates, orders and falls back over
- * streaming.offer@1; the webrtc tech opens only the offered signaling URL, consumes the public local SFU on the existing
- * video element, and never claims a live MediaStream is seekable or widens the offer. */
+ * streaming.offer@1. The webrtc tech sets the session up: it opens only the offered signaling URL (scoped to this stream),
+ * asks to watch, and waits for the server to say it has a live source for this viewer. A queue, a missing source, an
+ * error, a closed socket or the startup deadline moves on to the next offer. Then it hands the socket, with everything the
+ * server said, to the channel's WebRTC session (stream-player.js initWebRTC), which consumes the media on the existing
+ * video element and owns every recovery from there: a moved source, the stream's end, the source's status and the viewer
+ * count, the media transport, the network and the page coming back. A live MediaStream is never claimed seekable and
+ * the offer is never widened. */
 (function () {
     'use strict';
     const P = window.OVStreamPlayer;
     if (!P) return;
-    let activeStream = null, currentCtl = null;
+    let activeStream = null, currentCtl = null, stopping = false;
+    const now = () => (window.performance && typeof window.performance.now === 'function' ? window.performance.now() : Date.now());
     function offersFor(stream) {
         const p = stream && stream.playback;
         if (!stream || stream.protocol !== 'webrtc' || !p || typeof p !== 'object') return null;
@@ -16,109 +22,153 @@
         try {
             const u = new URL(offerUrl);
             if (u.protocol !== 'wss:' || !u.hostname || u.username || u.password || u.search || u.hash) return null;
-            u.searchParams.set('streamId', String(streamId)); u.searchParams.set('role', 'viewer');
+            u.searchParams.set('streamId', String(streamId));
+            u.searchParams.set('role', 'viewer');
             return u.href;
+        } catch { return null; }
+    }
+    /** The stream id of a scoped viewer address (wss, no credentials or fragment, exactly streamId and role=viewer). */
+    function scopedStreamId(url) {
+        try {
+            const u = new URL(url);
+            if (u.protocol !== 'wss:' || !u.hostname || u.username || u.password || u.hash) return null;
+            const keys = [...u.searchParams.keys()];
+            if (keys.length !== 2 || u.searchParams.get('role') !== 'viewer') return null;
+            const id = u.searchParams.get('streamId');
+            return /^[1-9]\d*$/.test(String(id)) ? id : null;
         } catch { return null; }
     }
     const isPublicDirect = (o) => !!o && o.tech === 'webrtc' && typeof o.url === 'string'
         && /^wss:\/\/[^/?#]+(?:\/[^?#]*)?$/i.test(o.url) && o.audience === 'public'
         && o.authorization === 'anonymous' && o.delivery === 'direct' && o.container === 'rtp';
-    async function playOffer(box, offer, { signal } = {}) {
-        const streamId = activeStream && activeStream.id, url = streamId != null ? socketUrl(offer.url, streamId) : null;
-        const video = (box && box.querySelector && box.querySelector('#video-element')) || document.getElementById('video-element');
-        if (!url) throw new Error('The offered playback address is not a secure signaling URL.');
-        if (!video || typeof window.WebSocket !== 'function') throw new Error('The viewer is not available.');
-        const ws = new window.WebSocket(url);
-        let done = false, failedNotified = false, transport = null, mediaStream = null;
-        const tracks = [], failedFns = new Set();
-        const notifyFailed = () => {
-            if (done || failedNotified) return; failedNotified = true;
-            for (const fn of [...failedFns]) { try { fn(); } catch { /* the controller owns failure */ } }
-        };
-        const cleanup = () => {
-            if (done) return; done = true; signal && signal.removeEventListener('abort', cleanup);
-            try { ws.close(); } catch { /* closed */ }
-            if (transport) { try { transport.close(); } catch { /* closed */ } }
-            for (const t of tracks) { try { t.stop(); } catch { /* ended */ } }
-            if (mediaStream && video.srcObject === mediaStream) video.srcObject = null;
-        };
-        if (signal && signal.aborted) { cleanup(); throw new Error('offer cancelled'); }
-        signal && signal.addEventListener('abort', cleanup, { once: true });
-        const waitFor = (want, timeoutMs = 10000) => new Promise((resolve, reject) => {
-            let timer, settled = false;
-            const finish = (err, value) => {
-                if (settled) return; settled = true; clearTimeout(timer);
-                ws.removeEventListener('message', onMessage); ws.removeEventListener('close', onClose); ws.removeEventListener('error', onError);
-                signal && signal.removeEventListener('abort', onAbort);
-                err ? reject(err) : resolve(value);
-            };
-            const onAbort = () => finish(new Error('offer cancelled'));
-            const onClose = () => finish(new Error('The stream service closed the viewer connection.'));
-            const onError = () => finish(new Error('The stream service could not be reached.'));
-            const onMessage = (ev) => {
-                let msg; try { msg = JSON.parse(ev.data); } catch { return; }
-                if (!msg || typeof msg !== 'object') return;
-                if (msg.type === 'sfu-viewer-error') return finish(new Error(String(msg.error || 'The stream service refused playback.')));
-                try { const ok = want(msg); if (ok) finish(null, ok === true ? msg : ok); } catch (err) { finish(err); }
-            };
-            timer = setTimeout(() => finish(new Error('Timed out waiting for the stream service.')), timeoutMs);
-            ws.addEventListener('message', onMessage); ws.addEventListener('close', onClose); ws.addEventListener('error', onError);
-            signal && signal.addEventListener('abort', onAbort, { once: true });
-            if (ws.readyState === 3) onClose();
-        });
-        const ask = (type, expect, extra = {}, match = null) => {
-            const pending = waitFor((m) => (m.type === expect && (!match || match(m)) ? m : null));
-            ws.send(JSON.stringify({ type, ...extra })); return pending;
-        };
-        const active = () => { if (done || (signal && signal.aborted)) throw new Error('offer cancelled'); };
-        try {
-            await waitFor((m) => m.type === 'welcome' && m); active();
-            ws.send(JSON.stringify({ type: 'watch' }));
-            const ready = await waitFor((m) => {
-                if (m.type === 'sfu-viewer-ready') return m;
-                if (m.type === 'watch-queued' || m.type === 'sfu-source-unavailable') throw new Error(String(m.detail || 'The stream source is not available right now.'));
-                return null;
-            }); active();
-            if (!ready.rtpCapabilities || !Array.isArray(ready.producers) || !ready.producers.length) throw new Error('The stream service has no live tracks.');
-            const mod = await window.loadMediasoupClient(); active();
-            if (!mod || !mod.Device) throw new Error('The media client did not load.');
-            const device = await window._loadSfuViewerDevice(mod.Device, ready.rtpCapabilities); active();
-            const params = await ask('sfu-viewer-create-transport', 'sfu-viewer-transport-created'); active();
-            const tp = { id: params.id, iceParameters: params.iceParameters, iceCandidates: params.iceCandidates, dtlsParameters: params.dtlsParameters };
-            transport = window.createRecvTransportWithIceFallback(device, tp, window.sanitizeIceServers(params.iceServers));
-            transport.on('connect', ({ dtlsParameters }, callback, errback) => {
-                ask('sfu-viewer-connect-transport', 'sfu-viewer-transport-connected', { transportId: transport.id, dtlsParameters }).then(() => callback(), errback); });
-            const streamTracks = new MediaStream();
-            for (const producer of ready.producers) {
-                if (!producer || (producer.kind !== 'video' && producer.kind !== 'audio')) continue;
-                const consumed = await ask('sfu-viewer-consume', 'sfu-viewer-consumed',
-                    { transportId: transport.id, producerId: producer.id, rtpCapabilities: device.rtpCapabilities }, (m) => m.producerId === producer.id);
-                active();
-                const consumer = await transport.consume({ id: consumed.id, producerId: consumed.producerId, kind: consumed.kind, rtpParameters: consumed.rtpParameters });
-                active();
-                if (!consumer || !consumer.track) throw new Error('The stream track could not be received.');
-                tracks.push(consumer.track); streamTracks.addTrack(consumer.track);
-            }
-            if (!tracks.length) throw new Error('The stream service has no playable tracks.');
-            mediaStream = streamTracks; video.srcObject = streamTracks; video.style.display = 'block';
-            video.playsInline = true; video.autoplay = true; video.muted = true;
-            try { const p = video.play(); if (p && p.catch) p.catch(() => {}); } catch { /* autoplay may need a gesture */ }
-            ws.addEventListener('close', notifyFailed, { once: true });
-            for (const track of tracks) track.addEventListener('ended', notifyFailed, { once: true });
-            ws.addEventListener('message', (ev) => {
-                try { const m = JSON.parse(ev.data); if (m && m.type === 'caption-cue' && typeof window._pushLiveCaption === 'function') window._pushLiveCaption(m); } catch { /* captions are optional */ }
-            });
-            return {
-                element: video, ws, transport, video, capabilities: { seek: false, volume: true, clock: 'media' }, stop: cleanup,
-                on(event, fn) {
-                    if (event !== 'failed' || typeof fn !== 'function') return () => {};
-                    if (failedNotified) { try { fn(); } catch { /* listener */ } return () => {}; }
-                    failedFns.add(fn); return () => failedFns.delete(fn);
-                },
-            };
-        } catch (err) { cleanup(); throw err; }
+    const isScoped = (o) => !!o && o.tech === 'webrtc' && o.audience === 'public' && o.authorization === 'anonymous'
+        && o.delivery === 'direct' && o.container === 'rtp' && scopedStreamId(o.url) !== null;
+    /**
+     * Each stream's webrtc offer as its own viewer address. OVStreamPlayer remembers a failed tech and URL for the page's
+     * life, and every stream on this site is offered the same signaling URL: unscoped, one stream's failure would send
+     * every later stream on the page to the old path. A webrtc offer that is not a public direct one is dropped here.
+     */
+    function scopeOffers(offers, streamId) {
+        const out = [];
+        for (const o of offers) {
+            if (!o || o.tech !== 'webrtc') { out.push(o); continue; }
+            const url = isPublicDirect(o) ? socketUrl(o.url, streamId) : null;
+            if (url) out.push({ ...o, url });
+        }
+        return out;
     }
-    P.register('webrtc', { canPlay: (offer, env) => isPublicDirect(offer) && !!socketUrl(offer.url, 1) && !!env && env.webrtc === true && env.websocket === true, play: playOffer });
+    function playOffer(box, offer, { signal } = {}) {
+        const stream = activeStream, url = offer && offer.url;
+        if (!stream || !isScoped(offer) || scopedStreamId(url) !== String(stream.id)) {
+            return Promise.reject(new Error('The offered playback address is not this stream\'s signaling URL.'));
+        }
+        if (typeof window.WebSocket !== 'function' || typeof window.initWebRTC !== 'function') {
+            return Promise.reject(new Error('The viewer is not available.'));
+        }
+        if (signal && signal.aborted) return Promise.reject(new Error('offer cancelled'));
+        // The page's head may have opened this stream's viewer socket already (server/seo/pages.js VIEWER_EARLY): the
+        // same address is taken over instead of a second connection, and one for any other address is closed now.
+        const early = typeof window._takeEarlySocket === 'function' ? window._takeEarlySocket(url + '&token=') : null;
+        const ws = early ? early.ws : new window.WebSocket(url);
+        if (early) {
+            ws.onmessage = null;   // the head's handlers stop here: this tech listens from now on
+            ws.onopen = null;
+        }
+        const buf = early && Array.isArray(early.buf) ? early.buf.splice(0) : [];
+        let watchAt = early ? early.watchAt || 0 : 0, openAt = early ? early.openAt || 0 : 0;
+        return new Promise((resolve, reject) => {
+            let settled = false, timer = null;
+            const detach = () => {
+                clearTimeout(timer);
+                ws.removeEventListener('open', onOpen);
+                ws.removeEventListener('message', onMessage);
+                ws.removeEventListener('close', onClose);
+                ws.removeEventListener('error', onError);
+                if (signal) signal.removeEventListener('abort', onAbort);
+            };
+            const fail = (message) => {
+                if (settled) return;
+                settled = true;
+                detach();
+                try { ws.close(); } catch { /* closed */ }
+                reject(new Error(message));
+            };
+            const handOff = () => {
+                if (settled) return;
+                if (signal && signal.aborted) { fail('offer cancelled'); return; }
+                settled = true;
+                detach();
+                const session = { url, ws, buf, openAt, watchAt, stopped: false };
+                // Synchronous up to the replay of `buf`: no message can fall between this tech and the session.
+                window.initWebRTC(stream, { signalingUrl: url, socket: session });
+                resolve({
+                    element: document.getElementById('video-element'), ws,
+                    capabilities: { seek: false, volume: true, clock: 'media' },
+                    stop() {
+                        if (session.stopped) return;
+                        session.stopped = true;
+                        // destroyPlayer stops this controller first and then ends the session itself. Only a session
+                        // the controller drops on its own (another player mounted on the box) is ended here.
+                        if (stopping) return;
+                        let current = false;
+                        try { current = !!player && player._offeredUrl === url && !!streamRef && String(streamRef.id) === String(stream.id); } catch { /* standalone use */ }
+                        if (current && typeof window.destroyPlayer === 'function') window.destroyPlayer();
+                    },
+                    // The session recovers by itself and never gives up, so there is no failure to report after this.
+                    on() { return () => {}; },
+                });
+            };
+            const sendWatch = () => {
+                try { ws.send(JSON.stringify({ type: 'watch' })); } catch { fail('The stream service could not be reached.'); return; }
+                watchAt = Date.now();
+            };
+            const take = (entry) => {
+                let m;
+                try { m = JSON.parse(entry.ev.data); } catch { return; }
+                if (!m || typeof m !== 'object') return;
+                if (m.type === 'sfu-viewer-error') { fail(String(m.error || 'The stream service refused playback.')); return; }
+                if (m.type === 'watch-queued' || m.type === 'sfu-source-unavailable') {
+                    fail(String(m.detail || 'The stream source is not available right now.'));
+                    return;
+                }
+                if (!watchAt && (m.type === 'welcome' || m.type === 'broadcaster-ready')) {
+                    // The ask goes once, as the head's and the session's do; the session must not answer this one again.
+                    if (m.type === 'broadcaster-ready') entry.answered = true;
+                    sendWatch();
+                    return;
+                }
+                if (m.type === 'sfu-viewer-ready' && watchAt) {
+                    if (!m.rtpCapabilities || !Array.isArray(m.producers) || !m.producers.length) {
+                        fail('The stream service has no live tracks.');
+                        return;
+                    }
+                    handOff();
+                }
+            };
+            function onOpen() { if (!openAt) openAt = now(); }
+            function onMessage(ev) {
+                if (settled) return;
+                const entry = { ev, t: now(), answered: false };
+                buf.push(entry);
+                take(entry);
+            }
+            function onClose() { fail('The stream service closed the viewer connection.'); }
+            function onError() { fail('The stream service could not be reached.'); }
+            function onAbort() { fail('offer cancelled'); }
+            ws.addEventListener('open', onOpen);
+            ws.addEventListener('message', onMessage);
+            ws.addEventListener('close', onClose);
+            ws.addEventListener('error', onError);
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            timer = setTimeout(() => fail('Timed out waiting for the stream service.'), 10000);
+            if (ws.readyState >= 2) { onClose(); return; }
+            for (const entry of buf.slice()) {
+                if (settled) break;
+                take(entry);
+            }
+        });
+    }
+    P.register('webrtc', { canPlay: (offer, env) => isScoped(offer) && !!env && env.webrtc === true && env.websocket === true, play: playOffer });
     function start(stream, options = {}) {
         stop();
         const offers = offersFor(stream);
@@ -126,31 +176,41 @@
         const box = document.getElementById('video-container'), video = document.getElementById('video-element');
         if (!box || !video) return null;
         activeStream = stream;
-        currentCtl = P.play(box, offers, {
+        let ctl = null;
+        ctl = P.play(box, scopeOffers(offers, stream.id), {
             startTimeoutMs: options.startTimeoutMs,
             onTech: () => {
-                const handle = currentCtl && currentCtl.current && currentCtl.current.handle;
-                try { playerType = 'webrtc'; player = { ws: handle && handle.ws ? handle.ws : null, video, _offerHandle: handle || null }; } catch { /* standalone use */ }
-                if (typeof window._clearStreamError === 'function') window._clearStreamError();
-                if (typeof window._maybeHidePlayerPlaceholderForLiveVideo === 'function') {
-                    const hide = () => window._maybeHidePlayerPlaceholderForLiveVideo(video);
-                    if (video.readyState >= 2) hide(); else video.addEventListener('loadeddata', hide, { once: true });
-                    video.addEventListener('playing', hide, { once: true });
-                }
+                const handle = ctl && ctl.current && ctl.current.handle;
+                try { if (player && handle) player._offerHandle = handle; } catch { /* standalone use */ }
             },
-            onError: (error) => { Promise.resolve().then(() => {
+            onError: (error) => {
                 if (!error || error.code !== 'no_playable_offer') return;
-                stop(); try { player = null; playerType = null; } catch { /* standalone use */ }                if (stream.endpoint && typeof window.initWebRTC === 'function') { window.initWebRTC(stream); return; }
-                if (typeof window._applyLoaderThumb === 'function') window._applyLoaderThumb(stream);
-                if (typeof window.showStreamError === 'function') window.showStreamError('No playable path was offered for this live stream. Try again once the streamer is live.');
-            }); },
+                // Deferred: the controller can report this before play() returns it.
+                Promise.resolve().then(() => {
+                    if (!ctl || currentCtl !== ctl) return;   // a newer stream or a stop since
+                    stop();
+                    if (stream.endpoint && typeof window.initWebRTC === 'function') {
+                        window.initWebRTC(stream);
+                        return;
+                    }
+                    if (typeof window._applyLoaderThumb === 'function') window._applyLoaderThumb(stream);
+                    if (typeof window.showStreamError === 'function') {
+                        window.showStreamError('No playable path was offered for this live stream. Try again once the streamer is live.');
+                    }
+                });
+            },
         });
-        return currentCtl;
+        currentCtl = ctl;
+        return ctl;
     }
     function stop() {
         const ctl = currentCtl;
-        currentCtl = null; activeStream = null;
-        if (ctl && typeof ctl.stop === 'function') { try { ctl.stop(); } catch { /* already stopped */ } }
+        currentCtl = null;
+        activeStream = null;
+        if (!ctl || typeof ctl.stop !== 'function') return;
+        stopping = true;
+        try { ctl.stop(); } catch { /* already stopped */ }
+        stopping = false;
     }
     window.OVLiveStreamOffers = { offersFor, start, stop, current: () => currentCtl };
 })();
