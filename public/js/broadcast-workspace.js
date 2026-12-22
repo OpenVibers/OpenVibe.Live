@@ -2252,11 +2252,71 @@ function _glSyncGoLive() {
 
 function _glPreviewSync() {
     document.getElementById('gl-preview')?.classList.toggle('is-allowed', !!window._glCameraAllowed);
+    _glPreviewFitWatch();
+    _glPreviewFit();
     _glSyncGoLive();
     const want = _glPreviewWant();
     _glPreviewNetwork();
     if (!want) { if (_glPv.stream || _glPv.key) _glPreviewStop(); return; }
     if (want !== _glPv.key && want !== _glPv.failed) _glPreviewStart(want);
+}
+
+/** A phone held sideways (broadcast.css, "A phone held sideways"): the preview is sticky in the left column. Its size comes
+ *  from the real bars on the screen (12-21 review: a fixed guess let the Go Live bar cover it under a Stream health card
+ *  or a slot row that wrapped, and at 1180 px a scrolled page put it behind the navbar): it sticks under the navbar (or the
+ *  top of the box that scrolls it, whichever is lower) and ends above the Go Live bar wherever it sits now. Under a tall
+ *  health card it is short at the top of the page and grows to its full height as the page scrolls it up to the navbar. */
+function _glPreviewFit() {
+    const pv = document.getElementById('gl-preview');
+    if (!pv || !pv.style || typeof getComputedStyle !== 'function') return;
+    const off = () => { pv.style.removeProperty('--gl-pv-h'); pv.style.removeProperty('--gl-pv-top'); pv.removeAttribute('data-no-room'); };
+    // the media query of broadcast.css's sideways block: anywhere else nothing is read (this runs on every scroll)
+    if (typeof matchMedia === 'function' && !matchMedia('(orientation: landscape) and (max-height: 540px) and (pointer: coarse)').matches) return off();
+    const bar = document.getElementById('gl-go-bar');
+    const css = pv.isConnected ? getComputedStyle(pv) : null;
+    if (!css || css.position !== 'sticky' || !bar || getComputedStyle(bar).position !== 'fixed') return off();
+    const barTop = bar.getBoundingClientRect().top;
+    if (!(barTop > 0)) return;   // the bar steps aside while a field has the keyboard: keep the last size
+    // the navbar where it rests (Live fixes it at the top, style.css .navbar): its phone auto-hide slides it away and
+    // back with a transform, and the preview does not jump with it
+    const nav = document.querySelector('#navbar-mount .openvibe-navbar, #navbar-mount .navbar');
+    const navCss = nav && getComputedStyle(nav);
+    const navBottom = !nav ? (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--navbar-h')) || 0)
+        : navCss.display === 'none' ? 0
+            : navCss.position === 'fixed' ? nav.offsetTop + nav.offsetHeight
+                : Math.max(0, nav.getBoundingClientRect().bottom);
+    // the box a sticky element sticks in: the nearest ancestor that clips; the screen when none does
+    let box = null;
+    for (let el = pv.parentElement; !box && el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        if (/auto|scroll|hidden/.test(getComputedStyle(el).overflowY)) box = el;
+    }
+    const boxTop = box ? box.getBoundingClientRect().top + box.clientTop : 0;
+    const top = Math.max(navBottom, boxTop) + 6;
+    // where the preview's place in the column starts now (below the navbar until the page scrolls it up there)
+    const gl = pv.closest('.gl');
+    const rest = gl ? gl.getBoundingClientRect().top + (parseFloat(getComputedStyle(gl).paddingTop) || 0) : top;
+    pv.style.setProperty('--gl-pv-top', `${Math.round(top - boxTop)}px`);
+    const h = Math.max(0, Math.floor(barTop - 6 - Math.max(top, rest)));
+    pv.style.setProperty('--gl-pv-h', `${h}px`);
+    // a sliver is no picture: hidden until the page scrolls it room
+    pv.toggleAttribute('data-no-room', h < 48);
+}
+
+/** Size the preview again whenever the screen, the scroll or what sits above the preview (a Stream health card, the slot
+ *  row) changes. The listeners go on once; the page's #bc-stream-manager is watched again if the page was drawn anew. */
+function _glPreviewFitWatch() {
+    if (typeof window.addEventListener !== 'function') return;
+    const w = window._glPvFit || (window._glPvFit = { ro: null, seen: null });
+    if (!w.on) {
+        w.on = true;
+        const fit = () => _glPreviewFit();
+        window.addEventListener('resize', fit, { passive: true });
+        if (window.visualViewport) window.visualViewport.addEventListener('resize', fit, { passive: true });
+        if (typeof document.addEventListener === 'function') document.addEventListener('scroll', fit, { capture: true, passive: true });
+        if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
+    }
+    const man = document.getElementById('bc-stream-manager');
+    if (w.ro && man && man !== w.seen) { if (w.seen) w.ro.unobserve(w.seen); w.ro.observe(man); w.seen = man; }
 }
 
 /** Start the watch (once); each panel render calls it. */

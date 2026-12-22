@@ -12,6 +12,15 @@
 //   (1) 667x375 with the app bar and the inset: the camera and screen previews end above the Go Live bar;
 //   (2) Streamer setup and New slot are both pressable with no slots, one slot, and three long titles scrolled to the end;
 //   (3) Audio (before and after the microphone is allowed) and an OBS slot keep their one column.
+// 12-21 second review: the navbar is Live's own (the shared bar in #navbar-mount, fixed at the top by style.css .navbar,
+// the page padded for it), the footer follows the page as on the site, and a Stream health card is drawn by
+// stream-health-events.js's own renderSummary:
+//   (4) a health card, one slot or a slot row that wraps or overflows, at 640x360 to 1180x540: the preview stays between
+//       the navbar and the Go Live bar, at the top, with the window scrolled a little (at 1180 px that slid the studio's
+//       own scroll box, and the preview in it, under the navbar) and scrolled to the setup's end;
+//   (5) a lens or microphone list (a select) that keeps focus after its list closes leaves Go Live and Preview on screen;
+//   (6) "one column" means the card's own grid is one column too (the older sideways rules made the card two columns
+//       with the title beside an empty left one).
 //   node test/studio-landscape-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -54,7 +63,7 @@ function lift(name) {
     return workspace.slice(m.index, end);
 }
 const lifted = ['_GL_SOURCES', '_WS_BROWSER_MODES', '_glSourceOf', '_glSourceHTML', '_glAppPickHTML', '_glMethodIcon', '_wsMethodLabel',
-    '_wsRenderSidebar', '_glPreviewHTML', '_glPreviewSync'].map(lift).join('\n');
+    '_wsRenderSidebar', '_glPreviewHTML', '_glPreviewSync', '_glPreviewFit', '_glPreviewFitWatch'].map(lift).join('\n');
 
 // The studio's card around those parts, as _wsRenderPanel draws it (the device rows, the Go Live bar, the folds).
 const studio = `
@@ -144,13 +153,14 @@ const page = (appbar) => `<!doctype html><html${appbar ? ' class="ov-has-appbar"
 <!-- the /broadcast route's own stylesheets, in its order (public/features.json) -->
 ${features.broadcast.css.map((href) => `<link rel="stylesheet" href="${href}">`).join('')}
 <style>body{margin:0;background:#0a0f1c;color:#e6edf7;font-family:system-ui,sans-serif}
-.probe-navbar{position:fixed;top:0;left:0;right:0;height:var(--navbar-h);z-index:2000;background:#111}</style></head><body>
-<div class="probe-navbar"></div>
-<section id="page-broadcast" class="page active" data-fragment="broadcast">${read('public/fragments/broadcast.html')}</section>
+.openvibe-navbar{background:#111} #ov-footer{display:block;height:320px}</style></head><body>
+<div id="navbar-mount"><nav class="openvibe-navbar navbar"></nav></div>
+<main id="app"><section id="page-broadcast" class="page active" data-fragment="broadcast">${read('public/fragments/broadcast.html')}</section></main>
+<footer id="ov-footer" class="ovf"></footer>
 ${appbar ? '<nav class="ovnav-appbar"><a class="ovnav-ab">Home</a><a class="ovnav-ab">Live</a><a class="ovnav-ab">You</a></nav>' : ''}
-<script>${studio}</script><script src="/broadcast-devices.js"></script></body></html>`;
+<script>${studio}</script><script src="/broadcast-devices.js"></script><script src="/stream-health-events.js"></script></body></html>`;
 
-const files = { '/style.css': 'public/css/style.css', '/broadcast-devices.js': 'public/js/broadcast-devices.js' };
+const files = { '/style.css': 'public/css/style.css', '/broadcast-devices.js': 'public/js/broadcast-devices.js', '/stream-health-events.js': 'public/js/stream-health-events.js' };
 for (const href of features.broadcast.css) if (href.startsWith('/css/')) files[href] = `public${href}`;
 const sharedDir = path.dirname(require.resolve('openvibe-shared/browser-harness'));
 const server = http.createServer((req, res) => {
@@ -167,11 +177,20 @@ const measure = `(() => {
     const h1 = document.querySelector('#bc-stream-manager > h1');
     return { preview: r('#gl-preview'), title: r('.gl-title-row'), bar: r(bar), barPos: bar && getComputedStyle(bar).position, appbar: r('.ovnav-appbar'),
         h1h: h1.getBoundingClientRect().height, h1pos: getComputedStyle(h1).position, sub: getComputedStyle(document.getElementById('bc-page-subtitle')).display,
-        setup: r('.glw-open-btn'), vh: innerHeight, grid: getComputedStyle(document.querySelector('.gl')).display, cardDisplay: getComputedStyle(document.querySelector('.gl-card')).display,
+        setup: r('.glw-open-btn'), vh: innerHeight, pvHidden: !!document.getElementById('gl-preview') && getComputedStyle(document.getElementById('gl-preview')).visibility === 'hidden', nav: r('#navbar-mount .navbar'), barShown: bar && getComputedStyle(bar).display !== 'none',
+        cardCols: getComputedStyle(document.querySelector('.gl-card')).gridTemplateColumns, card: r('.gl-card'), grid: getComputedStyle(document.querySelector('.gl')).display, cardDisplay: getComputedStyle(document.querySelector('.gl-card')).display,
         chips: [...document.querySelectorAll('.gl-chips .gl-chip')].map((c) => c.getBoundingClientRect().height),
         cardsRight: Math.max(...[...document.querySelectorAll('.bc-method-card-sm')].map((c) => c.getBoundingClientRect().right)), docW: document.documentElement.scrollWidth, vw: innerWidth };
 })()`;
 const twoColumns = (m) => m.grid === 'grid' && m.cardDisplay === 'contents';
+// one column: neither the studio's two columns nor the card's own grid of two (the title as wide as the card)
+const oneColumn = (m) => !twoColumns(m) && (m.cardDisplay !== 'grid' || m.cardCols.trim().split(/\s+/).length === 1) && m.title.w >= m.card.w * 0.8;
+// a frame later: what a ResizeObserver saw has run (no timers)
+const frames = (p) => p.evaluate('new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))');
+// the preview between the navbar and the Go Live bar, as the screen shows it now (under a health card taller than the room
+// left, a preview with no room yet is hidden, not a sliver under the bar)
+const between = (m, t) => assert.ok(m.pvHidden ? m.preview.h < 48 : m.preview.t >= m.nav.b - 0.5 && m.preview.b <= m.bar.t + 1,
+    `${t}: the preview is between the navbar and the Go Live bar (${Math.round(m.preview.t)}-${Math.round(m.preview.b)}, navbar ${Math.round(m.nav.b)}, bar ${Math.round(m.bar.t)})`);
 
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
@@ -185,7 +204,7 @@ const twoColumns = (m) => m.grid === 'grid' && m.cardDisplay === 'contents';
         return p.evaluate('pressed.slice()');
     };
     try {
-        for (const [w, ht, touch, appbar] of [[892, 412, true, false], [667, 375, true, true], [1180, 540, true, false], [892, 412, false, false]]) {
+        for (const [w, ht, touch, appbar] of [[892, 412, true, false], [667, 375, true, true], [640, 360, true, true], [1180, 540, true, false], [892, 412, false, false]]) {
             const tag = `${w}x${ht} ${touch ? 'touch' : 'mouse'}${appbar ? ' + app bar' : ''}`;
             const open = async () => {
                 const p = await h.openPage(browser, await browser.newContext(), { width: w, height: ht });
@@ -214,7 +233,8 @@ const twoColumns = (m) => m.grid === 'grid' && m.cardDisplay === 'contents';
             for (const mode of ['camera', 'screen']) {
                 await p.evaluate(`window._glCameraAllowed = false; slots(['Walking around town']); card('browser', '${mode}'); toTop()`);
                 if (mode === 'camera') {
-                    assert.ok(!twoColumns(await p.evaluate(measure)), `${tag}: before the camera is on, nothing to show: one column`);
+                    const b = await p.evaluate(measure);
+                    assert.ok(oneColumn(b), `${tag}: before the camera is on, nothing to show: one column (${b.cardDisplay} ${b.cardCols})`);
                     await p.evaluate('requestMediaPermissions()');
                     assert.strictEqual(await p.evaluate("document.getElementById('gl-preview').classList.contains('is-allowed')"), true, `${tag}: the camera is on`);
                 }
@@ -228,14 +248,14 @@ const twoColumns = (m) => m.grid === 'grid' && m.cardDisplay === 'contents';
                 const under = appbar ? m.appbar.h : 0;
                 assert.ok(Math.abs(m.bar.b - (m.vh - under)) <= 1, `${t}: the bar sits right on the app bar (${Math.round(m.bar.b)} vs ${m.vh - under})`);
                 assert.ok(m.bar.h <= 60 + (appbar ? 0 : 24), `${t}: the inset is counted once (the bar is ${Math.round(m.bar.h)} px tall)`);
-                assert.ok(m.preview.t >= 56 && m.preview.h >= 80, `${t}: the preview starts under the navbar and is at least 80 px tall (${Math.round(m.preview.t)}, ${Math.round(m.preview.h)})`);
+                assert.ok(m.preview.t >= m.nav.b && m.preview.h >= 80, `${t}: the preview starts under the navbar and is at least 80 px tall (${Math.round(m.preview.t)}, ${Math.round(m.preview.h)})`);
                 assert.ok(m.preview.b <= m.bar.t + 1, `${t}: the whole preview is above the Go Live bar (${Math.round(m.preview.b)} vs ${Math.round(m.bar.t)})`);
                 // a phone (under 900 px, where the page itself scrolls): scrolled to the end of the setup, the preview stays in
                 // view above the bar
                 if (w < 900) {
                     await p.evaluate("document.querySelector('.gl-folds > :last-child').scrollIntoView({ block: 'end', behavior: 'instant' })");
                     const s = await p.evaluate(measure);
-                    assert.ok(s.preview.t >= 56 && s.preview.b <= s.bar.t + 1, `${t}, scrolled: the preview stays between the navbar and the bar (${Math.round(s.preview.t)}-${Math.round(s.preview.b)}, bar ${Math.round(s.bar.t)})`);
+                    between(s, `${t}, scrolled`);
                     await p.evaluate("toTop()");
                 }
                 if (mode === 'camera') {
@@ -247,21 +267,60 @@ const twoColumns = (m) => m.grid === 'grid' && m.cardDisplay === 'contents';
                     await p.evaluate("document.getElementById('details-field').closest('details').open = true; document.getElementById('details-field').focus()");
                     assert.strictEqual(await p.evaluate("getComputedStyle(document.getElementById('gl-go-bar')).display"), 'none', `${t}: the Go Live bar steps aside while typing`);
                     await p.evaluate('document.activeElement.blur()');
+                    // (5) the lens and microphone lists: pressed, chosen from, closed; the select keeps focus, no keyboard
+                    for (const id of ['bc-create-camera', 'bc-create-audio']) {
+                        await p.evaluate(`(() => { const s = document.getElementById('${id}'); s.focus(); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+                        assert.strictEqual(await p.evaluate("document.activeElement.id"), id, `${t}: the ${id} list keeps focus once closed`);
+                        const f = await p.evaluate(measure);
+                        assert.ok(f.barShown && f.bar.h >= 44 && f.bar.b <= f.vh + 1, `${t}: with the ${id} list closed and focused, Go Live and Preview stay on screen`);
+                        await p.evaluate('document.activeElement.blur()');
+                    }
                 }
             }
+
+            // (4) what sits above the preview, from the real bars: a Stream health card, one slot, slot rows that wrap or
+            // overflow; at the top and scrolled to the end (the window and, from 900 px, the studio's own box)
+            const many = ['Walking around town all evening with the whole crew', 'Late night cooking: three courses and a dessert', 'Saturday chess, blitz and bullet against chat',
+                'Morning run by the river', 'Painting the kitchen, live', 'Answering your questions about the new studio'];
+            for (const health of [false, true]) {
+                for (const [label, titles] of [['one slot', ['Walking around town']], ['three long slots', many.slice(0, 3)], ['six slots', many]]) {
+                    const t = `${tag}${health ? ' + health card' : ''} ${label}`;
+                    await p.evaluate(`slots(${JSON.stringify(titles)}); window._glCameraAllowed = true; card('browser', 'camera');
+                        OVStreamHealthEvents.renderSummary(document.getElementById('bc-stream-health'), ${health ? "{ has_data: true, lines: ['Sent 1080p at 30 fps the whole time', 'Two short drops on mobile data, back in 3 s'], tip: 'Wi-Fi holds a steadier picture.' }" : 'null'});
+                        toTop()`);
+                    await frames(p);
+                    const m = await p.evaluate(measure);
+                    assert.ok(twoColumns(m), `${t}: two columns`);
+                    between(m, t);
+                    if (!health && titles.length === 1) assert.ok(m.preview.h >= 80, `${t}: the preview is large at the top (${Math.round(m.preview.h)} px)`);
+                    // a little (the footer's worth: from 900 px the window scrolled a box under the navbar), then to the setup's end
+                    await p.evaluate("scrollBy({ top: 120, behavior: 'instant' })");
+                    await frames(p);
+                    between(await p.evaluate(measure), `${t}, the window scrolled 120 px`);
+                    await p.evaluate("document.querySelector('.gl-folds > :last-child').scrollIntoView({ block: 'end', behavior: 'instant' })");
+                    await frames(p);
+                    const e = await p.evaluate(measure);
+                    between(e, `${t}, scrolled to the setup's end`);
+                    assert.ok(e.preview.h >= 80 && e.preview.h >= m.preview.h, `${t}, scrolled to the setup's end: the preview has its full height (${Math.round(e.preview.h)} px)`);
+                    await p.evaluate("toTop()");
+                    await frames(p);
+                    between(await p.evaluate(measure), `${t}, back at the top`);
+                }
+            }
+            await p.evaluate("OVStreamHealthEvents.renderSummary(document.getElementById('bc-stream-health'), null)");
 
             // (3) Audio before and after the microphone is allowed, and an OBS slot: one column, the bar stays
             await p.evaluate("window._glCameraAllowed = false; card('browser', 'mic_only'); toTop()");
             let a = await p.evaluate(measure);
-            assert.ok(!twoColumns(a), `${tag} audio: one column before the microphone is on`);
+            assert.ok(oneColumn(a), `${tag} audio: one column before the microphone is on (${a.cardDisplay} ${a.cardCols}, title ${Math.round(a.title.w)} of ${Math.round(a.card.w)})`);
             await p.evaluate('requestMediaPermissions()');
             assert.strictEqual(await p.evaluate("document.getElementById('gl-preview').classList.contains('is-allowed')"), true, `${tag} audio: the microphone is on`);
             a = await p.evaluate(measure);
-            assert.ok(!twoColumns(a), `${tag} audio: still one column once the microphone is on (${a.grid}/${a.cardDisplay})`);
+            assert.ok(oneColumn(a), `${tag} audio: still one column once the microphone is on (${a.cardDisplay} ${a.cardCols}, title ${Math.round(a.title.w)} of ${Math.round(a.card.w)})`);
             assert.ok(a.barPos === 'fixed' && a.docW === a.vw, `${tag} audio: Go Live stays at the bottom, no sideways scroll`);
             await p.evaluate("card('rtmp', 'camera')");
             const o = await p.evaluate(measure);
-            assert.ok(!twoColumns(o) && o.docW === o.vw, `${tag} OBS: the encoder setup keeps its one column, also after a camera was allowed`);
+            assert.ok(oneColumn(o) && o.docW === o.vw, `${tag} OBS: the encoder setup keeps its one column, also after a camera was allowed (${o.cardDisplay} ${o.cardCols})`);
 
             // (2) Streamer setup and New slot: both pressable with no slots, one slot, three long titles at either end
             const long = ['Walking around town all evening with the whole crew', 'Late night cooking: three courses and a dessert', 'Saturday chess, blitz and bullet against chat'];
