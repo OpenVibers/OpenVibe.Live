@@ -57,6 +57,42 @@ const { linesNear } = moments._internals;
     assert.deepStrictEqual(linesNear({ frames: [f(null, 'A note with no second')] }, 0).timeline, [], 'a note with no second is not at 0');
 }
 
+// ── Legacy JSON wrappers are read before a frame is chosen ────────────
+const { deJson, groundedTitle, seenInFrame, fallbackTitle } = moments._internals;
+assert.strictEqual(deJson('{"description": "A red mug on the desk", "tags": ["mug"]}'), 'A red mug on the desk');
+assert.strictEqual(deJson('{"description": ""}'), '', 'an empty wrapper says nothing');
+assert.strictEqual(deJson('{"description": null, "tags": []}'), '', 'a null wrapper is not shown as raw JSON');
+assert.strictEqual(deJson('{"description": 42}'), '', 'nor one that is not text');
+assert.strictEqual(deJson('{"description": "A cut-off blob", "tags": ["a'), 'A cut-off blob', 'a cut-off blob still gives its text');
+assert.strictEqual(deJson('{"description": nul'), '', 'a cut-off null one gives none');
+assert.strictEqual(deJson('A plain note'), 'A plain note');
+assert.strictEqual(nearestFrame([f(100, '{"description": ""}'), f(150, 'A real frame')], 100).offset_seconds, 150, 'an empty wrapper does not displace a real frame');
+assert.strictEqual(nearestFrame([f(100, '{"description": null}'), f(150, 'A real frame')], 100).offset_seconds, 150, 'nor does a null one');
+assert.strictEqual(nearestFrame([f(100, '{"description": null}')], 100), null, 'a null wrapper alone: no frame');
+assert.deepStrictEqual(linesNear({ frames: [f(100, '{"description": null}'), f(110, '{"description": "A red mug"}')] }, 100).timeline,
+    [{ t: 110, text: 'A red mug' }], 'the verifier sees the wrapped text, never the empty wrapper');
+
+// ── A public title says what the frame shows ──────────────────────────
+{
+    const mug = 'A red mug sits on the desk beside the keyboard';
+    const v = { title: 'Fixture stream' };
+    assert.strictEqual(groundedTitle('Mug On The Desk', v, 105, mug), 'Mug On The Desk', 'a title the frame backs is kept');
+    assert.strictEqual(groundedTitle('Red Mugs Beside Keyboards', v, 105, mug), 'Red Mugs Beside Keyboards', 'plurals count');
+    assert.strictEqual(groundedTitle('Bicycle Race Finish', v, 105, mug), fallbackTitle(v, 105, mug), 'a title about another scene is not');
+    assert.strictEqual(groundedTitle('Mug Before The Bicycle Race', v, 105, mug), fallbackTitle(v, 105, mug), 'every named thing must be in the frame');
+    assert.strictEqual(groundedTitle('Epic Moment', v, 105, mug), fallbackTitle(v, 105, mug), 'a title that names nothing is not backed');
+    assert.strictEqual(groundedTitle('Mug On The Desk', v, 105, ''), fallbackTitle(v, 105, ''), 'nothing seen backs nothing');
+    // The vision pass of the extracted frame: its description replaces the note's, and the title is grounded again.
+    const race = 'A cyclist crosses the finish line of a bicycle race on a sunny road';
+    const after = seenInFrame({ desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, { description: race, tags: ['bike'] }, v, 105);
+    assert.deepStrictEqual(after, { desc: race, tags: ['bike'], title: fallbackTitle(v, 105, race) }, 'a title kept from the note does not headline another frame');
+    assert.strictEqual(seenInFrame({ desc: race, tags: [], title: 'Bicycle Race Finish' }, { description: race }, v, 105).title, 'Bicycle Race Finish', 'one the frame backs stays');
+    assert.deepStrictEqual(seenInFrame({ desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, { description: 'too short' }, v, 105),
+        { desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, 'no real vision description: nothing changes');
+    assert.deepStrictEqual(seenInFrame({ desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, null, v, 105),
+        { desc: mug, tags: ['mug'], title: 'Mug On The Desk' });
+}
+
 // ── Through the picker (no AI: the objective signals) ─────────────────
 db.getStreamTranscriptSegments = async () => [];
 db.getTimeline = async () => [];
@@ -128,6 +164,21 @@ const vod = { vod_id: 7, stream_id: 7, title: 'Fixture stream', duration: 7200 }
     assert.strictEqual(zero.desc, 'A genuine opening note at the zero second', 'a genuine 0 describes second 5');
     part = null;
 
+    // Legacy wrappers with no description neither displace the real frame 55 s away nor are shown as raw JSON.
+    clipTimes = [105];
+    frames = [f(100, '{"description": null, "tags": []}'), f(160, 'A red mug sits on the desk beside the keyboard')];
+    const unwrapped = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.ok(unwrapped, 'a moment is still picked');
+    assert.strictEqual(unwrapped.offset, 105);
+    assert.strictEqual(unwrapped.desc, 'A red mug sits on the desk beside the keyboard', 'the real frame, not the raw JSON');
+    assert.ok(!unwrapped.lines.timeline.some((l) => /[{}]/.test(l.text)), 'no raw JSON reaches the verifier');
+    frames = [f(100, '{"description": ""}'), f(160, 'A red mug sits on the desk beside the keyboard')];
+    const emptied = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.ok(emptied, 'an empty wrapper does not turn the moment into an empty scene');
+    assert.strictEqual(emptied.desc, 'A red mug sits on the desk beside the keyboard');
+    frames = [f(100, '{"description": "A red mug sits on the desk", "tags": ["mug"]}')];
+    assert.strictEqual((await moments.findBestMoment(vod, { flavor: 'paste' })).desc, 'A red mug sits on the desk', 'a filled wrapper gives its text');
+
     // Nor is it at 0 in what the AI picker is told.
     aiOn = true;
     answer = { abstain: true };
@@ -145,6 +196,20 @@ const vod = { vod_id: 7, stream_id: 7, title: 'Fixture stream', duration: 7200 }
     assert.strictEqual(seen.offset, 105);
     assert.strictEqual(seen.desc, 'A red mug sits on the desk beside the keyboard', 'what was captured, not the model\'s words');
     assert.ok(seen.lines.timeline.some((l) => l.t === 100));
+    assert.strictEqual(seen.title, 'Mug On The Desk', 'a title the frame backs is kept');
+    // The AI titles the mug frame "Bicycle Race Finish": that title is not what was captured either.
+    answer = { t: 105, title: 'Bicycle Race Finish', desc: 'A bicycle race reaches the finish line' };
+    const raced = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.strictEqual(raced.desc, 'A red mug sits on the desk beside the keyboard');
+    assert.ok(!/bicycle|race/i.test(raced.title), `the public title says what the frame shows (got "${raced.title}")`);
+    assert.strictEqual(raced.title, fallbackTitle(vod, 105, raced.desc));
+    // A wrapper with no description near the AI's pick: the real frame describes and titles it.
+    frames = [f(100, '{"description": null}'), f(160, 'A red mug sits on the desk beside the keyboard')];
+    answer = { t: 105, title: 'Mug On The Desk', desc: 'A mug' };
+    const aiUnwrapped = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.strictEqual(aiUnwrapped.desc, 'A red mug sits on the desk beside the keyboard');
+    assert.ok(!asked.timeline.some((x) => /[{}]/.test(x.text)), 'the picker is not sent the empty wrapper');
+    frames = [f(100, 'A red mug sits on the desk beside the keyboard')];
     // The AI picks 300 s, where nothing was captured: its description has nothing observed behind it, so the signals
     // pick (a paste: the frame at 100 s; a clip: nothing, no chat or sound there).
     answer = { t: 300, title: 'Bicycle Jump', desc: 'A bicycle jumps over a wooden ramp' };
