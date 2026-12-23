@@ -811,6 +811,10 @@ const ai = http.createServer((req, res) => {
         assert.ok(!oldRead.takes.some((t) => t.id === oldTake), 'a live take of a hidden episode is not listed');
         assert.strictEqual(oldRead.topic.summary, null, 'nor is a page written from it shown');
         assert.strictEqual(oldRead.topic.takes, 1, 'nor counted');
+        // Nor its episode page (GET /e/:id, the rendered page, the 404 check): no take's words, for anyone.
+        for (const viewer of [null, { userId: user.id, key: 'k' }]) {
+            assert.strictEqual(await read.episode(oldHidden, { viewer }), null, `the episode page of an old hidden episode is not served (${viewer ? 'its streamer' : 'anonymous'})`);
+        }
         const oldBefore = runPosts().length;
         await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [oldTopic]);
         await desk.refreshTopic(oldTopic);
@@ -833,6 +837,18 @@ const ai = http.createServer((req, res) => {
         const onList = (await read.topics({ limit: 100 })).topics.find((t) => t.slug === 'opted-out-lists');
         assert.ok(onList, 'the topic is on the list (its other take is public)');
         assert.strictEqual(onList.takes, 1, 'nor counted on the topics list');
+        // The episode pages: the raced take is not on the page of the stream it was said on, and an episode of the
+        // opted-out streamer's own that the race left live is not served at all.
+        const hostPage = await read.episode(streamId);
+        assert.ok(hostPage && hostPage.segments.length, 'the stream\'s page is served with its other takes');
+        assert.ok(!hostPage.segments.some((t) => t.id === outTake), 'an opted-out streamer\'s live take is not on an episode page');
+        const racedEp = Number((await db.createStream({ user_id: listRacer.id, title: 'Raced episode', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, aired_at, status) VALUES (?, ?, 'Raced episode', 'Raced logline', 'Raced recap', '2026-12-21 10:00:00', 'live')", [racedEp, listRacer.id]);
+        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+            VALUES (?, ?, NULL, 0, 30, 'Raced take', 'listrace said raced words.', 'A raced take.', 4, '["raced quote"]', NULL, '2026-12-21 10:05:00', 'live')`, [racedEp, listRacer.id]);
+        for (const viewer of [null, { userId: listRacer.id, key: 'k' }]) {
+            assert.strictEqual(await read.episode(racedEp, { viewer }), null, `an opted-out streamer's live episode page is not served (${viewer ? 'their own view' : 'anonymous'})`);
+        }
         await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [listRacer.id]);
         process.env.RUNDOWN_TOPIC_BATCH = 'on';
 

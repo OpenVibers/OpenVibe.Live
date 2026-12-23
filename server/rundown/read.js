@@ -383,7 +383,9 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     const id = parseInt(streamId, 10);
     if (!(id > 0)) return null;
     const v = who(viewer);
-    const e = await db.get(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')} WHERE r.stream_id = @id AND r.status = 'live'`, { id });
+    // Only what is still KEPT (an opt-out that raced the episode's insert leaves it 'live'), for every reader, the
+    // streamer included, as on the gathered pages.
+    const e = await db.get(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')} WHERE r.stream_id = @id AND r.status = 'live' AND ${KEPT('r')}`, { id });
     const stream = await db.get('SELECT id, user_id, title, is_live, started_at, ended_at FROM streams WHERE id = ?', [id]);
     if (!stream) return null;
     // Until Media's event lands, the episode page re-checks the recording (cached 60 s). The same Media row carries
@@ -423,7 +425,9 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
         if (!subject) { try { subject = await require('../auth/identity-sync').subjectOf(ownerUserId); } catch { subject = null; } }
         await sharing.register(id, subject, 'public');
     }
-    const segs = await db.all(`SELECT ${SEGMENT_COLS} FROM rundown_segments s WHERE s.stream_id = @id AND s.status = 'live' ORDER BY s.start_sec ASC LIMIT 60`, { id });
+    // The takes too: one of an episode staff hid before its takes went with it, or one an opt-out's sweep missed, is
+    // still 'live' but never shown here (nor, with no episode left, the page at all).
+    const segs = await db.all(`SELECT ${SEGMENT_COLS} FROM rundown_segments s WHERE s.stream_id = @id AND s.status = 'live' AND ${KEPT('s')} ORDER BY s.start_sec ASC LIMIT 60`, { id });
     if (!e && !segs.length) return null;
     const others = await db.all(`SELECT ${EPISODE_COLS} FROM rundown_episodes r ${AUDIENCE_JOINS('r')}
         WHERE r.user_id = @user AND r.status = 'live' AND r.stream_id <> @id AND ${VISIBLE('r')} ORDER BY r.aired_at DESC LIMIT 6`, { user: stream.user_id, id, viewer: v.userId });
