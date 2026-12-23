@@ -303,12 +303,26 @@ async function _channelSectionMeta(username, section, page, identity) {
 const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
-/** The account behind /@<name>: its channel row, or just the account when it has none yet. */
+/**
+ * A channel's database read failed: the account may exist (a database outage), so this is never "no such channel".
+ * The page goes on to the app page as before, its feed answers 503 with Retry-After (feeds.js), and its Markdown twin
+ * 503 (server/agent-pages.js), where each used to say "not found". Plan card 79 OPS-06.
+ */
+class ChannelReadError extends Error {
+    constructor(cause) {
+        super(`channel read failed: ${(cause && cause.message) || cause}`);
+        this.name = 'ChannelReadError';
+        this.status = 503;
+    }
+}
+
+/** The account behind /@<name>: its channel row, or just the account when it has none yet. Null only when the
+ * reads answered and found nothing; a read that fails throws ChannelReadError. */
 async function _channelAccount(username, identity) {
-    let ch = null;
-    try { ch = identity ? await db.getPublicChannelByUserId(identity.userId) : await db.getChannelByUsername(username); } catch { ch = null; }
-    let user = null;
-    try { user = await db.getUserById(identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id); } catch { user = null; }
+    const read = async (fn) => { try { return await fn(); } catch (e) { throw new ChannelReadError(e); } };
+    const ch = await read(() => (identity ? db.getPublicChannelByUserId(identity.userId) : db.getChannelByUsername(username)));
+    // With a channel its owner's row is read too: a failed read there must not show a banned channel as not banned.
+    const user = await read(() => (identity || ch ? db.getUserById(identity ? identity.userId : ch.user_id) : db.getUserByUsername(username)));
     if (identity && (!user || user.username.toLowerCase() !== username.toLowerCase()
         || (ch && (ch.user_id !== identity.userId || ch.username.toLowerCase() !== username.toLowerCase())))) return null;
     if (!ch && !user) return null;
@@ -1472,4 +1486,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { ChannelReadError, invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

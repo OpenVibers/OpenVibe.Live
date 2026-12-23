@@ -55,6 +55,16 @@ function mount(app) {
         descriptor: require('./agent-descriptor'),
         render: createAgentPages(parseQuery).renderPublicPage,
     });
+    // A channel whose database read failed (pages.ChannelReadError) is not "not found": its named Markdown twin
+    // (/@name.md, ?format=markdown) says "try again" (503, never cached). Anything else goes on to the page, as when
+    // the renderer finds nothing (a page asked for by Accept alone stays the page).
+    app.use((err, req, res, next) => {
+        if (!(err instanceof pages.ChannelReadError) || res.headersSent) return next(err);
+        const url = new URL(req.url, 'https://agent.invalid');
+        if (!url.pathname.endsWith('.md') && url.searchParams.get('format') !== 'markdown') return next();
+        res.status(503).set({ 'Retry-After': '30', 'Cache-Control': 'no-store', 'Content-Type': 'text/markdown; charset=utf-8' });
+        return res.end(req.method === 'HEAD' ? undefined : '# Unavailable\n\nThis channel could not be read just now. Ask again in half a minute.\n');
+    });
 }
 
 module.exports = { createAgentPages, mount };
