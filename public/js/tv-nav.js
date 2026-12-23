@@ -1,7 +1,8 @@
 /* TV mode (plan 178): lean-back use on a TV or kiosk screen driven by a remote. Loaded only in a browser that opted in
    with ?tv=1 (public/js/app.js, feature "tv"); phones and desktops never load it, so nothing changes there.
-   The arrow keys move focus to the nearest control in that direction, Enter presses it (the browser's own), and a TV
-   remote's Back button goes back a page. A field keeps the arrows it uses (a text field's caret, a slider's own axis)
+   The arrow keys move focus to the nearest control in that direction, Enter presses it (the browser's own; TV mode's
+   for a checkbox, a radio or a custom role="button", never a disabled one), and a TV remote's Back button closes the
+   open dialog, sheet or menu (focus goes back to what opened it), else goes back a page. A field keeps the arrows it uses (a text field's caret, a slider's own axis)
    and lets go of the rest, and Back in a field lets go of it, so the remote is never stuck in one. ?tv=0 turns it off.
    Its look (larger text, a clear focus ring) is css/tv.css. */
 (function (root, factory) {
@@ -23,6 +24,12 @@
 
     const vertical = (el) => (el.getAttribute && (el.getAttribute('aria-orientation') === 'vertical' || el.getAttribute('orient') === 'vertical'));
 
+    /** True when the browser tells where the caret is: Chrome gives email and number fields no selectionStart. */
+    function hasCaretApi(el) {
+        if (el.isContentEditable) return true;
+        try { return typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number'; } catch { return false; }
+    }
+
     /** Where the caret is in a text field or editable element: { at, len } with nothing selected, else null. */
     function caretOf(el) {
         if (el.isContentEditable) {
@@ -43,18 +50,20 @@
 
     /** True when the caret can go no further that way, so the arrow leaves the field instead of moving the caret. */
     function caretAtEdge(el, dir, multiline) {
+        if (!multiline && (dir === 'up' || dir === 'down')) return true;   // one line: up and down have nowhere to go
         const c = caretOf(el);
         if (!c) return !String(el.value || el.textContent || '');   // a selection, or no caret API: keep it unless empty
         if (dir === 'left') return c.at === 0;
         if (dir === 'right') return c.at === c.len;
-        if (!multiline) return true;                                  // one line: up and down have nowhere to go
         return dir === 'up' ? c.text.lastIndexOf('\n', c.at - 1) === -1 : c.text.indexOf('\n', c.at) === -1;
     }
 
     /**
      * True when the focused element uses this arrow itself, so TV mode leaves it alone; false when the arrow moves
-     * focus. Nothing keeps every arrow: a text field lets go at the caret's edge, a slider only keeps its own axis, a
-     * number keeps up and down, a closed select lets the remote's Enter open its list. Back lets go of the rest.
+     * focus. Nothing keeps every arrow: a text field lets go at the caret's edge (and of up and down on one line, even
+     * an email field whose caret the browser hides), a slider only keeps its own axis, a number keeps up and down (its
+     * steps) and lets go of left and right when the browser hides its caret, a closed select lets the remote's Enter
+     * open its list. Back lets go of the rest (a date's parts).
      */
     function keepsArrow(el, dir) {
         if (!el || !el.tagName) return false;
@@ -68,7 +77,7 @@
             if (ARROW_FREE_INPUTS.test(type)) return false;
             if (type === 'range') return vertical(el) ? !across : across;
             if (role === 'combobox' && el.getAttribute('aria-expanded') === 'true' && !across) return true;
-            if (type === 'number') return !across || !caretAtEdge(el, dir, false);
+            if (type === 'number') return !across || (hasCaretApi(el) && !caretAtEdge(el, dir, false));
             if (CARET_INPUTS.test(type)) return !caretAtEdge(el, dir, false);
             return true;   // date, time and the like step their parts with every arrow: Back lets go
         }
@@ -86,6 +95,31 @@
         if (tag === 'TEXTAREA' || el.isContentEditable) return true;
         if (tag === 'INPUT') return !ARROW_FREE_INPUTS.test(String(el.type || 'text').toLowerCase());
         return ['left', 'right', 'up', 'down'].some((d) => keepsArrow(el, d));
+    }
+
+    // Custom controls a remote's Enter presses with a click, as the browser does for a native button or link (it
+    // presses nothing for a <span role="button">, and a remote has no Space bar for a checkbox or a switch).
+    const ENTER_ROLES = /^(button|link|checkbox|switch|radio|menuitem|menuitemcheckbox|menuitemradio|tab|option)$/;
+    const NATIVE_PRESS = /^(A|AREA|BUTTON|SUMMARY|SELECT|TEXTAREA|INPUT)$/;
+
+    /** True when the control cannot be used now: :disabled (a disabled fieldset too), or aria-disabled on it or above. */
+    function isDisabled(el) {
+        if (el.matches && el.matches(':disabled')) return true;
+        if (el.disabled === true) return true;
+        return !!(el.closest && el.closest('[aria-disabled="true"]'));
+    }
+
+    /** The control Enter should click here, or null when the browser's own Enter (or nothing) is right. */
+    function enterTarget(el) {
+        if (!el || !el.tagName) return null;
+        const tag = el.tagName.toUpperCase();
+        if (tag === 'INPUT') {
+            const type = String(el.type || '').toLowerCase();
+            return (type === 'checkbox' || type === 'radio') && !isDisabled(el) ? el : null;
+        }
+        if (NATIVE_PRESS.test(tag) || el.isContentEditable) return null;
+        const role = (el.getAttribute && el.getAttribute('role')) || '';
+        return ENTER_ROLES.test(role) && !isDisabled(el) ? el : null;
     }
 
     /** True for a TV remote's Back button (not the browser's own BrowserBack, which the browser already handles). */
@@ -146,8 +180,54 @@
         return open.length ? open[open.length - 1] : doc;
     }
 
+    /** The open top-layer thing Back should close first: a light-dismiss popover, else the top open modal. */
+    function topDismissable(doc) {
+        let pops = [];
+        try { pops = [...doc.querySelectorAll('[popover]')].filter((p) => p.popover !== 'manual' && p.matches(':popover-open')); } catch { /* no popovers */ }
+        if (pops.length) return pops[pops.length - 1];
+        const scope = scopeOf(doc);
+        return scope !== doc ? scope : null;
+    }
+
+    // Where focus was before it went into each open layer, to put it back when Back closes that layer.
+    const openers = new WeakMap();
+
+    /**
+     * Close the layer as its own Escape would: a popover hides; a <dialog> gets its cancel event (it may refuse) and
+     * closes; any other aria-modal one gets an Escape key, which is how its script closes it. Then focus goes back to
+     * the control that opened it, when the layer has not already put it somewhere.
+     */
+    function dismiss(layer, doc, active) {
+        const win = doc.defaultView;
+        const opener = openers.get(layer);
+        const tag = String(layer.tagName || '').toUpperCase();
+        if (layer.hasAttribute && layer.hasAttribute('popover') && typeof layer.hidePopover === 'function') {
+            layer.hidePopover();
+        } else if (tag === 'DIALOG' && typeof layer.close === 'function') {
+            if (typeof layer.requestClose === 'function') layer.requestClose();
+            else {
+                const Ev = (win && win.Event) || Event;
+                if (layer.dispatchEvent(new Ev('cancel', { cancelable: true }))) layer.close();
+            }
+        } else {
+            const KE = (win && win.KeyboardEvent) || KeyboardEvent;
+            (active && layer.contains(active) ? active : layer).dispatchEvent(new KE('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+        }
+        const now = doc.activeElement;
+        const lost = !now || now === doc.body || (layer.contains && layer.contains(now) && !layerOpen(layer));
+        if (lost && opener && opener.isConnected !== false && typeof opener.focus === 'function') opener.focus({ focusVisible: true });
+    }
+
+    function layerOpen(layer) {
+        try { if (layer.hasAttribute && layer.hasAttribute('popover')) return layer.matches(':popover-open'); } catch { /* */ }
+        if (String(layer.tagName || '').toUpperCase() === 'DIALOG') return !!layer.open;
+        return layer.getBoundingClientRect().width > 0 && !(layer.hidden);
+    }
+
     // The field Back let go of: its arrows move focus until focus moves on or Enter goes back into it.
     let released = null;
+    // The layer Back could not close: the next Back leaves the page as it would without TV mode.
+    let refused = null;
 
     function onKey(e, doc) {
         // ?tv=0 (on load or on an in-app move) removes .ov-tv: the handler stays installed but does nothing.
@@ -156,17 +236,30 @@
         const win = doc.defaultView;
         const active = doc.activeElement && doc.activeElement !== doc.body ? doc.activeElement : null;
         if (released && released !== active) released = null;
+        if (refused && !layerOpen(refused)) refused = null;
         if (isBackKey(e)) {
             // Back in a field lets go of it (what was typed stays); Back again, or anywhere else, goes back a page.
             if (active && !released && isEditor(active)) { e.preventDefault(); released = active; return; }
+            // An open dialog, sheet or menu closes before the page changes, as Escape would close it. One that will not
+            // close (it refused its cancel or has no Escape) does not hold the remote: Back again goes back a page.
+            const layer = topDismissable(doc);
+            if (layer && layer !== refused) {
+                e.preventDefault(); released = null;
+                dismiss(layer, doc, active);
+                refused = layerOpen(layer) ? layer : null;
+                return;
+            }
+            refused = null;
             if (win.history.length > 1) { e.preventDefault(); win.history.back(); }
             return;
         }
         if (e.key === 'Enter') {
             if (released) { e.preventDefault(); released = null; return; }   // back into the field, nothing sent
-            // A remote has no Space bar: Enter ticks a checkbox or picks a radio.
-            const type = active && active.tagName && active.tagName.toUpperCase() === 'INPUT' ? String(active.type || '').toLowerCase() : '';
-            if ((type === 'checkbox' || type === 'radio') && !active.disabled) { e.preventDefault(); active.click(); }
+            // A remote has no Space bar: Enter ticks a checkbox, picks a radio and presses a custom role="button" (the
+            // browser presses none of them); a disabled one stays as it is, and so does its form.
+            const target = enterTarget(active);
+            if (target) { e.preventDefault(); target.click(); }
+            else if (active && isDisabled(active)) e.preventDefault();
             return;
         }
         const dir = DIRS[e.key];
@@ -189,7 +282,18 @@
         doc.__ovTv = true;
         // Bubble phase: a widget's own arrow handler runs first and its preventDefault wins.
         doc.addEventListener('keydown', (e) => onKey(e, doc));
+        // Remember what had focus before it went into a layer (a dialog, sheet or menu), for Back to put it back.
+        doc.addEventListener('focusin', (e) => track(doc, e.target, e.relatedTarget), true);
     }
 
-    return { pick, keepsArrow, isEditor, navigable, isBackKey, install, onKey };
+    /** Remember `from` (what had focus) as the opener of the layer `to` went into, when it came from outside it. */
+    function track(doc, to, from) {
+        if (!to || !to.closest || !from || from === doc.body) return;
+        const layer = to.closest('dialog, [aria-modal="true"], [popover]');
+        if (layer && !(layer.contains && layer.contains(from)) && !openers.has(layer)) openers.set(layer, from);
+        // Back in an open layer: forget openers of layers that are closed now, so a reopened one takes its new opener.
+        for (const l of [...doc.querySelectorAll('dialog, [aria-modal="true"], [popover]')]) if (l !== layer && !layerOpen(l)) openers.delete(l);
+    }
+
+    return { pick, keepsArrow, isEditor, navigable, isBackKey, enterTarget, install, onKey, track };
 });

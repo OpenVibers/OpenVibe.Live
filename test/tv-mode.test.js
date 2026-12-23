@@ -179,6 +179,102 @@ check('Enter ticks a checkbox or picks a radio (a remote has no Space bar)', () 
     assert.ok(!e2.prevented && !btn.clicked, 'a button presses itself');
 });
 
+check('an email or number field whose caret the browser hides still lets the remote out by its other axis', () => {
+    // Chrome gives email and number inputs no selectionStart: the caret's place is unknown.
+    const hidden = { selectionStart: null, selectionEnd: null };
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'email', value: 'sam@example.org', ...hidden })), ['left', 'right'], 'email: the caret moves across; up and down leave');
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'number', value: '42', ...hidden })), ['up', 'down'], 'number: up and down step; left and right leave');
+    const throws = el('INPUT', { type: 'email', value: 'x@y.z' });
+    Object.defineProperty(throws, 'selectionStart', { get() { throw new Error('InvalidStateError'); } });
+    assert.deepStrictEqual(kept(throws), ['left', 'right'], 'a caret API that throws is the same');
+    assert.deepStrictEqual(kept(el('INPUT', { type: 'text', value: 'hello', selectionStart: 1, selectionEnd: 4 })), ['left', 'right'], 'a selection on one line: up and down leave');
+    for (const [type, value, dir, to] of [['email', 'sam@example.org', 'ArrowDown', 'r1c1'], ['number', '42', 'ArrowRight', 'r0c2']]) {
+        const doc = page(grid, 'r0c1', { r0c1: { tagName: 'INPUT', type, value, ...hidden } });
+        const e = key(dir); tv.onKey(e, doc);
+        assert.strictEqual(doc.activeElement.id, to, `${type}: ${dir} leaves the field`); assert.ok(e.prevented);
+    }
+});
+
+// A page with layers: a dialog, an aria-modal sheet and a popover, each with its own close behaviour, plus `opener`.
+function layered(kind, { refuse = false } = {}) {
+    const evs = [];
+    class Ev { constructor(type, o = {}) { Object.assign(this, { type, cancelable: !!o.cancelable, defaultPrevented: false }, o); } preventDefault() { if (this.cancelable) this.defaultPrevented = true; } }
+    class KE extends Ev {}
+    const doc = page({ opener: box(0, 0), inside: box(200, 200) }, 'inside');
+    doc.defaultView.Event = Ev; doc.defaultView.KeyboardEvent = KE;
+    const inside = doc.activeElement, opener = Object.assign(doc.querySelectorAll('*').find((x) => x.id === 'opener'), { isConnected: true });
+    const layer = {
+        tagName: kind === 'dialog' ? 'DIALOG' : 'DIV', open: true, shown: true, closed: 0,
+        hasAttribute: (a) => a === 'popover' && kind === 'popover', popover: kind === 'popover' ? 'auto' : undefined,
+        getAttribute: (a) => (a === 'aria-modal' && kind === 'sheet' ? 'true' : null),
+        matches: (sel) => sel === ':popover-open' && layer.shown,
+        contains: (x) => x === inside || x === layer,
+        getBoundingClientRect: () => (layer.shown ? box(150, 150, 300, 300) : box(0, 0, 0, 0)),
+        querySelectorAll: () => [inside],
+        dispatchEvent(ev) {
+            evs.push(ev.type + (ev.key ? ':' + ev.key : ''));
+            if (ev.type === 'cancel' && refuse) ev.preventDefault();
+            if (ev.type === 'keydown' && ev.key === 'Escape' && !refuse) { layer.shown = false; doc.activeElement = doc.body; }
+            return !ev.defaultPrevented;
+        },
+        close() { layer.open = false; layer.shown = false; layer.closed++; doc.activeElement = doc.body; },
+        hidePopover() { layer.shown = false; doc.activeElement = doc.body; },
+    };
+    if (kind !== 'dialog') delete layer.close;
+    const all = doc.querySelectorAll;
+    doc.querySelectorAll = (sel) => {
+        if (sel === '[popover]') return kind === 'popover' ? [layer] : [];
+        if (/dialog|aria-modal/.test(sel)) return kind === 'popover' || !layer.shown ? [] : [layer];
+        return all(sel);
+    };
+    inside.closest = (sel) => (/dialog|aria-modal|popover/.test(sel) ? layer : null);
+    inside.dispatchEvent = (ev) => layer.dispatchEvent(ev);   // a key sent to the focused control bubbles to its layer
+    if (tv.track) tv.track(doc, inside, opener);   // focus went from the opener into the layer (install() does this on focusin)
+    return { doc, layer, evs, opener };
+}
+
+check('Back closes the open dialog, sheet or menu first and puts focus back on its opener; the page stays', () => {
+    for (const kind of ['dialog', 'sheet', 'popover']) {
+        const { doc, layer, evs, opener } = layered(kind);
+        const back = key('GoBack'); tv.onKey(back, doc);
+        assert.ok(back.prevented && !doc.wentBack, `${kind}: Back did not leave the page`);
+        assert.ok(!layer.shown, `${kind}: closed`);
+        assert.strictEqual(doc.activeElement, opener, `${kind}: focus is back on the control that opened it`);
+        if (kind === 'dialog') assert.deepStrictEqual(evs, ['cancel'], 'the dialog was asked with its cancel event');
+        if (kind === 'sheet') assert.deepStrictEqual(evs, ['keydown:Escape'], 'the sheet was sent its Escape');
+        tv.onKey(key('GoBack'), doc);
+        assert.ok(doc.wentBack, `${kind}: with it closed, Back goes back a page`);
+    }
+    const { doc, layer } = layered('dialog', { refuse: true });
+    tv.onKey(key('GoBack'), doc);
+    assert.ok(layer.shown && !doc.wentBack, 'a dialog that refuses its cancel stays, and the page too');
+    tv.onKey(key('GoBack'), doc);
+    assert.ok(doc.wentBack, 'Back again is not held by it');
+});
+
+check('Enter presses a custom role="button" (and role switches, tabs …); a disabled control never activates', () => {
+    const edit = page(grid, 'r0c0', { r0c0: { tagName: 'SPAN', attrs: { role: 'button', tabindex: '0' } } });   // channel.html's About edit pen
+    let e = key('Enter'); tv.onKey(e, edit);
+    assert.ok(e.prevented && edit.clicked === 'r0c0', 'the span role="button" was pressed');
+    const sw = page(grid, 'r0c0', { r0c0: { tagName: 'DIV', attrs: { role: 'switch', tabindex: '0' } } });
+    tv.onKey(key('Enter'), sw); assert.strictEqual(sw.clicked, 'r0c0');
+    const plain = page(grid, 'r0c0', { r0c0: { tagName: 'DIV', attrs: { tabindex: '0' } } });
+    e = key('Enter'); tv.onKey(e, plain); assert.ok(!e.prevented && !plain.clicked, 'a focusable div with no role is left alone');
+    const handled = page(grid, 'r0c0', { r0c0: { tagName: 'SPAN', attrs: { role: 'button' } } });
+    tv.onKey(key('Enter', { defaultPrevented: true }), handled); assert.ok(!handled.clicked, 'its own Enter handler already pressed it');
+    for (const [name, p] of [
+        ['a checkbox in a disabled fieldset', { tagName: 'INPUT', type: 'checkbox', disabled: false, matches: (sel) => sel === ':disabled' }],
+        ['a disabled checkbox', { tagName: 'INPUT', type: 'checkbox', disabled: true }],
+        ['an aria-disabled checkbox', { tagName: 'INPUT', type: 'checkbox', attrs: { 'aria-disabled': 'true' }, closest: (sel) => (/aria-disabled/.test(sel) ? {} : null) }],
+        ['an aria-disabled role="button"', { tagName: 'SPAN', attrs: { role: 'button', 'aria-disabled': 'true' }, closest: (sel) => (/aria-disabled/.test(sel) ? {} : null) }],
+    ]) {
+        const doc = page(grid, 'r0c0', { r0c0: p });
+        e = key('Enter'); tv.onKey(e, doc);
+        assert.ok(!doc.clicked, `${name} did not activate`);
+        assert.ok(e.prevented, `${name}: nor did the browser's Enter (no click, no form sent)`);
+    }
+});
+
 check('out of TV mode (?tv=0) the installed handler does nothing', () => {
     const doc = page(grid, 'r0c0', {}, false);
     const e = key('ArrowRight'); tv.onKey(e, doc);
@@ -191,6 +287,8 @@ check('off by default: app.js loads the tv feature only after ?tv=1, and ?tv=0 e
     const src = app.match(/\nfunction ovTvSync\(\) \{[\s\S]*?\n\}\n/);
     assert.ok(src, 'app.js has ovTvSync()');
     const route = app.match(/\nfunction routeFromURL\(\) \{[\s\S]*?\n\}\n/)[0];
+    const labels = app.slice(app.indexOf('/* ── Content labels (L1)'), app.indexOf('/** The chips, in words'));
+    assert.ok(labels.length > 0 && !labels.includes('ovTvSync') && !labels.includes('URLSearchParams'), 'TV mode is not inside the content-labels code (home-adult-gated runs that alone)');
     assert.match(route, /\n {4}ovTvSync\(\);/, 'every in-app move and Back (routeFromURL) re-reads ?tv');
     const store = new Map(), classes = new Set(), loads = [];
     const env = {

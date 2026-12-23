@@ -3117,11 +3117,6 @@ window.addEventListener('popstate', () => {
 
 
 
-/* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
-   hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
-// A device that confirmed 18+ before (Shared's ov-gate keeps it in ov_gates_v1) sees 18+ pictures clear from the first
-// paint; every other device sees them blurred until ov-gate asks (style.css, 12-12).
-try { const g = JSON.parse(localStorage.getItem('ov_gates_v1') || 'null'); if (g && g.adult) document.documentElement.classList.add('ov-adult-ok'); } catch { /* storage off: blurred until asked */ }
 // TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off, on the first load and on every
 // in-app move too (routeFromURL calls this), so a ?tv=0 link or Back to one ends it without a reload. Only when it is
 // on does the "tv" feature load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and
@@ -3137,6 +3132,12 @@ function ovTvSync() {
     if (on && window.ov && ov.load) ov.load('tv').catch(() => { /* in ov.diagnostics() */ });
 }
 ovTvSync();
+
+/* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
+   hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
+// A device that confirmed 18+ before (Shared's ov-gate keeps it in ov_gates_v1) sees 18+ pictures clear from the first
+// paint; every other device sees them blurred until ov-gate asks (style.css, 12-12).
+try { const g = JSON.parse(localStorage.getItem('ov_gates_v1') || 'null'); if (g && g.adult) document.documentElement.classList.add('ov-adult-ok'); } catch { /* storage off: blurred until asked */ }
 const OV_LABEL_NAMES = { nudity: 'Nudity', language: 'Strong language', graphic: 'Graphic', '18+': '18+', flashing: 'Flashing lights', spoilers: 'Spoilers' };
 function ovLabelsOf(item) {
     let raw = item && item.content_labels;
