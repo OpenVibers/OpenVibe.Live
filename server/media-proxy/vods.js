@@ -489,6 +489,9 @@ async function soundsFitToSpeech(vod, streamId) {
     const vodTime = require('./vod-time');
     const soundCaptions = require('../ai/sound-captions');
     const unknown = { cues: [], fit: 'unknown' };
+    // Speech still being written is not known speech: a VOD still recording, or audio its stream left for the
+    // transcriber (speech and sound of one segment land together, so the next segment's lines are not there yet).
+    if (vod.is_recording || vod.status === 'recording' || require('../ai/stream-audio').hasPendingAudio(Number(streamId))) return unknown;
     let events, mapping;
     try {
         events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000, strict: true }) || [];
@@ -499,7 +502,7 @@ async function soundsFitToSpeech(vod, streamId) {
     if (!cues.length) return { cues: [], fit: 'speech' };
     const speech = await require('../ai/descriptions').vodSpeech(vod, { mapping });
     if (speech == null) return unknown;
-    return { cues: soundCaptions.fitToSpeech(cues, speech, vodTime.playableEnd(vod, mapping)), fit: 'speech' };
+    return { cues: soundCaptions.fitToSpeech(cues, speech, vodTime.playableEnd(vod, mapping), { parts: vodTime.playableParts(vod, mapping) }), fit: 'speech' };
 }
 
 /**
@@ -509,8 +512,10 @@ async function soundsFitToSpeech(vod, streamId) {
  * before the timeline, or with nothing worth a tag. `?fit=speech` (a caller opts in) moves each cue into a gap between
  * the VOD's spoken lines, as its audio description is placed, and drops one with no silence near it; the answer says
  * `fit: "speech"`. When the speech is not known (a timeline or history read failed, a line has no timing, the clock
- * mapping cannot place it) it is `{ cues: [], fit: "unknown" }`, never cues fitted as if nobody spoke: ask again, or
- * without `fit` for the cues as heard. No fitted cue ends past the VOD's playable end (vod-time.js playableEnd).
+ * mapping cannot place it, the VOD is still recording or its audio still waits for the transcriber) it is
+ * `{ cues: [], fit: "unknown" }`, never cues fitted as if nobody spoke: ask again, or without `fit` for the cues as
+ * heard. No fitted cue ends past the VOD's playable end (vod-time.js playableEnd), nor leaves its part of a joined
+ * recording (playableParts).
  */
 router.get('/:id/sounds', optionalAuth, async (req, res) => {
     try {

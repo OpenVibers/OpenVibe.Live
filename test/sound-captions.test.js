@@ -88,4 +88,58 @@ for (let t = 0; t < 3000; t++) {
     }
 }
 assert.ok(placed > 500, 'the sweep placed real cues');
-console.log('sound captions: all checks passed');
+
+// A recording joined from parts: a cue never moves across a join, early or late.
+const joinSpeech = [{ start: 45, end: 49.9 }, { start: 53, end: 56 }];
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 48, end: 49.5, text: '[laughter]' }], joinSpeech, 90, { parts: [{ start: 0, end: 50 }, { start: 50, end: 90 }] }), [],
+    'no silence left in its part: dropped, not moved over the next part');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 48, end: 49.5, text: '[laughter]' }], joinSpeech, 90), [{ start: 50.25, end: 51.75, text: '[laughter]' }],
+    'one continuous video: it may wait for the next silence');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 50.5, end: 52, text: '[applause]' }], [{ start: 51, end: 60 }], 90, { parts: [{ start: 0, end: 50 }, { start: 50, end: 90 }] }), [],
+    'not moved back into the part before');
+assert.deepStrictEqual(sc.fitToSpeech([{ start: 95, end: 96, text: '[applause]' }], [], 120, { parts: [{ start: 0, end: 50 }, { start: 50, end: 90 }] }), [],
+    'a cue in no part is not placed');
+
+// A long stream: thousands of sounds between twenty thousand lines are fitted in well under a second (the request runs
+// on the event loop, any signed-out caller can ask for a public VOD's), and each cue lands where a fit over every line
+// would put it (the reference below looks at all the lines for every cue, as the first version did).
+{
+    const { gapStart, speechSpans } = require('../server/ai/descriptions');
+    const reference = (list, lines, total) => {
+        const spans = speechSpans(lines.slice().sort((a, b) => a.start - b.start));
+        const out = [];
+        let lastEnd = 0;
+        for (const c of list.slice().sort((a, b) => a.start - b.start)) {
+            const want = Math.min(6, Math.max(1.5, c.end - c.start));
+            let best = null;
+            for (const len of want > 1.5 ? [want, 1.5] : [1.5]) {
+                const start = gapStart(c.start, len, spans, total, lastEnd + (out.length ? 0.1 : 0), { earliest: c.start - 1, latest: c.start + 8 });
+                if (start != null && (!best || Math.abs(start - c.start) < Math.abs(best.start - c.start))) best = { start, len };
+            }
+            if (!best) continue;
+            out.push({ start: Math.round(best.start * 100) / 100, end: Math.min(Math.round((best.start + best.len) * 100) / 100, total), text: c.text });
+            lastEnd = out[out.length - 1].end;
+        }
+        return out;
+    };
+    const lines = [];
+    let t = 0;
+    for (let i = 0; i < 19999; i++) { lines.push({ start: t, end: t + 2 }); t += 5; }
+    const many = [];
+    for (let i = 0; i < 4000; i++) many.push({ start: (i / 4000) * t, end: (i / 4000) * t + 1.5, text: '[laughter]' });
+    const began = process.hrtime.bigint();
+    const out = sc.fitToSpeech(many, lines, t + 10);
+    const ms = Number(process.hrtime.bigint() - began) / 1e6;
+    assert.strictEqual(out.length, 4000);
+    assert.ok(ms < 400, `fitted 4000 cues over 19999 lines in ${Math.round(ms)} ms`);
+    assert.deepStrictEqual(out.slice(0, 300), reference(many.slice(0, 300), lines.filter((l) => l.start < 300 * t / 4000 + 30), t + 10), 'the long stream fits as over every line');
+    seed = 29;
+    for (let n = 0; n < 2000; n++) {
+        const ls = [];
+        let x = rnd() * 2;
+        for (let i = 0; i < 12; i++) { const a = x + rnd() * 3; const b = a + 0.2 + rnd() * 4; ls.push({ start: a, end: b }); x = b - rnd() * 0.6; }
+        const total = 30 + rnd() * 30;
+        const input = [0, 1, 2, 3, 4].map(() => { const a = rnd() * total; return { start: a, end: a + rnd() * 7, text: '[laughter]' }; });
+        assert.deepStrictEqual(sc.fitToSpeech(input, ls, total), reference(input, ls, total), `case ${n}: the same as over every line`);
+    }
+}

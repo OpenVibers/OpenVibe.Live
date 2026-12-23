@@ -208,4 +208,19 @@ function playableEnd(vod, mapping) {
     return Number.isFinite(out) && out > 0 ? out : null;
 }
 
-module.exports = { inVodTime, mappingVerified, clockMapping, resolveMapping, spansInVodTime, playableEnd };
+/**
+ * A joined recording's parts as [{ start, end }] in its own time, from the same resolution, or null for a VOD that
+ * is one piece of video. A cue fitted between spoken lines stays inside its part, as inVodTime clips it there: across
+ * a join the video jumps to another moment of the stream (a reconnect, minutes later).
+ */
+function playableParts(vod, mapping) {
+    if (!joinedRecording(vod)) return null;
+    const out = [];
+    for (const pt of (mapping && Array.isArray(mapping.parts) ? mapping.parts : [])) {
+        const start = finite(pt.start_sec), dur = finite(pt.duration_sec);
+        if (start != null && dur != null && start >= 0 && dur > 0) out.push({ start, end: start + dur });
+    }
+    return out.sort((a, b) => a.start - b.start);
+}
+
+module.exports = { inVodTime, mappingVerified, clockMapping, resolveMapping, spansInVodTime, playableEnd, playableParts };

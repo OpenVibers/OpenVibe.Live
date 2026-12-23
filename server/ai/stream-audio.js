@@ -499,6 +499,16 @@ function spooledStreamIds() {
     } catch { return []; }
 }
 
+/**
+ * Does this stream still have audio waiting for the transcriber (a live capture, or the tail drained after it ended)?
+ * Until it is drained its timeline's speech is not complete. Reads the directory only: unlike pendingSegments it never
+ * drops a segment. A directory that cannot be read for another reason than being gone counts as waiting.
+ */
+function hasPendingAudio(streamId) {
+    try { return fs.readdirSync(spoolDir(streamId)).some((n) => /^seg-\d{6}\.wav$/.test(n)); }
+    catch (err) { return !(err && err.code === 'ENOENT'); }
+}
+
 /** Remove a stream's whole spool directory (call when the stream ends). */
 function purgeSpool(streamId) {
     _startedHere.delete(streamId);
@@ -511,6 +521,6 @@ function purgeSpool(streamId) {
 module.exports = {
     captureAudioChunk,
     startContinuousCapture, stopContinuousCapture, stopAllCaptures, isCapturing,
-    pendingSegments, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
+    pendingSegments, hasPendingAudio, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
     SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource,
 };

@@ -27,6 +27,14 @@ const VODS = {
     105: { id: 105, app_id: 'live', user_id: 3, stream_id: 504, title: 'Nobody speaks', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
     106: { id: 106, app_id: 'live', user_id: 3, stream_id: 505, title: 'History only', visibility: 'public', is_public: 1, status: 'ready' },
     107: { id: 107, app_id: 'live', user_id: 3, stream_id: 506, title: 'No end', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
+    // A recording joined from two parts (stream 0-50 s, then 70-110 s after a reconnect), a VOD still recording, and a
+    // finished VOD whose stream still has audio waiting for the transcriber.
+    108: { id: 108, app_id: 'live', user_id: 3, stream_id: 507, title: 'Joined', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 90,
+        recording: { id: 'rec-108', vod_id: 108, hls_url: 'joined.m3u8', parts: [
+            { vod_id: 108, start_ms: 0, duration_ms: 50000, stream_offset_ms: 0 },
+            { vod_id: 109, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
+    110: { id: 110, app_id: 'live', user_id: 3, stream_id: 508, title: 'Still recording', visibility: 'public', is_public: 1, status: 'recording', is_recording: 1, duration_seconds: 30 },
+    111: { id: 111, app_id: 'live', user_id: 3, stream_id: 509, title: 'Tail pending', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
 };
 const CLIPS = {
     200: { id: 200, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Public clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
@@ -57,7 +65,7 @@ function cuesOf(vtt) {
         .run(4, 'bob', 'bob', 'b'.repeat(32));
     const alice = 3;
     for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream'], [502, 'Two views'], [503, 'Re-pointed'],
-        [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end']]) {
+        [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending']]) {
         await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'irl', 'rtmp', 1, ov_now())`)
             .run(id, alice, title);
     }
@@ -97,6 +105,17 @@ function cuesOf(vtt) {
     ]);
     await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail) VALUES (?, 'part', ?, ?, ?, ?)`,
         [505, 100, 130, 106, JSON.stringify({ part: 1 })]);
+    await db.addTimelineEvents([
+        // VOD 108: a laugh during the last line of part 1 (stream 45-49.9 s); part 2 opens in silence.
+        { stream_id: 507, user_id: alice, kind: 'speech', start_sec: 45, end_sec: 49.9, text: 'See you after the break.' },
+        { stream_id: 507, user_id: alice, kind: 'sound', start_sec: 48, end_sec: 49, label: 'Laughter', confidence: 0.9 },
+        { stream_id: 507, user_id: alice, kind: 'speech', start_sec: 80, end_sec: 84, text: 'We are back.' },
+        // VODs 110 and 111: the transcribed audio ends at 10 s, a laugh at its last line; what follows is not written yet.
+        { stream_id: 508, user_id: alice, kind: 'speech', start_sec: 0, end_sec: 9.8, text: 'Hold on, one second.' },
+        { stream_id: 508, user_id: alice, kind: 'sound', start_sec: 9, end_sec: 9.5, label: 'Laughter', confidence: 0.9 },
+        { stream_id: 509, user_id: alice, kind: 'speech', start_sec: 0, end_sec: 9.8, text: 'Hold on, one second.' },
+        { stream_id: 509, user_id: alice, kind: 'sound', start_sec: 9, end_sec: 9.5, label: 'Laughter', confidence: 0.9 },
+    ]);
 
     // ── The cue builder on its own: gaps, no overlap, dedupe, and the explicit fail-closed rule ──
     const { cueList, buildVtt, gapStart } = require('../server/ai/descriptions');
@@ -250,6 +269,31 @@ function cuesOf(vtt) {
     assert.deepStrictEqual(vodTime.spansInVodTime(joined, [{ start: 45, end: 75 }, { start: 55, end: 60 }], { parts }), [{ start: 45, end: 50 }, { start: 50, end: 55 }]);
     assert.strictEqual(vodTime.playableEnd(joined, { parts }), 90);
     assert.strictEqual(vodTime.spansInVodTime(joined, [{ start: 1, end: 2 }], { parts: [parts[0], { ...parts[1], stream_offset_sec: null }] }), null);
+
+    // A fitted cue stays in the part it was heard in: the laugh at 48 s of part 1 used to move to 50.25 s, over part 2
+    // (stream 70 s, twenty seconds and a reconnect later), where inVodTime never lets a cue reach.
+    const across = await fitOf(108);
+    assert.strictEqual(across.fit, 'speech');
+    assert.deepStrictEqual(across.cues, [], 'no silence left in part 1 after the laugh: dropped, not moved into part 2');
+    assert.deepStrictEqual(vodTime.playableParts(VODS[108], await vodTime.resolveMapping(VODS[108])), [{ start: 0, end: 50 }, { start: 50, end: 90 }]);
+
+    // Speech still being written is not known speech: the laugh used to be fitted at 10.15 s, on audio not transcribed yet.
+    const recording = await fitOf(110);
+    assert.deepStrictEqual([recording.fit, recording.cues], ['unknown', []], 'a VOD still recording: its speech is not all known yet');
+    assert.match(recording.headers['cache-control'], /no-store/);
+    const audio = require('../server/ai/stream-audio');
+    const fs = require('fs');
+    assert.strictEqual(audio.hasPendingAudio(509), false, 'no spool: nothing waits');
+    fs.mkdirSync(audio.spoolDir(509), { recursive: true });
+    fs.writeFileSync(require('path').join(audio.spoolDir(509), 'seg-000001.wav'), '');
+    try {
+        assert.strictEqual(audio.hasPendingAudio(509), true);
+        const tail = await fitOf(111);
+        assert.deepStrictEqual([tail.fit, tail.cues], ['unknown', []], 'audio waiting for the transcriber: unknown, asked again');
+        assert.strictEqual(fs.readdirSync(audio.spoolDir(509)).length, 1, 'asking never touches the spool');
+    } finally { audio.purgeSpool(509); }
+    const drained = await fitOf(111);
+    assert.deepStrictEqual([drained.fit, drained.cues], ['speech', [{ start: 10.15, end: 11.65, text: '[laughter]' }]], 'transcribed to the end: fitted');
 
     server.close();
     console.log('audio description: all checks passed');
