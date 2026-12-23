@@ -651,10 +651,14 @@ router.get('/oauth/status', requireAuth, async (req, res) => {
                 // Raised by each successful sign-in only: the sheet shows "signed in at …" when it goes up, never for a
                 // link that was already saved (public/js/restream-link-proof.js).
                 generation: conn && conn.generation != null ? Number(conn.generation) : null,
+                // A link removed and made again is a new row whose generation starts again at 1: the row tells them apart.
+                connection_id: conn ? Number(conn.id) : null,
                 live_message: conn && conn.live_status === 'not_enabled' ? platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE : null,
             };
         })));
-        res.json({ platforms });
+        // Whom this answer is for (the caller): a page whose account changed while it was on its way never takes it
+        // as the new account's starting point.
+        res.json({ user_id: req.user.id, platforms });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load OAuth status' });
     }
@@ -798,6 +802,7 @@ router.get('/oauth/:platform/callback', async (req, res) => {
             username: info.platform_username,
             // Proof that this sign-in came back: the generation it wrote, and when.
             generation: conn && conn.generation != null ? Number(conn.generation) : null,
+            connection_id: conn ? Number(conn.id) : null,
             linked_at: new Date().toISOString(),
             needsManualKey: info.needsManualKey,
             live_status: liveStatus,

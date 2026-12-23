@@ -5032,6 +5032,7 @@ let _wsOAuthStatus = null; // { platform: { configured, connected, username, pro
 let _wsRestreamEditDestId = null; // the destination the edit form is changing, for Retry
 const _wsRestreamLinkProof = {}; // platform → proof of a sign-in that came back in this page (restream-link-proof.js)
 let _wsOAuthStatusFor; // the account _wsOAuthStatus was loaded for
+let _wsOAuthStatusFeed = null; // keeps an older /oauth/status answer from replacing a newer one (restream-link-proof.js)
 
 /** "Signed in as … at 14:02" for a sign-in that came back now; '' for a link saved earlier. */
 function _wsFreshLinkLine(platform, st) {
@@ -5044,11 +5045,16 @@ function _wsFreshLinkLine(platform, st) {
 
 // ── Per-platform OAuth "Connect" (Twitch / YouTube / Kick) ──────────────
 async function _wsLoadOAuthStatus() {
+    const L = window.OVRestreamLink;
+    if (!_wsOAuthStatusFeed && L && L.statusFeed) _wsOAuthStatusFeed = L.statusFeed();
+    const ticket = _wsOAuthStatusFeed ? _wsOAuthStatusFeed.ask(currentUser?.id) : null;
     try {
         const data = await api('/restream/oauth/status');
+        const taken = _wsOAuthStatusFeed ? _wsOAuthStatusFeed.take(ticket, data, currentUser?.id) : { statusFor: currentUser?.id ?? null };
+        if (!taken) return _wsOAuthStatus; // an answer asked for later is already shown
         _wsOAuthStatus = {};
         (data.platforms || []).forEach(p => { _wsOAuthStatus[p.platform] = p; });
-        _wsOAuthStatusFor = currentUser?.id ?? null;
+        _wsOAuthStatusFor = taken.statusFor;
     } catch (err) {
         _wsOAuthStatus = _wsOAuthStatus || {};
     }

@@ -33,7 +33,19 @@
     async function loadEndpoint() { if (!D.slot) return; try { const d = await api(`/streams/managed/${D.slot.id}/profile`); D.key = d.stream_key || D.slot.stream_key || null; D.rtmpUrl = d.rtmp_url || 'rtmp://openvibe.live/live'; D.whipBase = (d.whip_url_base || location.origin).replace(/\/$/, ''); } catch { D.key = D.slot.stream_key || null; D.rtmpUrl = 'rtmp://openvibe.live/live'; D.whipBase = location.origin; } }
     async function loadDests() { if (!D.slot) return; try { const d = await api(`/restream/destinations?managed_stream_id=${D.slot.id}`); D.dests = (d.destinations || []).filter(x => !x.managed_stream_id || x.managed_stream_id === D.slot.id); } catch { D.dests = []; } try { const r = await api(`/robotstreamer/integration?managed_stream_id=${D.slot.id}`); D.rs = r && r.integration && (r.integration.robot_id || r.integration.stream_name) ? r.integration : null; } catch { D.rs = null; } await loadOAuth(); }
     /** Which platforms this server can do OAuth for, and which the reader has already linked. */
-    async function loadOAuth() { try { const d = await api('/restream/oauth/status'); D.oauth = {}; for (const p of (d.platforms || [])) D.oauth[p.platform] = p; D.oauthFor = meId(); } catch { D.oauth = {}; D.oauthFor = undefined; } return D.oauth; }
+    let oauthFeed = null; // an older /oauth/status answer never replaces a newer one (restream-link-proof.js)
+    async function loadOAuth() {
+        const L = LINK();
+        if (!oauthFeed && L && L.statusFeed) oauthFeed = L.statusFeed();
+        const ticket = oauthFeed ? oauthFeed.ask(meId()) : null;
+        try {
+            const d = await api('/restream/oauth/status');
+            const taken = oauthFeed ? oauthFeed.take(ticket, d, meId()) : { statusFor: meId() };
+            if (!taken) return D.oauth;
+            D.oauth = {}; for (const p of (d.platforms || [])) D.oauth[p.platform] = p; D.oauthFor = taken.statusFor;
+        } catch { if (!oauthFeed || oauthFeed.take(ticket, null, meId())) { D.oauth = {}; D.oauthFor = undefined; } }
+        return D.oauth;
+    }
 
     /**
      * Open a platform's OAuth popup and wait for it to come back.
