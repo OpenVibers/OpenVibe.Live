@@ -164,7 +164,10 @@ function _setHeroAudience(copy, phrase) {
     copy.audience.node.textContent = phrase;
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
-    if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    if (act) {
+        act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+        act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+    }
     // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
     // screen moves (Chrome counted the old " for " as a layout shift).
     for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);

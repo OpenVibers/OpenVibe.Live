@@ -126,6 +126,7 @@
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
         "/js/stream-player.js",
+        "/js/clip-editor.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"
@@ -385,6 +386,9 @@
       ]
     },
     "money": {
+      "css": [
+        "/css/features/money.css"
+      ],
       "js": [
         "/js/vibes.js",
         "/js/opencoins.js"

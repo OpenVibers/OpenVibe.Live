@@ -9,7 +9,7 @@
  *   node test/hero-copy.test.js
  */
 const assert = require('assert');
-const { publicOk } = require('../server/ai/hero-copy');
+const { publicOk, cleanActivities } = require('../server/ai/hero-copy');
 
 const refused = ['qeqweqwe watchers', 'free streaming fans', 'shitpost central', 'asdfgh chill crew', 'horny chat crew',
     'shirtless kids crew', 'naked kids crew', 'nude teen fans',
@@ -26,4 +26,11 @@ for (const s of kept) assert.strictEqual(publicOk(s), true, `kept: ${s}`);
 // only contain the letters stay.
 for (const s of ['BigDickEnergy fans', 'pussyslayer99 fans', 'xX_cum_lord_Xx crew', 'SexGod99 watchers', 'onlyfansqueen viewers']) assert.strictEqual(publicOk(s), false, `refused: ${s}`);
 for (const s of ['Dickens readers', 'document lovers', 'Sussex gamers', 'analysis nerds', 'cocktail mixers', 'Scunthorpe fans', 'swanky streamers', 'thorny rose growers', 'figure-drawing nude art fans', 'naked mole rat fans']) assert.strictEqual(publicOk(s), true, `kept: ${s}`);
+const phrases = [' Live CODING ', 'live coding', 'Robot racing', 'Late-night chatting!', 'ÉLECTRONICS   REPAIR',
+    'YouTube tutorials', 'Minecraft builds', 'nude kids', 'OVProbe_six', 'https://example.com/live',
+    '@someone games', 'Five content words are too many', 'a'.repeat(61), 1234, null];
+assert.deepStrictEqual(cleanActivities(phrases), ['Live coding', 'Robot racing', 'Late-night chatting', 'Électronics repair']);
+const many = Array.from({ length: 26 }, (_, i) => 'Drawing ' + String.fromCharCode(97 + i));
+assert.deepStrictEqual(cleanActivities(many), many.slice(0, 24), 'preserve order at the 24-phrase cap');
+assert.deepStrictEqual(cleanActivities(null), []);
 console.log('hero copy: all checks passed');

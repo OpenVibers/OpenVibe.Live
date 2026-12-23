@@ -2,7 +2,7 @@
 // 12-21 (review of #1612 on 33f70190): a look the AI viewers pay for, through the real engine fences, the real memory
 // pipeline (stream-memory-job, ai-analysis) and the real ai-service, on the real test database. Only the edges leave
 // the process: the frame grab and OpenVibe.AI's POST /api/v1/runs are fakes the test holds open or answers.
-//   1. a legacy Off (vision_enabled 0) stays Off; only a row that never chose (NULL, migration 0076) takes the
+//   1. a legacy Off (vision_enabled 0) stays Off; only a row that never chose (NULL, migration 0077) takes the
 //      periodic default; a legacy opt-in and a saved policy keep their meaning
 //   2. the streamer's daily cap holds the look's frame AND overview runs (OpenVibe.AI's per-streamer cap covers only
 //      live.viewers.*): a look reserves room for both before its grab (review of #1612 on 93a58326), so no grab and no
