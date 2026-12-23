@@ -96,7 +96,11 @@ async function until(cond, what) {
     aiService.structured = async (workflow, input, opts) => {
         runs.push({ workflow, opts });
         if (workflow !== 'live.stream.describe_frame') return null;
-        await aiService.meter({ status: 'succeeded', usage: { cost_usd: 0.0042, tokens_in: 900, tokens_out: 60 }, provenance: { model: 'vision-test' } }, opts.meter);
+        // As the real structured(): meter the run, then tell its payer what it is known to have cost (a look's held
+        // ceiling in ai_usage is settled to that cost).
+        const r = { status: 'succeeded', usage: { cost_usd: 0.0042, tokens_in: 900, tokens_out: 60 }, provenance: { model: 'vision-test' } };
+        const recorded = await aiService.meter(r, opts.meter);
+        if (typeof opts.onSettled === 'function') opts.onSettled(r, recorded ? { known: true, cost: 0.0042 } : { known: false });
         return { description: 'a cutting board with garlic and pork', tags: ['cooking'] };
     };
     const vision = require('../server/ai/stream-vision');
@@ -139,7 +143,9 @@ async function until(cond, what) {
     await until(() => logs.some((e) => e.event === 'vision'), 'the periodic look logged');
     assert.deepStrictEqual(logs.filter((e) => e.event === 'vision').map((e) => e.reason), ['periodic frame analyzed']);
     const look = runs.find((r) => r.workflow === 'live.stream.describe_frame');
-    assert.deepStrictEqual(look.opts.meter, { kind: 'stream_memory', role: 'vision', ownerUserId: U, source: 'ai_viewers', provider: 'openvibe-ai', paidFailures: true }, 'the look is metered to the streamer as AI viewers (a paid failure too)');
+    // held: its ceiling was written to ai_usage before it was sent, and its known cost replaces it (no second row).
+    assert.deepStrictEqual(look.opts.meter, { kind: 'stream_memory', role: 'vision', ownerUserId: U, source: 'ai_viewers', provider: 'openvibe-ai', paidFailures: true, held: true }, 'the look is metered to the streamer as AI viewers (a paid failure too)');
+    assert.ok(/^live\.look\./.test(look.opts.idempotencyKey || '') && Number(look.opts.maxCostUsd) > 0, 'sent with its idempotency key and ceiling');
     assert.ok(!look.opts.credentialSubject, 'on the site\'s AI');
     assert.ok(Math.abs(await db.getAiCostTodayForUser(U, 'ai_viewers') - 0.0042) < 1e-9, 'the streamer\'s AI-viewer spend today counts the look (their daily cap applies)');
     assert.ok(w.lastPeriodicVisionAt > 0);
