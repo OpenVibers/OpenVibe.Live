@@ -35,6 +35,13 @@ const VODS = {
             { vod_id: 109, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
     110: { id: 110, app_id: 'live', user_id: 3, stream_id: 508, title: 'Still recording', visibility: 'public', is_public: 1, status: 'recording', is_recording: 1, duration_seconds: 30 },
     111: { id: 111, app_id: 'live', user_id: 3, stream_id: 509, title: 'Tail pending', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
+    // Descriptions on videos recorded in parts: VOD 112 is the second part of its stream (stream 600-660 s), VOD 114 a
+    // recording joined from two parts (stream 0-50 s, then 70-110 s after a reconnect).
+    112: { id: 112, app_id: 'live', user_id: 3, stream_id: 510, title: 'Part two', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
+    114: { id: 114, app_id: 'live', user_id: 3, stream_id: 511, title: 'Joined, described', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 90,
+        recording: { id: 'rec-114', vod_id: 114, hls_url: 'joined-114.m3u8', parts: [
+            { vod_id: 114, start_ms: 0, duration_ms: 50000, stream_offset_ms: 0 },
+            { vod_id: 115, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
 };
 const CLIPS = {
     200: { id: 200, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Public clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
@@ -65,7 +72,8 @@ function cuesOf(vtt) {
         .run(4, 'bob', 'bob', 'b'.repeat(32));
     const alice = 3;
     for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream'], [502, 'Two views'], [503, 'Re-pointed'],
-        [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending']]) {
+        [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending'],
+        [510, 'Part two'], [511, 'Joined, described']]) {
         await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'irl', 'rtmp', 1, ov_now())`)
             .run(id, alice, title);
     }
@@ -294,6 +302,54 @@ function cuesOf(vtt) {
     } finally { audio.purgeSpool(509); }
     const drained = await fitOf(111);
     assert.deepStrictEqual([drained.fit, drained.cues], ['speech', [{ start: 10.15, end: 11.65, text: '[laughter]' }]], 'transcribed to the end: fitted');
+
+    // ── Descriptions in a video recorded in parts: both ends of each spoken line move into the VOD's time ──
+    await db.addTimelineEvents([
+        // VOD 112 (its part is stream 600-660 s): lines at 0-4 s and 8-20 s of the VOD.
+        { stream_id: 510, user_id: alice, vod_id: 112, kind: 'speech', start_sec: 600, end_sec: 604, text: 'Welcome back.' },
+        { stream_id: 510, user_id: alice, vod_id: 112, kind: 'speech', start_sec: 608, end_sec: 620, text: 'Now the second half of the build.' },
+        // VOD 114: the last line of part 1 runs to its end; part 2 opens in silence and speaks from 60 s of the VOD.
+        { stream_id: 511, user_id: alice, kind: 'speech', start_sec: 30, end_sec: 49.9, text: 'See you after the break.' },
+        { stream_id: 511, user_id: alice, kind: 'speech', start_sec: 80, end_sec: 84, text: 'We are back.' },
+    ]);
+    await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail) VALUES (?, 'part', ?, ?, ?, ?)`,
+        [510, 600, 660, 112, JSON.stringify({ part: 2 })]);
+    await db.addStreamMemory({ stream_id: 510, user_id: alice, offset_seconds: 605, description: 'A person in a red coat opens a blue door.' });
+    await db.addStreamMemory({ stream_id: 510, user_id: alice, offset_seconds: 610, description: 'A dog sleeps on the sofa.' });
+    await db.addStreamMemory({ stream_id: 511, user_id: alice, offset_seconds: 40, description: 'The streamer waves goodbye.' });
+    await db.addStreamMemory({ stream_id: 511, user_id: alice, offset_seconds: 75, description: 'A cat walks past the camera.' });
+    // Each line's end used to stay in stream time (0-604 s, 8-620 s), so the speech covered the whole 60 s video and the
+    // VOD had no description at all. Now the door is told in the silence after 4 s, the dog after the line ends at 20 s.
+    const part2 = await get('/api/vods/112/descriptions.vtt');
+    assert.strictEqual(part2.status, 200, 'a later part of a stream is described');
+    const part2Cues = cuesOf(part2.body);
+    assert.deepStrictEqual(part2Cues.map((c) => [c.text.split(' ').slice(0, 3).join(' '), c.start]), [['A person in', 4.496], ['A dog sleeps', 20.35]]);
+    for (const cue of part2Cues) {
+        for (const s of [{ start: 0, end: 4 }, { start: 8, end: 20 }]) assert.ok(cue.end <= s.start || cue.start >= s.end, `${cue.text} stays off speech ${s.start}-${s.end}`);
+    }
+    // A joined recording: the goodbye (part 1, during its last line) used to be moved to 50.25 s, into part 2, over a
+    // scene twenty seconds and a reconnect later. With no silence left in part 1 it is dropped; part 2's cat is told.
+    const joinedVtt = await get('/api/vods/114/descriptions.vtt');
+    assert.strictEqual(joinedVtt.status, 200);
+    assert.deepStrictEqual(cuesOf(joinedVtt.body).map((c) => [c.text, c.start]), [['A cat walks past the camera.', 55]], 'no description crosses a join');
+
+    // Speech that is not known never reads as silence: no track, rather than one that may talk over someone.
+    await db.addStreamMemory({ stream_id: 506, user_id: alice, offset_seconds: 10, description: 'A lamp turns on.' });
+    assert.strictEqual((await get('/api/vods/107/descriptions.vtt')).status, 404, 'a spoken line with no end: no track');
+    try {
+        db.getTimeline = async () => { throw new Error('read failed'); };
+        assert.strictEqual((await get('/api/vods/100/descriptions.vtt')).status, 404, 'a failed speech read: no track, not a track placed as if nobody spoke');
+        assert.strictEqual((await get('/api/clips/200/descriptions.vtt')).status, 404, 'the same for a clip');
+    } finally { db.getTimeline = realTimeline; }
+    assert.strictEqual((await get('/api/vods/100/descriptions.vtt')).status, 200, 'the read works again: the track is back');
+    assert.strictEqual((await get('/api/clips/200/descriptions.vtt')).status, 200);
+    await db.addStreamMemory({ stream_id: 509, user_id: alice, offset_seconds: 12, description: 'A lamp turns on.' });
+    fs.mkdirSync(audio.spoolDir(509), { recursive: true });
+    fs.writeFileSync(require('path').join(audio.spoolDir(509), 'seg-000002.wav'), '');
+    try {
+        assert.strictEqual((await get('/api/vods/111/descriptions.vtt')).status, 404, 'audio waiting for the transcriber: no track yet');
+    } finally { audio.purgeSpool(509); }
+    assert.strictEqual((await get('/api/vods/111/descriptions.vtt')).status, 200, 'transcribed to the end: described');
 
     server.close();
     console.log('audio description: all checks passed');
