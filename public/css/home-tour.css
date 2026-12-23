@@ -509,10 +509,7 @@ html[data-ov-motion=off] .ovg-join-caret { animation: none; }
 #page-home .cta-section-label i,
 #page-home .cta-method-icon,
 #page-home .tour-node-ico,
-#page-home .ovg-join-ico,
-#page-home .hero-links .hb-ico,
-#page-home .hero-links .hb:hover .hb-ico,
-#page-home .hero-links .hb:focus-visible .hb-ico {
+#page-home .ovg-join-ico {
     background: none !important; border: 0 !important; box-shadow: none !important; border-radius: 0 !important;
 }
 #page-home .section-header h2 > i:first-child:not(.live-dot) { font-size: 1.15rem; }
@@ -522,5 +519,3 @@ html[data-ov-motion=off] .ovg-join-caret { animation: none; }
 #page-home .cta-method-icon { font-size: 1.55rem; color: var(--accent-light, var(--accent)); }
 #page-home .tour-node-ico { font-size: 1.1rem; }
 #page-home .ovg-join-ico { font-size: 0.95rem; color: var(--accent-light, var(--accent)); }
-#page-home .hero-links .hb-ico { font-size: 1.05rem; color: var(--c); }
-#page-home .hero-links .hb:hover .hb-ico, #page-home .hero-links .hb:focus-visible .hb-ico { color: var(--c); }
