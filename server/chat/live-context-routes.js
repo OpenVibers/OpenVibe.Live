@@ -561,22 +561,8 @@ effectsRouter.post('/bench-vote', async (req, res) => {
         res.status(503).json({ ok: false, message: 'Bench could not count that vote.' });
     }
 });
-// What a refusal from Bot means, in chat words (Bot's codes, OpenVibe.Bot docs/protocol.md §2).
-const ROBOT_REFUSALS = {
-    'bot.not_an_operator': 'You cannot drive this robot. Its owner decides who may. If it takes turns, type !drive to get in line.',
-    'bot.not_your_turn': 'It is not your turn at the robot yet.',
-    'bot.turn_budget': 'You have used this turn\'s presses. You can still drive until the turn ends.',
-    'bot.robot_not_ready': 'Your turn is paused and keeps its time: the robot is not ready.',
-    'bot.not_a_queue': 'This robot does not take turns: its owner decides who drives.',
-    'bot.sign_in': 'Sign in to take a turn driving the robot.',
-    'bot.cooldown': null,
-    'bot.device_offline': 'The robot is offline.',
-    'bot.command_not_allowed': 'This robot does not do that.',
-    'bot.unknown_actuator': 'This robot does not do that.',
-    'bot.robot_not_found': 'This channel\'s robot no longer exists.',
-};
-// bot.command_not_allowed for a camera word when it is the owner's allowlist, not the robot (chatLook.unsupported).
-const LOOK_NOT_ALLOWED = 'The robot\'s owner does not let you move its camera.';
+// What a refusal from Bot means, in chat words: server/bot/robot-refusals.js (the deck's head presets say the same).
+const { ROBOT_REFUSALS, refusalWords } = require('../bot/robot-refusals');
 async function pressButton(bot, robotId, subject, name) {
     const key = `${robotId}:${name}`;
     const press = (hold) => bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, kind: 'button', value: hold ? { name, state: 'down' } : { name }, ...(hold ? { ms: CHAT_ROBOT_MS } : {}) });
@@ -700,8 +686,7 @@ effectsRouter.post('/hardware', async (req, res) => {
         if (err instanceof chatLook.LookSuperseded) return res.json({ ok: false, reason: err.code });
         if (err instanceof bot.BotRefusal) {
             // A look refused to this viewer is said as theirs, not as something the robot cannot do (review of 0b327ad8).
-            const message = mapped.kind === 'look' && err.code === 'bot.command_not_allowed' && !chatLook.unsupported(err) ? LOOK_NOT_ALLOWED
-                : Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, err.code) ? ROBOT_REFUSALS[err.code] : (err.message || 'The robot refused that.');
+            const message = refusalWords(err, { look: mapped.kind === 'look' });
             return res.json({ ok: false, reason: err.code, ...(message ? { message } : {}) });
         }
         return res.json({ ok: false, reason: 'robot_unavailable', message: 'The robot service did not answer. Try again in a moment.' });

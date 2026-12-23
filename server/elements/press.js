@@ -190,23 +190,34 @@ async function send({ channel, presser, user, row, element, live, action, pressI
     }
 }
 
+// Only what the robot confirmed is a success, as on chat's path (live-context-routes.js): Bot's `nack` (the robot said
+// no, so nothing moved) or `expired` (no answer in time) fails the action, so the press is not announced and its points
+// go back (review of df58d1ec).
+function confirmed(answer) {
+    const result = answer && answer.result !== undefined ? answer.result : null;
+    if (result === 'ack') return { ok: true, result };
+    return {
+        ok: false, result, code: (answer && answer.code) || `robot_${result || 'unconfirmed'}`,
+        message: result === 'expired' ? 'The robot did not answer in time.' : 'The robot did not do that.',
+    };
+}
+
 // A look that a newer one (chat's or the deck's) overtook was still carried out: Bot acked its first command.
 async function robotLook(robotId, subject, where) {
     const chatLook = require('../bot/chat-look');
     try {
-        const answer = await chatLook.look(bot, robotId, subject, where);
-        return { ok: true, result: answer && answer.result !== undefined ? answer.result : null };
+        return confirmed(await chatLook.look(bot, robotId, subject, where));
     } catch (e) {
         if (e instanceof chatLook.LookSuperseded) return { ok: true, result: 'superseded' };
-        if (e instanceof bot.BotRefusal) return { ok: false, message: e.message || 'The robot refused it.', code: e.code };
+        // Bot's refusal in the words chat's camera words use (not your turn, the owner's allowlist …); a cooldown keeps Bot's.
+        if (e instanceof bot.BotRefusal) return { ok: false, message: require('../bot/robot-refusals').refusalWords(e, { look: true }) || e.message || 'The robot refused it.', code: e.code };
         return { ok: false, message: 'The robot is not reachable right now.' };
     }
 }
 
 async function robotCommand(robotId, subject, body) {
     try {
-        const answer = await bot.command(robotId, subject, { id: `el_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`, ...body });
-        return { ok: true, result: answer && answer.result !== undefined ? answer.result : null };
+        return confirmed(await bot.command(robotId, subject, { id: `el_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`, ...body }));
     } catch (e) {
         if (e instanceof bot.BotRefusal) return { ok: false, message: e.message || 'The robot refused it.', code: e.code };
         return { ok: false, message: 'The robot is not reachable right now.' };

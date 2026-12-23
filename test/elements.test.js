@@ -49,7 +49,7 @@ console.warn = () => {};
     delivery.message = async (body) => { sent.chat.push(body); return 900 + sent.chat.length; };
     delivery.event = async (target, frame, opts) => { sent.events.push({ target, frame, opts }); return {}; };
     overlay.emit = async (args) => { sent.alerts.push(args); return { id: `a${sent.alerts.length}` }; };
-    bot.command = async (...args) => { sent.bots.push(args); if (sent.botRefuse) throw new bot.BotRefusal('bot.not_an_operator', 'you are not an operator on this robot', 403); return { result: { ok: true } }; };
+    bot.command = async (...args) => { sent.bots.push(args); if (sent.botRefuse) throw new bot.BotRefusal('bot.not_an_operator', 'you are not an operator on this robot', 403); return { id: args[2].id, result: 'ack' }; };
     bot.role = async (robotId, subject) => (subject === BOB ? 'operator' : null);
     permissions.isChannelModerator = async () => false;
     billing.entitlementOf = async () => ({ active: false, via: 'billing' });
@@ -346,6 +346,70 @@ console.warn = () => {};
         assert.equal(old.err && old.err.code, 'look.superseded', `the older centre is superseded by the deck's look: ${JSON.stringify(old)}`);
         const tilts = sent.bots.filter((a) => a[2].value.name === 'tilt').map((a) => [a[1], a[2].value.value]);
         assert.deepEqual(tilts, [[CID, 0], [BOB, 1]], 'the old centre never sends its tilt 0 again after the deck\'s up');
+        bot.command = stubbed;
+        await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);
+    }
+
+    // ── Only what the robot confirmed is a paid success (review of df58d1ec) ──
+    // Bot's `nack` (the robot said no: nothing moved) or `expired` (no answer in time) fails the action like a refusal:
+    // the press is not announced and the points go back, as chat's path says it failed.
+    {
+        reset();
+        const ROBOT = 'rob_01J8Z4M2Q0R7T9YV3K6N8P1W2Z';
+        await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run(ROBOT, channel.id);
+        const stubbed = bot.command;
+        let answer = 'nack';
+        bot.command = async (...args) => {
+            sent.bots.push(args);
+            if (args[2].kind === 'actuator' && !['pan', 'tilt'].includes(args[2].value.name)) throw new bot.BotRefusal('bot.unknown_actuator', 'no such actuator', 422);
+            // Centre's pan is acked, its tilt answered `answer`: a look the robot did not finish.
+            return { id: args[2].id, result: args[2].kind === 'actuator' && args[2].value.name === 'pan' ? 'ack' : answer };
+        };
+        const paid = async (name, action) => await make({
+            name, position: 90, capabilities: [action.kind],
+            recipe: recipe({ conditions: { cost: { points: 10 }, cooldown: { per_person_seconds: 0 } }, actions: [action] }),
+        });
+        const centre = await paid('Centre paid', { kind: 'robot.head_preset', product: 'bot', preset: 'center' });
+        const nudge = await paid('Nudge paid', { kind: 'robot.drive_pulse', product: 'bot', direction: 'forward', ms: 300 });
+        for (const [element, result] of [[centre, 'nack'], [centre, 'expired'], [nudge, 'nack'], [nudge, 'expired']]) {
+            reset();
+            answer = result;
+            const before = await db.getChannelPoints(3, 2);
+            const r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: element.id });
+            assert.ok(sent.bots.length > 0, 'Bot was asked');
+            assert.equal(r.ok, false, `${element.name} answered ${result} is not a success: ${JSON.stringify(r)}`);
+            assert.equal(r.code, 'action');
+            assert.ok(r.message.endsWith(result === 'expired' ? 'The robot did not answer in time.' : 'The robot did not do that.'), r.message);
+            assert.equal(r.refunded, true);
+            assert.equal(r.points_spent, 0);
+            assert.equal(await db.getChannelPoints(3, 2), before, `${result}: the points go back`);
+            assert.equal(sent.alerts.length, 0, `${result}: the press is not shown on stream`);
+            assert.ok(!sent.envelopes.some((e) => e.event_type === 'live.element.pressed'), `${result}: the press is not announced`);
+        }
+        // A head preset Bot refuses says so in chat's camera-word wording, not Bot's raw text.
+        const refusing = bot.command;
+        for (const [err, words] of [
+            [new bot.BotRefusal('bot.command_not_allowed', 'actuator is not allowed for viewer', 403), 'The robot\'s owner does not let you move its camera.'],
+            [new bot.BotRefusal('bot.not_your_turn', 'subject is not the current driver', 409), 'It is not your turn at the robot yet.'],
+        ]) {
+            reset();
+            bot.command = async (...args) => { sent.bots.push(args); throw err; };
+            const r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: centre.id });
+            assert.equal(r.ok, false);
+            assert.ok(r.message.endsWith(words) && !r.message.includes(err.message), `${err.code}: ${r.message}`);
+            assert.equal(r.refunded, true);
+        }
+        bot.command = refusing;
+        // The same presses acked are paid successes.
+        answer = 'ack';
+        for (const element of [centre, nudge]) {
+            reset();
+            const before = await db.getChannelPoints(3, 2);
+            const r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: element.id });
+            assert.equal(r.ok, true, JSON.stringify(r));
+            assert.equal(r.points_spent, 10);
+            assert.equal(await db.getChannelPoints(3, 2), before - 10);
+        }
         bot.command = stubbed;
         await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);
     }
