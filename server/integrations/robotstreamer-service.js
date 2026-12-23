@@ -195,9 +195,17 @@ class RobotStreamerService {
      * Returns count if fresh (<120s), otherwise 0.
      */
     getRsViewerCount(userId, managedStreamId = null) {
+        if (!this.hasRsViewerCount(userId, managedStreamId)) return 0;
+        return this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`).count;
+    }
+
+    /**
+     * Whether RobotStreamer answered this slot's count in the last 120 s. Without one, getRsViewerCount's 0 is
+     * unknown, not nobody watching there (W3-USAGE-02 review: viewer-totals called such a total complete).
+     */
+    hasRsViewerCount(userId, managedStreamId = null) {
         const cached = this._rsViewerCounts.get(`${userId}:${managedStreamId || 0}`);
-        if (!cached || Date.now() - cached.fetchedAt > 120000) return 0;
-        return cached.count;
+        return !!cached && Date.now() - cached.fetchedAt <= 120000;
     }
 
     sanitizeIntegration(row, extras = {}) {

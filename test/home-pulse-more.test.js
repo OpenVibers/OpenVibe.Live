@@ -236,6 +236,7 @@ const H = 3600_000, D = 24 * H;
     const ben = { stream_id: 9303, viewer_count: 2, username: 'benpulse', display_name: 'Benpulse' };
     let liveChannels = [ann];
     db.getHomePulse = async () => ({ liveChannels: liveChannels.map((c) => ({ ...c })), newChannels: [] });
+    const realTotalsInfoById = totals.totalsInfoById;
     totals.totalsInfoById = async () => new Map();
     // Chat's per-stream answers: `minute` and `hour` per stream id, a number or null (no answer).
     let chat = {};
@@ -357,6 +358,43 @@ const H = 3600_000, D = 24 * H;
     assert.equal(failed.liveNow.viewer_count_complete, false, 'no place confirmed: a floor');
     totals.totalsInfoById = async () => new Map([[9301, { native: 3, external: 0, ai: 0, total: 3, complete: true }]]);
     assert.equal((await routes._buildPulse()).liveNow.viewer_count_complete, true, 'every place reported: the count');
+    // home-pulse-more::rs-unknown (W3-USAGE-02 review): through the real totals, a stream restreaming to RobotStreamer
+    // whose count has not come back in two minutes (RobotStreamer failing or slow) is not every place counted: the card
+    // says "at least", and says the count again once RobotStreamer answers.
+    const rs = require('../server/integrations/robotstreamer-service');
+    require('../server/streaming/restream-manager').getExternalViewerCountsForUser = async () => ({ total: 0, breakdown: [] });
+    require('../server/streaming/broadcast-server').getViewerCount = () => 0;
+    db.getLiveStreams = async () => [{ id: 9301, user_id: 930, managed_stream_id: 1, viewer_count: 3 }];
+    totals.totalsInfoById = realTotalsInfoById;
+    rs.chatBridges = new Map([[9301, {}]]);
+    rs._activePublish = new Set();
+    rs._rsViewerCounts.set('930:1', { count: 9, fetchedAt: Date.now() - 5 * 60_000 });
+    const liveText = async () => { context.render(await routes._buildPulse()); return document.querySelector('.pulse-fact-card').textContent.replace(/\s+/g, ' '); };
+    assert.match(await liveText(), /LIVE NOW.*3.*at least this many watching/, 'rs-unknown: RobotStreamer silent, the total is a floor');
+    rs.setRsViewerCount(930, 9, 1);
+    assert.match(await liveText(), /LIVE NOW.*12.*viewers watching/, 'rs-unknown: RobotStreamer answered, the total is the count');
+    rs.chatBridges = new Map();
+    // home-pulse-more::clips-no-count (W3-USAGE-02 review): Media's clip series answering something that is no count
+    // (negative, true, a fraction) is no answer: never "down 600%" or "up 400% on last week", and no card for a total
+    // that is no count. A whole number, as a string too, is a count.
+    for (const [series, want] of [
+        [{ total: 5, prev_total: -1 }, { count: 5, before: null }],
+        [{ total: 5, prev_total: true }, { count: 5, before: null }],
+        [{ total: 5, prev_total: 2.5 }, { count: 5, before: null }],
+        [{ total: true, prev_total: 0 }, null],
+        [{ total: 5.5, prev_total: 1 }, null],
+        [{ total: '5', prev_total: '2' }, { count: 5, before: 2 }],
+    ]) {
+        media.request = async () => series;
+        const got = await routes._buildPulse();
+        assert.deepEqual(got.clipsWeek, want, `clips-no-count: ${JSON.stringify(series)}`);
+        context.render(got);
+        const clipsCard = [...document.querySelectorAll('.pulse-fact-card')].find((c) => c.querySelector('.pulse-kicker').textContent === 'CLIPS MADE THIS WEEK');
+        const clipsText = clipsCard ? clipsCard.textContent.replace(/\s+/g, ' ') : '';
+        if (want && want.before == null) assert.match(clipsText, /clips made$/, `clips-no-count: no comparison for ${JSON.stringify(series)}: ${clipsText}`);
+        if (!want) assert.equal(clipsText, '', `clips-no-count: no card for ${JSON.stringify(series)}`);
+    }
+    assert.match([...document.querySelectorAll('.pulse-fact-card')].map((c) => c.textContent).join('|').replace(/\s+/g, ' '), /clips made · up 150% on last week/);
 
     console.log('home pulse more: the day\'s streams, the last wrap, chat, new channels and follows, each a card');
     process.exit(0);

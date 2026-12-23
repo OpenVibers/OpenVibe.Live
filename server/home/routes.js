@@ -616,8 +616,12 @@ router.get('/pulse', async (req, res) => {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
 });
-// A count an upstream answered (a number, zero included), else null: unknown is never turned into zero.
-const known = (v) => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+// A count an upstream answered (a whole number, zero included), else null: unknown is never turned into zero, and an
+// answer that is no count (negative, fractional, true or false) is no answer, as in chat-reads and media-client.
+const known = (v) => {
+    const n = v == null || v === '' || typeof v === 'boolean' ? NaN : Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
 function pulsePayload() {
     const age = Date.now() - _pulseCache.at;
     if (_pulseCache.data && age < 30_000) return _pulseCache.data;
@@ -699,7 +703,7 @@ async function buildPulse() {
     if (!require('../drill').enabled) {
         try {
             const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
-            if (series && known(series.total) != null) pulse.clipsWeek = { count: Number(series.total), before: known(series.prev_total) };
+            if (series && known(series.total) != null) pulse.clipsWeek = { count: known(series.total), before: known(series.prev_total) };
         } catch { /* no card */ }
     }
     // Watching now (12-16, the owner: people watching now across all sites): Media's liveNow total over the last
