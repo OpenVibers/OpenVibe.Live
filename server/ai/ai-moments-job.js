@@ -65,6 +65,9 @@ function _deJson(desc) {
 }
 // A capture's scene note as text, '' when it has none (no description, or an empty legacy wrapper).
 function _note(m) { return m ? _deJson(m.description) : ''; }
+// What a capture shows, for a moment's public description and title: its note without the " — heard: "…"" clause, raw
+// speech-to-text kept for the AI's own context (db.publicMemoryText). The explicit checks still read the whole note.
+function _seen(m) { return db.publicMemoryText(_note(m)); }
 // The title when the AI gives none. A frame caption's first clause, when it reads as a title: never cut off on a
 // dangling word ("…Speaking To"). Otherwise the stream's own title and the moment's time ("Fortnite! at 41:20").
 const DANGLING = /\s+(to|in|with|a|an|of|and|the|on|at|is|are|was|from|for|by|near|while|as|or|into|onto|its|his|her|their|inside|outside|behind|under|over|through|toward|towards|around|about|like|that|which|who|where|when|what|[\w-]+-like)$/i;
@@ -377,7 +380,7 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
                 const near = _nearestMemory(ctx.frames || ctx.memories, t);
                 if (!near) { console.log(`[AI-Moments] VOD ${vod.vod_id}: no frame was captured near the pick at ${_mmss(t)} — trying the objective signals instead`); if (explicit.isExplicit(j.desc, j.title)) return null; throw new Error('no frame'); }
                 // The title too: the model's words for a scene it did not see never headline the frame.
-                const seen = _note(near);
+                const seen = _seen(near);
                 const result = { offset: t, title: _groundedTitle(j.title, vod, t, seen, _speechNear(ctx.said || ctx.transcript, t)), desc: _cleanText(seen, 400), speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
                 if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
                 return _isEmptyScene(result.desc) ? null : result;
@@ -401,7 +404,7 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
         const offset = clamp(c.t);
         const near = _nearestMemory(ctx.frames || ctx.memories, offset);
         if (!near) continue;
-        const desc = _note(near);
+        const desc = _seen(near);
         if (explicit.isExplicit(near.description)) return null;   // never a moment of sexual content (server/ai/explicit.js)
         return _isEmptyScene(desc) ? null : { offset, title: _fallbackTitle(vod, offset, desc), desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, c.by) };
     }

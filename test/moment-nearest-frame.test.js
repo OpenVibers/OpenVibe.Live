@@ -226,7 +226,31 @@ const vod = { vod_id: 7, stream_id: 7, title: 'Fixture stream', duration: 7200 }
     assert.strictEqual(unseen.offset, 100, 'the paste falls back to the captured frame');
     assert.strictEqual(unseen.desc, 'A red mug sits on the desk beside the keyboard');
     assert.strictEqual(await moments.findBestMoment(vod, { flavor: 'clip' }), null, 'no clip described by nothing captured');
+
+    // A capture keeps the speech it heard as a " — heard: "…"" clause, raw speech-to-text for the AI's own context
+    // (db.publicMemoryText). A moment's description and title are public (the clip's description, the paste's text):
+    // the observation only, whichever picker chose the second.
+    const heardNote = 'A red mug sits on the desk beside the keyboard — heard: "my sister said her new address is on Elm Street"';
+    frames = [f(100, heardNote)];
+    answer = { t: 105, title: 'Mug On The Desk', desc: 'A mug on a desk' };
+    const aiHeard = await moments.findBestMoment(vod, { flavor: 'clip' });
+    assert.ok(aiHeard, 'the AI pick is kept');
+    assert.strictEqual(aiHeard.desc, 'A red mug sits on the desk beside the keyboard', 'an AI pick\'s public description has no heard clause');
+    assert.strictEqual(aiHeard.title, 'Mug On The Desk');
+    answer = { t: 105, title: 'Elm Street Address', desc: 'A mug on a desk' };
+    const aiHeardTitle = await moments.findBestMoment(vod, { flavor: 'clip' });
+    assert.ok(!/elm|address/i.test(aiHeardTitle.title), `the heard clause does not back a public title (got "${aiHeardTitle.title}")`);
     aiOn = false;
+    clipTimes = [105];
+    const signalHeard = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.strictEqual(signalHeard.desc, 'A red mug sits on the desk beside the keyboard', 'nor a signal pick\'s');
+    frames = [f(100, 'A red mug sits on the desk beside the keyboard — heard: "hello there friends"')];
+    const heardTitle = await moments.findBestMoment(vod, { flavor: 'paste' });
+    assert.ok(!/heard|hello/i.test(heardTitle.title), `a title made from the note leaves the heard clause out (got "${heardTitle.title}")`);
+    frames = [f(100, 'Black screen — heard: "brb grabbing a drink everyone"')];
+    assert.strictEqual(await moments.findBestMoment(vod, { flavor: 'paste' }), null, 'an empty scene with speech over it is still empty');
+    frames = [f(100, 'A red mug on the desk — heard: "this is basically porn"')];
+    assert.strictEqual(await moments.findBestMoment(vod, { flavor: 'paste' }), null, 'the explicit check still reads the whole note');
 
     process.stdout.write('moment-nearest-frame: ok\n');
     process.exit(0);
