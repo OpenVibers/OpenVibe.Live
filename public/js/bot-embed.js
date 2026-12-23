@@ -181,11 +181,29 @@
      * keyword and its offset). Centred when the value cannot be read.
      */
     function positionOffset(spec, free, start, end) {
+        // A length, a percentage, or the calc() of their sum a browser computes an edge offset to: Chrome reports
+        // `right 10px bottom 20px` as `calc(100% - 10px) calc(100% - 20px)`.
+        const NUM = '(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?';
+        const one = new RegExp(`^([+-]?${NUM})(%|px)?$`);
+        const term = new RegExp(`\\s*([+-])?\\s*([+-]?${NUM})(%|px)\\s*`, 'y');
         const len = (t) => {
-            const m = /^(-?\d*\.?\d+)(%|px)?$/.exec(t || '');
-            if (!m) return null;
-            const n = Number(m[1]);
-            return m[2] === '%' ? free * n / 100 : (m[2] === 'px' || n === 0 ? n : null);
+            const m = one.exec(t || '');
+            if (m) {
+                const n = Number(m[1]);
+                return m[2] === '%' ? free * n / 100 : (m[2] === 'px' || n === 0 ? n : null);
+            }
+            const c = /^calc\((.*)\)$/.exec(t || '');
+            if (!c) return null;
+            let sum = 0;
+            term.lastIndex = 0;
+            for (let first = true; term.lastIndex < c[1].length; first = false) {
+                const at = term.lastIndex;
+                const p = term.exec(c[1]);
+                if (!p || p.index !== at || (!first && !p[1])) return null;
+                const n = Number(p[2]) * (p[1] === '-' ? -1 : 1);
+                sum += p[3] === '%' ? free * n / 100 : n;
+            }
+            return Number.isFinite(sum) ? sum : null;
         };
         if (!spec.length) return free / 2;
         if (spec.length === 1) {
@@ -204,11 +222,20 @@
 
     /**
      * object-position as left and top offsets of the picture in its box (12-22, plan 84: a page that pins the picture to an
-     * edge). The computed value: one or two keywords or lengths, or edge-and-offset pairs; calc() and anything unknown fall back to the centre.
+     * edge). The computed value: one or two keywords or lengths, edge-and-offset pairs, or the calc() of a percentage and px
+     * Chrome computes an edge offset to; anything else falls back to the centre.
      */
     function objectPosition(pos, freeX, freeY) {
-        const tokens = String(pos || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-        if (!tokens.length || tokens.length > 4 || tokens.some((t) => t.includes('('))) return { x: freeX / 2, y: freeY / 2 };
+        // Split at spaces outside parentheses, so a calc() stays one token.
+        const tokens = [];
+        let depth = 0, cur = '';
+        for (const ch of String(pos || '').trim().toLowerCase()) {
+            if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            if (/\s/.test(ch) && depth === 0) { if (cur) tokens.push(cur); cur = ''; } else cur += ch;
+        }
+        if (cur) tokens.push(cur);
+        if (!tokens.length || tokens.length > 4 || depth !== 0) return { x: freeX / 2, y: freeY / 2 };
         const isY = (t) => t === 'top' || t === 'bottom';
         const isX = (t) => t === 'left' || t === 'right';
         let xs, ys;

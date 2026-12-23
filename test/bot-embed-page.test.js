@@ -503,9 +503,27 @@ async function check(name, fn) {
             assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', '100% 50%'), { x: 320, y: 0, w: 960, h: 720 });
             assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', '40px'), { x: 40, y: 0, w: 960, h: 720 });
             assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'bottom'), { x: 160, y: 0, w: 960, h: 720 });
-            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'calc(10% + 5px) 0%'), { x: 160, y: 0, w: 960, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'calc(1em + 10%) 0%'), { x: 160, y: 0, w: 960, h: 720 }, 'a calc() it cannot read: centred');
             // cover still fills the box wherever it is pinned.
             assert.deepStrictEqual(at(1280, 720, 1920, 1080, 'cover', '0% 0%'), { x: 0, y: 0, w: 1280, h: 720 });
+        });
+
+        await check('drawnRect: object-position as Chrome computes it, edge offsets turned to calc() (plan 84, 12-22)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const at = (w, h, natW, natH, fit, pos) => BotEmbed.drawnRect(R(0, 0, w, h), R(0, 0, w, h), natW, natH, fit, pos);
+            // `right 10px bottom 20px` reaches getComputedStyle() as this in Chrome 159: the picture sits 10 px from the right.
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% - 10px) calc(100% - 20px)'), { x: 630, y: 340, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'calc(10% + 5px) 0%'), { x: 37, y: 0, w: 960, h: 720 });
+            // `right -10px bottom 0`, `calc(-5px - 10%)` and `right 10.5px top 3%`, each as Chrome computes it.
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% + 10px) 100%'), { x: 650, y: 360, w: 630, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(-10% - 5px) 0px'), { x: 0, y: 0, w: 571, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% - 10.5px) 3%'), { x: 630, y: 11, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(1e-07% + 100px) 0px'), { x: 100, y: 0, w: 640, h: 360 });
+            // cover that fits exactly, moved 10 px left by a calc(): the box's last 10 px are bare.
+            assert.deepStrictEqual(at(1280, 720, 1920, 1080, 'cover', 'calc(100% - 10px) 50%'), { x: 0, y: 0, w: 1270, h: 720 });
+            // Unbalanced or unknown: the centre.
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% - 10px 50%'), { x: 320, y: 180, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% 10px) 50%'), { x: 320, y: 180, w: 640, h: 360 });
         });
 
         await check('listen(): a 1280 px window made smaller sends the portrait picture\'s new rect at once, by its object-position (plan 84, 12-22)', async () => {
