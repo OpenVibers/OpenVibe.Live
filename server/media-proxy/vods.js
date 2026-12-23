@@ -869,9 +869,13 @@ async function streamPastesOf(streamId, ownerId) {
     return rows.filter((p) => p && p.slug && p.owner_subject === subject && p.stream_ref && p.stream_ref.service === 'live' && String(p.stream_ref.id) === String(streamId));
 }
 
-async function relatedOf(vod, viewerId = null) {
+async function ownerIdOf(vod) {
     let ownerId = Number(vod.user_id) || null;
     if (!ownerId && vod.stream_id) { const s = await db.getStreamById(vod.stream_id).catch(() => null); ownerId = s ? Number(s.user_id) : null; }
+    return ownerId;
+}
+async function relatedOf(vod, viewerId = null) {
+    const ownerId = await ownerIdOf(vod);
     const clips = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
     const theirs = (c) => !(c.auto_generated === true || Number(c.auto_generated) === 1) && !(ownerId && Number(c.user_id) === ownerId);
     const mine = clips.filter((c) => !theirs(c));
@@ -935,7 +939,9 @@ router.get('/:id/related', requireAuth, async (req, res) => {
     const vod = await ownVodOrModerator(req, res);
     if (!vod) return;
     res.set('Cache-Control', 'no-store');
-    const r = await relatedOf(vod, req.user.id);
+    // Media's preview runs beside the lookups, not after them: its 5 s wait must not push the sheet's read past the
+    // browser's 20 s (app.js api()), which would lose the clips, moments and pastes it offers.
+    const [r, preview] = await Promise.all([relatedOf(vod, req.user.id), ownerIdOf(vod).then((ownerId) => deletionPreviewOf(vod, ownerId))]);
     res.json({
         title: vod.title || null,
         clips: { yours: r.mine.length, others: r.others },
@@ -943,7 +949,7 @@ router.get('/:id/related', requireAuth, async (req, res) => {
         pastes: r.pastes.length,
         // Always removed with it (server/media-proxy/purge.js).
         goes_with_it: { comments: true, ai: r.ai, rundown: true },
-        preview: await deletionPreviewOf(vod, r.ownerId),
+        preview,
     });
 });
 

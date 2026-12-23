@@ -139,6 +139,26 @@ async function check(name, fn) {
             assert.deepStrictEqual(asked.pop(), { id: 600, actingUser: 3 });
         });
 
+        await check('Media is asked for the preview while the clip lookup still waits, not after it (a slow Media must not add both waits)', async () => {
+            // The sheet's read gives up after 20 s (app.js api()); after the lookups, the preview's 5 s pushed a slow Media
+            // past it and the sheet lost the clips, moments and pastes it offers.
+            const listClips = media.listClips;
+            let askedWhileLooking = null;
+            media.listClips = async () => {
+                const before = asked.length;
+                await new Promise((r) => setImmediate(r));
+                askedWhileLooking = asked.length > before;
+                return { clips: [] };
+            };
+            try {
+                const r = await get('/api/vods/600/related', 3);
+                assert.strictEqual(r.status, 200, r.text);
+                assert.strictEqual(r.json.preview.owner.username, 'alice');
+                assert.strictEqual(askedWhileLooking, true, 'the preview waited for the clip lookup');
+                assert.deepStrictEqual(asked.pop(), { id: 600, actingUser: 3 });
+            } finally { media.listClips = listClips; }
+        });
+
         await check('a hold says it cannot be deleted', async () => {
             const r = await get('/api/vods/601/related', 3);
             assert.strictEqual(r.json.preview.held, true);
