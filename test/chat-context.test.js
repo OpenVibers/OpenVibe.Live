@@ -334,8 +334,9 @@ const waitFor = async (pred, what, ms = 3000) => {
     const streamId = Number((await db.createStream({
         user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title: 'Live now',
     })).lastInsertRowid);
-    const fixtureMedia = async (id) => db.run(
-        "UPDATE streams SET media_seen_at = datetime(started_at, '+1 second') WHERE id = ?", [id]);
+    // First media through the ingest's own call (first-media.js): stamped in the second the row started, as an RTMP
+    // publish stamps it, so a same-second stamp must count as evidence.
+    const fixtureMedia = async (id) => assert.strictEqual(await db.noteStreamMedia(id), true, `first media stamped for stream ${id}`);
     await fixtureMedia(streamId);
     const broadcastRoot = streamId - 1;
     await d.prepare('UPDATE streams SET broadcast_id = ? WHERE id = ?').run(broadcastRoot, streamId);
@@ -436,11 +437,41 @@ const waitFor = async (pred, what, ms = 3000) => {
             user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title,
         })).lastInsertRowid);
         const pendingId = await createOrdinary('Waiting for first media');
-        const legacyId = await createOrdinary('Old placeholder');
-        await db.run('UPDATE streams SET media_seen_at = started_at WHERE id = ?', [legacyId]);
-        for (const [id, expected] of [[pendingId, 0], [legacyId, 0]]) {
-            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${id}`, { token: READ })).body.stream.archive_public,
-                expected, 'a start timestamp or its legacy copy does not prove publication');
+        // publication-proof: a stamp equal to the start is the ingest's (an RTMP publish stamps both in one second)
+        // unless migration 0058 copied it; 0076 tells the two apart from 0058's ledger time.
+        const sameSecondId = await createOrdinary('Media in the first second');
+        await db.run('UPDATE streams SET media_seen_at = started_at WHERE id = ?', [sameSecondId]);
+        // Streams from before 0058 (production applied it 12-17): its copy is no evidence, Live's own audio capture is.
+        await db.run("UPDATE ov_migrations SET applied_at = now() - interval '5 days' WHERE id = '0058'");
+        const createLegacy = async (title) => {
+            const id = await createOrdinary(title);
+            await db.run("UPDATE streams SET created_at = datetime('now', '-6 days'), started_at = datetime('now', '-6 days'), media_seen_at = datetime('now', '-6 days') WHERE id = ?", [id]);
+            return id;
+        };
+        const legacyId = await createLegacy('Old placeholder');
+        const legacyHeardId = await createLegacy('Old stream Live heard');
+        const legacySoundId = await createLegacy('Old stream with only sound');
+        const legacyTitledId = await createLegacy('Old placeholder with a title edit');
+        const migration0076 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0076_stream_media_seen_copied.sql'), 'utf8')
+            .replace(/^--.*$/gm, '').split(';').map((q) => q.trim()).filter(Boolean);
+        for (const q of migration0076) await db.run(q);
+        const copied = await db.all('SELECT id, media_seen_copied FROM streams WHERE id IN (?, ?, ?)', [streamId, sameSecondId, legacyId]);
+        assert.deepStrictEqual(Object.fromEntries(copied.map((r) => [Number(r.id), r.media_seen_copied])),
+            { [streamId]: false, [sameSecondId]: false, [legacyId]: true }, '0076 marks only the rows 0058 copied');
+        await db.addTimelineEvents([
+            { stream_id: legacyHeardId, kind: 'speech', start_sec: 12, end_sec: 14, text: 'hello chat' },
+            { stream_id: legacySoundId, kind: 'sound', start_sec: 30, label: 'Music' },
+            { stream_id: legacyTitledId, kind: 'title', start_sec: 0, text: 'A title', label: 'Manual title edit' },
+        ]);
+        for (const [id, expected, why] of [
+            [pendingId, 0, 'a stream with no first media is not published'],
+            [sameSecondId, 1, 'first media in the second the stream started is publication'],
+            [legacyId, 0, "0058's copy of the start time does not prove publication"],
+            [legacyHeardId, 1, 'an older stream whose speech Live transcribed keeps its public history'],
+            [legacySoundId, 1, 'an older stream whose sound Live heard keeps its public history'],
+            [legacyTitledId, 0, 'a title edit is not media evidence'],
+        ]) {
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${id}`, { token: READ })).body.stream.archive_public, expected, why);
         }
         const reserved = await db.createStream({
             user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot,
@@ -466,8 +497,8 @@ const waitFor = async (pred, what, ms = 3000) => {
         assert.strictEqual((await call('GET', `/internal/chat-context/streams/${publicId}`, { token: READ })).body.stream.archive_public, 0, 'a withdrawn public agent stream stops being eligible');
         const paged = (await call('GET', '/internal/chat-context/streams?after_id=0&limit=500', { token: READ })).body.rows;
         const byId = new Map(paged.map((r) => [Number(r.id), Number(r.archive_public)]));
-        const archiveCases = [streamId, endedId, pendingId, legacyId, reservedId, privateId, unlistedId, publicId];
-        const archiveExpected = [1, 1, 0, 0, 0, 0, 0, 0];
+        const archiveCases = [streamId, endedId, pendingId, sameSecondId, legacyId, legacyHeardId, legacySoundId, legacyTitledId, reservedId, privateId, unlistedId, publicId];
+        const archiveExpected = [1, 1, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0];
         assert.deepStrictEqual(archiveCases.map((id) => byId.get(id)), archiveExpected, 'paged reads apply the same eligibility');
         const activeArchive = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
         const byActiveId = new Map(activeArchive.map((r) => [Number(r.id), Number(r.archive_public)]));

@@ -12,7 +12,7 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id   (rows carry archive_public computed from actual public publication: unpublished OpenRestream reservations, private/unlisted agent streams and withdrawn accounts are 0; active/ended public streams are 1)
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id   (rows carry archive_public computed from actual public publication: unpublished OpenRestream reservations, private/unlisted agent streams, withdrawn accounts and rows with no publication evidence (first media, a signed binding, or speech/sound Live heard) are 0; active/ended public streams with that evidence are 1)
  *   GET  /managed-streams?after_id&limit, /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
@@ -65,8 +65,13 @@ const ARCHIVE_PUBLIC_SQL = `CASE WHEN
         OR EXISTS (SELECT 1 FROM openre_sessions os
                    WHERE os.stream_id = s.id AND os.managed_stream_id = s.managed_stream_id
                      AND os.state IN ('live', 'ended', 'failed') AND ov_ts(os.confirmed_at) IS NOT NULL)
-        -- Migration 0058 copied started_at to media_seen_at for older rows. A copy is not evidence.
-        OR ov_ts(s.media_seen_at) > ov_ts(s.started_at)
+        -- The ingest's first-media stamp, even in the second the stream started (an RTMP publish stamps both).
+        -- Migration 0058 copied started_at into older rows: 0076 marks that copy, and a copy is not evidence.
+        OR (s.media_seen_at IS NOT NULL AND s.media_seen_copied IS FALSE)
+        -- Older streams keep their history when Live's own audio capture heard them: timeline-job writes
+        -- speech and sound rows only from the stream's media, decoded on the server.
+        OR EXISTS (SELECT 1 FROM stream_timeline_events te
+                   WHERE te.stream_id = s.id AND te.kind IN ('speech', 'sound'))
     )
     AND (
         -- Native personal-key sessions may have no slot. Only the protocols that are
