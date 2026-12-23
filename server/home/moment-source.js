@@ -6,8 +6,8 @@
  * the Home hero, its collage, the AI Moments row and the next run's carried-over set. An unreadable answer (Media
  * down, no finished recording binding) is not a withdrawal: the moment stays, without a name on it.
  *
- * The verdicts are remembered for the server-rendered first frame (server/seo/pages.js), which cannot wait on Media:
- * it skips a moment the last answer said was withdrawn.
+ * The verdicts are remembered for the server-rendered first frame (server/seo/pages.js): it asks too, within the
+ * page's read budget, and when that read goes unanswered it skips a moment the last answer said was withdrawn.
  */
 'use strict';
 const db = require('../db/database');

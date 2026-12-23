@@ -161,9 +161,15 @@ async function _storedMomentPicks() {
         .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
-/** The picks for the server-rendered first frame, which cannot wait on Media: none the last answer said is withdrawn. */
-async function heroMomentPicks() {
-    return (await _storedMomentPicks()).filter((m) => !momentSource.knownWithdrawn(m.vodId));
+/**
+ * The picks for the server-rendered first frame: none whose newest answer says the recording is withdrawn. It asks
+ * Media first (bounded by `signal`, the page's read budget): after a restart no reader has asked yet, and the first
+ * page, kept five minutes, painted a recording made private since the pick. An unanswered read changes no verdict.
+ */
+async function heroMomentPicks({ signal } = {}) {
+    const picks = await _storedMomentPicks();
+    await momentSource.momentOwners(picks.map((m) => m.vodId), signal);
+    return picks.filter((m) => !momentSource.knownWithdrawn(m.vodId));
 }
 
 async function heroMoments() {

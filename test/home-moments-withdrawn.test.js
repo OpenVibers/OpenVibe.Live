@@ -3,7 +3,7 @@
 // leaves every place that shows it, and the moments job no longer carries it over to fill a short or empty run:
 //   - heroMoments (the hero's `moments`, and /api/home/pulse's AI Moments row)
 //   - the hero collage's moment cards (/api/home/hero `media`)
-//   - the server-rendered first frame (heroMomentPicks), from the last answer, since it cannot wait on Media
+//   - the server-rendered first frame (heroMomentPicks), asked fresh, the last answer when that read goes unanswered
 //   - ai-moments-job tick(): the last set's moments carried over to the target
 // An unknown answer (Media down, no finished recording binding) is not a withdrawal: the moment stays, unnamed.
 //   node --import ./test/helpers/pg-preload.mjs test/home-moments-withdrawn.test.js
