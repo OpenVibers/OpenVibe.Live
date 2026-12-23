@@ -557,7 +557,7 @@ async function check(name, fn) {
     });
 
     await check('Billing took it but its receipt did not arrive whole: never "done" without one; the same key brings it', async () => {
-        for (const how of ['cut', 'garbled', 'empty', 'object', 'list', 'nameless']) {
+        for (const how of ['cut', 'garbled', 'empty', 'object', 'list', 'nameless', 'odd']) {
             const before = billing.payable[SID.bob];
             billing.state.receipt = how;
             const r = await call('POST', '/api/funds/donate', 2, { streamer_id: 3, amount: 6 });

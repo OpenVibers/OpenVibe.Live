@@ -43,8 +43,10 @@ function actionKey(action, req) {
 function refOf(out) {
     if (!out) return null;
     const x = out.transaction || out.cashout || out.intent || out.subscription;
-    return x && x.id ? String(x.id) : null;
+    return idOf(x);
 }
+/** An id as Billing writes them: a string that says something. */
+function idOf(x) { return x && typeof x.id === 'string' && x.id.trim() ? x.id : null; }
 // What each of these makes at Billing, by the path it is sent to. An answer without that id cannot be refunded, cancelled or
 // found again, so it is no receipt: `{}`, `[]` and an empty body leave the action "unknown", and the same key brings the real one.
 const MAKES = { '/transfers': 'transaction', '/recycle': 'transaction', '/cashouts': 'cashout', '/intents': 'intent', '/subscriptions': 'subscription' };
@@ -75,7 +77,7 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
         const out = await billing.request(method, path, { body, idempotencyKey: key, trace, assertion });
         answered = true;
         const made = method === 'POST' ? MAKES[path] : null;
-        if (made && !(out && out[made] && out[made].id)) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unread', detail: `${path}: the answer names no ${made}` });
+        if (made && !idOf(out && out[made])) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unread', detail: `${path}: the answer names no ${made}` });
         await d.prepare(`UPDATE billing_actions SET status = 'done', http_status = 200, billing_ref = ?, response_json = ?, error = NULL, updated_at = ov_now() WHERE id = ?`)
             .run(refOf(out), JSON.stringify(out), id);
         return { out, replayed: !!out._replayed, actionId: id };

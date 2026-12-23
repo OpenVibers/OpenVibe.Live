@@ -268,7 +268,7 @@ async function startBilling({ network }) {
                 // state.receipt: the write happened, its answer does not arrive whole (once): 'cut' off on the way, 'garbled', or with nothing in it
                 const broken = state.receipt; state.receipt = null;
                 if (broken === 'cut') { res.write(String(chunk).slice(0, 12)); return setTimeout(() => res.destroy(), 20); }
-                const HOLLOW = { garbled: String(chunk).slice(0, -4), empty: '', object: '{}', list: '[]', nameless: '{"transaction":{}}' };
+                const HOLLOW = { garbled: String(chunk).slice(0, -4), empty: '', object: '{}', list: '[]', nameless: '{"transaction":{}}', odd: '{"transaction":{"id":[]}}' };
                 return json(broken in HOLLOW ? HOLLOW[broken] : chunk);
             };
         }
