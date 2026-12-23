@@ -311,8 +311,11 @@ function _dvrRecapPlay() {
         _dvrRecapHide(true);
         if (!atLive) _dvrRecapReturnLive(player);
     };
+    let seeked = false;
     const advance = () => {
         if (gen !== dvrRecapState.gen || !dvrRecapState.playing) return;
+        // Back at live after a recap seek: the viewer went live themselves; stay there instead of rewinding again.
+        if (seeked && _dvrRecapAtLive()) { _dvrRecapHide(true); return; }
         // A stream switch makes the queued seek stale and must never touch the new player.
         if (_dvrRecapPlayerKey() !== player) { cancelPlayback(false); return; }
         // A marker refresh or changed recording part on the same original player cancels the stale seek and
@@ -334,6 +337,7 @@ function _dvrRecapPlay() {
             if (!part && typeof _dvrRecordingReady === 'function' && !_dvrRecordingReady()) continue;
             if (typeof _dvrGo === 'function') {
                 try { _dvrGo(m, r); } catch { /* the next marker or live still proceeds */ }
+                seeked = true;
             }
             if (dvrRecapState.sub) dvrRecapState.sub.textContent = `Recap ${dvrRecapState.step}/${rows.length}${current.label ? ' · ' + current.label : ''}`;
             dvrRecapState.timer = setTimeout(advance, DVR_RECAP_STEP_MS);
@@ -342,6 +346,18 @@ function _dvrRecapPlay() {
         finishPlayback();
     };
     advance();
+    return true;
+}
+
+/**
+ * The viewer took the player over during the reel (LIVE, the bar, a highlight step, play/pause): stop the reel where
+ * they put it, never seek them away again, and count the recap as seen.
+ */
+function _dvrRecapTakeover(e) {
+    if (!dvrRecapState.playing) return false;
+    const t = e && e.target;
+    if (!t || typeof t.closest !== 'function' || !t.closest('#dvr-progress-wrap, .video-controls')) return false;
+    _dvrRecapHide(true);
     return true;
 }
 
@@ -419,6 +435,8 @@ function _dvrRecapInit() {
         });
     }
     if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+        // Capture phase: runs before the control's own handler (some stop propagation).
+        document.addEventListener('click', _dvrRecapTakeover, true);
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
                 if (!dvrRecapState.away) _dvrRecapRecordDeparture('hidden');

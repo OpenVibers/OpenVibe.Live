@@ -2813,7 +2813,8 @@ html[data-ov-motion="off"] #page-channel.ch-is-live.ch-bot-activity .stream-layo
 html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-face, .ch-fab-talk > b, .mobile-chat-badge) { animation: none; }
 .rs-lite #page-channel :is(.ch-fab-face, .ch-fab-talk > b) { animation: none; }
 
-/* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights. */
+/* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights, in the theme's colours
+   (light and dark), with 44 px buttons on touch. */
 .dvr-recap {
     position: absolute;
     left: 12px;
@@ -2822,33 +2823,35 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
     max-width: min(420px, calc(100% - 24px));
     padding: 10px 12px;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(10, 15, 28, 0.9);
-    color: #e6edf7;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+    color: var(--text-primary);
     font-size: 0.82rem;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+    box-shadow: var(--shadow-lg);
     -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
 }
 .dvr-recap[hidden] { display: none; }
 .dvr-recap-title { margin: 0 0 2px; font-size: 0.88rem; font-weight: 700; }
-.dvr-recap-sub { margin: 0 0 8px; color: #b6c4da; font-size: 0.76rem; }
+.dvr-recap-sub { margin: 0 0 8px; color: var(--text-secondary); font-size: 0.76rem; }
 .dvr-recap-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .dvr-recap-actions button {
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border: 1px solid var(--border);
     border-radius: 999px;
     padding: 5px 10px;
-    background: rgba(255, 255, 255, 0.08);
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
     color: inherit;
     font: inherit;
     font-weight: 600;
     cursor: pointer;
 }
-.dvr-recap-actions button:hover { background: rgba(255, 255, 255, 0.16); }
-.dvr-recap-actions button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+.dvr-recap-actions button:hover { background: var(--bg-hover); }
+.dvr-recap-actions button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .dvr-recap-actions button:disabled { opacity: 0.65; cursor: default; }
-.dvr-recap-actions .dvr-recap-primary { background: #3b82f6; border-color: #3b82f6; }
-.dvr-recap-actions .dvr-recap-primary:hover { background: #2563eb; }
+.dvr-recap-actions .dvr-recap-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.dvr-recap-actions .dvr-recap-primary:hover { background: color-mix(in srgb, var(--accent) 85%, var(--text-primary)); }
+@media (pointer: coarse) { .dvr-recap-actions button { min-height: 44px; padding: 8px 16px; } }
 @media (max-width: 480px) {
     .dvr-recap { left: 8px; right: 8px; bottom: 54px; max-width: none; padding: 9px 10px; }
+    .dvr-recap-actions button { flex: 1 1 0; }
 }
