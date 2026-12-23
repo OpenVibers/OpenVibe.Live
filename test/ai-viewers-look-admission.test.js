@@ -173,6 +173,46 @@ async function until(cond, what) {
     await capturesDone();
     assert.deepStrictEqual(workflows(), ['live.stream.describe_frame'], 'after every change is undone, a look runs again');
 
+    // ── 4. A cap lowered after the look was admitted bounds its runs (12-23) ─────
+    // The look reserved 2 run estimates under the old cap; the streamer (or the admin, for the global viewers cap)
+    // lowers it while the frame is being grabbed. The frame run must go out with no more than the room the cap has NOW
+    // (or not at all), never with the ceiling the old cap allowed.
+    const budget = require('../server/ai/viewers/budget');
+    const lowered = [
+        ['the streamer\'s daily cap', 977, async (cents) => { await db.upsertChannelAiConfig(977, { daily_budget_cents: cents }); }, async (uid) => await db.getAiCostTodayForUser(uid, 'ai_viewers')],
+        ['the global viewers cap', 978, async (cents) => { await db.setSetting('ai_viewers_global_cap_usd_per_day', String(cents / 100)); }, async () => await budget.globalViewerSpendToday()],
+    ];
+    for (const [what, uid, lower, spentNow] of lowered) {
+        await raw.prepare('INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)')
+            .run(uid, `lookcap${uid}`, `cap${uid}`, `lookcap${uid}`.padEnd(32, 'k'));
+        await db.ensureChannel(uid);
+        await db.upsertChannelAiConfig(uid, { enabled: 1, use_shared_key: 1, daily_budget_cents: 500 });
+        await settingsMod.updateSettings(uid, { hear_enabled: false });
+        const L = await liveStream(uid);
+        const est = await budget.lookRunEstimate();
+        const before = await spentNow(uid);
+        // The new cap leaves room for exactly 1.5 run estimates: a run is still admitted, with that room as its ceiling.
+        const newCapCents = Math.ceil((before + 1.5 * est) * 100);
+        const room = newCapCents / 100 - before;
+        frameCost = 2 * est;                              // what the frame would cost under the ceiling the old cap allowed
+        await resetLooks(L);
+        let release, grabbing = false;
+        frame = () => { grabbing = true; return new Promise((r) => { release = r; }); };
+        await engine._maybeVision(await worker(uid, L), false, { mode: 'normal' });   // a periodic look: it runs in the background
+        await until(() => grabbing, `${what}: the frame grab started`);
+        await lower(newCapCents);
+        release('data:image/jpeg;base64,AAAA');
+        await capturesDone();
+        frame = async () => 'data:image/jpeg;base64,AAAA';
+        assert.deepStrictEqual(workflows(), ['live.stream.describe_frame'], `${what} lowered: the frame still runs within the room left`);
+        assert.ok(Number(runs[0].max_cost_usd) <= room + 1e-9, `${what} lowered during the grab: the frame was sent with at most the $${room.toFixed(4)} the cap has now, not $${runs[0].max_cost_usd}`);
+        const after = await spentNow(uid);
+        assert.ok(after <= newCapCents / 100 + 1e-9, `${what} lowered during the grab: $${after} settled against a $${newCapCents / 100} cap`);
+        engine.workers.delete(L);
+        if (what === 'the global viewers cap') await db.setSetting('ai_viewers_global_cap_usd_per_day', '0');
+        frameCost = 0.001;
+    }
+
     global.fetch = realFetch;
     console.log('ai-viewers-look-admission: legacy Off stays Off; the daily cap holds frame and overview runs; a pending look rechecks Pause, Stop, Kill, consent and payer before the grab and before billing');
     process.exit(0);

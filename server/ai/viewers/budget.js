@@ -131,7 +131,8 @@ async function status(userId) {
 //     global viewers cap (the same, site-wide), checked and taken in one step with no await between them. A spend that
 //     cannot be read admits nothing.
 //   - each run of the look is sent with a ceiling: all the look has left (at least one run estimate), sent to
-//     OpenVibe.AI as the run's max_cost_usd, so what the look's runs may cost together never exceeds what was admitted
+//     OpenVibe.AI as the run's max_cost_usd, so what the look's runs may cost together never exceeds what was admitted;
+//     and never more than the caps leave at that moment (12-23: a cap lowered after the look was admitted bounds it)
 //   - before a run is sent, its ceiling is written to ai_usage (db.holdAiUsage, migration 0077) with the idempotency
 //     key the run is sent with, so every cap read counts it, in every process and after a restart; once the run is over
 //     its known cost replaces the ceiling (a paid failure's too). A run whose cost never became known (no answer, a
@@ -202,7 +203,14 @@ function _look(ownerId, amount, est) {
             if (!open) return null;
             if (amount === Infinity) return { key: null, maxCostUsd: null, holdId: null, async settle() {} };
             if (amount - committed + _EPS < est) return null;
-            const ceiling = _floorNano(amount - committed);
+            // The caps as they are now (12-23): a streamer who lowers their daily cap, or an admin who lowers the global
+            // viewers cap, after this look was admitted bounds its next run too. Nothing awaits between this and the
+            // ceiling taken below.
+            const room = await _capRoom(ownerId, () => (open ? mem : 0));
+            if (!open || room === null) return null;
+            const left = Math.min(amount - committed, room);
+            if (left + _EPS < est) return null;
+            const ceiling = _floorNano(left);
             if (!(ceiling > 0)) return null;
             const key = `live.look.${crypto.randomUUID()}`;
             committed += ceiling;
@@ -248,6 +256,39 @@ function _look(ownerId, amount, est) {
             _settledGen++;
         },
     };
+}
+
+/**
+ * The room the caps leave NOW for one more run of a look on the site's AI (12-23): the streamer's daily cap less
+ * everything in ai_usage today (settled costs and held ceilings, this look's own runs included) and every other look's
+ * in-memory hold, and the same against the global viewers cap. `ownMem()` is this look's in-memory part, which the run
+ * draws from. → USD (Infinity with no cap), or null when a spend or a cap could not be read.
+ */
+async function _capRoom(ownerId, ownMem) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const gen = _settledGen;
+        let capUsd = 0, spent = 0, gcap = 0, gSpent = 0;
+        try {
+            const cfg = await db.getChannelAiConfig(ownerId);
+            capUsd = (Number(cfg && cfg.daily_budget_cents) || 0) / 100;
+            if (capUsd > 0) {
+                spent = Number(await db.getAiCostTodayForUser(ownerId, SOURCE));
+                if (!Number.isFinite(spent)) return null;
+            }
+            gcap = parseFloat(await db.getSetting('ai_viewers_global_cap_usd_per_day')) || 0;
+            if (gcap > 0) {
+                gSpent = await globalViewerSpendToday();
+                if (gSpent === null) return null;
+            }
+        } catch { return null; }
+        if (gen !== _settledGen) continue;           // a hold moved into ai_usage while we read: the read may miss it
+        const mine = ownMem();
+        let room = Infinity;
+        if (capUsd > 0) room = Math.min(room, capUsd - spent - Math.max(0, (_ownerHeld.get(ownerId) || 0) - mine));
+        if (gcap > 0) room = Math.min(room, gcap - gSpent - Math.max(0, _globalHeld - mine));
+        return room;
+    }
+    return null;
 }
 
 /**
