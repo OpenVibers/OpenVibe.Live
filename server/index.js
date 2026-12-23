@@ -616,7 +616,7 @@ function renderBannedPage(req, res, { name, reason } = {}) {
 // read fails, the ban is unknown, and an unknown ban is not a permission: the request gets a quick 503 (no-store,
 // Retry-After) instead of the page. Only banPassPath (health, sign-in, the ban page and its assets, WHIP, which
 // checks bans itself) still goes through.
-const BAN_CHECK_WAIT_MS = 1000;
+const BAN_CHECK_WAIT_MS = 900;
 const BAN_UNKNOWN = Symbol('ban unknown');
 /** The network ban row, null for none, or BAN_UNKNOWN when the read failed or took longer than BAN_CHECK_WAIT_MS. */
 function readIpBan(ip) {
