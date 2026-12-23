@@ -21,9 +21,19 @@ const { run, BUY, walletState, h, assert } = require('./helpers/modal-top-layer-
 run('modal-top-layer-wallets-chrome', 'a Wallet is the one its Donate’s call opened, the keyboard is the visible Wallet’s, and it goes with that Donate', async ({ w, base, S, load, fresh, clickOn, key, step }) => {
     let q;
     step('(5) another Wallet on its way');
-    // ── (5) another Wallet on its way, before Donate's and after it: Donate's own (told apart here by its note) is
-    // the one above Donate, the other is not lifted, and Donate's Close gives focus back inside Donate
-    for (const [order, how] of [['other first', 'Escape'], ['Donate first', 'Escape'], ['other first', 'Close'], ['Donate first', 'Close']]) {
+    // ── (5) two asks for the Wallet at once. ov-wallet.js (Shared 4.488) opens only the newest its script was asked for, so
+    // asked for last by Donate there is one Wallet: Donate's own (told apart by its note), above Donate, with the keyboard,
+    // and its Close or Escape gives focus back inside Donate. Asked for last by something else, no Wallet but Donate's own is
+    // ever lifted over Donate, and whatever is on top there takes the clicks.
+    const seen = `(() => {
+        const wins = [...document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]:not(.is-out)')];
+        if (!wins.length || wins.some((x) => x.getAnimations({ subtree: true }).some((a) => a.playState === 'running' && a.effect && a.effect.getComputedTiming().iterations !== Infinity))) return { wallets: wins.length, moving: true };
+        const hit = (n) => { const r = n.getBoundingClientRect(); const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && (at === n || n.contains(at)); };
+        const mine = wins.find((x) => x.querySelector('#ov-wallet-reason')); if (mine) mine.id = 'wallet-donate';
+        return { wallets: wins.length, mine: !!mine, mineLifted: !!mine && mine.matches(':popover-open'), xHit: !!mine && hit(mine.querySelector('.ovw-x')),
+            othersLifted: wins.filter((x) => x !== mine && x.matches(':popover-open')).length, donateHit: hit(document.getElementById('donate-buy')) };
+    })()`;
+    for (const [order, how] of [['other first', 'Escape'], ['other first', 'Close'], ['Donate first', '']]) {
         q = await fresh();
         S.holdWallet = true;
         await q.evaluate(`(() => {
@@ -33,40 +43,22 @@ run('modal-top-layer-wallets-chrome', 'a Wallet is the one its Donate’s call o
             if (${JSON.stringify(order)} === 'other first') { other(); donate(); } else { donate(); other(); }
         })()`);
         S.releaseWallet();
-        const both = await h.eventually(async () => {
-            const s = await q.evaluate(`(() => {
-                const wins = [...document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]:not(.is-out)')];
-                if (wins.length !== 2 || wins.some((x) => x.getAnimations({ subtree: true }).some((a) => a.playState === 'running' && a.effect && a.effect.getComputedTiming().iterations !== Infinity))) return null;
-                const mine = wins.find((x) => x.querySelector('#ov-wallet-reason')), other = wins.find((x) => !x.querySelector('#ov-wallet-reason'));
-                if (!mine || !other) return { mine: !!mine, other: !!other };
-                mine.id = 'wallet-donate';
-                const x = mine.querySelector('.ovw-x').getBoundingClientRect();
-                return { mine: mine.matches(':popover-open'), xHit: !!document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2)?.closest('#wallet-donate .ovw-x'),
-                    other: other.matches(':popover-open') };
-            })()`);
-            assert.deepEqual(s, { mine: true, xHit: true, other: false }, `${w} ${order}: Donate's own Wallet is above Donate with its Close answering, the other Wallet is not lifted: ${JSON.stringify(s)}`);
-            return s;
+        const newest = order === 'other first';
+        await h.eventually(async () => {
+            const s = await q.evaluate(seen); const label = `${w} ${order}: ${JSON.stringify(s)}`;
+            assert.ok(!s.moving, `${label}: a Wallet is up and still`);
+            assert.equal(s.othersLifted, 0, `${label}: no other Wallet is lifted over Donate`);
+            if (newest) assert.deepEqual({ wallets: s.wallets, mineLifted: s.mineLifted, xHit: s.xHit }, { wallets: 1, mineLifted: true, xHit: true }, `${label}: one Wallet, Donate's, above it with its Close answering`);
+            else assert.ok(s.mineLifted ? s.xHit : s.donateHit, `${label}: Donate's Wallet, or Donate itself, takes the clicks`);
         }, { timeout: 8000 });
-        assert.ok(both);
-        // (5b) the keyboard is Donate's Wallet's, whichever Wallet mounted last: focus is in it, and goes back to it
-        // when anything gives it to the hidden one
-        await h.eventually(async () => {
-            assert.equal(await q.evaluate(`document.getElementById('wallet-donate').contains(document.activeElement)`), true,
-                `${w} ${order}: focus is in Donate's Wallet, the one that is up, not the hidden one`);
-        }, { timeout: 4000 });
-        const pulled = await q.evaluate(`(() => {
-            const other = [...document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]')].find((x) => x.id !== 'wallet-donate');
-            other.querySelector('.ovw-x').focus();
-            return { inMine: document.getElementById('wallet-donate').contains(document.activeElement), inOther: other.contains(document.activeElement) };
-        })()`);
-        assert.deepEqual(pulled, { inMine: true, inOther: false }, `${w} ${order}: focus given to the hidden Wallet goes back to Donate's`);
-        if (how === 'Escape') await key(q, 'Escape', 'Escape', 27); else await clickOn(q, '#wallet-donate .ovw-x');
-        await h.eventually(async () => {
-            const s = await q.evaluate(`({ gone: !document.getElementById('wallet-donate'),
-                other: [...document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]')].filter((x) => !x.classList.contains('is-out')).map((x) => x.matches(':popover-open')),
-                inDonate: document.getElementById('modal-overlay').contains(document.activeElement) && !!document.getElementById('donate-balance-line') })`);
-            assert.deepEqual(s, { gone: true, other: [false], inDonate: true }, `${w} ${order}, ${how}: Donate's Wallet closed (the hidden one stays, under the dialog) and focus is back inside Donate`);
-        }, { timeout: 4000 });
+        if (newest) {
+            await h.eventually(async () => assert.equal(await q.evaluate(`document.getElementById('wallet-donate').contains(document.activeElement)`), true,
+                `${w} ${order}: focus is in Donate's Wallet`), { timeout: 4000 });
+            if (how === 'Escape') await key(q, 'Escape', 'Escape', 27); else await clickOn(q, '#wallet-donate .ovw-x');
+            await h.eventually(async () => assert.deepEqual(await q.evaluate(`({ wallets: document.querySelectorAll('.ovw[data-ov-window="ov-wallet"]:not(.is-out)').length,
+                inDonate: document.getElementById('modal-overlay').contains(document.activeElement) && !!document.getElementById('donate-balance-line') })`), { wallets: 0, inDonate: true },
+                `${w} ${order}, ${how}: Donate's Wallet closed and focus is back inside Donate`), { timeout: 4000 });
+        }
         await q.close();
     }
 

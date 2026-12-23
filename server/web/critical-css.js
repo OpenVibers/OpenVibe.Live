@@ -44,7 +44,9 @@ const HOME_FX_SELECTORS = path.join(PUBLIC_DIR, 'css', 'critical-home-fx.json');
 // it stands in for, and the routes whose first view it was measured on (null: the shell decides, as for style.css).
 const SUBSETS = {
     '/css/style.core.css': { source: STYLE, selectors: SELECTORS, full: '/css/style.css', routes: null },
-    '/css/features/home.core.css': { source: HOME, selectors: HOME_SELECTORS, full: '/css/features/home.css', routes: /^\/$/ },
+    '/css/features/home.core.css': { source: HOME, selectors: HOME_SELECTORS, full: '/css/features/home.css', routes: /^\/$/,
+        // openvibe-shared's row of apps is on the first screen: its rules and its icons' come in this file, not as two more to wait for.
+        whole: ['ov-icons.css', 'ov-app-row.css'].map((f) => path.join(require('openvibe-shared/files').dir, f)) },
     '/css/home-fx.core.css': { source: HOME_FX, selectors: HOME_FX_SELECTORS, full: '/css/home-fx.css', routes: /^\/$/ },
 };
 /** The subset URL that stands in for a full stylesheet on a route, or null. */
@@ -168,15 +170,16 @@ const _cache = new Map();   // subset URL -> { key, css, hash, bytes, from }
 function subset(url) {
     const def = SUBSETS[url];
     if (!def) return null;
-    let st, sel;
-    try { st = fs.statSync(def.source); sel = fs.statSync(def.selectors); } catch { return null; }
-    const key = `${st.mtimeMs}:${st.size}:${sel.mtimeMs}:${sel.size}`;
+    let st, sel, whole;
+    try { st = fs.statSync(def.source); sel = fs.statSync(def.selectors); whole = (def.whole || []).map((f) => fs.statSync(f)); } catch { return null; }
+    const key = [st, sel, ...whole].map((x) => `${x.mtimeMs}:${x.size}`).join(':');
     const hit = _cache.get(url);
     if (hit && hit.key === key) return hit;
     let selectors = [];
     try { selectors = JSON.parse(fs.readFileSync(def.selectors, 'utf8')).selectors || []; } catch { selectors = []; }
     if (!selectors.length) return null;
-    const css = extract(fs.readFileSync(def.source, 'utf8'), selectors, path.relative(path.join(PUBLIC_DIR, 'css'), def.source));
+    const css = [extract(fs.readFileSync(def.source, 'utf8'), selectors, path.relative(path.join(PUBLIC_DIR, 'css'), def.source)),
+        ...(def.whole || []).map((f) => fs.readFileSync(f, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\n\s*\n+/g, '\n').trim())].join('\n');
     const made = { key, css, hash: require('crypto').createHash('sha256').update(css).digest('hex').slice(0, 12), bytes: Buffer.byteLength(css), from: st.size };
     _cache.set(url, made);
     return made;
