@@ -2096,10 +2096,10 @@ async function _glPreviewStart(key) {
         _glPv.stream = stream;
         _glPv.key = key;
         _glPv.failed = '';
-        // A private test is open (Flip or Settings reopened the camera): its Mic and Camera choices hold on the new one.
-        _glTestHold(stream);
         // Test privately was pressed before the camera was on: it records now that the preview has it.
         if (_glT.pending) { const what = _glT.pending; _glT.pending = false; setTimeout(what === 'preview' ? _glPreviewOpen : _glTestPrivately, 400); }
+        // A private test is open (Flip or Settings reopened the camera): its Mic and Camera choices hold on the new one.
+        _glTestHold(stream);
         const box = document.getElementById('gl-preview');
         const v = document.getElementById('gl-preview-video');
         if (v) {
