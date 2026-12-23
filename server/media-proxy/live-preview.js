@@ -18,7 +18,6 @@ function previewUrlFor(streamId, { recorder = null } = {}) {
     try {
         const rec = (recorder || require('../streaming/recorder')).activeRecordings.get(Number(streamId));
         if (!rec || !rec.vodId) return null;
-        if (String(rec.protocol || '').toLowerCase() === 'jsmpeg') return null;
         return media.vodDvrPlaylistUrl(rec.vodId);
     } catch { return null; }
 }
