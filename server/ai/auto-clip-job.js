@@ -168,6 +168,8 @@ async function _checkLiveStream(stream) {
         const chatters = await chatReads.recentChatters(streamId, BUCKET_SEC * 2).catch(() => null);
         const rated = clipScore.score({ spike: { peak: peak.count, avg }, chatters, sounds: verdict.notable || verdict.sounds, speechWords: near ? near.split(/\s+/).length : 0, ai: { clip: verdict.clip } });
         if (rated.verdict === 'skip') { console.log(`[AutoClip] stream ${streamId}: skipped a weak moment (score ${rated.score}${rated.reasons.length ? `: ${rated.reasons.join('; ')}` : ''})`); return; }
+        // A kept moment wakes the stream's AI viewers with its salience (only the number leaves, never its content).
+        try { require('./viewers/engine').noteHighlight(stream, rated); } catch { /* AI viewers not loaded */ }
         const why = await registry.usedReason({ vod_id: rec.vodId, stream_id: streamId, offset: momentOffset, desc: verdict.desc, title, speech });
         if (why) { console.log(`[AutoClip] stream ${streamId}: ${why}`); return; }
         // Start and end on sentences (server/ai/clip-trim.js): rows are in stream time, the cut in recording time.

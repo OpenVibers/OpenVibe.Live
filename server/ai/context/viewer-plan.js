@@ -47,11 +47,14 @@ function rosterEntry(bot) {
     if (!BOT_HANDLE.test(name)) return null;
     let persona = {};
     try { persona = JSON.parse(bot.persona_json || '{}') || {}; } catch { /* an empty persona is usable */ }
+    // A clone's identity is derived from a real chatter's cross-channel overview (roster.js createCloneBot):
+    // it never goes into a planning pass. Only an ambient bot's own identity text may.
+    const clone = bot.source === 'clone' || bot.cloned_from_ref != null || bot.cloned_from_kind != null;
     return {
         bot: name,
         persona: clip(persona.character?.blurb, 180) || 'casual viewer',
         style: clip(persona.style?.rules, 120) || 'short and casual',
-        identity: clip(persona.identity, 200) || undefined,
+        identity: clone ? undefined : clip(persona.identity, 200) || undefined,
     };
 }
 
@@ -116,10 +119,12 @@ function chatEvidence({ bots = [], rows = [], streamId, userId, started, now }) 
 
 function safeMoment(value) {
     if (!value || !MOMENT_KINDS.get(value.source)?.has(value.kind)) return null;
-    // The local gate's score is always 0–100 points, not a percentage/fraction mix.
+    // The local gate's score is always 0–100 points, not a percentage/fraction mix; a source that already
+    // speaks in salience (the highlight source, 0–1) passes it as `salience` instead.
     // Only the independently opted-in timeline read can supply speech; no wake IDs, usernames, chat or OCR leave.
     const points = value.score;
-    const salience = typeof points === 'number' && Number.isFinite(points) ? fraction(points / 100) : null;
+    const salience = typeof value.salience === 'number' ? fraction(value.salience)
+        : typeof points === 'number' && Number.isFinite(points) ? fraction(points / 100) : null;
     return { source: value.source, kind: value.kind, salience };
 }
 

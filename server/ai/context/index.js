@@ -382,10 +382,11 @@ async function viewerPlanRundown(userId, stream, settings, off) {
     if (!stream?.id || !userId || settings.hear_enabled !== true || !Number.isFinite(off)) return [];
     // Public changes immediately: use the current owner/share join, never the
     // guest fallback. The recording job stamps its VOD id on takes while the stream
-    // is still live, so a linked take stays in when its recording is public: the
-    // audience Live last heard for it, or, before any was heard, the visibility the
-    // recording was created with (the slot's, else the channel's). No quotes,
-    // speakers or IDs leave.
+    // is still live, so a linked take stays in only when Live has recorded that the
+    // recording is public (rundown_visibility: seeded by the recorder at creation,
+    // updated by every visibility change). The slot's or channel's current default
+    // is not evidence: it may have changed since the recording was created, so a
+    // linked take with no recorded audience is left out. No quotes, speakers or IDs leave.
     const rows = await db.all(`
         SELECT rt.title AS topic, rs.take, rs.score
         FROM rundown_segments rs
@@ -393,7 +394,6 @@ async function viewerPlanRundown(userId, stream, settings, off) {
             AND st.is_live = 1 AND COALESCE(st.is_nsfw, 0) = 0
         JOIN rundown_topics rt ON rt.id = rs.topic_id AND rt.status = 'live'
         LEFT JOIN channels ch ON ch.user_id = st.user_id
-        LEFT JOIN managed_streams ms ON ms.id = st.managed_stream_id
         LEFT JOIN rundown_episodes re ON re.stream_id = st.id
         JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode'
             AND sh.resource_id = CAST(st.id AS text) AND sh.audience = 'public'
@@ -406,7 +406,7 @@ async function viewerPlanRundown(userId, stream, settings, off) {
             AND (re.stream_id IS NULL OR (re.user_id = st.user_id AND re.status = 'live'))
             AND (CASE WHEN rv.stream_id IS NOT NULL THEN rv.vod_audience = 'public'
                 WHEN rs.vod_id IS NULL AND re.vod_id IS NULL THEN TRUE
-                ELSE COALESCE(NULLIF(ms.default_vod_visibility, ''), NULLIF(ch.default_vod_visibility, ''), 'public') = 'public' END)
+                ELSE FALSE END)
             AND NOT EXISTS (SELECT 1 FROM arena_opt_outs ao WHERE ao.user_id = st.user_id)
             AND rs.end_sec BETWEEN ? AND ?
         ORDER BY rs.end_sec DESC, rs.id DESC LIMIT 3

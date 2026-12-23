@@ -20,13 +20,28 @@ const poster = require('./poster');
 const mention = require('./mention');
 const fold = require('./fold');
 const { Scheduler } = require('./scheduler');
+const { createHighlightMomentSource } = require('./highlights');
 
 const ACTIVE_WINDOW_MS = 45000;
 const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
+const HIGHLIGHT_FRESH_MS = 2 * 60 * 1000;   // a highlight older than this no longer wakes a pass
+const SPEECH_FRESH_SEC = 20;                // the latest transcript line only wakes a pass while this recent
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+/** The open bot-to-bot thread on this stream between exactly these two bots (the one waiting on `speaker` first), or null. */
+function continuationOf(open, streamId, speaker, other) {
+    const low = (x) => String(x || '').toLowerCase();
+    const pair = [low(speaker), low(other)].sort().join('\n');
+    const same = (open || []).filter((t) => {
+        if (!t || streamId == null || String(t.stream_id) !== String(streamId) || (t.kind && t.kind !== 'bot_bot')) return false;
+        let who = t.participants_json != null ? t.participants_json : t.participants;
+        if (typeof who === 'string') { try { who = JSON.parse(who); } catch { return false; } }
+        return Array.isArray(who) && who.length === 2 && who.map(low).sort().join('\n') === pair;
+    });
+    return same.find((t) => low(t.awaiting) === low(speaker)) || same[0] || null;
+}
 
 class AiViewersEngineV3 {
     constructor() {
@@ -37,6 +52,7 @@ class AiViewersEngineV3 {
         this.channelOps = new Map();        // one ordered settings-command queue per channel (persisted intent is compare-and-set by seq)
         this.configGenerations = new Map(); // newest applyConfig per channel owns the worker/roster commit
         this.startFences = new Map();       // bumped by stopForStream: a pending startup for that stream must not register
+        this.highlights = createHighlightMomentSource();   // the auto-clip detector's kept scores, per stream (noteHighlight)
     }
     _withChannelLock(userId, fn) {
         const id = Number(userId);
@@ -93,11 +109,59 @@ class AiViewersEngineV3 {
     }
 
     hasWorker(streamId) { return this.workers.has(streamId); }
-    /** The roster slots actually active in a worker: running, not paused, and not muted (the same rule the director uses). */
-    activeBots(w) {
-        if (!w || w.stopped || w.paused || !Array.isArray(w.bots)) return [];
+    /** The roster slots the owner has not muted, whether or not posting is paused (what an owner Preview plans with). */
+    unmutedBots(w) {
+        if (!w || !Array.isArray(w.bots)) return [];
         const muted = new Set(((w.settings && w.settings.runtime && w.settings.runtime.muted) || []).map((x) => String(x).toLowerCase()));
         return w.bots.filter((b) => !muted.has(String((b && b.username) || '').toLowerCase()));
+    }
+    /** The roster slots actually active in a worker: running, not paused, and not muted (the same rule the director uses). */
+    activeBots(w) {
+        if (!w || w.stopped || w.paused) return [];
+        return this.unmutedBots(w);
+    }
+    /**
+     * The auto-clip detector kept a live moment (server/ai/auto-clip-job.js): remember its salience for this stream so
+     * the next director pass is woken by it. Only { at, salience } is kept; nothing about the moment's content.
+     */
+    noteHighlight(stream, rated, opts = {}) {
+        try { return this.highlights.fromRated(stream, rated, opts); } catch { return null; }
+    }
+    /**
+     * The one local moment that woke this pass, as the director's typed evidence ({ source, kind, salience }; never
+     * text, names or ids), and what it consumes. A fresh highlight wins, then an addressed/question chat intent, then
+     * the latest speech, a scene change, a sound and the owner's nudge. An owner Preview is a deliberate nudge itself.
+     */
+    _wakeMoment(w, { consumed = [], tail = null, sceneChanged = false, preview = false, now = Date.now() } = {}) {
+        const s = w.settings || {};
+        const hl = w.streamId != null ? this.highlights.snapshot(w.streamId) : null;
+        if (hl && now - hl.at <= HIGHLIGHT_FRESH_MS && hl.at > (w.lastHighlightAt || 0)) {
+            return { moment: { source: 'highlight', kind: 'salient', salience: hl.salience }, mark: { lastHighlightAt: hl.at } };
+        }
+        const said = (i) => String((i && (i.line || i.text)) || '');
+        if (consumed.some((i) => i && !i.soft && (i.kind === 'mention' || (i.kind === 'streamer' && Array.isArray(i.bots) && i.bots.length)))) {
+            return { moment: { source: 'chat', kind: 'mention', salience: null }, mark: {} };
+        }
+        if (consumed.some((i) => i && /[?？]/u.test(said(i)))) return { moment: { source: 'chat', kind: 'question', salience: null }, mark: {} };
+        const heard = tail && tail.data && Array.isArray(tail.data.transcript_last_minute) ? tail.data.transcript_last_minute : [];
+        const last = heard[heard.length - 1];
+        if (last && Number(last.age_sec) <= SPEECH_FRESH_SEC) {
+            const text = String(last.text || '').trim();
+            if (/[?？]$/u.test(text)) return { moment: { source: 'speech', kind: 'question', salience: null }, mark: {} };
+            if (/[!！]$/u.test(text)) return { moment: { source: 'speech', kind: 'exclamation', salience: null }, mark: {} };
+        }
+        if (sceneChanged) return { moment: { source: 'vision', kind: 'scene_change', salience: null }, mark: {} };
+        const sound = s.react_to_sounds && tail && tail.delta ? tail.delta.latestSound : null;
+        if (sound && sound.at != null && sound.at !== w.lastSoundAt) return { moment: { source: 'audio', kind: 'sound', salience: null }, mark: { lastSoundAt: sound.at } };
+        if (w.nudgedAt || preview) return { moment: { source: 'manual', kind: 'nudge', salience: null }, mark: { nudgedAt: null } };
+        return { moment: null, mark: {} };
+    }
+    /** Topics the room has already worn out (novelty's topic fatigue over the bots' own posted lines). */
+    _bannedTopics(w) {
+        try {
+            const n = w && w.scheduler && w.scheduler.novelty;
+            return n && typeof n.bannedTopics === 'function' ? [...n.bannedTopics()] : [];
+        } catch { return []; }
     }
     /** Active roster slots in this live stream's running AI viewer worker (Task CO: counted as `ai`). */
     activeViewerCount(streamId) {
@@ -733,6 +797,9 @@ class AiViewersEngineV3 {
             w.lastVolatileHash = tail.hash;
             if (sceneChanged) w.lastSeenMemoryId = tail.delta.memoryId;
             const consumed = w.intents.splice(0, w.intents.length);
+            const wake = this._wakeMoment(w, { consumed, tail, sceneChanged });
+            Object.assign(w, wake.mark);
+            w.nudgedAt = null;   // this pass answers the owner's nudge whichever moment woke it
             if (!await this._stillOwned(w)) return;
             const provider = await this._providerFor(w);
             if (!await this._stillOwned(w)) return;
@@ -740,6 +807,7 @@ class AiViewersEngineV3 {
             if (!await allowed()) return;
             const res = await director.plan({
                 stableText: stable.text, contextData: tail.data, maxLines: linesAllowed,
+                moment: wake.moment, bannedTopics: this._bannedTopics(w),
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
             });
             if (!await this._stillOwned(w) || !await allowed()) return;
@@ -806,16 +874,22 @@ class AiViewersEngineV3 {
             out.push({ bot: bot.username, botRow: bot, text, target, replyTo: replyTo?.username || null, threadId: null, threadSpec: raw.thread || null, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
         const accepted = out.length ? w.scheduler.enqueue(out) : [];
+        // The director never sees or names an existing thread, so a bot-to-bot line continues the open thread of this
+        // stream between exactly these two bots (the one waiting on the speaker first), matched here; only when there is
+        // none may it open a new one. Posting the line advances the thread's turn and hands it to the other bot.
+        let open = null;
         for (const item of accepted) {
             const n = norm(item.text);
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
+            if (item.target !== 'bot' || !item.replyTo) continue;
             try {
-                if (item.threadSpec === 'new' && item.target === 'bot' && item.replyTo && (s.max_open_threads ?? 3) > 0) {
-                    const open = await db.getOpenAiViewerThreads(w.userId, 10);
-                    if (open.length < (s.max_open_threads ?? 3)) {
-                        const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind: 'bot_bot', participants: [item.bot, item.replyTo], topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.replyTo });
-                        item.threadId = t && t.id;
-                    }
+                if (!open) open = (await db.getOpenAiViewerThreads(w.userId, 10)) || [];
+                const cont = continuationOf(open, w.streamId, item.bot, item.replyTo);
+                if (cont) { item.threadId = cont.id; cont.awaiting = item.replyTo; continue; }
+                if (item.threadSpec === 'new' && (s.max_open_threads ?? 3) > 0 && open.length < (s.max_open_threads ?? 3)) {
+                    const t = await db.createAiViewerThread({ channel_user_id: w.userId, stream_id: w.streamId, kind: 'bot_bot', participants: [item.bot, item.replyTo], topic: item.topic ? clip(item.topic, 80) : null, awaiting: item.replyTo });
+                    item.threadId = t && t.id;
+                    if (t) open.unshift(t);
                 }
             } catch { item.threadId = null; }
         }
@@ -971,15 +1045,18 @@ class AiViewersEngineV3 {
             try { w.lastChatId = Math.max(0, (await chatReads.channelMaxId(userId)) - 40); } catch { /* keep the peek */ }
         }
         const s = w.settings;
-        const bots = this.activeBots(w);
+        // A dry run: paused posting does not stop the owner from previewing; only muting every bot does.
+        const bots = this.unmutedBots(w);
         if (!bots.length) return { error: 'No AI viewers are available to preview.' };
         const stable = context.viewerPlanPrefix({ bots, settings: s, cacheHolder: temp ? null : w });
         const tail = await context.viewerPlanTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), bots, intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const res = await director.plan({ stableText: stable.text, contextData: tail.data, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
+        // Nothing is consumed: the Preview reads the same moment the next live pass would, else it is the owner's nudge.
+        const wake = this._wakeMoment(w, { consumed: w.intents || [], tail, preview: true });
+        const res = await director.plan({ stableText: stable.text, contextData: tail.data, maxLines: s.lines_per_tick, moment: wake.moment, bannedTopics: this._bannedTopics(w), provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
         return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: tail.text.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: tail.text.slice(0, 1500) };
     }
 
-    nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; this._scheduleTick(w, 500); return true; }
+    nudge(userId) { const w = this.workerForUser(userId); if (!w) return false; w.nudgedAt = Date.now(); this._scheduleTick(w, 500); return true; }
 }
 
 module.exports = new AiViewersEngineV3();

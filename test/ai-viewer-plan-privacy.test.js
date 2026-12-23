@@ -7,7 +7,11 @@ const now = Date.parse('2026-12-18T15:00:00Z');
 const stream = { id: 11, started_at: new Date(now - 600000).toISOString(), title: 'not sent' };
 const bots = [
     { id: 100, username: 'byte', persona_json: JSON.stringify({ character: { blurb: 'little compiler', }, style: { rules: 'dry' } }), brain_json: '{"memory":"PRIVATE_OLD_MEMORY"}' },
-    { id: 200, username: 'glow', persona_json: '{"character":{"blurb":"likes colours"}}' },
+    { id: 200, username: 'glow', persona_json: '{"character":{"blurb":"likes colours"},"identity":"owner-written: paints"}' },
+    // A clone's identity is a real chatter's all-time overview (roster.js createCloneBot): never a planner input.
+    { id: 300, username: 'twin', source: 'clone', cloned_from_kind: 'user', cloned_from_ref: '42',
+        persona_json: JSON.stringify({ character: { blurb: 'a clone' }, identity: 'PRIVATE_CLONE_ALLTIME_OVERVIEW' }),
+        brain_json: JSON.stringify({ identity: 'PRIVATE_CLONE_ALLTIME_OVERVIEW' }) },
 ];
 const levels = { hear_enabled: true, react_to_sounds: true, vision_policy: 'thumbnail', max_open_threads: 3, max_words: 8 };
 const row = (id, who, message, extras = {}) => ({
@@ -87,6 +91,9 @@ const director = require('../server/ai/viewers/director');
         const args = { userId: 7, stream, settings: levels, bots, sinceChatId: 0, now, intents: [{ kind: 'viewer', text: 'PRIVATE_INTENT_TEXT' }] };
         const stable = context.viewerPlanPrefix({ bots, settings: levels }).text;
         assert.ok(stable.includes('little compiler') && stable.includes('likes colours') && !stable.includes('PRIVATE_OLD_MEMORY'));
+        assert.ok(stable.includes('owner-written: paints'), "an ambient bot's own identity text stays");
+        assert.ok(stable.includes('"bot":"twin"') && !stable.includes('PRIVATE_CLONE'), "a clone plans with no copied identity");
+        assert.ok(!stable.includes('PRIVATE_CLONE'), 'not even through the persona');
         const tail = await context.viewerPlanTail(args);
         const envelope = tail.data;
         assert.deepEqual(JSON.parse(tail.text), envelope, "owner dry-run preview uses only the safe typed payload");
@@ -103,21 +110,23 @@ const director = require('../server/ai/viewers/director');
         const takes = async () => (await context.viewerPlanTail(args)).data.rundown.map((r) => r.take);
         const kept = ['The small change worked'];
         await db.exec("UPDATE rundown_segments SET vod_id = 500 WHERE id = 1");
-        assert.deepEqual(await takes(), kept, 'a take linked to a public recording stays (nothing heard yet, created public)');
+        assert.deepEqual(await takes(), [], 'a take linked to a recording whose audience Live has not recorded is left out');
+        // The recording was created private; the owner then switched the defaults to public. The defaults are not
+        // the recording's audience, so they never let the take through.
+        await db.exec("INSERT INTO channels VALUES (7,0,'public'); INSERT INTO managed_streams VALUES (40,'public'); UPDATE streams SET managed_stream_id=40 WHERE id=11");
+        assert.deepEqual(await takes(), [], 'a public slot/channel default after creation does not make a linked take public');
         await db.exec("INSERT INTO rundown_episodes VALUES (11,7,'live',500)");
-        assert.deepEqual(await takes(), kept, 'and with its live episode linked to the recording too');
-        await db.exec("INSERT INTO rundown_visibility VALUES (11,'public')");
-        assert.deepEqual(await takes(), kept, 'the recording is heard as public');
+        assert.deepEqual(await takes(), [], 'nor with its live episode linked to the recording');
+        await db.exec("INSERT INTO rundown_visibility VALUES (11,'private')");
+        assert.deepEqual(await takes(), [], 'the recorder seeded it private at creation: still out');
+        await db.exec("UPDATE rundown_visibility SET vod_audience='public'");
+        assert.deepEqual(await takes(), kept, 'the recording is recorded as public');
         for (const audience of ['private', 'link', 'people', null]) {
             await db.query('UPDATE rundown_visibility SET vod_audience = $1', [audience]);
             assert.deepEqual(await takes(), [], `a recording heard as ${audience} hides it`);
         }
-        await db.exec("DELETE FROM rundown_visibility; INSERT INTO channels VALUES (7,0,'unlisted')");
-        assert.deepEqual(await takes(), [], 'before anything is heard, a recording the channel creates unlisted hides it');
-        await db.exec("UPDATE channels SET default_vod_visibility='public'; INSERT INTO managed_streams VALUES (40,'private'); UPDATE streams SET managed_stream_id=40 WHERE id=11");
-        assert.deepEqual(await takes(), [], "the slot's private recording wins over the channel's public default");
-        await db.exec("UPDATE managed_streams SET default_vod_visibility=NULL");
-        assert.deepEqual(await takes(), kept, "a slot with no default follows the channel's public one");
+        await db.exec("DELETE FROM rundown_visibility");
+        assert.deepEqual(await takes(), [], 'with the audience row gone and every default public, a linked take stays out');
         await db.exec("UPDATE channels SET default_vod_visibility='private'; DELETE FROM rundown_episodes; UPDATE rundown_segments SET vod_id = NULL");
         assert.deepEqual(await takes(), kept, 'an unrecorded take does not depend on the recording default');
         await db.exec("DELETE FROM channels; DELETE FROM managed_streams; UPDATE streams SET managed_stream_id=NULL");
@@ -154,6 +163,9 @@ const director = require('../server/ai/viewers/director');
         assert.equal(plannerEvidence({ source: 'manual', kind: 'question', score: 96 }).moment, null);
         assert.equal(plannerEvidence({ source: 'speech', kind: 'question', score: 1 }).moment.salience, 0.01);
         assert.equal(plannerEvidence({ source: 'speech', kind: 'question', score: 101 }).moment.salience, null);
+        assert.deepEqual(plannerEvidence({ source: 'highlight', kind: 'salient', salience: 0.734, streamId: 11, at: 5 }),
+            { moment: { source: 'highlight', kind: 'salient', salience: 0.73 }, banned_topics: [], highlight_salience: 0.73 },
+            "the highlight source's 0–1 salience is carried as is");
         assert.doesNotMatch(call.input.volatile, /PRIVATE|HUMAN|human_\d|someperson/);
         providerOutput = { skip: false, lines: [
             { ...line, target: 'viewer', reply_to: 'human_8' },
