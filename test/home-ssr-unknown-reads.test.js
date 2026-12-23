@@ -107,6 +107,33 @@ const hang = () => new Promise(() => {});
     assert.equal(meta.cacheTtlMs, undefined, 'no part of the page is missing');
     db.getState = getState;
 
+    // 8. The hero frame is checked (heroMomentFrames, Live#1659) inside the same bounded round: a stalled frame check
+    //    leaves the image out and marks the page partial, it never holds the page; a frame the check withholds is never
+    //    named; and a render that paints the image later (omitHomeImage) does not read the frames at all.
+    const homeRoutes = require('../server/home/routes');
+    const frames = homeRoutes.heroMomentFrames;
+    let frameReads = 0;
+    homeRoutes.heroMomentFrames = () => { frameReads++; return hang(); };
+    t0 = Date.now();
+    meta = await render();
+    assert.ok(Date.now() - t0 < 2500, 'a stalled hero frame check does not hold the page past one bound');
+    assert.equal(meta.heroImage, null, 'no unchecked frame is named while the check is out');
+    assert.equal(meta.cacheTtlMs, SHORT, 'the page without its hero frame is kept only briefly');
+    assert.match(meta.snapshot, /hosts 3 streamers/, 'the rest of the page is there');
+    homeRoutes.heroMomentFrames = async () => { frameReads++; return []; };
+    meta = await render();
+    assert.equal(meta.heroImage, null, 'a frame the check withholds is not preloaded');
+    assert.equal(meta.cacheTtlMs, undefined, 'an answered check is not a missing part');
+    homeRoutes.heroMomentFrames = async () => { frameReads++; return [{ vodId: 22, thumbnail: 'https://img.example/checked.jpg' }]; };
+    meta = await render();
+    assert.equal(meta.heroImage, 'https://img.example/checked.jpg', 'the first checked frame is preloaded');
+    frameReads = 0;
+    pages._clearCache();
+    meta = await pages._pageMeta('/', { omitHomeImage: true });
+    assert.equal(frameReads, 0, 'a render that paints the image later does not read the frames');
+    assert.equal(meta.heroImage, null);
+    homeRoutes.heroMomentFrames = frames;
+
     console.log('home SSR unknown reads: checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
