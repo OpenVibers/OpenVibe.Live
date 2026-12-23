@@ -94,7 +94,10 @@ function rosterBlock(bots, settings, allowedMemories = null) {
  * Stored memories that cite past-stream sources (brain_json.past_stream_ids, settings_json.past_stream_ids) must
  * stop contributing as soon as a source is withdrawn (deleted write-up, hidden/out episode, private audience,
  * opt-out), and a source that cannot be settled keeps its memory out of the prompt too. A local check (no Media
- * call); the fold re-verifies fresh with Media. → { allowedBots: Set(bot id) | null, channelAllowed, settled }
+ * call); the fold re-verifies fresh with Media. The channel memory itself is read here, from the saved settings, not
+ * from the worker's copy: the fold clears a withdrawn one (and its sources) only in the database, so the worker's copy
+ * would bring it back. An unreadable row sends no channel memory.
+ * → { allowedBots: Set(bot id) | null, channelAllowed, channelMemory, settled }
  */
 async function trustedMemories(userId, bots, settings) {
     const ps = require('../viewers/past-streams');
@@ -107,23 +110,24 @@ async function trustedMemories(userId, bots, settings) {
         for (const id of ids) wanted.add(id);
     }
     let channelIds = [];
+    let channelMemory = '';
     let settled = true;
-    if (settings && settings.channel_memory) {
-        try {
-            const cfg = await db.getChannelAiConfig(userId);
-            const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
-            channelIds = ps.sourceIds(raw.past_stream_ids);
-            for (const id of channelIds) wanted.add(id);
-        } catch { channelIds = []; settled = false; }
-    }
-    if (!wanted.size) return { allowedBots: null, channelAllowed: true, settled };
+    try {
+        const cfg = await db.getChannelAiConfig(userId);
+        const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
+        channelMemory = typeof raw.channel_memory === 'string' ? raw.channel_memory : '';
+        channelIds = channelMemory ? ps.sourceIds(raw.past_stream_ids) : [];
+        for (const id of channelIds) wanted.add(id);
+    } catch { channelIds = []; channelMemory = ''; settled = false; }
+    if (!wanted.size) return { allowedBots: null, channelAllowed: true, channelMemory, settled };
     let status;
     try { status = await ps.sourceStatus(userId, [...wanted], { localOnly: true }); } catch { status = null; }
     if (!status) status = { eligible: new Set(), withdrawn: new Set(), unknown: new Set(wanted) };
     if (status.unknown.size) settled = false;
     const allowedBots = new Set();
     for (const [id, ids] of botIds) if (ps.memoryStatus(ids, status) === 'eligible') allowedBots.add(id);
-    return { allowedBots, channelAllowed: !channelIds.length || ps.memoryStatus(channelIds, status) === 'eligible', settled };
+    const channelAllowed = !channelIds.length || ps.memoryStatus(channelIds, status) === 'eligible';
+    return { allowedBots, channelAllowed, channelMemory: channelAllowed ? channelMemory : '', settled };
 }
 
 /** How long the memory check above is reused with the cached prefix (a withdrawal reaches live prompts within it). */
@@ -176,7 +180,7 @@ async function runningBitsBlock(userId) {
 async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null, maxAgeMs = 10 * 60 * 1000 }) {
     const checked = await memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs);
     const memories = checked.value;
-    const safeSettings = memories.channelAllowed ? settings : { ...settings, channel_memory: '' };
+    const safeSettings = { ...settings, channel_memory: memories.channelAllowed ? (memories.channelMemory || '') : '' };
     const text = [
         await streamerBlock(userId),
         sessionBlock(stream),
