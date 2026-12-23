@@ -134,6 +134,28 @@ async function check(name, fn) {
             assert.strictEqual(r.json.pastes, 0, 'nor its pastes');
         });
 
+        await check('one part of a stream takes only the clips made from it, never the other part\'s', async () => {
+            Object.assign(CLIPS, {
+                910: { id: 910, vod_id: 501, stream_id: streamTwo, user_id: 3, auto_generated: 0 },
+                911: { id: 911, vod_id: 502, stream_id: streamTwo, user_id: 3, auto_generated: 0 },   // hers, from part 2
+                912: { id: 912, vod_id: 502, stream_id: streamTwo, user_id: 3, auto_generated: 1 },   // the AI's, from part 2
+                913: { id: 913, vod_id: 502, stream_id: streamTwo, user_id: 7, auto_generated: 0 },
+                914: { id: 914, vod_id: null, stream_id: streamTwo, user_id: 3, auto_generated: 0 },  // names no recording: the stream's
+            });
+            assert.deepStrictEqual((await call('GET', '/api/vods/501/related', 3)).json.clips, { yours: 1, others: 0 });
+            const { listVods } = media;
+            media.listVods = async () => { throw new media.MediaApiError('Media is away', 503, {}); };
+            const unsure = (await call('GET', '/api/vods/501/related', 3)).json;
+            media.listVods = listVods;
+            assert.deepStrictEqual([unsure.clips, unsure.moments], [{ yours: 1, others: 0 }, 0], 'nobody can say whether it is the only part: what is the stream\'s stays');
+            const r = await call('DELETE', '/api/vods/501', 3, { with: ['clips', 'moments', 'pastes'] });
+            assert.deepStrictEqual([r.json.removed, deletedClips.splice(0)], [{ clips: 1 }, [910]], r.text);
+            assert.ok(CLIPS[911] && CLIPS[912] && CLIPS[913] && CLIPS[914]);
+            assert.strictEqual(await moments(streamTwo), 1);
+            // Part 2 is the stream's only recording now, so what names no recording is its own too.
+            assert.deepStrictEqual((await call('GET', '/api/vods/502/related', 3)).json.clips, { yours: 3, others: 1 });
+        });
+
         await check('deleted with what came from it: its clips and moments go, other people\'s clips stay', async () => {
             const r = await call('DELETE', '/api/vods/500', 3, { with: ['clips', 'moments', 'pastes'] });
             assert.strictEqual(r.status, 200, r.text);
