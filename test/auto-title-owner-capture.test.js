@@ -2,8 +2,9 @@
 // scripts/auto-title-owner-capture.js (plan 171): the owner check of the Auto title sheet on real data, saving nothing.
 // A local server plays the Live API behind the real broadcast-workspace.js, in real Chrome at 390 and 1280:
 //   - the owner's account with v2 passes; the token never reaches the report or the output; pictures are written;
-//   - no write reaches the server, even one the page tries on load or when the sheet opens (that one fails the check);
-//   - suggested titles (an AI call) are not asked for unless --with-suggestions;
+//   - no write reaches the server, even one the page tries on load, when the sheet opens (that one fails the check) or
+//     as the tab closes (a pagehide beacon);
+//   - suggested titles (an AI call) are not asked for unless --with-suggestions; asked for, a failed read fails the check;
 //   - a QA account ends "not-owner" (neither pass nor fail); a legacy sheet fails.
 const assert = require('assert');
 const fs = require('fs');
@@ -25,7 +26,7 @@ assert.strictEqual(cap.verdict({ ownerId: 1, account: { id: 1 }, widths: [{ widt
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('auto-title-owner-capture: skipped (no Chrome)'); process.exit(0); }
 const root = path.join(__dirname, '..');
 const TOKENS = { 'owner-secret-token-1': 1, 'qa-secret-token-99': 99 };
-const srv = { v2: true, settingsStatus: 200, writeOnLoad: true, writeOnSheet: false, hits: [] };
+const srv = { v2: true, settingsStatus: 200, suggestStatus: 200, writeOnLoad: true, writeOnSheet: false, hits: [] };
 
 const page = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/shared/kit.css"><link rel="stylesheet" href="/css/features/broadcast.css">
@@ -54,6 +55,8 @@ window._glPreviewWatch = () => {}; window._wsEnsureSaveBar = () => {}; window._w
 window._wsLoadRestreamDests = async () => {}; window._wsLoadHistory = async () => {}; window._glBotPicks = async () => {};
 window._glBotSumText = () => 'Same as your channel'; window._glSourceHTML = window._glSourceHTML || (() => ''); window._wsStartLiveStatsTimer = () => {}; window._wsRenderSidebar = () => {};
 ${srv.writeOnLoad ? "fetch('/api/analytics/pageview', { method: 'POST', body: '{}' }).catch(() => {});" : ''}
+// As Shared's release-watch does on every Live page: a beacon when the tab goes (closing it included).
+addEventListener('pagehide', () => navigator.sendBeacon('/release-metrics', JSON.stringify({ session: 'tab', ended: true })));
 ${srv.writeOnSheet ? "document.addEventListener('click', (e) => { if (e.target.closest('#gl-auto-how')) api('/streams/managed/7/auto-title', { method: 'PUT', body: { enabled: true } }).catch(() => {}); }, true);" : ''}
 api('/auth/me').then((d) => { currentUser = d.user; return initBroadcastWorkspace(); });
 </script></body></html>`;
@@ -83,6 +86,7 @@ const server = http.createServer((req, res) => {
             : json({ enabled: false, instructions: '', every_minutes: 10, history: [] });
     }
     if (u.pathname === '/api/streams/managed/7/title-suggestions') {
+        if (srv.suggestStatus !== 200) return json({ error: 'Stream title settings are unavailable right now' }, {}, srv.suggestStatus);
         return json({ suggestions: Array.from({ length: 8 }, (_, i) => ({ title: `Robot repair part ${i + 1}`, why: 'Drawn from titles you used on this stream slot.', source: 'history' })) });
     }
     return json({});
@@ -107,6 +111,7 @@ const writesReached = () => srv.hits.filter((x) => x.method !== 'GET' && x.metho
         for (const w of rep1.widths) {
             assert.ok(w.v2 && w.serverMarked && w.opened, `${w.width}: the v2 sheet, marked by the server, opened`);
             assert.deepStrictEqual(w.blockedOnLoad, ['POST /api/analytics/pageview'], `${w.width}: the page's own write was stopped and listed`);
+            assert.deepStrictEqual(w.blockedOnLeave, ['POST /release-metrics'], `${w.width}: the beacon sent as the tab goes was stopped and listed`);
             assert.ok(fs.statSync(w.screenshot).size > 1000, `${w.width}: a picture was written`);
             assert.strictEqual(w.suggestions, null);
         }
@@ -119,8 +124,18 @@ const writesReached = () => srv.hits.filter((x) => x.method !== 'GET' && x.metho
         const rep2 = await cap.capture({ base, ownerId: 1, slot: 7, out: path.join(tmp, 'sugg'), withSuggestions: true }, 'owner-secret-token-1');
         assert.strictEqual(rep2.verdict, 'pass', JSON.stringify(rep2.reasons));
         assert.deepStrictEqual(rep2.widths.map((w) => w.suggestions), [8, 8]);
+        assert.deepStrictEqual(rep2.widths.map((w) => w.suggestionsStatus), [200, 200]);
         assert.ok(srv.hits.some((x) => x.path.endsWith('/title-suggestions')));
         assert.deepStrictEqual(writesReached(), []);
+
+        // 2b. Suggestions asked for but their read failed: an empty list is not "no suggestions", it fails and says why.
+        srv.suggestStatus = 503;
+        const rep2b = await cap.capture({ base, ownerId: 1, slot: 7, out: path.join(tmp, 'sugg-down'), withSuggestions: true }, 'owner-secret-token-1');
+        srv.suggestStatus = 200;
+        assert.strictEqual(rep2b.verdict, 'fail', JSON.stringify(rep2b.reasons));
+        assert.deepStrictEqual(rep2b.widths.map((w) => w.suggestionsStatus), [503, 503]);
+        assert.ok(rep2b.reasons.some((x) => x.includes('suggested titles read failed (503)')), JSON.stringify(rep2b.reasons));
+        assert.deepStrictEqual(rep1.widths.map((w) => w.suggestionsStatus), [null, null], 'not asked for: no status');
 
         // 3. A QA account cannot pass the owner check, nor fail it.
         const r3 = await run(['--owner-id', '1', '--base', base, '--out', path.join(tmp, 'qa')], 'qa-secret-token-99');

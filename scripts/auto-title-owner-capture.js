@@ -7,7 +7,8 @@
  *   OV_CAPTURE_TOKEN=<the owner's session token> node scripts/auto-title-owner-capture.js --owner-id <Live user id> \
  *       [--slot <managed stream id>] [--base https://openvibe.live] [--out <dir>] [--with-suggestions]
  *
- * - Every request that is not GET, HEAD or OPTIONS is stopped in the browser before it leaves, and listed in the report:
+ * - Every request that is not GET, HEAD or OPTIONS (the beacons a tab sends as it closes too) is stopped in the browser
+ *   before it leaves, and listed in the report:
  *   nothing can be saved, turned on or off. A write the sheet tries after it opens fails the check.
  * - Suggested titles can cost an AI call, so their GET is stopped too unless --with-suggestions is given.
  * - Only the account named by --owner-id can pass. Any other account (a QA account) ends "not-owner": it is neither a
@@ -64,6 +65,10 @@ function problems(w) {
     if (w.smells.length) out.push(`placeholder text: ${w.smells.join(' | ')}`);
     if (w.missing.length) out.push(`missing controls: ${w.missing.join(', ')}`);
     if (w.suggestions !== null && w.suggestions > 10) out.push(`${w.suggestions} suggested titles (at most 10)`);
+    // Asked for and not answered: an empty list from a failed or unfinished read is not "no suggestions".
+    if (w.suggestions !== null && !(Number.isInteger(w.suggestionsStatus) && w.suggestionsStatus >= 200 && w.suggestionsStatus < 300)) {
+        out.push(`the suggested titles read failed (${w.suggestionsStatus || 'no answer'}), so they were not measured`);
+    }
     return out;
 }
 
@@ -81,27 +86,44 @@ async function captureWidth(browser, o, token, width) {
     const page = await h.openPage(browser, context, { width, height: width < 700 ? 844 : 900 });
     const writes = [];
     const marks = [];
+    const suggestReads = [];
     let phase = 'load';
+    let paused = 0;
+    let intercepting = false;
+    // Closing a tab runs its pagehide handlers, and the beacons they send (Shared's release-watch, "this tab ended")
+    // leave after the tab's interception is gone. So the page leaves first, to about:blank, while every write is still
+    // stopped, and the tab closes only once none is waiting.
+    const leave = async () => {
+        if (!intercepting || phase === 'leave') return;
+        phase = 'leave';
+        await page.goto('about:blank', { quietMs: 300, maxMs: 5000 }).catch(() => {});
+        await h.eventually(async () => { if (paused) throw new Error('a request is still paused'); }, { timeout: 5000, every: 50 }).catch(() => {});
+    };
     try {
         page.on('Fetch.requestPaused', (p) => {
             const method = String(p.request.method || 'GET').toUpperCase();
             const at = where(p.request.url, o.base);
             const isSuggest = /\/title-suggestions$/.test(at);
-            if (READS.has(method) && (!isSuggest || o.withSuggestions)) {
-                page.send('Fetch.continueRequest', { requestId: p.requestId }).catch(() => {});
+            paused++;
+            const done = () => { paused--; };
+            if (READS.has(method) && (!isSuggest || o.withSuggestions) && phase !== 'leave') {
+                page.send('Fetch.continueRequest', { requestId: p.requestId }).then(done, done);
                 return;
             }
             if (!READS.has(method)) writes.push({ phase, method, at });
-            page.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }).catch(() => {});
+            page.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }).then(done, done);
         });
         page.on('Network.responseReceived', (p) => {
             const at = where(p.response.url, o.base);
+            const sugg = /^\/api\/streams\/managed\/(\d+)\/title-suggestions$/.exec(at);
+            if (sugg) { suggestReads.push({ slot: Number(sugg[1]), status: p.response.status }); return; }
             const hit = /^\/api\/streams\/managed\/(\d+)\/auto-title$/.exec(at);
             if (!hit) return;
             const hdr = Object.fromEntries(Object.entries(p.response.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
             marks.push({ slot: Number(hit[1]), status: p.response.status, v2: hdr['x-openvibe-auto-title'] === '2' });
         });
         await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+        intercepting = true;
         const seed = { origin: o.base, token, slot: o.slot };
         await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => { const s = ${JSON.stringify(seed)};
             if (location.origin !== s.origin) return;
@@ -152,18 +174,23 @@ async function captureWidth(browser, o, token, width) {
         const file = path.join(o.out, `auto-title-owner-${width}.png`);
         fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
         const lines = m.text.split('\n').map((s) => s.trim()).filter(Boolean);
+        await leave();
         return {
             width, account: seen.id, slot: seen.slot, slotOwner: seen.slotOwner, v2: seen.v2, serverMarked: !!(read && read.v2),
             settingsStatus: read ? read.status : null,
             enabled: seen.enabled, mode: seen.v2 ? seen.mode : null, opened,
             suggestions: o.withSuggestions ? m.suggestions : null, suggestionsNote: o.withSuggestions ? m.empty : 'not requested (pass --with-suggestions)',
+            // The last suggested-titles answer for this slot (null: none came, the read is still waiting or failed on the way).
+            suggestionsStatus: o.withSuggestions ? ((suggestReads.filter((x) => x.slot === seen.slot).pop() || {}).status ?? null) : null,
             overflowX: m.overflowX, offscreen: m.offscreen, smallTargets: m.smallTargets, missing: m.missing,
             smells: lines.filter((s) => SMELL.test(s)).slice(0, 5),
             sheetWrites: writes.filter((x) => x.phase === 'sheet').map((x) => `${x.method} ${x.at}`),
             blockedOnLoad: writes.filter((x) => x.phase === 'load').map((x) => `${x.method} ${x.at}`),
+            blockedOnLeave: writes.filter((x) => x.phase === 'leave').map((x) => `${x.method} ${x.at}`),
             screenshot: file,
         };
     } finally {
+        await leave();
         await page.close();
         await context.dispose();
     }
