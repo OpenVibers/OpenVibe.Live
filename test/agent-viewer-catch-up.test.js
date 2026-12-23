@@ -344,6 +344,62 @@ async function open(video = new Video()) {
     gap.video.show(100000);
     assert.equal(gap.state.textContent, '', 'not left on "Stream not available"');
     gap.player.close();
+
+    // A private desk stream's ticket lasts ten minutes; the page renews it. A catch-up that fails
+    // and the ordinary reconnect after it must join with the page's current ticket: the first one is
+    // refused by then (4003), and the viewer would end on "Stream not available".
+    let pageTicket = 'wvt_first';
+    const renewedVideo = new Video(), renewedState = {};
+    const renewed = window.AgentPlayer.create({streamId:42, viewTicket: () => pageTicket, video: renewedVideo, state: renewedState});
+    const renewedFirst = Socket.peers.at(-1), renewedStart = Socket.peers.length;
+    assert.match(renewedFirst.url, /&vt=wvt_first$/, 'the first join carries the page ticket');
+    renewedFirst.dispatchEvent(new Event('open'));
+    await tick();
+    renewedFirst.restartReply = null;
+    pageTicket = 'wvt_renewed';
+    renewedVideo.show(200000, 198000); renewedVideo.show(200040, 198040);
+    await advance(240000);
+    const rejoined = Socket.peers.slice(renewedStart);
+    assert.equal(rejoined.length, 4, 'three catch-up connections and the ordinary reconnect');
+    for (const peer of rejoined) assert.match(peer.url, /&vt=wvt_renewed$/, 'every new connection joins with the renewed ticket');
+    renewed.close();
+    for (const page of ['agent-stream.js', 'agent-embed.js']) {
+        const code = fs.readFileSync(path.join(__dirname, '../public/js', page), 'utf8');
+        assert.match(code, /AgentPlayer\.create\(\{[\s\S]{0,200}viewTicket: \(\) => ticket/, `${page} hands the player its current ticket, not a copy`);
+    }
+
+    // The desk reconnects while an ordinary viewer watches: the server says the source is gone, then
+    // that it moved to new producers. The viewer must watch again and play the new ones.
+    const moved = await open(), movedFirst = moved.video.srcObject;
+    moved.socket.message({type: 'sfu-source-unavailable', reason: 'producer_removed'});
+    assert.equal(moved.state.textContent, 'Waiting for video…');
+    moved.socket.message({type: 'sfu-source-moved'});
+    await tick(); await tick();
+    assert.equal(moved.socket.log.filter(t => t === 'watch').length, 2, 'it watches again when told the source moved');
+    assert.notEqual(moved.video.srcObject, movedFirst, 'the new producers are attached');
+    assert.equal(moved.state.textContent, '', 'not left on "Waiting for video…"');
+    moved.player.close();
+
+    // Told while it is still setting up the old producers: it watches again once that setup is done.
+    const busyVideo = new Video(), busyState = {};
+    const busy = window.AgentPlayer.create({streamId:42, viewTicket:'fixture-only', video: busyVideo, state: busyState});
+    const busySocket = Socket.peers.at(-1);
+    const busySend = busySocket.send.bind(busySocket);
+    let held = null;
+    busySocket.send = raw => {
+        if (!held && JSON.parse(raw).type === 'sfu-viewer-create-transport') { busySocket.log.push('sfu-viewer-create-transport'); held = true; return; }
+        busySend(raw);
+    };
+    busySocket.dispatchEvent(new Event('open'));
+    await tick();
+    busySocket.message({type: 'sfu-source-moved'});
+    assert.equal(busySocket.log.filter(t => t === 'watch').length, 1, 'no watch in the middle of a setup');
+    busySocket.message({type: 'sfu-viewer-transport-created', id: 'this-peer'});
+    await tick(); await tick();
+    assert.equal(busySocket.log.filter(t => t === 'watch').length, 2, 'it watches again after the setup');
+    assert.ok(busyVideo.srcObject);
+    busy.close();
+    console.log('agent-viewer-catch-up: renewed ticket on every reconnect, and a moved source is watched again passed');
     console.log('catch-up: unavailable, error, silence, cancellation, and retry exhaustion passed');
     console.log('agent-viewer-catch-up: two viewers, verified two-second backlog, pause/curtain, cooldown, and teardown passed');
 })().catch(e => { console.error(e); process.exitCode = 1; });
