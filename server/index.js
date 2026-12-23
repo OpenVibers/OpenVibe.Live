@@ -616,7 +616,7 @@ function renderBannedPage(req, res, { name, reason } = {}) {
 // read fails, the ban is unknown, and an unknown ban is not a permission: the request gets a quick 503 (no-store,
 // Retry-After) instead of the page. Only banPassPath (health, sign-in, the ban page and its assets, WHIP, which
 // checks bans itself) still goes through.
-const BAN_CHECK_WAIT_MS = 1000;
+const BAN_CHECK_WAIT_MS = 900;
 const BAN_UNKNOWN = Symbol('ban unknown');
 /** The network ban row, null for none, or BAN_UNKNOWN when the read failed or took longer than BAN_CHECK_WAIT_MS. */
 function readIpBan(ip) {
@@ -712,6 +712,10 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
         res.setHeader('Cache-Control', cache.assetHeaders(req.originalUrl, { hashed }));
         if (hashed) res.setHeader('CDN-Cache-Control', cache.IMMUTABLE);
         res.setHeader('Content-Type', type);
+        const urlPath = '/shared/' + fileName;
+        if (assets.servedSmall(urlPath)) {
+            return assets.sendSmall(res, () => res.status(503).type('text/plain').send('Unavailable'), filePath, urlPath, hashed ? req.query.v : null);
+        }
         res.sendFile(filePath, (err) => {
             // A listed file that cannot be read is this server's fault, and passing: never a cacheable answer
             // (its headers above said immutable; Cloudflare kept a 404 navbar through a deploy on 2026-10-17).
@@ -969,6 +973,7 @@ app.use('/api/admin/openre', require('./openre/routes'));
 app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
+app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
 app.use('/api/robotstreamer', robotStreamerRoutes);
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so

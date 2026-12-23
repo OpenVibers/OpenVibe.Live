@@ -1901,7 +1901,8 @@ function loadHomeFeedGlimpse() {
     if (state.scope === scope) return;
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
-    const wide = window.matchMedia('(min-width: 700px)');
+    // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
+    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -1909,7 +1910,7 @@ function loadHomeFeedGlimpse() {
     };
     const mount = async () => {
         if (!near || !live()) return;
-        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
@@ -1951,6 +1952,7 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
     wait();
     const start = () => { if (!near && live()) { near = true; void mount(); } };
@@ -2023,7 +2025,7 @@ function _renderHomePulse(p) {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
-        card.className = 'pulse-card pulse-fact-card' + (opts.compact ? ' is-compact' : '');
+        card.className = 'pulse-card pulse-fact-card';
         card.href = href;
         const k = document.createElement('span');
         k.className = 'pulse-kicker';
@@ -2054,9 +2056,31 @@ function _renderHomePulse(p) {
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
             // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
-            img.onerror = () => { if (_wholeOnce(img, avatar)) return; img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
+            // 12-22: the face keeps its colour until the picture is really there, shows the initial after a second, and asks
+            // once more after six; clocks run from the request (home-pulse-face-fallback-chrome.test.js says why).
+            const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
+            let late = 0, stuck = 0, started = false, seen = null, loaded = false;
+            const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
+            const shown = () => { loaded = true; settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            const asked = () => {
+                if (started) return;
+                started = true;
+                late = setTimeout(standIn, 1000);
+                stuck = setTimeout(() => { if (img.isConnected && !loaded && !(img.complete && img.naturalWidth)) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
+            };
+            _faceTint(face, person);
+            img.onload = shown;
+            img.onerror = () => {
+                settle();
+                if (_wholeOnce(img, avatar)) { started = false; asked(); return; }
+                img.remove(); face.classList.remove('has-pic'); standIn();
+            };
             face.append(img);
-            face.classList.add('has-pic');
+            if (img.complete && img.naturalWidth) shown();
+            else if (typeof IntersectionObserver === 'function') {
+                seen = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { seen.disconnect(); asked(); } });
+                seen.observe(img);
+            } else asked();
         } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;
@@ -2072,7 +2096,7 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2082,7 +2106,7 @@ function _renderHomePulse(p) {
         const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
         const peak = Number(wrapped.peak_viewers) || 0;
         const ago = typeof timeAgo === 'function' ? timeAgo(wrapped.ended_at) : '';
-        add('JUST WRAPPED', wrapped, sec, ['live', ago ? `ended ${ago}` : '', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
+        add('JUST WRAPPED', wrapped, sec, [ago ? `ended ${ago}` : 'live', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
             '/@' + encodeURIComponent(wrapped.username), { big: h ? `${h} h ${m} m` : `${Math.max(1, m)} min` });
     }
     const day = p.streamsDay;
@@ -2147,7 +2171,7 @@ function _renderHomePulse(p) {
     }
     const days = p.mostDaysLive;
     if (days && days.username && Number(days.days) >= 2) {
-        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7`, compact: true });
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
     }
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
