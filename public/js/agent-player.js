@@ -340,13 +340,16 @@
                 closeTransport();
                 if (catchUp) {
                     clearTimeout(catchUp.timer);
-                    if (catchUp.connections >= 3) {
-                        stopCatchUp(); setState('Stream not available'); return;
+                    if (catchUp.connections < 3) {
+                        const job = catchUp;
+                        job.timer = setTimeout(() => { if (!closed && job === catchUp) connect(); },
+                            1000 * ++job.connections);
+                        return;
                     }
-                    const job = catchUp;
-                    job.timer = setTimeout(() => { if (!closed && job === catchUp) connect(); },
-                        1000 * ++job.connections);
-                    return;
+                    // Three fresh connections showed no picture (the source is gone for now, the
+                    // curtain is up, the tab is hidden). Fall back to the ordinary reconnect, which
+                    // waits for video, instead of ending a viewer who had a picture a minute ago.
+                    stopCatchUp();
                 }
                 if (closed) return;
                 if (retries >= 8) { setState('Stream not available'); return; }

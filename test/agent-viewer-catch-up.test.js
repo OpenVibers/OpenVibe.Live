@@ -18,7 +18,7 @@ class Socket extends EventTarget {
         const m = JSON.parse(raw);
         this.log.push(m.type);
         const reply = {
-            watch: {type: 'sfu-viewer-ready', rtpCapabilities: {}, producers: [{ id: 'desk-camera' }]},
+            watch: Socket.gap ? {type: 'watch-queued'} : {type: 'sfu-viewer-ready', rtpCapabilities: {}, producers: [{ id: 'desk-camera' }]},
             'sfu-viewer-create-transport': {type: 'sfu-viewer-transport-created', id: 'this-peer'},
             'sfu-viewer-consume': {type: 'sfu-viewer-consumed', id: 'video', producerId: 'desk-camera', kind: this.audioOnly ? 'audio' : 'video'},
             'sfu-viewer-restart': {type: 'sfu-viewer-ready', rtpCapabilities: {}, producers: [{ id: 'desk-camera' }]},
@@ -320,9 +320,30 @@ async function open(video = new Video()) {
     stuck.socket.restartReply = null;
     stuck.video.show(9000,7000); stuck.video.show(9040,7040);
     await advance(240000); // its replacement connections do not even open
-    assert.equal(Socket.peers.length, firstCount + 3, 'three replacement connections, then stop');
-    assert.equal(stuck.state.textContent, 'Stream not available');
+    assert.equal(Socket.peers.length, firstCount + 4, 'three replacement connections, then the ordinary reconnect');
+    assert.equal(stuck.state.textContent, 'Reconnecting…', 'a failed catch-up does not end the player');
     stuck.player.close();
+
+    // The source drops for half a minute while this viewer catches up (the desk reconnects). A viewer
+    // without a catch-up waits on "Waiting for video…" and plays again; this one must too.
+    const gap = await open(), gapStart = Socket.peers.length;
+    gap.socket.restartReply = {type: 'sfu-source-unavailable'};
+    Socket.gap = true;
+    gap.video.show(9000, 7000); gap.video.show(9040, 7040);
+    for (let waited = 0; waited < 90000; waited += 500) {
+        if (waited === 30000) Socket.gap = false;
+        const latest = Socket.peers.at(-1);
+        if (latest !== gap.socket && !latest.opened && latest.readyState === Socket.OPEN) {
+            latest.opened = true;
+            latest.dispatchEvent(new Event('open'));
+        }
+        await advance(500);
+    }
+    assert.ok(Socket.peers.length > gapStart, 'it reconnected');
+    assert.ok(gap.video.srcObject, 'the picture comes back once the source does');
+    gap.video.show(100000);
+    assert.equal(gap.state.textContent, '', 'not left on "Stream not available"');
+    gap.player.close();
     console.log('catch-up: unavailable, error, silence, cancellation, and retry exhaustion passed');
     console.log('agent-viewer-catch-up: two viewers, verified two-second backlog, pause/curtain, cooldown, and teardown passed');
 })().catch(e => { console.error(e); process.exitCode = 1; });
