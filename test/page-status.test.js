@@ -247,7 +247,8 @@ async function main() {
         const clientRoutes = new Set([...body.matchAll(/segments\[0\] === '([a-z-]+)'/g)].map((m) => m[1]));
         // Server-side routes (legal pages, moved games) never reach the fallback; recap, stream, vod,
         // clip and p are looked up.
-        const serverOnly = new Set(['dmca', 'tos', 'terms', 'privacy', 'game', 'canvas']);
+        // /u/<subject> is forwarded to the person's channel before it; for nobody's id the fallback's 404 is right.
+        const serverOnly = new Set(['dmca', 'tos', 'terms', 'privacy', 'game', 'canvas', 'u']);
         const looked = new Set(['vod', 'clip', 'p', 'recap', 'stream']);
         const known = new Set([...pageStatus.EXACT, ...pageStatus.PREFIX, ...looked]);
         const unknownToServer = [...clientRoutes].filter((r) => !known.has(r) && !serverOnly.has(r));
