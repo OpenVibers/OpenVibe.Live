@@ -411,6 +411,14 @@ async function ingestRtmp(vodId, rtmpUrl, opts = {}) {
 }
 
 /**
+ * POST /vods/:id/ingest/mpegts { url, audio_url? } → 202 (Media pulls the JSMPEG relay's MPEG-TS over plain HTTP from
+ * 127.0.0.1 and encodes it to H.264/AAC). The URLs hold the stream key: never log them.
+ */
+async function ingestMpegts(vodId, { url, audioUrl } = {}, opts = {}) {
+    return await request('POST', `/vods/${vodId}/ingest/mpegts`, { body: { url, ...(audioUrl ? { audio_url: audioUrl } : {}) }, ...opts });
+}
+
+/**
  * POST /vods/:id/ingest/rtp/start { video:{payloadType,codec,clockRate}, audio:{...} }
  * → { videoPort, audioPort } (UDP 12000-12199 on 127.0.0.1 — point PlainRtpTransports there)
  */
@@ -886,7 +894,7 @@ module.exports = {
     request, proxy, actingUserFrom, _formData, _authHeader, _reset, _forgetSharedReads, MEDIA_AUDIENCE, viewCounts, viewLiveNow, viewNetworkPeople, recordBotView, BOT_VIEW_GAP_MS,
     getUtcTimeline, UTC_TIMELINE_OBJECT_ID,
     // vods
-    createVod, ingestRtmp, ingestRtpStart, ingestRtpStop, ingestStatus,
+    createVod, ingestRtmp, ingestMpegts, ingestRtpStart, ingestRtpStop, ingestStatus,
     uploadVodChunk, finalizeVod,
     transcriptAccess, rundownSourceAuthority, getVod, listVods, wholeVideo, updateVod, deleteVod,
     // recordings

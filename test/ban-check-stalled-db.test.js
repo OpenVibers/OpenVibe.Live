@@ -4,7 +4,7 @@
  *
  * Every request (but /api/health) reads the visitor's network ban first. A stalled pool did not error, it waited
  * (up to 5 s per connection on PostgreSQL, forever here), and the home and /docs waited with it. The read now gets
- * BAN_CHECK_WAIT_MS (1 s). A ban that cannot be verified (the read hangs past that, or fails) is not a permission:
+ * BAN_CHECK_WAIT_MS (0.9 s). A ban that cannot be verified (the read hangs past that, or fails) is not a permission:
  * the request gets a quick 503 (no-store, Retry-After), never the page or the API. Only the paths a banned network
  * may always reach (health, sign-in, the ban page's assets) still go through. A ban that answers in time still
  * blocks, and with the real read and no ban, everything answers as before.
@@ -15,7 +15,7 @@ const assert = require('node:assert/strict');
 const crawl = require('./security-crawl');
 
 const hang = () => new Promise(() => {});
-const LIMIT_MS = 4000;   // the check gives up after 1 s; well under the 5 s a stalled pool waits for a connection
+const LIMIT_MS = 4000;   // the check gives up after 0.9 s; well under the 5 s a stalled pool waits for a connection
 
 async function timed(server, path, opts = {}) {
     const started = Date.now();

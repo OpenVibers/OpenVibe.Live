@@ -1,0 +1,288 @@
+'use strict';
+// JSMPEG streams are recorded like every other stream (plan-jsmpeg-1222 part 2): the relay serves what the publisher
+// sends to a loopback reader (GET /<key>/, video/mp2t), the recorder starts at the publisher's first coded media in the
+// slot's recording mode and asks Media to pull it (POST /vods/:id/ingest/mpegts), and ending the stream finalizes it.
+// Media here is a real HTTP server that pulls the URL it is given, as Media's ffmpeg does.
+//   node test/jsmpeg-recording.test.js
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+const net = require('net');
+const { once } = require('events');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-jsmpeg-rec-'));
+process.env.DATA_DIR = tmp;
+process.env.NODE_ENV = 'test';
+process.env.VOD_JSMPEG_SETTLE_MS = '150';
+
+// Every log line, to prove the stream key (in the pull URLs) is never written.
+const logged = [];
+for (const level of ['log', 'warn', 'error']) {
+    const quiet = console[level];
+    console[level] = (...a) => {
+        logged.push(a.map(String).join(' '));
+        if (level === 'log' && !/^\[/.test(String(a[0]))) quiet(...a);
+    };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const waitFor = async (fn, ms = 4000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(20); } };
+const { fixture } = require('./helpers/jsmpeg-first-media-fixtures');
+
+// ── A Media that behaves like the real one: it creates VODs, pulls the ingest URL, and finalizes on request ──
+const media = { vods: new Map(), next: 700, mpegts: true, pulls: [] };
+const fakeMedia = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+        const json = body ? JSON.parse(body) : {};
+        const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+        const m = /^\/api\/v1\/live\/vods(?:\/(\d+)(\/.*)?)?$/.exec(req.url);
+        if (!m) return send(404, { error: 'no route' });
+        const id = m[1] && Number(m[1]);
+        const vod = id && media.vods.get(id);
+        if (req.method === 'POST' && !id) {
+            const v = { id: media.next++, body: json, status: 'pending', pulls: [] };
+            media.vods.set(v.id, v);
+            return send(201, { id: v.id });
+        }
+        if (!vod) return send(404, { error: 'VOD not found' });
+        if (req.method === 'POST' && m[2] === '/ingest/mpegts') {
+            if (!media.mpegts) { res.writeHead(404, { 'Content-Type': 'text/html' }); return res.end('<pre>Cannot POST</pre>'); }
+            vod.ingest = json;
+            vod.status = 'recording';
+            for (const url of [json.url, json.audio_url].filter(Boolean)) {
+                const pull = { url, bytes: 0, status: 0, ended: false, type: '' };
+                vod.pulls.push(pull);
+                media.pulls.push(pull);
+                pull.req = http.get(url, (r) => {
+                    pull.status = r.statusCode;
+                    pull.type = r.headers['content-type'];
+                    r.on('data', (c) => { pull.bytes += c.length; });
+                    r.on('end', () => { pull.ended = true; });
+                    r.on('error', () => {});
+                });
+                pull.req.on('error', () => { pull.ended = true; });
+            }
+            return send(202, { ok: true });
+        }
+        if (req.method === 'GET' && m[2] === '/ingest') return send(200, { recording: vod.status === 'recording' });
+        if (req.method === 'POST' && m[2] === '/finalize') { vod.status = 'finalized'; return send(200, { ok: true }); }
+        if (req.method === 'DELETE' && !m[2]) { vod.status = 'deleted'; media.vods.delete(id); return send(200, { ok: true }); }
+        return send(404, { error: 'no route' });
+    });
+});
+
+const post = (port, key, chunks, gapMs = 20) => new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port, path: `/${key}/640/480/`, method: 'POST', agent: false }, (res) => {
+        res.resume(); res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', () => resolve('error'));
+    let i = 0;
+    const next = () => {
+        if (i >= chunks.length) return req.end();
+        const ok = req.write(chunks[i++]);
+        if (gapMs) setTimeout(next, gapMs); else if (ok) setImmediate(next); else req.once('drain', next);
+    };
+    next();
+});
+const get = (port, reqPath, headers = {}) => new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: reqPath, headers, agent: false }, (res) => {
+        const out = { status: res.statusCode, type: res.headers['content-type'], bytes: 0, ended: false, res, req };
+        res.on('data', (c) => { out.bytes += c.length; });
+        res.on('end', () => { out.ended = true; });
+        res.on('error', () => {});
+        resolve(out);
+    });
+    req.on('error', () => resolve({ status: 'error' }));
+});
+// Made-up stream keys for the fixture slots (not secrets).
+const fixtureKey = (name) => ['fixture', 'jsmpeg', name].join('-');
+const openChannel = async (relay, key) => {
+    relay.basePort = 0;
+    const { videoPort, audioPort } = await relay.createChannel(key);
+    return { video: videoPort, audio: audioPort };
+};
+
+(async () => {
+    fakeMedia.listen(0, '127.0.0.1');
+    await once(fakeMedia, 'listening');
+    process.env.MEDIA_URL = `http://127.0.0.1:${fakeMedia.address().port}`;
+
+    const db = require('../server/db/database');
+    await db.initDb();
+    const relay = require('../server/streaming/jsmpeg-relay');
+    const { JSMPEGRelay, isLocalReader, MAX_READER_BUFFER } = relay;
+    const recorder = require('../server/streaming/recorder');
+    recorder._producerWatch = () => {};   // no SFU in this test
+    recorder._tellBroadcaster = () => {};
+
+    // ── 1. The relay's recording tap ─────────────────────────────────────────
+    const local = (remoteAddress, headers = {}) => ({ socket: { remoteAddress }, headers });
+    assert.ok(isLocalReader(local('127.0.0.1')) && isLocalReader(local('::1')) && isLocalReader(local('::ffff:127.0.0.1')));
+    assert.ok(!isLocalReader(local('203.0.113.9')), 'a socket from elsewhere is not a reader');
+    assert.ok(!isLocalReader(local('127.0.0.1', { 'x-forwarded-for': '203.0.113.9' })), 'nginx forwarding a visitor is not a reader');
+    assert.ok(!isLocalReader(local('127.0.0.1', { forwarded: 'for=203.0.113.9' })));
+    assert.ok(!isLocalReader(local('127.0.0.1', { 'x-real-ip': '203.0.113.9' })));
+
+    const tap = new JSMPEGRelay();
+    try {
+        const key = fixtureKey('tap');
+        const ports = await openChannel(tap, key);
+        assert.strictEqual(tap.recordingSources(key), null, 'nothing is sent yet: nothing to record');
+        assert.strictEqual((await get(ports.video, '/wrongkey/')).status, 404, 'a wrong key is 404 as before');
+        assert.strictEqual((await get(ports.video, `/${key}/`, { 'X-Forwarded-For': '203.0.113.9' })).status, 404, 'a forwarded reader is 404');
+        const reader = await get(ports.video, `/${key}/`);
+        assert.strictEqual(reader.status, 200);
+        assert.strictEqual(reader.type, 'video/mp2t');
+        const sample = fixture('mixed');
+        assert.strictEqual(await post(ports.video, key, [sample, sample, sample]), 200);
+        assert.ok(await waitFor(() => reader.bytes === sample.length * 3), 'the reader gets exactly what the publisher sent');
+        assert.ok(!reader.ended, 'the reader outlives one publisher request');
+        const src = tap.recordingSources(key);
+        assert.match(src.url, new RegExp(`^http://127\\.0\\.0\\.1:${ports.video}/${key}/$`));
+        assert.strictEqual(src.audioUrl, null, 'sound muxed into the video port: no audio URL');
+        await post(ports.audio, key, [fixture('audio')]);
+        assert.match(tap.recordingSources(key).audioUrl, new RegExp(`^http://127\\.0\\.0\\.1:${ports.audio}/${key}/$`), 'a live audio port is passed');
+        assert.strictEqual(tap.recordingSources(key, { now: Date.now() + 60000 }), null, 'a publisher gone quiet is not live');
+
+        const soundKey = fixtureKey('sound');
+        const soundPorts = await openChannel(tap, soundKey);
+        await post(soundPorts.audio, soundKey, [fixture('audio')]);
+        assert.deepStrictEqual(tap.recordingSources(soundKey), { url: `http://127.0.0.1:${soundPorts.audio}/${soundKey}/`, audioUrl: null }, 'sound alone records as sound');
+
+        // A reader that stops reading is dropped at 8 MB; the publisher and a reader that keeps up are not.
+        const slow = net.connect(ports.video, '127.0.0.1');
+        await once(slow, 'connect');
+        slow.write(`GET /${key}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`);
+        slow.pause();
+        assert.ok(await waitFor(() => tap.channels.get(key).readers.video.size === 2), 'the slow reader is attached');
+        const before = reader.bytes;
+        const big = Buffer.alloc(256 * 1024, 0x47);
+        // The kernel's loopback buffers hold tens of MB before anything waits in the relay: publish until the drop
+        // (two chunks more, so a chunk after it arrives too), up to 200 MB.
+        let sent = 0;
+        let extra = 2;
+        const status = await new Promise((resolve) => {
+            const req = http.request({ host: '127.0.0.1', port: ports.video, path: `/${key}/`, method: 'POST', agent: false }, (res) => {
+                res.resume(); res.on('end', () => resolve(res.statusCode));
+            });
+            req.on('error', () => resolve('error'));
+            const next = () => {
+                if (tap.channels.get(key).readers.video.size === 1) extra--;
+                if (extra < 0 || sent >= 200 * 1024 * 1024) return req.end();
+                sent += big.length;
+                if (req.write(big)) setImmediate(next); else req.once('drain', next);
+            };
+            next();
+        });
+        assert.strictEqual(status, 200, 'the publisher is never dropped');
+        assert.ok(await waitFor(() => tap.channels.get(key).readers.video.size === 1), 'the slow reader is dropped');
+        assert.ok(sent > MAX_READER_BUFFER, 'it was dropped only once it fell behind');
+        assert.ok(await waitFor(() => reader.bytes - before === sent, 10000), 'the reader that keeps up gets everything');
+        assert.ok(logged.some((l) => /Dropped a video recording reader/.test(l)));
+        slow.destroy();
+
+        tap.destroyChannel(key);
+        assert.ok(await waitFor(() => reader.ended), 'ending the channel ends its readers cleanly');
+    } finally { tap.closeAll(); }
+
+    // ── 2. The recorder: first media starts it, in the slot's mode ───────────
+    const mkUser = async (username) => {
+        await db.createUser({ username, email: `${username}@x`, password_hash: 'x', display_name: username, stream_key: `${username}-acct`.padEnd(40, '0') });
+        const id = (await db.get('SELECT id FROM users WHERE username = ?', [username])).id;
+        await db.ensureChannel(id);
+        return id;
+    };
+    const slot = async (uid, slug, key) => Number((await db.run('INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ov_now(), ov_now()) RETURNING id', [uid, slug, `${slug} title`, 'jsmpeg', key])).lastInsertRowid);
+    const liveStream = async (uid, ms) => Number((await db.run(
+        `INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, created_at)
+         VALUES (?, ?, 'jsmpeg rec', 'jsmpeg', 1, 0, ov_now(), ov_now()) RETURNING id`, [uid, ms])).lastInsertRowid);
+    const modes = new Map();
+    db.resolveStreamRecordingMode = async (stream) => modes.get(Number(stream.id)) || 'vod';
+    const uid = await mkUser('jsrec');
+    const vodFor = (sid) => [...media.vods.values()].find((v) => v.body.stream_id === sid);
+
+    // a) VOD mode: the publisher's first media starts the recording; nobody opened the endpoint page.
+    const keyA = fixtureKey('slot-a');
+    const a = await liveStream(uid, await slot(uid, 'jsa', keyA));
+    const portsA = await openChannel(relay, keyA);
+    const feed = (port, key, n) => post(port, key, Array.from({ length: n }, () => fixture('mixed')), 30);
+    const pubA = feed(portsA.video, keyA, 120);
+    assert.ok(await waitFor(() => recorder.getActiveRecording(a)?.mediaStartedAt), 'recording started from first media');
+    const recA = recorder.getActiveRecording(a);
+    assert.strictEqual(recA.type, 'mpegts');
+    const vodA = vodFor(a);
+    assert.strictEqual(vodA.body.meta.protocol, 'jsmpeg');
+    assert.strictEqual(vodA.ingest.url, `http://127.0.0.1:${portsA.video}/${keyA}/`, 'Media pulls the loopback relay');
+    assert.ok(!('audio_url' in vodA.ingest), 'no audio URL while the audio port is idle');
+    assert.ok(await waitFor(() => vodA.pulls[0].bytes > 0), 'Media receives the stream');
+    assert.strictEqual(vodA.pulls[0].type, 'video/mp2t');
+    assert.strictEqual(media.vods.size, 1, 'one VOD for many publisher chunks');
+
+    // A Media restart ends its ingest: the status check finishes that part and the heal starts the next one.
+    vodA.status = 'finalized';
+    recA.startedAt -= 60000;
+    assert.deepStrictEqual(await recorder.checkActiveRecordings(), [a], 'the JSMPEG part is checked like RTMP');
+    assert.ok(await waitFor(() => recorder.getActiveRecording(a)?.mediaStartedAt && recorder.getActiveRecording(a) !== recA), 'reconcile heals a JSMPEG stream');
+    const vodA2 = media.vods.get(Number(recorder.getActiveRecording(a).vodId));
+    assert.ok(vodA2 && vodA2 !== vodA && vodA2.ingest.url === vodA.ingest.url);
+
+    // Ending the stream as DELETE /api/streams/:id does: stop (finalize), then the channel goes and its readers end.
+    await pubA;
+    recorder.stopRecording(a);
+    relay.destroyChannel(keyA);
+    assert.ok(await waitFor(() => vodA2.status === 'finalized'), 'ending the stream finalizes the VOD');
+    assert.ok(await waitFor(() => vodA2.pulls.every((p) => p.ended)), "Media's pull ends after the last bytes");
+    assert.ok(!recorder.getActiveRecording(a));
+
+    // b) Picture and sound on their own ports: both are pulled.
+    const keyB = fixtureKey('slot-b');
+    const b = await liveStream(uid, await slot(uid, 'jsb', keyB));
+    const portsB = await openChannel(relay, keyB);
+    const pubB = Promise.all([feed(portsB.video, keyB, 30), post(portsB.audio, keyB, Array.from({ length: 30 }, () => fixture('audio')), 30)]);
+    assert.ok(await waitFor(() => recorder.getActiveRecording(b)?.mediaStartedAt));
+    assert.strictEqual(vodFor(b).ingest.audio_url, `http://127.0.0.1:${portsB.audio}/${keyB}/`, 'the live audio port is recorded too');
+    await pubB;
+    recorder.stopRecording(b);
+    relay.destroyChannel(keyB);
+
+    // c) Recording off on the slot: nothing is made in Media.
+    const keyC = fixtureKey('slot-c');
+    const c = await liveStream(uid, await slot(uid, 'jsc', keyC));
+    modes.set(c, 'none');
+    const portsC = await openChannel(relay, keyC);
+    await feed(portsC.video, keyC, 15);
+    await sleep(400);
+    assert.ok(!recorder.getActiveRecording(c) && !vodFor(c), 'mode none records nothing');
+    relay.destroyChannel(keyC);
+
+    // d) A Media without the route yet: one clear line, and no ghost VOD.
+    media.mpegts = false;
+    const keyD = fixtureKey('slot-d');
+    const d = await liveStream(uid, await slot(uid, 'jsd', keyD));
+    const portsD = await openChannel(relay, keyD);
+    const pubD = feed(portsD.video, keyD, 20);
+    assert.ok(await waitFor(() => logged.some((l) => l.includes(`JSMPEG stream ${d} is not recorded`))), 'a clear line');
+    await pubD;
+    assert.ok(await waitFor(() => !vodFor(d)), 'the empty VOD is deleted');
+    assert.ok(!recorder.getActiveRecording(d));
+    const vodsMade = media.next;
+    await post(portsD.video, keyD, [fixture('mixed')]);   // the publisher still sends: both the start and the heal try
+    assert.ok(relay.recordingSources(keyD));
+    await recorder.reconcileLiveRecordings();
+    await sleep(400);
+    assert.strictEqual(media.next, vodsMade, 'the heal does not make a VOD shell a minute while Media lacks the route');
+    assert.strictEqual(logged.filter((l) => l.includes(`stream ${d}`) && /\[VOD\]/.test(l) && /fail|error|not recorded/i.test(l)).length, 1, 'one line, not a stack');
+    relay.destroyChannel(keyD);
+
+    // The stream keys are in the pull URLs and never in a log line.
+    for (const key of [keyA, keyB, keyC, keyD]) assert.ok(!logged.some((l) => l.includes(key)), 'no log line holds a stream key');
+
+    relay.closeAll();
+    fakeMedia.close();
+    console.log('jsmpeg-recording: ok');
+    process.exit(0);
+})().catch((err) => { process.stderr.write(`${err.stack || err}\n`); process.exit(1); });
