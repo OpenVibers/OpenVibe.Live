@@ -556,6 +556,24 @@ async function check(name, fn) {
         assert.strictEqual(billing.payable[SID.bob], payableBefore);
     });
 
+    await check('Billing took it but its receipt did not arrive whole: never "done" without one; the same key brings it', async () => {
+        for (const how of ['cut', 'garbled']) {
+            const before = billing.payable[SID.bob];
+            billing.state.receipt = how;
+            const r = await call('POST', '/api/funds/donate', 2, { streamer_id: 3, amount: 6 });
+            assert.deepStrictEqual([r.status, r.json.code, billing.state.receipt], [504, 'billing_outcome_unknown', null], `${how}: ${r.text}`);
+            const taken = billing.payable[SID.bob];
+            assert.notStrictEqual(taken, before, `${how}: Billing did move it`);
+            const last = () => raw.prepare("SELECT * FROM billing_actions WHERE action = 'donation' ORDER BY id DESC LIMIT 1").get();
+            const row = await last();
+            assert.deepStrictEqual([row.status, row.billing_ref], ['unknown', null], how);
+            const res = await call('POST', `/api/admin/money/actions/${row.id}/resolve`, 1);
+            assert.deepStrictEqual([res.status, res.json.status, lastCall().replayed], [200, 'done', true], `${how}: ${res.text}`);
+            assert.ok((await last()).billing_ref, `${how}: the transaction is on record now, so a refund finds it`);
+            assert.strictEqual(billing.payable[SID.bob], taken, `${how}: taken once`);
+        }
+    });
+
     await check('Billing down: money actions fail clearly and balances read "unavailable" (no fallback)', async () => {
         await billing.close();
         let r = await call('POST', '/api/funds/donate', 2, { streamer_id: 3, amount: 5 });

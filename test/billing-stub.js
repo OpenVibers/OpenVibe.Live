@@ -265,7 +265,10 @@ async function startBilling({ network }) {
             const json = res.end.bind(res);
             res.end = (chunk) => {
                 if (res.statusCode >= 200 && res.statusCode < 300) idem.set(call.key, { hash, status: res.statusCode, body: JSON.parse(chunk) });
-                return json(chunk);
+                // state.receipt: the write happened, its answer does not arrive whole (once): 'cut' off on the way, or 'garbled'
+                const broken = state.receipt; state.receipt = null;
+                if (broken === 'cut') { res.write(String(chunk).slice(0, 12)); return setTimeout(() => res.destroy(), 20); }
+                return json(broken === 'garbled' ? String(chunk).slice(0, -4) : chunk);
             };
         }
         return route(req.method, path, u.searchParams, body, res);
