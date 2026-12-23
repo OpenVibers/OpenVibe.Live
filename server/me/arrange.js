@@ -14,7 +14,15 @@
  * Save still on its way there), and every write names the page that pressed it (writer: a random id the browser tab
  * keeps across reloads) and when (seq: larger for each press, the same for a write sent again). A write older than one
  * that page already sent is answered 409 { stale: true } and never reaches Network. Pages are not ordered against each
- * other (their clocks may differ), only each page's own presses; the memory is in this process, for LINE_MS.
+ * other (their clocks may differ), only each page's own presses; the memory is in this process, for LINE_MS. A write
+ * Network is slow to answer is answered 502 after ANSWER_MS, but the next write waits for Network's own answer (up to
+ * HOLD_MS): Network goes on with a request whose caller gave up, so an aborted Save could otherwise land after the
+ * Reset pressed after it.
+ *
+ * Every write also names the account the page is signed in as (user: its Live user id). The browser's session is
+ * shared by its tabs, so a page left open as one person sends as whoever signed in last (a retry, or a press on that
+ * page); such a write is answered 409 { other_account: true } and never reaches Network, so one person's arrangement
+ * is never kept in another's account.
  *
  * Off unless LIVE_ARRANGE_OVERLAYS=1 (every route answers 404). A layout only orders and hides these cards: every
  * card is one the streamer already has, and no part is pressed, so it can never add an action. The tab is one column,
@@ -51,6 +59,9 @@ const LINE_MS = 10 * 60 * 1000;
 const MAX_LINES = 5000;
 const MAX_WRITERS = 16;
 const WRITER_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** How long a caller waits for Network, and how long the next write in the same line waits for Network's answer. */
+const ANSWER_MS = 8000;
+const HOLD_MS = 30000;
 
 /**
  * @param {object} [o]
@@ -59,7 +70,8 @@ const WRITER_RE = /^[A-Za-z0-9_-]{8,64}$/;
  */
 function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalThis.fetch(...a),
     networkUrl = () => require('../config').openvibeToolsInternalUrl || 'http://127.0.0.1:4000',
-    tokenOf = (req) => (req.authSource === 'network' ? verifiedNetworkToken(req) : null), now = Date.now } = {}) {
+    tokenOf = (req) => (req.authSource === 'network' ? verifiedNetworkToken(req) : null), now = Date.now,
+    answerMs = ANSWER_MS, holdMs = HOLD_MS } = {}) {
     const router = express.Router();
     // `${user}|${device}` -> { tail: the last write's turn, busy: writes waiting or running, writers: writer -> seq, at }
     const lines = new Map();
@@ -81,6 +93,12 @@ function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalT
         const writer = typeof b.writer === 'string' ? b.writer : '';
         if (!WRITER_RE.test(writer) || !Number.isSafeInteger(b.seq) || b.seq < 1) {
             return res.status(400).json({ error: 'Reload the page and try again (this write has no order).' });
+        }
+        if ((typeof b.user !== 'number' && typeof b.user !== 'string') || b.user === '') {
+            return res.status(400).json({ error: 'Reload the page and try again (this write does not say whose it is).' });
+        }
+        if (String(b.user) !== String(req.user.id)) {
+            return res.status(409).json({ error: 'This page was signed in as another account. Reload it to arrange yours.', other_account: true });
         }
         const line = lineFor(`${req.user.id}|${req.arrange.device}`);
         line.busy++;
@@ -107,16 +125,28 @@ function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalT
         if (!req.arrange.token) return res.status(401).json({ error: 'Sign in again to arrange this tab' });
         next();
     };
-    const network = async (req, method, suffix, body) => {
+    const network = async (req, method, suffix, body, ms = answerMs) => {
         const url = `${String(networkUrl()).replace(/\/+$/, '')}/api/v1/me/layouts/${SURFACE}${suffix}?device=${req.arrange.device}`;
-        const r = await fetchImpl(url, { method, signal: AbortSignal.timeout(8000),
+        const r = await fetchImpl(url, { method, signal: AbortSignal.timeout(ms),
             headers: { Authorization: `Bearer ${req.arrange.token}`, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
             ...(body ? { body: JSON.stringify(body) } : {}) });
         return { status: r.status, out: r.status === 204 ? null : await r.json().catch(() => null) };
     };
     const failed = (res, r) => res.status(r.status >= 500 ? 502 : r.status)
         .json({ error: (r.out && (r.out.detail || r.out.error)) || 'OpenVibe.Network could not do that; try again' });
-    const unreachable = (res) => res.status(502).json({ error: 'OpenVibe.Network did not answer; try again' });
+    const unreachable = (res) => { if (!res.headersSent) res.status(502).json({ error: 'OpenVibe.Network did not answer; try again' }); };
+    /**
+     * A write in its line: the caller hears `answer(r)` (or 502) within answerMs, and the line stays held until Network
+     * has answered (up to holdMs), so the next write cannot reach Network before this one is done there.
+     */
+    const written = async (res, call, answer) => {
+        let timer = null, out = null;
+        const settled = call.then((r) => { out = { r }; }, () => { out = { failed: true }; });
+        await Promise.race([settled, new Promise((resolve) => { timer = setTimeout(resolve, answerMs); })]);
+        clearTimeout(timer);
+        if (!out || out.failed) unreachable(res); else answer(out.r);
+        await settled;
+    };
 
     router.get(path, auth, gate, async (req, res) => {
         // Never cached, the default included: a browser holding a copy locks it while a Save to the same URL is on its
@@ -134,22 +164,16 @@ function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalT
         const v = uiLayout.validate(CATALOG, layout);
         if (!v.ok) return res.status(422).json({ error: v.reasons[0], reasons: v.reasons });
         if (layout.device !== req.arrange.device) return res.status(422).json({ error: `This layout is for a ${layout.device}.` });
-        await inOrder(req, res, async () => {
-            try {
-                const r = await network(req, 'PUT', '', { catalog: CATALOG, layout });
-                if (r.status !== 200) return failed(res, r);
-                res.json(r.out);
-            } catch { unreachable(res); }
-        });
+        await inOrder(req, res, () => written(res, network(req, 'PUT', '', { catalog: CATALOG, layout }, holdMs), (r) => {
+            if (r.status !== 200) return failed(res, r);
+            res.json(r.out);
+        }));
     });
     router.post(`${path}/reset`, auth, express.json({ limit: '4kb' }), gate, async (req, res) => {
-        await inOrder(req, res, async () => {
-            try {
-                const r = await network(req, 'POST', '/reset');
-                if (r.status !== 204 && r.status !== 404) return failed(res, r);
-                res.status(204).end();
-            } catch { unreachable(res); }
-        });
+        await inOrder(req, res, () => written(res, network(req, 'POST', '/reset', undefined, holdMs), (r) => {
+            if (r.status !== 204 && r.status !== 404) return failed(res, r);
+            res.status(204).end();
+        }));
     });
     return router;
 }

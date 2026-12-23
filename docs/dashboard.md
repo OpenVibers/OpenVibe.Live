@@ -59,10 +59,12 @@ them. Drag a card above or below another with the mouse or a finger, or move it 
 keys: both change only the order, the same way (no card ever covers another). Hide one or set its opacity, label and
 height in its sheet, and Save: it is kept in your OpenVibe.Network account for this kind of device (phone, tablet or
 computer), and the tab reads and tabs in the order it shows. Reset to default brings every card back. Saves and resets
-reach your account in the order you press them, even across a reload (Live refuses an older one that arrives late); one
-the site could not confirm stays pending and is sent again. A change you make while a Save is on its way is still
-unsaved when that Save answers. Leaving the tab closes the editor (it asks first about changes you have not saved).
-Arranging only moves and hides cards you already have (`server/me/arrange.js`, surface `live.overlays`).
+reach your account in the order you press them, even across a reload (Live refuses an older one that arrives late);
+one the site could not confirm stays pending and is sent again. If this browser signs in to another account (in
+another tab) meanwhile, Live refuses it rather than keep it in that account; it waits for you. A change you make while
+a Save is on its way is still unsaved when that Save answers. Leaving the tab closes the editor (it asks first about
+changes you have not saved). Arranging only moves and hides cards you already have (`server/me/arrange.js`, surface
+`live.overlays`).
 
 ## Vibe on stream
 

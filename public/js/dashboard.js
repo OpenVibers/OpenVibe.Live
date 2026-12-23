@@ -221,8 +221,12 @@ function _dashArrStamp() {
 }
 /** Tried again after these waits when the outcome is not known; then it stays pending for the next visit. */
 const _DASH_ARR_RETRY_MS = [1000, 3000, 10000];
-/** No answer, a timeout, a 5xx or too many writes: Network may or may not have it. Signed out: it waits for sign-in. */
-const _dashArrUnknown = (err) => !err || !err.status || err.status === 401 || err.status === 408 || err.status === 429 || err.status >= 500;
+/**
+ * No answer, a timeout, a 5xx or too many writes: Network may or may not have it. Signed out, or this browser signed in
+ * as someone else in another tab (Live refuses it as another account's): it waits for this person to sign in again.
+ */
+const _dashArrOtherAccount = (err) => !!(err && err.status === 409 && err.data && err.data.other_account);
+const _dashArrUnknown = (err) => !err || !err.status || err.status === 401 || err.status === 408 || err.status === 429 || err.status >= 500 || _dashArrOtherAccount(err);
 /**
  * One Save (a layout) or Reset (null), queued behind the ones pressed before it; the tab draws the last one pressed.
  * Resolves { ok: true } once Network has it, or { superseded: true } when a newer press took its place before an unknown
@@ -233,7 +237,9 @@ function _dashArrWrite(s, layout, stamp) {
     s.intent = intent;
     _dashArrPending(s, intent);
     if (s.wake) s.wake();   // an older write waiting to try again gives way to this one now
-    const order = { writer: intent.writer, seq: intent.seq };
+    // `user`: the account this page is signed in as. The session is the browser's, shared with its other tabs, so Live
+    // refuses this write if it now carries someone else's (server/me/arrange.js): it is never kept in their account.
+    const order = { writer: intent.writer, seq: intent.seq, user: s.user };
     const once = () => {
         // Another account signed in on this page: this person's write is not sent as them (it stays pending for them).
         if (s.gone) throw { message: 'You signed out; sign in again to keep this.' };
@@ -243,7 +249,7 @@ function _dashArrWrite(s, layout, stamp) {
     const send = async () => {
         for (let i = 0; ; i++) {
             try { await once(); return { ok: true }; } catch (err) {
-                if (s.gone || !_dashArrUnknown(err) || (err && err.status === 401) || i >= _DASH_ARR_RETRY_MS.length) throw err;
+                if (s.gone || !_dashArrUnknown(err) || (err && err.status === 401) || _dashArrOtherAccount(err) || i >= _DASH_ARR_RETRY_MS.length) throw err;
                 if (s.intent !== intent) return { superseded: true };
                 await new Promise((resolve) => { s.wake = resolve; setTimeout(resolve, _DASH_ARR_RETRY_MS[i]); });
                 s.wake = null;

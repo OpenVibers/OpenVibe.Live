@@ -59,6 +59,14 @@ const app = express();
 const arrived = [];   // what reached Live's router, in order
 app.use('/api/me/arrange', (req, res, next) => { arrived.push(`${req.method} ${req.path}`); next(); });
 app.use('/api/me/arrange', createArrangeRouter({ fetchImpl, networkUrl: () => 'http://network.test/' }));
+// The same router with a Network slower than its caller waits: the caller gives up (abort) while Network goes on and
+// keeps the write, as a real server does with a request whose client went away.
+const slowFetch = (url, opts) => new Promise((ok, no) => {
+    if (opts.signal) opts.signal.addEventListener('abort', () => no(opts.signal.reason));
+    fetchImpl(url, opts).then(ok, no);
+});
+app.use('/api/me/slow-arrange', (req, res, next) => { arrived.push(`${req.method} ${req.path}`); next(); });
+app.use('/api/me/slow-arrange', createArrangeRouter({ fetchImpl: slowFetch, networkUrl: () => 'http://network.test/', answerMs: 5 }));
 
 let failures = 0;
 async function check(name, fn) {
@@ -82,11 +90,13 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
     }
     const server = await new Promise((ok) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => ok(s)); });
     const base = `http://127.0.0.1:${server.address().port}/api/me/arrange/live.overlays`;
-    const call = async (method, suffix, { as = 1, token = TOKENS[as], bearer, body } = {}) => {
+    // A write names the account its page is signed in as (`user`, Live's id: 600 + n), unless the check says otherwise.
+    const call = async (method, suffix, { as = 1, token = TOKENS[as], bearer, body, at = base } = {}) => {
         const headers = { cookie: `ov_token=${token}` };
         if (bearer) headers.authorization = `Bearer ${bearer}`;
         if (body) headers['content-type'] = 'application/json';
-        const res = await fetch(base + suffix, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        if (body && 'writer' in body && !('user' in body)) body = { ...body, user: 600 + as };
+        const res = await fetch(at + suffix, { method, headers, body: body ? JSON.stringify(body) : undefined });
         return { status: res.status, data: res.status === 204 ? null : await res.json() };
     };
     try {
@@ -259,6 +269,52 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
             assert.strictEqual((await call('PUT', '?device=computer', { as: 2, body: { layout: hidden, ...save } })).status, 200);
             assert.strictEqual((await call('POST', '/reset?device=computer', { as: 1, body: stamp() })).status, 204);
             assert.strictEqual((await call('POST', '/reset?device=computer', { as: 2, body: stamp() })).status, 204);
+        });
+
+        // A page left open as person 1 while this browser signed in as person 2 in another tab: the shared session is
+        // person 2's, so a retry (or a press) from that page used to be kept in person 2's account.
+        await check('a write from a page signed in as another account is refused and never reaches Network', async () => {
+            const theirs = layoutFor('tablet', (l) => { part(l, 'chat').visible = false; });
+            assert.strictEqual((await call('PUT', '?device=tablet', { as: 2, body: { layout: theirs, ...stamp({ writer: 'page-two-0002' }) } })).status, 200);
+            const n = calls.length;
+            const mine1 = layoutFor('tablet', (l) => { part(l, 'scenes').visible = false; });
+            const put = await call('PUT', '?device=tablet', { as: 2, body: { layout: mine1, ...stamp(), user: 601 } });
+            assert.strictEqual(put.status, 409, JSON.stringify(put.data));
+            assert.strictEqual(put.data.other_account, true);
+            const reset = await call('POST', '/reset?device=tablet', { as: 2, body: { ...stamp(), user: 601 } });
+            assert.strictEqual(reset.status, 409);
+            assert.strictEqual(reset.data.other_account, true);
+            for (const user of [undefined, '', null, {}, [601]]) {
+                const body = { layout: mine1, ...stamp() }; body.user = user;
+                assert.strictEqual((await call('PUT', '?device=tablet', { as: 2, body })).status, 400, `a write that names no account: ${JSON.stringify(user)}`);
+            }
+            assert.strictEqual(calls.length, n, 'Network is not asked');
+            const kept = (await call('GET', '?device=tablet', { as: 2 })).data.layout;
+            assert.strictEqual(part(kept, 'chat').visible, false, 'person 2 keeps their own arrangement');
+            assert.notStrictEqual(part(kept, 'scenes').visible, false, 'and never gets person 1\'s');
+            assert.strictEqual((await call('GET', '?device=tablet', { as: 1 })).data.layout, null, 'person 1 is untouched too');
+            assert.strictEqual((await call('POST', '/reset?device=tablet', { as: 2, body: stamp() })).status, 204);
+        });
+
+        // Network slower than Live waits: the Save is answered 502 and Network goes on and keeps it. The Reset pressed
+        // after it used to reach Network at once, before that Save landed, so the account ended at the Save.
+        await check('a Save Network is slow to answer is answered 502, and the next write waits for Network to finish it', async () => {
+            const slow = `http://127.0.0.1:${server.address().port}/api/me/slow-arrange/live.overlays`;
+            const hidden = layoutFor('phone', (l) => { part(l, 'viewers').visible = false; });
+            const n = calls.length;
+            holdWrites = 1;
+            const save = await call('PUT', '?device=phone', { as: 1, at: slow, body: { layout: hidden, ...stamp() } });
+            assert.strictEqual(save.status, 502, 'the caller hears that the outcome is not known');
+            assert.strictEqual(held.length, 1, 'Network still has the Save');
+            const seen = arrived.length;
+            const reset = call('POST', '/reset?device=phone', { as: 1, at: slow, body: stamp() });
+            await until(() => arrived.slice(seen).some((x) => x.endsWith('/reset')));
+            for (let i = 0; i < 3000 && !calls.slice(n).some((c) => c.path.endsWith('/reset')); i++) await new Promise(setImmediate);
+            assert.ok(!calls.slice(n).some((c) => c.path.endsWith('/reset')), 'the Reset has not reached Network while the Save is there');
+            held.shift()();
+            assert.strictEqual((await reset).status, 204);
+            assert.deepStrictEqual(calls.slice(n).map((c) => `${c.method} ${c.path.split('/').pop()}`), ['PUT live.overlays', 'POST reset']);
+            assert.strictEqual((await call('GET', '?device=phone', { as: 1 })).data.layout, null, 'Network ends at the default: the newest press');
         });
 
         await check('Network away: a plain 502, never a crash', async () => {

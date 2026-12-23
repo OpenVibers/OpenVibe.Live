@@ -11,6 +11,8 @@
 //      or Live last, and a Reset whose answer was a 502 stays pending, is sent again and lands.
 //   5. new-edit-survives-older-ack: a change made while a Save was on its way is still unsaved when the Save answers.
 //   6. pointer-arrow-parity: dragging Chat below Viewers gives the very layout Arrow Down gives, nothing covered.
+//   7. another-tab-account: this browser signs in as someone else in another tab while a Save waits to be sent again:
+//      the retry is refused as another account's (nothing is kept in theirs) and stays pending for this person.
 // /api/me/arrange is Live's real router (server/me/arrange.js) with a stand-in sign-in; Network behind it is a stub.
 //   node test/dashboard-arrange-chrome.test.js
 const assert = require('assert');
@@ -36,16 +38,18 @@ const files = {
 const frag = fs.readFileSync(path.join(root, 'public/fragments/dashboard.html'), 'utf8');
 
 // The page: app.js's globals the dashboard uses (currentUser, api, toast, ov.url), then the dashboard on its Overlays tab.
+// As in app.js, the session api() sends is the browser's (localStorage, shared by its tabs: 'signed-in-as' stands for
+// a sign-in in another tab), not this page's currentUser; and a refusal carries its body as err.data.
 const boot = `
 let currentUser = { id: Number(sessionStorage.getItem('as') || 7), username: 'arranger' };
 window.toast = () => {};
 window.confirm = () => { window.__asked = (window.__asked || 0) + 1; return true; };
 window.ov = { url: (p) => p + '?v=test' };
 async function api(p, opts = {}) {
-    const r = await fetch('/api' + p, { method: opts.method || 'GET', headers: { 'Content-Type': 'application/json', 'X-As': String(currentUser.id) },
+    const r = await fetch('/api' + p, { method: opts.method || 'GET', headers: { 'Content-Type': 'application/json', 'X-As': localStorage.getItem('signed-in-as') || String(currentUser.id) },
         body: opts.body ? JSON.stringify(opts.body) : undefined, keepalive: !!opts.keepalive });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw { status: r.status, message: data.error || 'Request failed' };
+    if (!r.ok) throw { status: r.status, message: data.error || 'Request failed', data };
     return data;
 }`;
 const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -56,10 +60,11 @@ const page = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
 
 // The stub Network behind Live's router: { "<user>|<device>": layout }, and the writes in the order they took effect.
 // holdPuts holds every PUT at Network, holdNextPut only the next one; holdNextAtLive holds the next PUT before Live's
-// router has seen it (a request still on its way); failNextReset answers the next reset 500 (Live: 502).
+// router has seen it (a request still on its way); failNextReset and failNextPut answer the next reset or PUT 500
+// (Live: 502).
 const store = new Map();
 const log = [];
-let holdPuts = false, holdNextPut = false, holdNextAtLive = false, failNextReset = false;
+let holdPuts = false, holdNextPut = false, holdNextAtLive = false, failNextReset = false, failNextPut = false;
 const held = [], heldAtLive = [];
 function release() { while (held.length) held.shift()(); }
 function releaseAtLive() { while (heldAtLive.length) heldAtLive.shift()(); }
@@ -74,6 +79,7 @@ async function network(url, opts) {
         return store.delete(key) ? answer(204) : answer(404, {});
     }
     const { layout } = JSON.parse(opts.body);
+    if (failNextPut) { failNextPut = false; log.push(`FAILED-PUT ${key}`); return answer(500, { detail: 'busy' }); }
     if (holdPuts || holdNextPut) { holdNextPut = false; log.push(`HELD ${key}`); await new Promise((go) => held.push(go)); }
     store.set(key, layout); log.push(`PUT ${key}`);
     return answer(200, layout);
@@ -399,7 +405,33 @@ const entry = (l, id) => l.parts.find((p) => p.id === id);
         await bar(p, 'undo');
         assert.deepStrictEqual((await domOrder(p)).slice(0, 3), [ID.guide, ID.chat, ID.viewers], 'one Undo puts it back');
         await p.close();
-        console.log('dashboard-arrange-chrome: Arrow Up reorders without covering, saved order/opacity/label/height drawn and tabbed; the editor is the tab\'s; Save then Reset lands in order; a cut-off Save survives a reload; reload-both-orders-and-502; new-edit-survives-older-ack; pointer-arrow-parity');
+
+        // ── 7. another-tab-account: a Save answered 502 waits to be sent again; meanwhile another tab of this browser
+        //    signs in as person 8, so the session the retry carries is theirs. Before, it was kept in person 8's account.
+        store.clear();
+        log.length = 0;
+        p = await fresh();
+        await openEditor(p);
+        await hide(p, 'alerts');
+        failNextPut = true;
+        await bar(p, 'save');
+        await h.eventually(() => assert.ok(log.includes(`FAILED-PUT ${user}`) && log.includes('ANSWER PUT 502')));
+        await p.evaluate(`localStorage.setItem('signed-in-as', '8'), 1`);
+        await h.eventually(() => assert.strictEqual(log.filter((x) => x.startsWith('ANSWER PUT')).length, 2, 'the retry is sent'), { timeout: 8000 });
+        assert.ok(log.includes('ANSWER PUT 409'), `the retry is refused as another account's: ${log.join(', ')}`);
+        assert.ok(!store.has('8|computer'), 'nothing is kept in person 8\'s account');
+        assert.ok(!store.has(user), 'nor yet in this person\'s');
+        const kept = await pending(p);
+        assert.ok(kept && kept.layout && entry(kept.layout, 'alerts').visible === false, 'the Save stays pending for this person');
+        // This person signs in again: the reload sends it as them, and it lands in their account.
+        await p.evaluate(`localStorage.removeItem('signed-in-as'), 1`);
+        await reload(p);
+        await h.eventually(() => assert.ok(store.has(user), 'sent again as this person'));
+        assert.strictEqual(entry(store.get(user), 'alerts').visible, false);
+        assert.ok(!store.has('8|computer'));
+        await h.eventually(async () => assert.strictEqual(await pending(p), null, 'nothing is left pending'));
+        await p.close();
+        console.log('dashboard-arrange-chrome: Arrow Up reorders without covering, saved order/opacity/label/height drawn and tabbed; the editor is the tab\'s; Save then Reset lands in order; a cut-off Save survives a reload; reload-both-orders-and-502; new-edit-survives-older-ack; pointer-arrow-parity; another-tab-account');
     } finally {
         release();
         releaseAtLive();
