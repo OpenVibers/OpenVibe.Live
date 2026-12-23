@@ -15,6 +15,9 @@
  *
  * Before the fix the Chat and Viewers tabs were 40 px tall, the one studio control under 44 px sideways.
  *
+ * On a computer (1280x800, a mouse) the full page's Full screen opens the same studio with the chat as a column
+ * (body.bcs-columns, its own copy of the tab rules): there too the Chat and Viewers tabs are 44 px and take their clicks.
+ *
  *   node test/studio-sideways-nav-chrome.test.js
  */
 const assert = require('assert'), fs = require('fs'), os = require('os'), path = require('path');
@@ -87,11 +90,13 @@ const px = (b) => `${Math.round(b.l)},${Math.round(b.t)} ${Math.round(b.w)}×${M
 /** A phone held sideways, signed in as `who`, in `theme` (Paper or Vibe, saved on the device as theme-loader.js keeps a
  *  chosen theme, seasonal themes off so Vibe is Vibe on any date: trying one with ?ov-try= adds its Use it / Stop bar
  *  over the Go Live bar), the Dock quiet. */
-async function phone(browser, srv, keys, who, width, height, theme, writes) {
+async function phone(browser, srv, keys, who, width, height, theme, writes, { computer = false } = {}) {
     const page = await h.openPage(browser, await browser.newContext(), { width, height });
-    await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: true,
-        screenOrientation: { type: 'landscapePrimary', angle: 90 } });
-    await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    if (!computer) {
+        await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: true,
+            screenOrientation: { type: 'landscapePrimary', angle: 90 } });
+        await page.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    }
     const token = keys.sign({ sub: String(9000 + who.id), id: 9000 + who.id, username: who.username, role: 'streamer' });
     await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('token', ${JSON.stringify(token)}); localStorage.setItem('ov_token', ${JSON.stringify(token)});
         localStorage.setItem('ov_theme', JSON.stringify({ id: ${JSON.stringify(theme)}, slug: ${JSON.stringify(theme)}, at: Date.now() }));
@@ -217,7 +222,44 @@ async function tap(page, sel) {
             assert.deepStrictEqual(writes, [], `${at}: the synthetic session sent nothing`);
             await live.close();
         }
-        console.log('studio-sideways-nav-chrome: /broadcast at 844x390 and 740x360, Paper and Vibe: the Go Live bar and every studio control are 44 px, clear and reachable');
+        // ── A computer: Full screen, the chat as a column (body.bcs-columns, the tab rules' second copy) ──
+        {
+            const at = '1280x800 computer', writes = [];
+            const desk = await phone(browser, srv, keys, seeded.live, 1280, 800, 'paper', writes, { computer: true });
+            assert.strictEqual(await desk.evaluate("!!window.bcStudio && !bcStudio.phone() && !document.getElementById('bc-studio')"), true, `${at}: a computer keeps the full page`);
+            await desk.evaluate(`(async () => {
+                const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 360;
+                const g = canvas.getContext('2d'); setInterval(() => { g.fillStyle = '#356'; g.fillRect(0, 0, 640, 360); }, 50);
+                const data = await api('/streams/${seeded.live.stream}');
+                const stream = data.stream || data;
+                const ss = createStreamState(stream); ss.localStream = canvas.captureStream(15);
+                broadcastState.streams.set(stream.id, ss);
+                await resumeStreamView(stream);
+                bcStudio.fullscreen();
+                return true;
+            })()`, 15000);
+            await h.eventually(async () => assert.ok(await desk.evaluate(`document.body.classList.contains('bc-studio-on') && document.body.classList.contains('bcs-columns')
+                && document.querySelectorAll('#bcs-side-tabs [role=tab]').length === 2`), `${at}: Full screen opens the studio, the chat a column with two tabs`), { timeout: 8000 });
+            await afterPaint(desk, ['#bc-studio', '#bc-chat-sidebar']);
+            const tabs = JSON.parse(await desk.evaluate(`JSON.stringify((() => { ${BOX}
+                return { vw: innerWidth, tabs: [...document.querySelectorAll('#bcs-side-tabs [role=tab]')].map((e) => [e.dataset.side, box(e), takes(e)]) }; })())`));
+            assert.strictEqual(tabs.tabs.length, 2, `${at}: two tabs`);
+            for (const [id, b, took] of tabs.tabs) {
+                assert.ok(b && b.w >= 44 && b.h >= 44, `${at}: the studio's tab ${id} is a 44 px target (${b && px(b)})`);
+                assert.ok(b.l > tabs.vw / 2 && b.r <= tabs.vw + 0.5, `${at}: the tab ${id} heads the column on the right (${px(b)})`);
+                assert.strictEqual(took, true, `${at}: the tab ${id} takes its own click (${took})`);
+            }
+            assert.ok(!overlap(tabs.tabs[0][1], tabs.tabs[1][1]), `${at}: the two tabs are apart`);
+            await desk.evaluate("document.querySelector('#bcs-side-tabs [data-side=\"viewers\"]').click()");
+            await h.eventually(async () => assert.ok(await desk.evaluate(`document.body.classList.contains('bcs-side-viewers')
+                && document.querySelector('#bcs-side-tabs [data-side="viewers"]').getAttribute('aria-selected') === 'true'`), `${at}: a click on Viewers shows who is watching`));
+            await desk.evaluate("document.querySelector('#bcs-side-tabs [data-side=\"chat\"]').click()");
+            await h.eventually(async () => assert.ok(await desk.evaluate(`!document.body.classList.contains('bcs-side-viewers')
+                && document.querySelector('#bcs-side-tabs [data-side="chat"]').getAttribute('aria-selected') === 'true'`), `${at}: a click on Chat shows the chat again`));
+            assert.deepStrictEqual(writes, [], `${at}: the synthetic session sent nothing`);
+            await desk.close();
+        }
+        console.log('studio-sideways-nav-chrome: /broadcast at 844x390 and 740x360, Paper and Vibe, and Full screen at 1280x800: the Go Live bar and every studio control are 44 px, clear and reachable');
     } finally {
         if (browser) await browser.close();
         if (srv && srv.close) srv.close();
