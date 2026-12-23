@@ -3143,6 +3143,7 @@ async function initDVR(stream) {
     dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
     dvrState.playerGen = typeof _playerGen === 'number' ? _playerGen : null;
     dvrState.streamId = streamId;
+    try { if (localStorage.getItem('ov_dvr_landing') === '1') loadExternalScriptOnce('/js/dvr-landing.js').catch(() => {}); } catch { /* */ }
     // The stream start is a server fact, never the browser clock: when the stream object has none, ?t=<ISO> and the
     // share link wait for the stream history's verified started_at (see _pollDvrParts).
     let startedAt = stream.started_at;
@@ -3349,19 +3350,27 @@ async function _probeDvrPlaylist() {
     } catch { /* the last measurement stands */ }
 }
 
-/** The stream's live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
-function _dvrLiveEdge() {
-    if (dvrState.serverNow != null) return dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000);
-    return getLiveStreamElapsedSeconds();
+/** The stream's raw live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
+function _dvrLiveEdge(now = Date.now()) {
+    return dvrState.serverNow != null
+        ? dvrState.serverNow + Math.max(0, (now - dvrState.serverNowAt) / 1000)
+        : getLiveStreamElapsedSeconds();
 }
 
-/** The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the live edge. */
+/**
+ * The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the raw live edge
+ * (every decision), and the display edge the bar is drawn and pressed on (#1623: a poll's re-anchor does not jump it).
+ */
 function _dvrModel() {
+    const now = Date.now();
+    const raw = _dvrLiveEdge(now);
+    const edge = (dvrState._edgeTracker ||= OVDvrTime.edgeTracker());
     return OVDvrTime.model({
         parts: dvrState.earlier,
         recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0,
         recorded: _dvrRecorded(),
-        liveEdge: _dvrLiveEdge(),
+        liveEdge: raw,
+        displayEdge: edge(raw, { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, now: dvrState.serverNowAt, t: now }).smooth,
     });
 }
 
@@ -3408,6 +3417,10 @@ function _dvrGo(m, r) {
     }
     switchToDVR(r.local, r.partRef || null);
 }
+
+/** Where each seek's first frame lands (MEDIA-04): /js/dvr-landing.js, loaded only with localStorage ov_dvr_landing=1. */
+function _dvrArmLanding(video, part, local) { if (typeof OVDvrLanding === 'object') OVDvrLanding.arm(video, part, local); }
+function _dvrCancelLanding() { if (typeof OVDvrLanding === 'object') OVDvrLanding.cancel(); }
 
 /** Seek to a point of the bar (seconds from its start): the recording part, the earlier part that holds it, or live. */
 function _dvrSeekBar(barTime) {
@@ -3593,7 +3606,7 @@ function _dvrNudge(video, delta) {
     const playing = dvrState.playingPart || null;
     const r = m.resolve(m.at(playing, video.currentTime) + delta);
     if (r.toLive) return jumpToLive();
-    if (OVDvrTime.samePart(r.partRef, playing)) { video.currentTime = r.local; updateDVRUI(); return; }
+    if (OVDvrTime.samePart(r.partRef, playing)) { _dvrArmLanding(video, playing, r.local); video.currentTime = r.local; updateDVRUI(); return; }
     _dvrGo(m, r);
 }
 
@@ -4112,6 +4125,7 @@ function switchToDVR(targetTime, part = null) {
     // its first segment arrives before the element is ready. The click is lost.
     if (leavingLive) video.srcObject = null;
     dvrState.playingPart = part;
+    _dvrArmLanding(video, part, targetTime);
     if (part) {
         if (part.hls) _playDvrHls(video, targetTime, part.src);
         else _playDvrFile(video, targetTime, part.src);
@@ -4220,6 +4234,7 @@ function jumpToLive() {
 
     const liveBtn = document.getElementById('dvr-live-btn');
     _destroyDvrHls();   // the recording's playlist lets go of the video element first
+    _dvrCancelLanding();   // live is not a seek: nothing to measure
 
     if (playerType === 'webrtc') {
         // Restore WebRTC MediaStream
@@ -4298,6 +4313,8 @@ function destroyDVR() {
     if (dvrState.pollTimer) { clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; }
     if (dvrState.updateTimer) { clearInterval(dvrState.updateTimer); dvrState.updateTimer = null; }
     _destroyDvrHls();
+    _dvrCancelLanding();
+    dvrState.landing = null;   // the last seek's first shown frame (public/js/dvr-landing.js)
     dvrState.hlsUrl = null;
     dvrState.earlier = [];
     dvrState.partEnds = {};
@@ -4307,6 +4324,7 @@ function destroyDVR() {
     dvrState.recorded = null;
     dvrState.serverNow = null;
     dvrState.serverNowAt = 0;
+    dvrState._edgeTracker = null;   // a new session, its own edge (#1623)
     dvrState.seekSeq = 0;
     dvrState.active = false;
     dvrState.isLive = true;
@@ -4501,7 +4519,7 @@ function setupVideoControls() {
                 case 'ArrowLeft':
                     e.preventDefault();
                     // First rewind: 10 s before the live edge; then 5 s more each time, into an earlier part when it gets there
-                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.total - 10));
+                    if (dvrState.isLive) _dvrSeekBar(Math.max(0, m.live - m.start - 10));
                     else _dvrNudge(video, -5);
                     break;
                 case 'ArrowRight':
