@@ -226,18 +226,27 @@ function backoffMs(attempts) { return Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS *
  * art is retried later, ART_RETRY_MS doubling, while the frames picture shows); neither waits and backs off as before.
  * `upgrade` is a done picture without art being asked again: it stays shown, and only a better one replaces it.
  */
-async function process(row, { upgrade = false } = {}) {
+async function process(row, { upgrade = false, claim = null } = {}) {
     const st = await settings();
     if (!st.enabled) return { stream_id: row.stream_id, status: 'off' };
+    // The claim this run holds: tick's status and due time. The owner's remake meanwhile (the words judged again, a fresh
+    // attempt) replaces both, so every write below asks that the claim still holds: an answer that comes late never
+    // settles a row that was refused or put back in line since, and never leaves this run's key on the fresh one.
+    const settle = async (sql, args) => {
+        if (!claim) { await db.run(sql, args); return true; }
+        const r = await db.run(`${sql} AND status = ? AND next_attempt_at = ?`, [...args, upgrade ? 'done' : 'working', claim]);
+        return !!Number(r && r.changes);
+    };
+    const superseded = { stream_id: row.stream_id, status: 'superseded' };
     const ep = await db.get('SELECT stream_id, user_id, title, logline, recap, vod_id, minutes FROM rundown_episodes WHERE stream_id = ? AND status = \'live\'', [row.stream_id]);
     if (!ep) {
-        await db.run("UPDATE rundown_pictures SET status = 'failed', error = 'the episode is gone', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id]);
+        if (!await settle("UPDATE rundown_pictures SET status = 'failed', error = 'the episode is gone', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id])) return superseded;
         return { stream_id: row.stream_id, status: 'gone' };
     }
     const source = row.source_text || sourceOf(ep, [], []);
     const v = verdict(source);
     if (!v.ok) {
-        await db.run("UPDATE rundown_pictures SET status = 'refused', error = ?, updated_at = ov_now() WHERE stream_id = ?", [`${v.category}: ${v.reason}`, row.stream_id]);
+        if (!await settle("UPDATE rundown_pictures SET status = 'refused', error = ?, updated_at = ov_now() WHERE stream_id = ?", [`${v.category}: ${v.reason}`, row.stream_id])) return superseded;
         return { stream_id: row.stream_id, status: 'refused' };
     }
     const attempt = Number(row.attempts || 0) + 1;
@@ -248,7 +257,7 @@ async function process(row, { upgrade = false } = {}) {
     let framesNote = null;
     const f = await art.framesOf(ep, await art.momentTimes(ep.stream_id, ep).catch(() => [])).catch((e) => ({ state: 'waiting', why: e.message }));
     if (f.state === 'waiting' && !upgrade && /is (queued|running|proposed)/.test(String(f.why || ''))) {
-        await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [plus(FRAMES_WAIT_MS), `frames: ${f.why}`.slice(0, 300), row.stream_id]);
+        if (!await settle("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [plus(FRAMES_WAIT_MS), `frames: ${f.why}`.slice(0, 300), row.stream_id])) return superseded;
         return { stream_id: row.stream_id, status: 'frames' };
     }
     if (f.state === 'ready') frames = await art.pick(f.frames, 3).catch(() => []);
@@ -274,8 +283,8 @@ async function process(row, { upgrade = false } = {}) {
         const idemKey = (!upgrade && row.idem_key) || `rundown-picture:v2:${row.stream_id}:${attempt}`;
         const prompt = promptFor(source, st.style);
         const promptHash = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 32);
-        await db.run('UPDATE rundown_pictures SET idem_key = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',
-            [idemKey, promptHash, st.model, st.size, row.stream_id]);
+        if (!await settle('UPDATE rundown_pictures SET idem_key = ?, prompt_hash = ?, model = ?, size = ?, updated_at = ov_now() WHERE stream_id = ?',
+            [idemKey, promptHash, st.model, st.size, row.stream_id])) return superseded;
         try {
             result = await make(prompt, st, capLeft, idemKey);
             if (!result || !result.ok) throw Object.assign(new Error((result && result.detail) || 'the image request failed'), { result });
@@ -295,27 +304,27 @@ async function process(row, { upgrade = false } = {}) {
 
     // 3. Nothing to draw with: wait, back off, give up, as before.
     if (!artBuf && !frames.length) {
-        if (dailyHit) return await tomorrow(row, artNote, upgrade);
-        if (upgrade) return await artLater(row, attempt, artNote || framesNote, artRetry);
+        if (dailyHit) return await tomorrow(row, artNote, upgrade, settle);
+        if (upgrade) return await artLater(row, attempt, artNote || framesNote, artRetry, settle);
         if (capHit) {
-            await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [nextMonthStart(), `cap: ${artNote}`, row.stream_id]);
+            if (!await settle("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [nextMonthStart(), `cap: ${artNote}`, row.stream_id])) return superseded;
             return { stream_id: row.stream_id, status: 'cap', next_attempt_at: nextMonthStart() };
         }
         const detail = [artNote && `art: ${artNote}`, framesNote && `frames: ${framesNote}`].filter(Boolean).join('; ').slice(0, 300) || 'nothing to draw';
         if (!artRetry && /^refused:/.test(String(artNote))) {
-            await db.run("UPDATE rundown_pictures SET status = 'refused', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, detail, row.stream_id]);
+            if (!await settle("UPDATE rundown_pictures SET status = 'refused', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, detail, row.stream_id])) return superseded;
             return { stream_id: row.stream_id, status: 'refused' };
         }
         if (attempt >= MAX_ATTEMPTS) {
-            await db.run("UPDATE rundown_pictures SET status = 'failed', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, detail, row.stream_id]);
+            if (!await settle("UPDATE rundown_pictures SET status = 'failed', attempts = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, detail, row.stream_id])) return superseded;
             return { stream_id: row.stream_id, status: 'failed' };
         }
         const next = plus(backoffMs(attempt));
-        await db.run("UPDATE rundown_pictures SET status = 'pending', attempts = ?, next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, next, detail, row.stream_id]);
+        if (!await settle("UPDATE rundown_pictures SET status = 'pending', attempts = ?, next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [attempt, next, detail, row.stream_id])) return superseded;
         return { stream_id: row.stream_id, status: 'retry', next_attempt_at: next };
     }
     // An upgrade that found no art keeps the picture it has.
-    if (upgrade && !artBuf) return dailyHit ? await tomorrow(row, artNote, true) : await artLater(row, attempt, artNote, artRetry);
+    if (upgrade && !artBuf) return dailyHit ? await tomorrow(row, artNote, true, settle) : await artLater(row, attempt, artNote, artRetry, settle);
 
     // 4. One picture from both, stored in Media.
     try {
@@ -331,16 +340,16 @@ async function process(row, { upgrade = false } = {}) {
         // ('art: …' is the mark the upgrade looks for; a picture that can never have art says why without it.)
         const note = artBuf ? null : (artRetry ? `art: ${artNote || 'not made'}` : String(artNote || 'frames only')).slice(0, 300);
         const nextArt = artBuf || !artRetry ? sqlNow() : (capHit ? nextMonthStart() : dailyHit ? nextUtcDay() : plus(artBackoffMs(upgrade ? attempt : 1)));
-        await db.run(`UPDATE rundown_pictures SET status = 'done', attempts = ?, media_key = ?, media_url = ?, cost_usd = COALESCE(cost_usd, 0) + ?, model = ?, error = ?,
+        if (!await settle(`UPDATE rundown_pictures SET status = 'done', attempts = ?, media_key = ?, media_url = ?, cost_usd = COALESCE(cost_usd, 0) + ?, model = ?, error = ?,
             done_at = ov_now(), updated_at = ov_now(), next_attempt_at = ? WHERE stream_id = ?`,
-        [upgrade ? attempt : (artBuf ? attempt : 0), (file && file.key) || null, url, cost, model.slice(0, 200), note, nextArt, row.stream_id]);
+        [upgrade ? attempt : (artBuf ? attempt : 0), (file && file.key) || null, url, cost, model.slice(0, 200), note, nextArt, row.stream_id])) return superseded;
         return { stream_id: row.stream_id, status: 'done', url, cost_usd: cost, art: !!artBuf, frames: frames.length };
     } catch (e) {
         const detail = `stored picture: ${String(e && e.message || e).slice(0, 240)}`;
-        if (upgrade) return await artLater(row, attempt, detail, true);
+        if (upgrade) return await artLater(row, attempt, detail, true, settle);
         const next = plus(backoffMs(attempt));
-        await db.run("UPDATE rundown_pictures SET status = 'pending', attempts = ?, next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?",
-            [attempt, next, detail, row.stream_id]);
+        if (!await settle("UPDATE rundown_pictures SET status = 'pending', attempts = ?, next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?",
+            [attempt, next, detail, row.stream_id])) return superseded;
         return { stream_id: row.stream_id, status: 'retry' };
     }
 }
@@ -348,18 +357,20 @@ async function process(row, { upgrade = false } = {}) {
 /** A done picture without art: it stays, and the art is asked for again later (or never, when it never can be). */
 /** A daily allowance ran out: the next try is the next UTC day's, and this one is not counted. A done picture (an art
  *  upgrade) stays done; a pending one stays pending. */
-async function tomorrow(row, why, keepStatus) {
+async function tomorrow(row, why, keepStatus, settle) {
     const next = nextUtcDay();
     const note = `art: ${String(why || 'the daily allowance is used up')}`.slice(0, 300);
-    if (keepStatus) await db.run('UPDATE rundown_pictures SET next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?', [next, note, row.stream_id]);
-    else await db.run("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [next, note, row.stream_id]);
+    const held = keepStatus
+        ? await settle('UPDATE rundown_pictures SET next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?', [next, note, row.stream_id])
+        : await settle("UPDATE rundown_pictures SET status = 'pending', next_attempt_at = ?, error = ?, updated_at = ov_now() WHERE stream_id = ?", [next, note, row.stream_id]);
+    if (!held) return { stream_id: row.stream_id, status: 'superseded' };
     return { stream_id: row.stream_id, status: 'tomorrow', next_attempt_at: next };
 }
 
-async function artLater(row, attempt, why, retry) {
+async function artLater(row, attempt, why, retry, settle) {
     const next = retry && attempt < MAX_ART_ATTEMPTS ? plus(artBackoffMs(attempt)) : null;
-    await db.run("UPDATE rundown_pictures SET attempts = ?, next_attempt_at = COALESCE(?, next_attempt_at), error = ?, updated_at = ov_now() WHERE stream_id = ?",
-        [attempt, next, `art${next ? '' : ' (no more tries)'}: ${String(why || 'not made')}`.slice(0, 300), row.stream_id]);
+    if (!await settle("UPDATE rundown_pictures SET attempts = ?, next_attempt_at = COALESCE(?, next_attempt_at), error = ?, updated_at = ov_now() WHERE stream_id = ?",
+        [attempt, next, `art${next ? '' : ' (no more tries)'}: ${String(why || 'not made')}`.slice(0, 300), row.stream_id])) return { stream_id: row.stream_id, status: 'superseded' };
     return { stream_id: row.stream_id, status: 'kept', next_attempt_at: next };
 }
 
@@ -387,10 +398,11 @@ async function tick({ force = false, streamId = null } = {}) {
         // every frames job was asked for first and the first cover with frames came an hour later).
         else row = await db.get("SELECT * FROM rundown_pictures WHERE status IN ('pending','working') AND next_attempt_at <= ov_now() ORDER BY (CASE WHEN error LIKE 'frames:%' THEN 0 ELSE 1 END), next_attempt_at ASC, stream_id ASC LIMIT 1");
         if (row) {
+            const claim = plus(CLAIM_MS);
             const claimed = await db.run("UPDATE rundown_pictures SET status = 'working', next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND status = ?",
-                [plus(CLAIM_MS), row.stream_id, row.status]);
+                [claim, row.stream_id, row.status]);
             if (!Number(claimed && claimed.changes)) return { processed: 0 };
-            return { processed: 1, ...await process(row) };
+            return { processed: 1, ...await process(row, { claim }) };
         }
         if (!await aiReady()) return { processed: 0 };
         const up = streamId
@@ -399,10 +411,11 @@ async function tick({ force = false, streamId = null } = {}) {
                 ORDER BY next_attempt_at ASC, stream_id DESC LIMIT 1`, [MAX_ART_ATTEMPTS]);
         if (!up) return { processed: 0 };
         // Claimed by moving its due time: the picture stays 'done' (and shown) while its art is asked for.
-        const claimed = await db.run('UPDATE rundown_pictures SET next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND next_attempt_at = ?',
-            [plus(CLAIM_MS), up.stream_id, up.next_attempt_at]);
+        const claim = plus(CLAIM_MS);
+        const claimed = await db.run("UPDATE rundown_pictures SET next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND status = 'done' AND next_attempt_at = ?",
+            [claim, up.stream_id, up.next_attempt_at]);
         if (!Number(claimed && claimed.changes)) return { processed: 0 };
-        return { processed: 1, upgrade: true, ...await process(up, { upgrade: true }) };
+        return { processed: 1, upgrade: true, ...await process(up, { upgrade: true, claim }) };
     } finally { _busy = false; }
 }
 
