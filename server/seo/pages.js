@@ -530,17 +530,17 @@ function _rundownKey(query) {
     const q = query || {};
     const parts = [];
     for (const k of ['topic', 'streamer', 'show', 'kind']) if (String(q[k] || '').trim()) parts.push(k + '=' + String(q[k]).trim().slice(0, 80));
-    if (String(q.q || '').trim()) parts.push('q');
+    for (const k of ['q', 'when', 'sort', 'video', 'following', 'mentions']) if (String(q[k] || '').trim()) parts.push(k);
     return parts.join('&');
 }
-async function _rundownMeta(p, query, page = 1) {
+async function _rundownMeta(p, query, page = 1, includeToday = true) {
     const read = require('../rundown/read');
     const crumbs = [{ name: 'Home', url: '/' }, { name: 'The Rundown', url: '/rundown' }];
     const base = { image: shareCard('live-rundown'), ogType: 'website' };
     let m;
     const combo = _rundownCanonical(p, query);
     if (combo) {
-        const plain = await _rundownMeta(p, null);
+        const plain = await _rundownMeta(p, null, page, false);
         if (!plain) return null;
         return { ...plain, canonicalPath: combo, robots: 'noindex,follow', jsonLd: [], snapshot: null };
     }
@@ -557,7 +557,7 @@ async function _rundownMeta(p, query, page = 1) {
         const episodes = feed && feed.episodes || [];
         // The AI Today card (server/rundown/today.js): the day in a few sentences, each highlight a link to its take.
         let todayHtml = '';
-        if (page === 1) {
+        if (includeToday && page === 1) {
             try { todayHtml = require('../rundown/today').ssrHtml(await require('../rundown/today').get(new Date().toISOString().slice(0, 10))); } catch { todayHtml = ''; }
         }
         const body = feed ? `<header class="rd-mast"><h1 class="rd-title">The Rundown</h1><p class="rd-tagline">${esc(desc)}</p></header>${todayHtml}<main class="rd-ssr-feed"><h2 class="rd-h2">Latest takes</h2>${takes.map((s) => `<article class="rd-card rd-take"><p class="rd-meta">${esc(s.user && (s.user.display_name || s.user.username) || '')} · ${esc(s.topic && s.topic.title || '')}</p><h3 class="rd-h3"><a href="/rundown/e/${s.stream_id}#rd-take-${s.id}">${esc(s.title)}</a></h3><p class="rd-what">${esc((s.quotes && s.quotes[0] && s.quotes[0].text) || s.what || '')}</p></article>`).join('')}<h2 class="rd-h2">Episodes</h2>${episodes.map((e) => `<article class="rd-card rd-episode"><h3 class="rd-h3"><a href="/rundown/e/${Number(e.stream_id)}">${esc(e.title)}</a></h3><p class="rd-logline">${esc(e.logline || '')}</p></article>`).join('')}${feed.next_page ? `<a class="rd-next" rel="next" href="/rundown?page=${feed.next_page}">More takes and episodes</a>` : ''}</main>` : null;
@@ -569,7 +569,7 @@ async function _rundownMeta(p, query, page = 1) {
             snapshot: page === 1 && body ? body : null };
     }
     if (p === '/rundown/topics') {
-        const plain = await _rundownMeta('/rundown', null);
+        const plain = await _rundownMeta('/rundown', null, page, false);
         if (plain) return { ...plain, canonicalPath: '/rundown', robots: 'noindex,follow', jsonLd: [], snapshot: null };
         let list = [];
         try { list = (await read.topics({})).topics; } catch { list = []; }
@@ -748,7 +748,7 @@ async function _homeMeta() {
     // The hero's first AI-moment frame is the page's largest paint; named here, it is fetched with the HTML and
     // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
     let heroImage = null;
-    try { const first = (await require('../home/routes').heroMoments())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
+    try { const first = (await require('../home/routes').heroMomentPicks())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
     return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
@@ -1436,10 +1436,11 @@ async function middleware(req, res, next) {
     const page = _pageParam(p, req.query);
     const combo = p.startsWith('/rundown') ? _rundownKey(req.query) : '';
     const section = CHANNEL_PATH_RE.test(p) && ['videos', 'clips', 'clips-taken', 'pastes'].includes(req.query.section) ? req.query.section : '';
-    const key = combo ? `${p}?${combo}` : (section ? `${p}?section=${section}${page > 1 ? `&page=${page}` : ''}` : (page > 1 ? `${p}?page=${page}` : p));
+    const keyQuery = [combo || (section && 'section=' + section), page > 1 && 'page=' + page].filter(Boolean).join('&');
+    const key = keyQuery ? p + '?' + keyQuery : p;
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
-    const noStore = req.liveIdentity || req.liveLocalProfile;
+    const noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     const staleSettings = noStore ? null : _staleSettings();
