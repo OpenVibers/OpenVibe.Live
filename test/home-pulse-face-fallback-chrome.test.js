@@ -11,6 +11,8 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const h = require('openvibe-shared/browser-harness');
+const shared = require('openvibe-shared/files');
+const twitchAvatar = 'https://static-cdn.jtvnw.net/example-profile.png';
 
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('home-pulse-face-fallback-chrome: skipped (no Chrome)');
@@ -21,11 +23,15 @@ const source = fs.readFileSync(path.join(root, 'public/js/app-home.js'), 'utf8')
 const start = source.indexOf('function _renderHomePulse(');
 const end = source.indexOf('/* ── "While you were away"', start);
 assert.ok(start >= 0 && end > start, '_renderHomePulse is in app-home.js');
-const slice = source.slice(start, end);
+// With the two functions it asks for a picture at its shown size (app.js) and, when that does not come, the whole one once.
+const whole = (/function _wholeOnce\(img, url\) \{[\s\S]*?\n\}/.exec(source) || [])[0];
+const sized = (/function ovImgW\(url, w\) \{[\s\S]*?\n\}/.exec(fs.readFileSync(path.join(root, 'public/js/app.js'), 'utf8')) || [])[0];
+assert.ok(whole && sized, 'the picture functions are there');
+const slice = `${sized}\n${whole}\n${source.slice(start, end)}`;
 // a 2x2 opaque PNG
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==', 'base64');
 const page = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/home.css">
+<script src="/theme-loader.js"></script><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/home.css">
 <style>
 :root{--bg-primary:#0a0f1c;--bg-secondary:#131c2e;--bg-card:#131c2e;--bg-tertiary:#243352;--text-primary:#e6edf7;--text-secondary:#96a7c2;--border:#26344d;--accent:#2dd4bf}
 body{margin:0;background:var(--bg-primary);color:var(--text-primary);font-family:Inter,system-ui,sans-serif;padding:16px}
@@ -34,18 +40,24 @@ body{margin:0;background:var(--bg-primary);color:var(--text-primary);font-family
 <script>
 </script></body></html>`;
 const server = http.createServer((req, res) => {
-    const p = req.url.split('?')[0];
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const p = url.pathname;
+    res.setHeader('Content-Security-Policy', "img-src 'self' data:");
+    if (p === '/theme-loader.js') { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(fs.readFileSync(shared.path('theme-loader.js'))); }
     if (p === '/style.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/style.css'))); }
     if (p === '/home.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(fs.readFileSync(path.join(root, 'public/css/features/home.css'))); }
     if (p === '/missing-avatar.png') { res.writeHead(404); return res.end(); }
-    if (p === '/ok-avatar.png') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG); }
+    if (p === '/ok-avatar.png' || (p === '/api/img-proxy' && url.searchParams.get('url') === twitchAvatar)) {
+        res.writeHead(200, { 'content-type': 'image/png' });
+        return res.end(PNG);
+    }
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
 });
 
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
     const base = `http://127.0.0.1:${server.address().port}`;
-    const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-pulse-face-')) });
+    const browser = await h.launch({ tmpDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ov-pulse-face-')), args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
     try {
         const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
         await p.goto(base, { maxMs: 5000 });
@@ -71,6 +83,31 @@ const server = http.createServer((req, res) => {
         // A picture that loads: the picture, whole, no letter over it.
         const ok = await run({ username: 'okpic', display_name: 'Okpic', avatar_url: '/ok-avatar.png', profile_color: '#ffffff' });
         assert.ok(ok.hasPic && ok.imgShown && ok.text === '', 'a picture that loads shows whole, no initial: ' + JSON.stringify(ok));
+        assert.equal(await p.evaluate(`document.querySelector('.pulse-fact-face img').getAttribute('src')`), '/ok-avatar.png',
+            'other avatar sources keep their existing URL');
+
+        for (const width of [390, 1280]) {
+            const context = await browser.newContext();
+            const themed = await h.openPage(browser, context, { width, height: 900 });
+            try {
+                for (const [theme, mode] of [['paper', 'light'], ['vibe', 'dark']]) {
+                    await themed.goto(base + '/?ov-try=' + theme);
+                    const label = width + 'px ' + theme;
+                    const picture = await themed.evaluate(`${measure}(${JSON.stringify({ username: 'twitch', avatar_url: twitchAvatar })})`);
+                    assert.ok(picture.hasPic && picture.imgShown && !picture.text, label + ' loads the Twitch avatar within the image policy');
+                    assert.equal(await themed.evaluate('document.documentElement.dataset.themeMode'), mode, label + ' applies the selected theme');
+                    assert.ok(await themed.evaluate(`(() => {
+                        const oldPicture = document.querySelector('.pulse-fact-face img');
+                        _renderHomePulse({ liveNow: {username: 'new', avatar_url: '/ok-avatar.png', viewer_count: 5} });
+                        oldPicture.dispatchEvent(new Event('error'));
+                        return document.querySelector('.pulse-fact-face img').getAttribute('src') === '/ok-avatar.png';
+                    })()`), label + ' discards the old image failure after rendering another person');
+                }
+            } finally {
+                await themed.close();
+                await context.dispose();
+            }
+        }
 
         // A picture that fails, and no picture: the initial reads on its colour (4.5:1 on every stop).
         const colours = ['#ffffff', '#ffd400', '#f5a623', '#ffff00', '#00ff00', '#2dd4bf', '#808080', '#9a9a9a', '#777777', '#6b7280',

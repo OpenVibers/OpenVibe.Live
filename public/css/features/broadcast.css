@@ -2602,6 +2602,7 @@ body.bc-studio-on #bc-chat-messages .chat-msg {
    (container-type: inline-size), so a fit-content line gave it none: on the owner's phone, live on 12-16, each card was
    30 px wide, its words 0 px and the time one letter a line ("5 : 5 0 P M"). A card takes the line's width up to a
    readable card, keeps its own shape and padding, and a darker backing so it reads over the picture. */
+body.bc-studio-on #bc-chat-messages .chat-msg.chat-stream-ev { width: min(100%, 340px); }
 body.bc-studio-on #bc-chat-messages .chat-msg.chat-ev { width: min(100%, 340px); padding: 3px 5px 3px 4px; border-radius: 999px; background: rgba(0,0,0,0.55); }
 body.bc-studio-on #bc-chat-messages .chat-msg.chat-ev:is(.chat-ev--vod, .chat-ev--rundown) { padding: 8px; border-radius: 14px; }
 body.bc-studio-on #bc-chat-messages .chat-msg.chat-ev.chat-ev--pic { padding: 6px; border-radius: 14px; }
@@ -2633,6 +2634,9 @@ body.bc-studio-on .bc-notes {
     left: max(12px, env(safe-area-inset-left, 0px)); right: max(12px, env(safe-area-inset-right, 0px));
     width: auto; max-width: 520px; margin: 0 auto; transform: none; text-align: left;
 }
+/* 12-20: the light chip sits at the left under the bar, clear of the Chat and Viewers tabs and the side controls; a wide
+   card (the offer to save the stream) still takes the middle */
+body.bc-studio-on .bc-notes:has(> .bc-light-note:only-child) { right: auto; margin: 0; max-width: min(72vw, 380px); align-items: flex-start; }
 body.bc-studio-on .bc-notes > .bc-light-note { animation-name: bcLightInTop; }
 @keyframes bcLightInTop { from { opacity: 0; transform: translateY(calc(-6px * var(--ov-move, 1))); } }
 body.bc-studio-on.bc-studio-chat-off #bc-chat-sidebar { display: none !important; }
@@ -2731,7 +2735,13 @@ body.bc-studio-on .toast-container { z-index: 1500; }
 /* Chat's own reconnecting line sits with the chat; the site-wide pill would say it twice (and read as the stream). */
 body.bc-studio-on .ov-conn-pill { display: none !important; }
 body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !important; width: fit-content; background: rgba(180, 83, 9, 0.85); font-style: normal; }
-.bcs-end { height: 34px; padding: 0 16px; border: 0; border-radius: 999px; background: #e11d48; color: #fff; font-size: 0.9rem; font-weight: 800; }
+.bcs-end {
+    display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; border: 0; border-radius: 999px;
+    background: rgba(13, 15, 22, 0.78); color: #fff; font-size: 0.9rem; font-weight: 800;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+}
+/* The owner's End rule (12-03): identifiable and reachable, without a solid red pill competing with the red LIVE pill. */
+.bcs-end::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 2px; background: #fb7185; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2); }
 .bcs-zoom {
     position: absolute; top: 38%; left: 50%; transform: translate(-50%, -50%); padding: 8px 16px; border-radius: 999px;
     background: rgba(0,0,0,0.55); font-size: 1.1rem; font-weight: 800; font-variant-numeric: tabular-nums; pointer-events: none;
@@ -3983,9 +3993,11 @@ body.bc-testing #navbar-mount, body.bc-testing .navbar, body.bc-testing .ovnav-a
 
 /* ── Setting up on a phone, typing (12-15, the owner's shot: the title focused, the Test/Go Live bar over the page right
    under it, "messed up design position"). The bar followed the keyboard up (--gl-keyboard); while a text field has the
-   keyboard it steps away, and comes back when the keyboard goes. */
+   keyboard it steps away, and comes back when the keyboard goes. 12-21: the keyboard itself (html.gl-kb-up, set by
+   broadcast-workspace.js _glKeyboardSync), not the focus: a field keeps the focus after the keyboard is put away, and Go
+   Live and Preview stayed hidden with nothing over them. */
 @media (max-width: 899px) and (pointer: coarse) {
-    body:has(#page-broadcast.active :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), textarea, [contenteditable="true"]):focus) #page-broadcast .gl-go-bar { display: none; }
+    html.gl-kb-up #page-broadcast.active .gl-go-bar { display: none; }
 }
 
 /* ── A phone held sideways, setting up (12-15, the owner: "in horizontal landscape layout on phone this page sucks"): the
@@ -4123,3 +4135,161 @@ html[data-ov-motion=off] .glvp { animation: none; }
 html[data-ov-motion="off"] .ovri-auto i { animation: none; }
 .ovri--compact { margin-top: 6px; padding: 8px 10px; }
 @media (pointer: coarse) { .ovri-act { min-height: 44px; } }
+
+/* 12-20 (the owner, on the phone studio: "conflicts, status messages, improve and redo and optimize"): one column of status.
+   The camera notes sit under the mic and camera flags (broadcast-studio.js sets --bcs-flags-h); the health card opened
+   from its pill is solid and above them (it closes by itself after 8 s); full screen keeps only what you must know. */
+body.bc-studio-on .bc-notes { top: calc(56px + env(safe-area-inset-top, 0px) + var(--bcs-flags-h, 8px)); }
+body.bc-studio-on #bc-stats-overlay.bc-stats-overlay { z-index: 1260; background: rgba(10, 14, 22, 0.97); }
+body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer { display: none !important; }
+@media (max-width: 420px) { body.bcs-clean .bcs-focus .bcs-focus-t { display: inline; } }
+/* Only the portrait overlay ages out, and peeking does not change a row's receipt time. */
+@media (orientation: portrait) {
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged:not(:focus-within) {
+        opacity: 0; visibility: hidden; transition: opacity 0.8s ease, visibility 0s 0.8s;
+    }
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged:not(:focus-within),
+    body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged:not(:focus-within) * { pointer-events: none; }
+    html[data-ov-motion="off"] body.bc-studio-on:not(.bcs-columns) #bc-chat-sidebar .chat-messages .bcs-chat-aged { transition: none; }
+}
+
+/* ── A phone held sideways (12-20, the owner on a Pixel 6 Pro: "things are too small … smashed and smushed … so small,
+   the preview … needs an overhaul"): with a camera or screen preview, two columns: the preview large on the left, kept in
+   view; everything else scrolls on the right. The "Go Live" heading row goes (its Streamer setup button sits at the slot
+   row's end), so the preview gets the height. Without a preview (App / OBS, Audio) the setup keeps its one column.
+   Go Live and Preview stay in the bottom bar at every landscape width. Touch screens only, so a short desktop window keeps
+   its layout. 12-20 review: the right column is its own bcws container, so the studio's compact rules (the method cards,
+   the device rows) follow the column's width, not the page's (the cards ran past the screen in Paper and Vibe). 12-21
+   review: Audio's #gl-preview (.is-audio) gets .is-allowed once the microphone is on too, and holds no picture: it stays
+   one column (an OBS slot has no #gl-preview at all). */
+@media (orientation: landscape) and (max-height: 540px) and (pointer: coarse) {
+    #bc-stream-manager { position: relative; }
+    #bc-stream-manager > h1 {
+        position: absolute;
+        top: 4px;
+        right: 8px;
+        z-index: 3;
+        margin: 0;
+        font-size: 0;
+    }
+    #bc-stream-manager > h1 > i { display: none; }
+    #bc-stream-manager > h1 .glw-open-btn { font-size: 14px; min-height: 44px; max-width: 176px; padding: 0 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #bc-page-subtitle { display: none; }
+    #bc-stream-manager .bc-top-tab-panel { margin-top: 0; }
+    /* the slot row ends before Streamer setup (a margin, not a padding: a long row scrolls inside its own box). 12-21
+       review: stretched, not fit-content (above 680 px the sidebar is align-self: flex-start), or long slot titles widen
+       it past the margin and New slot slides under Streamer setup */
+    .bc-ws-sidebar.gl-slots { align-self: stretch; width: auto; margin-right: 188px; min-width: 0; }
+    /* 12-22: one scrolling row here too when the screen is 640 px wide or less. The upright phone's wrapping stacked long
+       titles four rows high, and New slot sat under the bottom bar (first seen where the text is wider). */
+    #page-broadcast .gl-slots .bc-ws-list { flex-wrap: nowrap; overflow-x: auto; }
+    #page-broadcast .gl-slots .gl-slot--add { position: sticky; margin-left: auto; }
+
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) {
+        display: grid;
+        grid-template-columns: minmax(0, 1.25fr) minmax(300px, 1fr);
+        column-gap: 16px;
+        align-items: start;
+    }
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) > .gl-card,
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) > .gl-card > #bc-ws-golive-section { display: contents; }
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) > .gl-card > :not(#bc-ws-golive-section),
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) #bc-ws-golive-section > :not(#gl-preview):not(#gl-go-bar),
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) > .gl-folds {
+        grid-column: 2;
+        min-width: 0;
+        container: bcws / inline-size;
+    }
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) > .gl-card > .gl-source { margin-top: 2px; }
+    /* 12-21 second review: no picture (a camera not on yet, Audio before and after the microphone, an OBS slot): the card
+       is one column, as upright. The older sideways rules above made it two (the title beside an empty left column) */
+    .gl:not(:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio))) > .gl-card { display: block; }
+    /* 12-21 third review: and the page around the card too. From a 900 px column (1180x540) the studio's wide layout put
+       the folds beside the card (@container bcws, .gl): Audio and OBS were two columns there */
+    .gl:not(:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio))) { grid-template-columns: minmax(0, 1fr); }
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) #gl-preview {
+        grid-column: 1;
+        grid-row: 1 / span 40;
+        position: sticky;
+        top: var(--gl-pv-top, calc(var(--navbar-h, 56px) + 6px));
+        width: 100%;
+        /* 12-20 review: the space between the slot row (~75 px under the navbar) and the Go Live bar (57 px and a 6 px
+           gap), which sits on the phone's app bar or, without one, above the bottom safe-area inset. 12-21 review: the
+           shared app bar's height already holds the inset (58 px + inset), so the two are a max, never a sum (a sum, and
+           a 120 px floor, put 40 px of a 667x375 preview under the bar); no floor: the bar never covers the picture. 12-21
+           second review: a Stream health card or a slot row that wraps moves the preview down, and a 1180 px page that
+           scrolls slides its box under the navbar, so broadcast-workspace.js _glPreviewFit sets both from the real bars
+           (--gl-pv-top, --gl-pv-h); this guess holds only until it runs */
+        height: var(--gl-pv-h, calc(100dvh - var(--navbar-h, 56px) - var(--gl-pv-above, 75px) - 64px - max(var(--ovnav-appbar-h, 0px), env(safe-area-inset-bottom, 0px))));
+        max-height: none;
+        min-height: 0;
+        aspect-ratio: auto;
+        margin: 0;
+        border-radius: 16px;
+        overflow: hidden;
+        background: #000;
+    }
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) #gl-preview video { width: 100%; height: 100%; object-fit: contain; }
+    .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) #gl-preview[data-no-room] { visibility: hidden; }
+    /* 12-21 second review: from 900 px the setup scrolled in .broadcast-main, a box the window scrolls too (the footer
+       follows it): scrolled, the box slid under the navbar with the preview pinned inside it. Sideways the page is one
+       scroll at every width, as under 900 px */
+    body:not(.bc-studio-on) #page-broadcast .broadcast-layout:has(#bc-stream-manager:not([style*="display: none"])) { height: auto; min-height: 0; overflow: visible; }
+    body:not(.bc-studio-on) #page-broadcast .broadcast-main:has(> #bc-stream-manager:not([style*="display: none"])) { flex: none; overflow: visible; width: 100%; }
+    /* from 900 px the studio's column has its own 16 px at the top: the slot row ends ~91 px under the navbar */
+    @media (min-width: 900px) { .gl:has(#gl-preview:is(.is-allowed, .is-still):not(.is-audio)) #gl-preview { --gl-pv-above: 91px; } }
+
+    /* Go Live and Preview stay in one bar at the bottom at every landscape width (on a wide landscape phone the bar sat in
+       the card and fell below the screen) */
+    #page-broadcast .gl-go-bar {
+        position: fixed; z-index: 1050; left: 0; right: 0; margin: 0;
+        bottom: max(var(--ovnav-appbar-h, 0px), var(--gl-keyboard, 0px));
+        grid-template-columns: auto minmax(0, 1fr); align-items: stretch; gap: 8px;
+        /* the inset only where no app bar holds it (the app bar's height counts it already) */
+        padding: 6px max(14px, env(safe-area-inset-right, 0px)) calc(6px + max(0px, env(safe-area-inset-bottom, 0px) - var(--ovnav-appbar-h, 0px))) max(14px, env(safe-area-inset-left, 0px));
+        background: color-mix(in srgb, var(--bg-primary, #0b0b10) 90%, transparent); backdrop-filter: blur(14px);
+        border-top: 1px solid color-mix(in srgb, var(--text-primary) 8%, transparent);
+    }
+    #page-broadcast .gl-go-bar > * { margin: 0; }
+    #page-broadcast .gl-go-bar .bc-ws-golive-btn { order: 2; min-height: 44px; border-radius: 14px; }
+    /* typing in a field (the keyboard is up): the bar steps aside so it never covers the field being typed in. Only a field
+       that types: a lens or microphone list (a select) opens no keyboard, and keeps focus after its list closes (12-21
+       second review: Go Live and Preview stayed hidden with nothing over them). 12-21 third review: only while the
+       keyboard is up (html.gl-kb-up, broadcast-workspace.js _glKeyboardSync): a field keeps the focus after the keyboard
+       is put away, and the bar stayed hidden then too, at 1180x540 as well */
+    html.gl-kb-up #page-broadcast .gl-go-bar { display: none; }
+    .gl { padding-bottom: 72px; }
+
+    /* phone sizes in the setup: nothing under 12 px, 44 px targets */
+    .gl-source-k, .gl-title-field > span:first-child { font-size: 12.5px; }
+    #page-broadcast .gl-chips .gl-chip { min-height: 44px; }
+    .gl-auto-state { font-size: 12px; }
+    .gl-fold > summary { min-height: 52px; }
+}
+
+/* 12-21 (plan 70, "keep live Studio controls usable around the picture"): the live phone studio's top bar. Each button is a
+   44 px touch target while the pills keep their 30 px look (a clear band above and below; the ring is drawn inside), and
+   the bar stays one row down to 320 px: on an upright phone the health pill is its dot (its words stay its label, and a
+   tap still opens stream health), so a long stream time or "Reconnecting" no longer pushes the count onto the notes.
+   12-22 review: any touch screen, not only a main one. A laptop with a touch screen says its main pointer is fine (the
+   touchpad), so `pointer: coarse` left it 30 px pills a finger still presses; a mouse-only desktop keeps the bar as it was. */
+@media (any-pointer: coarse) {
+    .bcs-top { padding-top: calc(3px + env(safe-area-inset-top, 0px)); }
+    .bcs .bcs-top button { min-width: 44px; height: 44px; justify-content: center; background-clip: padding-box; }
+    .bcs .bcs-top .bcs-pill { border-style: solid; border-width: 7px 0; border-color: transparent; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.16); }
+    .bcs .bcs-top .bcs-pill.is-bad { box-shadow: inset 0 0 0 1px rgba(239,68,68,0.7); }
+    .bcs .bcs-top .bcs-viewers[aria-expanded="true"] { box-shadow: inset 0 0 0 1px rgba(255,255,255,0.4); }
+    .bcs .bcs-top .bcs-viewers::after { top: 5px; }
+    .bcs .bcs-top .bcs-end { border: solid transparent; border-width: 5px 0; }
+}
+@media (any-pointer: coarse) and (max-width: 420px) {
+    .bcs .bcs-top .bcs-health-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+/* 12-22: End now carries its stop mark (8 px and a 6 px gap), so under 380 px the LIVE pill, End and the bar's sides give
+   that room back and the count stays on the top row at 320 (the targets stay 44 px, End keeps its word). */
+@media (any-pointer: coarse) and (max-width: 379px) {
+    .bcs-top { gap: 4px; padding-left: max(6px, env(safe-area-inset-left, 0px)); padding-right: max(6px, env(safe-area-inset-right, 0px)); }
+    .bcs-top-l, .bcs-top-r { gap: 4px; }
+    .bcs .bcs-top .bcs-live { gap: 5px; padding: 0 9px 0 8px; }
+    .bcs .bcs-top .bcs-end { gap: 5px; padding: 0 10px; }
+}

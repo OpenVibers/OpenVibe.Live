@@ -47,6 +47,13 @@ For a chat-free channel player that can float across OpenVibe sites, see [Channe
 - **Latency**: ~1 second
 - **Setup**: Run FFmpeg command with the provided endpoint
 - **Features**: Flexible input sources, low resource usage
+- **Recorded** like every other stream: from the first picture or sound the relay gets, OpenVibe.Media encodes it to
+  H.264/AAC, so it has a replay, clips and a transcript ([VODs and clips](vods-and-clips.md)). Sound sent alone to the
+  audio port is recorded with the picture when both are live.
+- **Plays anywhere**: the viewer's browser decodes the stream in JavaScript (MPEG-1 video, MP2 audio) and draws it on a
+  canvas, so it needs no H.264 decoder, no Media Source Extensions and no WebRTC. That is why it plays in in-game and
+  embedded browsers built on the Chromium Embedded Framework (CEF), whose default builds leave out the H.264 and AAC
+  codecs, and in older or unusual browsers where the other players cannot start.
 
 ## Broadcast Page Features
 

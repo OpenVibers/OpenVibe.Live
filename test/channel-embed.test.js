@@ -31,6 +31,8 @@ assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate'
 // The DVR bar's wall-clock/share/seek code added to the player and dvr-time.js takes the
 // shared embed scripts past the old 60 KB line (measured 65,084 bytes brotli by this scan);
 // keep main's tight 65 KiB ceiling so unrelated growth fails (07:41).
+// 12-22: the TURN over TLS fallback in the player adds 327 bytes (main alone 66,535, this head
+// merged with main 66,865), so the ceiling moves one KiB to 66 KiB and stays tight.
 {
     const html = embed.html();
     const srcs = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
@@ -42,7 +44,7 @@ assert.match(clientSource, /stream\.is_nsfw/, '18+ streams stop at the age gate'
             : require('path').join(__dirname, '..', 'public', src);
         bytes += zlib.brotliCompressSync(fs.readFileSync(file)).length;
     }
-    assert.ok(bytes < 65 * 1024, `embed scripts are ${bytes} bytes brotli (cap 66560)`);
+    assert.ok(bytes < 66 * 1024, `embed scripts are ${bytes} bytes brotli (cap 67584)`);
 }
 
 let onMessage;
@@ -104,7 +106,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
             window: {},
             parent: { postMessage(data, target) { sent.push({ data, target }); } }, location: { pathname: '/embed/alice' },
             document: { getElementById(id) { return elements[id]; } }, addEventListener(type, fn) { if (type === 'message') message = fn; }, setInterval() {},
-            fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedForceMuted }); return acceptsFormat; },
+            fetch: async () => ({ ok: true, json: async () => payload }), initPlayer(stream) { playerCalls.push({ stream, muted: elements['video-element'].muted, forceMuted: browser.window.OVChannelEmbedMuted }); return acceptsFormat; },
             setTimeout(fn) { timers.push(fn); },
         };
         browser.window.parent = browser.parent;
@@ -134,7 +136,7 @@ assert.strictEqual(video.muted, false, 'allowlisted parent can control playback'
     blocked.listeners.canplay[0](); blocked.timers.forEach((fn) => fn());
     assert.strictEqual(blockedVideo.muted, true, 'blocked unmuted autoplay falls back to muted video');
     assert.strictEqual(blockedVideo.paused, false, 'muted fallback starts playback');
-    assert.strictEqual(blocked.browser.window.OVChannelEmbedForceMuted, true, 'the fallback survives reconnects');
+    assert.strictEqual(blocked.browser.window.OVChannelEmbedMuted, true, 'the fallback survives reconnects');
     const paused = await simulate({ channel: { username: 'alice' }, streams: [{ id: 6, is_live: true }] }, true);
     paused.message({ origin: 'https://openvibe.live', source: paused.browser.parent, data: { type: 'ov-embed', cmd: 'pause' } });
     paused.elements['video-element'].readyState = 4; paused.elements['video-element'].muted = false;

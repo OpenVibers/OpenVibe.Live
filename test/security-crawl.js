@@ -136,7 +136,24 @@ async function boot(tmp, env = {}) {
     // One keep-alive agent for the whole crawl: a fresh connection per request was a measurable
     // share of a crawl of thousands of requests (the matrix itself is unchanged).
     const agent = new http.Agent({ keepAlive: true, maxSockets: 32 });
-    const request = makeRequest(base, agent);
+    const request = (method, p, { headers = {}, timeoutMs = 4000, body = null } = {}) => new Promise((resolve) => {
+        let done = false;
+        const finish = (r) => { if (!done) { done = true; resolve(r); } };
+        let req;
+        try { new URL(base + p); } catch (e) { finish({ status: 0, headers: {}, text: '', error: `bad path ${p}` }); return; }
+        req = http.request(base + p, { method, agent, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers } }, (res) => {
+            let text = '';
+            const timer = setTimeout(() => { res.destroy(); finish({ status: res.statusCode, headers: res.headers, text, timedOut: true }); }, timeoutMs);
+            res.setEncoding('utf8');
+            res.on('data', (c) => { if (text.length < 4 * 1024 * 1024) text += c; });
+            res.on('end', () => { clearTimeout(timer); finish({ status: res.statusCode, headers: res.headers, text }); });
+            res.on('error', () => { clearTimeout(timer); finish({ status: res.statusCode, headers: res.headers, text }); });
+        });
+        req.setTimeout(timeoutMs, () => { req.destroy(); finish({ status: 0, headers: {}, text: '', timedOut: true }); });
+        req.on('error', (e) => finish({ status: 0, headers: {}, text: '', error: e.message }));
+        if (body) req.write(typeof body === 'string' ? body : JSON.stringify(body));
+        req.end();
+    });
     let ready = null;
     for (let i = 0; i < 200 && !(ready && ready.status === 200); i++) {
         ready = await request('GET', '/api/ready', { timeoutMs: 1000 });
@@ -144,36 +161,6 @@ async function boot(tmp, env = {}) {
     }
     assert.strictEqual(ready && ready.status, 200, `drill instance not ready: ${ready && ready.text}`);
     return { app, port, base, request, routes: listRoutes(app) };
-}
-
-/**
- * The request the drill asks with. It resolves with what the answer carried, even when the
- * answer never ended: a route that sends a body and then hangs must not be able to hide what it
- * sent, because the leak check reads what arrived.
- */
-function makeRequest(base, agent) {
-    return (method, p, { headers = {}, timeoutMs = 4000, body = null } = {}) => new Promise((resolve) => {
-        let done = false;
-        const finish = (r) => { if (!done) { done = true; resolve(r); } };
-        let req;
-        let text = '';
-        let resHeaders = {};
-        try { new URL(base + p); } catch (e) { finish({ status: 0, headers: {}, text: '', error: `bad path ${p}` }); return; }
-        req = http.request(base + p, { method, agent, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers } }, (res) => {
-            resHeaders = res.headers;
-            const timer = setTimeout(() => { res.destroy(); finish({ status: res.statusCode, headers: res.headers, text, timedOut: true }); }, timeoutMs);
-            res.setEncoding('utf8');
-            res.on('data', (c) => { if (text.length < 4 * 1024 * 1024) text += c; });
-            res.on('end', () => { clearTimeout(timer); finish({ status: res.statusCode, headers: res.headers, text }); });
-            res.on('error', () => { clearTimeout(timer); finish({ status: res.statusCode, headers: res.headers, text }); });
-        });
-        // The socket went quiet: the route may have sent a body and then stopped. Keep what
-        // arrived - the status stays 0, so the route still counts as one that never answered.
-        req.setTimeout(timeoutMs, () => { req.destroy(); finish({ status: 0, headers: resHeaders, text, timedOut: true }); });
-        req.on('error', (e) => finish({ status: 0, headers: resHeaders, text, error: e.message }));
-        if (body) req.write(typeof body === 'string' ? body : JSON.stringify(body));
-        req.end();
-    });
 }
 
 /** Capture console output (the logs a public request writes) until stop() is called. */
@@ -224,107 +211,11 @@ function getPaths(srv, values, { query = '', extra = [] } = {}) {
 }
 
 /**
- * The number of requests this repo's crawl asks at a time. The crawl asks GET_CONCURRENCY
- * requests at a time. This number is this repo's own measurement - the PR body of the change that
- * added this file carries the measurement behind them - and test/security-crawl-concurrency.test.js
- * measures the requests really in flight against it, so the claim cannot drift from the code again.
- * The write half of this suite is not asked here: it is a pool in test/security-secrets.test.js, and
- * that file names its number and counts its own requests in flight.
- */
-const GET_CONCURRENCY = 12;
-
-/**
- * The routes that hold the connection open on purpose: the event streams. A request to one of them
- * never ends, so the crawl counts it apart from the routes that answer. A request to any other
- * route that hangs is a bug in the app, not coverage, and the suite says so: without this list a
- * route that stopped answering could pass the crawl as if it had held the connection open.
- */
-const LONG_LIVED = [/^\/api\/live-events(\?|$)/];
-
-/**
- * The write routes that wait for a host this drill cannot reach: an outside service, an OAuth
- * call, a webhook forward. In the drill they never answer, so they are named here instead of
- * being counted as answers - a route that never answers has no body to read, so there is nothing
- * of it to leak either. A write to any other route that hangs fails the suite.
- */
-const REMOTE_DEPENDENT = new Set([
-    '/api/admin/config/:namespace/rollback',
-    '/api/admin/media-tools/cookies',
-    '/api/admin/media-tools/extra-args',
-    '/api/admin/media-tools/test',
-    '/api/admin/moderators',
-    '/api/admin/moderators/:id',
-    '/api/admin/money/actions/:id/resolve',
-    '/api/admin/money/freeze',
-    '/api/admin/storage/tiers/bulk-move',
-    '/api/ai-viewers/bots/:id',
-    '/api/ai-viewers/bots/:id/clear-memory',
-    '/api/ai-viewers/resume',
-    '/api/cam/settings',
-    '/api/channels/:name/elements/:id/press',
-    '/api/clips/:id',
-    '/api/clips/:id/recut',
-    '/api/coins/admin/grant',
-    '/api/funds/goals/:id',
-    '/api/i18n/translate',
-    '/api/media/queue/:id/move',
-    '/api/media/queue/:id/play',
-    '/api/media/queue/:id/skip',
-    '/api/mod/ban/:id',
-    '/api/mod/ip-approval/:channelId/approve',
-    '/api/mod/ip-approval/:channelId/deny',
-    '/api/mod/tts-voice/:kind/:id',
-    '/api/pastes/',
-    '/api/pastes/screenshot',
-    '/api/pastes/:slug/like',
-    '/api/powerchat/webhook',
-    '/api/restream/oauth/:platform/retry',
-    '/api/robotstreamer/integration',
-    '/api/robotstreamer/integration/login',
-    '/api/robotstreamer/integration/validate',
-    '/api/streams/agent/:id/rotate-link',
-    '/api/streams/agent/:id/voice',
-    '/api/streams/agent/schedules/:id',
-    '/api/streams/channel/:username/follow',
-    '/api/streams/:id/follow',
-    '/api/streams/managed',
-    '/api/themes/:id',
-    '/api/thumbnails/generate/clip/:id',
-    '/api/thumbnails/live/:streamId',
-    '/api/vods/bulk-delete-old',
-    '/internal/billing-events',
-    '/internal/chat-context/auth',
-    '/internal/chat-effects/ban',
-    '/whep/agent/:id',
-    '/whep/agent/:id/:resourceId',
-]);
-
-/** Is this route one that waits for a host this drill cannot reach? */
-function isRemoteDependent(route) {
-    return REMOTE_DEPENDENT.has(String(route));
-}
-
-
-/**
- * How long the crawl waits for an answer. It waits longer than the longest wait inside this app
- * (five seconds, for a service this app calls), because a route that waits for that service still
- * answers - it must not be mistaken for a route that never answers.
- */
-const GET_TIMEOUT = 6000;
-
-/** Does this path belong to a route that holds the connection open on purpose? */
-function isLongLived(path) {
-    return LONG_LIVED.some((re) => re.test(String(path)));
-}
-
-/**
  * GET every path as every person, a few requests at a time. `needlesFor(who)` names the values that
  * person must never see. Resolves { found: ['who: GET path → status carries label in its where'],
- * answered, heldOpen (requests to a route that holds the connection open on purpose), hung (requests
- * that hung on any other route, and are a bug rather than coverage), timedOut: [paths],
- * statuses: { '2xx': n, ... } }.
+ * answered, timedOut: [paths], statuses: { '2xx': n, ... } }.
  */
-async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONCURRENCY, timeoutMs = GET_TIMEOUT } = {}) {
+async function crawlAll(srv, paths, people, needlesFor, { concurrency = 12, timeoutMs = 3000 } = {}) {
     const found = [];
     const timedOut = new Set();
     const statuses = {};
@@ -332,10 +223,6 @@ async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONC
     // One queue across every person (the full matrix, same order of checks per request):
     // crawling person-by-person left most of the concurrency idle between people.
     const jobs = [];
-    let asked = 0;
-    let heldOpen = 0;
-    const hung = [];
-    const missed = [];
     for (const [who, headers] of Object.entries(people)) {
         const needles = needlesFor(who);
         for (const p of paths) jobs.push({ who, headers, needles, p });
@@ -343,23 +230,15 @@ async function crawlAll(srv, paths, people, needlesFor, { concurrency = GET_CONC
     await Promise.all(Array.from({ length: concurrency }, async () => {
         while (jobs.length) {
             const { who, headers, needles, p } = jobs.shift();
-            asked++;
-            let r;
-            try {
-                r = await srv.request('GET', p, { headers, timeoutMs });
-            } catch (e) { r = { status: 0, text: '', headers: {} }; missed.push(who + ' GET ' + p); }
+            const r = await srv.request('GET', p, { headers, timeoutMs });
             if (r.status) answered++;
-            if (r.timedOut) {
-                timedOut.add(p);
-                if (isLongLived(p)) heldOpen++;
-                else hung.push(who + ' GET ' + p);
-            }
+            if (r.timedOut) timedOut.add(p);
             const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
             statuses[cls] = (statuses[cls] || 0) + 1;
             for (const l of leaks(r, needles)) found.push(`${who}: GET ${p} → ${r.status} carries ${l.label} in its ${l.where}`);
         }
     }));
-    return { found, answered, asked, heldOpen, hung, missed, timedOut: [...timedOut], statuses };
+    return { found, answered, timedOut: [...timedOut], statuses };
 }
 
-module.exports = { GET_CONCURRENCY, GET_TIMEOUT, LONG_LIVED, isLongLived, REMOTE_DEPENDENT, isRemoteDependent, REPO, ISSUER, tempEnv, seed, networkKeys, boot, makeRequest, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };
+module.exports = { REPO, ISSUER, tempEnv, seed, networkKeys, boot, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };

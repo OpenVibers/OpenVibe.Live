@@ -20,7 +20,7 @@ assert.ok(/t\.closest\('\.ovc-t-emote'\)/.test(read('public/js/emotes.js')), 'a 
 assert.ok(/t\.closest\('\.ovc-t-gif'\) \|\| t\.closest\('\.ovc-tray-i'\)/.test(read('public/js/gif-picker.js')), 'and on the sheet\'s GIF');
 
 const chat = read('public/js/chat.js');
-assert.ok(/const ovc = area\.querySelector\('form\.ovc-v2'\)\?\.__ovc;\n\s*if \(ovc && typeof ovc\.reply === 'function'\) \{\n\s*ovc\.reply\(\{ name: replyData\.username/.test(chat), 'a reply is said inside the shared box');
+assert.ok(/const ovc = area\.querySelector\('form\.ovc-v2'\)\?\.__ovc;\n\s*if \(ovc && typeof ovc\.reply === 'function'\) \{\n\s*ovc\.reply\(\{ name: chatPersonLabel\(replyData\)/.test(chat), 'a reply is said inside the shared box (by the name the message showed: display-names-everywhere)');
 assert.ok(/f\.__ovc\.clearBar\(\)/.test(chat), 'and cleared there');
 
 const page = read('public/js/app-chatpage.js');
