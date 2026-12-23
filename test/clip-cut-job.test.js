@@ -6,8 +6,9 @@
  *     a job that is not a clip.cut gets 404; a malformed job id 400.
  *   - public/js/ov-clip-jobs.js (run here with a stand-in fetch, localStorage and timers) follows a job
  *     to ready or failed, says so once per retry, keeps the pending cut across a "reload" and resumes it
- *     (a trim's cut with the trim handlers, by its kind), and forgets a job the server no longer knows.
- *   - the clip editor's Save ignores a second press while it runs (a second trim would narrow the clip again).
+ *     (a trim's cut with the trim handlers, by its kind), keeps a cut through an ambiguous 403/404 and ends
+ *     it only on a terminal status or a confirmed deletion.
+ *   - the editor's receipt remembers one write per operation and belongs only to its authenticated actor.
  *
  *   node test/clip-cut-job.test.js
  */
@@ -77,6 +78,33 @@ console.error = () => {};
     r = await get(`/api/clips/10/job?job=${A}`, 3);
     assert.strictEqual(r.body.job.error, 'No decodable footage in that window', 'a failed cut says why');
 
+    // Replay and recover only the initiating actor's receipt. A different
+    // signed-in account cannot write even when it has its own edit permission.
+    const op = require('node:crypto').randomUUID();
+    const edit = (suffix, method, actor, expected, operation, body) => fetch(base() + '/api/clips/11' + suffix, {
+        method, headers: { 'x-test-user': String(actor), 'X-Clip-Actor': String(expected), 'X-Clip-Operation': operation,
+            'Content-Type': 'application/json' }, body: body && JSON.stringify(body),
+    });
+    for (const [suffix, method] of [['/title', 'PUT'], ['/trim', 'POST'], ['', 'DELETE']]) {
+        const refused = await edit(suffix, method, 3, 4, op, { title: 'edit', start: 0, end: 7 });
+        assert.equal(refused.status, 409, method + ' with a switched account');
+    }
+    const masked = await edit('', 'DELETE', 4, 4, op);
+    assert.equal(masked.status, 404);
+    assert.deepEqual(await masked.json(), { error: 'Clip not found' });
+    const receipt = '/api/clips/11/edits/' + op;
+    assert.deepEqual(await get(receipt, 4), { status: 200, body: { status: 404, job_id: null } });
+    assert.equal((await get(receipt, 3)).status, 404, 'even the clip maker cannot read another actor’s receipt');
+
+    let saves = 0;
+    media.trimClip = async () => { saves++; return { job_id: A }; };
+    const saveOp = require('node:crypto').randomUUID();
+    const save = () => edit('/trim', 'POST', 3, 3, saveOp, { start: 0, end: 7 });
+    const replies = await Promise.all([save(), save()]);
+    assert.deepEqual(replies.map(v => v.status).sort(), [200, 409]);
+    assert.equal(saves, 1);
+    assert.deepEqual(await get('/api/clips/11/edits/' + saveOp, 3), { status: 200, body: { status: 200, job_id: A } });
+
     // ── The client helper, against a scripted server ──
     const src = fs.readFileSync(path.join(__dirname, '../public/js/ov-clip-jobs.js'), 'utf8');
     const store = new Map();
@@ -85,7 +113,8 @@ console.error = () => {};
     const timers = [];
     const makeWindow = () => {
         const w = {
-            localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
+            localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k),
+                key: (i) => [...store.keys()][i] ?? null, get length() { return store.size; } },
             fetch: async (url) => {
                 const m = /\/api\/clips\/(\d+)\/job\?job=([\w]+)/.exec(url);
                 polls.push(m[2]);
@@ -151,20 +180,118 @@ console.error = () => {};
     await settle(); await drain();
     assert.deepStrictEqual(seen5, ['trim saved'], 'a resumed trim does not reopen the editor');
 
-    // The editor's Save ignores a second press (Enter in the title field) while the first save runs.
-    const player = fs.readFileSync(path.join(__dirname, '../public/js/stream-player.js'), 'utf8');
-    assert.ok(/const doSave = async \(\) => \{\s*(\/\/[^\n]*\n\s*)*if \(saveBtn\.disabled\) return;/.test(player), 'doSave returns while a save is running');
-    assert.ok(/OVClipJobs\.resume\(_clipCutHandlers, \{ trim: _clipTrimHandlers \}\)/.test(player) && /follow\(clipId, data\.job_id, _clipTrimHandlers, 'trim'\)/.test(player),
-        'the editor follows its trim as a trim, and a reload resumes it so');
+    // The trim reply can arrive after logout, with the page's user still stale but a different token in
+    // storage. The stand-in answers like the server: 409 when the token is not the account in X-Clip-Actor.
+    const accounts = { maker: 3, renewed: 3, other: 4 };
+    const boundWindow = () => {
+        const bw = makeWindow();
+        bw.token = 'maker';
+        bw.getStoredAuthToken = () => bw.token;
+        bw.sent = [];
+        bw.replies = [];
+        bw.fetch = async (_url, options) => {
+            bw.sent.push([options.headers.Authorization, options.headers['X-Clip-Actor']]);
+            if (String(accounts[options.headers.Authorization.slice(7)]) !== options.headers['X-Clip-Actor']) {
+                return { ok: false, status: 409, json: async () => ({ error: 'The signed-in account changed' }) };
+            }
+            const body = await new Promise(resolve => bw.replies.push(resolve));
+            return { ok: true, status: 200, json: async () => body };
+        };
+        return bw;
+    };
+    const succeeded = { job: { status: 'succeeded' } };
+    const scoped = boundWindow();
+    scoped.currentUser = { id: 3 };
+    vm.runInNewContext(src, scoped);
+    const outcomes = [];
+    timers.length = 0;
+    scoped.OVClipJobs.follow(15, 'mjob_scoped', { onReady: () => outcomes.push('first') }, 'trim', 3);
+    scoped.token = 'other';
+    scoped.replies.shift()(succeeded);
+    await settle(); await drain();
+    scoped.currentUser = { id: 4 };
+    scoped.OVClipJobs.resume({}, { trim: { onReady: () => outcomes.push('other') } });
+    await settle(); await drain();
+    assert.deepEqual(outcomes, [], 'a late answer is not shown to whoever holds the token now');
+    assert.deepEqual(scoped.sent, [['Bearer maker', '3'], ['Bearer other', '3']], 'another account never polls it');
+    scoped.token = 'renewed';
+    scoped.currentUser = { id: 3 };
+    scoped.OVClipJobs.resume({}, { trim: { onReady: () => outcomes.push('maker') } });
+    scoped.replies.shift()(succeeded);
+    await settle();
+    assert.deepEqual(outcomes, ['maker']);
+    assert.deepEqual(scoped.sent.slice(2), [['Bearer renewed', '3']]);
 
-    // A job the server no longer knows (or no longer shows this person) is dropped silently.
+    // A same-account token refresh (no openvibe-auth-changed) does not strand the cut: the next poll carries on
+    // with the new token, the server confirms it is still that account, and the job stays that account's.
+    const refreshed = boundWindow();
+    refreshed.currentUser = { id: 3 };
+    vm.runInNewContext(src, refreshed);
+    const heard = [];
+    timers.length = 0;
+    refreshed.OVClipJobs.follow(16, 'mjob_refresh', { onReady: () => heard.push('ready') }, 'trim', 3);
+    refreshed.replies.shift()({ job: { status: 'running', attempts: 0 } });
+    await settle();
+    refreshed.token = 'renewed';
+    await drain();
+    assert.deepEqual(refreshed.sent, [['Bearer maker', '3'], ['Bearer renewed', '3']], 'polling resumes with the refreshed token');
+    assert.deepEqual(plain(refreshed.OVClipJobs.pending().filter(e => e.jobId === 'mjob_refresh').map(e => e.actor)), [3]);
+    // Refreshed again while a poll is in flight: that answer is asked again with the new token before it is announced.
+    refreshed.token = 'maker';
+    refreshed.replies.shift()(succeeded);
+    await settle(); await drain();
+    assert.deepEqual(heard, []);
+    refreshed.replies.shift()(succeeded);
+    await settle();
+    assert.deepEqual([heard, refreshed.sent.length], [['ready'], 3]);
+
+    // A late 200 is not announced once another tab confirmed the clip's deletion (stop(), or the editor's
+    // journal says deleted), and the cut is forgotten.
+    for (const how of ['stop', 'journal']) {
+        const late = makeWindow(), deleting = makeWindow();
+        let answer;
+        late.fetch = async () => ({ ok: true, status: 200, json: () => new Promise(resolve => { answer = resolve; }) });
+        vm.runInNewContext(src, late);
+        vm.runInNewContext(src, deleting);
+        const told = [];
+        timers.length = 0;
+        late.OVClipJobs.follow(18, 'mjob_late', { onReady: () => told.push('ready'), onFailed: () => told.push('failed') });
+        await settle();
+        if (how === 'stop') deleting.OVClipJobs.stop(18);
+        else store.set('ov.clip-edit.3.18', JSON.stringify({ id: 18, actor: 3, state: 'deleted' }));
+        answer({ job: { status: 'succeeded' }, clip: { id: 18 } });
+        await settle(); await drain();
+        assert.deepEqual([told, timers.length, plain(late.OVClipJobs.pending().filter(e => e.jobId === 'mjob_late'))], [[], 0, []], how);
+        store.delete('ov.clip-edit.3.18');
+    }
+
+    // A 403/404 is ambiguous (hidden from this account for now, or Media missing briefly): the cut stays
+    // pending and is asked again until a terminal status says how it ended.
     const w3 = makeWindow();
     vm.runInNewContext(src, w3);
-    script.mjob_3 = [{ status: 404, body: { error: 'Job not found' } }];
+    polls.length = 0;
+    script.mjob_3 = [{ status: 404, body: { error: 'Job not found' } }, { status: 403, body: { error: 'Forbidden' } },
+        { status: 200, body: { job: { status: 'succeeded' }, clip: { id: 13 } } }];
     const seen3 = [];
     w3.OVClipJobs.follow(13, 'mjob_3', { onReady: () => seen3.push('ready'), onFailed: () => seen3.push('failed') });
-    await settle(); await drain();
-    assert.deepStrictEqual([seen3, plain(w3.OVClipJobs.pending())], [[], []]);
+    await settle();
+    assert.deepStrictEqual(plain(w3.OVClipJobs.pending().map((e) => e.jobId)), ['mjob_3'], 'a 404 does not forget the cut');
+    await drain();
+    assert.deepStrictEqual([seen3, polls, plain(w3.OVClipJobs.pending())], [['ready'], ['mjob_3', 'mjob_3', 'mjob_3'], []]);
+
+    // A confirmed deletion ends it, also in another tab that is still being answered 404.
+    const w7 = makeWindow(), w8 = makeWindow();
+    vm.runInNewContext(src, w7);
+    vm.runInNewContext(src, w8);
+    polls.length = 0;
+    script.mjob_7 = [{ status: 404, body: { error: 'Clip not found' } }, { status: 404, body: { error: 'Clip not found' } }];
+    const seen7 = [];
+    w7.OVClipJobs.follow(17, 'mjob_7', { onReady: () => seen7.push('ready'), onFailed: () => seen7.push('failed') });
+    await settle();
+    assert.deepStrictEqual(plain(w7.OVClipJobs.pending().map((e) => e.jobId)), ['mjob_7']);
+    w8.OVClipJobs.stop(17);                              // the deleting tab confirmed the deletion
+    await drain();
+    assert.deepStrictEqual([seen7, polls, timers.length], [[], ['mjob_7'], 0], 'the deletion stops polling before it asks again');
 
     // Following the same job twice polls it once.
     const w4 = makeWindow();

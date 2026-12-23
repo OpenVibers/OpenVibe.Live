@@ -196,7 +196,7 @@
         }
         if (it.excerpt) body.append(el('p', { class: 'cf-excerpt', text: it.excerpt }));
         const viewAttr = typeof ovViewsOptedOut === 'function' && ovViewsOptedOut() ? {} : { 'data-ov-view': `media:clip:${it.id}` };
-        const card = el('article', { class: `cf-card cf-card--clip${it.ai ? ' cf-card--ai' : ''}`, ...viewAttr }, box, body);
+        const card = el('article', { class: `cf-card cf-card--clip${it.ai ? ' cf-card--ai' : ''}`, 'data-clip-id': it.id, ...viewAttr }, box, body);
         if (video && S) S.clips.observe(video);
         return card;
     }
@@ -279,9 +279,9 @@
         if (!S) return;
         const n = columnCount();
         if (n === S.cols.length) return;
-        const nodes = S.cards.slice();
+        S.cards = S.cards.filter(node => node.isConnected);
         buildColumns(n);
-        for (const node of nodes) place(node);
+        for (const node of S.cards) place(node);
     }
 
     // ── skeletons and footer states ────────────────────────────────────────────────────────

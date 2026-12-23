@@ -1135,10 +1135,12 @@ async function dashToggleClipVisibility(clipId, makePublic, source) {
 }
 
 async function dashDeleteClip(clipId, source) {
+    const session = { actor: currentUser?.id, token: getStoredAuthToken() };
     if (!confirm('Delete this clip permanently?')) return;
     try {
-        await api(`/clips/${clipId}`, { method: 'DELETE' });
-        toast('Clip deleted', 'success');
+        await loadClipEdits();
+        const previous = clipEdits.record(session, clipId);
+        if (!await clipEdits.begin(session, Number(clipId), 'delete', null, previous?.op) || !clipEdits.active(session)) return;
         if (source === 'mine') loadDashMyClips();
         else if (source === 'ai') loadDashAiClips();
         else loadDashStreamClips();
