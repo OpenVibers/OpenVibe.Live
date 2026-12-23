@@ -156,7 +156,13 @@ function createArrangeRouter({ auth = requireAuth, fetchImpl = (...a) => globalT
             const r = await network(req, 'GET', '');
             if (r.status === 404) return res.json({ catalog: CATALOG, layout: null });
             if (r.status !== 200) return failed(res, r);
-            res.json({ catalog: CATALOG, layout: r.out && (r.out.layout || r.out) });
+            // A 200 whose body could not be read (cut off) or is not a layout is not "nothing saved": answering null drew
+            // the default over the person's arrangement and offered Arrange on it, where a Save replaces what they have.
+            const layout = r.out && typeof r.out === 'object' ? (r.out.layout || r.out) : null;
+            if (!layout || typeof layout !== 'object' || Array.isArray(layout) || !Array.isArray(layout.parts)) {
+                return res.status(502).json({ error: 'OpenVibe.Network\'s answer could not be read; try again' });
+            }
+            res.json({ catalog: CATALOG, layout });
         } catch { unreachable(res); }
     });
     router.put(path, auth, express.json({ limit: '32kb' }), gate, async (req, res) => {

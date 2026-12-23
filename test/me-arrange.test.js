@@ -67,6 +67,11 @@ const slowFetch = (url, opts) => new Promise((ok, no) => {
 });
 app.use('/api/me/slow-arrange', (req, res, next) => { arrived.push(`${req.method} ${req.path}`); next(); });
 app.use('/api/me/slow-arrange', createArrangeRouter({ fetchImpl: slowFetch, networkUrl: () => 'http://network.test/', answerMs: 5 }));
+// The same router with a Network whose read answers 200 but whose body is not a layout: cut off mid-way (the connection
+// reset while it was read), or JSON of another shape. `oddRead` is the body's json(); null: Network as above.
+let oddRead = null;
+app.use('/api/me/odd-arrange', createArrangeRouter({ networkUrl: () => 'http://network.test/',
+    fetchImpl: (url, opts) => (oddRead && opts.method === 'GET' ? Promise.resolve({ status: 200, json: oddRead }) : fetchImpl(url, opts)) }));
 
 let failures = 0;
 async function check(name, fn) {
@@ -315,6 +320,33 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
             assert.strictEqual((await reset).status, 204);
             assert.deepStrictEqual(calls.slice(n).map((c) => `${c.method} ${c.path.split('/').pop()}`), ['PUT live.overlays', 'POST reset']);
             assert.strictEqual((await call('GET', '?device=phone', { as: 1 })).data.layout, null, 'Network ends at the default: the newest press');
+        });
+
+        // An error read as none: the read used to answer { layout: null } (the default), so the tab drew the default
+        // over the person's saved arrangement and offered Arrange on it, where a Save replaces what they have.
+        await check('a read Network answers 200 with no layout Live can read is a 502, never "nothing saved"', async () => {
+            const odd = `http://127.0.0.1:${server.address().port}/api/me/odd-arrange/live.overlays`;
+            const kept = layoutFor('phone', (l) => { part(l, 'viewers').visible = false; });
+            assert.strictEqual((await call('PUT', '?device=phone', { as: 1, at: odd, body: { layout: kept, ...stamp() } })).status, 200);
+            const bodies = {
+                'a body cut off': async () => { throw new TypeError('terminated'); },
+                'an empty object': async () => ({}),
+                'a list': async () => [kept],
+                'null': async () => null,
+                'parts that are not a list': async () => ({ ...kept, parts: 'guide' }),
+            };
+            try {
+                for (const [name, json] of Object.entries(bodies)) {
+                    oddRead = json;
+                    const r = await call('GET', '?device=phone', { as: 1, at: odd });
+                    assert.strictEqual(r.status, 502, `${name}: ${JSON.stringify(r.data).slice(0, 120)}`);
+                    assert.ok(!('layout' in r.data), `${name}: no layout is claimed`);
+                }
+            } finally { oddRead = null; }
+            const r = await call('GET', '?device=phone', { as: 1, at: odd });
+            assert.strictEqual(r.status, 200);
+            assert.strictEqual(part(r.data.layout, 'viewers').visible, false, 'a layout Network sends whole is read as before');
+            assert.strictEqual((await call('POST', '/reset?device=phone', { as: 1, at: odd, body: stamp() })).status, 204);
         });
 
         await check('Network away: a plain 502, never a crash', async () => {
