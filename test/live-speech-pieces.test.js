@@ -3,7 +3,7 @@
 // of made-up talk goes through the real cutter, joiner and live-pieces as 10 s spooled segments, some of them missing
 // their last 0.3 s (dropped packets). Each word is a burst whose loudness says which word it is, and a fake decoder
 // hears only the piece it is given. Every word comes back exactly once, at its true stream time after an hour; pieces
-// are 6 to 14 s; silent pieces never reach the decoder; a failed piece costs only its own words; the delay from speech
+// are 6 to 11.5 s (the most the shared node takes); silent pieces never reach the decoder; a failed piece costs only its own words; the delay from speech
 // to words is measured per stream.
 //   node test/live-speech-pieces.test.js
 const assert = require('assert');
@@ -11,7 +11,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createCutter, createJoiner, voiced, wavPcm, RATE } = require('../server/ai/speech-pieces');
-const { createLivePieces, enabled } = require('../server/ai/live-pieces');
+const { createLivePieces, enabled, MAX_PIECE_SEC } = require('../server/ai/live-pieces');
+const { MAX_WAV } = require('../server/ai/asr-run');
 const { phrasesOfWords } = require('../server/ai/transcribe');
 const { wavBuffer } = require('../server/ai/caption-sessions');
 
@@ -60,7 +61,7 @@ function fakeTranscribe({ failAt = -1, lasts }) {
         phrasesOfWords,
         async transcribeWavDetailed(file, opts) {
             const pcm = wavPcm(fs.readFileSync(file));
-            seen.push({ sec: pcm.length / 2 / RATE, offsetSec: opts.offsetSec, words: opts.words });
+            seen.push({ sec: pcm.length / 2 / RATE, bytes: fs.statSync(file).size, offsetSec: opts.offsetSec, words: opts.words });
             if (seen.length - 1 === failAt) return { ok: false, error: 'the node did not answer' };
             const words = [];
             let cur = null;
@@ -111,7 +112,12 @@ function fakeTranscribe({ failAt = -1, lasts }) {
     }
     const stats = lp.stats(42);
     const decodedLive = tx.seen.length;
-    got.push(...(await lp.finish(42)).segments);
+    const last = await lp.finish(42);
+    got.push(...last.segments);
+    const decodedAll = tx.seen.length;
+    assert.deepStrictEqual(await lp.finish(42), last, 'the end again (its write failed): the same lines');
+    assert.strictEqual(tx.seen.length, decodedAll, 'nothing decoded twice');
+    lp.drop(42);
     assert.ok(shorts >= 10, `segments with a dropped tail: ${shorts}`);
 
     const heard = got.flatMap((s) => s.text.split(' ').map((w) => Number(w.replace(/\D/g, ''))));
@@ -128,12 +134,18 @@ function fakeTranscribe({ failAt = -1, lasts }) {
     assert.ok(worst <= 0.03, `the worst line start is ${worst.toFixed(3)} s off`);
     assert.ok(got[got.length - 1].start > HOUR - 60, 'the last line is in the last minute');
 
-    // Pieces: 6 to 14 s, all by word; the silent minute and quiet stretches never reached the decoder.
+    // Pieces: 6 to 11.5 s, all by word, each within what the shared node takes (asr-run.js MAX_WAV); the silent minute
+    // and quiet stretches never reached the decoder.
+    assert.strictEqual(MAX_PIECE_SEC, 11.5);
     assert.ok(tx.seen.every((p) => p.words === true));
-    const outside = tx.seen.slice(0, decodedLive).filter((p) => p.sec < 6 - 0.02 || p.sec > 14 + 0.02);
-    assert.deepStrictEqual(outside, [], 'every piece before the stream ended is 6 to 14 s');
-    assert.ok(tx.seen.some((p) => p.sec > 13.9), 'a long run without a pause is cut at 14 s');
-    assert.ok(tx.seen.filter((p) => p.sec < 13.9).length > tx.seen.length / 2, 'most pieces end at a pause');
+    assert.ok(tx.seen.every((p) => p.bytes <= MAX_WAV), 'every piece fits the node');
+    const outside = tx.seen.slice(0, decodedLive).filter((p) => p.sec < 6 - 0.02 || p.sec > MAX_PIECE_SEC + 0.02);
+    assert.deepStrictEqual(outside, [], 'every piece before the stream ended is 6 to 11.5 s');
+    assert.ok(tx.seen.some((p) => p.sec > MAX_PIECE_SEC - 0.1), 'a long run without a pause is cut at 11.5 s');
+    // A third of the script's runs go 25 s with no pause, so at 11.5 s (14 s did not fit the node) a little under half
+    // of the pieces end at one: 175 of 366.
+    const atPause = tx.seen.filter((p) => p.sec < MAX_PIECE_SEC - 0.1).length;
+    assert.ok(atPause > tx.seen.length * 0.4, `many pieces end at a pause: ${atPause} of ${tx.seen.length}`);
     assert.ok(stats.silent >= 4, `silent pieces: ${stats.silent}`);
     assert.strictEqual(stats.sent, decodedLive, 'every decoded piece counted');
     assert.strictEqual(stats.failed, 0);
@@ -153,11 +165,12 @@ function fakeTranscribe({ failAt = -1, lasts }) {
         out2.push(...(await lp2.take(7, { path: file, index: k, offsetSec: k * 10 })).segments);
     }
     out2.push(...(await lp2.finish(7)).segments);
+    lp2.drop(7);
     const ids2 = out2.flatMap((s) => s.text.split(' ').map((x) => Number(x.replace(/\D/g, ''))));
     const lost = talk.map((x) => x.id).filter((id) => !ids2.includes(id));
     assert.strictEqual(new Set(ids2).size, ids2.length, 'nothing doubled');
     assert.deepStrictEqual(ids2, [...ids2].sort((a, b) => a - b));
-    const second = talk.filter((x) => x.t0 >= 14 - 0.5 && x.t1 <= 28);  // the failed piece: 13.5 … 28 s
+    const second = talk.filter((x) => x.t0 >= MAX_PIECE_SEC - 0.5 && x.t1 <= 2 * MAX_PIECE_SEC - 0.5);  // the failed piece: 11 … 22.5 s
     assert.ok(lost.length > 0 && lost.every((id) => second.some((x) => x.id === id)), `lost only the failed piece's words: ${lost}`);
     assert.ok(ids2.includes(second[second.length - 1].id + 1), 'the next piece kept the first word after the failed one');
     assert.strictEqual(lp2.stats(7), null);

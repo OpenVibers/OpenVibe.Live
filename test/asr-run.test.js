@@ -154,5 +154,28 @@ const tokens = { getToken: async () => 'tok-run', invalidate() {} };
     // Batch work stays local.
     const batch = await t.transcribeWavDetailed(seg, { offsetSec: 0 });
     assert.deepStrictEqual(batch.segments.map((x) => x.text), ['Local.']);
+
+    // Every piece live-pieces.js cuts fits the node's function: 30 s of talk with no pause (each cut at the longest
+    // piece), the local fallback off (11-18). A 14 s piece (448 KB) was refused before it was sent, and its words lost.
+    process.env.LIVE_ASR_LOCAL_FALLBACK = 'off';
+    const { wavBuffer } = require('../server/ai/caption-sessions');
+    const { createLivePieces, MAX_PIECE_SEC } = require('../server/ai/live-pieces');
+    const talkRun = fakeRun();
+    const talkNode = createAsrRun({ env: process.env, fetchImpl: talkRun.fetchImpl, tokens, log: quiet, sleep: async () => {} });
+    shared.asrRun = () => talkNode;
+    const lp = createLivePieces({ tmpDir: dir });
+    let noise = 1;
+    for (let k = 0; k < 3; k++) {
+        const pcm = Buffer.alloc(10 * 16000 * 2);
+        for (let i = 0; i < pcm.length / 2; i++) { noise = (noise * 1103515245 + 12345) % 2147483648; pcm.writeInt16LE(Math.round((noise / 2147483648 - 0.5) * 10000), i * 2); }
+        const file = path.join(dir, `talk-${k}.wav`);
+        fs.writeFileSync(file, wavBuffer(pcm));
+        await lp.take(3, { path: file, index: k, offsetSec: k * 10 });
+    }
+    const talked = lp.stats(3);
+    const sent = talkRun.calls.filter((x) => x.method === 'POST').map((x) => Buffer.from(x.body.args.audio_b64, 'base64').length);
+    assert.strictEqual(talked.failed, 0, `pieces lost: ${JSON.stringify(talked)}`);
+    assert.ok(talked.sent >= 2 && sent.length === talked.sent, `every piece went to the node: ${sent}`);
+    assert.ok(sent.every((n) => n <= MAX_WAV) && sent.some((n) => n === MAX_PIECE_SEC * 32000 + 44), `within ${MAX_WAV} bytes: ${sent}`);
     console.log('asr on the shared node: all checks passed');
 })().catch((e) => { console.error(e); process.exit(1); }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));

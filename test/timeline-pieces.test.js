@@ -1,7 +1,9 @@
 'use strict';
 // The timeline job with LIVE_ASR_CUT=silence (server/ai/timeline-job.js → live-pieces.js): sound that has not reached
 // a pause yet is held, not written; turning hearing off forgets it (never decoded later); a stream that ends gets
-// its held sound decoded and written at its stream time; with the switch off each segment is decoded as before.
+// its held sound decoded and written at its stream time; with the switch off each segment is decoded as before. A
+// write that failed is tried again with the same lines (never pushed into the cutter twice, never lost at the end),
+// and a hearing setting that could not be read keeps the held sound.
 // The database, the capture and the other neighbours are stubs; transcribe.js is real, with a fake parakeet-cli.
 //   node test/timeline-pieces.test.js
 const assert = require('assert');
@@ -18,10 +20,11 @@ Object.assign(process.env, { PARAKEET_BIN: bin, PARAKEET_MODEL: path.join(dir, '
 for (const k of ['ASR_RUN_URL', 'ASR_RUN_SUBJECT', 'ASR_RUN_PROJECT']) delete process.env[k];
 
 const stub = (rel, exports) => { const p = require.resolve(rel); require.cache[p] = { id: p, filename: p, loaded: true, exports }; };
-const state = { hearing: 'true', live: [], spooled: [], pending: [], written: [], discarded: [], purged: [] };
+const state = { hearing: 'true', live: [], spooled: [], pending: [], written: [], discarded: [], purged: [], failWrite: 0, failSetting: 0 };
 stub('../server/db/database', {
-    getSetting: async () => state.hearing, getLiveStreams: async () => state.live, getTimelineVodId: async () => null,
-    addTimelineEvents: async (events) => { state.written.push(...events); },
+    getSetting: async () => { if (state.failSetting) { state.failSetting--; throw new Error('pool timeout'); } return state.hearing; },
+    getLiveStreams: async () => state.live, getTimelineVodId: async () => null,
+    addTimelineEvents: async (events) => { if (state.failWrite) { state.failWrite--; throw new Error('database down'); } state.written.push(...events); },
 });
 stub('../server/ai/ai-analysis', { transcriptionEnabled: async () => true });
 stub('../server/ai/stream-audio', {
@@ -44,6 +47,14 @@ function seg(index) {
     const name = `seg-${String(index).padStart(6, '0')}.wav`;
     const file = path.join(dir, `${++n}-${name}`);
     fs.writeFileSync(file, wavBuffer(loud));
+    return { name, path: file, index, offsetSec: index * 10, endedAtMs: Date.now() };
+}
+const talk10 = Buffer.alloc(10 * 16000 * 2);
+for (let i = 0; i < talk10.length / 2; i++) talk10.writeInt16LE(i % 2 ? 5000 : -5000, i * 2);
+function seg10(index) {
+    const name = `seg-${String(index).padStart(6, '0')}.wav`;
+    const file = path.join(dir, `${++n}-${name}`);
+    fs.writeFileSync(file, wavBuffer(talk10));
     return { name, path: file, index, offsetSec: index * 10, endedAtMs: Date.now() };
 }
 
@@ -77,6 +88,35 @@ function seg(index) {
     assert.deepStrictEqual(state.written.map((e) => [e.stream_id, e.kind, e.start_sec, e.text]), [[5, 'speech', 11, 'Hello.']]);
     assert.deepStrictEqual(state.purged, [5]);
     assert.strictEqual(pieces.has(5), false);
+
+    // The database fails writing a piece's lines: the job keeps that segment, goes on with the next one, and hands the
+    // kept one over again next tick. Its sound is not pushed into the cutter twice (that read as a gap: 0 … 11.5 s was
+    // lost and 22 … 30 s decoded twice); its lines come back and are written once. 30 s with no pause: pieces
+    // 0 … 11.5 s, 11 … 22.5 s and, at the end, 22 … 30 s.
+    const s6 = { id: 6, user_id: 9, is_live: 1 };
+    const starts = () => state.written.map((e) => e.start_sec);
+    Object.assign(state, { written: [], spooled: [], purged: [], discarded: [], live: [s6] });
+    const a = seg10(0), b = seg10(1), c = seg10(2);
+    state.pending = [a];
+    await job.tick();
+    state.pending = [b, c]; state.failWrite = 1;
+    await job.tick();
+    assert.deepStrictEqual([starts(), state.discarded], [[12], [a.name, c.name]], 'the segment whose lines failed stays on disk');
+    state.pending = [b];
+    await job.tick();
+    assert.deepStrictEqual(starts(), [12, 1], 'the retried segment\'s lines, once');
+    assert.deepStrictEqual(state.discarded, [a.name, c.name, b.name]);
+    // A hearing setting that could not be read is not "off": nothing held is forgotten.
+    state.failSetting = 1;
+    await job.tick();
+    assert.strictEqual(pieces.has(6), true, 'held sound kept over a settings read that failed');
+    // The stream ends and the write of its held sound fails: the spool stays, and the next tick writes the same lines.
+    state.live = []; state.spooled = [6]; state.failWrite = 1;
+    await job.tick();
+    assert.deepStrictEqual([starts(), state.purged, pieces.has(6)], [[12, 1], [], true], 'not purged while its last lines are unwritten');
+    await job.tick();
+    assert.deepStrictEqual(starts(), [12, 1, 23], 'every second once, at its stream time');
+    assert.deepStrictEqual([state.purged, pieces.has(6)], [[6], false]);
 
     // Switch off: each segment is decoded as it comes, as before.
     delete process.env.LIVE_ASR_CUT;

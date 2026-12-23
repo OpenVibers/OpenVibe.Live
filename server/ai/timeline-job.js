@@ -38,12 +38,15 @@ const MAX_SEGMENTS_PER_TICK = 6;
 let _busy = false;
 const _known = new Set();   // stream ids we have started capture for
 
+/** The admin's switch; throws when the setting cannot be read. */
+async function _timelineSetting() {
+    const v = db.getSetting && await db.getSetting('ai_timeline_enabled');
+    if (v === undefined || v === null || v === '') return false;   // default OFF
+    return String(v) === 'true' || String(v) === '1';
+}
+
 async function timelineEnabled() {
-    try {
-        const v = db.getSetting && await db.getSetting('ai_timeline_enabled');
-        if (v === undefined || v === null || v === '') return false;   // default OFF
-        return String(v) === 'true' || String(v) === '1';
-    } catch { return false; }
+    try { return await _timelineSetting(); } catch { return false; }
 }
 
 /** Transcribe one spooled segment and write its speech + sound rows. */
@@ -171,8 +174,11 @@ async function tick() {
         // Parked no-sound settles drain every tick, even idle (05:27): the last
         // stream ending must not strand a failed resolve with no trigger left.
         try { require('../streaming/audio-health').drainPendingSettles(); } catch { /* next tick */ }
-        // Hearing turned off: sound a stream's pieces still hold is forgotten, never decoded later.
-        if (!await timelineEnabled() || !ai.transcriptionEnabled || !await ai.transcriptionEnabled()) { require('./live-pieces').live().dropAll(); return; }
+        // Hearing turned off: sound a stream's pieces still hold is forgotten, never decoded later. A setting that could
+        // not be read is not "off": nothing is decoded this tick, and the held sound waits for the next one.
+        let hearing;
+        try { hearing = await _timelineSetting() && !!ai.transcriptionEnabled && await ai.transcriptionEnabled(); } catch { return; }
+        if (!hearing) { require('./live-pieces').live().dropAll(); return; }
 
         try {
             let live = [];
@@ -199,8 +205,14 @@ async function tick() {
                 audio.stopContinuousCapture(id);
                 const leftovers = audio.pendingSegments(id, { includeLast: true });
                 if (!leftovers.length) {
-                    // Sound held for the next pause (LIVE_ASR_CUT=silence) is decoded now that nothing follows it.
-                    if (require('./live-pieces').live().has(id)) await _processSegment({ id, user_id: null }, { name: null, finish: true, offsetSec: 0, endedAtMs: null }).catch(() => {});
+                    // Sound held for the next pause (LIVE_ASR_CUT=silence) is decoded now that nothing follows it. Its
+                    // lines not written (the database failed), the spool stays and the next tick writes them again.
+                    const held = require('./live-pieces').live();
+                    if (held.has(id)) {
+                        const written = await _processSegment({ id, user_id: null }, { name: null, finish: true, offsetSec: 0, endedAtMs: null }).then(() => true, () => false);
+                        if (!written) continue;
+                        held.drop(id);
+                    }
                     _known.delete(id);
                     // The stream is over: settle its keyed no-sound alert (M28) and forget
                     // its health state. Settle BEFORE retiring the spool (06:26): the

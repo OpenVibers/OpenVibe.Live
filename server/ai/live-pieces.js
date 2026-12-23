@@ -2,14 +2,15 @@
 /**
  * Live speech in pieces cut at a pause (plan-captions-1223 §2, §3, §5), behind LIVE_ASR_CUT=silence; off, each spooled
  * 10 s segment is decoded as it is, as before. On, the timeline job hands each segment here in order: the stream's
- * cutter (speech-pieces.js) makes pieces of 6 to 14 s that end at a pause, a silent piece is answered with no decoder,
- * the rest go to transcribe.js (the shared node first, its 7-day answer cache in asr-run.js), and the words where two
- * pieces overlap are kept once. Per stream it counts pieces sent, answered from the cache, silent and failed, and the
+ * cutter (speech-pieces.js) makes pieces of 6 to 11.5 s (the most the shared node takes) that end at a pause, a
+ * silent piece is answered with no decoder, the rest go to transcribe.js (the shared node first, its 7-day answer
+ * cache in asr-run.js), and the words where two pieces overlap are kept once. Per stream it counts pieces sent, answered from the cache, silent and failed, and the
  * delay from a word's sound ending to its words being ready (p50, p95 of the last 500 words).
  *
  *   live().take(streamId, seg, { language }) → { ok, segments }   segments: [{ start, end, text }] in stream seconds
- *   live().finish(streamId, { language })   → { ok, segments }   the stream ended: the rest of its sound
- *   live().drop(streamId) / dropAll()                              forget it (hearing turned off): nothing is decoded
+ *   live().finish(streamId, { language })   → { ok, segments }   the stream ended: the rest of its sound (the same
+ *                                                                  lines again until drop, so a failed write can retry)
+ *   live().drop(streamId) / dropAll()                              forget it (written, or hearing turned off)
  *   live().stats(streamId) → { p50Ms, p95Ms, sent, cached, silent, failed }
  */
 const fs = require('fs');
@@ -19,6 +20,13 @@ const { createCutter, createJoiner, voiced, wavPcm } = require('./speech-pieces'
 const { wavBuffer } = require('./caption-sessions');
 
 const DELAYS = 500;
+// The lines of a stream's last segments, by index, for a segment the job hands over again (its write failed): more than
+// the spool keeps (stream-audio.js MAX_SPOOL_FILES, 40 by default).
+const TAKEN = 64;
+// The longest piece the shared node takes (asr-run.js MAX_WAV, 360 KB with the 44-byte header): 11.5 s of 16 kHz mono.
+// A 14 s piece (448 KB) was refused before it was sent, so with LIVE_ASR_LOCAL_FALLBACK=off its words were lost and
+// otherwise it was decoded on this host. Whole 20 ms frames, so the cutter's last frame never crosses the limit.
+const MAX_PIECE_SEC = Math.min(14, Math.floor((require('./asr-run').MAX_WAV - 44) / 640) * 640 / 32000);
 
 function enabled(env = process.env) { return /^silence$/i.test(String(env.LIVE_ASR_CUT || '').trim()); }
 
@@ -28,7 +36,7 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
     const streams = new Map();
     let seq = 0;
     const of = (id) => {
-        if (!streams.has(id)) streams.set(id, { cutter: createCutter(), joiner: createJoiner(), delays: [], sent: 0, cached: 0, silent: 0, failed: 0 });
+        if (!streams.has(id)) streams.set(id, { cutter: createCutter({ maxSec: MAX_PIECE_SEC }), joiner: createJoiner(), delays: [], sent: 0, cached: 0, silent: 0, failed: 0, taken: new Map(), lastIndex: -1 });
         return streams.get(id);
     };
 
@@ -63,17 +71,29 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
 
     async function take(streamId, seg, { language = 'en' } = {}) {
         const st = of(streamId);
+        // A segment taken already: the job keeps one whose lines it could not write and hands it over again next tick,
+        // after the later ones of that tick. Its sound is in the cutter; pushed again it would read as a gap, decode
+        // held sound twice and lose the lines of the pieces it had finished. Those lines are given back instead.
+        const index = Number.isInteger(seg.index) ? seg.index : null;
+        if (index != null && st.taken.size && index <= st.lastIndex) return { ok: true, segments: st.taken.get(index) || [], again: true };
         let pcm;
         try { pcm = wavPcm(fs.readFileSync(seg.path)); } catch (e) { return { ok: false, error: e.code || e.message, segments: [] }; }
-        return run(st, st.cutter.push(pcm, { index: seg.index, offsetSec: seg.offsetSec, endedAtMs: seg.endedAtMs }), language);
+        const out = await run(st, st.cutter.push(pcm, { index: seg.index, offsetSec: seg.offsetSec, endedAtMs: seg.endedAtMs }), language);
+        if (index != null) {
+            st.taken.set(index, out.segments);
+            st.lastIndex = index;
+            if (st.taken.size > TAKEN) st.taken.delete(st.taken.keys().next().value);
+        }
+        return out;
     }
 
     async function finish(streamId, { language = 'en' } = {}) {
         const st = streams.get(streamId);
         if (!st) return { ok: true, segments: [] };
-        const out = await run(st, st.cutter.flush(), language);
-        streams.delete(streamId);
-        return out;
+        // Decoded once and kept until the job has written its lines and drops the stream: a write that failed is tried
+        // again next tick with the same lines, as a segment file left on disk is.
+        if (!st.final) st.final = await run(st, st.cutter.flush(), language);
+        return st.final;
     }
 
     function stats(streamId) {
@@ -89,4 +109,4 @@ function createLivePieces({ transcribe = () => require('./transcribe'), now = Da
 let shared = null;
 function live() { if (!shared) shared = createLivePieces(); return shared; }
 
-module.exports = { enabled, createLivePieces, live };
+module.exports = { enabled, createLivePieces, live, MAX_PIECE_SEC };
