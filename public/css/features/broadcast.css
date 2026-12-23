@@ -4266,3 +4266,30 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
     .gl-auto-state { font-size: 12px; }
     .gl-fold > summary { min-height: 52px; }
 }
+
+/* 12-21 (plan 70, "keep live Studio controls usable around the picture"): the live phone studio's top bar. Each button is a
+   44 px touch target while the pills keep their 30 px look (a clear band above and below; the ring is drawn inside), and
+   the bar stays one row down to 320 px: on an upright phone the health pill is its dot (its words stay its label, and a
+   tap still opens stream health), so a long stream time or "Reconnecting" no longer pushes the count onto the notes.
+   12-22 review: any touch screen, not only a main one. A laptop with a touch screen says its main pointer is fine (the
+   touchpad), so `pointer: coarse` left it 30 px pills a finger still presses; a mouse-only desktop keeps the bar as it was. */
+@media (any-pointer: coarse) {
+    .bcs-top { padding-top: calc(3px + env(safe-area-inset-top, 0px)); }
+    .bcs .bcs-top button { min-width: 44px; height: 44px; justify-content: center; background-clip: padding-box; }
+    .bcs .bcs-top .bcs-pill { border-style: solid; border-width: 7px 0; border-color: transparent; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.16); }
+    .bcs .bcs-top .bcs-pill.is-bad { box-shadow: inset 0 0 0 1px rgba(239,68,68,0.7); }
+    .bcs .bcs-top .bcs-viewers[aria-expanded="true"] { box-shadow: inset 0 0 0 1px rgba(255,255,255,0.4); }
+    .bcs .bcs-top .bcs-viewers::after { top: 5px; }
+    .bcs .bcs-top .bcs-end { border: solid transparent; border-width: 5px 0; }
+}
+@media (any-pointer: coarse) and (max-width: 420px) {
+    .bcs .bcs-top .bcs-health-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+/* 12-22: End now carries its stop mark (8 px and a 6 px gap), so under 380 px the LIVE pill, End and the bar's sides give
+   that room back and the count stays on the top row at 320 (the targets stay 44 px, End keeps its word). */
+@media (any-pointer: coarse) and (max-width: 379px) {
+    .bcs-top { gap: 4px; padding-left: max(6px, env(safe-area-inset-left, 0px)); padding-right: max(6px, env(safe-area-inset-right, 0px)); }
+    .bcs-top-l, .bcs-top-r { gap: 4px; }
+    .bcs .bcs-top .bcs-live { gap: 5px; padding: 0 9px 0 8px; }
+    .bcs .bcs-top .bcs-end { gap: 5px; padding: 0 10px; }
+}
