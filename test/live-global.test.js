@@ -10,7 +10,7 @@
 //   node test/live-global.test.js
 const assert = require('assert');
 const db = require('../server/db/database');
-const { createLiveGlobal, DELAY_MS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR, ATTEMPT_TTL_MS } = require('../server/streaming/live-global');
+const { createLiveGlobal, deliveryOutcome, DELAY_MS, GLOBAL_GAP_MS, GLOBAL_PER_HOUR, ATTEMPT_TTL_MS, RETRY_MS } = require('../server/streaming/live-global');
 
 // public/js/chat.js's go-live row (_CHAT_EV_LIVE_RE): the card is drawn from this text when metadata is missing.
 const CARD_RE = /^\s*\u{1F534}\s*(.+?) is live\. Share the stream:\s*(https?:\/\/\S+)\s*$/u;
@@ -169,7 +169,121 @@ const CARD_RE = /^\s*\u{1F534}\s*(.+?) is live\. Share the stream:\s*(https?:\/\
         await stream(201, 61);
         await d.prepare('UPDATE streams SET broadcast_id = 200 WHERE id IN (200, 201)').run();
         assert.strictEqual(gR.schedule(201, 200), null, 'an expired broadcast gets no new attempt');
+        assert.strictEqual(gR.schedule(201, 200), null, 'and stays expired when asked again');
+        assert.strictEqual(gR.schedule(200, 200), null);
         assert.strictEqual(timers.length, 4);
+    });
+
+    await check('restart-timeout-ack-refusal-and-expiry: one recoverable attempt per broadcast, retried until acknowledged or refused, expired stays expired', async () => {
+        const stampOf = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+        const clock = { value: t + 20_000_000 };
+        const live = async (id, userId, name) => {
+            await d.prepare('INSERT INTO users (id, username, display_name, password_hash, is_banned) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 0)').run(userId, name, null, '$sso$');
+            await stream(id, userId);
+            await d.prepare('UPDATE streams SET broadcast_id = ?, broadcast_announced_at = ? WHERE id = ?').run(id, stampOf(clock.value - 60_000), id);
+        };
+        const outcomeOf = async (id) => (await db.get('SELECT broadcast_global_settled_at AS at, broadcast_global_outcome AS why FROM streams WHERE id = ?', [id]));
+        const instance = (deliver) => {
+            const timers = [];
+            const calls = [];
+            const g = createLiveGlobal({ db, base: 'https://openvibe.live/', now: () => clock.value, log: { warn() {} },
+                deliver: async (b) => { calls.push(b); return deliver(b, calls.length); },
+                setTimer: (fn, ms) => { const tm = { fn, ms, unref() {} }; timers.push(tm); return tm; } });
+            return { g, timers, calls };
+        };
+
+        // A restart before the pending minute: the timer is gone, recovery gives the broadcast its attempt back, once.
+        await live(210, 62, 'restarter');
+        const before = instance(() => 1);
+        before.g.schedule(210, 210);
+        assert.strictEqual(before.timers.length, 1);
+        const after = instance(() => 501);
+        assert.strictEqual(await after.g.recover(), 1, 'the unsettled live broadcast is recovered');
+        assert.strictEqual(await after.g.recover(), 0, 'recovering again keeps the one pending attempt');
+        assert.strictEqual(after.timers.length, 1);
+        await after.timers[0].fn();
+        assert.strictEqual(after.calls.length, 1);
+        assert.strictEqual(after.calls[0].key, 'live:link:210:global');
+        assert.strictEqual((await outcomeOf(210)).why, 'posted', 'the root row records the acknowledged post');
+        const again = instance(() => 502);
+        assert.strictEqual(await again.g.recover(), 0, 'a later restart never repeats a settled broadcast');
+        again.g.schedule(210, 210);
+        await again.timers[0].fn();
+        assert.strictEqual(again.calls.length, 0, 'a fresh process that is asked again reads the settled row and stays quiet');
+
+        // Null, no-id and 5xx answers are not acknowledgements: the same attempt and key retry on bounded delays until the id.
+        await live(220, 63, 'unacked');
+        const answers = [null, { ok: true, status: 200 }, { ok: false, status: 503, terminal: false }, 0, { ok: true, status: 200, id: 9 }];
+        const un = instance((b, n) => answers[n - 1]);
+        un.g.schedule(220, 220);
+        for (let i = 0; i < answers.length; i++) {
+            assert.strictEqual(un.timers.length, i + 1, `try ${i + 1} is armed`);
+            if (i === 1) assert.strictEqual(un.g.schedule(220, 220), un.timers[1], 'a resume during a retry keeps the same attempt');
+            await un.timers[i].fn();
+        }
+        assert.deepStrictEqual(un.timers.map((x) => x.ms), [DELAY_MS, ...RETRY_MS], 'bounded backoff between the tries');
+        assert.strictEqual(un.timers.length, answers.length, 'nothing after the acknowledgement');
+        assert.ok(un.calls.every((b) => b.key === 'live:link:220:global'), 'every try under the broadcast key');
+        assert.strictEqual((await outcomeOf(220)).why, 'posted');
+        assert.strictEqual(un.g.schedule(220, 220), null);
+
+        // A final refusal (4xx) or a key Chat already holds (409) settles the attempt: no retry, no new attempt.
+        await live(230, 64, 'refused');
+        await live(231, 65, 'dupe');
+        const no = instance((b) => (b.key === 'live:link:230:global' ? { ok: false, status: 400, terminal: true } : { ok: false, status: 409, terminal: true }));
+        no.g.schedule(230, 230); no.g.schedule(231, 231);
+        await no.timers[0].fn(); await no.timers[1].fn();
+        assert.strictEqual(no.timers.length, 2, 'a refusal is not retried');
+        assert.deepStrictEqual([(await outcomeOf(230)).why, (await outcomeOf(231)).why], ['refused', 'already said']);
+        assert.strictEqual(no.g.schedule(230, 230), null);
+        assert.strictEqual(await instance(() => 1).g.recover(), 0, 'nor recovered after a restart');
+
+        // Never acknowledged within the broadcast's window (from its go-live): expired, and it stays expired.
+        await live(240, 66, 'expiring');
+        const ex = instance(() => null);
+        ex.g.schedule(240, 240);
+        await ex.timers[0].fn();
+        assert.strictEqual(ex.timers.length, 2, 'retrying');
+        clock.value += ATTEMPT_TTL_MS;
+        await ex.timers[1].fn();
+        assert.strictEqual(ex.calls.length, 1, 'no send after the window closed');
+        assert.strictEqual(ex.timers.length, 2, 'no retry after the window closed');
+        assert.strictEqual((await outcomeOf(240)).why, 'expired');
+        assert.strictEqual(ex.g.schedule(240, 240), null, 'an expired broadcast gets no new attempt');
+        assert.strictEqual(ex.g.schedule(240, 240), null, 'and stays expired when asked again');
+        assert.strictEqual(ex.timers.length, 2);
+        const later = instance(() => 1);
+        assert.strictEqual(await later.g.recover(), 0, 'nor after a restart');
+        later.g.schedule(240, 240);
+        await later.timers[0].fn();
+        assert.strictEqual(later.calls.length, 0, 'a fresh process asked again sends nothing');
+
+        // The window is fixed from the go-live: a schedule late in it never extends it.
+        await live(250, 67, 'window');
+        await d.prepare('UPDATE streams SET broadcast_announced_at = ? WHERE id = 250').run(stampOf(clock.value - ATTEMPT_TTL_MS - 1000));
+        const late = instance(() => 1);
+        late.g.schedule(250, 250);
+        await late.timers[0].fn();
+        assert.strictEqual(late.calls.length, 0, 'a broadcast that went live over the window ago is expired');
+        assert.strictEqual((await outcomeOf(250)).why, 'expired');
+    });
+
+    await check('only Chat\'s persisted id acknowledges the line (the service\'s deliver reads Chat\'s whole answer)', async () => {
+        assert.deepStrictEqual([7, 0, null, undefined, false, { ok: true }, { ok: true, id: 3 }, { ok: true, data: { ok: true, id: 4 } }, { ok: false, status: 409 },
+            { ok: false, status: 400, terminal: true }, { ok: false, status: 404, terminal: false }, { ok: false, status: 503 }].map(deliveryOutcome),
+        ['ack', 'failed', 'failed', 'failed', 'failed', 'failed', 'ack', 'ack', 'duplicate', 'refused', 'failed', 'failed']);
+        const delivery = require('../server/chat/chat-delivery');
+        const saved = delivery.client.messageOutcome;
+        try {
+            const seen = [];
+            delivery.client.messageOutcome = async (b) => { seen.push(b); return { ok: true, status: 200, data: { ok: true, id: 12 } }; };
+            assert.deepStrictEqual(await delivery.messageOutcome({ message: 'x', is_global: 1, key: 'live:link:1:global' }), { ok: true, status: 200, id: 12, terminal: false });
+            assert.strictEqual(seen[0].key, 'live:messages:live:link:1:global');
+            delivery.client.messageOutcome = async () => ({ ok: false, status: 400, data: { error: 'bad' }, terminal: true });
+            assert.deepStrictEqual(await delivery.messageOutcome({ message: 'x' }), { ok: false, status: 400, id: null, terminal: true });
+            delivery.client.messageOutcome = async () => ({ ok: true, status: 200, data: { ok: true } });
+            assert.strictEqual(deliveryOutcome(await delivery.messageOutcome({ message: 'x' })), 'failed', 'a 200 without an id is not an acknowledgement');
+        } finally { delivery.client.messageOutcome = saved; }
     });
 
     await check('schedule waits the minute on a timer that lets the process exit, then posts', async () => {

@@ -262,6 +262,8 @@ module.exports = {
     key,
     stats,
     message: async (body) => await send('messages', body),
+    /** { ok, status, data, terminal }: lets a caller tell Chat's acknowledged id from a final refusal or a retryable failure. */
+    messageOutcome: async (body) => await send('messages', body, '/internal/chat/messages', true),
     event: async (body) => await send('events', body),
     eventOutcome: async (body) => await send('events', body, '/internal/chat/events', true),
     /** One bounded attempt (no retry/backoff loop) for a durable queue that owns its own scheduling. */

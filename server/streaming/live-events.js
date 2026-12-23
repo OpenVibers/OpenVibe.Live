@@ -351,11 +351,14 @@ async function retryPendingResumeCards({ limit = 50 } = {}) {
 }
 
 let started = false;
-/** Start the bounded pending-card retry job (normal boot only; never in restore drill mode). */
+/** Start the bounded pending-card retry job and the global card's restart recovery (normal boot only; never in restore drill mode). */
 function start() {
     if (started || require('../drill').enabled) return;
     started = true;
     require('../utils/jobs').every('broadcast-resume-cards', 30_000, () => retryPendingResumeCards(), { initialDelayMs: 15_000, jitterMs: 5_000 });
+    // A restart drops the global go-live card's pending timer and retries: the broadcasts still live and unsettled get
+    // their one attempt back (live-global.js recover; the root row records a settled attempt, so none repeats).
+    require('../utils/jobs').every('live-global-recover', 60_000, () => require('./live-global').recover(), { initialDelayMs: 20_000, jitterMs: 5_000 });
 }
 
 
