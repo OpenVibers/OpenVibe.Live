@@ -21,6 +21,7 @@ const ai = require('./ai-analysis');
 const aiService = require('./ai-service');
 const media = require('../media-client');
 const registry = require('./moment-registry');
+const momentSource = require('../home/moment-source');
 const clipPolicy = require('./clip-policy');
 const dedupe = require('./clip-dedupe');
 const explicit = require('./explicit');
@@ -438,7 +439,8 @@ async function _momentPool(limit) {
 }
 
 /**
- * The hero set after a run: this run's moments first, then the last set's (not the same VOD), up to the target. A run
+ * The hero set after a run: this run's moments first, then the last set's (not the same VOD, and only those whose
+ * recording is still public: tick() passes them through moment-source.stillShown), up to the target. A run
  * that found little or nothing used to replace the set with what it found, and the home hero went empty (11-03: a run
  * where the AI declined every VOD left 0 moments for six hours).
  */
@@ -645,7 +647,10 @@ async function tick(opts = {}) {
 
         const usedLog = [...newUsedVods, ...(prev.usedVods || [])].slice(0, 300);
         const found = moments.length;
-        const shown = keepHeroFull(moments, prev.moments, TARGET_N);
+        // The last set's moments are carried over only while their recording is still public: one deleted or made
+        // private since is not kept to fill the hero (an unknown answer keeps it; the home asks again before showing it).
+        const carried = await momentSource.stillShown(prev.moments, AbortSignal.timeout(5000));
+        const shown = keepHeroFull(moments, carried, TARGET_N);
         await db.setState(SETTING, JSON.stringify({ moments: shown, usedVods: usedLog, rankCache: _rankCacheOut, updated_at: Date.now() }));
         console.log(`[AI-Moments] ${found} moment(s) from ${chosen.length}/${totalEligible} ranked VODs + pastes created${shown.length > found ? `; ${shown.length - found} kept from the last set` : ''}`);
     } catch (e) {

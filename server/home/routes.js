@@ -19,6 +19,7 @@ const { videoUrl } = require('../web/video-url');
 const { render: renderDigest, selectTopics } = require('./digest');
 const rundownRead = require('../rundown/read');
 const featuredChat = require('./featured-chat');
+const momentSource = require('./moment-source');
 
 const router = express.Router();
 const SLOGAN_INTERVAL_MS = 6 * 60 * 60 * 1000; // must match slogan-job INTERVAL_MS
@@ -136,8 +137,11 @@ async function heroMedia() {
     // to the exact VOD timestamp (populated by ai-moments-job).
     try {
         const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        for (const m of (hm.moments || [])) {
-            if (!m || !m.vodId) continue;
+        const picks = (hm.moments || []).filter((m) => m && m.vodId);
+        // A recording deleted or made non-public since the pick takes its moment off the collage (moment-source.js).
+        const owners = await momentSource.momentOwners(picks.map((m) => m.vodId));
+        for (const m of picks) {
+            if (owners.get(Number(m.vodId)) === null) continue;
             items.push({
                 kind: 'moment', title: m.title || 'AI Moment', thumbnail: _loadableShot(m.thumbnail, m.pasteSlug),
                 href: videoUrl('vod', m.vodId, m.offset || 0),
@@ -150,43 +154,25 @@ async function heroMedia() {
     return _shuffle(items.filter((it) => frontPageOk(it.title))).slice(0, 28);
 }
 
-// null is a confirmed absent credit. An unavailable read also withholds the name,
-// but callers must not treat an outage as evidence that the owner is gone.
-async function publicMomentOwner(vodId, signal) {
-    const id = Number(vodId);
-    if (!Number.isSafeInteger(id) || id <= 0) return null;
-    try {
-        // Live owns the broadcaster binding. Media confirms only the current audience
-        // of this exact finalized recording part, without serializing its details.
-        const binding = await db.get(`SELECT MIN(s.id) AS stream_id, MIN(s.user_id) AS user_id
-            FROM stream_history h JOIN streams s ON s.id = h.stream_id
-            WHERE h.kind = 'part' AND h.vod_id = ?
-            HAVING MIN(s.id) = MAX(s.id) AND COUNT(h.end_sec) = COUNT(*)`, [id]);
-        if (!binding) return undefined;
-        const proof = await media.rundownSourceAuthority(Number(binding.stream_id), id, { signal });
-        if (proof?.exists === false && proof.visibility === null) return null;
-        if (proof?.exists !== true) return undefined;
-        if (['private', 'link', 'people'].includes(proof.visibility)) return null;
-        if (proof.visibility !== 'public') return undefined;
-        const owner = Number(binding.user_id);
-        return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
-    } catch { return undefined; }
-}
-
-async function heroMomentPicks() {
+async function _storedMomentPicks() {
     const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
     return (hm.moments || [])
         .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
         .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
+/** The picks for the server-rendered first frame, which cannot wait on Media: none the last answer said is withdrawn. */
+async function heroMomentPicks() {
+    return (await _storedMomentPicks()).filter((m) => !momentSource.knownWithdrawn(m.vodId));
+}
+
 async function heroMoments() {
     try {
-        const list = await heroMomentPicks();
-        // One fresh proof per source, even when several moments share a recording.
-        const ids = [...new Set(list.map((m) => Number(m.vodId)))];
-        const signal = AbortSignal.timeout(3000);
-        const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+        // One fresh proof per source, even when several moments share a recording. A recording deleted or made
+        // non-public since the pick (null) takes its moment off the page; an unknown answer keeps it, unnamed.
+        const stored = await _storedMomentPicks();
+        const proofs = await momentSource.momentOwners(stored.map((m) => m.vodId));
+        const list = stored.filter((m) => proofs.get(Number(m.vodId)) !== null);
         const owners = list.map((m) => {
             const owner = proofs.get(Number(m.vodId));
             if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
