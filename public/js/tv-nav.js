@@ -55,7 +55,9 @@
         if (!c) return !String(el.value || el.textContent || '');   // a selection, or no caret API: keep it unless empty
         if (dir === 'left') return c.at === 0;
         if (dir === 'right') return c.at === c.len;
-        return dir === 'up' ? c.text.lastIndexOf('\n', c.at - 1) === -1 : c.text.indexOf('\n', c.at) === -1;
+        // Up: no newline before the caret (at 0 there is none, even when the text starts with one; lastIndexOf(-1)
+        // would look at index 0). Down: none after it.
+        return dir === 'up' ? c.at === 0 || c.text.lastIndexOf('\n', c.at - 1) === -1 : c.text.indexOf('\n', c.at) === -1;
     }
 
     /**
@@ -277,9 +279,23 @@
         next.focus({ focusVisible: true });
     }
 
+    /**
+     * A field Back let go of is TV mode's until focus moves on or Enter goes back into it, so its Enter and arrows are
+     * taken before the field's own handlers hear them: chat's box sends on Enter and recalls old messages on Up from a
+     * document capture listener, which the bubble-phase handler below only hears after the message has gone.
+     */
+    function onReleasedKey(e, doc) {
+        if (!released || released !== doc.activeElement || e.defaultPrevented) return;
+        if (e.key !== 'Enter' && !DIRS[e.key]) return;
+        onKey(e, doc);
+        if (e.defaultPrevented && typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    }
+
     function install(doc) {
         if (!doc || doc.__ovTv) return;
         doc.__ovTv = true;
+        // The window's capture phase runs before every listener on the document and the field (onReleasedKey).
+        (doc.defaultView || doc).addEventListener('keydown', (e) => onReleasedKey(e, doc), true);
         // Bubble phase: a widget's own arrow handler runs first and its preventDefault wins.
         doc.addEventListener('keydown', (e) => onKey(e, doc));
         // Remember what had focus before it went into a layer (a dialog, sheet or menu), for Back to put it back.

@@ -162,6 +162,59 @@ check('Back in a field lets go of it (no page change); then the arrows move focu
     assert.strictEqual(again.activeElement.id, 'r0c1', 'editing again: the field has its arrows back');
 });
 
+check('Up at the very start of a textarea leaves it, even when its text starts with a new line', () => {
+    assert.deepStrictEqual(kept(el('TEXTAREA', { value: '\nsecond', selectionStart: 0, selectionEnd: 0 })), ['right', 'down'], 'caret at 0');
+    assert.deepStrictEqual(kept(el('TEXTAREA', { value: '\nsecond', selectionStart: 1, selectionEnd: 1 })), ['left', 'right', 'up'], 'on the second line');
+    const doc = page(grid, 'r1c1', { r1c1: { tagName: 'TEXTAREA', value: '\nsecond', selectionStart: 0, selectionEnd: 0 } });
+    const e = key('ArrowUp'); tv.onKey(e, doc);
+    assert.strictEqual(doc.activeElement.id, 'r0c1', 'Up moved focus out'); assert.ok(e.prevented);
+});
+
+// Listeners run in the browser's order: the window's capture, the document's capture, the target, the document's
+// bubble; stopImmediatePropagation ends it. chat.js hears its box's keys from a document capture listener.
+function wired(doc) {
+    const on = { winCap: [], docCap: [], docBub: [] };
+    doc.defaultView.addEventListener = (type, fn, cap) => { if (type === 'keydown' && cap) on.winCap.push(fn); };
+    doc.addEventListener = (type, fn, cap) => { if (type === 'keydown') (cap ? on.docCap : on.docBub).push(fn); };
+    const press = (k) => {
+        const e = key(k, { stopped: false, stopImmediatePropagation() { this.stopped = true; } });
+        Object.defineProperty(e, 'defaultPrevented', { get() { return this.prevented; } });
+        e.target = doc.activeElement;
+        for (const fn of [...on.winCap, ...on.docCap, ...on.docBub]) { if (e.stopped) break; fn(e); }
+        return e;
+    };
+    return { press };
+}
+
+check('a field Back let go of: Enter and the arrows are TV mode\'s before the field\'s own handlers (nothing is sent)', () => {
+    const doc = page(grid, 'r1c1', { r1c1: { tagName: 'TEXTAREA', value: 'half a mess', selectionStart: 11, selectionEnd: 11 } });
+    const sent = [];
+    const { press } = wired(doc);
+    doc.__ovTv = false;
+    tv.install(doc);
+    // chat.js: Enter (no Shift) sends; Up at the caret's start recalls an older message.
+    doc.addEventListener('keydown', (e) => {
+        if (e.target.tagName !== 'TEXTAREA') return;
+        if (e.key === 'Enter') { e.preventDefault(); sent.push(e.target.value); }
+        if (e.key === 'ArrowUp' && e.target.selectionStart === 0) { e.target.value = 'old message'; e.preventDefault(); }
+    }, true);
+    const chat = doc.activeElement;
+    press('GoBack');
+    assert.ok(!doc.wentBack, 'Back let go of the box');
+    press('Enter');
+    assert.deepStrictEqual(sent, [], 'Enter after Back sent nothing');
+    assert.strictEqual(doc.activeElement, chat, 'and went back into the box');
+    press('Enter');
+    assert.deepStrictEqual(sent, ['half a mess'], 'editing again: Enter sends as before');
+    chat.value = ''; chat.selectionStart = chat.selectionEnd = 0; sent.length = 0;
+    press('GoBack');
+    press('ArrowUp');
+    assert.strictEqual(doc.activeElement.id, 'r0c1', 'Up after Back moved focus out of the empty box');
+    assert.strictEqual(chat.value, '', 'and recalled no old message into it');
+    press('GoBack');
+    assert.ok(doc.wentBack, 'Back on a button goes back a page');
+});
+
 check('disabled controls, ones taken out of the Tab order and aria-disabled ones are skipped', () => {
     for (const p of [{ disabled: true }, { attrs: { tabindex: '-1' } }, { attrs: { 'aria-disabled': 'true' } }]) {
         const doc = page({ a: box(0, 0), b: box(120, 0), c: box(240, 0) }, 'a', { b: p });
