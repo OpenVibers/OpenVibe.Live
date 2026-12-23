@@ -847,7 +847,7 @@ https://www.101soundboards.com/sounds/12345 150p 2</code></pre>
 <!-- ═══════════════════════════════════════════════════════════ -->
 <div class="doc-tab-content" data-doc-tab="vods" style="display:none">
 <h2>7. VODS, CLIPS &amp; PASTES</h2>
-<p>Recording mode is per slot: <code>vod</code> (kept + browsable), <code>clips_only</code> (ephemeral &mdash; recorded only to source live clips, deleted on stream end), or <code>none</code>. <strong>RTMP</strong> streams record losslessly to fragmented <code>.mp4</code> (H.264/AAC); WebRTC/jsmpeg record to <code>.webm</code>. New-VOD and new-clip visibility follow the slot's <code>default_vod_visibility</code> / <code>default_clip_visibility</code>.</p>
+<p>Recording mode is per slot: <code>vod</code> (kept + browsable), <code>clips_only</code> (ephemeral &mdash; recorded only to source live clips, deleted on stream end), or <code>none</code>. <strong>RTMP</strong> streams record losslessly to fragmented <code>.mp4</code> (H.264/AAC); <strong>JSMPEG</strong> streams are encoded to the same <code>.mp4</code> from their first picture or sound; WebRTC records to <code>.webm</code>. New-VOD and new-clip visibility follow the slot's <code>default_vod_visibility</code> / <code>default_clip_visibility</code>.</p>
 <h3>VODs — <code>/api/vods</code></h3>
 <table class="doc-table" tabindex="0">
 <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Notes</th></tr></thead>
