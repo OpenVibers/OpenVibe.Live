@@ -216,6 +216,7 @@ const PURPLE = ['purple lighting looks great', 'love that purple lighting', 'pur
     'purple lighting sets the mood', 'purple lighting looks unreal', 'big fan of purple lighting'];
 const SAME = ['yeah purple lighting is great', 'exactly the purple lighting works', 'same purple lighting rules',
     'agreed purple lighting stands out', 'yep purple lighting looks good', 'true purple lighting pops'];
+const SPEECH_OPENER = ['wow', 'no way', 'ha'];
 const SUFFIX = ['here', 'again', 'tonight', 'wow', 'honestly', 'today', 'still', 'for real'];
 const SOUND_LABEL = { music: 'Music', 'dog barking': 'Bark', 'cat meowing': 'Meow', 'phone ringing': 'Telephone bell ringing' };
 const REACTIONS = [
@@ -237,6 +238,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const stream = { id: 1, user_id: 1, protocol: 'rtmp', is_live: true, started_at: new Date(EPOCH).toISOString() };
     let seq = 0, planCalls = 0, quickCalls = 0, memoryReads = 0, ignoredControlCommands = 0;
     const topics = new Map();
+    const answered = new Set();
     const stats = Object.fromEntries([...TYPES].map((s) => [s, 0]));
     const messageFields = () => ({
         stream_id: stream.id, message_type: 'chat', timestamp: new Date(EPOCH + clock.now()).toISOString(),
@@ -294,6 +296,19 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
                 { bot: BOTS[(p + 2) % 3], text: 'purple lighting never misses ' + salt, topic: 'purple lighting', target: 'ambient' },
             ];
             if (reaction) candidates[0] = { bot: BOTS[p % 3], text: reaction[1], topic: reaction[2], target: 'ambient' };
+            // A heard, annotated speech moment gets one reply built from its own anchor phrase. Only the
+            // engine's heard-speech context can trigger it, and each moment is answered once per replay.
+            const heardLive = ' ' + tokens(live.split('\n\n').find((part) => part.startsWith('Heard on stream')) || '') + ' ';
+            const replies = [];
+            for (const m of fixture.big_moments) {
+                if (m.type !== 'transcript' || answered.has(m.id)) continue;
+                const anchor = m.anchors.find((a) => tokens(a) && heardLive.includes(' ' + tokens(a) + ' '));
+                if (!anchor) continue;
+                answered.add(m.id);
+                replies.push({ bot: BOTS[(p + replies.length) % 3], text: SPEECH_OPENER[replies.length % SPEECH_OPENER.length] + ' ' + tokens(anchor),
+                    topic: 'speech ' + m.id, target: 'ambient' });
+            }
+            candidates.splice(0, replies.length, ...replies);
             const lines = candidates.slice(0, input.max_lines).map((l, i) => ({ ...l, thread: '', delay_ms: i * 1000, reason: 'fixed replay plan' }));
             for (const l of lines) topics.set(l.bot + ':' + tokens(l.text), l.topic);
             return { ...res, output: { lines, skip: false } };
@@ -302,7 +317,7 @@ async function runReplay(fixture, { root = ROOT, allowUnit = false, seed = SEED 
     const permitted = new Set([
         'server/ai/viewers/engine.js', 'server/ai/viewers/director.js', 'server/ai/viewers/mention.js',
         'server/ai/viewers/scheduler.js', 'server/ai/viewers/poster.js', 'server/ai/viewers/settings.js',
-        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
+        'server/ai/viewers/moments.js', 'server/ai/viewers/novelty.js', 'server/ai/viewers/past-streams.js', 'server/ai/context/index.js', 'server/ai/context/viewer-plan.js',
         'server/ai/sound-captions.js', 'server/ai/clip-score.js',
     ]);
     const sandbox = vm.createContext({ ...clock.globals, URL,

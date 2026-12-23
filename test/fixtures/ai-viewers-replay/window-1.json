@@ -523,7 +523,7 @@
    "type": "transcript",
    "label": "exclamation or laugh",
    "anchors": [
-    "He actually got hit by a bunch, George!"
+    "hit by a bunch"
    ]
   },
   {
@@ -532,7 +532,7 @@
    "type": "transcript",
    "label": "exclamation or laugh",
    "anchors": [
-    "Got hit by the mud now, actually, John!"
+    "hit by the mud"
    ]
   }
  ]

@@ -28,5 +28,8 @@ This replay measures the real engine's scheduling and posting with one fixed
 offline planner deliberately prone to repeating itself. It does not measure a
 live model, production capture delay, or real costs. Grounding is lexical
 against source annotations, not a quality judgment; this recording has two
-speech anchors and no sound cues. A missed anchored reply is reported as
+speech anchors and no sound cues. The anchors are name-free phrases the
+sanitized transcript still contains (a redacted name is never an anchor), and
+the fixed planner answers each one once, with a line built from its anchor,
+when that speech appears in the context the engine hands it. A missed anchored reply is reported as
 `null`, not zero latency. Test-only synthetic scenarios are never a baseline.

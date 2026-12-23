@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const owner = require('./fixtures/ai-viewers-replay/window-1.json');
 const { validateFixture, measure, runReplay } = require('../scripts/ai-viewers-replay');
+const tokens = (text) => String(text).normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu).join(' ');
 
 const unit = {
     schema_version: 1,
@@ -46,6 +47,24 @@ test('sanitized owner export retains true duration and verified-empty audio', ()
         { type: 'audio', at_ms: owner.duration_ms - 1, end_ms: owner.duration_ms, text: 'laughter' },
     ] }), /audio coverage/, 'an audio row, even one completed after replay, disproves verified-empty');
     assert.throws(() => validateFixture({ ...owner, source: 'unsanitized owner source metadata' }), /raw source details/);
+});
+
+test('speech anchors are name-free phrases the sanitized transcript still contains', () => {
+    const spoken = (e) => ' ' + tokens(e.text) + ' ';
+    for (const m of owner.big_moments) {
+        const at = owner.events.filter((e) => e.type === m.type && e.at_ms === m.at_ms);
+        assert.ok(m.anchors.every((a) => at.some((e) => spoken(e).includes(' ' + tokens(a) + ' '))),
+            m.id + ' anchors must be words the published transcript keeps');
+        assert.ok(m.anchors.every((a) => !/\b(?:george|john)\b/i.test(a) && !/\[person\]/.test(a)), m.id + ' anchors must not carry a name');
+    }
+    const mud = owner.events.find((e) => e.at_ms === 1_105_040);
+    assert.match(mud.text, /\[person\]/, 'the transcript redacts the name');
+    // The reply is the sanitized transcript's own words, so it must score.
+    const scored = measure(owner, [{ at_ms: 1_110_000, text: 'hit by the mud' }]).big_moment_latency;
+    assert.equal(scored.moments.find((m) => m.id === 'm2').latency_ms, 1_110_000 - 1_105_040);
+    const verbatim = measure(owner, [{ at_ms: 1_110_000, text: mud.text }]).big_moment_latency;
+    assert.equal(verbatim.moments.find((m) => m.id === 'm2').latency_ms, 1_110_000 - 1_105_040,
+        'a verbatim reply to the sanitized transcript scores');
 });
 
 test('scores lexical grounding, bot echo, silence, and reaction timing with shared rules', () => {
@@ -93,4 +112,32 @@ test('same unit input and seed exercise real old-main behavior deterministically
     assert.ok(first.report.metrics.repeated_topics.count > 0, 'fixed plans exercise the old repetitive purple-lighting behavior');
     assert.ok(first.report.metrics.bot_echo.count > 0, 'fixed plans exercise bot echoes');
     assert.ok(first.emitted.every(({ at_ms }) => at_ms >= 0 && at_ms < unit.duration_ms));
+});
+
+test('the fixed planner answers each annotated speech moment and the delivery records latency', async () => {
+    const speech = {
+        ...unit,
+        events: [...unit.events, { at_ms: 100_000, end_ms: 102_000, type: 'transcript', text: 'Somebody just knocked over the whole shelf!' }]
+            .sort((a, b) => a.at_ms - b.at_ms),
+        big_moments: [...unit.big_moments, { id: 'm2', at_ms: 100_000, type: 'transcript', label: 'exclamation', anchors: ['knocked over the whole shelf'] }],
+    };
+    const { emitted, report } = await runReplay(speech, { allowUnit: true });
+    const reply = emitted.find((l) => /knocked over the whole shelf/.test(l.text));
+    assert.ok(reply, 'a line reacts to the heard speech: ' + JSON.stringify(emitted.map((l) => l.text)));
+    assert.ok(reply.at_ms >= 102_000, 'the reply follows the end of the spoken segment');
+    const m2 = report.metrics.big_moment_latency.moments.find((m) => m.id === 'm2');
+    assert.equal(m2.latency_ms, reply.at_ms - 100_000, 'on-time delivery records latency');
+    assert.ok(report.metrics.moment_tied.count >= 1);
+    const quiet = await runReplay({ ...speech, events: speech.events.filter((e) => e.at_ms !== 100_000),
+        big_moments: unit.big_moments }, { allowUnit: true });
+    assert.ok(!quiet.emitted.some((l) => /knocked over/.test(l.text)), 'without the speech in context the planner does not react');
+});
+
+test('the owner fixture answers both speech anchors through the real engine', async () => {
+    const { emitted, report } = await runReplay(owner);
+    const moments = report.metrics.big_moment_latency.moments;
+    assert.deepEqual(moments.map((m) => m.id), ['m1', 'm2']);
+    for (const m of moments) assert.ok(Number.isInteger(m.latency_ms) && m.latency_ms > 0 && m.latency_ms <= 20_000, m.id + ' latency recorded');
+    assert.ok(emitted.some((l) => /hit by a bunch/.test(l.text)) && emitted.some((l) => /hit by the mud/.test(l.text)));
+    assert.ok(report.metrics.quiet_stretch.pass, 'speech replies do not break the quiet stretch');
 });
