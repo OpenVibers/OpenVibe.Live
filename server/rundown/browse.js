@@ -177,7 +177,7 @@ async function results(st, { users, topicId, prefix, viewer }) {
         WHERE ${ef.where} ORDER BY ${epOrder} LIMIT @epLimit OFFSET @epOffset`, { ...ef.params, epLimit: MAX_EPISODES, epOffset: (st.page - 1) * MAX_EPISODES });
 
     const topOrder = st.sort === 'takes' || st.sort === 'reacted' ? 'takes DESC, last_seen_at DESC' : 'last_seen_at DESC';
-    const topRows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, t.headline, t.summary, t.first_seen_at, t.last_seen_at,
+    const topRows = await db.all(`SELECT t.id, t.slug, t.title, t.kind, ${read.PAGE_COLS('t')}, t.first_seen_at, t.last_seen_at,
             COUNT(s.id) AS takes, COUNT(DISTINCT s.user_id) AS streamers, array_agg(DISTINCT s.user_id) AS users
         FROM rundown_topics t JOIN rundown_segments s ON s.topic_id = t.id AND s.status = 'live' ${AUDIENCE_JOINS('s')}
         WHERE ${topf.where} GROUP BY t.id ORDER BY ${topOrder} LIMIT ${MAX_TOPICS}`, topf.params);

@@ -500,6 +500,109 @@ const ai = http.createServer((req, res) => {
         assert.ok(!JSON.stringify(runPosts()[runPosts().length - 1].body.input).includes('deskrace'), 'the topic check never sends an opted-out streamer\'s words');
         await read.setOptOut(racer.id, false);
 
+        // ── 8f. A page written before its episode or recording stopped being Everyone is not shown to anyone: the
+        // Share sheet and Media's events change the audience outside the desk, and a page the release before this one
+        // wrote from a take that is not public is in the table already ──
+        delete process.env.RUNDOWN_TOPIC_BATCH;
+        const flipLater = await topic('page-then-private');
+        const otherStream = Number((await db.createStream({ user_id: user.id, title: 'Other stream', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [otherStream, (await takeIds(flipLater))[1]]);
+        assert.deepStrictEqual(await desk.refreshTopic(flipLater), { called: true });
+        assert.strictEqual((await read.topic('page-then-private')).topic.summary, '2 takes on page then private.');
+        await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(otherStream)]);
+        shown = await read.topic('page-then-private');
+        assert.strictEqual(shown.takes.length, 1, 'the public take keeps the topic up');
+        assert.deepStrictEqual([shown.topic.headline, shown.topic.summary], [null, null], 'the page written from the now-private episode\'s take is not shown');
+        const listed = (await read.topics({ limit: 100 })).topics.find((t) => t.slug === 'page-then-private');
+        assert.deepStrictEqual([listed.headline, listed.summary], [null, null], 'nor in the topic list');
+        const trended = (await read.trending(100, 3650)).find((t) => t.slug === 'page-then-private');
+        assert.deepStrictEqual([trended.headline, trended.summary], [null, null], 'nor in trending');
+        await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(otherStream)]);
+        assert.strictEqual((await read.topic('page-then-private')).topic.summary, '2 takes on page then private.', 'public again: shown again');
+        // The recording made private (Media's event): the same.
+        await require('../server/rundown/visibility').noteVodVisibility(otherStream, 'private');
+        assert.strictEqual((await read.topic('page-then-private')).topic.summary, null, 'the recording made private hides the page');
+        // A page with no record of its takes (written before 12-17): shown only while every take on the topic is public.
+        await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [flipLater]);
+        assert.strictEqual((await read.topic('page-then-private')).topic.summary, null, 'an old page stays down while one of its topic\'s takes is private');
+        await db.run('DELETE FROM rundown_visibility WHERE stream_id = ?', [otherStream]);
+        assert.strictEqual((await read.topic('page-then-private')).topic.summary, '2 takes on page then private.', 'and is shown once all are public');
+
+        // ── 8g. Staff hide a take between the answer's last check and the page write: the page stays cleared ──
+        const racedHide = await topic('hidden-mid-write');
+        const racedTake = (await takeIds(racedHide))[0];
+        const realRun = db.run;
+        db.run = async function (sql, params) {
+            if (/^DELETE FROM rundown_topic_summary_takes/.test(sql) && Number(params && params[0]) === racedHide) { db.run = realRun; await read.hide('segment', racedTake); }
+            return await realRun.apply(this, arguments);
+        };
+        try { await desk.refreshTopic(racedHide); } finally { db.run = realRun; }
+        assert.deepStrictEqual([(await page(racedHide)).headline, (await page(racedHide)).summary], [null, null], 'a hide during the write is not undone by it');
+
+        // ── 8h. A page cleared by a hide or an opt-out is written again from what is left (two takes or more) ──
+        const leftOver = await topic('rewritten-after-hide');
+        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+            VALUES (?, ?, ?, 30, 35, 'third', 'They talked about it (3).', NULL, 4, '[]', NULL, '2026-12-21 10:03:00', 'live')`, [streamId, user.id, leftOver]);
+        await db.run('UPDATE rundown_topics SET takes = 3 WHERE id = ?', [leftOver]);
+        assert.deepStrictEqual(await desk.refreshTopic(leftOver), { called: true });
+        await read.hide('segment', (await takeIds(leftOver))[0]);
+        assert.strictEqual((await page(leftOver)).summary, null, 'cleared by the hide');
+        assert.ok((await desk.staleTopics(500)).some((t) => Number(t.id) === leftOver), 'due again: the page is written again from the two takes left');
+        assert.deepStrictEqual(await desk.refreshTopic(leftOver), { called: true });
+        assert.strictEqual((await page(leftOver)).summary, '2 takes on rewritten after hide.');
+        // The same after a delete (server/rundown/delete.js): written again from the two takes left.
+        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+            VALUES (?, ?, ?, 40, 45, 'fourth', 'They talked about it (4).', NULL, 4, '[]', NULL, '2026-12-21 10:04:00', 'live')`, [streamId, user.id, leftOver]);
+        assert.deepStrictEqual(await desk.refreshTopic(leftOver), { called: true });
+        await del.deleteTake((await takeIds(leftOver))[1], { id: user.id });
+        assert.ok((await desk.staleTopics(500)).some((t) => Number(t.id) === leftOver), 'due again after a delete');
+        // And after its VOD is deleted (desk.forgetVod, the hook every VOD delete path calls).
+        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+            VALUES (?, ?, ?, 50, 55, 'fifth', 'They talked about it (5).', NULL, 4, '[]', 4242, '2026-12-21 10:05:00', 'live')`, [streamId, user.id, leftOver]);
+        assert.deepStrictEqual(await desk.refreshTopic(leftOver), { called: true });
+        assert.ok(!(await desk.staleTopics(500)).some((t) => Number(t.id) === leftOver), 'written: not due');
+        await desk.forgetVod(4242);
+        assert.strictEqual((await page(leftOver)).summary, null, 'cleared by the VOD delete');
+        assert.ok((await desk.staleTopics(500)).some((t) => Number(t.id) === leftOver), 'due again after a VOD delete');
+
+        // ── 8j. A rewrite that brings no page keeps the standing page's record: it stays hidden while a take it was
+        // written from is not public ──
+        const keptPage = await topic('failed-rewrite');
+        await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [otherStream, (await takeIds(keptPage))[1]]);
+        assert.deepStrictEqual(await desk.refreshTopic(keptPage), { called: true });
+        await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(otherStream)]);
+        for (let i = 3; i <= 4; i++) {
+            await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+                VALUES (?, ?, ?, ?, ?, 'more', 'More on it.', NULL, 4, '[]', NULL, ?, 'live')`, [streamId, user.id, keptPage, i * 10, i * 10 + 5, `2026-12-21 10:0${i}:00`]);
+        }
+        aiService.structured = async () => null;   // the rewrite brings no answer: the old page stands
+        try { assert.deepStrictEqual(await desk.refreshTopic(keptPage), { called: true, failed: true }); } finally { aiService.structured = realStructured; }
+        assert.strictEqual((await page(keptPage)).summary, '2 takes on failed rewrite.', 'the old page is still in the table');
+        assert.strictEqual((await read.topic('failed-rewrite')).topic.summary, null, 'and still not shown: it quotes the private episode\'s take');
+        await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(otherStream)]);
+
+        // ── 8i. A streamer who opts out while the desk writes their episode: no episode kept live, nothing announced ──
+        const epUser = await db.get('SELECT id, username, display_name FROM users WHERE username = ?', ['deskrace']);
+        const epStream = Number((await db.createStream({ user_id: epUser.id, title: 'Episode race', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run("UPDATE streams SET is_live = 0, started_at = ?, ended_at = ? WHERE id = ?", [new Date(Date.now() - 3600_000).toISOString(), new Date(Date.now() - 60_000).toISOString(), epStream]);
+        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+            VALUES (?, ?, NULL, 0, 50, 'Fridges', 'deskrace talked about fridges.', NULL, 4, '[]', NULL, '2026-12-21 10:30:00', 'live')`, [epStream, epUser.id]);
+        const delivery = require('../server/chat/chat-delivery');
+        const realMessage = delivery.message;
+        const announcedLines = [];
+        delivery.message = async (line) => { announcedLines.push(line); return true; };
+        aiService.structured = async (workflow) => {
+            if (workflow !== 'live.rundown.episode') return null;
+            await read.setOptOut(epUser.id, true);   // the opt-out finishes while AI writes the episode
+            return { title: 'The Fridge Episode', logline: 'Fridges.', recap: 'They talked about fridges.', chapters: [] };
+        };
+        const epRow = { id: epStream, user_id: epUser.id, title: 'Episode race', category: 'irl', is_live: 0, started_at: new Date(Date.now() - 3600_000).toISOString(), ended_at: new Date(Date.now() - 60_000).toISOString(), read_to_sec: 100 };
+        try { await desk.writeEpisode(epRow, epUser); } finally { aiService.structured = realStructured; delivery.message = realMessage; }
+        assert.strictEqual((await db.all("SELECT 1 FROM rundown_episodes WHERE stream_id = ? AND status = 'live'", [epStream])).length, 0, 'no live episode from a streamer who opted out mid-call');
+        assert.strictEqual(announcedLines.length, 0, 'not announced in global chat');
+        await read.setOptOut(epUser.id, false);
+        process.env.RUNDOWN_TOPIC_BATCH = 'on';
+
         // ── 9. A run AI no longer knows (404 run.not_found) falls back at once; any other 404 or no answer waits ──
         restart();
         const nf = await topic('gone-at-ai');

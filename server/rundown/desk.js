@@ -22,6 +22,8 @@
 const db = require('../db/database');
 const filters = require('./filters');
 const titleSources = require('../streaming/auto-title-sources');
+// A take everyone may see (server/rundown/read.js): the only kind a topic page is written from, and the pages' own rule.
+const { TAKE_SHOWN } = require('./read');
 
 const TICK_MS = 5 * 60 * 1000;
 const READ_WORDS = 700;
@@ -197,6 +199,8 @@ async function forgetVod(vodId) {
     for (const topicId of topics) {
         await recountTopic(topicId);
         await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL WHERE id = ?', [topicId]);
+        // With its record of the takes it was written from, so the takes left are uncovered and the topic is due.
+        await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [topicId]);
     }
     return { segments: segIds.length, episodes: episodes.length, topics: topics.length };
 }
@@ -426,6 +430,9 @@ async function writeEpisode(stream, user) {
         segments: segs.map((s) => ({ t: Math.round(Number(s.start_sec)), topic: topics.get(s.topic_id) || undefined, title: s.title, what: s.what, take: s.take || null, quotes: parseJson(s.quotes_json, []).map((q) => q.en || q.text).slice(0, 2) })),
     }, user.id);
     if (!out || !out.title || !out.recap) return { called: true, failed: true };
+    // They kept themselves out while the AI wrote: nothing is kept or announced, and the desk is done with the stream
+    // (as readStretch and the tick do).
+    if (await optedOut(user.id)) { await setProgress(stream.id, stream.read_to_sec, 1); return { called: true, failed: true }; }
     const source = segs.map((s) => `${s.title} ${s.what} ${s.take || ''} ${parseJson(s.quotes_json, []).map((q) => q.text).join(' ')}`).join('\n');
     const recap = filters.addsAccusation(out.recap, source) || filters.privateDetail(out.recap) ? null : clean(out.recap.replace(/\n\s*\n/g, ' ¶ '), 1400);
     const title = clean(out.title, 80);
@@ -433,16 +440,20 @@ async function writeEpisode(stream, user) {
     const chapters = (out.chapters || []).map((c) => segs[c.index] ? { sec: Math.round(Number(segs[c.index].start_sec)), title: clean(c.title, 60), segment_id: segs[c.index].id } : null).filter((c) => c && c.title);
     const vod = (segs.find((s) => s.vod_id) || {}).vod_id || null;
     const rewrite = !!await db.get('SELECT 1 FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
-    await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, chapters_json, vod_id, minutes, aired_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (stream_id) DO UPDATE SET title = excluded.title, logline = excluded.logline, recap = excluded.recap,
-        chapters_json = excluded.chapters_json, vod_id = excluded.vod_id, minutes = excluded.minutes`,
-    [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), vod, minutes, stream.started_at || sqlTime(Date.now())]);
+    // An opt-out that lands between that check and this insert: a new row is stored 'out', as setOptOut marks one,
+    // and only a row stored 'live' is announced.
+    const stored = await db.get(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, chapters_json, vod_id, minutes, aired_at, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN EXISTS (SELECT 1 FROM arena_opt_outs WHERE user_id = ?) THEN 'out' ELSE 'live' END)
+        ON CONFLICT (stream_id) DO UPDATE SET title = excluded.title, logline = excluded.logline, recap = excluded.recap,
+        chapters_json = excluded.chapters_json, vod_id = excluded.vod_id, minutes = excluded.minutes RETURNING status`,
+    [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), vod, minutes, stream.started_at || sqlTime(Date.now()), user.id]);
     await setProgress(stream.id, stream.read_to_sec, 1);
+    if (stored && stored.status === 'out') return { called: true, failed: true };   // kept out: no picture, no notice
     await ensureShare(stream.id, user.id);
     // The episode's own picture: one pending row from these words; the job (pictures.js) makes it due-based.
     try { await require('./pictures').ensure(stream, user, { title, logline: out.logline, recap }, [...topics.values()]); }
     catch (e) { console.warn('[Rundown] picture not queued:', e.message); }
-    if (!rewrite) await announce(stream, user, title).catch(() => {});   // written again (a re-read): announced once already
+    if (!rewrite && stored && stored.status === 'live') await announce(stream, user, title).catch(() => {});   // written again (a re-read): announced once already
     return { called: true, episode: true };
 }
 
@@ -464,13 +475,15 @@ async function announce(stream, user, title) {
 // ── Topic pages ──────────────────────────────────────────────
 /** Record which takes the latest prompt covered (included) and which older ones were intentionally skipped by the
  * 30-take bound, using the snapshot taken before the AI call: takes that arrive during the call stay uncovered. */
-async function saveTopicCoverage(topicId, sentIds, skippedIds = []) {
-    await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [topicId]);
+async function saveTopicCoverage(topicId, sentIds, skippedIds = [], { keepPage = false } = {}) {
+    // keepPage: no new page was written, so the one standing keeps the record of the takes it was written from (the
+    // pages show it only while all of those are public, server/rundown/read.js PAGE_SHOWN).
+    await db.run(`DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?${keepPage ? ' AND NOT included' : ''}`, [topicId]);
     for (const id of sentIds) {
         await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, true) ON CONFLICT (topic_id, take_id) DO UPDATE SET included = true', [topicId, Number(id)]);
     }
     for (const id of skippedIds) {
-        await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, false) ON CONFLICT (topic_id, take_id) DO UPDATE SET included = false', [topicId, Number(id)]);
+        await db.run(`INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, false) ON CONFLICT (topic_id, take_id) DO ${keepPage ? 'NOTHING' : 'UPDATE SET included = false'}`, [topicId, Number(id)]);
     }
     return sentIds.length;
 }
@@ -508,16 +521,6 @@ async function topicWork(topicId) {
 }
 
 /**
- * A take everyone may see, the only kind a topic page is written from: live (not hidden by staff, not 'out'), its
- * streamer not keeping themself out (an opt-out that raced the take's insert), and its episode and recording both
- * Everyone (the gathered pages' own rule, server/rundown/read.js VISIBLE for an anonymous reader).
- */
-const TAKE_SHOWN = (a) => `${a}.status = 'live'
-    AND NOT EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = ${a}.user_id)
-    AND NOT EXISTS (SELECT 1 FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${a}.stream_id AS text) AND sh.audience <> 'public')
-    AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
-
-/**
  * Every take an answer was written from is still there and still shown to everyone. Deleted is deleted
  * (server/rundown/delete.js): a take deleted while its topic's rewrite was out (its streamer, its VOD, its stream or
  * account deleted) must not come back on the page, nor be sent to AI again. The same goes for a take staff hid
@@ -541,12 +544,19 @@ async function applyTopic(topicId, ctx, out) {
     // Older takes the 30-take bound skipped may be gone since: they are left out of the coverage.
     const ids = [...ctx.sentIds, ...ctx.skippedIds];
     const still = new Set((ids.length ? await db.all('SELECT id FROM rundown_segments WHERE id = ANY(?)', [ids]) : []).map((r) => Number(r.id)));
-    await saveTopicCoverage(topicId, ctx.sentIds.filter((id) => still.has(id)), ctx.skippedIds.filter((id) => still.has(id)));
-    if (!out || !out.summary || filters.addsAccusation(`${out.headline || ''} ${out.summary}`, ctx.source) || filters.privateDetail(`${out.headline || ''} ${out.summary}`)) {
+    const usable = !!(out && out.summary) && !filters.addsAccusation(`${out.headline || ''} ${out.summary}`, ctx.source) && !filters.privateDetail(`${out.headline || ''} ${out.summary}`);
+    await saveTopicCoverage(topicId, ctx.sentIds.filter((id) => still.has(id)), ctx.skippedIds.filter((id) => still.has(id)), { keepPage: !usable });
+    if (!usable) {
         await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [ctx.watermark, topicId]);
         return { called: true, failed: true };
     }
-    await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), ctx.watermark, topicId]);
+    // Written only if every take is still shown at the write itself: a hide or opt-out that landed after the check
+    // above (it clears the page) is not undone by this write.
+    const sent = ctx.sentIds.map(Number);
+    const wrote = await db.run(`UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?
+        AND (SELECT COUNT(*) FROM rundown_segments s WHERE s.id = ANY(?) AND ${TAKE_SHOWN('s')}) = ?`,
+    [clean(out.headline, 100), clean(out.summary, 700), ctx.watermark, topicId, sent, sent.length]);
+    if (!(wrote && wrote.changes)) return { called: true, failed: true };
     return { called: true };
 }
 

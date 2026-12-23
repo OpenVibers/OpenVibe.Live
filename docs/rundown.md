@@ -45,7 +45,10 @@ any path), that staff hid, whose streamer keeps themself out, or whose episode o
 dropped and never sent again as a fallback; every run POST (the batch ask, the ordinary call after a refused batch, the
 fallback) and its one 401 retry asks first, so a take withdrawn while a POST was out is not sent by the next one. The
 page is written again from what is left. Hiding a take or keeping yourself out also cancels the topic's kept work and
-clears its page, as a delete does. A finished row keeps no input, and goes with its topic.
+clears its page, as a delete does; the topic is then due again from the takes left. A page is shown only while every
+take it was written from is still Everyone, so an episode or recording made non-public after its page was written takes
+the page down at once (the topic and its public takes stay). A streamer who keeps themself out while the desk writes
+their stream keeps nothing: no take, no episode, no announcement. A finished row keeps no input, and goes with its topic.
 
 ## What is kept, and what never is
 
