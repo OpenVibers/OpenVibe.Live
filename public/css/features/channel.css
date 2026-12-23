@@ -598,8 +598,8 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview-thumb.is-empty { display: grid; place-items: center; background: color-mix(in srgb, var(--text-primary, #e6edf7) 8%, transparent); color: var(--text-muted, #7386a3); }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
-.dvr-preview-t { padding: 6px 10px 8px; font-size: 12.5px; line-height: 1.35; }
-.dvr-preview-t b { display: block; font-size: 13px; font-variant-numeric: tabular-nums; }
+.dvr-preview-t { padding: 6px 10px 8px; font-size: .78125rem; line-height: 1.35; }
+.dvr-preview-t b { display: block; font-size: .8125rem; font-variant-numeric: tabular-nums; }
 .dvr-preview-t span { color: var(--text-muted, #7386a3); }
 /* DVR chat replay (plan-dvr §5): while rewound, the chat sidebar shows the stream's chat in step with the video. */
 #page-channel .chat-sidebar.dvr-chat-replaying > .chat-messages,
@@ -2091,7 +2091,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 #page-channel :is(.ch-info-bar-right, .ch-actions) :is(.ch-action, .ovk-ask) {
     box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex: none;
     height: 40px; min-height: 40px; margin: 0; padding: 0 13px; border: 1px solid var(--border); border-radius: 10px;
-    background: var(--bg-card); color: var(--text-primary); box-shadow: none; font: inherit; font-size: 13px; font-weight: 700;
+    background: var(--bg-card); color: var(--text-primary); box-shadow: none; font: inherit; font-size: .8125rem; font-weight: 700;
     line-height: 1; white-space: nowrap; text-decoration: none; cursor: pointer;
 }
 #page-channel :is(.ch-info-bar-right, .ch-actions) :is(.ch-action, .ovk-ask) :is(svg, i) { flex: none; width: 20px; height: 20px; font-size: 20px; line-height: 20px; text-align: center; }
@@ -2109,14 +2109,14 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 #page-channel :is(.ch-info-bar-right, .ch-actions) :is(.ch-action, .ovk-ask):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #page-channel .ch-more { position: relative; flex: none; }
 #page-channel .ch-more-menu { position: absolute; z-index: 20; right: 0; top: calc(100% + 6px); width: 210px; padding: 6px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); box-shadow: 0 12px 28px rgba(0,0,0,.25); }
-#page-channel .ch-more-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; box-sizing: border-box; padding: 7px 9px; border: 0; border-radius: 7px; background: transparent; color: var(--text-primary); text-align: left; text-decoration: none; font: inherit; font-size: 13px; cursor: pointer; }
+#page-channel .ch-more-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 40px; box-sizing: border-box; padding: 7px 9px; border: 0; border-radius: 7px; background: transparent; color: var(--text-primary); text-align: left; text-decoration: none; font: inherit; font-size: .8125rem; cursor: pointer; }
 #page-channel .ch-more-item:hover, #page-channel .ch-more-item:focus-visible { background: var(--bg-hover); }
 #page-channel .ch-more-item i { width: 17px; color: var(--text-secondary); }
 #page-channel .ch-more-item[hidden], #page-channel .ch-more-mod[hidden] { display: none; }
 #page-channel .ch-more-mod { border-top: 1px solid var(--border); margin-top: 5px; padding-top: 5px; }
 /* Open, the network's layer anchors it to its button in the top layer (OVSurfaces, app-channel.js). */
 #page-channel .ch-more-menu[data-ov-anchored] { color: var(--text-primary); }
-#page-channel .ch-more-heading { display: block; padding: 5px 9px; color: var(--text-muted); font-size: 12px; font-weight: 750; text-transform: uppercase; letter-spacing: .05em; }
+#page-channel .ch-more-heading { display: block; padding: 5px 9px; color: var(--text-muted); font-size: .75rem; font-weight: 750; text-transform: uppercase; letter-spacing: .05em; }
 .ch-action-dialog { width: min(420px, calc(100vw - 32px)); box-sizing: border-box; border: 1px solid var(--border); border-radius: 14px; padding: 22px; background: var(--bg-card); color: var(--text-primary); }
 .ch-action-dialog::backdrop { background: rgba(0,0,0,.65); }
 .ch-action-dialog h3 { margin: 0 0 12px; }
@@ -2130,8 +2130,8 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
     #page-channel.ch-is-live .ch-info-bar { flex-wrap: wrap; align-items: center; row-gap: 10px; padding: 10px 12px; }
     #page-channel.ch-is-live .ch-info-bar-left { flex: 1 1 100%; align-items: center; gap: 10px; }
     #page-channel.ch-is-live .ch-info-bar .ch-avatar { width: 40px; height: 40px; }
-    #page-channel.ch-is-live .ch-info-bar-top h2 { font-size: 15px; font-weight: 750; }
-    #page-channel.ch-is-live .ch-stream-title { font-size: 13px; color: var(--text-secondary); }
+    #page-channel.ch-is-live .ch-info-bar-top h2 { font-size: .9375rem; font-weight: 750; }
+    #page-channel.ch-is-live .ch-stream-title { font-size: .8125rem; color: var(--text-secondary); }
     #page-channel :is(.ch-info-bar-right, .ch-actions) { flex: 1 1 100%; width: 100%; flex-wrap: nowrap; overflow: visible; }
     #page-channel.ch-is-live .ch-info-bar-right { flex: 1 1 100%; width: 100%; justify-content: flex-start; overflow: visible; }
     #page-channel .ch-offline-header .ch-actions { margin-left: 0; }
@@ -2194,7 +2194,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .vc-btn > i { width: 20px; text-align: center; }
 @media (pointer: coarse) { .video-controls .vc-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; } }
 .video-controls .dvr-live-btn { width: auto !important; height: 44px !important; min-height: 44px !important; padding: 0 11px 0 9px !important; gap: 7px;
-    background: var(--live-red, #e5484d) !important; font-size: 12px !important; letter-spacing: .08em; box-shadow: 0 2px 10px rgba(229, 72, 77, .35); }
+    background: var(--live-red, #e5484d) !important; font-size: .75rem !important; letter-spacing: .08em; box-shadow: 0 2px 10px rgba(229, 72, 77, .35); }
 /* The LIVE dot breathes with a ring on ::after that scales and fades (the compositor runs it); a box-shadow pulse
    repainted the page every frame (12-02). */
 .video-controls .dvr-live-btn .live-dot { position: relative; width: 7px; height: 7px; background: #fff; box-shadow: none; animation: none; }
@@ -2203,7 +2203,7 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
 .video-controls .dvr-live-btn.dvr-behind { background: rgba(255, 255, 255, .16) !important; box-shadow: none; }
 @keyframes vc-live-breathe { 0%, 100% { transform: scale(1); opacity: .55; } 50% { transform: scale(2.2); opacity: 0; } }
 /* A solid pill, no blur of the picture behind it (12-15): a backdrop blur over a playing video is redrawn every frame. */
-.video-controls .viewer-badge, .video-controls .uptime-badge { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: 12.5px !important; font-weight: 600;
+.video-controls .viewer-badge, .video-controls .uptime-badge { height: 44px; min-height: 44px; padding: 0 10px; border-radius: 999px; gap: 6px; font-size: .78125rem !important; font-weight: 600;
     background: rgba(0, 0, 0, .42); border: 1px solid rgba(255, 255, 255, .14); color: #fff; }
 .video-controls .viewer-badge i, .video-controls .uptime-badge i { font-size: 12px; color: rgba(255, 255, 255, .75); }
 @media (max-width: 480px) { .video-controls .uptime-badge { display: none; } .video-controls .viewer-badge { padding: 0 7px; max-width: 88px; overflow: hidden; } .video-controls .viewer-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .video-controls { padding: 4px 6px 6px; flex-wrap: wrap; } .video-controls .dvr-live-btn { padding: 0 8px 0 7px !important; gap: 5px; letter-spacing: .04em; } }
@@ -2343,7 +2343,7 @@ html[data-ov-motion="off"] .ch-bot-tabs-ink { transition: none; }
     #page-channel.ch-is-live .chat-sidebar .chat-header :is(.ch-bot-tabs button, .chat-settings-btn) {
         display: inline-flex; align-items: center; width: auto; height: auto;
         flex-direction: column; justify-content: center; gap: 3px; min-width: 52px; min-height: 48px; padding: 4px 6px;
-        font-size: 12px; font-weight: 700; line-height: 1; letter-spacing: .01em; }
+        font-size: .75rem; font-weight: 700; line-height: 1; letter-spacing: .01em; }
     #page-channel.ch-is-live .chat-sidebar .chat-header .ch-bot-tabs button > span,
     #page-channel.ch-is-live .chat-sidebar .chat-header .ch-bot-tabs button:not([aria-selected="true"]) > span { max-width: none; opacity: 1; }
     #page-channel.ch-is-live .chat-sidebar .chat-header .ch-act-l { display: block; color: var(--text-secondary); }
@@ -2563,7 +2563,7 @@ html[data-ov-motion="off"] #page-channel.ch-tabbed .ch-tab-panel.is-entering { a
 .ch-media-req { align-items: stretch; gap: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); overflow: hidden; transition: border-color var(--ov-dur-2, .15s), box-shadow var(--ov-dur-2, .15s); }
 .ch-media-req:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
 .ch-media-field { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 12px; color: var(--text-muted); cursor: text; }
-.ch-media-field input { flex: 1; min-width: 0; height: 46px; border: 0; outline: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 16px; }
+.ch-media-field input { flex: 1; min-width: 0; height: 46px; border: 0; outline: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 1rem; }
 .ch-media-req .ch-media-go { flex: none; display: inline-flex; align-items: center; gap: 7px; margin: 4px; border-radius: 9px; white-space: nowrap; }
 .ch-media-hint { display: flex; flex-wrap: wrap; gap: 6px; margin-top: -4px; }
 .ch-media-chip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px; font-size: .76rem; font-weight: 600; color: var(--text-secondary); background: color-mix(in srgb, var(--text-primary, #fff) 6%, transparent); }
