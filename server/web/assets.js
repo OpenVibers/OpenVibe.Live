@@ -66,7 +66,9 @@ const servedSmall = (urlPath) => SMALL_RE.test(urlPath) && !/\.min\.(?:js|css)$/
 // Part of the hash of /js and /css files, so a change in HOW they are made small is a new address (the edge keeps an address
 // for a year). Shared's files keep their plain content hash: Shared's own loaders name them by it (scripts/sibling-revs.json).
 const SMALL_FORM = 'small-1';
-const smallBodies = new Map();      // `${file}:${mtime}:${size}` -> { hash, made: Promise<Buffer> }
+const TOOL_PAUSE_MS = 60_000;       // the tool would not start: files go out as they are, and it is tried again after this
+let toolBackAt = 0;
+const smallBodies = new Map();      // `${file}:${mtime}:${size}` -> { hash, asIs, made: Promise<Buffer> }
 
 /** The hash in a file's URL: its bytes, and for /js and /css the form they are served in. No minifying here: a page names ~200 files. */
 function hashBytes(raw, urlPath) {
@@ -83,14 +85,22 @@ function servedBytes(file, urlPath) {
     const hit = smallBodies.get(key);
     if (hit) return hit;
     const raw = fs.readFileSync(file);
-    const made = transform(raw.toString('utf8'), { loader: urlPath.endsWith('.css') ? 'css' : 'js', minify: true, target: 'es2020', legalComments: 'inline', logLevel: 'silent' })
-        .then(({ code }) => { const small = Buffer.from(code); return small.length < raw.length ? small : raw; })
-        .catch((err) => {
-            console.warn(`[Assets] ${urlPath} goes out as it is: ${String(err && err.message || err).split('\n')[0].slice(0, 200)}`);
-            if (!(err && Array.isArray(err.errors))) smallBodies.delete(key);   // the tool failed, not the file: try again next time
-            return raw;
-        });
-    const entry = { hash: hashBytes(raw, urlPath), made };
+    // async: a refusal to start the tool (server/drill.js) is thrown at once, and has to end as the file itself too.
+    const small = async () => {
+        if (Date.now() < toolBackAt) return null;
+        const { code } = await transform(raw.toString('utf8'), { loader: urlPath.endsWith('.css') ? 'css' : 'js', minify: true, target: 'es2020', legalComments: 'inline', logLevel: 'silent' });
+        return Buffer.from(code);
+    };
+    const entry = { hash: hashBytes(raw, urlPath), asIs: false };   // asIs: the tool was down, so not the bytes to keep for a year
+    entry.made = small().then((body) => {
+        if (!body) { entry.asIs = true; smallBodies.delete(key); }
+        return body && body.length < raw.length ? body : raw;
+    }, (err) => {
+        const file = err && Array.isArray(err.errors);          // the file, not the tool: it will not read better next time
+        if (!file) { entry.asIs = true; smallBodies.delete(key); toolBackAt = Date.now() + TOOL_PAUSE_MS; }
+        console.warn(`[Assets] ${file ? urlPath : 'scripts and stylesheets'} ${file ? 'goes' : 'go'} out as ${file ? 'it is' : 'they are'}: ${String(err && err.message || err).split('\n')[0].slice(0, 200)}`);
+        return raw;
+    });
     smallBodies.set(key, entry);
     if (smallBodies.size > 600) smallBodies.delete(smallBodies.keys().next().value);
     return entry;
@@ -105,8 +115,7 @@ async function sendSmall(res, next, file, urlPath, v = null) {
     try {
         const entry = servedBytes(file, urlPath);
         body = await entry.made;
-        const kept = !v || entry.hash === v;
-        if (!kept) setNoCache(res);
+        if (entry.asIs || (v && entry.hash !== v)) setNoCache(res);
     } catch (err) { setNoCache(res); return next(err); }   // listed but unreadable: this server's fault, never kept
     if (!res.get('Content-Type')) res.type(urlPath.endsWith('.css') ? 'css' : 'js');
     return res.send(body);
