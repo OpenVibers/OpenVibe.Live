@@ -494,7 +494,10 @@ async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents
         if (intent.route !== (wantSite ? 'site' : 'direct')) return { status: 409, body: { error: 'This way to pay changed. Nothing was charged; choose again.', route_unavailable: true } };
         if (!intentPriced(intent, price.cents)) return { status: 409, body: priceChanged(intentBase(intent) || price.cents).body };
         if (Number(intent.amount_cents) !== expectedTotal) return totalChanged(intentBase(intent) || price.cents, Number(intent.amount_cents) || 0);
-        const link = await checkout.buildBillingSubscribeLink(intent, streamer.id);
+        // A direct link goes only to the account Billing was told (a tip anywhere else grants nothing): a streamer who
+        // reconnected another PowerChat account meanwhile gets no link from this checkout.
+        const link = await checkout.buildBillingSubscribeLink(intent, streamer.id, { account });
+        if (!link && !wantSite) return { status: 409, body: { error: 'This channel’s own PowerChat changed. Nothing was charged; choose again.', route_unavailable: true } };
         if (!link) return { status: 400, body: { error: 'PowerChat payments are not available right now' } };
         const totalUsd = (intent.amount_cents || 0) / 100;
         const feeUsd = (intent.fee_cents || 0) / 100;

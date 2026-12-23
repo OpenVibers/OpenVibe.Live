@@ -195,7 +195,12 @@ async function buildBillingPurchaseLink(intent) {
     return { url: link.url, mode: 'site', minted: link.minted, expiresAt: link.expiresAt };
 }
 
-async function buildBillingSubscribeLink(intent, streamerUserId) {
+/**
+ * The checkout link of a subscription intent. A direct one is hosted on the account the intent names (`account`, sent to
+ * Billing as receiving_account): Billing grants a direct subscription only for a tip to that account, so when the
+ * streamer's connected account is another one by now (reconnected while the intent was made) there is no link.
+ */
+async function buildBillingSubscribeLink(intent, streamerUserId, { account = null } = {}) {
     if (!intent || !intent.checkout_ref) return null;
     const streamer = await db.getUserById(streamerUserId);
     const who = streamer ? (streamer.display_name || streamer.username) : 'channel';
@@ -206,6 +211,7 @@ async function buildBillingSubscribeLink(intent, streamerUserId) {
     if (intent.route === 'direct') {
         const direct = await _checkoutConn(streamerUserId);
         if (!direct) return null;
+        if (account && String(direct.powerchat_username || '').trim().toLowerCase() !== account) return null;
         const link = await mintCheckoutLink(direct.powerchat_username, intent.checkout_ref, opts);
         return { url: link.url, mode: 'direct', minted: link.minted, expiresAt: link.expiresAt };
     }

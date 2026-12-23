@@ -546,6 +546,36 @@ async function serverChecks() {
             assert.deepEqual({ site: ch3.json.powerchat.site, confirmed: ch3.json.powerchat.feeConfirmed, pct: ch3.json.powerchat.feePct }, { site: false, confirmed: false, pct: 10 }, 'Live\'s setting is only shown');
             billing.state.ratesFail = false; billing.state.siteFeePct = null; pay._resetProviders();
         } finally { Object.assign(pcCheckout, savedPc); }
+
+        // 2. (The sixth review.) A direct checkout is granted by Billing only for a tip to the account it names. Carl
+        // reconnects another PowerChat account while Billing makes the intent: the real link builder must not send the
+        // buyer to the new account (the tip would reach carl and grant nothing); with no change the link is carl's own.
+        {
+            const oauth = require('../server/integrations/powerchat-oauth');
+            const saved = { getConfig: oauth.getConfig, redirectUri: oauth.redirectUri, conn: db.getPowerchatConnection, byName: db.getPowerchatConnectionByUsername };
+            let pcName = 'carlpc';
+            oauth.getConfig = async () => ({ enabled: true, clientId: 'live-pc', baseUrl: 'https://pc.test', apiBase: 'https://api.pc.test' });
+            oauth.redirectUri = () => 'https://live.test/powerchat/callback';
+            db.getPowerchatConnection = async (uid) => (uid === 4 ? { user_id: 4, access_token: 'a', refresh_token: 'r', powerchat_username: pcName, scope: 'checkout:attribute' } : null);
+            db.getPowerchatConnectionByUsername = async () => null;     // no host token: the canonical tip link
+            try {
+                billing.state.onCall = async (c) => { if (c.method === 'POST' && c.path === '/intents') pcName = 'CarlNew'; };
+                n = billing.calls.length;
+                r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'powerchat', price_cents: 500, total_cents: 500 });
+                billing.state.onCall = null;
+                assert.equal(charges(n)[0].body.receiving_account, 'carlpc', 'the intent names the account connected when it was made');
+                assert.ok(!(r.json && r.json.url && /\/CarlNew\/tip/i.test(r.json.url)), `no link to an account Billing does not grant for: ${r.text}`);
+                assert.equal(r.status, 409, r.text); assert.equal(r.json.route_unavailable, true);
+                pcName = 'CarlPC';
+                r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'powerchat', price_cents: 500, total_cents: 500 });
+                assert.equal(r.status, 200, r.text);
+                assert.match(r.json.url, /^https:\/\/pc\.test\/CarlPC\/tip\?/, 'the same account, any case: the link is carl\'s own');
+            } finally {
+                billing.state.onCall = null;
+                Object.assign(oauth, { getConfig: saved.getConfig, redirectUri: saved.redirectUri });
+                db.getPowerchatConnection = saved.conn; db.getPowerchatConnectionByUsername = saved.byName;
+            }
+        }
         quiet('  ✓ the server: no purchase without Billing\'s price, none at a price that is not Billing\'s');
     } finally {
         server.closeAllConnections && server.closeAllConnections();
