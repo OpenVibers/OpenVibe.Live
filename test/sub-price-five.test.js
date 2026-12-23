@@ -270,7 +270,7 @@ async function serverChecks() {
     billing.state.tierOne = 1200;          // bob's tier 1 is $12
     const pcCheckout = require('../server/integrations/powerchat-checkout');
     const pay = require('../server/monetization/payments');
-    const billingActions = require('../server/monetization/billing-actions');
+    const billingActions = require('../server/monetization/billing-actions'), billingClient = require('../server/monetization/billing-client');
     const subOf = (who, to) => billing.subs.find((x) => x.subscriber.id === who && x.streamer.id === to);
 
     try {
@@ -517,6 +517,34 @@ async function serverChecks() {
             else assert.deepEqual([b.status, b.body.reconciled, b.body.debited], [200, true, false], JSON.stringify(b.body));
             assert.equal(fay - billing.credit[SID.fay], 1200, `${first} first: one $12 debit`);
             assert.equal(charges(n).filter((c) => c.path === '/subscriptions').length, 1, `${first} first: one debit sent to Billing`);
+        }
+
+        // (The seventh review.) A subscribe Billing refused for want of Vibes is over: the buyer was told nothing was charged. A
+        // top-up later, the owner's resolve must not charge it. The same for one that never reached Billing. But a retry that
+        // does not reach Billing leaves an earlier unknown outcome unknown.
+        {
+            billing.credit[SID.dan] = 100;
+            n = billing.calls.length;
+            r = await call('POST', '/api/payments/subscribe', 5, { streamer: 'dora', provider: 'bucks', price_cents: 1200, total_cents: 1200 });
+            assert.equal(r.json.code, 'insufficient_funds', r.text);
+            const last = async () => await raw.prepare("SELECT id, status, idempotency_key FROM billing_actions WHERE live_user_id = 5 ORDER BY id DESC LIMIT 1").get();
+            const poor = await last();
+            assert.equal(poor.status, 'refused');
+            billing.credit[SID.dan] = 5000;
+            for (const status of ['refused', 'failed']) {
+                await raw.prepare('UPDATE billing_actions SET status = ? WHERE id = ?').run(status, poor.id);
+                n = billing.calls.length;
+                res = await billingActions.resolveAction(poor.id);
+                assert.deepEqual([res.status, res.body.status], [409, status], JSON.stringify(res.body));
+                assert.deepEqual(charges(n), [], `a ${status} subscribe is not sent again`);
+                assert.equal(billing.credit[SID.dan], 5000);
+            }
+            await raw.prepare("UPDATE billing_actions SET status = 'unknown' WHERE id = ?").run(poor.id);
+            const { request } = billingClient;
+            billingClient.request = async () => { throw new billingClient.BillingCallError('unavailable', { status: 503, detail: 'away' }); };
+            try { await assert.rejects(billingActions.perform({ action: 'subscribe', path: '/subscriptions', key: poor.idempotency_key, body: JSON.parse((await raw.prepare('SELECT request_json FROM billing_actions WHERE id = ?').get(poor.id)).request_json) })); }
+            finally { billingClient.request = request; }
+            assert.equal((await last()).status, 'unknown', 'still to be learned');
         }
 
         // 3. An archived tier 1 is not for sale: not offered as a price, and refused before any charge.

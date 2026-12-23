@@ -73,7 +73,9 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
             .run(refOf(out), JSON.stringify(out), id);
         return { out, replayed: !!out._replayed, actionId: id };
     } catch (err) {
-        const status = err instanceof BillingCallError ? ({ unknown: 'unknown', refused: 'refused' }[err.kind] || 'failed') : 'failed';
+        // A try that never reached Billing says nothing about an earlier one whose outcome is unknown: that stays unknown.
+        const missed = row && row.status === 'unknown' ? 'unknown' : 'failed';
+        const status = err instanceof BillingCallError ? ({ unknown: 'unknown', refused: 'refused' }[err.kind] || missed) : missed;
         await d.prepare('UPDATE billing_actions SET status = ?, http_status = ?, error = ?, updated_at = ov_now() WHERE id = ?')
             .run(status, err.status || null, `${err.code || err.kind || 'error'}: ${String(err.detail || err.message).slice(0, 300)}`, id);
         if (status === 'unknown') console.warn(`[Billing] ${action} ${key}: outcome unknown (${err.detail || err.message}); resolve from /api/admin/money`);
@@ -758,7 +760,11 @@ async function reconcileSubscription(row, { pair, why }) {
     };
 }
 
-/** Owner: re-send an action whose outcome is unknown (same key, same body) to learn it. */
+/**
+ * Owner: re-send an action whose outcome is unknown (same key, same body) to learn it. Only such a one: a refused or failed
+ * action did nothing, the person was told so, and sending it again later (after a top-up, say) would charge them for a
+ * press they were told had not worked.
+ */
 async function resolveAction(id) {
     const row = await db.getDb().prepare('SELECT action, live_user_id, live_ref FROM billing_actions WHERE id = ?').get(id);
     const streamer = row && row.action === 'subscribe' ? (/^streamer:(\d+)$/.exec(String(row.live_ref || '')) || [])[1] : null;
@@ -769,6 +775,9 @@ async function resolveNow(id) {
     const row = await db.getDb().prepare('SELECT * FROM billing_actions WHERE id = ?').get(id);   // as it is once its turn has come
     if (!row) return { status: 404, body: { error: 'No such action' } };
     if (row.status === 'done') return { status: 200, body: { action: row.action, status: 'done', billing_ref: row.billing_ref } };
+    if (!['unknown', 'pending'].includes(row.status)) {
+        return { status: 409, body: { error: `Not sent again: this action was ${row.status === 'refused' ? 'refused by Billing' : 'never carried out'} and charged nothing (${row.error || 'no reason kept'}).`, status: row.status, idempotency_key: row.idempotency_key } };
+    }
     const body = JSON.parse(row.request_json);
     if (row.action === 'subscribe') {
         const refusal = await refuseSubscriptionReplay(body, row.idempotency_key, row);
