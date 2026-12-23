@@ -44,6 +44,7 @@ const homeAppRow = require('./home-app-row');
 const critical = require('./critical-css');
 const drill = require('../drill');
 const glyphHtml = require('./glyphs-html');
+const brandFamily = require('./brand-family');
 const CORE_CSS = '/css/style.core.css';
 const REF_RE = /(["'])(\/(?:js|css|shared|fragments)\/[A-Za-z0-9_./-]+?\.(?:js|css|html))(?:\?v=[A-Za-z0-9_.-]*)?\1/g;
 const MANIFEST_MARK = '<!--ov:asset-manifest-->';
@@ -353,6 +354,8 @@ function rewriteHtml(html) {
         const h = hashOf(urlPath);
         return h ? `${q}${urlPath}?v=${h}${q}` : m;
     });
+    // The tab icon, touch icon, manifest and share card: Shared's files at their revisions (plan 149, brand-family.js).
+    out = brandFamily.apply(out);
     // The network's icons, drawn here rather than swapped in the browser (plan L49; server/web/glyphs-html.js).
     out = glyphHtml.render(out);
     if (out.includes('</head>') && out.includes(' ovg" data-ovg=') && !out.includes('id="ov-glyphs-first"')) out = out.replace('</head>', () => `<style id="ov-glyphs-first">${glyphHtml.STYLE}</style>\n</head>`);

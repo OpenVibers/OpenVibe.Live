@@ -98,8 +98,9 @@ assert.ok(described.includes('<meta property="og:url" content="https://openvibe.
 assert.match(described, /<meta property="og:image" content="https:\/\/openvibe\.live\/shared\/social\/live\.jpg\?v=[0-9a-f]+">/);
 assert.ok(described.includes('<meta name="twitter:card" content="summary_large_image">'));
 assert.ok(!renderPage({ name: 'x', title: 'X', html: '<h2>no paragraph</h2>', headings: [] }).includes('name="description"'), 'no paragraph, no description');
-assert.ok(shell.includes('<link rel="icon" type="image/svg+xml" href="/assets/logo.svg">'));
-assert.ok(fs.existsSync(path.join(__dirname, '..', 'public', 'assets', 'logo.svg')), 'the icon file exists');
+// The brand family's icon, touch icon and manifest, each at its revision (server/web/brand-family.js).
+assert.ok(shell.includes(require('../server/web/brand-family').head()), 'the brand family head');
+assert.match(shell, /<link rel="icon" type="image\/svg\+xml" data-ov-icon="live" href="\/shared\/favicon\/live\.svg\?v=[0-9a-f]+">/);
 console.log('✅ page shell: canonical and icon');
 
 // Search results: a long heading is the whole <title>, and the description is the first paragraph's sentences up to 160
