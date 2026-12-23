@@ -217,19 +217,20 @@ for (const [name, type, chain, extra] of [
         assert.ok(ratio(fg, hbg) >= 4.5, `Play recap's hover reads at 4.5:1 in ${t.id} (${ratio(fg, hbg).toFixed(2)})`);
     }
 
-    // The panel stays above the player's bar (the DVR bar, 29 px, over the controls, 54 px; measured in Chrome),
-    // so a press on the bar reaches it: over it, the panel took the whole bar on a phone.
-    const BAR_H = 29 + 54;
+    // The panel stays above the player's bar: the DVR bar's press row (50 px with its highlight steps, 54 px on
+    // touch) over the controls (54 px), as test/dvr-recap-chrome.test.js measures them. Over it, the panel took the
+    // presses meant for the bar (on a phone the whole bar).
     const bottomOf = (body) => Number((/(?:^|[;{\s])bottom:\s*(\d+)px/.exec(body) || [])[1]);
-    const base = bottomOf(decl('.dvr-recap', 'bottom').replace(/^/, 'bottom: '));
-    assert.ok(base >= BAR_H, `the recap sits above the bar (bottom ${base}px)`);
+    const base = bottomOf('bottom: ' + decl('.dvr-recap', 'bottom'));
+    assert.ok(base >= 50 + 54, `the recap sits above the bar (bottom ${base}px)`);
     const phone = block.slice(block.indexOf('@media (max-width: 480px)'));
     const phoneBottom = bottomOf((/\.dvr-recap \{([^}]*)\}/.exec(phone) || [])[1] || '');
-    assert.ok(phoneBottom >= BAR_H, `on a phone the recap sits above the bar (bottom ${phoneBottom}px)`);
-    // A phone's 16:9 player is 180 px tall at 320 px: a long highlight label stays on one line there, and the
-    // narrowest phones drop the title, so the panel fits between the picture's top and the bar.
+    assert.ok(phoneBottom >= 54 + 54, `on a phone the recap sits above the bar (bottom ${phoneBottom}px)`);
+    // A phone's 16:9 player is 180 px tall at 320 px: one line of status (a long highlight label too), and on the
+    // narrowest phones that line and the buttons share a row, so the panel fits between the picture's top and the bar.
     assert.match(phone, /\.dvr-recap-sub \{[^}]*white-space: nowrap;[^}]*text-overflow: ellipsis;/, 'one line of status on a phone');
-    assert.match(css, /@media \(max-width: 360px\) \{ \.dvr-recap-title \{ display: none; \} \}/, 'no title on the narrowest phones');
+    assert.match(phone, /\.dvr-recap-title \{ display: none; \}/, 'no title line on a phone');
+    assert.match(css.slice(css.indexOf('@media (max-width: 359px)')), /^@media \(max-width: 359px\) \{\s*\/\*[^*]*\*\/\s*\.dvr-recap \{ display: flex;/, 'one row on the narrowest phones');
 }
 
 console.log('dvr-recap-takeover: ok');
