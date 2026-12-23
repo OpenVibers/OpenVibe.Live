@@ -26,6 +26,7 @@ const vcState = {
     lastJoinedChannelId: null,
     joinSeq: 0,
     leaving: false,   // vcLeave is ending the session (vcRenderUI leaves it to it)
+    channelName: null,   // the room's name as joined, for the dock when the list no longer has it
     status: 'idle',
 };
 
@@ -217,6 +218,7 @@ async function vcJoinChannel(ch) {
     callState.startCameraOff = true; // always start with camera off
 
     vcState.lastJoinedChannelId = ch.id;
+    vcState.channelName = ch.name;
 
     // Show the panel at once, empty and marked "connecting" (the previous channel's tiles used to
     // stay on screen until the new welcome arrived).
@@ -381,7 +383,7 @@ function vcOnVadChange(value) {
 
 function vcLeave(opts = {}) {
     const leftId = callState.channelId;
-    const focusBack = vcFocusInCallPanel();
+    const focusBack = vcFocusFrom();
     vcState.joinSeq++;
     // leaveCall redraws the call (vcRenderUI), which must not end the session itself: this one does, knowing whether it
     // is a switch.
@@ -390,22 +392,30 @@ function vcLeave(opts = {}) {
     vcEndSession(leftId, focusBack, opts);
 }
 
-/** Leave pressed from the keyboard hides its own panel: is the focus in it? */
-function vcFocusInCallPanel() {
-    const panel = document.getElementById('vc-connected-panel');
+/**
+ * Leave pressed from the keyboard hides its own controls: is the focus in them? 'panel' (the Chat page's call panel),
+ * 'dock' (the call bar on every other page) or null (somewhere else, which a Leave leaves alone).
+ */
+function vcFocusFrom() {
     const active = document.activeElement;
-    return !!(panel && active && active !== document.body && panel.contains(active));
+    if (!active || active === document.body) return null;
+    const panel = document.getElementById('vc-connected-panel');
+    if (panel && panel.contains(active)) return 'panel';
+    const dock = document.getElementById('vc-mini-bar');
+    if (dock && dock.contains(active)) return 'dock';
+    return null;
 }
 
 /**
  * Everything a call that ended puts back, whoever ended it (Leave, a switch, a refusal, a relay that is down, a kick):
  * the panel closes, the status is idle, the chat leaves Voice mode (not on a switch), and a focus that was in the
- * panel goes back to the room's chip, where Join was.
+ * panel goes back to the room's chip, where Join was; one that was in the call bar goes to the page under it.
  */
 function vcEndSession(leftId, focusBack, opts = {}) {
     callState.channelId = null;
     callState.vcMode = false;
     vcState.lastJoinedChannelId = null;
+    vcState.channelName = null;
     vcState.settingsOpen = false;
 
     const connPanel = document.getElementById('vc-connected-panel');
@@ -422,13 +432,23 @@ function vcEndSession(leftId, focusBack, opts = {}) {
 
     vcState.selectedChannelId = null;
     vcRenderChannelList();
-    if (focusBack) vcFocusChip(leftId);
+    if (focusBack === 'panel') vcFocusChip(leftId);
 
     // Switching channels keeps the chat where it is; a real leave goes back to global.
     if (!opts.switching && typeof updateChatModeVoiceOption === 'function') updateChatModeVoiceOption(false);
 
     // Hide mini VC bar
     vcUpdateMiniBar();
+    if (focusBack === 'dock') vcFocusPage();
+}
+
+/** The call bar is gone with the focus in it: the page showing under it takes the focus, as Skip to content does. */
+function vcFocusPage() {
+    const page = document.querySelector('#app > .page.active') || document.getElementById('app');
+    if (!page || document.activeElement === page) return;
+    if (!page.hasAttribute('tabindex')) page.setAttribute('tabindex', '-1');
+    page.classList.add('is-skip-target');
+    page.focus({ preventScroll: true });
 }
 
 /**
@@ -706,7 +726,7 @@ function vcRenderUI() {
         // Disconnected (kicked, banned, the relay is down, the call ended): the same end as Leave. The join that may
         // still be waiting on joinCall() stops there, so it does not switch the chat to Voice for a call that never was.
         const leftId = callState.channelId;
-        const focusBack = vcFocusInCallPanel();
+        const focusBack = vcFocusFrom();
         vcState.joinSeq++;
         vcEndSession(leftId, focusBack);
         return;
@@ -949,11 +969,16 @@ function vcUpdateMiniBar() {
             sizeBtn.title = size === 'off' ? 'Show the pictures' : size === 'large' ? 'Smaller pictures' : 'Hide the pictures';
         }
         vcUpdateDockButtons();
-        // Update channel name
+        // The room's name, and Leave says which room it leaves (it said "Disconnect" for every one).
+        const ch = vcState.channels.find(c => c.id === callState.channelId);
+        const name = (ch && ch.name) || vcState.channelName;
         const nameEl = document.getElementById('vc-mini-channel-name');
-        if (nameEl) {
-            const ch = vcState.channels.find(c => c.id === callState.channelId);
-            nameEl.textContent = ch ? ch.name : (callState.channelId || 'Voice Channel');
+        if (nameEl) nameEl.textContent = name || 'Voice Channel';
+        const leaveBtn = document.getElementById('vc-mini-leave');
+        if (leaveBtn) {
+            const label = name ? `Leave ${name}` : 'Leave the call';
+            leaveBtn.setAttribute('aria-label', label);
+            leaveBtn.title = label;
         }
         // Update mute button state
         const muteBtn = document.getElementById('vc-mini-mute');
