@@ -4405,7 +4405,7 @@ function _wsRenderHistory(sessions) {
         const date = new Date(s.started_at || s.created_at);
         const dur = _wsFormatDuration(s.duration_seconds || 0);
         const peakStr = s.peak_viewers != null
-            ? `<span><i class="fa-solid fa-eye"></i> ${s.peak_viewers} peak</span>` : '';
+            ? `<span><i class="fa-solid fa-user-group"></i> ${s.peak_viewers} peak</span>` : '';
         const vodStr = s.vod_id
             ? `<a class="btn btn-xs btn-outline" href="/vods/${s.vod_id}" target="_blank" rel="noopener">
                    <i class="fa-solid fa-film"></i> VOD</a>` : '';
@@ -4930,7 +4930,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                     </label>
                     <label class="bc-toggle-label bc-ws-toggle-chip" title="Include this platform's viewers in the total viewer count sent to PowerChat">
                         <input type="checkbox" id="ws-rs-powerchat-views" ${(!existing || existing.powerchat_count_views !== false) ? 'checked' : ''}>
-                        <i class="fa-solid fa-eye"></i><span>Count viewers</span>
+                        <i class="fa-solid fa-user-group"></i><span>Count viewers</span>
                     </label>
                 </div>
             </div>

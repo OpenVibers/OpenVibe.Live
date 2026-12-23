@@ -60,11 +60,11 @@ assert.ok(bcss.includes('body.bc-studio-on #bc-chat-sidebar form.ovc-v2 #bc-chat
 // ── A viewer on a phone, a portrait stream: the chat over the picture is drawn ──
 const portrait = ccss.slice(ccss.indexOf('/* ── A portrait stream: the picture is the screen ── */'), ccss.indexOf('/* ── Sections, not tabs'));
 assert.ok(portrait.length > 1000, 'the portrait block is found');
-assert.ok(!/mask-image/.test(portrait), 'no mask over a playing picture (it took the chat out of the picture)');
+assert.ok(!/mask-image:(?!\s*none)/.test(portrait), 'no mask over a playing picture (it took the chat out of the picture)');
 assert.ok(/> \.chat-sidebar \.chat-msg \{\s*width: fit-content;[^}]*background: rgba\(0, 0, 0, \.42\);/.test(portrait), 'each line on its own shade');
 assert.ok(portrait.includes('> .chat-sidebar form.ovc-v2 :is(textarea, input) { background: transparent; border: 0; }'), 'the box is one pill');
 // Nothing else on the live watch screen masks over the video either.
 const watch = ccss.slice(ccss.indexOf('/* ── Watching on a phone (2026-10-31)'), ccss.indexOf('/* ── Sections, not tabs'));
-assert.ok(!/mask-image/.test(watch), 'no mask anywhere on the phone watch screen');
+assert.ok(!/mask-image:(?!\s*none)/.test(watch), 'no mask anywhere on the phone watch screen');
 
 console.log('phone-golive-studio-watch: ok');
