@@ -22,6 +22,13 @@
  * Review of 84523ba2:
  *   - withdrawn-page-never-comes-back: once a page answers "not found" (deleted, private, banned), in time or from a
  *     render that finished late, its old copy is dropped and never sent when a later render stalls or fails.
+ Review of 9288f991:
+ *   - late-render-after-not-found: a render that started before a newer one answered "not found" and finishes after
+ *     it never puts the deleted page back (it used to come back as a fresh page, then as the stale copy);
+ *   - copy-that-says-live: a copy whose page says someone is live without the live JSON-LD (the home's Live now, a
+ *     channel's byline on ?page=2) is never sent, as the live JSON-LD never is;
+ *   - signed-in-render-keeps-public-copy: a signed-in visitor's render (another's channel is not found to them) does
+ *     not drop the public copy the next signed-out visitor falls back on.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -46,6 +53,26 @@ const report = (headline) => ({
 });
 let upstream = async () => report('Alice builds a desk');
 recap.getRecap = (id) => upstream(id);
+
+// A channel, /@carol (her account 5; the signed-in visitor below is account 3, someone else), and the home's live list.
+const db = require('../server/db/database');
+const media = require('../server/media-client');
+const follows = require('../server/social/network-follows');
+const carol = { id: 5, username: 'carol', display_name: 'Carol', bio: 'Builds desks on stream.', is_banned: 0 };
+const dave = { id: 3, username: 'dave', display_name: 'Dave', is_banned: 0 };
+let carolLive = [];
+let homeLive = [];
+db.getChannelByUsername = async (name) => (name.toLowerCase() === 'carol' ? { user_id: 5, username: 'carol', display_name: 'Carol', bio: carol.bio } : null);
+db.getPublicChannelByUserId = async () => null;
+db.getUserById = async (id) => (id === 5 ? carol : id === 3 ? dave : null);
+db.getUserByUsername = async (name) => (name.toLowerCase() === 'carol' ? carol : null);
+db.all = async () => [];
+db.getStreamerOverview = async () => null;
+db.getLiveStreamsByUserId = async () => carolLive;
+db.getLiveStreams = async () => homeLive;
+follows.followerCount = async () => 0;
+media.listVods = async () => ({ vods: Array.from({ length: 12 }, (_, i) => ({ id: 500 + i, title: `Desk video ${i}`, is_public: 1 })), total: 40 });
+media.listClips = async () => ({ clips: [] });
 
 const APP_PAGE = '<!doctype html><html><head></head><body><main id="app"></main>EMPTY APP PAGE</body></html>';
 const app = express();
@@ -259,6 +286,79 @@ const settle = () => new Promise((r) => setImmediate(r));
     assert.ok(r.timedOut || !r.body.includes('late-withdrawn desk'), 'withdrawn-page-never-comes-back: a late "not found" drops the copy');
     releaseL(null);
     await settle();
+
+    // ::late-result-after-not-found: request A's render stalls (A gets the copy). The recap is deleted; request B's
+    // render answers "not found". Then A's render finishes with the page it read before the deletion: it must not
+    // come back, neither as a fresh page nor later as the stale copy.
+    upstream = async () => report('Alice builds a deleted desk');
+    r = await get(port, '/recap/13');
+    assert.ok(r.body.includes('deleted desk'), 'late after not found: warm');
+    shift += 6 * MIN;
+    let releaseD;
+    upstream = () => new Promise((resolve) => { releaseD = () => resolve(report('Alice builds a deleted desk')); });
+    r = await get(port, '/recap/13');
+    assert.ok(r.body.includes('deleted desk') && r.body.includes('data-ov-stale'), 'late after not found: A gets the copy');
+    upstream = async () => null;
+    r = await get(port, '/recap/13');
+    assert.ok(r.body.includes('EMPTY APP PAGE'), 'late after not found: B says not found');
+    releaseD();
+    await settle();
+    r = await get(port, '/recap/13');
+    assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('deleted desk'),
+        'late-render-after-not-found: the late render does not bring the deleted page back');
+    upstream = () => new Promise(() => {});
+    r = await get(port, '/recap/13', {}, AFTER + 700);
+    assert.ok(r.timedOut || !r.body.includes('deleted desk'), 'late-render-after-not-found: nor as the stale copy');
+    // A render that starts after the "not found" (the recap is back) is cached again.
+    upstream = async () => report('Alice builds a restored desk');
+    r = await get(port, '/recap/13');
+    shift += 1000;
+    upstream = hang;
+    r = await get(port, '/recap/13');
+    assert.ok(!r.timedOut && r.body.includes('restored desk') && !r.body.includes('data-ov-stale'), 'a later render is cached as before');
+
+    // ::copy-that-says-live: Carol is live when her channel's second page is rendered (its byline and description say
+    // so; only page 1 carries the live JSON-LD). Her stream ends; the next render fails: the copy is not sent.
+    carolLive = [{ id: 77, title: 'Desk build stream', started_at: '2026-12-23 10:00:00' }];
+    r = await get(port, '/@carol?page=2');
+    assert.ok(r.body.includes('Live now: Desk build stream') && !r.body.includes('"isLiveBroadcast":true'), 'says live: warm, live without the JSON-LD');
+    carolLive = [];
+    shift += 2 * MIN;
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/@carol?page=2');
+    assets.renderRoute = realRoute;
+    assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('Live now'), 'copy-that-says-live: a channel copy that says live is not sent');
+    // Offline, the same page's copy is sent as before.
+    r = await get(port, '/@carol?page=2');
+    assert.ok(r.body.includes('Desk video 0') && !r.body.includes('Live now'), 'offline channel page: warm');
+    shift += 2 * MIN;
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/@carol?page=2');
+    assets.renderRoute = realRoute;
+    assert.ok(r.body.includes('Desk video 0') && r.body.includes('data-ov-stale'), 'an offline channel copy is still sent');
+    // The home page lists who is live in its Live now section, without the live JSON-LD.
+    homeLive = [{ id: 78, user_id: 5, username: 'carol', display_name: 'Carol', title: 'Home desk stream', category: 'Making' }];
+    r = await get(port, '/', {}, 15000);
+    assert.ok(!r.timedOut && r.body.includes('Home desk stream') && !r.body.includes('"isLiveBroadcast":true'), 'home: warm, says who is live');
+    homeLive = [];
+    shift += 6 * MIN;
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/', {}, 15000);
+    assets.renderRoute = realRoute;
+    assert.ok(!r.timedOut && !r.body.includes('Home desk stream') && !r.body.includes('data-ov-stale'), 'copy-that-says-live: a home copy that says who is live is not sent');
+
+    // ::signed-in-render-keeps-public-copy: Dave (signed in, account 3) opens Carol's channel; to him it is not found
+    // (the page is rendered for its owner only). Carol's public copy stays for the next signed-out visitor.
+    shift += 2 * MIN;
+    r = await get(port, '/@carol?page=2');
+    assert.ok(r.body.includes('Desk video 0') && !r.body.includes('data-ov-stale'), 'signed in: warm');
+    shift += 2 * MIN;
+    r = await get(port, '/@carol?page=2', { 'x-test-signed-in': '1' });
+    assert.ok(r.body.includes('EMPTY APP PAGE'), 'signed in: another account sees the app page');
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/@carol?page=2');
+    assets.renderRoute = realRoute;
+    assert.ok(r.body.includes('Desk video 0') && r.body.includes('data-ov-stale'), 'signed-in-render-keeps-public-copy: the public copy is still sent');
 
     server.close();
     Date.now = realNow;

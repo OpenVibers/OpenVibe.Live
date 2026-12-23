@@ -450,6 +450,8 @@ async function _channelMeta(username, page = 1, identity) {
         canonicalPath, image, ogType: 'profile',
         robots: acct.banned || pastEnd ? 'noindex,follow' : 'index,follow',
         jsonLd: ld, snapshot: body, askText,
+        // It says who is live (the byline, the description, on every page of it): never sent as a stale copy.
+        saysLive: live.length > 0,
         // A live channel's player library starts downloading with the page, not after the stream's data has come back
         // and the player has started (2026-11-19: a live picture took 8-10 s at p75; the library was the last step).
         playerPreload: page === 1 && liveNow && !acct.banned ? (PLAYER_PRELOAD[liveNow.protocol] ? liveNow.protocol : null) : null,
@@ -767,7 +769,7 @@ async function _homeMeta() {
     // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
     let heroImage = null;
     try { const first = ((await heroRead) || [])[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
-    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: liveKnown ? live.length : null, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
+    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: liveKnown ? live.length : null, saysLive: live.length > 0, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
@@ -1321,25 +1323,40 @@ const _cache = new Map(); // path (with ?page=N) -> rendered page and its cache 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX = 500;
 function _cacheGet(key) { const e = _cache.get(key); return e && (Date.now() - e.at) < e.ttl ? e : null; }
+// path -> when the latest render that found nothing there (deleted, private, banned) started. Kept apart from _cache so
+// a run of unknown paths never pushes real pages out; bounded like it.
+const _gone = new Map();
 function _cacheSet(key, entry) {
     // A render that started earlier read older data: its result never replaces the copy of one that started later
-    // (a stalled render can finish after a newer one has been cached).
+    // (a stalled render can finish after a newer one has been cached), nor comes back after a render that started
+    // later (or at the same moment) found the page gone.
     const held = _cache.get(key);
     if (held && held.startedAt > entry.startedAt) return;
+    const goneAt = _gone.get(key);
+    if (goneAt !== undefined && goneAt >= entry.startedAt) return;
+    _gone.delete(key);
     if (_cache.size >= CACHE_MAX) { const first = _cache.keys().next().value; _cache.delete(first); }
     _cache.set(key, entry);
 }
 /** A render that started at `startedAt` found nothing to show: the copy it would have replaced is dropped with it. */
 function _cacheDrop(key, startedAt) {
     const held = _cache.get(key);
-    if (held && !(held.startedAt > startedAt)) _cache.delete(key);
+    if (held && held.startedAt > startedAt) return;
+    if (held) _cache.delete(key);
+    const goneAt = _gone.get(key);
+    if (goneAt !== undefined && goneAt >= startedAt) return;
+    _gone.delete(key);
+    if (_gone.size >= CACHE_MAX) _gone.delete(_gone.keys().next().value);
+    _gone.set(key, startedAt);
 }
 
 // ── The last good copy (plan card 79 OPS-06; off unless LIVE_SEO_STALE=1, config.seoStale) ──
 // An expired entry stays in _cache until it is replaced or pushed out. When a fresh render throws or has not answered
 // after afterMs, a signed-out visitor gets that copy (at most maxAgeMs old), marked stale and not cached, rather than
 // the empty app page or an endless wait. A page that answered "not found" or "private" is never replaced by a copy
-// (that answer drops it, _cacheDrop), and a copy that says a stream is live is never sent (it may have ended).
+// (that answer drops it, _cacheDrop, and no render that started before it puts it back), and a copy that says a
+// stream is live is never sent (it may have ended): the live JSON-LD, or the home's Live now and a channel's byline
+// (meta.saysLive).
 // setTimeout fires at once for a delay past 2^31-1 ms, so a larger afterMs is as invalid as NaN.
 const _MAX_TIMER_MS = 2 ** 31 - 1;
 const _okMs = (n, min, max) => typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max;
@@ -1359,7 +1376,7 @@ function _youngEnough(time, s) {
 }
 function _staleCopy(key, s) {
     const e = _cache.get(key);
-    if (!e || !e.html || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true')) return null;
+    if (!e || !e.html || e.saysLive || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true')) return null;
     return e;
 }
 /**
@@ -1506,14 +1523,16 @@ async function middleware(req, res, next) {
         const rendering = (async () => {
             const startedAt = Date.now();
             const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
-            // Deleted, private or banned now: its copy is never sent again (a later stall or failure would).
-            if (!meta) { _cacheDrop(key, startedAt); return { meta: null }; }
+            // Deleted, private or banned now: its copy is never sent again (a later stall or failure would). Only a
+            // signed-out render says so: a signed-in visitor's answers for their own account (another's channel is
+            // null to them) and the public copy is not theirs to drop.
+            if (!meta) { if (!noStore) _cacheDrop(key, startedAt); return { meta: null }; }
             const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
             if (!html) return { meta, entry: null };
             const at = Date.now();
             const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
             const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt } };
+            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, saysLive: meta.saysLive === true } };
         })();
         let done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
         if (stale && (done === _TIMED_OUT || done == null)) {
