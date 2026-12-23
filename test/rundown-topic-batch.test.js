@@ -852,6 +852,134 @@ const ai = http.createServer((req, res) => {
         await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [listRacer.id]);
         process.env.RUNDOWN_TOPIC_BATCH = 'on';
 
+        // ── 8s. Global chat is read by everyone: only an episode everyone may read is announced. Its own setting
+        // (a fresh "Only me" by default, or set while its picture was set up) and its recording's both count ──
+        delete process.env.RUNDOWN_TOPIC_BATCH;
+        const visibilityMod = require('../server/rundown/visibility');
+        const mediaClient = require('../server/media-client');
+        const realGetVod = mediaClient.getVod;
+        const setDefault = async (audience) => db.run(`INSERT INTO rundown_prefs (user_id, default_audience, updated_at) VALUES (?, ?, ov_now())
+            ON CONFLICT (user_id) DO UPDATE SET default_audience = excluded.default_audience`, [epUser.id, audience]);
+        try {
+            await setDefault('private');
+            assert.deepStrictEqual(await writeWith(await freshEpisode('Kettle only me'), async () => {}), { called: true, episode: true });
+            assert.strictEqual(announcedLines.length, 0, 'a fresh episode whose streamer\'s default is Only me: not announced');
+            await setDefault('public');
+            await writeWith(await freshEpisode('Kettle made private'), async (stream) => {
+                await db.run(`INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')
+                    ON CONFLICT DO NOTHING`, [String(stream.id)]);
+                await db.run("UPDATE shares SET audience = 'private' WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(stream.id)]);
+            });
+            assert.strictEqual(announcedLines.length, 0, 'made Only me on the Share sheet while its picture was set up: not announced');
+            await writeWith(await freshEpisode('Kettle private recording'), async (stream) => { await visibilityMod.noteVodVisibility(stream.id, 'private'); });
+            assert.strictEqual(announcedLines.length, 0, 'its recording private: not announced');
+            // A recording Live never heard about is asked of Media once; unknown or not public, not announced.
+            const withVod = async (title, vod) => {
+                const row = await freshEpisode(title);
+                await db.run('UPDATE rundown_segments SET vod_id = ? WHERE stream_id = ?', [vod, row.id]);
+                return row;
+            };
+            const asked = [];
+            mediaClient.getVod = async (id) => { asked.push(Number(id)); throw new Error('Media unreachable'); };
+            await writeWith(await withVod('Kettle unknown recording', 990001), async () => {});
+            assert.deepStrictEqual(asked, [990001], 'Media is asked about the recording');
+            assert.strictEqual(announcedLines.length, 0, 'a recording whose audience is unknown: not announced');
+            mediaClient.getVod = async () => ({ visibility: 'private' });
+            await writeWith(await withVod('Kettle recording private at Media', 990002), async () => {});
+            assert.strictEqual(announcedLines.length, 0, 'Media says the recording is private: not announced');
+            mediaClient.getVod = async () => ({ visibility: 'public' });
+            await writeWith(await withVod('Kettle recording public at Media', 990003), async () => {});
+            assert.strictEqual(announcedLines.length, 1, 'Media says the recording is public: announced');
+            await writeWith(await freshEpisode('Kettle everyone'), async () => {});
+            assert.strictEqual(announcedLines.length, 1, 'an episode everyone may read is still announced');
+        } finally { mediaClient.getVod = realGetVod; await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [epUser.id]); }
+
+        // ── 8t. A Rundown page read while its words were withdrawn is never kept after the withdrawal, and no shared
+        // cache may keep a Rundown page or twin at all ──
+        {
+            pages._clearCache();
+            const raceApp = express();
+            raceApp.use(pages.middleware);
+            require('../server/agent-pages').mount(raceApp);
+            raceApp.use((req, res) => res.status(404).end('fallback'));
+            const raceServer = await new Promise((r) => { const sv = raceApp.listen(0, '127.0.0.1', () => r(sv)); });
+            const raceGet = async (path, headers = {}) => {
+                const r = await fetch(`http://127.0.0.1:${raceServer.address().port}${path}`, { headers });
+                const html = await r.text();
+                return { cache: r.headers.get('cache-control') || '', body: html, description: (/<meta\s+name="description"\s+content="([^"]*)"/.exec(html) || [])[1] || '' };
+            };
+            const realTopicRead = read.topic;
+            try {
+                const raced = await topic('seo-render-race');
+                assert.deepStrictEqual(await desk.refreshTopic(raced), { called: true });
+                const words = '2 takes on seo render race.';
+                // The render reads the page, then staff hide a take (the kept pages dropped) before the render is kept.
+                read.topic = async function (...args) {
+                    read.topic = realTopicRead;
+                    const before = await realTopicRead.apply(this, args);
+                    await read.hide('segment', (await takeIds(raced))[0]);
+                    return before;
+                };
+                const during = await raceGet('/rundown/t/seo-render-race');
+                assert.ok(!during.description.includes(words), 'the raced render is read again: the withdrawn words are not sent');
+                const after = await raceGet('/rundown/t/seo-render-race');
+                assert.ok(!after.description.includes(words), 'nor kept and served to the next reader');
+                // Shared caches: never public.
+                const shown = await topic('seo-shared-cache');
+                assert.deepStrictEqual(await desk.refreshTopic(shown), { called: true });
+                const html = await raceGet('/rundown/t/seo-shared-cache');
+                assert.ok(html.description.includes('2 takes on seo shared cache.'), 'the page is rendered with its summary');
+                assert.match(html.cache, /^private, max-age=\d+, must-revalidate$/, `a Rundown page is kept by no shared cache (${html.cache})`);
+                const twin = await raceGet('/rundown/t/seo-shared-cache.md');
+                assert.ok(twin.body.includes('seo shared cache — The Rundown'), 'the topic\'s Markdown twin is served');
+                assert.ok(!/\bpublic\b/.test(twin.cache) && /\bprivate\b/.test(twin.cache), `nor its Markdown twin (${twin.cache})`);
+                assert.strictEqual((await raceGet('/rundown.md')).cache, 'no-store', 'the first page\'s twin is still never kept');
+            } finally { read.topic = realTopicRead; raceServer.close(); pages._clearCache(); }
+        }
+
+        // ── 8u. Coverage an earlier release saved before it knew the rewrite failed is never trusted: a page written
+        // from a take that rewrite skipped goes down when that take turns private (migration 0076) ──
+        {
+            const legacyCover = await topic('legacy-coverage');
+            const [olderTake, newerTake] = await takeIds(legacyCover);
+            await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [otherStream, olderTake]);
+            await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(otherStream)]);
+            await db.run('DELETE FROM rundown_visibility WHERE stream_id = ?', [otherStream]);
+            // As the merge base left it: the page was written from the older take; a later rewrite that failed sent
+            // the newer one (saved as included) and skipped the older one (saved as not included).
+            await db.run("UPDATE rundown_topics SET headline = 'Older', summary = 'Legacy words from the older take.', summary_takes = 1 WHERE id = ?", [legacyCover]);
+            await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [legacyCover]);
+            await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, false), (?, ?, true)', [legacyCover, olderTake, legacyCover, newerTake]);
+            const migration = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0076_rundown_topic_coverage_unknown.sql'), 'utf8');
+            assert.match(migration, /^-- phase: migrate\n/, 'a migrate-phase migration');
+            await db.run(migration.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
+            await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(otherStream)]);
+            assert.strictEqual((await page(legacyCover)).summary, 'Legacy words from the older take.', 'the old page is still in the table');
+            assert.strictEqual((await read.topic('legacy-coverage')).topic.summary, null, 'and not shown: the take it may have been written from is private');
+            assert.ok(!(await desk.staleTopics(500)).some((t) => Number(t.id) === legacyCover), 'its takes stay handled: the topic is not due again for them');
+            // The next page the desk writes records its takes with it, and is shown from them.
+            await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [legacyCover]);
+            assert.deepStrictEqual(await desk.refreshTopic(legacyCover), { called: true });
+            assert.strictEqual((await read.topic('legacy-coverage')).topic.summary, '1 takes on legacy coverage.', 'a page written since, from the public take, is shown');
+            await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(otherStream)]);
+        }
+
+        // ── 8v. A topic whose page is not shown is never left out of a search by the words of that page either ──
+        {
+            const negated = await topic('search-negated');
+            await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [otherStream, (await takeIds(negated))[1]]);
+            aiService.structured = async (workflow) => (workflow === 'live.rundown.topic' ? { headline: 'Quokkaword news', summary: 'Quokkaword habits explained by two streamers.' } : null);
+            try { assert.deepStrictEqual(await desk.refreshTopic(negated), { called: true }); } finally { aiService.structured = realStructured; }
+            const foundNeg = async (q) => (await browse.browse({ q, show: 'topics' })).topics.some((t) => t.slug === 'search-negated');
+            assert.ok(!await foundNeg('negated -quokkaword'), 'while its page is shown, a word of the page can be left out');
+            await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(otherStream)]);
+            assert.strictEqual((await read.topic('search-negated')).topic.summary, null, 'the page is not shown');
+            assert.ok(await foundNeg('negated -quokkaword'), 'once it is not, the page\'s words leave nothing out: the visible name still matches');
+            assert.ok(!await foundNeg('quokkaword'), 'nor find it');
+            await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(otherStream)]);
+        }
+        process.env.RUNDOWN_TOPIC_BATCH = 'on';
+
         // ── 9. A run AI no longer knows (404 run.not_found) falls back at once; any other 404 or no answer waits ──
         restart();
         const nf = await topic('gone-at-ai');

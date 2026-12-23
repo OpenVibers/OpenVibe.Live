@@ -49,12 +49,20 @@ clears its page, as a delete does; the topic is then due again from the takes le
 take it was written from is still Everyone, so an episode or recording made non-public after its page was written takes
 the page down at once (the topic and its public takes stay). A streamer who keeps themself out while the desk writes
 their stream keeps nothing: no take, no episode, no announcement (asked again right before the title goes to global
-chat). A page's text and its record of the takes it was written from change together, in one transaction; a rewrite
+chat). Only an episode everyone may read is announced: its own setting (the streamer's default audience until its share
+is registered, so a fresh "Only me" episode never is) and its recording's, asked of Media once if Live has not heard it
+(still unknown: not announced). A page's text and its record of the takes it was written from change together, in one transaction; a rewrite
 that brings no page only marks its takes handled, so a page with no record stays shown only while every take on its
-topic is public. A search finds a topic by its page's words only while that page is shown. A hide, an opt-out, a
+topic is public. Records saved before 12-23 (when a failed rewrite could leave the old page under the record of the takes
+it had just sent) are all marked handled and unknown by migration 0076, so those pages follow the same rule until the
+desk writes them again. A search matches a topic against its page's words only while that page is shown, and against
+its name alone otherwise: the text is chosen before the match, so a negated word ("-word") cannot leave a topic out by
+words nobody may read either. A hide, an opt-out, a
 delete, an episode or recording made non-public (the Share sheet, "Apply to all my existing episodes", Media's event,
 Live's own VOD pages) and a deleted VOD each drop the Rundown pages rendered for anonymous readers once the change is
-committed, so none keeps the words in its description. A finished row keeps no input, and goes with its topic.
+committed, so none keeps the words in its description; a page read while one of those landed is read again, and never
+kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control private; the first page no-store),
+since only Live can drop its copy at once. A finished row keeps no input, and goes with its topic.
 
 ## What is kept, and what never is
 

@@ -463,14 +463,27 @@ async function writeEpisode(stream, user) {
 
 /** A fresh episode (its stream ended within ANNOUNCE_WITHIN_H hours) goes to global chat, at most ANNOUNCE_PER_HOUR an hour. */
 async function announce(stream, user, title) {
-    // Asked again at the last moment, not taken from the insert: an opt-out (or a staff hide) that finished while the
-    // picture was set up leaves the episode 'out', and its title never goes to global chat. Nothing below waits
-    // before the message is handed over.
-    const still = await db.get(`SELECT 1 FROM rundown_episodes e WHERE e.stream_id = ? AND e.status = 'live'
-        AND NOT EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = e.user_id)`, [stream.id]);
-    if (!still) return false;
     const ended = toMs(stream.ended_at);
     if (!ended || Date.now() - ended > ANNOUNCE_WITHIN_H * 3600_000) return false;
+    // Global chat is read by everyone, so only an episode everyone may read is announced. Its recording decides first
+    // (server/rundown/visibility.js): the recorder notes its audience when it starts; one Live has not heard about yet
+    // is asked of Media once here, and one still unknown is not announced.
+    const ep = await db.get('SELECT vod_id FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
+    if (ep && ep.vod_id && !await db.get('SELECT 1 FROM rundown_visibility WHERE stream_id = ?', [stream.id])) {
+        try { await require('./visibility').recheck(stream.id, { fresh: true }); } catch { /* unknown: not announced below */ }
+    }
+    // Asked again at the last moment, not taken from the insert: an opt-out (or a staff hide) that finished while the
+    // picture was set up leaves the episode 'out', and its title never goes to global chat. So does an episode that is
+    // not Everyone: its own setting (the share row; before one is registered, the streamer's default audience, so a
+    // fresh "Only me" episode is never announced) and its recording's. Nothing below waits before the message is
+    // handed over.
+    const still = await db.get(`SELECT 1 FROM rundown_episodes e WHERE e.stream_id = ? AND e.status = 'live'
+        AND NOT EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = e.user_id)
+        AND COALESCE((SELECT sh.audience FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(e.stream_id AS text)),
+            (SELECT p.default_audience FROM rundown_prefs p WHERE p.user_id = e.user_id), 'public') = 'public'
+        AND (e.vod_id IS NULL OR EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = e.stream_id))
+        AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = e.stream_id AND rv.vod_audience <> 'public')`, [stream.id]);
+    if (!still) return false;
     const now = Date.now();
     _announced = _announced.filter((t) => now - t < 3600_000);
     if (_announced.length >= ANNOUNCE_PER_HOUR) return false;
