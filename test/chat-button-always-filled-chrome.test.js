@@ -28,7 +28,12 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     process.exit(0);
 }
 const button = (/<button class="mobile-chat-toggle ch-fab"[\s\S]*?<\/button>/.exec(read('public/fragments/channel.html')) || [])[0];
-assert.ok(button, 'the button is in the channel page');
+const reopen = (/<button type="button" class="ch-chat-reopen"[\s\S]*?<\/button>/.exec(read('public/fragments/channel.html')) || [])[0];
+assert.ok(button && reopen, 'both chat buttons are in the channel page');
+// 12-22 (the owner, live on his phone: "what happened to our cool animation"): the offline page had the bubble, a live one
+// with its chat folded still had a plain circle in the same corner. One face, and the same one.
+const facesOf = (b) => (/<span class="ch-fab-back"[\s\S]*<\/span>\s*(?=<span class="mobile-chat-badge")/.exec(b) || [''])[0].replace(/>\s+</g, '><').trim();
+assert.ok(facesOf(button).length > 200 && facesOf(button) === facesOf(reopen), 'the two buttons wear the same face');
 const html = `<!doctype html><html class="ov-has-appbar"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/public/css/style.css"><link rel="stylesheet" href="/public/css/features/channel.css"><link rel="stylesheet" href="/shared/theme-loader.css">
 <style>:root{--ovnav-appbar-h:58px}#bar{position:fixed;left:0;right:0;bottom:0;height:58px;z-index:9999;background:#111}</style><script src="/shared/theme-loader.js"></script></head>
@@ -52,6 +57,7 @@ const server = http.createServer((req, res) => {
     if (file && fs.existsSync(file)) { res.writeHead(200, { 'content-type': url.endsWith('.css') ? 'text/css' : 'text/javascript' }); return res.end(fs.readFileSync(file)); }
     if (url !== '/') { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'content-type': 'text/html' });
+    if (req.url.includes('live')) return res.end(html.replace('?LATE', '').replace('<body>', '<body class="on-channel-live">').replace('class="page active"', 'class="page active ch-is-live chat-collapsed"').replace(button, button + reopen.replace(' hidden>', '>')));
     return res.end(html.replace('?LATE', req.url.includes('never') ? '?never' : '?late'));
 });
 
@@ -115,6 +121,20 @@ const server = http.createServer((req, res) => {
         await bare.goto(`http://127.0.0.1:${server.address().port}/?never`, { maxMs: 5000 });
         const alone = JSON.parse(await bare.evaluate(`JSON.stringify({ seen: window.__seen, turns: [...document.querySelectorAll('.ch-fab-face')].filter((f) => f.getAnimations().length).length })`));
         assert.ok(alone.seen.length > 5 && alone.seen.every(([, o]) => o >= 0.95) && alone.turns === 0, `without glyphs the dots stand: ${JSON.stringify([alone.turns, alone.seen.filter(([, o]) => o < 0.95).slice(0, 3)])}`);
+        await bare.close();
+        // A live channel with its chat folded, on a phone: the bubble, its marks moving; on a desktop the tab at the edge.
+        const live = await h.openPage(browser, context, { width: 390, height: 844 });
+        await live.goto(`http://127.0.0.1:${server.address().port}/?live`, { maxMs: 5000 });
+        const folded = `JSON.stringify((() => { const b = document.getElementById('ch-chat-reopen'), q = (s) => { const n = b.querySelector(s), r = n.getBoundingClientRect(); return getComputedStyle(n).display !== 'none' && r.width > 2; };
+            const r = b.getBoundingClientRect(); return { w: r.width, h: r.height, right: innerWidth - r.right, bg: getComputedStyle(b).backgroundImage + getComputedStyle(b).backgroundColor, bubble: q('.ch-fab-bubble'), circle: q('.fa-comments'), word: q('.ch-reopen-word'),
+                turns: [...b.querySelectorAll('.ch-fab-face')].filter((f) => f.getAnimations().some((x) => x.playState === 'running')).length, off: b.querySelectorAll('[data-ov-offscreen]').length, other: getComputedStyle(document.getElementById('mobile-chat-toggle')).display }; })())`;
+        await h.eventually(async () => {
+            const f = JSON.parse(await live.evaluate(folded));
+            assert.deepStrictEqual([f.w, f.h, f.bubble, f.circle, f.word, f.turns, f.off, f.other], [58, 58, true, false, false, 4, 0, 'none'], `live, folded, on a phone: the same bubble (${JSON.stringify(f)})`);
+        }, { timeout: 8000 });
+        await live.send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 900, deviceScaleFactor: 1, mobile: false });
+        const wide = JSON.parse(await live.evaluate(folded));
+        assert.deepStrictEqual([wide.bubble, wide.circle, wide.word, wide.right < 20], [false, true, true, true], `a desktop keeps the tab at the window's edge (${JSON.stringify(wide)})`);
         console.log(`chat-button-always-filled-chrome: a solid mark in all ${first.length} first frames and through the whole loop (${two} ms of changes in 12 s), with late glyphs and with none`);
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 })().catch((e) => { console.error(e); process.exit(1); });
