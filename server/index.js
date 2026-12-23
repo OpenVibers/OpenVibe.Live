@@ -172,14 +172,17 @@ const server = http.createServer(app);
 // HTTP server still takes connections), a 4 s drain, then the close steps; past 5 s the process exits 1.
 // signals: false: shutdown() below installs the handlers, because a drill stops its own way.
 const { gracefulStop, telemetry } = require('openvibe-sdk/service');
+const { createAnalyticsCollector, withAnalyticsFlush } = require('./analytics-collect');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
 let telemetryRetention = null;   // request telemetry's 14-day retention, started in start() (never under LIVE_DRILL)
+const SHUTDOWN_DEADLINE_MS = 5000;
+let shutdownDeadline;
 const stopper = gracefulStop({
     name: 'Live',
     server,
     signals: false,
     drainMs: 4000,
-    deadlineMs: 5000,
+    deadlineMs: SHUTDOWN_DEADLINE_MS,
     deadlineExitCode: 1,
     stop: [
         () => {
@@ -227,14 +230,14 @@ const stopper = gracefulStop({
         try { webrtcSFU.closeAll(); } catch { /* */ }
         try { rtmpServer.stop(); } catch { /* */ }
     },
-    close: [
+    close: withAnalyticsFlush(() => p1Analytics, [
         async () => { try { await analyticsStore.close(); } catch (err) { console.error('[Analytics] Shutdown:', err); } },
         async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },   // request telemetry flushes while the database is open
         async () => {
             await db.close();
             console.log('[Server] Goodbye — keep the vibe alive.');
         },
-    ],
+    ], { shutdownDeadline: () => shutdownDeadline }),
 });
 
 // What this server runs (ADR-016): GET /release.json below, and release_info in /metrics.
@@ -553,6 +556,9 @@ const analyticsStore = require('./analytics/store').createAnalyticsStore({ drill
 const analytics = analyticsStore.tracker;
 app.locals.analytics = analytics;
 if (!drill.enabled) app.use(analytics.middleware());
+// P1 shared counting (plan-analytics-1219): env-gated, alongside Live's own analytics above; null until turned on.
+const p1Analytics = createAnalyticsCollector({ config });
+if (p1Analytics) app.use(p1Analytics);
 
 app.use('/api/', apiLimiter);
 // Per-actor limits on writes, by the person behind the token (server/net/actor-limits.js; roadmap WS-R task 4).
@@ -605,6 +611,30 @@ function renderBannedPage(req, res, { name, reason } = {}) {
     res.status(403).set('Cache-Control', 'no-store').type('html').send(html);
 }
 
+// How long a request waits for its network ban check (OPS-06). The read takes milliseconds; a stalled database
+// pool waits up to 5 s for a connection, and every page (the home, /docs) waited with it. Past this, or when the
+// read fails, the ban is unknown, and an unknown ban is not a permission: the request gets a quick 503 (no-store,
+// Retry-After) instead of the page. Only banPassPath (health, sign-in, the ban page and its assets, WHIP, which
+// checks bans itself) still goes through.
+const BAN_CHECK_WAIT_MS = 900;
+const BAN_UNKNOWN = Symbol('ban unknown');
+/** The network ban row, null for none, or BAN_UNKNOWN when the read failed or took longer than BAN_CHECK_WAIT_MS. */
+function readIpBan(ip) {
+    let timer = null;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, BAN_CHECK_WAIT_MS, BAN_UNKNOWN); timer.unref(); });
+    const read = Promise.resolve().then(() => db.getIpBan(ip, null)).then((ban) => ban || null, () => BAN_UNKNOWN);
+    return Promise.race([read, timeout]).finally(() => clearTimeout(timer));
+}
+let banUnknownWarnedAt = 0;
+function refuseUnverifiedBan(req, res) {
+    if (Date.now() - banUnknownWarnedAt > 60000) {
+        banUnknownWarnedAt = Date.now();
+        console.warn('[Ban] network ban check could not be verified (database slow or failing): refusing requests with 503');
+    }
+    res.status(503).set({ 'Cache-Control': 'no-store', 'Retry-After': '5' });
+    if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) return res.json({ error: 'Temporarily unavailable' });
+    return res.type('text/plain').send('OpenVibe.Live is unavailable for a moment. Please try again shortly.');
+}
 app.use(async (req, res, next) => {
     // Skip health check so monitoring still works
     if (req.url === '/api/health') return next();
@@ -613,14 +643,21 @@ app.use(async (req, res, next) => {
     // admin passes; SSO + assets pass so an admin can sign in from a banned network and the ban
     // page can render. Everyone else on that network gets the ban screen (API: 403).
     try {
-        const ipBan = await db.getIpBan(req.ip, null);
-        if (ipBan && !banPassPath(req.path) && !await isBanExemptAdmin(req)) {
+        const ipBan = await readIpBan(req.ip);
+        if (ipBan === BAN_UNKNOWN) {
+            // Fail closed: a ban that cannot be verified does not let the request through.
+            if (!banPassPath(req.path)) return refuseUnverifiedBan(req, res);
+        } else if (ipBan && !banPassPath(req.path) && !await isBanExemptAdmin(req)) {
             if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) {
                 return res.status(403).json({ error: 'Access denied' });
             }
             return renderBannedPage(req, res, { name: await banNameFor(ipBan), reason: ipBan.reason });
         }
-    } catch (e) { /* DB error — let request through rather than block everyone */ }
+    } catch (e) {
+        // Anything else that fails while deciding: still fail closed, never through.
+        if (res.headersSent) return;
+        if (!banPassPath(req.path)) return refuseUnverifiedBan(req, res);
+    }
     // A browser that has been shown the ban screen keeps seeing it (cookie set by GET /banned),
     // signed in or not. Assets still load so the page itself can render.
     if (req.cookies && req.cookies.ov_banned === '1' && !req.path.startsWith('/banned') && !banPassPath(req.path)) {
@@ -716,6 +753,7 @@ app.use('/js', assets.versionedStatic('/js'), express.static(path.join(assets.PU
 for (const url of Object.keys(require('./web/critical-css').SUBSETS)) app.get(url, assets.serveCoreCss);
 app.use('/css', assets.versionedStatic('/css'), express.static(path.join(assets.PUBLIC_DIR, 'css'), assetOpts));
 // Page markup that is fetched when a route is first opened instead of shipping inside index.html.
+app.get('/fragments/home-app-row.html', require('./web/home-app-row').serve);
 app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.join(assets.PUBLIC_DIR, 'fragments'), { ...assetOpts, fallthrough: false }));
 // SEO: per-route <head> meta/OG/JSON-LD injection + dynamic sitemap. MUST be before the public
 // static below (so it can intercept "/") and before the SPA catch-all. Only touches the SPA
@@ -734,10 +772,7 @@ app.get('/.well-known/openvibe-menu.json', require('./menu-card').handler);
 // cache (which now names the twin) and only a twin request reaches this renderer; before the static files and the
 // SPA fallback, so an unknown .md is a 404 rather than a page. A doc's twin is its own Markdown file (AGT-5).
 app.get(['/docs.md', '/docs/:name.md'], require('./docs/routes').sendTwin);
-require('openvibe-shared/agent-layer').mount(app, {
-    descriptor: require('./agent-descriptor'),
-    render: require('./agent-pages').createAgentPages().renderPublicPage,
-});
+require('./agent-pages').mount(app);
 // Standalone HTML pages (popout chat, kiosk, legal, OBS overlays…) go through the same asset rewrite
 // as the SPA shell, so their script and stylesheet URLs can never drift out of date again.
 app.use((req, res, next) => {
@@ -934,6 +969,7 @@ app.use('/api/admin/openre', require('./openre/routes'));
 app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
+app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
 app.use('/api/robotstreamer', robotStreamerRoutes);
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so
@@ -1901,6 +1937,8 @@ function shutdown(signal) {
         setTimeout(() => process.exit(0), 3000).unref();
         return;
     }
+    // Repeated signals reuse the SDK's stop; they must not extend its optional budget.
+    if (!stopper.stopping()) shutdownDeadline = performance.now() + SHUTDOWN_DEADLINE_MS;
     stopper.stop(signal); // floating-ok: stop() never rejects
 }
 
