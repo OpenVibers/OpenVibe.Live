@@ -6,7 +6,7 @@
  *   npm test                       # everything
  *   npm test -- powerchat whip     # only files whose name contains one of the words
  *   npm test -- --strict           # a skipped test fails the run too
- *   npm test -- --fast home-lite   # opt-in: skip DB setup for audited unchanged files only
+ *   npm test -- --fast home-lite   # opt-in: skip DB setup for the tests known to need none
  *   npm test -- --full home-lite   # use the original preload, even with --fast
  *
  * Database-backed tests use a migrated PostgreSQL database per process (test/helpers/pg-preload.mjs: PGlite, or the
@@ -14,7 +14,7 @@
  * OpenVibe.Network, OpenVibe.Media, a camera or a running site. Tests that do need those live
  * elsewhere (test/browser/ needs a running server and Chrome — see `npm run test:browser`).
  * The three standalone Chrome fixtures do not need a database; --full keeps the original preload.
- * The opt-in no-DB lane only takes audited, unchanged files. In a Shared release that supports result reuse,
+ * The opt-in no-DB lane only takes tests of helpers/no-db-tests.json that load its guard first. In a Shared release that supports result reuse,
  * it honors the existing OV_TEST_CACHE_DIR / OV_TEST_CACHE policy; this runner never enables result reuse itself.
  * A test that cannot run part of itself here (no ffmpeg, no local model, no git history) prints
  * `<label>: skipped (<why>)`: that file is listed with ○ and not counted as passed.
