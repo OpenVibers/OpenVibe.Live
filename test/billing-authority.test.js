@@ -95,7 +95,8 @@ async function check(name, fn) {
         let json = null; try { json = JSON.parse(text); } catch { /* */ }
         return { status: res.status, json, text, headers: res.headers };
     };
-    const lastCall = () => billing.calls[billing.calls.length - 1];
+    // The last thing asked of Billing; its public rates are read before any payment link leaves Live.
+    const lastCall = () => billing.calls.filter((c) => c.path !== '/rates').at(-1);
     const callsSince = (n) => billing.calls.slice(n);
     const billingActions = require('../server/monetization/billing-actions');
 
@@ -228,14 +229,14 @@ async function check(name, fn) {
         const again = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks' });
         assert.strictEqual(again.status, 409); assert.strictEqual(again.json.error, 'Already subscribed');
         const poor = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks' });
-        assert.strictEqual(poor.status, 402); assert.match(poor.json.error, /Not enough Vibes \(need 499\)/);
+        assert.strictEqual(poor.status, 402); assert.match(poor.json.error, /Not enough Vibes \(need 500\)/);
     });
 
     await check('channel state, my subscriptions and cancel go through Billing', async () => {
         const ch = await call('GET', '/api/payments/channel/bob', 2);
         assert.strictEqual(ch.status, 200, ch.text);
         assert.strictEqual(ch.json.subscribed, true); assert.strictEqual(ch.json.subscriberCount, 1);
-        assert.strictEqual(ch.json.priceUsd, 4.99, 'Billing\'s default tier-1 price');
+        assert.strictEqual(ch.json.priceUsd, 5, 'Billing\'s default tier-1 price');
         billing.state.tierOne = 300;
         const priced = await call('GET', '/api/payments/channel/bob', 2);
         assert.strictEqual(priced.json.priceUsd, 3, 'the creator\'s own tier-1 price (set on VIP), which Billing charges');
@@ -351,6 +352,99 @@ async function check(name, fn) {
         }
         r = await call('POST', '/api/payments/bucks/checkout', 2, { provider: 'crypto', bucks: 500 });
         assert.strictEqual(lastCall().body.provider, 'nowpayments');
+        await db.setSetting('payments_enabled', 'false');
+    });
+
+    await check('payments closed at Billing: no payment link leaves Live, by any provider, and every refusal carries its words', async () => {
+        const pay = require('../server/monetization/payments');
+        const WORDS = { title: 'We are not taking your money yet', message: 'It is not where we want it to be.', note: 'No one has bought any Vibes yet, so nothing changes for you.' };
+        await db.setSetting('payments_enabled', 'true');
+        pay._resetProviders();
+        let cfg = (await call('GET', '/api/payments/config')).json;
+        assert.deepStrictEqual([cfg.enabled, cfg.payments, cfg.providers.powerchat], [true, { open: true }, true]);
+        // Made while open: each request's answer is stored under its key, so a repeat never asks Billing for a new intent.
+        const asks = [
+            ['/api/payments/bucks/checkout', { provider: 'powerchat', bucks: 500 }], ['/api/payments/bucks/checkout', { provider: 'stripe', bucks: 500 }],
+            ['/api/payments/subscribe', { streamer: 'bob', provider: 'powerchat_site' }], ['/api/payments/subscribe', { streamer: 'bob', provider: 'stripe' }],
+        ];
+        const send = async (i, tag) => await call('POST', asks[i][0], 5, asks[i][1], { 'Idempotency-Key': `paused-${tag}-${i}` });
+        for (const i of asks.keys()) assert.match(String((await send(i, 'before')).json.url), /^https:/, `open: ${JSON.stringify(asks[i])}`);
+        const refused = (r) => {
+            assert.strictEqual(r.status, 409, r.text);
+            assert.strictEqual(r.json.code, 'payments_closed'); assert.ok(!('url' in r.json), 'no link');
+            assert.deepStrictEqual(r.json.payments, { open: false, ...WORDS });
+        };
+        // Billing closes while Live's own minute-old answer still says open: a repeat gets no link, a new request no intent.
+        billing.state.payments = { open: false, ...WORDS };
+        const intents = billing.intents.length;
+        for (const i of asks.keys()) { refused(await send(i, 'before')); refused(await send(i, 'after')); }
+        assert.strictEqual(billing.intents.length, intents);
+        // The answer is read again: the screens are told, no way to pay is offered, and Billing is not even asked.
+        pay._resetProviders();
+        cfg = (await call('GET', '/api/payments/config')).json;
+        assert.deepStrictEqual([cfg.enabled, cfg.payments, cfg.providers.powerchat], [false, { open: false, ...WORDS }, false]);
+        const channel = (await call('GET', '/api/payments/channel/bob', 5)).json;
+        assert.deepStrictEqual([channel.powerchat.direct, channel.powerchat.site], [false, false]);
+        const n = billing.calls.length;
+        for (const i of asks.keys()) refused(await send(i, 'told'));
+        assert.ok(!callsSince(n).some((c) => c.path === '/intents'));
+        // Vibes someone already has still subscribe.
+        billing.fund(SID.dan, 1000);
+        const own = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks' });
+        assert.ok(own.status === 200 || own.json.error === 'Already subscribed', own.text);
+        // Open again, then Billing away: a stored answer is no link while nobody can say that payments are open.
+        delete billing.state.payments;
+        pay._resetProviders();
+        assert.match(String((await send(0, 'before')).json.url), /app_ref=pcorder/);
+        billing.state.fail500 = true;
+        const away = await send(0, 'before');
+        assert.strictEqual(away.status, 503, away.text); assert.ok(!('url' in away.json));
+        billing.state.fail500 = false;
+        // A minute-old "open" that Billing could not repeat is not a yes; "closed" keeps its words through the same trouble.
+        const { api } = require('../server/monetization/billing-client'), rates = api.rates, now = Date.now;
+        for (const [payments, want] of [[undefined, { open: false, unknown: true }], [{ open: false, ...WORDS }, { open: false, unknown: undefined }]]) {
+            if (payments) billing.state.payments = payments; else delete billing.state.payments;
+            pay._resetProviders();
+            assert.strictEqual((await pay.publicConfig()).payments.open, !payments);
+            try {
+                api.rates = async () => { throw new Error('away'); };
+                Date.now = () => now() + 61_000;
+                const got = await pay.publicConfig();
+                assert.deepStrictEqual([{ open: got.payments.open, unknown: got.payments.unknown }, got.enabled, got.providers.powerchat], [want, false, false]);
+                if (payments) assert.strictEqual(got.payments.title, WORDS.title);
+            } finally { api.rates = rates; Date.now = now; }
+        }
+        delete billing.state.payments;
+        pay._resetProviders();
+        // A Billing that answers without saying so is not a yes: no link, nothing sold, and the screens say they do not know.
+        billing.state.payments = null;
+        assert.strictEqual((await send(0, 'before')).status, 503);
+        pay._resetProviders();
+        cfg = (await call('GET', '/api/payments/config')).json;
+        assert.deepStrictEqual([cfg.enabled, cfg.payments.open, cfg.payments.unknown, cfg.providers.powerchat], [false, false, true, false]);
+        const unsaid = await send(1, 'unsaid');
+        assert.deepStrictEqual([unsaid.status, unsaid.json.code, 'url' in unsaid.json], [503, 'billing_unavailable', false]);
+        delete billing.state.payments;
+        // The rate a balance pays at is Billing's.
+        billing.state.bitsPerUsd = 137; pay._resetProviders();
+        assert.strictEqual((await call('GET', '/api/payments/config')).json.vibesPerUsd, 137);
+        delete billing.state.bitsPerUsd;
+        // Back from PayPal: settled, closed, not confirmed and refused are four different answers.
+        const actions = require('../server/monetization/billing-actions');
+        const { BillingCallError } = require('../server/monetization/billing-client');
+        const real = actions.paypalReturn;
+        const fails = (kind, extra = {}) => async () => { throw new BillingCallError(kind, { detail: 'x', ...extra }); };
+        const outcomes = [[async () => true, 'success'], [async () => false, 'unconfirmed'], [async () => null, 'error'],
+            [fails('refused', { status: 409, code: 'billing.payments_closed' }), 'closed'], [fails('refused', { status: 422, code: 'billing.other' }), 'error'],
+            [fails('unknown'), 'unconfirmed'], [fails('unavailable'), 'unconfirmed']];
+        try {
+            for (const [answer, word] of outcomes) {
+                actions.paypalReturn = answer;
+                const r = await call('GET', '/api/payments/paypal/return?token=T1');
+                assert.strictEqual(r.headers.get('location'), `/?purchase=${word}`);
+            }
+        } finally { actions.paypalReturn = real; }
+        pay._resetProviders();
         await db.setSetting('payments_enabled', 'false');
     });
 

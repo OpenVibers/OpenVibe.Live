@@ -377,6 +377,9 @@
       ]
     },
     "money": {
+      "css": [
+        "/css/features/money.css"
+      ],
       "js": [
         "/js/vibes.js",
         "/js/opencoins.js"

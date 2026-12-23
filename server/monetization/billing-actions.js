@@ -107,6 +107,11 @@ function toLive(err, msgs = {}) {
             return { status: msgs.insufficientStatus || 400, body: { error: m, code: 'insufficient_funds' } };
         }
         case 'billing.self_dealing': return { status: 400, body: { error: msgs.self || 'You cannot send Vibes to yourself', code: 'self_dealing' } };
+        // No payments by any method for now: a decision, with Billing's own words for the screen that asked.
+        case 'billing.payments_closed': {
+            const words = require('./payments').closedWords({ payments: { ...(err.details && err.details.payments), open: false } });
+            return { status: 409, body: { error: detail, code: 'payments_closed', payments: { open: false, ...words } } };
+        }
         case 'billing.frozen': return { status: 503, body: { error: 'Payments, donations and cashouts are paused for maintenance. Nothing was charged — please try again later.', code: 'billing_frozen' } };
         case 'billing.provider_disabled': return { status: 403, body: { error: 'Payments are not enabled', code: 'provider_disabled' } };
         case 'billing.provider_error': return { status: 502, body: { error: 'Payment provider error. Try again.', code: 'provider_error' } };
@@ -285,6 +290,19 @@ async function history(liveUserId, limit = 50, trace = null) {
 // ── Checkout (Buy Vibes) ─────────────────────────────────────
 const PROVIDER = { crypto: 'nowpayments' };
 
+/**
+ * The last step before a payment link leaves Live. Billing refuses a new intent while payments are closed, but a link can
+ * outlive that answer: one built from an intent stored before the close (a repeated request), or while it closed. PowerChat
+ * asks nobody before it takes the money, so Live asks Billing now, not its cache. Only a yes lets a link out: no answer, or
+ * an answer that does not say, is the caller's billing_unavailable.
+ */
+async function assertPaymentsOpen() {
+    const rates = await api.rates();
+    const words = require('./payments').closedWords(rates);
+    if (words && words.unknown) throw new BillingCallError('unavailable', { code: 'billing.payments_unknown', detail: 'Billing did not say that payments are open' });
+    if (words) throw new BillingCallError('refused', { status: 409, code: 'billing.payments_closed', detail: words.message, details: { payments: rates.payments } });
+}
+
 async function checkout(req, { provider, bucks }) {
     const sid = await subjectFor(req.user.id);
     const pc = provider === 'powerchat' ? require('../integrations/powerchat-checkout') : null;
@@ -300,6 +318,7 @@ async function checkout(req, { provider, bucks }) {
     if (pc) {
         const link = await pc.buildBillingPurchaseLink(intent);
         if (!link) return { status: 400, body: { error: 'PowerChat purchases are not available right now' } };
+        await assertPaymentsOpen();
         return {
             status: 200,
             body: {
@@ -309,14 +328,15 @@ async function checkout(req, { provider, bucks }) {
         };
     }
     if (!out.checkout_url) return { status: 502, body: { error: 'Payment provider error. Try again.' } };
+    await assertPaymentsOpen();
     return { status: 200, body: { url: out.checkout_url } };
 }
 
-/** PayPal sends the buyer back with ?token=<PayPal order id>: capture that intent through Billing. */
+/** PayPal sends the buyer back with ?token=<PayPal order id>: capture that intent through Billing. True: settled; false: not yet; null: no such order here. */
 async function paypalReturn(token) {
     const row = await db.getDb().prepare(`SELECT * FROM billing_actions WHERE action IN ('checkout', 'subscribe_intent') AND status = 'done'
         AND (response_json::jsonb -> 'intent' ->> 'provider') = 'paypal' AND (response_json::jsonb -> 'intent' ->> 'provider_ref') = ? ORDER BY id DESC LIMIT 1`).get(String(token || ''));
-    if (!row) return false;
+    if (!row) return null;
     const intentId = JSON.parse(row.response_json).intent.id;
     const { out } = await perform({ action: 'paypal_capture', path: `/intents/${encodeURIComponent(intentId)}/capture`, body: {}, key: `live:paypal_capture:${intentId}`, liveUserId: row.live_user_id });
     return !!(out.intent && out.intent.status === 'settled');
@@ -398,6 +418,7 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
         const intent = out.intent || {};
         const link = await checkout.buildBillingSubscribeLink(intent, streamer.id);
         if (!link) return { status: 400, body: { error: 'PowerChat payments are not available right now' } };
+        await assertPaymentsOpen();
         const totalUsd = (intent.amount_cents || 0) / 100;
         const feeUsd = (intent.fee_cents || 0) / 100;
         return {
@@ -419,6 +440,7 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
         };
         const { out } = await perform({ action: 'subscribe_intent', path: '/intents', body, key: actionKey('subscribe_intent', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         if (!out.checkout_url) return { status: 502, body: { error: 'Payment provider error. Try again.' } };
+        await assertPaymentsOpen();
         return { status: 200, body: { url: out.checkout_url } };
     }
     return { status: 400, body: { error: 'Subscriptions support Stripe or Vibes' } };
@@ -530,7 +552,7 @@ async function adminStatus() {
         const pay = require('./payments');
         const live = {
             bits_per_usd: await pay._num('bucks_per_usd', 100), min_purchase_bits: await pay._num('bucks_min_purchase_bucks', 100),
-            sub_price_cents: Math.round(await pay._num('sub_price_usd', 4.99) * 100), streamer_share_pct: await pay._num('sub_streamer_share_pct', 70),
+            sub_price_cents: Math.round(await pay._num('sub_price_usd', 5) * 100), streamer_share_pct: await pay._num('sub_streamer_share_pct', 70),
             site_route_fee_pct: await pay._num('sub_site_route_fee_pct', 10), min_cashout_bits: config.openvibeBucks.minCashoutBucks, escrow_days: config.openvibeBucks.escrowDays,
         };
         const billingSide = {

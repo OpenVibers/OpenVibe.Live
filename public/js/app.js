@@ -3105,6 +3105,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Covers /popout-chat.html AND the pretty /popout/<user>[/<id>] URLs.
     if (!location.pathname.startsWith('/popout')) {
         routeFromURL();
+        // Back from paying somewhere (?purchase=…, ?sub=…): vibes.js says what came of it.
+        if (/[?&](purchase|sub)=/.test(location.search) && window.ov) ov.load('money').then(() => showCheckoutOutcome()).catch(() => {});
     }
     // Real-user timings and errors, once idle (js/ov-rum.js, server/web/rum.js).
     if (window.ov) (window.requestIdleCallback || setTimeout)(() => ov.loadScript('/js/ov-rum.js'));

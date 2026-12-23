@@ -102,14 +102,16 @@ async function startBilling({ network }) {
     function route(method, path, q, b, res) {
         let m;
         if (method === 'GET' && path === '/rates') {
-            return send(res, 200, { bits_per_usd: 100, min_purchase_bits: 100, subscription: { price_cents: 499, streamer_share_pct: 70, site_route_fee_pct: 10 }, cashout: { min_bits: 500, escrow_days: 14 }, providers: state.providers || { powerchat: true, stripe: true, nowpayments: true } });
+            return send(res, 200, { bits_per_usd: state.bitsPerUsd || 100, min_purchase_bits: 100, subscription: { price_cents: 500, streamer_share_pct: 70, site_route_fee_pct: 10 }, cashout: { min_bits: 500, escrow_days: 14 }, providers: state.providers || { powerchat: true, stripe: true, nowpayments: true }, ...(state.payments === null ? {} : { payments: state.payments || { open: true } }) });
         }
         if (method === 'POST' && path === '/intents') {
+            // Billing's own gate (ops/payments-open.js): no new intent while payments are closed.
+            if (state.payments && state.payments.open === false) return problem(res, 409, 'billing.payments_closed', 'We’re not taking payments yet, on purpose. Nothing was charged.', { details: { payments: state.payments } });
             const kind = b.kind;
             const i = { id: newId('pi'), provider: b.provider, provider_ref: b.provider === 'powerchat' ? null : `prov_${intents.length + 1}`, kind, subject: { type: 'user', id: subject(b.subject) }, streamer: b.streamer ? { type: 'user', id: subject(b.streamer) } : null, bits: kind === 'purchase' ? b.bits : 0, route: kind === 'subscription' ? (b.route === 'direct' ? 'direct' : (b.provider === 'powerchat' ? 'site' : null)) : null, auto_renew: !!b.auto_renew, status: 'created' };
             if (i.streamer && i.streamer.id === i.subject.id) return problem(res, 422, 'billing.self_dealing', 'you cannot subscribe to yourself');
             i.fee_cents = i.route === 'site' ? 50 : 0;
-            i.amount_cents = kind === 'purchase' ? Math.round(b.bits * 1.5) : 499 + i.fee_cents;
+            i.amount_cents = kind === 'purchase' ? Math.round(b.bits * 1.5) : 500 + i.fee_cents;
             if (b.provider === 'powerchat') i.checkout_ref = `${kind === 'purchase' ? 'pcorder' : 'pcsub'}:${i.id}`;
             intents.push(i);
             return send(res, 201, { intent: i, checkout_url: b.provider === 'powerchat' ? null : `https://checkout.test/${i.id}` });
@@ -153,13 +155,13 @@ async function startBilling({ network }) {
         if (method === 'POST' && path === '/subscriptions') {
             const sub = subject(b.subscriber); const str = subject(b.streamer);
             if (sub === str) return problem(res, 422, 'billing.self_dealing', 'you cannot subscribe to yourself');
-            if (bal(credit, sub) < 499) return problem(res, 409, 'billing.insufficient_funds', `insufficient credit: ${bal(credit, sub)} < 499 vibes-bits`, { details: { available: bal(credit, sub), required: 499 } });
-            credit[sub] -= 499; payable[str] = bal(payable, str) + 349;
+            if (bal(credit, sub) < 500) return problem(res, 409, 'billing.insufficient_funds', `insufficient credit: ${bal(credit, sub)} < 500 vibes-bits`, { details: { available: bal(credit, sub), required: 500 } });
+            credit[sub] -= 500; payable[str] = bal(payable, str) + 350;
             let s = subs.find((x) => x.subscriber.id === sub && x.streamer.id === str);
             const end = new Date(Date.now() + 30 * 86_400_000).toISOString();
-            if (!s) { s = { id: newId('sub'), subscriber: { type: 'user', id: sub }, streamer: { type: 'user', id: str }, tier: 1, provider: 'credit', status: 'active', auto_renew: !!b.auto_renew, cancel_at_period_end: false, price_cents: 499, created_at: new Date().toISOString() }; subs.push(s); }
+            if (!s) { s = { id: newId('sub'), subscriber: { type: 'user', id: sub }, streamer: { type: 'user', id: str }, tier: 1, provider: 'credit', status: 'active', auto_renew: !!b.auto_renew, cancel_at_period_end: false, price_cents: 500, created_at: new Date().toISOString() }; subs.push(s); }
             Object.assign(s, { status: 'active', current_period_end: end, auto_renew: !!b.auto_renew });
-            const t = txn({ type: 'subscription', from_subject: sub, to_subject: str, metadata: { cost_bits: 499, share_bits: 349, renewal: false } });
+            const t = txn({ type: 'subscription', from_subject: sub, to_subject: str, metadata: { cost_bits: 500, share_bits: 350, renewal: false } });
             return send(res, 201, { subscription: s, entitlement: { active: true, expires_at: end }, transaction: t });
         }
         if (method === 'POST' && (m = path.match(/^\/subscriptions\/([^/]+)\/cancel$/))) {
@@ -177,7 +179,7 @@ async function startBilling({ network }) {
         }
         if (method === 'GET' && (m = path.match(/^\/tiers\/([^/]+)$/))) {
             // A creator's tier prices (contracts 0.201.0): state.tierOne sets every creator's tier-1 price.
-            return send(res, 200, { streamer: { type: 'user', id: m[1] }, tiers: state.tierOne ? [{ tier: 1, price_cents: state.tierOne, status: 'active' }] : [], default_price_cents: 499, min_price_cents: 100, max_price_cents: 50000, max_tiers: 10 });
+            return send(res, 200, { streamer: { type: 'user', id: m[1] }, tiers: state.tierOne ? [{ tier: 1, price_cents: state.tierOne, status: 'active' }] : [], default_price_cents: 500, min_price_cents: 100, max_price_cents: 50000, max_tiers: 10 });
         }
         if (method === 'GET' && (m = path.match(/^\/balances\/([^/]+)$/))) {
             return send(res, 200, { subject: { type: 'user', id: m[1] }, currency: 'vibes-bits', credit: bal(credit, m[1]), payable: bal(payable, m[1]), pending_payouts: 0, payable_value_cents: bal(payable, m[1]), bits_per_usd: 100 });
