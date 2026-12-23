@@ -343,6 +343,54 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     await foldRun;
     assert.strictEqual(w.refusal.remainingMs(), waitAfterPlan, 'the older fold coming back does not clear the newer wait');
 
+    // ── (3) The wait never outlives a pause's cleanup, and the closing fold is deferred, not dropped ──
+    // Paused and resumed inside a wait: the paused tick still drops the queued intents (as it does with no wait), so
+    // after the resume no bot answers a line the streamer said before pausing.
+    w = mkWorker();
+    planCalls = 0;
+    planImpl = async () => ({ kind: 'refused', status: 429, code: 'quota.exceeded', retryAfterMs: null });
+    await engine._tick(w);
+    assert.strictEqual(w.refusal.remainingMs(), REFUSAL_BASE_MS, 'refused: the wait starts');
+    assert.deepStrictEqual(w.intents.map(i => i.kind), ['streamer'], 'and the streamer intent is kept for later');
+    w.paused = true;
+    await engine._tick(w);
+    assert.deepStrictEqual(w.intents, [], 'a paused tick drops the queued intents, also while waiting');
+    assert.ok(logs.some(l => l.event === 'skip' && l.reason === 'paused') || w.stats.skips > 0, 'the paused tick is a skip');
+    w.paused = false;
+    now += REFUSAL_BASE_MS;
+    planImpl = async () => ({ kind: 'ok', result: {} });
+    await engine._tick(w);
+    assert.strictEqual(planCalls, 2, 'after the wait the director is asked');
+    assert.deepStrictEqual(lastTailIntents, [], 'without the line from before the pause');
+    assert.strictEqual(w.refusal.remainingMs(), 0);
+    // The stream ends during a wait: the closing fold is the worker's last one (the worker is gone after the stop), so
+    // it is held until the wait is over and then sent once; never during the wait, never after a Kill.
+    const later = [];
+    engine._later = (fn, ms) => { later.push({ fn, ms }); };
+    engine._queueAiCount = async () => {};
+    db.closeAllAiViewerThreads = async () => {};
+    foldImpl = async () => ({ kind: 'ok', result: {} });
+    for (const killed of [false, true]) {
+        w = mkWorker();
+        w.scheduler.stop = () => {};
+        w.botLines.set(1, ['one', 'two', 'three']);
+        foldCalls = 0; later.length = 0;
+        w.refusal.refused(w.refusal.begin(), null);
+        await engine.stopForStream(w.streamId);
+        await flush();
+        assert.strictEqual(foldCalls, 0, 'no fold run is sent during the wait, not even the closing one');
+        assert.strictEqual(later.length, 1, 'the closing fold is held, not dropped');
+        assert.strictEqual(later[0].ms, REFUSAL_BASE_MS, 'until the wait is over');
+        now += REFUSAL_BASE_MS;
+        const realKill = engine._killActive;
+        if (killed) engine._killActive = async () => true;
+        later[0].fn();
+        await flush();
+        engine._killActive = realKill;
+        assert.strictEqual(foldCalls, killed ? 0 : 1, killed ? 'a Kill meanwhile still stops it' : 'then it runs once');
+        assert.strictEqual(later.length, 1, 'and is held only once');
+    }
+
     assert.strictEqual(posts, 0, 'nothing was posted to chat');
     engine.workers.delete(9681);
     console.log('ai-viewers-refusal-backoff: per-run hints, every admission fenced, older successes never clear newer waits, intents kept');

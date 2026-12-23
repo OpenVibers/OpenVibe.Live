@@ -684,6 +684,8 @@ class AiViewersEngineV3 {
         if (w.mode === 'replies_only') ms *= 2;
         return Math.max(ms, this._refusal(w).remainingMs());
     }
+    /** A one-off timer that never keeps the process alive (the held closing fold). */
+    _later(fn, ms) { const t = setTimeout(fn, ms); if (t && t.unref) t.unref(); return t; }
     /** The worker's wait after a refused AI run (created on first use for workers built elsewhere). */
     _refusal(w) { return w.refusal || (w.refusal = createRefusalBackoff()); }
     /**
@@ -722,9 +724,6 @@ class AiViewersEngineV3 {
             if (!this._isCurrent(w)) return;
             if (freshStream) w.stream = freshStream;
             if (!w.stream || !w.stream.is_live) { await this._stopOwn(w); return; }
-            // AI refused the last run: send it nothing (no vision, no director) until the wait is over; intents stay.
-            const refusedMs = this._refusal(w).remainingMs();
-            if (refusedMs > 0) { this._logSkip(w, `AI refused the last run, next try in ${Math.ceil(refusedMs / 1000)}s`); return; }
             const hardIntents = w.intents.filter(i => !i.soft);
             const st = await budget.status(w.userId);
             if (!await this._stillOwned(w)) return;
@@ -737,6 +736,10 @@ class AiViewersEngineV3 {
             }
             if (st.mode === 'streamer_only' && !hardIntents.some(i => i.kind === 'streamer')) { w.intents = []; this._logSkip(w, 'budget: streamer replies only'); return; }
             if (st.mode === 'replies_only') w.intents = w.intents.filter(i => !i.soft ? true : i.kind === 'viewer');
+            // AI refused the last run: send it nothing (no vision, no director) until the wait is over; intents stay.
+            // Checked after the pause/quiet/budget cleanup above, so a pause inside a wait still drops the old intents.
+            const refusedMs = this._refusal(w).remainingMs();
+            if (refusedMs > 0) { this._logSkip(w, `AI refused the last run, next try in ${Math.ceil(refusedMs / 1000)}s`); return; }
 
             // Vision: look at the screen through the shared memory pipeline when it is stale.
             await this._maybeVision(w, hardIntents.length > 0);
@@ -974,8 +977,17 @@ class AiViewersEngineV3 {
             return true;
         };
         try {
-            // AI refused a run of this worker: the fold waits too (its lines stay in botLines for the next fold).
-            if (this._refusal(w).remainingMs() > 0) return;
+            // AI refused a run of this worker: the fold waits too (its lines stay in botLines for the next fold). The
+            // closing fold of a stopped worker has no next fold, so it is held once until the wait is over (allowed()
+            // still fences it then: Kill, Pause, a fold-disabling stop).
+            const heldMs = this._refusal(w).remainingMs();
+            if (heldMs > 0) {
+                if (!requireCurrent && !w.closingFoldHeld) {
+                    w.closingFoldHeld = true;
+                    this._later(() => { this._fold(w, { requireCurrent: false }).catch(() => {}); }, heldMs);
+                }
+                return;
+            }
             if (!await allowed()) return;
             const provider = await this._providerFor(w);
             if (!await allowed()) return;
