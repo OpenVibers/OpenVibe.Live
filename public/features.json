@@ -463,6 +463,7 @@
         "/shared/kit.css"
       ],
       "js": [
+        "/shared/kit.js",
         "/js/recap.js"
       ]
     },
