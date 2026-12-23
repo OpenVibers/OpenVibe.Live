@@ -1151,9 +1151,11 @@ function _homeHero(html, batch, stats) {
         const audience = batch.audiences[0];
         const quip = batch.quips[0];
         if (audience) {
+            const activity = homeCopy.activity(batch.activities, audience);
+            const compact = homeCopy.compactActivity(activity) ? ' data-compact' : '';
             html = html.replace('id="hero-tagline-static"', 'id="hero-tagline-static" class="is-standby" aria-hidden="true"')
                 .replace('id="hero-tagline-generated" hidden', 'id="hero-tagline-generated"')
-                .replace('id="hero-activity">Live streaming<', () => `id="hero-activity">${esc(homeCopy.activity(batch.activities, audience))}<`)
+                .replace('id="hero-activity">Live streaming<', () => `id="hero-activity"${compact}>${esc(activity)}<`)
                 .replace('<span class="hero-rotate" id="hero-rotate"></span>', () =>
                     `<span class="hero-rotate" id="hero-rotate">${esc(audience)}</span>`);
         }

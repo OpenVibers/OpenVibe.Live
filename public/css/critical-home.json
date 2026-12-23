@@ -10,6 +10,7 @@
  "selectors": [
   "#page-home",
   "#page-home .hero",
+  "#page-home .hero #hero-tagline-generated .hero-activity[data-compact]",
   "#page-home .hero .hero-brand",
   "#page-home .hero .hero-latest",
   "#page-home .hero .hero-philosophy-links",
