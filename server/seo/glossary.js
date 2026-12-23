@@ -13,7 +13,7 @@ const STALE_MS = 24 * 60 * 60 * 1000;
 const TIMEOUT_MS = 4000;
 const DEFAULT_SUMMARY = 'Official page on the OpenVibe network.';
 const SUMMARY_FIXES = {
-    'vods-clips': 'Recordings and clips of recorded streams (browser, WHIP and RTMP; JSMPEG streams are not recorded).',
+    'vods-clips': 'Recordings and clips of recorded streams (browser, WHIP, RTMP and JSMPEG).',
 };
 
 // The Live terms the registry curates; shown only if Network cannot be reached and nothing is cached yet.
