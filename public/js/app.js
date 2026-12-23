@@ -1663,6 +1663,10 @@ function routeFromURL() {
         // Channels, VODs and clips through OpenVibe.Search (public/js/app-search.js).
         showPage('search');
         whenRouteReady('search', () => loadSearchPage());
+    } else if (segments.length === 2 && segments[0] === 'u' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(segments[1])) {
+        // A person's fixed address (notifications, copied channel links). A full load is sent on by the server
+        // (server/auth/usernames.js); inside the app it is looked up here, so a tap costs no page load and no playing stream.
+        openChannelBySubject(segments[1]);
     } else if ((segments[0] === 'vod' || segments[0] === 'clip') && segments[1]) {
         // Recordings and clips are watched on openvibe.video (the server 301s these paths too).
         const _t = parseFloat(new URLSearchParams(window.location.search).get('t'));
@@ -1778,6 +1782,16 @@ function routeFromURL() {
 }
 
 /** The page for an address no route knows (or a channel nobody has): say so, and offer the way back in. */
+/** /u/usr_… opened inside the app: the channel under its current name, in the same history entry. */
+async function openChannelBySubject(subject) {
+    const at = location.pathname;
+    let name = '', gone = false;
+    try { name = (await api(`/streams/channel/by-subject/${subject}`))?.channel?.username || ''; } catch (e) { gone = !!e && e.status === 404; }
+    if (location.pathname !== at) return;   // they went somewhere else while it was looked up
+    if (normalizeChannelUsername(name)) return navigate(channelPath(name) + location.search + location.hash, true);
+    showNotFound(gone || name ? { title: 'This channel is not here' } : { title: 'Could not open this channel', message: 'The channel did not load. Check your connection and try again.' });
+}
+
 function showNotFound({ title = 'Page not found', message = 'Nothing lives at this address. The link may be mistyped, or what it pointed to was removed or made private.' } = {}) {
     const el = document.getElementById('page-not-found');
     if (el) {
