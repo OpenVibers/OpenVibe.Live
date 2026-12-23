@@ -20,7 +20,7 @@ let shared = null;
 try { shared = require('openvibe-shared/sw'); } catch { /* the pin that carries the shared helper has not landed yet */ }
 
 /**
- * What a page hints, by content hash: the first paint CSS only. The shell's scripts are deferred, so the first paint never
+ * What a page hints, by hashed filename: the first paint CSS only. The shell's scripts are deferred, so the first paint never
  * waits for them, but preloaded they took the line from the CSS it does wait for: on a throttled phone (1.6 Mbps, 4x CPU,
  * interleaved runs against production, 2026-11-19) the home painted at 2,272 ms without them against 2,560 ms with them.
  * The page names them itself a moment later, and the shared worker (manifest() below) keeps them for the next visit.

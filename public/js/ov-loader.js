@@ -11,10 +11,30 @@
     var cfg = { v: {}, features: {}, routes: [] };
     try { cfg = JSON.parse(document.getElementById('ov-assets').textContent) || cfg; } catch (e) { /* plain checkout without the server: load unversioned */ }
 
+    function hashed(p) {
+        var h = cfg.v && cfg.v[p];
+        if (!h) return p;
+        return p.replace(/(\.[^./?#]+)(?=[?#]|$)/, function (ext) { return '.' + h + ext; });
+    }
+    // The server emits hashed filenames and the manifest keeps logical→hash; hand the runtime hashed paths so its
+    // adoptExisting() matches the tags already in the page (no duplicate injection) and dynamic loads use the filename.
+    function hashedFeatures(features) {
+        var out = {};
+        Object.keys(features || {}).forEach(function (name) {
+            var f = features[name] || {};
+            var copy = {};
+            Object.keys(f).forEach(function (k) {
+                copy[k] = (k === 'js' || k === 'css' || k === 'deferCss') ? (f[k] || []).map(hashed) : f[k];
+            });
+            out[name] = copy;
+        });
+        return out;
+    }
     var ov = OVWebRuntime.create({
-        features: cfg.features || {},
+        features: hashedFeatures(cfg.features || {}),
         routes: cfg.routes || [],
         versions: cfg.v || {},
+        url: hashed,
         // Rules split out of style.css go where they used to be in the cascade: right after style.css
         // (above the anchor). Stylesheets that were always separate files go last. server/web/assets.js
         // (isEarlyCss) applies the same rule to the first response.

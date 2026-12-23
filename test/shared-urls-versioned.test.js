@@ -17,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const vm = require('vm');
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-shared-urls-'));
 const pub = path.join(base, 'public');
@@ -42,6 +43,33 @@ assert.ok(!('/shared/ov-window.js' in m), 'a Shared file that is not there is no
 const html = assets.rewriteHtml(fs.readFileSync(path.join(pub, 'index.html'), 'utf8'));
 const block = JSON.parse(/<script type="application\/json" id="ov-assets">([\s\S]*?)<\/script>/.exec(html)[1]);
 assert.strictEqual(block.v['/shared/ov-home.js'], m['/shared/ov-home.js'], 'the page carries it to ov.url()');
+assert.ok(html.includes(`/js/app.${sha('console.log("app");')}.js"`), 'documents name hashed filenames, not ?v=');
+
+// The browser loader hands the runtime hashed paths so adoptExisting() matches the server tags (no duplicate
+// injection) and dynamic loads (ov.url, features, fragments) use hashed filenames too.
+{
+    const source = fs.readFileSync(path.join(__dirname, '..', 'public/js/ov-loader.js'), 'utf8');
+    let options = null;
+    const runtime = { load() {}, boot() {}, installStubs() {}, url(p) { return p; } };
+    const win = {};
+    const manifestBlock = {
+        v: { '/shared/ov-home.js': m['/shared/ov-home.js'], '/js/chat.js': sha('console.log("app");'), '/fragments/channel.html': 'a'.repeat(12) },
+        features: { homeFeedGlimpse: { js: ['/shared/ov-home.js'] }, chat: { js: ['/js/chat.js'] } },
+        routes: [],
+    };
+    const doc = { getElementById: (id) => (id === 'ov-assets' ? { textContent: JSON.stringify(manifestBlock) } : null) };
+    const OVWebRuntime = { create(o) { options = o; return runtime; } };
+    win.OVWebRuntime = OVWebRuntime;
+    const ctx = vm.createContext({ window: win, document: doc, OVWebRuntime, location: { search: '' }, localStorage: { getItem: () => null }, console });
+    vm.runInContext(source, ctx);
+    assert.ok(options, 'the loader created the runtime');
+    assert.strictEqual(options.features.homeFeedGlimpse.js[0], `/shared/ov-home.${m['/shared/ov-home.js']}.js`, 'feature scripts are hashed for adoptExisting');
+    assert.strictEqual(options.features.chat.js[0], `/js/chat.${sha('console.log("app");')}.js`);
+    assert.strictEqual(options.url('/shared/ov-home.js'), `/shared/ov-home.${m['/shared/ov-home.js']}.js`, 'ov.url emits a hashed filename');
+    assert.strictEqual(options.url(`/shared/ov-home.${m['/shared/ov-home.js']}.js`), `/shared/ov-home.${m['/shared/ov-home.js']}.js`, 'an already-hashed path is unchanged');
+    assert.strictEqual(options.url('/fragments/channel.html'), '/fragments/channel.aaaaaaaaaaaa.html', 'fragments are hashed too');
+    assert.strictEqual(options.url('/not/in/manifest.js'), '/not/in/manifest.js', 'an unknown path is unchanged');
+}
 
 // 2. Every /shared/*.js a script under public/js loads by itself goes through ov.url() and is in the list.
 const listed = new Set(assets.SHARED_LOADED);

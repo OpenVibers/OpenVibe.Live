@@ -34,12 +34,15 @@ const social = require('openvibe-shared/social');
 
     await check('/shared/social/<id>.jpg answers the JPEG; its own hash is immutable, anything else is not', async () => {
         const url = social.url('live-rundown');
-        const r = await get(url);
+        const hashedUrl = require('../server/web/assets').hashedSharedUrl(url);
+        assert.match(hashedUrl, /^\/shared\/social\/live-rundown\.[0-9a-f]{12}\.jpg$/);
+        const r = await get(hashedUrl);
         assert.strictEqual(r.status, 200);
         assert.strictEqual(r.headers['content-type'], 'image/jpeg');
         assert.strictEqual(r.body.readUInt16BE(0), 0xffd8, 'a JPEG');
         assert.match(r.headers['cache-control'], /immutable/);
         assert.ok(r.headers['cdn-cache-control'], 'the CDN keeps it too');
+        assert.match((await get(url)).headers['cache-control'], /immutable/, 'the one-release ?v= alias of the current hash is immutable too');
         const plain = await get('/shared/social/live.jpg');
         assert.strictEqual(plain.status, 200);
         assert.ok(!/immutable/.test(plain.headers['cache-control']), 'no hash: revalidated');

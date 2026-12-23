@@ -159,7 +159,7 @@ const SITE_NAME = 'OpenVibe.Live';
 // card for the big pages. They replaced /og-image.png (a logo on purple, "Free & Open Live Streaming") on 2026-10-20,
 // after a friend said openvibe.quest's preview "looks way cooler than openvibe.live".
 const social = require('openvibe-shared/social');
-const shareCard = (id) => social.url(id) || social.url('live') || '/og-image.png';
+const shareCard = (id) => require('../web/assets').hashedSharedUrl(social.url(id) || social.url('live') || '/og-image.png');
 const DEFAULT_OG_IMAGE = shareCard('live');
 const LIST_CARDS = { content: 'live-content', vods: 'live-content', clips: 'live-content', pastes: 'live-content', moments: 'live-moments' };
 

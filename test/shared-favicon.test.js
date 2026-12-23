@@ -19,6 +19,13 @@ const appIcon = require('openvibe-shared/app-icon');
         assert.match(named.type, /^image\/svg\+xml/);
         assert.strictEqual(named.body, appIcon.favicon({ site: 'live' }), "Live's own icon (the red light)");
         assert.match(named.cache, /immutable/);
+        const parsedFavicon = appIcon.faviconUrl('live').match(/^\/shared\/favicon\/(live\.svg)\?v=([0-9a-f]{12})$/);
+        if (parsedFavicon) {
+            const hashed = await get(`/shared/favicon/live.${parsedFavicon[2]}.svg`);
+            assert.strictEqual(hashed.status, 200);
+            assert.strictEqual(hashed.body, appIcon.favicon({ site: 'live' }));
+            assert.match(hashed.cache, /immutable/, 'the hashed favicon filename is immutable too');
+        }
         // fetch cannot set Host (this server is 127.0.0.1): the network's icon; Shared's own tests choose by host.
         const ico = await get('/shared/favicon.ico');
         assert.strictEqual(ico.status, 200);

@@ -3,8 +3,9 @@
  *
  * Builds a throwaway release layout — base/releases/{old,new}/public — points the module at the new
  * release, and checks the three promises the module makes:
- *   1. documents name each asset by the hash of its current bytes, with no manual counters;
- *   2. only a matching hash is served immutable; a stale or legacy ?v= is no-cache;
+ *   1. documents name each asset by the hash of its current bytes in the FILENAME, with no manual counters;
+ *   2. only a matching hashed filename (or the one-release ?v= alias) is served immutable; a stale or legacy
+ *      query URL is no-cache and can never pin wrong bytes;
  *   3. a hash from the previous release is served from that release, so HTML rendered before a
  *      deploy never runs JS from after it.
  *
@@ -59,9 +60,9 @@ async function check(name, fn) {
 
     await check('documents replace manual counters with content hashes, and leave unknown files alone', () => {
         const { html } = assets.document('index.html');
-        assert.ok(html.includes(`/css/style.css?v=${CSS}"`), html);
-        assert.ok(html.includes(`"/js/app.js?v=${NEW}"`), html);
-        assert.ok(html.includes(`'/js/app.js?v=${NEW}'`), 'quoted paths inside inline scripts are versioned too');
+        assert.ok(html.includes(`/css/style.${CSS}.css"`), html);
+        assert.ok(html.includes(`"/js/app.${NEW}.js"`), html);
+        assert.ok(html.includes(`'/js/app.${NEW}.js'`), 'quoted paths inside inline scripts are versioned too');
         assert.ok(html.includes('"/js/missing.js"'));
         assert.ok(!html.includes('v=216') && !html.includes('v=9'));
     });
@@ -89,7 +90,7 @@ async function check(name, fn) {
         await new Promise((r) => setTimeout(r, 2100));
         const after = assets.document('index.html');
         assert.notStrictEqual(after.version, before);
-        assert.ok(after.html.includes(`/css/style.css?v=${sha('body{color:blue}')}`));
+        assert.ok(after.html.includes(`/css/style.${sha('body{color:blue}')}.css`));
         assert.notStrictEqual(assets.clientRelease(), releaseBefore, 'any changed asset is a new client release');
         assert.ok(after.html.includes(`"release":"${assets.clientRelease()}"`), 'and the shell carries it');
     });
@@ -109,40 +110,50 @@ async function check(name, fn) {
         }).on('error', reject);
     });
 
-    await check('current hash → immutable at the browser and the CDN', async () => {
-        const r = await get(`/js/app.js?v=${NEW}`);
+    await check('current hashed filename → immutable at the browser and the CDN', async () => {
+        const r = await get(`/js/app.${NEW}.js`);
         assert.strictEqual(r.body, 'console.log("new");');
         assert.match(r.headers['cache-control'], /immutable/);
         assert.match(r.headers['cdn-cache-control'], /immutable/);
+        const alias = await get(`/js/app.js?v=${NEW}`);
+        assert.strictEqual(alias.body, 'console.log("new");');
+        assert.match(alias.headers['cache-control'], /immutable/, 'the one-release ?v= alias of the current hash still works');
     });
 
-    await check('previous release hash → the previous bytes, immutable', async () => {
-        const r = await get(`/js/app.js?v=${OLD}`);
+    await check('previous release hashed filename → the previous bytes, immutable', async () => {
+        const r = await get(`/js/app.${OLD}.js`);
         assert.strictEqual(r.body, 'console.log("old");');
         assert.match(r.headers['cache-control'], /immutable/);
         assert.strictEqual(r.headers['x-ov-asset'], 'previous-release');
+        const alias = await get(`/js/app.js?v=${OLD}`);
+        assert.strictEqual(alias.body, 'console.log("old");');
+        assert.strictEqual(alias.headers['x-ov-asset'], 'previous-release');
     });
 
-    await check('legacy counter or unknown hash → current bytes, never cacheable at the edge', async () => {
-        for (const v of ['184', 'deadbeef0000', '']) {
-            const r = await get(`/js/app.js${v ? '?v=' + v : ''}`);
-            assert.strictEqual(r.body, 'console.log("new");');
-            assert.strictEqual(r.headers['cache-control'], 'no-cache');
-            assert.strictEqual(r.headers['cdn-cache-control'], 'no-store');
+    await check('legacy counter, unknown or conflicting hash → current bytes, never cacheable or immutable', async () => {
+        for (const [p, expectImmutable] of [
+            ['/js/app.js?v=184', false], ['/js/app.js?v=deadbeef0000', false], ['/js/app.js', false],
+            [`/js/app.${'0'.repeat(12)}.js`, false], [`/js/app.${OLD}.js?v=${NEW}`, false],
+        ]) {
+            const r = await get(p);
+            assert.strictEqual(r.body, 'console.log("new");', p);
+            assert.strictEqual(r.headers['cache-control'], 'no-cache', p);
+            assert.strictEqual(r.headers['cdn-cache-control'], 'no-store', p);
+            assert.ok(!r.headers['cache-control'].includes('immutable') && !expectImmutable, `${p}: a stale query or unknown hash never pins wrong bytes`);
         }
     });
 
     await check('channel JS and CSS are minified before hashing, including prior release bytes', async () => {
         const jsHash = assets.hashOf('/js/app-channel.js');
-        const current = await get(`/js/app-channel.js?v=${jsHash}`);
+        const current = await get(`/js/app-channel.${jsHash}.js`);
         assert.ok(current.body.length < fs.readFileSync(path.join(rel('new'), 'js', 'app-channel.js')).length);
         assert.strictEqual(sha(current.body), jsHash, 'the URL hashes the served bytes');
         assert.match(current.headers['cache-control'], /immutable/);
         const cssHash = assets.hashOf('/css/features/channel.css');
-        const css = await get(`/css/features/channel.css?v=${cssHash}`);
+        const css = await get(`/css/features/channel.${cssHash}.css`);
         assert.strictEqual(sha(css.body), cssHash);
         const oldHash = sha(require('esbuild').transformSync(fs.readFileSync(path.join(rel('old'), 'js', 'app-channel.js'), 'utf8'), { loader: 'js', minify: true, target: 'es2020', legalComments: 'inline' }).code);
-        const old = await get(`/js/app-channel.js?v=${oldHash}`);
+        const old = await get(`/js/app-channel.${oldHash}.js`);
         assert.strictEqual(sha(old.body), oldHash);
         assert.strictEqual(old.headers['x-ov-asset'], 'previous-release');
     });

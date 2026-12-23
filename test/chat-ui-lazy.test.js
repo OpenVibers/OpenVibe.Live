@@ -47,20 +47,21 @@ for (const gone of ['<script src="/js/chat.js', '<script src="/js/chat-shared.js
 ok('the home page ships neither the chat scripts nor the chat stylesheet');
 
 // The pages that have chat ask for it.
+const tagFor = (a, kind = 'script') => (kind === 'link' ? `<link rel="stylesheet" href="${assets.versioned(a)}"` : `<script src="${assets.versioned(a)}"`);
 for (const [url, want] of [['/chat', '/js/app-chatpage.js'], ['/broadcast', '/js/broadcast.js']]) {
     const html = assets.renderRoute(doc, url);
-    assert.ok(html.includes('<script src="/js/chat.js?v='), `${url} should load the chat UI`);
-    assert.ok(html.includes('<script src="/js/chat-shared.js?v='), `${url} should load chat-shared.js`);
-    assert.ok(html.includes(`<script src="${want}?v=`), `${url} should load ${want}`);
-    assert.ok(html.indexOf('/js/chat.js?') < html.indexOf(`${want}?`), `${url}: the chat UI comes before ${want}`);
+    assert.ok(html.includes(tagFor('/js/chat.js')), `${url} should load the chat UI`);
+    assert.ok(html.includes(tagFor('/js/chat-shared.js')), `${url} should load chat-shared.js`);
+    assert.ok(html.includes(tagFor(want)), `${url} should load ${want}`);
+    assert.ok(html.indexOf(assets.versioned('/js/chat.js')) < html.indexOf(assets.versioned(want)), `${url}: the chat UI comes before ${want}`);
 }
 ok('the chat and broadcast pages load the chat UI, and it comes first');
 // A channel page draws first (12-15: 673 KB of chat ran before the channel could draw): the chat UI is prefetched by its
 // hash and runs when the channel first starts chat (its initChat stub); test/channel-chat-later.test.js has the rest.
 {
     const html = assets.renderRoute(doc, '/@someone');
-    assert.ok(html.includes('<script src="/js/app-channel.js?v='), '/@someone runs app-channel.js');
-    assert.ok(!html.includes('<script src="/js/chat.js?v=') && html.includes('<link rel="prefetch" as="script" href="/js/chat.js?v='), '/@someone prefetches the chat UI instead of running it first');
+    assert.ok(html.includes(tagFor('/js/app-channel.js')), '/@someone runs app-channel.js');
+    assert.ok(!html.includes(tagFor('/js/chat.js')) && html.includes(`<link rel="prefetch" as="script" href="${assets.versioned('/js/chat.js')}"`), '/@someone prefetches the chat UI instead of running it first');
     assert.ok(CHAT_UI.stubs.includes('initChat'), "the channel's first initChat runs it");
 }
 ok('a channel page prefetches the chat UI and runs it on the first initChat');

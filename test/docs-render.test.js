@@ -95,7 +95,7 @@ const described = renderPage({ name: 'go-live-in-your-browser', title: 'Go live'
 assert.ok(described.includes('<meta name="description" content="Start in your browser &amp; go.">'), described.slice(0, 900));
 assert.ok(described.includes('<meta property="og:url" content="https://openvibe.live/docs/go-live-in-your-browser">'));
 // A shared docs link has the site's card (openvibe-shared/social), not a bare preview.
-assert.match(described, /<meta property="og:image" content="https:\/\/openvibe\.live\/shared\/social\/live\.jpg\?v=[0-9a-f]+">/);
+assert.match(described, /<meta property="og:image" content="https:\/\/openvibe\.live\/shared\/social\/live\.[0-9a-f]{12}\.jpg">/);
 assert.ok(described.includes('<meta name="twitter:card" content="summary_large_image">'));
 assert.ok(!renderPage({ name: 'x', title: 'X', html: '<h2>no paragraph</h2>', headings: [] }).includes('name="description"'), 'no paragraph, no description');
 assert.ok(shell.includes('<link rel="icon" type="image/svg+xml" href="/assets/logo.svg">'));

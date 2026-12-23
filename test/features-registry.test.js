@@ -77,7 +77,7 @@ const doc = assets.document('index.html').html;
 const cases = [['/', ['/js/app-home.js', '/css/features/home.css'], null], ['/broadcast', ['/js/broadcast.js', '/css/features/broadcast.css'], 'broadcast'], ['/@someone', ['/js/app-channel.js', '/js/stream-player.js'], 'channel'], ['/documentation', ['/js/app-docs.js'], 'documentation']];
 for (const [url, expectAssets, frag] of cases) {
     const html = assets.renderRoute(doc, url);
-    for (const a of expectAssets) assert.ok(html.includes(a.endsWith('.css') ? `<link rel="stylesheet" href="${a}?v=` : `<script src="${a}?v=`), `${url} should include ${a}`);
+    for (const a of expectAssets) assert.ok(html.includes(assets.versioned(a)), `${url} should include ${a} (${assets.versioned(a)})`);
     if (frag) {
         assert.ok(html.includes(`data-fragment="${frag}" data-fragment-loaded="1"`), `${url} should inline the ${frag} fragment`);
         assert.ok(!html.includes(`<!--ov:fragment:${frag}-->`), `${url}: fragment marker should be replaced`);
