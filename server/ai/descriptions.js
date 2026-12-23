@@ -261,15 +261,25 @@ async function clipVtt(clip) {
     const end = Number(clip.end_time) || (start + (Number(clip.duration_seconds) || 0));
     const duration = Number(clip.duration_seconds) || Math.max(0, end - start);
     if (!(duration > 0)) return '';
-    let rows = [];
-    let memories = [];
-    // A failed read is not silence: no track, rather than one placed as if nobody spoke (vodVtt answers the same).
-    try { rows = await db.getTimeline(Number(clip.stream_id), { limit: 20000 }) || []; } catch { return ''; }
-    try { memories = await db.getStreamMemories(Number(clip.stream_id)) || []; } catch { return ''; }
+    const streamId = Number(clip.stream_id);
+    let memories;
+    try { memories = await db.getStreamMemories(streamId) || []; } catch { return ''; }
     if (!memories.length) return '';
-    const speech = rows
-        .filter((r) => r.kind === 'speech' && Number(r.start_sec) <= end + 1 && Number(r.end_sec == null ? r.start_sec : r.end_sec) >= start - 1)
-        .map((r) => ({ start: Math.max(0, Number(r.start_sec) - start), end: Math.max(0, Number(r.end_sec == null ? r.start_sec + 2 : r.end_sec) - start) }));
+    // The speech is not known, so no track (vodSpeech asks the same): audio still waiting for the transcriber, a read
+    // that failed (strict: getTimeline otherwise answers [] for a failed query) or reached its cap before the clip's
+    // end, or a spoken line up to the clip's end with no start or end. Only speech is read, up to the clip's end, so
+    // a long stream's other rows cannot fill the cap ahead of the clip's own lines.
+    if (require('./stream-audio').hasPendingAudio(streamId)) return '';
+    const CAP = 20000;
+    let rows;
+    try { rows = await db.getTimeline(streamId, { kind: 'speech', to: end + 1, limit: CAP, strict: true }) || []; } catch { return ''; }
+    if (rows.length >= CAP) return '';
+    const speech = [];
+    for (const r of rows) {
+        const s = timeOf(r.start_sec), e = timeOf(r.end_sec);
+        if (s == null || e == null || !(e > s)) return '';
+        if (s <= end + 1 && e >= start - 1) speech.push({ start: Math.max(0, s - start), end: Math.max(0, e - start) });
+    }
     const notes = memories
         .filter((m) => Number(m.offset_seconds) >= start - 1 && Number(m.offset_seconds) <= end + 1)
         .map((m) => ({ at: Math.max(0, Number(m.offset_seconds) - start), text: m.description }));

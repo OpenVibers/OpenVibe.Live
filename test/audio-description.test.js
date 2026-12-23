@@ -46,6 +46,11 @@ const VODS = {
 const CLIPS = {
     200: { id: 200, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Public clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
     201: { id: 201, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Private clip', visibility: 'private', is_public: 0, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
+    // A clip over a spoken line with no end (stream 506), and a clip late in a stream whose timeline holds 20000 sound
+    // rows before it (stream 512).
+    202: { id: 202, app_id: 'live', user_id: 3, stream_id: 506, title: 'No end, clipped', visibility: 'public', is_public: 1, status: 'ready', start_time: 0, end_time: 20, duration_seconds: 20 },
+    203: { id: 203, app_id: 'live', user_id: 3, stream_id: 512, title: 'Late in a long stream', visibility: 'public', is_public: 1, status: 'ready', start_time: 1000, end_time: 1012, duration_seconds: 12 },
+    204: { id: 204, app_id: 'live', user_id: 3, stream_id: 513, title: 'After 20000 lines', visibility: 'public', is_public: 1, status: 'ready', start_time: 1000, end_time: 1012, duration_seconds: 12 },
 };
 
 function cuesOf(vtt) {
@@ -73,7 +78,7 @@ function cuesOf(vtt) {
     const alice = 3;
     for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream'], [502, 'Two views'], [503, 'Re-pointed'],
         [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending'],
-        [510, 'Part two'], [511, 'Joined, described']]) {
+        [510, 'Part two'], [511, 'Joined, described'], [512, 'Long stream'], [513, 'Talkative stream']]) {
         await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'irl', 'rtmp', 1, ov_now())`)
             .run(id, alice, title);
     }
@@ -350,6 +355,42 @@ function cuesOf(vtt) {
         assert.strictEqual((await get('/api/vods/111/descriptions.vtt')).status, 404, 'audio waiting for the transcriber: no track yet');
     } finally { audio.purgeSpool(509); }
     assert.strictEqual((await get('/api/vods/111/descriptions.vtt')).status, 200, 'transcribed to the end: described');
+
+    // The real read failing (not a stub that throws): getTimeline answers [] on a failed query unless asked to be
+    // strict, so a clip used to be described as if nobody spoke. Neither the VOD nor the clip has a track then.
+    await db.run('ALTER TABLE stream_timeline_events RENAME TO stream_timeline_events_away');
+    try {
+        assert.strictEqual((await get('/api/vods/100/descriptions.vtt')).status, 404, 'the timeline query fails: no VOD track');
+        assert.strictEqual((await get('/api/clips/200/descriptions.vtt')).status, 404, 'the timeline query fails: no clip track');
+    } finally { await db.run('ALTER TABLE stream_timeline_events_away RENAME TO stream_timeline_events'); }
+    assert.strictEqual((await get('/api/clips/200/descriptions.vtt')).status, 200, 'the query works again: the clip track is back');
+
+    // A clip asks the same questions of its speech as the VOD (vodSpeech): audio still waiting for the transcriber, or
+    // a spoken line with no end over the clip, is speech that is not known, so no track rather than a guessed one.
+    fs.mkdirSync(audio.spoolDir(500), { recursive: true });
+    fs.writeFileSync(require('path').join(audio.spoolDir(500), 'seg-000003.wav'), '');
+    try {
+        assert.strictEqual((await get('/api/clips/200/descriptions.vtt')).status, 404, 'a clip whose stream audio waits for the transcriber: no track yet');
+    } finally { audio.purgeSpool(500); }
+    assert.strictEqual((await get('/api/clips/200/descriptions.vtt')).status, 200, 'transcribed: the clip is described');
+    assert.strictEqual((await get('/api/clips/202/descriptions.vtt')).status, 404, 'a clip over a spoken line with no end: no track');
+
+    // A clip late in a long stream: 20000 sound rows before it used to fill the read's cap, so its own speech (stream
+    // 1000-1006 s) was never seen and the lamp was told at 1 s, over the streamer. Now only speech is read.
+    await db.run(`INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, label, confidence)
+        SELECT 512, 3, 'sound', g * 0.04, g * 0.04 + 0.02, 'Music', 0.5 FROM generate_series(0, 19999) AS g`);
+    await db.addTimelineEvents([{ stream_id: 512, user_id: alice, kind: 'speech', start_sec: 1000, end_sec: 1006, text: 'Let me show you the lamp.' }]);
+    await db.addStreamMemory({ stream_id: 512, user_id: alice, offset_seconds: 1001, description: 'A lamp turns on.' });
+    const late = await get('/api/clips/203/descriptions.vtt');
+    assert.strictEqual(late.status, 200);
+    assert.deepStrictEqual(cuesOf(late.body).map((c) => [c.text, c.start]), [['A lamp turns on.', 6.35]], 'told after the line ends, not over it');
+    // 20000 spoken lines before the clip: the read reaches its cap before the clip's own line, so that line is not
+    // known. No track, rather than the lamp told at 1 s over the streamer.
+    await db.run(`INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, text)
+        SELECT 513, 3, 'speech', g * 0.04, g * 0.04 + 0.02, 'word' FROM generate_series(0, 19999) AS g`);
+    await db.addTimelineEvents([{ stream_id: 513, user_id: alice, kind: 'speech', start_sec: 1000, end_sec: 1006, text: 'Let me show you the lamp.' }]);
+    await db.addStreamMemory({ stream_id: 513, user_id: alice, offset_seconds: 1001, description: 'A lamp turns on.' });
+    assert.strictEqual((await get('/api/clips/204/descriptions.vtt')).status, 404, 'speech past the read cap is not known: no track');
 
     server.close();
     console.log('audio description: all checks passed');
