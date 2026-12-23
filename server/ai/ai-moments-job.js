@@ -626,7 +626,8 @@ async function tick(opts = {}) {
             } catch (e) { console.warn(`[AI-Moments] paste post failed for VOD ${v.vod_id}:`, e.message); }
             try { fs.unlinkSync(screenshotPath); } catch { /* tmp frame */ }
 
-            moments.push({ vodId: v.vod_id, offset, title: title.slice(0, 80), thumbnail: img, username: v.username, pasteSlug });
+            // 12-20 review: the owner's account id, so a renamed person keeps the credit and a reused handle never takes it
+            moments.push({ vodId: v.vod_id, offset, title: title.slice(0, 80), thumbnail: img, username: v.username, userId: v.user_id != null ? Number(v.user_id) : null, pasteSlug });
             await registry.record({ kind: 'paste', vod_id: v.vod_id, stream_id: v.stream_id, offset, title, desc, speech: moment.speech });
 
             // Also cut a VOD clip from the SAME VOD — but a DIFFERENT beat (clip flavor, ≥ 2 min away),
