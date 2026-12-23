@@ -648,6 +648,9 @@ router.get('/oauth/status', requireAuth, async (req, res) => {
                 username: conn ? conn.platform_username : null,
                 channel_url: conn ? conn.channel_url : null,
                 live_status: conn ? (conn.live_status || null) : null,
+                // Raised by each successful sign-in only: the sheet shows "signed in at …" when it goes up, never for a
+                // link that was already saved (public/js/restream-link-proof.js).
+                generation: conn && conn.generation != null ? Number(conn.generation) : null,
                 live_message: conn && conn.live_status === 'not_enabled' ? platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE : null,
             };
         })));
@@ -793,6 +796,9 @@ router.get('/oauth/:platform/callback', async (req, res) => {
             linked: true,
             platform,
             username: info.platform_username,
+            // Proof that this sign-in came back: the generation it wrote, and when.
+            generation: conn && conn.generation != null ? Number(conn.generation) : null,
+            linked_at: new Date().toISOString(),
             needsManualKey: info.needsManualKey,
             live_status: liveStatus,
             ...(liveStatus === 'not_enabled' ? { notice: platformOAuth.YOUTUBE_LIVE_NOT_ENABLED_MESSAGE } : {}),

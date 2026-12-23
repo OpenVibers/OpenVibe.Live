@@ -24,12 +24,16 @@
     const TASK_ICON = { slot: 'fa-tower-broadcast', method: 'fa-sliders', restream: 'fa-satellite-dish', golive: 'fa-play', profile: 'fa-user', offline: 'fa-image', emote: 'fa-face-grin-squint-tears', sound: 'fa-volume-high', goal: 'fa-bullseye', powerchat: 'fa-hand-holding-dollar', panels: 'fa-table-columns', share: 'fa-share-nodes', mods: 'fa-user-shield', requests: 'fa-list-ol', moderation: 'fa-gavel', robot: 'fa-robot', aibot: 'fa-robot', paste: 'fa-code' };
 
     // ── Shared stream state (slot / endpoint / restreams) ─────
-    const D = { slots: [], slot: null, key: null, rtmpUrl: null, whipBase: null, dests: [], rs: null, oauth: {}, method: null, mode: 'camera', poll: null };
+    const D = { slots: [], slot: null, key: null, rtmpUrl: null, whipBase: null, dests: [], rs: null, oauth: {}, linkProof: {}, method: null, mode: 'camera', poll: null };
+    const LINK = () => window.OVRestreamLink || null;
+    const meId = () => ((typeof currentUser !== 'undefined' && currentUser) ? currentUser.id : null);
+    /** A sign-in that came back in this page, still matching the account as it is now (restream-link-proof.js). */
+    function freshLink(platform) { const L = LINK(); const st = D.oauth && D.oauth[platform]; return L && st ? L.current(D.linkProof[platform], { platform, ...st }, meId()) : null; }
     async function loadSlots() { try { const d = await api('/streams/managed'); D.slots = d.managed_streams || []; } catch { D.slots = []; } return D.slots; }
     async function loadEndpoint() { if (!D.slot) return; try { const d = await api(`/streams/managed/${D.slot.id}/profile`); D.key = d.stream_key || D.slot.stream_key || null; D.rtmpUrl = d.rtmp_url || 'rtmp://openvibe.live/live'; D.whipBase = (d.whip_url_base || location.origin).replace(/\/$/, ''); } catch { D.key = D.slot.stream_key || null; D.rtmpUrl = 'rtmp://openvibe.live/live'; D.whipBase = location.origin; } }
     async function loadDests() { if (!D.slot) return; try { const d = await api(`/restream/destinations?managed_stream_id=${D.slot.id}`); D.dests = (d.destinations || []).filter(x => !x.managed_stream_id || x.managed_stream_id === D.slot.id); } catch { D.dests = []; } try { const r = await api(`/robotstreamer/integration?managed_stream_id=${D.slot.id}`); D.rs = r && r.integration && (r.integration.robot_id || r.integration.stream_name) ? r.integration : null; } catch { D.rs = null; } await loadOAuth(); }
     /** Which platforms this server can do OAuth for, and which the reader has already linked. */
-    async function loadOAuth() { try { const d = await api('/restream/oauth/status'); D.oauth = {}; for (const p of (d.platforms || [])) D.oauth[p.platform] = p; } catch { D.oauth = {}; } return D.oauth; }
+    async function loadOAuth() { try { const d = await api('/restream/oauth/status'); D.oauth = {}; for (const p of (d.platforms || [])) D.oauth[p.platform] = p; D.oauthFor = meId(); } catch { D.oauth = {}; D.oauthFor = undefined; } return D.oauth; }
 
     /**
      * Open a platform's OAuth popup and wait for it to come back.
@@ -45,11 +49,19 @@
         const popup = window.open(url, 'ov-oauth-' + platform, 'width=620,height=760');
         if (!popup) { say('Allow pop-ups for openvibe.live to connect this way, or paste a key instead.', 'error'); return; }
         const before = (D.oauth && D.oauth[platform]) || {};
+        const L = LINK();
+        const attempt = L ? L.start({ platform, ...before }, meId(), D.oauthFor === undefined ? null : D.oauthFor) : null;
+        delete D.linkProof[platform];
         const LIVE_PENDING = 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry';
         let done = false, polls = 0, timer = null, bc = null;
         const cleanup = () => { try { window.removeEventListener('message', onMsg); } catch { /* */ } try { window.removeEventListener('storage', onStorage); } catch { /* */ } try { if (bc) bc.close(); } catch { /* */ } if (timer) clearInterval(timer); };
-        const finish = async (payload) => {
-            if (done) return; done = true; cleanup();
+        const finish = async (payload, polled = null) => {
+            if (done) return;
+            const verdict = payload && L ? L.fromCallback(attempt, payload) : null;
+            if (verdict && verdict.kind === 'stale') return; // an earlier window's answer: keep waiting
+            done = true; cleanup();
+            const proof = (verdict && verdict.proof) || polled;
+            if (proof) D.linkProof[platform] = proof;
             if (payload && payload.ok === false) { say(payload.error || 'Connection failed', 'error'); onDone(false); return; }
             await loadDests();
             const st = (D.oauth && D.oauth[platform]) || {};
@@ -72,8 +84,11 @@
         timer = setInterval(async () => {
             polls++;
             await loadOAuth();
+            if (done) return;
             const now = (D.oauth && D.oauth[platform]) || {};
-            if (now.connected && (!before.connected || now.username !== before.username)) return finish(null);
+            const polled = L ? L.fromPoll(attempt, { platform, ...now }) : null;
+            if (polled) return finish(null, polled);
+            if (now.connected && (!L || attempt.unknown || now.generation == null) && (!before.connected || now.username !== before.username)) return finish(null);
             if (popup.closed && polls >= 2 && !done) { cleanup(); done = true; say('The sign-in window closed before it finished — try again.', 'error'); onDone(false); return; }
             if (polls >= 120 && !done) { cleanup(); done = true; say('The sign-in window timed out — try again.', 'error'); onDone(false); }
         }, 2000);
@@ -251,19 +266,25 @@
         const slotDest = (D.dests || []).find(d => d.platform === plat);
         const livePending = !!(oauth && oauth.connected && plat === 'youtube' && slotDest && slotDest.connection_id != null && !slotDest.has_key);
         const liveNotice = (oauth && oauth.live_message) || (oauth && oauth.live_status === 'not_enabled' ? 'Linked. YouTube has not enabled live streaming on this channel yet: turn it on at youtube.com/features (it can take up to 24 hours), then press Retry' : 'Linked. Press Retry to fetch the stream key.');
+        const fresh = freshLink(plat);
+        const freshWhen = fresh ? LINK().timeText(fresh) : '';
+        const linkedLine = !oauth || !oauth.connected ? ''
+            : fresh ? `<p class="ovg-connected ovg-fresh"><i class="fa-solid fa-circle-check"></i> Signed in as <b>${esc(fresh.username || name)}</b>${freshWhen ? ` at ${esc(freshWhen)}` : ''}.</p>`
+            : `<p class="ovg-connected ovg-earlier"><i class="fa-solid fa-link"></i> Linked before as <b>${esc(oauth.username || name)}</b>. Sign in again to check it still works.</p>`;
         const connectBlock = !canConnect ? `<p class="muted ovg-fine ovg-nooauth"><i class="fa-solid fa-circle-info"></i> One-tap sign-in isn't set up for ${esc(name)} on this server yet — paste a key instead.</p>`
             : livePending ? `
             <div class="ovg-connect">
-                <p class="ovg-connected"><i class="fa-solid fa-circle-check"></i> Linked${oauth.username ? ` as <b>${esc(oauth.username || name)}</b>` : ''}.</p>
+                ${linkedLine}
                 <p class="muted ovg-fine ovg-live-pending">${esc(liveNotice)}</p>
                 <button type="button" class="btn btn-primary btn-lg ovg-connect-go" id="ovg-oauth-retry"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                <button type="button" class="btn btn-outline ovg-connect-go" id="ovg-oauth-go"><i class="${icon}"></i> Sign in again</button>
                 <div class="ovg-or"><span>or do it by hand</span></div>
             </div>`
             : `
             <div class="ovg-connect">
-                ${oauth.connected ? `<p class="ovg-connected"><i class="fa-solid fa-circle-check"></i> Already signed in as <b>${esc(oauth.username || name)}</b> — reconnect to refresh the key.</p>` : ''}
+                ${linkedLine}
                 <button type="button" class="btn btn-primary btn-lg ovg-connect-go" id="ovg-oauth-go">
-                    <i class="${icon}"></i> ${oauth.connected ? 'Reconnect' : 'Sign in with'} ${esc(name)}
+                    <i class="${icon}"></i> ${oauth.connected ? 'Sign in again with' : 'Sign in with'} ${esc(name)}
                 </button>
                 <p class="muted ovg-fine">Opens ${esc(name)} in a window. We read your channel and ${oauth.providesKey ? 'stream key' : 'channel details'} and fill this in — nothing to copy across.</p>
                 <div class="ovg-or"><span>or do it by hand</span></div>
@@ -279,7 +300,7 @@
                 if (ok && !needsKey) return rerender();          // done — back to the list
                 if (ok && needsKey) { rerender(); return; }       // linked, but the key still needs pasting
                 oauthBtn.disabled = false;
-                oauthBtn.innerHTML = `<i class="${icon}"></i> ${oauth.connected ? 'Reconnect' : 'Sign in with'} ${esc(name)}`;
+                oauthBtn.innerHTML = `<i class="${icon}"></i> ${oauth.connected ? 'Sign in again with' : 'Sign in with'} ${esc(name)}`;
             });
         };
         const retryBtn = f.querySelector('#ovg-oauth-retry');

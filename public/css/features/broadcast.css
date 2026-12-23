@@ -4293,3 +4293,6 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
     .bcs .bcs-top .bcs-live { gap: 5px; padding: 0 9px 0 8px; }
     .bcs .bcs-top .bcs-end { gap: 5px; padding: 0 10px; }
 }
+
+/* Restream sheet's account box (Retry, Sign in again, Disconnect): finger-sized on touch. */
+@media (pointer: coarse) { #ws-rs-connect .btn { min-height: 44px; } }
