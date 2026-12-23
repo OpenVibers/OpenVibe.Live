@@ -1626,6 +1626,7 @@ function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
     try { document.getElementById('seo-prerender')?.remove(); } catch { /* */ }
+    ovTvSync(); // ?tv=1 / ?tv=0 on an in-app move or Back turns TV mode on or off (plan 178)
     setPageTitle(null); // reset to default; per-route loaders set it once content loads
     const path = window.location.pathname;
     const segments = path.split('/').filter(Boolean);
@@ -3131,6 +3132,22 @@ window.addEventListener('popstate', () => {
 });
 
 
+
+// TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off, on the first load and on every
+// in-app move too (routeFromURL calls this), so a ?tv=0 link or Back to one ends it without a reload. Only when it is
+// on does the "tv" feature load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and
+// desktops are unchanged; turning it off removes .ov-tv, which every TV rule and the arrow handler require.
+function ovTvSync() {
+    const tv = new URLSearchParams(location.search).get('tv');
+    let on = tv === '1';
+    try {
+        if (tv === '1') localStorage.setItem('ov_tv', '1'); else if (tv === '0') localStorage.removeItem('ov_tv');
+        else on = localStorage.getItem('ov_tv') === '1';
+    } catch { /* storage off: only this page's ?tv=1 turns it on */ }
+    document.documentElement.classList.toggle('ov-tv', on);
+    if (on && window.ov && ov.load) ov.load('tv').catch(() => { /* in ov.diagnostics() */ });
+}
+ovTvSync();
 
 /* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
    hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
