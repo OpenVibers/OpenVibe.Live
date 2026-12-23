@@ -131,6 +131,20 @@ ok('a feature\'s deferCss arrives without blocking, in its cascade place');
 }
 ok('the home blocks on its own small subset of home.css, and the full file follows in its place');
 
+// 12-22: what the server draws in the hero when it has an AI batch and stats (server/seo/pages.js _homeHero) is on the
+// first screen, so its own rules are in the first paint. A re-measure against a server with no batch dropped them, and the
+// pause button painted as a grey browser button that then shrank to its round 44 px when home.css came.
+{
+    const home = critical.subset('/css/features/home.core.css');
+    const inSubset = new Set();
+    const walk = (list) => { for (const n of list) { if (n.type === 'rule') critical.splitSelectors(n.selector).forEach((x) => inSubset.add(x)); else if (n.type === 'block') walk(n.children); } };
+    walk(critical.parse(home.css));
+    for (const sel of ['.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-stat-strip .hero-stat-meta']) {
+        assert.ok(inSubset.has(sel), `${sel} is server-drawn on the first screen: its rule is in the home's first paint`);
+    }
+}
+ok("the hero's server-drawn AI mark, clock, pause button and stat tiles are styled from the first paint");
+
 // 11-20 (real visitors: the home's last blocking stylesheet arrived at 2.8 s, p75 desktop): the hero's effects layer
 // blocks through its own measured subset, and i18n-star.css (chat translations, captions, the Star card, all drawn by
 // scripts) no longer blocks the home at all; pages with chat still get it, blocking, with the chat.

@@ -35,6 +35,12 @@ const SERVER_DRAWN = { 'features/home.css': [
     '.hero-tagline > [hidden]', '.hero-tagline .is-standby', '.hero-say:not(.is-ai) .hero-say-ai',
     '.hero-slogan-timer[aria-hidden="true"]', '.hero-copy-pause[hidden]', 'html[data-ov-motion="off"] .hero-copy-pause',
     '.hero-copy-controls:has([aria-hidden="true"].hero-slogan-timer):has(.hero-copy-pause[hidden])',
+    // With a ready batch the server draws the AI mark, the "new memes in" clock and the pause button too
+    // (server/seo/pages.js _homeHero). A run against a server with no batch never sees them: 12-22 one did, and the
+    // pause button painted as a grey browser button and then shrank to its round 44 px when the full file came.
+    '.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-copy-pause:is(:hover, :focus-visible)',
+    // The server-drawn stat tiles' number and label box is display: contents at the measured widths, so it has no box to see.
+    '.hero-stat-strip .hero-stat-meta',
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
     '.hero-apps',
