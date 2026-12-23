@@ -253,7 +253,14 @@ router.get('/:id/file', optionalAuth, async (req, res) => {
         try {
             const signed = await media.signedMediaUrl('clip', id, 900);
             if (signed && signed.url) return res.redirect(302, media.publicUrl(signed.url));
-        } catch { /* fall back to the plain URL */ }
+        } catch (err) {
+            // Media refused for now (rate limit, down, slow): the plain URL would be its missing-clip 404 for a
+            // clip that exists. Say "try again" (503 + Retry-After) instead of "gone".
+            if (media.isTemporaryRefusal(err)) {
+                res.set('Retry-After', String(media.retryAfterSeconds(err)));
+                return res.status(503).json({ error: 'Clip is busy, try again', retry: true });
+            }
+        }
     }
     res.redirect(302, media.clipUrl(id));
 });
