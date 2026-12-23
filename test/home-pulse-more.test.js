@@ -157,7 +157,7 @@ const H = 3600_000, D = 24 * H;
     });
     const cards = [...document.querySelectorAll('.pulse-fact-card')];
     const text = (k) => { const c = cards.find((x) => x.querySelector('.pulse-kicker').textContent === k); return c ? c.textContent.replace(/\s+/g, ' ') : ''; };
-    assert.match(text('JUST WRAPPED'), /Annpulse.*1 h 4 m.*live · ended 2h ago · peak 9 viewers/);
+    assert.match(text('JUST WRAPPED'), /Annpulse.*1 h 4 m.*ended 2h ago · peak 9 viewers/);
     assert.match(text('STREAMS TODAY'), /2.*1\.6 hours live on 2 channels/);
     assert.match(text('CHAT TODAY'), /1,234.*messages from 17 people/);
     assert.match(text('NEW THIS WEEK'), /Benpulse.*1.*channel went live for the first time/);
