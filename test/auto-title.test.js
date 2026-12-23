@@ -125,6 +125,40 @@ const auto = require('../server/streaming/auto-title');
         assert.strictEqual((await s2()).title, before, 'and the live title is left as it was');
         assert.strictEqual((await auto.historyOf({ msId: ms2, limit: 1 }))[0].title !== 'wiring the garage lights', true, 'nothing kept as written');
     }
+
+    // A refused start is not retried as a start for the rest of the stream: a streamer who keeps one title (every past
+    // stream "Coffee with Bob") gets that title back from the start prompt, which is refused as a copy. The next run, an
+    // interval later, checks what is happening (speech, camera, chat) like every check, instead of asking the start
+    // prompt again (no stream content, on their AI budget) every interval for the whole broadcast.
+    {
+        const ms3 = (await db.createManagedStream({ user_id: uid, channel_id: null, slug: 'coffee', title: 'Coffee with Bob', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: 'c'.repeat(32), is_nsfw: 0 })).lastInsertRowid;
+        await db.run("INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at, ended_at, duration_seconds) VALUES (?, ?, 'Coffee with Bob', 0, '2026-12-12 10:00:00', '2026-12-12 12:00:00', 7200)", [uid, ms3]);
+        const sid3 = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, ms3, 'Coffee with Bob', started])).lastInsertRowid;
+        await auto.saveSettings(ms3, uid, { enabled: true, every_minutes: 10 });
+        const s3 = () => db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid3]);
+        const seen = [];
+        const ai = (title) => ({ complete: async (o) => { seen.push(o); return { json: { title } }; } });
+        const happening = { speech: 'we are rebuilding the espresso machine pump today', picture: 'A man opening an espresso machine', sounds: '', chat: 'nice pump', any: true };
+        assert.strictEqual(await auto.runFor(await s3(), { llm: ai('Coffee with Bob'), wordFilter: null, now: happening }), 'no-title', 'the start gave back the one past title: refused');
+        // The start was tried on this stream (a minute after it began); an interval has passed since.
+        const tried = new Date(Date.now() - 19 * 60000).toISOString().replace('T', ' ').slice(0, 19);
+        await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', [tried, ms3]);
+        seen.length = 0;
+        assert.strictEqual(await auto.runFor(await s3(), { llm: ai('rebuilding the espresso pump'), wordFilter: null, now: happening }), 'auto', 'the next run is a check');
+        assert.ok(!/just starting/.test(seen[0].system) && /espresso machine pump/.test(seen[0].user), 'it reads what is happening, not the start prompt again');
+        assert.strictEqual((await s3()).title, 'rebuilding the espresso pump');
+        // With nothing happening yet, the retry is still a start (there is nothing to check).
+        const ms4 = (await db.createManagedStream({ user_id: uid, channel_id: null, slug: 'quiet', title: 'Quiet one', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: 'q'.repeat(32), is_nsfw: 0 })).lastInsertRowid;
+        const sid4 = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, ms4, 'Quiet one', started])).lastInsertRowid;
+        await auto.saveSettings(ms4, uid, { enabled: true, every_minutes: 10 });
+        const s4 = () => db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid4]);
+        const nothing = { speech: '', picture: '', sounds: '', chat: '', any: false };
+        assert.strictEqual(await auto.runFor(await s4(), { llm: ai('Quiet one'), wordFilter: null, now: nothing }), 'no-title');
+        await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', [tried, ms4]);
+        seen.length = 0;
+        assert.strictEqual(await auto.runFor(await s4(), { llm: ai('a quiet evening in'), wordFilter: null, now: nothing }), 'start');
+        assert.ok(/just starting/.test(seen[0].system), 'nothing to check yet: the start prompt again');
+    }
     console.log('auto title: a start title in their style, then what is happening, their edits win, every title kept');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

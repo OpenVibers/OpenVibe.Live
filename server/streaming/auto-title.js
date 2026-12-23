@@ -226,8 +226,16 @@ async function runFor(stream, deps = {}) {
     const fresh = await d.get('SELECT title FROM streams WHERE id = ?', [stream.id]);
     const base = { ...stream, title: fresh ? fresh.title : stream.title };
     await d.run('UPDATE stream_auto_title SET last_run_at = ov_now() WHERE managed_stream_id = ?', [slot.id]);
-    const start = !startDone;
-    const title = await titleFor({ slot, stream: base, userId: slot.user_id, instructions: s.instructions, start }, deps);
+    let start = !startDone;
+    let ask = deps;
+    // A start already tried on this stream that gave no title (a copy of a past title, or no answer): the next run
+    // checks what is happening, like every check, when anything is; it never asks the start prompt again for the rest
+    // of the broadcast. With nothing happening yet there is nothing to check, so it tries the start again.
+    if (start && triedHere) {
+        const now = deps.now || await nowOn(base);
+        if (now.any) { start = false; ask = { ...deps, now }; }
+    }
+    const title = await titleFor({ slot, stream: base, userId: slot.user_id, instructions: s.instructions, start }, ask);
     if (require('./auto-title-v2-rollout').allows(slot.user_id)) return 'v2-owner';
     if (!title) return 'no-title';
     if (!start && similar(title, base.title)) return 'same';
