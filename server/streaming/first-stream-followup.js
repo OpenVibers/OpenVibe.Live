@@ -9,9 +9,9 @@
  * chatted (chat is public; a viewer who only watched is never named), links the stream's most-viewed public clip when
  * one exists (an auto-clip of a chat spike, or a viewer's), and carries the recording's thumbnail as its picture, the
  * share card the notification list shows. 12-23: a name is only a signed-in OpenVibe account that still stands (not
- * deleted, banned or a test account), under its Live handle: an AI viewer's line, a guest's or a line relayed from
+ * deleted, banned on Live or on Network, or a test account), under its Live handle: an AI viewer's line, a guest's or a line relayed from
  * another platform has no account, and "@name" for it could point at someone else. A streamer whose account was
- * deleted or banned after the stream gets nothing, checked again right before the send.
+ * deleted or banned (on either) after the stream gets nothing, checked again right before the send.
  *
  *   run()   every 5 minutes (server/index.js): first streams that ended 5 minutes to 2 hours ago, each notified once
  *           (app_state `first_stream_followup:<user id>`). A stream under 30 seconds is a test and gets nothing.
@@ -25,6 +25,15 @@ const RECAP_MIN_SECONDS = 8 * 60;       // server/recap/recap.js MIN_DURATION_SE
 const LIVE_URL = 'https://openvibe.live';
 const sqlTime = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
 const stateKey = (userId) => `first_stream_followup:${userId}`;
+/**
+ * An account `u` that still stands: not deleted, not banned by Live's staff, and not banned on OpenVibe.Network. A
+ * Network ban lives in subject_projection and is never copied onto users.is_banned (server/auth/subject-projection.js),
+ * matched to the account the way server/auth/usernames.js matches it.
+ */
+const STANDING = `u.deleted_at IS NULL AND COALESCE(u.is_banned, 0) = 0
+    AND NOT EXISTS (SELECT 1 FROM linked_accounts l JOIN subject_projection p
+        ON p.subject_id = l.subject_id OR CAST(p.network_user_id AS text) = l.service_user_id
+        WHERE l.user_id = u.id AND l.service = 'network' AND COALESCE(p.banned, 0) <> 0)`;
 
 function minutes(seconds) {
     const m = Math.round(seconds / 60);
@@ -78,14 +87,14 @@ async function chattersOf(stream) {
     const top = (await require('../chat/chat-reads').topChatters({ streamId: stream.id, limit: 10 })) || [];
     const ids = [...new Set(top.map((r) => Number(r.user_id)).filter((id) => Number.isSafeInteger(id) && id > 0 && id !== Number(stream.user_id)))];
     if (!ids.length) return [];
-    const ok = new Map((await db.all(`SELECT id, username FROM users WHERE id = ANY(?) AND deleted_at IS NULL
-        AND COALESCE(is_banned, 0) = 0 AND COALESCE(is_test, 0) = 0`, [ids])).map((u) => [Number(u.id), u.username]));
+    const ok = new Map((await db.all(`SELECT u.id, u.username FROM users u WHERE u.id = ANY(?) AND ${STANDING}
+        AND COALESCE(u.is_test, 0) = 0`, [ids])).map((u) => [Number(u.id), u.username]));
     return ids.filter((id) => ok.get(id)).map((id) => ok.get(id)).slice(0, 4);
 }
 
-/** The streamer can still be told: the account is not deleted or banned. */
+/** The streamer can still be told: the account is not deleted or banned (on Live or on Network). */
 async function reachable(userId) {
-    return Boolean(await db.get('SELECT 1 AS ok FROM users WHERE id = ? AND deleted_at IS NULL AND COALESCE(is_banned, 0) = 0', [userId]));
+    return Boolean(await db.get(`SELECT 1 AS ok FROM users u WHERE u.id = ? AND ${STANDING}`, [userId]));
 }
 
 async function run({ now = Date.now, push = null, vodFor = null, clipFor = null, chattersFor = null } = {}) {
@@ -94,7 +103,7 @@ async function run({ now = Date.now, push = null, vodFor = null, clipFor = null,
     const findClip = clipFor || bestClip;
     const findChatters = chattersFor || chattersOf;
     const rows = await db.all(`SELECT s.id, s.user_id, s.duration_seconds, s.started_at, s.ended_at, u.username
-        FROM streams s JOIN users u ON u.id = s.user_id AND u.deleted_at IS NULL AND COALESCE(u.is_banned, 0) = 0
+        FROM streams s JOIN users u ON u.id = s.user_id AND ${STANDING}
         WHERE COALESCE(s.is_live, 0) = 0 AND s.ended_at IS NOT NULL AND s.ended_at >= ? AND s.ended_at <= ?
           AND NOT EXISTS (SELECT 1 FROM streams o WHERE o.user_id = s.user_id AND o.id < s.id)
         ORDER BY s.id LIMIT 50`, [sqlTime(now() - LOOKBACK_MS), sqlTime(now() - SETTLE_MS)]);
