@@ -28,14 +28,18 @@ async function _initSubscribe() {
     // Only a price Billing confirmed can be bought: it is the price Billing charges. The site's fallback stays visible.
     const confirmedCents = info.priceConfirmed && Number(info.priceCents) > 0 ? Number(info.priceCents) : 0;
     box.dataset.priceCents = confirmedCents ? String(confirmedCents) : '';
-    if (priceLine) priceLine.textContent = `$${Number(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2)}/month${confirmedCents || info.subscribed ? '' : ' (not confirmed)'} · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
+    // An archived tier 1 is not for sale (Billing refuses it): no price at all, rather than the fallback.
+    const priceText = info.notSold ? 'Memberships not sold right now' : `$${Number(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2)}/month${confirmedCents || info.subscribed ? '' : ' (not confirmed)'}`;
+    if (priceLine) priceLine.textContent = `${priceText} · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
     const price = confirmedCents / 100;
     const anyPowerchat = !!(pc.direct || pc.site);
     if (!cfg.enabled && !anyPowerchat) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
     if (!confirmedCents) {
-        box.innerHTML = '<p class="muted" style="text-align:center">This channel’s price couldn’t be confirmed right now, so subscribing is paused. Try again in a moment.</p>';
+        box.innerHTML = info.notSold
+            ? '<p class="muted" style="text-align:center">This channel doesn’t sell memberships right now.</p>'
+            : '<p class="muted" style="text-align:center">This channel’s price couldn’t be confirmed right now, so subscribing is paused. Try again in a moment.</p>';
         if (typeof _appendTiers === 'function') _appendTiers(box, username);
         return;
     }
@@ -86,7 +90,7 @@ async function doSubscribe(username, provider) {
         if (data.ok) { toast('Subscribed! 🎉', 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
     } catch (e) {
         toast(e.message || 'Subscription failed', 'error');
-        if (e && e.data && e.data.price_changed) _initSubscribe();   // show the price Billing charges now
+        if (e && e.data && (e.data.price_changed || e.data.not_sold)) _initSubscribe();   // show what Billing sells now
     }
 }
 

@@ -215,6 +215,13 @@ async function buildBillingSubscribeLink(intent, streamerUserId) {
     return { url: link.url, mode: 'site', feeCents: intent.fee_cents || 0, minted: link.minted, expiresAt: link.expiresAt };
 }
 
+/** The streamer's own PowerChat username a direct subscription is paid to (Billing's receiving_account), or null. */
+async function directAccount(streamerUserId) {
+    const conn = await _checkoutConn(streamerUserId);
+    const name = conn ? String(conn.powerchat_username || '').trim().toLowerCase() : '';
+    return /^[a-z0-9_.-]{1,64}$/.test(name) ? name : null;
+}
+
 /** Which PowerChat subscription routes a streamer currently supports (for the UI). */
 async function subscribeRoutes(streamerUserId) {
     return { direct: !!await _checkoutConn(streamerUserId), site: !!await getSiteAccount() };
@@ -249,7 +256,7 @@ async function buildDonateLink(streamerUserId, donorUserId, { goalId = null } = 
 }
 
 module.exports = {
-    isAvailable, getSiteAccount, tipLinkFor, mintCheckoutLink, checkoutIntentSupport, subscribeRoutes,
+    isAvailable, getSiteAccount, tipLinkFor, mintCheckoutLink, checkoutIntentSupport, subscribeRoutes, directAccount,
     _test: { resetIntentSupport: () => _intentSupport.clear() },
     buildDonateLink, buildBillingPurchaseLink, buildBillingSubscribeLink,
 };

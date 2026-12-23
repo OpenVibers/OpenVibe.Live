@@ -224,20 +224,20 @@ async function check(name, fn) {
             ['POST', '/subscriptions', 'billing.subscription.manage'],
         ]);
         assert.strictEqual(c[2].body.source, 'credit'); assert.deepStrictEqual(c[2].body.streamer, { type: 'user', id: SID.bob });
-        assert.strictEqual(c[2].body.tier, 1, 'the tier whose price was confirmed');
+        assert.strictEqual(c[2].body.price_cents, 500, 'the confirmed tier-1 price is the debit'); assert.ok(!('tier' in c[2].body), 'no tier for Billing to price again');
         assert.match(c[2].key, /^live:subscribe:/);
         assert.ok(r.json.subscription.current_period_end);
         const again = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks' });
         assert.strictEqual(again.status, 409); assert.strictEqual(again.json.error, 'Already subscribed');
         const poor = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks' });
-        assert.strictEqual(poor.status, 402); assert.match(poor.json.error, /Not enough Vibes \(need 499\)/);
+        assert.strictEqual(poor.status, 402); assert.match(poor.json.error, /Not enough Vibes \(need 500\)/);
     });
 
     await check('channel state, my subscriptions and cancel go through Billing', async () => {
         const ch = await call('GET', '/api/payments/channel/bob', 2);
         assert.strictEqual(ch.status, 200, ch.text);
         assert.strictEqual(ch.json.subscribed, true); assert.strictEqual(ch.json.subscriberCount, 1);
-        assert.strictEqual(ch.json.priceUsd, 4.99, 'Billing\'s default tier-1 price');
+        assert.strictEqual(ch.json.priceUsd, 5, 'Billing\'s default tier-1 price');
         billing.state.tierOne = 300;
         const priced = await call('GET', '/api/payments/channel/bob', 2);
         assert.strictEqual(priced.json.priceUsd, 3, 'the creator\'s own tier-1 price (set on VIP), which Billing charges');

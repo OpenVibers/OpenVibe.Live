@@ -114,24 +114,29 @@ router.get('/channel/:username/elsewhere', async (req, res) => {
 
 // Am I subscribed to this channel? + subscriber count + what Billing charges for tier 1 (the creator's price on VIP,
 // else Billing's default; the site setting only while Billing does not answer, and then priceConfirmed is false:
-// the dialog shows it but offers no way to buy, since Billing charges its own price).
+// the dialog shows it but offers no way to buy, since Billing charges its own price; notSold: tier 1 is archived).
 router.get('/channel/:username', optionalAuth, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     const streamer = await require('../auth/usernames').activeUser(req.params.username);
     if (!streamer) return res.status(404).json({ error: 'Not found' });
-    let subscribed = false, subscriberCount = null, billingUnavailable = false, billingPriceCents = null;
-    try { ({ subscribed, subscriberCount, priceCents: billingPriceCents } = await billingActions.channelState(streamer, req.user || null, req.headers)); }
+    let subscribed = false, subscriberCount = null, billingUnavailable = false, billingPriceCents = null, notSold = false;
+    try { ({ subscribed, subscriberCount, priceCents: billingPriceCents, notSold = false } = await billingActions.channelState(streamer, req.user || null, req.headers)); }
     catch { billingUnavailable = true; }
     const priceUsd = billingPriceCents ? billingPriceCents / 100 : await pay._num('sub_price_usd', 5);
     let powerchat = { direct: false, site: false };
     try { powerchat = await require('../integrations/powerchat-checkout').subscribeRoutes(streamer.id); } catch { /* */ }
-    const feePct = await pay._num('sub_site_route_fee_pct', 10);
-    const siteFeeUsd = Math.round(priceUsd * 100 * feePct / 100) / 100;
+    // The site-route fee is Billing's (it adds it to the checkout), rounded as Billing rounds it. Without Billing's
+    // answer the total is not known: the site route is not offered, and the site's own setting is only shown.
+    const billingFeePct = await pay.billingSiteFeePct();
+    const feeConfirmed = billingFeePct != null;
+    if (!feeConfirmed) powerchat = { ...powerchat, site: false };
+    const feePct = feeConfirmed ? billingFeePct : await pay._num('sub_site_route_fee_pct', 10);
+    const siteFeeCents = Math.round(Math.round(priceUsd * 100) * feePct / 100);
     res.json({
         subject_id: await require('../auth/identity-sync').subjectOf(streamer.id),
         subscribed, subscriberCount, priceUsd, priceConfirmed: !!billingPriceCents, priceCents: billingPriceCents || null,
-        ...(billingUnavailable ? { unavailable: true } : {}),
-        powerchat: { ...powerchat, feePct, siteFeeUsd, siteTotalUsd: Math.round((priceUsd + siteFeeUsd) * 100) / 100 },
+        ...(notSold ? { notSold: true } : {}), ...(billingUnavailable ? { unavailable: true } : {}),
+        powerchat: { ...powerchat, feePct, feeConfirmed, siteFeeUsd: siteFeeCents / 100, siteTotalUsd: (Math.round(priceUsd * 100) + siteFeeCents) / 100 },
     });
 });
 

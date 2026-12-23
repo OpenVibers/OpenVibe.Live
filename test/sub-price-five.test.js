@@ -6,6 +6,10 @@
 // price, so when Billing's price cannot be read the dialog shows the fallback, marked, and offers no way to buy; the
 // dialog sends the price it showed and Live refuses it unless Billing still charges exactly that. A dialog's heading and
 // its buttons come from the same answer: a late reply for a channel opened before does not price the one open now.
+// The second review: the confirmed price is the debit itself (Live sends it to Billing, so neither a price change between
+// Live's read and the write nor an owner's later replay can charge another), an archived tier 1 is not sold, a direct
+// PowerChat checkout names the account it is paid to, the site-route fee shown is Billing's, and the $5 migration has a
+// number of its own.
 //   NODE_OPTIONS=--import=./test/helpers/pg-preload.mjs node test/sub-price-five.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -23,7 +27,10 @@ console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
 console.warn = () => {};
 console.error = () => {};
 
-const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2' };
+const SID = {
+    ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2', carl: 'usr_01JAB2C3D4E5F6G7H8J9K0MNC3',
+    dan: 'usr_01JAB2C3D4E5F6G7H8J9K0MND4', erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNE5',
+};
 
 // ── The Subscribe dialog: the real functions from public/js/vibes.js, in linkedom ─────────────
 const vibesSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'vibes.js'), 'utf8');
@@ -118,6 +125,15 @@ async function dialogChecks() {
         await p.answer(4, 'fail');
         assert.equal(p.box().textContent.trim(), 'Subscriptions unavailable.');
     }
+    // 3. An archived tier 1: no price, no buttons, and the fallback is not passed off as one.
+    {
+        const p = page();
+        p.showSubscribeModal('dear');
+        await p.answer(0, { ...FALLBACK, notSold: true });
+        assert.match(p.heading(), /^Memberships not sold right now · 0 subscribers$/);
+        assert.ok(!/doSubscribe\(/.test(p.box().innerHTML), 'no Subscribe button for a tier Billing does not sell');
+        assert.match(p.box().textContent, /doesn’t sell memberships/);
+    }
     quiet('  ✓ the dialog: an unconfirmed price is shown but not sold; heading and buttons come from one answer');
 }
 
@@ -133,15 +149,24 @@ async function serverChecks() {
 
     const row = await db.get("SELECT value FROM site_settings WHERE key = 'sub_price_usd'");
     assert.equal(Number(row.value), 5, 'the migrated setting');
+    // 2. Every migration has a number of its own (openvibe-sdk's migrator refuses a duplicate at startup).
+    const migrations = fs.readdirSync(path.join(__dirname, '..', 'migrations')).filter((f) => /^\d{4}_.+\.sql$/.test(f));
+    const numbers = migrations.map((f) => f.slice(0, 4));
+    assert.deepEqual(numbers.filter((x, i) => numbers.indexOf(x) !== i), [], 'no two migrations share a number');
+    assert.ok(migrations.includes('0076_sub_price_five_dollars.sql'));
 
     const addUser = async (id, username, role) => await raw.prepare(
         `INSERT INTO users (id, username, display_name, email, password_hash, role, is_owner) OVERRIDING SYSTEM VALUE
          VALUES (?, ?, ?, ?, 'x', ?, 0)`).run(id, username, username, `${username}@x`, role);
     await addUser(2, 'ann', 'user');
     await addUser(3, 'bob', 'streamer');
+    await addUser(4, 'carl', 'streamer');
+    await addUser(5, 'dan', 'user');
+    await addUser(6, 'erin', 'user');
     const link = async (uid, sid) => await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', ?, ?)").run(uid, String(100 + uid), sid);
-    await link(2, SID.ann); await link(3, SID.bob);
-    await db.ensureChannel(3);
+    await link(2, SID.ann); await link(3, SID.bob); await link(4, SID.carl); await link(5, SID.dan); await link(6, SID.erin);
+    await db.ensureChannel(3); await db.ensureChannel(4);
+    await db.setSetting('sub_site_route_fee_pct', '10');     // Live's own setting; Billing's fee is set apart below
 
     const auth = require('../server/auth/auth');
     const signIn = async (req) => { const id = Number(req.headers['x-test-user'] || 0); const u = id ? await db.getUserById(id) : null; if (u) req.user = u; return u; };
@@ -163,8 +188,12 @@ async function serverChecks() {
         return { status: res.status, json, text };
     };
     const charges = (n) => billing.calls.slice(n).filter((c) => c.method === 'POST');
-    billing.fund(SID.ann, 5000);
+    billing.fund(SID.ann, 5000); billing.fund(SID.dan, 5000); billing.fund(SID.erin, 5000);
     billing.state.tierOne = 1200;          // bob's tier 1 is $12
+    const pcCheckout = require('../server/integrations/powerchat-checkout');
+    const pay = require('../server/monetization/payments');
+    const billingActions = require('../server/monetization/billing-actions');
+    const subOf = (who, to) => billing.subs.find((x) => x.subscriber.id === who && x.streamer.id === to);
 
     try {
         // 1. Billing's tiers do not answer: $5 is shown, unconfirmed, and a purchase is refused before any charge.
@@ -197,14 +226,18 @@ async function serverChecks() {
         r = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks', price_cents: '1200' });
         assert.equal(r.status, 400, 'a quote is whole cents');
 
-        // The confirmed quote buys tier 1, the tier whose price was confirmed.
+        // 4. The confirmed quote is what is debited and what the membership records: $12, not Billing's default.
         n = billing.calls.length;
+        const annBefore = billing.credit[SID.ann];
         r = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks', price_cents: 1200 });
         assert.equal(r.status, 200, r.text);
         const posted = charges(n);
         assert.equal(posted.length, 1); assert.equal(posted[0].path, '/subscriptions');
-        assert.equal(posted[0].body.tier, 1);
-        assert.ok(!('price_cents' in posted[0].body), 'Live never sets the price Billing charges');
+        assert.equal(posted[0].body.price_cents, 1200, 'the write carries the confirmed price');
+        assert.ok(!('tier' in posted[0].body), 'no tier for Billing to price again at the debit');
+        assert.equal(annBefore - billing.credit[SID.ann], 1200, 'the debit is $12');
+        assert.deepEqual({ tier: subOf(SID.ann, SID.bob).tier, price: subOf(SID.ann, SID.bob).price_cents }, { tier: 1, price: 1200 }, 'a $12 tier-1 membership is stored');
+        assert.equal(billing.txns.at(-1).metadata.cost_bits, 1200);
 
         // 3. The guards before the price still answer first, and charge nothing: anonymous, frozen, self, already active.
         n = billing.calls.length;
@@ -216,6 +249,89 @@ async function serverChecks() {
         await db.setSetting('money_writes_frozen', 'false');
         assert.deepEqual(charges(n), []);
         assert.ok(!billing.calls.slice(n).some((c) => /^\/tiers\//.test(c.path)), 'the price is asked only once the buyer may buy');
+
+        // 1. The price changes between Live's confirmation and the write: the debit is still the $5 that was confirmed.
+        billing.state.tierOne = 500;
+        billing.state.afterTiers = () => { billing.state.tierOne = 1200; };
+        const danBefore = billing.credit[SID.dan];
+        r = await call('POST', '/api/payments/subscribe', 5, { streamer: 'carl', provider: 'bucks', price_cents: 500 });
+        assert.equal(r.status, 200, r.text);
+        assert.equal(danBefore - billing.credit[SID.dan], 500, 'a $5 confirmation debits $5, never the $12 Billing would price it at now');
+        assert.equal(subOf(SID.dan, SID.carl).price_cents, 500);
+
+        // 1. The owner's resolution: an unpriced subscription write (as Live sent them before) is not replayed; a priced
+        // one replays at its own price.
+        const ref = (id) => ({ type: 'user', id });
+        const journal = async (key, body) => {
+            await raw.prepare(`INSERT INTO billing_actions (action, idempotency_key, live_user_id, live_ref, method, path, request_json, status)
+                VALUES ('subscribe', ?, 2, 'streamer:4', 'POST', '/subscriptions', ?, 'unknown')`).run(key, JSON.stringify(body));
+            return (await raw.prepare('SELECT id FROM billing_actions WHERE idempotency_key = ?').get(key)).id;
+        };
+        const unpriced = await journal('live:subscribe:unpriced-1', { subscriber: ref(SID.ann), streamer: ref(SID.carl), source: 'credit', auto_renew: true, on_behalf_of: ref(SID.ann) });
+        n = billing.calls.length;
+        let res = await billingActions.resolveAction(unpriced);
+        assert.equal(res.status, 409, JSON.stringify(res.body)); assert.equal(res.body.unpriced, true);
+        assert.deepEqual(charges(n), [], 'nothing replayed at whatever Billing charges now');
+        const priced = await journal('live:subscribe:priced-1', { subscriber: ref(SID.ann), streamer: ref(SID.carl), source: 'credit', price_cents: 500, auto_renew: true, on_behalf_of: ref(SID.ann) });
+        const annNow = billing.credit[SID.ann];
+        res = await billingActions.resolveAction(priced);
+        assert.equal(res.status, 200, JSON.stringify(res.body));
+        assert.equal(annNow - billing.credit[SID.ann], 500, 'the replay debits the price it was sent with, not $12');
+
+        // 1. A member whose last membership here was another tier: Billing would keep that tier, so nothing is sold.
+        billing.subs.push({ id: 'sub_old', subscriber: ref(SID.erin), streamer: ref(SID.bob), tier: 2, provider: 'credit', status: 'canceled', auto_renew: false, cancel_at_period_end: false, price_cents: 2000, current_period_end: new Date(Date.now() - 86_400_000).toISOString() });
+        billing.state.tierOne = 1200;
+        n = billing.calls.length;
+        r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'bob', provider: 'bucks', price_cents: 1200 });
+        assert.equal(r.status, 409, r.text); assert.equal(r.json.tier_mismatch, true);
+        assert.deepEqual(charges(n), []);
+
+        // 3. An archived tier 1 is not for sale: not offered as a price, and refused before any charge.
+        billing.state.tierOne = 800; billing.state.tierOneStatus = 'archived';
+        const arch = await call('GET', '/api/payments/channel/carl', 6);
+        assert.deepEqual({ confirmed: arch.json.priceConfirmed, cents: arch.json.priceCents, notSold: arch.json.notSold }, { confirmed: false, cents: null, notSold: true });
+        n = billing.calls.length;
+        for (const body of [{ price_cents: 800 }, { price_cents: 500 }, {}]) {
+            r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'bucks', ...body });
+            assert.equal(r.status, 409, r.text); assert.equal(r.json.not_sold, true);
+        }
+        r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'powerchat_site', price_cents: 800 });
+        assert.equal(r.status, 409, r.text);
+        assert.deepEqual(charges(n), [], 'no debit and no checkout for an archived tier');
+        billing.state.tierOne = 0; billing.state.tierOneStatus = null;    // carl: Billing's default, $5
+
+        // 3. PowerChat: a direct checkout names the streamer's account; the site route's fee is Billing's, not Live's.
+        const savedPc = { subscribeRoutes: pcCheckout.subscribeRoutes, directAccount: pcCheckout.directAccount, buildBillingSubscribeLink: pcCheckout.buildBillingSubscribeLink };
+        pcCheckout.subscribeRoutes = async () => ({ direct: true, site: true });
+        pcCheckout.directAccount = async (id) => (id === 4 ? 'carlpc' : null);
+        pcCheckout.buildBillingSubscribeLink = async (intent) => (intent && intent.checkout_ref ? { url: `https://pc.test/${intent.checkout_ref}`, mode: intent.route, minted: false } : null);
+        try {
+            n = billing.calls.length;
+            r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'powerchat', price_cents: 500 });
+            assert.equal(r.status, 200, r.text);
+            assert.equal(charges(n)[0].body.receiving_account, 'carlpc', 'Billing is told which PowerChat account the tip goes to');
+            assert.equal(r.json.amountUsd, 5);
+
+            billing.state.siteFeePct = 20; pay._resetProviders();
+            const ch2 = await call('GET', '/api/payments/channel/carl', 6);
+            assert.deepEqual({ pct: ch2.json.powerchat.feePct, confirmed: ch2.json.powerchat.feeConfirmed, fee: ch2.json.powerchat.siteFeeUsd, total: ch2.json.powerchat.siteTotalUsd }, { pct: 20, confirmed: true, fee: 1, total: 6 }, 'Billing\'s 20 %, not Live\'s 10 %');
+            r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'powerchat_site', price_cents: 500 });
+            assert.equal(r.status, 200, r.text);
+            assert.equal(r.json.amountUsd, ch2.json.powerchat.siteTotalUsd, 'the checkout total is the total the dialog showed');
+
+            // The price changes between the confirmation and Billing's checkout: no link to pay.
+            billing.state.afterTiers = () => { billing.state.tierOne = 1200; };
+            r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'powerchat_site', price_cents: 500 });
+            assert.equal(r.status, 409, r.text); assert.equal(r.json.price_changed, true); assert.equal(r.json.price_cents, 1200);
+            assert.ok(!r.json.url, 'no checkout at a price the buyer was not shown');
+            billing.state.tierOne = 0;
+
+            // Without Billing's rates the site total is unknown, so that route is not offered.
+            billing.state.ratesFail = true; pay._resetProviders();
+            const ch3 = await call('GET', '/api/payments/channel/carl', 6);
+            assert.deepEqual({ site: ch3.json.powerchat.site, confirmed: ch3.json.powerchat.feeConfirmed, pct: ch3.json.powerchat.feePct }, { site: false, confirmed: false, pct: 10 }, 'Live\'s setting is only shown');
+            billing.state.ratesFail = false; billing.state.siteFeePct = null; pay._resetProviders();
+        } finally { Object.assign(pcCheckout, savedPc); }
         quiet('  ✓ the server: no purchase without Billing\'s price, none at a price that is not Billing\'s');
     } finally {
         server.closeAllConnections && server.closeAllConnections();
