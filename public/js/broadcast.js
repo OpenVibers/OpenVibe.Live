@@ -1068,7 +1068,7 @@ async function buildBroadcastTabs(activeStreamId, excludeStreamId = null) {
                     data-stream-id="${s.id}" title="${title}">
             <span class="${dotClass}"></span>
             <span>${truncTitle}</span>
-            <span class="bc-tab-viewers" data-stream-id="${s.id}"><i class="fa-solid fa-eye"></i> ${vc}</span>
+            <span class="bc-tab-viewers" data-stream-id="${s.id}"><i class="fa-solid fa-user-group"></i> ${vc}</span>
             <span class="bc-tab-close" onclick="event.stopPropagation();endBroadcastTab(${s.id})" title="End stream"><i class="fa-solid fa-xmark"></i></span>
         </button>`;
     }).join('');
@@ -1459,7 +1459,7 @@ function _renderLiveStreamCard(s) {
     const via = { webrtc: 'from a browser', whip: 'from an app (WHIP)', rtmp: 'from OBS or an app (RTMP)', jsmpeg: 'from a command line' }[s.protocol] || '';
     return `<div class="bc-live-card">
         <div class="bc-live-card-top"><span class="bc-live-card-pill"><span class="bc-live-card-dot" aria-hidden="true"></span>Live${forTime ? ` · ${forTime}` : ''}</span>
-            <span class="bc-live-card-watch"><i class="fa-solid fa-eye" aria-hidden="true"></i> ${Number(s.total_viewer_count ?? s.viewer_count) || 0} watching${Number(s.ai_viewer_count) > 0 ? ` · ${Number(s.ai_viewer_count)} AI` : ''}</span></div>
+            <span class="bc-live-card-watch"><i class="fa-solid fa-user-group" aria-hidden="true"></i> ${Number(s.total_viewer_count ?? s.viewer_count) || 0} watching${Number(s.ai_viewer_count) > 0 ? ` · ${Number(s.ai_viewer_count)} AI` : ''}</span></div>
         <h3 class="bc-live-card-title">${esc(s.title || 'Untitled')}</h3>
         <p class="bc-live-card-sub">${via ? `Streaming ${esc(via)}` : 'Streaming'}${here ? ' · on this page' : ''}</p>
         <div class="bc-live-card-acts">
@@ -6292,7 +6292,7 @@ function updateBroadcastStatus(state) {
 
 function _updateTabViewerCount(streamId, count) {
     const badge = document.querySelector(`.bc-tab-viewers[data-stream-id="${streamId}"]`);
-    if (badge) badge.innerHTML = `<i class="fa-solid fa-eye"></i> ${count}`;
+    if (badge) badge.innerHTML = `<i class="fa-solid fa-user-group"></i> ${count}`;
 }
 
 /* ── Where people are watching: OpenVibe, RobotStreamer and each restream platform ──
