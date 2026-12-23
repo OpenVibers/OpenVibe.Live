@@ -7,7 +7,8 @@
 //   - a write to the item forgets its signed URL; each caller gets its own copy;
 //   - a kept URL is reused only in its first five minutes, so a caller gets nearly the life it asked for;
 //   - a 429 keeps Media's Retry-After, and GET /api/clips/:id/file answers 503 + Retry-After, not a 302 to a 404;
-//     any other signing failure is 502, and only Media's own 404 is the plain (missing-clip) URL.
+//     any other signing failure is 502, and only Media's own 404 is the plain (missing-clip) URL;
+//   - the clip read before it, refused or failed, is "try again" too, and so is the clip detail's signed player URL.
 const assert = require('assert');
 const http = require('http');
 
@@ -128,7 +129,17 @@ const media = require('../server/media-client');
     assert.strictEqual(count('/clips/10/signed-url'), 2, 'a failed lookup is not kept');
 
     // The player's file route: a private clip whose signing Media refuses for now is "try again", not missing.
-    media.getClip = async (id) => ({ id: Number(id), user_id: OWNER.id, visibility: 'private', is_public: 0, status: 'ready' });
+    // The clip read itself: the real client (so it meets the same refusal) when clipRead is 'media', else a stub.
+    const realGetClip = media.getClip;
+    let clipRead = 'stub';
+    media.getClip = async (id, opts) => (clipRead === 'media'
+        ? realGetClip(id, opts)
+        : { id: Number(id), user_id: OWNER.id, visibility: 'private', is_public: 0, status: 'ready', playback_url: `/c/${id}`, file_url: `/c/${id}` });
+    // The clip detail route's own reads (Live's database and Media's side reads) answer nothing: no database here.
+    const db = require('../server/db/database');
+    for (const k of Object.keys(db)) if (typeof db[k] === 'function' && k !== 'initDb' && k !== 'close') db[k] = async () => null;
+    media.getObjectV2 = async () => null;
+    media.viewCounts = async () => ({});
     const express = require('express');
     const app = express();
     app.use('/api/clips', require('../server/media-proxy/clips'));
@@ -162,6 +173,43 @@ const media = require('../server/media-client');
         const gone = await get('/api/clips/14/file', { 'x-test-owner': '1' });
         assert.strictEqual(gone.status, 302, 'a clip Media says is gone goes to its plain URL (the missing-clip answer)');
         assert.strictEqual(gone.headers.location, 'http://public.test/c/14');
+
+        // The clip read meets the same refusal as the signing (one budget): still "try again", not the plain URL.
+        clipRead = 'media';
+        mode = 'limited';
+        const readBusy = await get('/api/clips/15/file', { 'x-test-owner': '1' });
+        assert.strictEqual(readBusy.status, 503, 'a rate-limited clip read is 503, not a redirect to a missing-clip 404');
+        assert.strictEqual(readBusy.headers['retry-after'], '7');
+        assert.strictEqual(readBusy.headers.location, undefined);
+        mode = 'broken';
+        const readBroken = await get('/api/clips/16/file', { 'x-test-owner': '1' });
+        assert.strictEqual(readBroken.status, 502, "Media's 500 on the clip read is 502, not a redirect to a missing-clip 404");
+        assert.strictEqual(readBroken.headers.location, undefined);
+        mode = 'gone';
+        const readGone = await get('/api/clips/17/file', { 'x-test-owner': '1' });
+        assert.strictEqual(readGone.status, 302, 'a clip Media says is gone still goes to its plain URL');
+        assert.strictEqual(readGone.headers.location, 'http://public.test/c/17');
+        clipRead = 'stub';
+
+        // The clip page's detail (the player's URL) is the twin of /file: the same refusal is "try again" there too,
+        // never a 200 whose player URL is the plain /c/:id (the missing-clip 404 for a private clip).
+        mode = 'limited';
+        const detailBusy = await get('/api/clips/18', { 'x-test-owner': '1' });
+        assert.strictEqual(detailBusy.status, 503, "a private clip's detail whose signing is refused is 503, not a player pointed at a 404");
+        assert.strictEqual(detailBusy.headers['retry-after'], '7');
+        assert.ok(!/\/c\/18/.test(detailBusy.text), 'no plain clip URL is handed out');
+        mode = 'broken';
+        const detailBroken = await get('/api/clips/19', { 'x-test-owner': '1' });
+        assert.strictEqual(detailBroken.status, 502, "a private clip's detail whose signing fails is 502");
+        const detailStranger = await get('/api/clips/18');
+        assert.strictEqual(detailStranger.status, 404, 'a stranger gets the missing-clip answer, before any signing');
+        mode = 'ok';
+        const detailOk = await get('/api/clips/18', { 'x-test-owner': '1' });
+        assert.strictEqual(detailOk.status, 200);
+        const shown = JSON.parse(detailOk.text).clip;
+        assert.match(shown.playback_url, /^http:\/\/public\.test\/c\/18\?exp=1&sig=/, 'the owner plays the signed URL');
+        assert.strictEqual(shown.file_url, shown.playback_url);
+
         mode = 'ok';
         const ok = await get('/api/clips/11/file', { 'x-test-owner': '1' });
         assert.strictEqual(ok.status, 302);
