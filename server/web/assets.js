@@ -22,7 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const cache = require('openvibe-shared/cache-policy');
-const { transformSync } = require('esbuild');
+const { transform } = require('esbuild');
 
 // Where static files are read from on every request. By default the public/ next to this file. In the
 // release layout (deploy/scripts/deploy.sh) the unit sets OV_APP_ROOT=/opt/openvibe.live/current: the
@@ -57,22 +57,59 @@ const FEATURES_PATH = path.join(PUBLIC_DIR, 'features.json');
 let sharedDir = null;
 let generation = 0;                 // bumps whenever any tracked file's hash changes
 const files = new Map();            // urlPath -> { file, mtimeMs, size, hash, checkedAt }
-const history = new Map();          // `${root}\0${urlPath}` -> hash (releases are immutable)
-const MINIFIED = new Set(['/js/app-channel.js', '/js/channel-socials.js', '/css/features/channel.css']);
-const minified = new Map();
+const history = new Map();          // `${root}\0${urlPath}` -> [hashes] (releases are immutable)
+// What a visitor downloads (2026-12-23): every script and stylesheet goes out without comments, indentation and long local
+// names, at serve time, as openvibe-shared's own server does (no build step). The home page's files: 427 -> 252 KB brotli.
+// Not the pinned libraries (/js/vendor, *.min.js), which are their releases' own bytes.
+const SMALL_RE = /^\/(?:js|css|shared)\/(?!vendor\/).+\.(?:js|css)$/;
+const servedSmall = (urlPath) => SMALL_RE.test(urlPath) && !/\.min\.(?:js|css)$/.test(urlPath);
+// Part of the hash of /js and /css files, so a change in HOW they are made small is a new address (the edge keeps an address
+// for a year). Shared's files keep their plain content hash: Shared's own loaders name them by it (scripts/sibling-revs.json).
+const SMALL_FORM = 'small-1';
+const smallBodies = new Map();      // `${file}:${mtime}:${size}` -> { hash, made: Promise<Buffer> }
 
-/** Channel assets are transformed on first request and cached by the file's real version. */
-function bytesFor(file, urlPath) {
-    if (!MINIFIED.has(urlPath)) return fs.readFileSync(file);
+/** The hash in a file's URL: its bytes, and for /js and /css the form they are served in. No minifying here: a page names ~200 files. */
+function hashBytes(raw, urlPath) {
+    return servedSmall(urlPath) && !urlPath.startsWith('/shared/') ? sha(Buffer.concat([raw, Buffer.from(`\n${SMALL_FORM}`)])) : sha(raw);
+}
+
+/**
+ * The bytes to send for a file: made small once per file version, by esbuild's own process (async, so a stream's sockets
+ * never wait for a 250 KB stylesheet). A file it cannot read goes out as it is. `hash` is of the very bytes that were read.
+ */
+function servedBytes(file, urlPath) {
     const st = fs.statSync(file);
     const key = `${fs.realpathSync(file)}:${st.mtimeMs}:${st.size}`;
-    const hit = minified.get(key);
+    const hit = smallBodies.get(key);
     if (hit) return hit;
-    const source = fs.readFileSync(file, 'utf8');
-    const bytes = Buffer.from(transformSync(source, { loader: urlPath.endsWith('.css') ? 'css' : 'js', minify: true, target: 'es2020', legalComments: 'inline' }).code);
-    minified.set(key, bytes);
-    if (minified.size > 24) minified.delete(minified.keys().next().value);
-    return bytes;
+    const raw = fs.readFileSync(file);
+    const made = transform(raw.toString('utf8'), { loader: urlPath.endsWith('.css') ? 'css' : 'js', minify: true, target: 'es2020', legalComments: 'inline', logLevel: 'silent' })
+        .then(({ code }) => { const small = Buffer.from(code); return small.length < raw.length ? small : raw; })
+        .catch((err) => {
+            console.warn(`[Assets] ${urlPath} goes out as it is: ${String(err && err.message || err).split('\n')[0].slice(0, 200)}`);
+            if (!(err && Array.isArray(err.errors))) smallBodies.delete(key);   // the tool failed, not the file: try again next time
+            return raw;
+        });
+    const entry = { hash: hashBytes(raw, urlPath), made };
+    smallBodies.set(key, entry);
+    if (smallBodies.size > 600) smallBodies.delete(smallBodies.keys().next().value);
+    return entry;
+}
+
+/**
+ * Send a file's small form. `v` is the hash the address promises, when the answer may be kept for a year: a release that
+ * switched between the check and this read has other bytes, and those must never be kept under that address.
+ */
+async function sendSmall(res, next, file, urlPath, v = null) {
+    let body;
+    try {
+        const entry = servedBytes(file, urlPath);
+        body = await entry.made;
+        const kept = !v || entry.hash === v;
+        if (!kept) setNoCache(res);
+    } catch (err) { setNoCache(res); return next(err); }   // listed but unreadable: this server's fault, never kept
+    if (!res.get('Content-Type')) res.type(urlPath.endsWith('.css') ? 'css' : 'js');
+    return res.send(body);
 }
 
 function setSharedDir(dir) { sharedDir = dir || null; }
@@ -111,7 +148,7 @@ function hashOf(urlPath, { fresh = false } = {}) {
         return entry.hash;
     }
     let hash;
-    try { hash = sha(bytesFor(file, urlPath)); } catch { return entry ? entry.hash : null; }
+    try { hash = hashBytes(fs.readFileSync(file), urlPath); } catch { return entry ? entry.hash : null; }
     if (!entry || entry.hash !== hash) generation++;
     files.set(urlPath, { file, mtimeMs: st.mtimeMs, size: st.size, hash, checkedAt: now });
     return hash;
@@ -163,11 +200,12 @@ function findPrevious(urlPath, hash) {
         const key = `${root}\0${urlPath}`;
         let h = history.get(key);
         if (h === undefined) {
-            try { h = sha(bytesFor(file, urlPath)); } catch { h = null; }
+            // The plain hash too: a page open since before files were served small names them by it.
+            try { const raw = fs.readFileSync(file); h = [hashBytes(raw, urlPath), sha(raw)]; } catch { h = []; }
             history.set(key, h);
             if (history.size > 4000) history.delete(history.keys().next().value);
         }
-        if (h === hash) return file;
+        if (h.includes(hash)) return file;
     }
     return null;
 }
@@ -520,30 +558,23 @@ function versionedStatic(mount) {
         const v = typeof req.query.v === 'string' ? req.query.v : '';
         const urlPath = mount + decodeURIComponent(req.path);
         res.locals.ovVersioned = false;
-        if (!v && !MINIFIED.has(urlPath)) return next();
+        const small = servedSmall(urlPath);
+        if (!v && !small) return next();
         const current = hashOf(urlPath, { fresh: true });
         if (current && v === current) {
             res.locals.ovVersioned = true;
-            if (!MINIFIED.has(urlPath)) return next();
-            try {
-                setImmutable(res);
-                res.type(urlPath.endsWith('.css') ? 'css' : 'js');
-                return res.send(bytesFor(resolveIn(PUBLIC_DIR, urlPath), urlPath));
-            } catch { return next(); }
+            if (!small) return next();
+            setImmutable(res);
+            return sendSmall(res, next, resolveIn(PUBLIC_DIR, urlPath), urlPath, v);
         }
         const previous = v && current !== v ? findPrevious(urlPath, v) : null;
         if (previous) {
             setImmutable(res);
-            if (MINIFIED.has(urlPath)) {
-                try { res.type(urlPath.endsWith('.css') ? 'css' : 'js'); res.set('X-OV-Asset', 'previous-release'); return res.send(bytesFor(previous, urlPath)); }
-                catch { return next(); }
-            }
-            return res.sendFile(previous, { headers: { 'X-OV-Asset': 'previous-release' } }, (err) => { if (err && !res.headersSent) next(); });
+            res.set('X-OV-Asset', 'previous-release');
+            if (small) return sendSmall(res, next, previous, urlPath);
+            return res.sendFile(previous, (err) => { if (err && !res.headersSent) next(); });
         }
-        if (MINIFIED.has(urlPath) && current) {
-            try { setNoCache(res); res.type(urlPath.endsWith('.css') ? 'css' : 'js'); return res.send(bytesFor(resolveIn(PUBLIC_DIR, urlPath), urlPath)); }
-            catch { return next(); }
-        }
+        if (small && current) { setNoCache(res); return sendSmall(res, next, resolveIn(PUBLIC_DIR, urlPath), urlPath); }
         return next();
     };
 }
@@ -558,6 +589,6 @@ module.exports = {
     soonScripts,
     PUBLIC_DIR, MANIFEST_MARK, SHARED_LOADED,
     setSharedDir, hashOf, versioned, manifest, clientRelease, rewriteHtml, document, features, featuresFor, routeAssets, renderRoute, fragment, cspReportOnly,
-    versionedStatic, staticHeaders, setNoCache, setImmutable, serveCoreCss, firstPaintCss, CORE_CSS, FIRST_PAINT_ROUTES,
-    _findPrevious: findPrevious,
+    versionedStatic, sendSmall, servedSmall, servedBytes, staticHeaders, setNoCache, setImmutable, serveCoreCss, firstPaintCss, CORE_CSS, FIRST_PAINT_ROUTES,
+    _findPrevious: findPrevious, _hashBytes: hashBytes,
 };
