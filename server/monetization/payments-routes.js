@@ -108,7 +108,10 @@ router.post('/subscribe', requireAuth, money.guardWrite, async (req, res) => {
         // The full amount on the button pressed (a site-routed PowerChat checkout adds Billing's fee to the price).
         const quotedTotal = req.body.total_cents;
         if (quotedTotal !== undefined && quotedTotal !== null && !(Number.isSafeInteger(quotedTotal) && quotedTotal > 0)) return res.status(400).json({ error: 'total_cents must be a whole number of cents' });
-        const r = await billingActions.subscribe(req, { streamer, provider, autoRenewRaw: req.body.auto_renew, quotedCents: quoted ?? null, quotedTotalCents: quotedTotal ?? null });
+        // The Vibes on the button (units of the balance), when it is paid from one.
+        const quotedUnits = req.body.price_units;
+        if (quotedUnits !== undefined && quotedUnits !== null && !(Number.isSafeInteger(quotedUnits) && quotedUnits > 0)) return res.status(400).json({ error: 'price_units must be a whole number of units' });
+        const r = await billingActions.subscribe(req, { streamer, provider, autoRenewRaw: req.body.auto_renew, quotedCents: quoted ?? null, quotedTotalCents: quotedTotal ?? null, quotedUnits: quotedUnits ?? null });
         return res.status(r.status).json(r.body);
     } catch (err) {
         if (billingActions.sendError(res, err, { insufficientStatus: 402, insufficient: (d) => `Not enough Vibes${d.required ? ` (need ${d.required})` : ''}`, self: 'You cannot subscribe to yourself' })) return;

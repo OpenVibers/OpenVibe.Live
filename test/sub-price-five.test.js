@@ -163,6 +163,9 @@ async function dialogChecks() {
         await p.doSubscribe('dear', 'powerchat');
         await p.doSubscribe('dear', 'bucks');
         assert.deepEqual(p.posts.map((b) => [b.provider, b.price_cents, b.total_cents]), [['powerchat_site', 500, 550], ['powerchat', 500, 500], ['bucks', 500, 500]]);
+        p.box().dataset.priceUnits = '500';   // as the button names them when the config has a rate (payments-closed-chrome)
+        for (const how of ['powerchat', 'bucks']) await p.doSubscribe('dear', how);
+        assert.deepEqual(p.posts.map((b) => b.price_units), [undefined, undefined, undefined, undefined, 500], 'the Vibes button sends the Vibes it named, and only that one');
     }
     // 5. (The fifth review, 1.) A double-click while the first purchase is on its way: one POST, with a key; a retry
     // after no answer sends that key again (Billing applies it once); a refusal or a success ends it.
@@ -387,7 +390,22 @@ async function serverChecks() {
         const danSecond = await journal('live:subscribe:dan-second', danOriginal, 5, 3);
         // (The fifth review, 2.) The same purchase as dan's dialog sent it, with its Idempotency-Key: its answer was lost.
         const danKeyed = await journal('live:subscribe:u5:cdan-retry-0001', danOriginal, 5, 3);
-        r = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks', price_cents: 500, total_cents: 500 });
+        // The page worked out 500 units at the usual rate; Billing debits at 137 a dollar: 685 may not leave a balance that was shown 500.
+        {
+            const had = billing.credit[SID.dan], asked = { streamer: 'bob', provider: 'bucks', price_cents: 500, total_cents: 500 };
+            billing.state.bitsPerUsd = 137;
+            r = await call('POST', '/api/payments/subscribe', 5, { ...asked, price_units: 500 });
+            billing.state.bitsPerUsd = null;
+            assert.deepEqual([r.status, r.json.price_changed, r.json.price_units], [409, true, 685], r.text);
+            const { api } = require('../server/monetization/billing-client'), { rates } = api;
+            api.rates = async () => { throw new Error('Billing is away'); };
+            r = await call('POST', '/api/payments/subscribe', 5, { ...asked, price_units: 500 });
+            api.rates = rates;
+            assert.deepEqual([r.status, r.json.price_unconfirmed], [503, true], r.text);
+            assert.equal((await call('POST', '/api/payments/subscribe', 5, { ...asked, price_units: '500' })).status, 400);
+            assert.equal(billing.credit[SID.dan], had, 'nothing left the balance');
+        }
+        r = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks', price_cents: 500, total_cents: 500, price_units: 500 });
         assert.equal(r.status, 200, r.text);
         const danPaid = billing.credit[SID.dan];
         const danThrough = subOf(SID.dan, SID.bob).current_period_end;

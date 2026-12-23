@@ -104,6 +104,7 @@ async function _initSubscribe() {
     // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them, at Billing's rate.
     const bal = closed && currentUser ? await api('/funds/balance').catch(() => null) : null;
     const rate = Number(cfg.vibesPerUsd) || 0, inVibes = Math.round(confirmedCents * (rate || 100) / 100);
+    box.dataset.priceUnits = rate ? String(inVibes) : '';   // what the Vibes button says, sent with it: that many leave the balance, or none
     if (closed && !(confirmedCents && bal && Number(bal.balance) >= inVibes)) {
         box.replaceChildren(_paymentsClosedNote(closed));   // OpenVibe.VIP's tiers are joined with the same money: not offered either
         return;
@@ -139,7 +140,8 @@ async function doSubscribe(username, provider) {
         // And the total its button showed: the site's PowerChat adds a fee, every other way is the price itself.
         const totalCents = provider === 'powerchat_site' ? Number(box.dataset.siteTotalCents) || 0 : priceCents;
         if (!totalCents) return toast('This way to pay isn’t available right now.', 'error');
-        const body = { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents, total_cents: totalCents };
+        const body = { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents, total_cents: totalCents,
+            ...(provider === 'bucks' && Number(box.dataset.priceUnits) > 0 ? { price_units: Number(box.dataset.priceUnits) } : {}) };
         // One Idempotency-Key per purchase: pressing again after an unanswered request sends the same key, so Billing
         // applies it at most once; any other purchase (another channel, price or way to pay) gets a key of its own.
         const sig = JSON.stringify(body);

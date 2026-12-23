@@ -402,6 +402,12 @@ function priceChanged(cents) {
     return { status: 409, body: { error: `This subscription costs $${(cents / 100).toFixed(2)}/month now. Nothing was charged; check the price and subscribe again.`, price_changed: true, price_cents: cents } };
 }
 const usd = (cents) => `$${(cents / 100).toFixed(2)}`;
+/** What a price takes from a Vibes balance, in the balance's units, by the rate Billing debits with (rates.js bitsForValueCents); null when it does not say. */
+async function unitsFor(cents) {
+    const rates = await api.rates().catch(() => null);
+    const per = Number(rates && rates.bits_per_usd);
+    return per > 0 ? Math.max(0, Math.round((cents * per) / 100)) : null;
+}
 /** The checkout Billing made asks another amount than the button the buyer pressed: no link, the new total named. */
 function totalChanged(baseCents, totalCents) {
     const fee = totalCents - baseCents;
@@ -443,7 +449,7 @@ async function subscribe(req, opts) {
     return await onePerPair(`${req.user.id}:${opts.streamer.id}`, () => subscribeNow(req, opts));
 }
 
-async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents = null, quotedTotalCents = null }) {
+async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents = null, quotedTotalCents = null, quotedUnits = null }) {
     const subscriber = await subjectFor(req.user.id);
     const to = await subjectFor(streamer.id, { role: 'recipient' });
     const ent = await api.entitlement(subscriber, to, { trace: req.headers, assertion: await assertionFor(req.headers, subscriber) });
@@ -454,6 +460,13 @@ async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents
     if (provider === 'bucks') {
         // The button said the price itself: Vibes add no fee.
         if (quotedTotalCents != null && Number(quotedTotalCents) !== price.cents) return totalChanged(price.cents, price.cents);
+        // And it said how many Vibes that is: exactly those leave the balance, or none (the page may have worked them out
+        // at the usual rate while Billing was not answering).
+        if (quotedUnits != null) {
+            const units = await unitsFor(price.cents);
+            if (units == null) return { status: 503, body: { error: 'What this costs in Vibes could not be confirmed right now. Nothing was charged; try again in a moment.', price_unconfirmed: true } };
+            if (units !== Number(quotedUnits)) return { status: 409, body: { error: 'This subscription takes another number of Vibes now. Nothing was charged; check it and subscribe again.', price_changed: true, price_cents: price.cents, price_units: units } };
+        }
         // The debit is the confirmed price itself: Billing charges a body's price_cents as it stands (a body naming a
         // tier is priced again by Billing at the moment it debits, which a price change between the two reads, or an
         // owner's replay of this action much later, would turn into a charge nobody was shown). Without a tier Billing

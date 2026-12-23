@@ -70,7 +70,7 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 document.getElementById('modal-content').innerHTML = openvibeSubscribeModal('mia');
                 await _initSubscribe();
                 const box = document.getElementById('subscribe-options');
-                return { subscribed: /subscribed/.test(box.textContent), vip: box.querySelectorAll('.vip-tiers').length, says: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()), pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
+                return { subscribed: /subscribed/.test(box.textContent), vip: box.querySelectorAll('.vip-tiers').length, units: box.dataset.priceUnits, says: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()), pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
                     title: (box.querySelector('.payments-closed h4') || {}).textContent || '', off: box.querySelectorAll('.payments-closed-off li').length,
                     price: !document.getElementById('sub-price-line').hidden, wide: document.documentElement.scrollWidth };
             })()`);
@@ -98,6 +98,7 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 const own = await subscribe({ config, channel: CHANNEL, balance: 500 });
                 assert.deepStrictEqual([own.pays, own.title, own.vip], [['bucks'], title, 0], at + 'Vibes a person has still subscribe: ' + JSON.stringify(own));
                 assert.deepStrictEqual(own.says, ['Subscribe with Vibes: $5 a month (5.00 Vibes)'], at + 'and the button says what it takes');
+                assert.strictEqual(own.units, '500', at + 'which is what goes with the press');
             }
             // The question at boot failed: the balance itself says what its units are.
             await p.evaluate('S.noBoot = true; window.ovVibes.scale = 0;');
