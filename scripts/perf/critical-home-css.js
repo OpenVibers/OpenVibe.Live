@@ -35,6 +35,9 @@ const SERVER_DRAWN = { 'features/home.css': [
     '.hero-tagline > [hidden]', '.hero-tagline .is-standby', '.hero-say:not(.is-ai) .hero-say-ai',
     '.hero-slogan-timer[aria-hidden="true"]', '.hero-copy-pause[hidden]', 'html[data-ov-motion="off"] .hero-copy-pause',
     '.hero-copy-controls:has([aria-hidden="true"].hero-slogan-timer):has(.hero-copy-pause[hidden])',
+    // With a ready batch the server draws the AI mark, the countdown and Pause (server/seo/pages.js _homeHero). Without
+    // these, Pause painted as the browser's grey button until the full home.css came (12-22, the recheck of #1699).
+    '.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-copy-pause:is(:hover, :focus-visible)',
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
     '.hero-apps',
