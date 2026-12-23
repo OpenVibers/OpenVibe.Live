@@ -779,6 +779,16 @@ function syncRobotStreamerUI() {
     updateRsRestreamSlotUI();
 }
 
+/**
+ * The robot list an answer gives. When RobotStreamer could not be read (robots_unavailable) the list
+ * is unknown, not empty: keep the list this slot already shows (a Validate's, say) instead of emptying it.
+ */
+function _rsKnownRobots(integration, prev, managedStreamId) {
+    if (!integration?.robots_unavailable) return integration?.available_robots || [];
+    const sameSlot = !!prev && Number(prev.managedStreamId || 0) === Number(managedStreamId || 0);
+    return sameSlot ? (prev.availableRobots || []) : [];
+}
+
 async function loadRobotStreamerIntegration() {
     const doLoad = async () => {
         try {
@@ -797,7 +807,7 @@ async function loadRobotStreamerIntegration() {
                 ownerId: integration.owner_id || '',
                 streamName: integration.stream_name || '',
                 ownerName: integration.owner_name || '',
-                availableRobots: integration.available_robots || [],
+                availableRobots: _rsKnownRobots(integration, broadcastState.robotStreamer, managedStreamId),
                 passthrough: !!integration.passthrough,
             };
             console.log('[Broadcast] RS integration loaded:', { enabled: integration.enabled, hasToken: !!integration.has_token, robotId: integration.robot_id });
@@ -873,7 +883,7 @@ async function saveRobotStreamerIntegration() {
             ownerId: integration.owner_id || '',
             streamName: integration.stream_name || '',
             ownerName: integration.owner_name || '',
-            availableRobots: integration.available_robots || broadcastState.robotStreamer.availableRobots || [],
+            availableRobots: _rsKnownRobots(integration, broadcastState.robotStreamer, payload.managed_stream_id),
         };
         const tokenEl = document.getElementById('bc-rsToken');
         if (tokenEl) tokenEl.value = '';
