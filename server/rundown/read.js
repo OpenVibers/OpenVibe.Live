@@ -62,22 +62,24 @@ const KEPT = (a) => `NOT EXISTS (SELECT 1 FROM arena_opt_outs ko WHERE ko.user_i
 
 /**
  * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
- * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first). Either
- * way only an item still KEPT: nobody, its streamer included, sees what an opt-out or a staff hide took down.
+ * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first). An
+ * episode with no share row yet (its registration failed) has its streamer's default audience
+ * (visibility.DEFAULT_SQL), never Everyone by default. Either way only an item still KEPT: nobody, its streamer
+ * included, sees what an opt-out or a staff hide took down.
  */
-const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public')))`;
+const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, ${visibility.DEFAULT_SQL(`${alias}.user_id`)}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public')))`;
 const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${alias}.stream_id AS text)
     LEFT JOIN rundown_visibility v ON v.stream_id = ${alias}.stream_id`;
 
 /**
  * A take everyone may see, the only kind a topic page is written from: live (not hidden by staff, not 'out'), still
  * KEPT (its streamer not keeping themself out, its episode not hidden by staff), and its episode and recording both
- * Everyone (VISIBLE above, for an anonymous reader). The desk asks it before it sends, applies or falls back
- * (server/rundown/desk.js); the pages ask it through PAGE_SHOWN.
+ * Everyone (VISIBLE above, for an anonymous reader; no share row yet, the streamer's default decides). The desk asks
+ * it before it sends, applies or falls back (server/rundown/desk.js); the pages ask it through PAGE_SHOWN.
  */
 const TAKE_SHOWN = (a) => `${a}.status = 'live'
     AND ${KEPT(a)}
-    AND NOT EXISTS (SELECT 1 FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${a}.stream_id AS text) AND sh.audience <> 'public')
+    AND ${visibility.OWN_AUDIENCE_SQL(`${a}.stream_id`, `${a}.user_id`)} = 'public'
     AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
 
 /**
@@ -158,18 +160,23 @@ async function audiencesFor(streamIds) {
     const ids = [...new Set((streamIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
     const out = new Map();
     if (!ids.length) return out;
-    let own = [], vod = [];
+    let own = [], vod = [], defaults = [];
     try {
         own = await db.all("SELECT resource_id, audience FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ANY(?)",
             [ids.map((n) => String(n))]);
     } catch { own = []; }
+    // No share row yet: the streamer's default (visibility.DEFAULT_SQL), as the pages decide it.
+    try {
+        defaults = await db.all('SELECT s.id, p.default_audience FROM streams s JOIN rundown_prefs p ON p.user_id = s.user_id WHERE s.id = ANY(?)', [ids]);
+    } catch { defaults = []; }
     try {
         vod = await db.all('SELECT stream_id, vod_audience FROM rundown_visibility WHERE stream_id = ANY(?)', [ids]);
     } catch { vod = []; }
     const ownBy = new Map(own.map((r) => [Number(r.resource_id), r.audience]));
     const vodBy = new Map(vod.map((r) => [Number(r.stream_id), r.vod_audience]));
+    const defaultBy = new Map(defaults.map((r) => [Number(r.id), r.default_audience]));
     for (const id of ids) {
-        const o = ownBy.get(id) || visibility.DEFAULT_AUDIENCE;
+        const o = ownBy.get(id) || defaultBy.get(id) || visibility.DEFAULT_AUDIENCE;
         const w = vodBy.get(id) || visibility.DEFAULT_AUDIENCE;
         const audience = visibility.stricter(o, w);
         out.set(id, {
@@ -418,12 +425,15 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     const ownerUserId = e ? e.user_id : stream.user_id;
     if (!sharing.maySee(eff, { ownerUserId, viewer: v })) return null;
     const mine = v.userId != null && Number(v.userId) === Number(ownerUserId);
-    // An episode written up before the sharing system has no share row, and the Share sheet answers 404 for it. Its
-    // audience was Everyone, so the owner's first visit registers it as Everyone: nothing changes for anybody else.
+    // An episode with no share row (written up before the sharing system, or its registration failed) gets none from
+    // the Share sheet, which answers 404 for it. The owner's first visit registers it with the audience it already
+    // has (its streamer's default, visibility.ownAudience; Everyone when they chose none): nothing changes for anybody
+    // else, and an "Only me" default is never widened to Everyone by the visit. A failed read registers nothing.
     if (mine && e) {
         let subject = v.subject;
         if (!subject) { try { subject = await require('../auth/identity-sync').subjectOf(ownerUserId); } catch { subject = null; } }
-        await sharing.register(id, subject, 'public');
+        const own = await visibility.ownAudience(id);
+        if (own) await sharing.register(id, subject, own);
     }
     // The takes too: one of an episode staff hid before its takes went with it, or one an opt-out's sweep missed, is
     // still 'live' but never shown here (nor, with no episode left, the page at all).
@@ -515,11 +525,19 @@ async function recountTopicPages(rows, { clear = true } = {}) {
 /**
  * Something left the public Rundown (a hide, an opt-out, an episode or recording no longer Everyone, a deleted VOD):
  * the server-rendered Rundown pages kept for anonymous readers (server/seo/pages.js, five minutes) are dropped, so
- * none of them keeps the words in its description. Called after the change is committed: a page rendered before it
- * would otherwise be kept again.
+ * none of them keeps the words in its description. Called inside a transaction (Media's vod.ready seeding a private
+ * recording, server/media-proxy/outcomes.js), the change is not readable yet: a page rendered after this drop and
+ * before the commit reads the takes as public and is kept. So they are dropped once more when it commits.
  */
 function forgetRenderedPages() {
-    try { require('../seo/pages').invalidateRundown(); } catch (e) { console.warn('[Rundown] rendered pages not dropped:', e.message); }
+    const drop = () => {
+        try { require('../seo/pages').invalidateRundown(); } catch (e) { console.warn('[Rundown] rendered pages not dropped:', e.message); }
+    };
+    drop();
+    try {
+        const handle = db.getDb();
+        if (handle && typeof handle.inTransaction === 'function' && handle.inTransaction()) handle.afterCommit(drop);
+    } catch (e) { console.warn('[Rundown] rendered pages not dropped after the commit:', e.message); }
 }
 
 /** Staff take an item down (status hidden); a hidden topic leaves every list. */

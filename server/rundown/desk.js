@@ -466,11 +466,14 @@ async function announce(stream, user, title) {
     const ended = toMs(stream.ended_at);
     if (!ended || Date.now() - ended > ANNOUNCE_WITHIN_H * 3600_000) return false;
     // Global chat is read by everyone, so only an episode everyone may read is announced. Its recording decides first
-    // (server/rundown/visibility.js): the recorder notes its audience when it starts; one Live has not heard about yet
-    // is asked of Media once here, and one still unknown is not announced.
+    // (server/rundown/visibility.js), and what Live last heard about it is not enough: the owner may have made the
+    // recording private a moment ago, with Media's event still on its way. So a recording is asked of Media itself,
+    // fresh, every time; one Media does not say is Everyone (private, unknown, or Media unreachable) is not announced.
     const ep = await db.get('SELECT vod_id FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
-    if (ep && ep.vod_id && !await db.get('SELECT 1 FROM rundown_visibility WHERE stream_id = ?', [stream.id])) {
-        try { await require('./visibility').recheck(stream.id, { fresh: true }); } catch { /* unknown: not announced below */ }
+    if (ep && ep.vod_id) {
+        let heard = null;
+        try { heard = await require('./visibility').recheck(stream.id, { fresh: true }); } catch { heard = null; }
+        if (!heard || heard.audience !== 'public') return false;
     }
     // Asked again at the last moment, not taken from the insert: an opt-out (or a staff hide) that finished while the
     // picture was set up leaves the episode 'out', and its title never goes to global chat. So does an episode that is
@@ -479,8 +482,7 @@ async function announce(stream, user, title) {
     // handed over.
     const still = await db.get(`SELECT 1 FROM rundown_episodes e WHERE e.stream_id = ? AND e.status = 'live'
         AND NOT EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = e.user_id)
-        AND COALESCE((SELECT sh.audience FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(e.stream_id AS text)),
-            (SELECT p.default_audience FROM rundown_prefs p WHERE p.user_id = e.user_id), 'public') = 'public'
+        AND ${require('./visibility').OWN_AUDIENCE_SQL('e.stream_id', 'e.user_id')} = 'public'
         AND (e.vod_id IS NULL OR EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = e.stream_id))
         AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = e.stream_id AND rv.vod_audience <> 'public')`, [stream.id]);
     if (!still) return false;

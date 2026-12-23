@@ -892,6 +892,24 @@ const ai = http.createServer((req, res) => {
             assert.strictEqual(announcedLines.length, 1, 'Media says the recording is public: announced');
             await writeWith(await freshEpisode('Kettle everyone'), async () => {});
             assert.strictEqual(announcedLines.length, 1, 'an episode everyone may read is still announced');
+            // A recording Live heard was public, made private since with Media's event still on its way: Media itself
+            // is asked, fresh, before every announcement; one it does not say is public (or cannot say) is not announced.
+            const heardPublic = async (title, vod) => {
+                const row = await withVod(title, vod);
+                assert.strictEqual(await visibilityMod.noteVodVisibility(row.id, 'public'), 'public');
+                return row;
+            };
+            const freshAsks = [];
+            mediaClient.getVod = async (id, opts) => { freshAsks.push(!!(opts && opts.headers && opts.headers['x-ov-fresh-read'])); return { visibility: 'private' }; };
+            await writeWith(await heardPublic('Kettle made private at Media', 990004), async () => {});
+            assert.deepStrictEqual(freshAsks, [true], 'a recording already heard about is asked of Media again, on the fresh path');
+            assert.strictEqual(announcedLines.length, 0, 'heard public, private at Media now: not announced');
+            mediaClient.getVod = async () => { throw new Error('Media unreachable'); };
+            await writeWith(await heardPublic('Kettle heard public, Media down', 990005), async () => {});
+            assert.strictEqual(announcedLines.length, 0, 'heard public, Media unreachable: not announced');
+            mediaClient.getVod = async () => ({ visibility: 'public' });
+            await writeWith(await heardPublic('Kettle still public at Media', 990006), async () => {});
+            assert.strictEqual(announcedLines.length, 1, 'heard public and Media still says public: announced');
         } finally { mediaClient.getVod = realGetVod; await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [epUser.id]); }
 
         // ── 8t. A Rundown page read while its words were withdrawn is never kept after the withdrawal, and no shared
@@ -977,6 +995,104 @@ const ai = http.createServer((req, res) => {
             assert.ok(await foundNeg('negated -quokkaword'), 'once it is not, the page\'s words leave nothing out: the visible name still matches');
             assert.ok(!await foundNeg('quokkaword'), 'nor find it');
             await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(otherStream)]);
+        }
+
+        // ── 8w. An episode whose share registration failed has its streamer's default audience, never Everyone: a fresh
+        // "Only me" take is not written into a topic page, nor shown on one, nor listed, nor on the day page ──
+        {
+            await db.createUser({ username: 'defaultonly', email: 'defaultonly@example.test', password_hash: 'x', display_name: 'defaultonly', stream_key: 'defaultonly'.padEnd(32, '0') });
+            const quiet = await db.get('SELECT id FROM users WHERE username = ?', ['defaultonly']);
+            const quietStream = Number((await db.createStream({ user_id: quiet.id, title: 'Default only', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+            const shareRow = async () => await db.get("SELECT audience FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(quietStream)]);
+            assert.strictEqual(await desk.ensureShare(quietStream, quiet.id), false, 'the registration fails (no Network subject)');
+            assert.strictEqual(await shareRow(), undefined, 'and leaves no share row');
+            const quietTopic = await topic('default-only-me');
+            const theirs = (await takeIds(quietTopic))[1];
+            await db.run('UPDATE rundown_segments SET stream_id = ?, user_id = ? WHERE id = ?', [quietStream, quiet.id, theirs]);
+            // The streamer chose nothing: Everyone, as before.
+            assert.deepStrictEqual(await desk.refreshTopic(quietTopic), { called: true });
+            assert.strictEqual((await read.topic('default-only-me')).topic.summary, '2 takes on default only me.', 'no default chosen: the page is written from both and shown');
+            const setQuietDefault = async (audience) => db.run(`INSERT INTO rundown_prefs (user_id, default_audience, updated_at) VALUES (?, ?, ov_now())
+                ON CONFLICT (user_id) DO UPDATE SET default_audience = excluded.default_audience`, [quiet.id, audience]);
+            try {
+                await setQuietDefault('private');
+                const anon = await read.topic('default-only-me');
+                assert.strictEqual(anon.topic.summary, null, 'Only me by default: the page written from that take is not shown');
+                assert.ok(!anon.takes.some((t) => t.id === theirs), 'nor the take listed');
+                assert.ok((await read.topic('default-only-me', { viewer: { userId: quiet.id, key: 'k' } })).takes.some((t) => t.id === theirs), 'its streamer still sees it');
+                assert.strictEqual((await read.audiencesFor([quietStream])).get(quietStream).chip, 'Only me', 'with the Only me chip');
+                const rundownDay = require('../server/rundown/day');
+                await db.run("UPDATE rundown_segments SET said_at = '2026-12-19 10:02:00' WHERE id = ?", [theirs]);   // a day of its own
+                assert.ok(!(await rundownDay.dayData('2026-12-19')).all.some((t) => t.id === theirs), 'nor on the day page');
+                assert.ok((await rundownDay.dayData('2026-12-19', { viewer: { userId: quiet.id } })).all.some((t) => t.id === theirs), 'where its streamer still sees it');
+                const sentFrom = runPosts().length;
+                assert.deepStrictEqual(await desk.refreshTopic(quietTopic), { called: true });
+                assert.ok(runPosts().length > sentFrom, 'the page is written again');
+                assert.ok(runPosts().slice(sentFrom).every((x) => !JSON.stringify(x.body.input).includes('default only me (2)')), 'never from the Only me take');
+                assert.strictEqual((await read.topic('default-only-me')).topic.summary, '1 takes on default only me.', 'only from the public one');
+                // Its episode page: not served to anyone else, and the streamer's own visit registers it as it is.
+                await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Default only', '2026-12-21 10:00:00', 'live')", [quietStream, quiet.id]);
+                assert.strictEqual(await read.episode(quietStream), null, 'its episode page is not served to an anonymous reader');
+                assert.ok(await read.episode(quietStream, { viewer: { userId: quiet.id, key: 'k', subject: 'usr_01HQZX9K3M5N7P8R9T0V1W2XQ1' } }), 'its streamer reads it');
+                assert.strictEqual((await shareRow()).audience, 'private', 'and their visit registers it Only me, not Everyone');
+            } finally { await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [quiet.id]); }
+        }
+
+        // ── 8x. Media's vod.ready seeds a private recording inside its delivery's transaction: a Rundown page rendered
+        // after the drop but before the commit reads the take as public. It is dropped again once committed ──
+        {
+            pages._clearCache();
+            const seedApp = express();
+            seedApp.use(pages.middleware);
+            seedApp.use((req, res) => res.status(404).end('fallback'));
+            const seedServer = await new Promise((r) => { const sv = seedApp.listen(0, '127.0.0.1', () => r(sv)); });
+            const seedGet = async (path) => {
+                const html = await (await fetch(`http://127.0.0.1:${seedServer.address().port}${path}`)).text();
+                return (/<meta\s+name="description"\s+content="([^"]*)"/.exec(html) || [])[1] || '';
+            };
+            const realTopicRead = read.topic;
+            const realInvalidate = pages.invalidateRundown;
+            try {
+                const seededStream = Number((await db.createStream({ user_id: user.id, title: 'Seeded private', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+                const seededTopic = await topic('seeded-private');
+                await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [seededStream, (await takeIds(seededTopic))[1]]);
+                assert.deepStrictEqual(await desk.refreshTopic(seededTopic), { called: true });
+                const words = '2 takes on seeded private.';
+                assert.ok((await seedGet('/rundown/t/seeded-private')).includes(words), 'the page is public before the event');
+                pages._clearCache();
+                // What a reader outside the transaction still sees: the take public (the seed is not committed).
+                const stale = await realTopicRead('seeded-private');
+                let render = null, entered = null;
+                pages.invalidateRundown = function (...args) {
+                    const out = realInvalidate.apply(this, args);
+                    if (!render && db.getDb().inTransaction()) {
+                        // A render that starts after this drop and before the commit, reading the uncommitted state.
+                        entered = new Promise((resolve) => {
+                            read.topic = async () => { read.topic = realTopicRead; resolve(); return JSON.parse(JSON.stringify(stale)); };
+                        });
+                        render = seedGet('/rundown/t/seeded-private');
+                    }
+                    return out;
+                };
+                // The delivery's next read (still inside its transaction) waits until that render has read the page.
+                const realDbGet = db.get;
+                db.get = async (sql, params) => {
+                    if (entered && /SELECT managed_stream_id FROM streams WHERE id = \?/.test(sql)) { const e = entered; entered = null; await e; }
+                    return await realDbGet(sql, params);
+                };
+                const outcomes = require('../server/media-proxy/outcomes');
+                let heard;
+                try {
+                    heard = await outcomes.handle({ event: 'vod.ready', eventId: 'evt_01HQZX9K3M5N7P8R9T0V1W2XS1',
+                        data: { id: 990100, stream_id: seededStream, visibility: 'private' } });
+                } finally { db.get = realDbGet; pages.invalidateRundown = realInvalidate; }
+                assert.strictEqual(heard.applied, true);
+                assert.ok(render, 'a render ran during the delivery');
+                assert.strictEqual(entered, null, 'and read the page before the delivery committed');
+                assert.ok((await render).includes(words), 'that render read the take as public');
+                assert.strictEqual((await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = ?', [seededStream])).vod_audience, 'private');
+                assert.ok(!(await seedGet('/rundown/t/seeded-private')).includes(words), 'once committed, its kept copy is not served to the next reader');
+            } finally { read.topic = realTopicRead; pages.invalidateRundown = realInvalidate; seedServer.close(); pages._clearCache(); }
         }
         process.env.RUNDOWN_TOPIC_BATCH = 'on';
 

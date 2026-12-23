@@ -58,11 +58,24 @@ function label(audience, memberCount = 0) {
     return LABELS[audience] || LABELS[DEFAULT_AUDIENCE];
 }
 
-/** The episode's own setting: the share row's audience. No row yet means Everyone. */
+/**
+ * The streamer's default audience, in SQL, for an item whose episode has no share row yet. The desk registers the row
+ * with that default when it keeps the first take (server/rundown/desk.js ensureShare), and a registration can fail (no
+ * Network subject, the sharing module missing, a database error): until a row exists, the default the streamer chose
+ * is what everyone is shown, never Everyone. Everyone only when the streamer chose nothing.
+ */
+const DEFAULT_SQL = (userId) => `(SELECT odp.default_audience FROM rundown_prefs odp WHERE odp.user_id = ${userId})`;
+/** An episode's own setting, in SQL: its share row, else the streamer's default (DEFAULT_SQL), else Everyone. */
+const OWN_AUDIENCE_SQL = (streamId, userId) => `COALESCE((SELECT osh.audience FROM shares osh WHERE osh.service = 'live' AND osh.kind = 'rundown-episode'
+    AND osh.resource_id = CAST(${streamId} AS text)), ${DEFAULT_SQL(userId)}, '${DEFAULT_AUDIENCE}')`;
+
+/** The episode's own setting: the share row's audience; no row yet, its streamer's default (DEFAULT_SQL). */
 async function ownAudience(streamId) {
     try {
-        const row = await db.get("SELECT audience FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(streamId)]);
-        return row && AUDIENCES.includes(row.audience) ? row.audience : DEFAULT_AUDIENCE;
+        const row = await db.get(`SELECT (SELECT audience FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?) AS audience,
+            (SELECT p.default_audience FROM streams s JOIN rundown_prefs p ON p.user_id = s.user_id WHERE s.id = ?) AS fallback`, [String(streamId), Number(streamId)]);
+        if (row && row.audience != null) return AUDIENCES.includes(row.audience) ? row.audience : DEFAULT_AUDIENCE;
+        return row && AUDIENCES.includes(row.fallback) ? row.fallback : DEFAULT_AUDIENCE;
     } catch { return null; }   // lookup ERROR is not a missing row (06:42): callers fail closed, never public
 }
 
@@ -214,7 +227,7 @@ async function recheck(streamId, { fresh = false } = {}) {
 function forget(streamId) { _rechecked.delete(Number(streamId)); }
 
 module.exports = {
-    AUDIENCES, DEFAULT_AUDIENCE, LABELS,
+    AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
     stricter, mediaAudience, mediaWord, label,
     ownAudience, vodAudience, vodMembers, memberSubjects, effective,
     noteVodVisibility, seedVodVisibility, noteVodChange, vodIdFor, recheck, forget,
