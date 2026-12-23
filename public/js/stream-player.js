@@ -4119,6 +4119,9 @@ function switchToDVR(targetTime, part = null) {
 
     // Ensure the video element is visible (JSMPEG normally hides it)
     video.style.display = 'block';
+    // A JSMPEG stream reveals its canvas, never the <video> (_revealPlayerSurface): without this the recording played
+    // unseen (opacity 0, blurred) in a box scaled 1.03, and the stage measured that box, not the one live is drawn in.
+    if (playerType === 'jsmpeg') video.classList.add('is-revealed');
 
     // Let go of the live picture when leaving it, and only then: setting srcObject again while the recording's own
     // source plays closes hls.js's MediaSource, which starts over, and goes back to where it was before the click when
@@ -4249,6 +4252,7 @@ function jumpToLive() {
         video.removeAttribute('src');
         video.srcObject = null;
         video.style.display = 'none';
+        video.classList.remove('is-revealed');   // the canvas is the picture again (switchToDVR revealed the video)
         if (canvas) canvas.style.display = 'block';
         if (player && player.play) player.play();
     } else if (playerType === 'hls') {
