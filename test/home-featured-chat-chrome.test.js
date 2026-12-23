@@ -162,6 +162,8 @@ const SEED = `(async () => {
                     videoMask: videoMask.maskImage || videoMask.webkitMaskImage || 'none',
                     overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
                     listOverflow: list.scrollWidth > list.clientWidth + 1,
+                    newestInside: (() => { const r = list.getBoundingClientRect(), n = lines[lines.length - 1].getBoundingClientRect(); return n.bottom <= r.bottom + 1 && n.top >= r.top - 1; })(),
+                    listMax: parseFloat(getComputedStyle(list).maxHeight) || 0,
                 };
             })()`);
             assert.deepStrictEqual(state.names, ['Alice', 'Mallory', 'Bob', 'Cara', 'Dan', LONG_NAME]);
@@ -171,9 +173,12 @@ const SEED = `(async () => {
             assert.strictEqual(state.malImages, 0, `${width}: no element was injected`);
             assert.strictEqual(state.junk, 0);
             assert.strictEqual(state.href, OLD_PATH, `${width}: the preview opens the channel`);
-            assert.strictEqual(state.visible, 3, `${width}: the newest 3 lines (12-18: desktop too, so the panel stays the height of the picture)`);
-            if (width <= 860) assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a phone shows the newest three');
-            else assert.deepStrictEqual(state.visibleNames, ['Cara', 'Dan', LONG_NAME], 'a computer shows the newest three too (12-18)');
+            // 12-20 (the owner: "more, add fade out chats above"): all six kept lines are drawn (not the newest three), in a
+            // bounded box with the newest at the bottom; the older ones fade upward out of it.
+            assert.strictEqual(state.visible, 6, `${width}: every kept line is drawn`);
+            assert.deepStrictEqual(state.visibleNames.slice(-3), ['Cara', 'Dan', LONG_NAME], `${width}: newest last`);
+            assert.ok(state.newestInside, `${width}: the newest line sits fully inside the box, at the bottom`);
+            assert.ok(state.listMax > 0 && state.listMax <= 240, `${width}: the box is bounded (${state.listMax})`);
             // Owner task BS: no username is ever cut with "…"; each name sits on its own line above its message; a
             // chat-dot leads each line; the oldest messages fade at the top of the chat text only; no sideways overflow.
             assert.ok(state.nameLayout.every((l) => !l.text.includes('…')), `${width}: no … in any rendered username`);
@@ -262,8 +267,9 @@ const SEED = `(async () => {
                 };
             })()`);
             assert.deepStrictEqual(after.ids, ['102', '103', '104', '105', '106', '107'], `${width}: the oldest line rolled off, the new one is last`);
-            assert.strictEqual(after.visible.length, 3, `${width}: visible count after the new line`);
-            if (width <= 860) assert.strictEqual(after.visible[2], NEWEST_NAME, 'the phone sees the newest line');
+            // 12-20: all six kept lines are drawn; the newest is last and inside the box (checked just below)
+            assert.strictEqual(after.visible.length, 6, `${width}: visible count after the new line`);
+            assert.strictEqual(after.visible[after.visible.length - 1], NEWEST_NAME, `${width}: the newest line is last`);
             assert.strictEqual(after.newestName.text, NEWEST_NAME, `${width}: full newest username rendered`);
             assert.ok(!after.newestName.text.includes('…') && after.newestName.ellipsis !== 'ellipsis' && !after.newestName.clipped, `${width}: newest username is not truncated or clipped`);
             assert.ok(after.newestText.height > 20, `${width}: newest message wraps`);
@@ -319,6 +325,24 @@ const SEED = `(async () => {
             // The restored drill has no external network: CORS/CSP/player console noise from Network/Events/Media is
             // expected; there must be no uncaught exception in the page's own scripts.
             assert.deepStrictEqual(p.state.errors.filter((e) => e.source === 'exception'), [], `${width}: no uncaught page exceptions`);
+            // 12-22 (the owner, on a phone: "tapping them on mobile doesn't have a tooltip, so you can't really figure out what
+            // they even mean"): the count says what it counts, and a tap opens where people watch without opening the stream.
+            const count = await p.evaluate(`(() => {
+                const b = document.querySelector('.hf-viewers'), r = b.getBoundingClientRect();
+                b.scrollIntoView({ block: 'center' });
+                const at = b.getBoundingClientRect(), hit = document.elementFromPoint(at.left + at.width / 2, at.bottom + 7);
+                return { text: b.textContent.trim(), icon: b.querySelector('[data-ov-icon]').dataset.ovIcon, eyes: document.querySelectorAll('.hf-top [data-ov-icon="eye"], .hf-top .fa-eye').length, reach: hit === b, height: r.height };
+            })()`);
+            assert.match(count.text, /^\d+ watching$/, `${width}: the number says what it counts`);
+            assert.deepStrictEqual([count.icon, count.eyes, count.reach], ['members', 0, true], `${width}: people, no second eye, and a finger just below the pill still hits it (${JSON.stringify(count)})`);
+            await p.evaluate("document.querySelector('.hf-viewers').click()");
+            await h.eventually(async () => {
+                const panel = await p.evaluate(`(() => { const o = document.querySelector('.ovp'); if (!o) return null; const r = o.getBoundingClientRect(); return { text: o.textContent, inside: r.left >= 0 && r.right <= innerWidth + 1, open: document.querySelector('.hf-viewers').getAttribute('aria-expanded') }; })()`);
+                assert.ok(panel && /Watching now/.test(panel.text) && /On OpenVibe/.test(panel.text) && !/null/.test(panel.text) && panel.inside && panel.open === 'true', `${width}: the tap explains the count (${JSON.stringify(panel)})`);
+            }, { timeout: 8000 });
+            assert.strictEqual(await p.evaluate('location.pathname'), '/', `${width}: the tap did not open the stream`);
+            await p.evaluate("document.querySelector('.hf-viewers').click()");
+            assert.strictEqual(await p.evaluate("document.querySelectorAll('.ovp').length"), 0, `${width}: a second tap closes it`);
             await p.evaluate('document.querySelector(".hf-livechat").click()');
             await h.eventually(async () => assert.strictEqual(await p.evaluate('location.pathname'), NEW_PATH), { timeout: 8000 });
             console.log(`home-featured-chat-chrome: ${width}px real pinned rename, same nodes/focus, Chrome accessible label, and new channel navigation`);
