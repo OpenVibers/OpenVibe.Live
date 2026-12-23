@@ -4334,7 +4334,6 @@ async function banAllAccountsOnIp(ip, { reason, bannedBy, expires }) {
     // Also create standalone IP ban
     await run(`INSERT INTO bans (ip_address, reason, banned_by, expires_at) VALUES (?, ?, ?, ?)`,
         [ip, reason, bannedBy, expires || null]);
-    if (bannedIds.length) require('../auth/usernames').invalidateChannels();
 
     bannedIds.skippedStaff = skippedStaff;
     return bannedIds;
