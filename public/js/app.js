@@ -730,12 +730,16 @@ function _ovRaiseToasts() {
         // layer, lets clicks through, and when there is no room it waits under the layer, as before this change.
         const layers = [...document.querySelectorAll('[data-ov-top]:popover-open:not(#toast-container)')];
         t.classList.toggle('ov-toast-through', layers.length > 0);
-        if (layers.length && t.children.length) {
-            const r = layers[layers.length - 1].getBoundingClientRect();
-            const h = t.getBoundingClientRect().height;
-            if (r.top >= h + 16) t.style.top = '8px';
-            else if (innerHeight - r.bottom >= h + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
-            else t.hidePopover();
+        // 12-22: over the dialog's own card they move too, or stay in sight and let taps through.
+        const o = layers[layers.length - 1] || document.querySelector('#modal-overlay:popover-open .modal');
+        if (o && t.children.length) {
+            const r = o.getBoundingClientRect(), b = t.getBoundingClientRect();
+            if (layers.length || (b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) {
+                if (r.top >= b.height + 16) t.style.top = '8px';
+                else if (innerHeight - r.bottom >= b.height + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
+                else if (layers.length) t.hidePopover();
+                else t.classList.add('ov-toast-through');
+            }
         }
     } catch { /* no top layer */ }
 }
