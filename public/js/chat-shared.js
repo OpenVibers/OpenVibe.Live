@@ -329,6 +329,16 @@
         }
         return { platform: '', externalUsername: s };
     }
+    // A guest's line (no account). Chat names a guest anon<N>; with its guest labels on (CHAT_GUEST_LABELS, plan 139)
+    // a line says Guest-7Q4KM, the name for this room today, and carries no anon_id. Either way it is a guest: its menu
+    // is the guest menu, never a profile looked up by that name.
+    const _GUEST_LABEL = /^Guest-[0-9A-HJKMNP-TV-Z]{5}$/i;
+    function isGuestLine(m) {
+        if (!m || m.user_id || m.source_platform) return false;
+        if (m.anon_id) return true;
+        const name = String(m.username || '');
+        return name.startsWith('anon') || _GUEST_LABEL.test(name);
+    }
     // Platform → Font Awesome badge (brand icon where one exists, styled letter otherwise).
     function relayPlatformBadge(platform) {
         const p = String(platform || '').toLowerCase();
@@ -577,6 +587,7 @@
         buildUserMenu,
         viewEarlierVersions,
         parseRelayUsername,
+        isGuestLine,
         relayPlatformBadge,
         badgeHTML: _badgeHTML,
     };

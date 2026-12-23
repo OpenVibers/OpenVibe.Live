@@ -279,13 +279,19 @@ router.post('/stream-ban', async (req, res) => {
 
             res.json({ message: `${targetUser.username} banned from stream` });
         } else {
-            // Anon ban — look up IP from connected anon client
-            const anonClient = delivery.findClientByAnonId(anon_id, streamId);
+            // Anon ban — look up IP from connected anon client. A guest label (Guest-XXXXX, Chat's CHAT_GUEST_LABELS)
+            // names a guest in this room today only: it resolves to the guest in the room now, and the ban row keeps
+            // the anon id it always kept. A label with no one behind it bans nothing.
+            const anonClient = delivery.findClientByAnonId(String(anon_id), streamId);
+            if (delivery.isGuestLabel(String(anon_id)) && !anonClient) {
+                return res.status(404).json({ error: `${anon_id} is not in this chat now` });
+            }
+            const anonId = anonClient ? anonClient.anonId : anon_id;
             const resolvedIp = ip_address || anonClient?.ip || null;
 
             await db.run(
                 `INSERT INTO bans (stream_id, ip_address, anon_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
-                [streamId, resolvedIp, anon_id, banReason, req.user.id, expires]
+                [streamId, resolvedIp, anonId, banReason, req.user.id, expires]
             );
 
             // Disconnect the anon user
@@ -296,9 +302,10 @@ router.post('/stream-ban', async (req, res) => {
                 scope_id: streamId,
                 actor_user_id: req.user.id,
                 action_type: 'stream_ban_anon',
-                details: { anon_id, reason: banReason, duration_hours: duration_hours || null },
+                details: { anon_id: anonId, reason: banReason, duration_hours: duration_hours || null },
             });
 
+            // The name the moderator used: a label answer never shows the anon id behind it.
             res.json({ message: `${anon_id} banned from stream` });
         }
     } catch (err) {
@@ -470,14 +477,24 @@ router.post('/delete-user-messages', async (req, res) => {
             }
         }
 
+        // A guest label names a guest in one room today: the guest in that room now, by its anon id.
+        let anonId = anon_id ? String(anon_id) : null;
+        if (!user_id && anonId && delivery.isGuestLabel(anonId)) {
+            const guest = stream_id ? delivery.findClientByAnonId(anonId, parseInt(stream_id)) : null;
+            if (!guest) return res.status(404).json({ error: `${anonId} is not in this chat now` });
+            anonId = guest.anonId;
+        }
+
         // Chat deletes the rows and broadcasts the deletes (also the site-wide one) itself.
         const [action, subject] = user_id ? ['delete-user-messages', { user_id: parseInt(user_id) }]
-            : anon_id ? ['delete-anon-messages', { anon_id: String(anon_id) }] : ['delete-relay-messages', { username: String(relay_username) }];
+            : anonId ? ['delete-anon-messages', { anon_id: anonId }] : ['delete-relay-messages', { username: String(relay_username) }];
         const scoped = { stream_id: scopedStreamId ? parseInt(scopedStreamId) : undefined, deleted_by: req.user.id };
         const r = await delivery.moderate(action, { ...subject, ...scoped });
         const ids = (r && Array.isArray(r.ids)) ? r.ids : [];
 
-        const target = user_id ? `user ${user_id}` : anon_id ? `anon ${anon_id}` : `relay ${relay_username}`;
+        const target = user_id ? `user ${user_id}` : anonId ? `anon ${anonId}` : `relay ${relay_username}`;
+        // The audit keeps the anon id; the moderator's answer names whom they picked (a label stays a label).
+        const shown = !user_id && anonId && anonId !== String(anon_id) ? `guest ${anon_id}` : target;
         await delivery.logModeration({
             scope_type: scopedStreamId ? 'stream' : 'site',
             scope_id: scopedStreamId || undefined,
@@ -487,7 +504,7 @@ router.post('/delete-user-messages', async (req, res) => {
             details: { target, count: ids.length, stream_id: scopedStreamId || null },
         });
 
-        res.json({ message: `Deleted ${ids.length} message(s) from ${target}`, ids, count: ids.length });
+        res.json({ message: `Deleted ${ids.length} message(s) from ${shown}`, ids, count: ids.length });
     } catch (err) {
         console.error('[Mod] Bulk delete error:', err.message);
         res.status(500).json({ error: 'Failed to delete messages' });

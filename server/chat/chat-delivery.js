@@ -179,10 +179,21 @@ function getConnectedUserIp(userId) {
     const hit = (_presence.users || []).find((u) => u.user_id === userId);
     return hit ? hit.ip : null;
 }
+// Chat's guest label (plan 139, CHAT_GUEST_LABELS): the name people see of a guest in one room for one UTC day, like
+// Guest-7Q4KM. It is not the anon id and links nothing across rooms; Chat's presence snapshot carries it beside the
+// anon id, so a moderator who only sees the label can still act on that guest.
+const GUEST_LABEL = /^Guest-[0-9A-HJKMNP-TV-Z]{5}$/i;
+const isGuestLabel = (name) => typeof name === 'string' && GUEST_LABEL.test(name);
+
 function findClientByAnonId(anonId, streamId) {
     // The socket's stream must equal streamId; with no streamId given (a moderator looking an anon up by id alone),
-    // any of that anon's sockets answers.
-    const hit = (_presence.anons || []).find((a) => a.anon_id === anonId && (streamId === undefined || (a.stream_id ?? null) === streamId));
+    // any of that anon's sockets answers. A label names a guest in one room only, so it needs the room: without one
+    // it finds no one.
+    const byLabel = isGuestLabel(anonId);
+    if (byLabel && streamId === undefined) return null;
+    const name = byLabel ? anonId.toUpperCase() : anonId;
+    const hit = (_presence.anons || []).find((a) => (byLabel ? typeof a.label === 'string' && a.label.toUpperCase() === name : a.anon_id === anonId)
+        && (streamId === undefined || (a.stream_id ?? null) === streamId));
     return hit ? { anonId: hit.anon_id, ip: hit.ip, streamId: hit.stream_id || null, user: null } : null;
 }
 
@@ -308,6 +319,6 @@ async function resolveAnon(ip) {
 module.exports = { message, event, moderate, logModeration, disconnect, disconnectUser, invalidate, after, client,
     broadcastToStream, broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendDm, sendUserUpdate,
     forwardToGlobal, forwardToStreamerRooms, triggerChannelSound, synthesizeAndBroadcastTTS,
-    init, close, slowModeByStream, getTotalConnections, getStreamViewerCount, getConnectedUserIp, findClientByAnonId,
+    init, close, slowModeByStream, getTotalConnections, getStreamViewerCount, getConnectedUserIp, findClientByAnonId, isGuestLabel,
     normalizeIp, getClientIp, getAnonIdForIp, getAnonIdForConnection, resolveAnon,
 };

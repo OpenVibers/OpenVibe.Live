@@ -2996,7 +2996,8 @@ function buildChatMessageEl(msg, opts = {}) {
             text = `<span class="channel-sound-pill" style="display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:12px;background:color-mix(in srgb,var(--accent,#e0a44a) 18%,transparent);color:var(--accent,#e0a44a);font-weight:600;font-size:0.92em"><i class="fa-solid fa-volume-high"></i> ${label}${modBadges}</span>`;
         }
     }
-    const isAnon = displayName.startsWith('anon');
+    // A guest gets the guest menu: also a Guest-XXXXX line with no anon_id (Chat's guest labels, plan 139).
+    const isAnon = displayName.startsWith('anon') || OpenVibeChat.isGuestLine(msg);
 
     // Mention highlighting
     const currentUsername = getCurrentUsername();
