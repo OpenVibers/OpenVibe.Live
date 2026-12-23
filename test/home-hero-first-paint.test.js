@@ -1,15 +1,80 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const h = require('openvibe-shared/browser-harness');
 const crawl = require('./security-crawl');
+
+// Each cell of the home stat board: its label, its pill and where it sits inside the board.
+const readBoard = `(() => {
+    const strip = document.querySelector('#hero-stats .hero-stat-strip');
+    if (!strip) return null;
+    const box = strip.getBoundingClientRect();
+    const text = (el) => (el ? el.textContent.replace(/\\s+/g, ' ').trim() : '');
+    return {
+        browser: !!document.getElementById('hero-stat-more'),
+        size: [Math.round(box.width), Math.round(box.height)],
+        sections: [...strip.children].map((s) => s.className + ':' + s.getAttribute('aria-label')),
+        cells: [...strip.querySelectorAll('.hero-stat')].map((c) => {
+            const r = c.getBoundingClientRect();
+            return {
+                stat: c.dataset.stat || '', label: text(c.querySelector('.hero-stat-label')?.firstChild), pill: text(c.querySelector('.hero-stat-delta')),
+                spark: !!c.querySelector('svg'), at: [Math.round(r.left - box.left), Math.round(r.top - box.top), Math.round(r.width), Math.round(r.height)],
+            };
+        }),
+    };
+})()`;
+
+// The board the server draws is the board the browser draws over it: the same cells in the same places, with the same
+// labels and week pills. The server drew an older three-row board (#1675) after the browser moved to the "Right now" +
+// grid dashboard (#1619), so every home load redrew the board in another shape and grew it by about 100 px.
+async function compareBoards(browser, base) {
+    for (const [width, theme] of [[390, 'paper'], [1280, 'vibe']]) {
+        const boards = [];
+        // The first load keeps the server's board (the hero answer and the live pulse are still on their way); the
+        // second is the board the browser draws once its answer lands.
+        for (const hold of [true, false]) {
+            const context = await browser.newContext();
+            const page = await h.openPage(browser, context, { width, height: 844 });
+            try {
+                await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `try { localStorage.setItem('ov_theme', JSON.stringify({ id: '${theme}' })); } catch {}
+                    if (${hold}) { const send = window.fetch; window.fetch = (input, init) => /\\/api\\/home\\/(hero|stats-live)/.test(String(input && input.url || input)) ? new Promise(() => {}) : send(input, init); }` });
+                await page.goto(base + '/');
+                await page.settle({ quietMs: 800, maxMs: 15000 });
+                boards.push(await h.eventually(async () => {
+                    const b = await page.evaluate(readBoard);
+                    assert.ok(b && b.browser === !hold, `${width}px: the ${hold ? 'server' : 'browser'} board is on the page`);
+                    return b;
+                }, { timeout: 12000 }));
+                assert.equal(await page.evaluate('document.documentElement.scrollWidth <= innerWidth'), true, `${width}px: no sideways scroll`);
+            } finally {
+                await page.close().catch(() => {});
+                await context.dispose?.().catch(() => {});
+            }
+        }
+        const [server, client] = boards;
+        const words = (b) => ({ sections: b.sections, cells: b.cells.map(({ stat, label, pill, spark }) => ({ stat, label, pill, spark })) });
+        assert.deepEqual(words(server), words(client), `${width}px: the server draws the browser's cells, labels and pills`);
+        assert.ok(client.cells.some((c) => c.spark) && client.cells.some((c) => /^avg /.test(c.pill)) && client.cells.some((c) => /^\+?\d/.test(c.pill)),
+            `${width}px: the fixture draws the viewers line, a 24-hour baseline and a week's gain`);
+        const near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 1);
+        assert.ok(near(server.size, client.size), `${width}px: the board keeps its size (${server.size} then ${client.size})`);
+        server.cells.forEach((c, i) => assert.ok(near(c.at, client.cells[i].at), `${width}px: ${c.label} stays put (${c.at} then ${client.cells[i].at})`));
+    }
+}
 
 async function run() {
     const temp = crawl.tempEnv('home-hero-first-paint');
+    // Connect to Chromium before LIVE_DRILL installs the server's outbound guards.
+    const browser = process.env.OV_SKIP_BROWSER === '1' || !h.findChrome() ? null
+        : await h.launch({ args: ['--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] });
     try {
         const keys = crawl.networkKeys(temp);
         const server = await crawl.boot(temp, keys.env);
         const db = require('../server/db/database');
         await db.setSetting('ai_enabled', 'true');
+        // A day with viewers and a 24-hour baseline, so the stat board draws its viewers line and every kind of pill.
+        db.getViewerTrend = async () => [3, 8, 14, 9, 21, 17].map((viewers, i) => ({ viewers, ai_viewers: i === 5 ? 2 : 0 }));
+        db.getConcurrencyBaseline = async () => ({ liveAvg24h: 1.5, livePeak24h: 4, viewersAvg24h: 12.4, viewersPeak24h: 30 });
         const reads = require('../server/chat/chat-reads');
         const chat = require('../server/chat/chat-client');
         let counts = { messages: 103, chatters: 0 };
@@ -33,7 +98,7 @@ async function run() {
             return hero[0];
         };
 
-        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"([^>]*)>([^<]*)</span>`))?.slice(1);
+        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"(?: style="[^"]*")?([^>]*)>([^<]*)</span>`))?.slice(1);
         const media = require('../server/media-client');
         const owner = (await db.run("INSERT INTO users (username, display_name, password_hash) VALUES ('moment-owner', 'Public credit', 'x') RETURNING id")).lastInsertRowid;
         await db.setState('home_hero_moments', JSON.stringify({ moments: [
@@ -123,7 +188,7 @@ async function run() {
         assert.match(ready, /id="hero-quip"[^>]*>[^<]+&amp;[^<]+</);
         assert.match(ready, /id="hero-slogan-timer" data-next-at="[0-9]+"/);
         assert.match(ready, /<b data-clock>[0-9:]+<\/b>/);
-        assert.match(ready, /class="hero-stat-strip"/);
+        assert.match(ready, /class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now">/);
         assert.doesNotMatch(ready, /ovsk-bar/);
         const clock = html => html.match(/<b data-clock>([0-9:]+)<\/b>/)?.[1];
         await new Promise(resolve => setTimeout(resolve, 1100));
@@ -170,8 +235,10 @@ async function run() {
                 assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [messages, current, previous]);
             }
         }
-        console.log('home-hero-first-paint: dated copy, fresh clock, withdrawals and independently verified Chat windows in HTML, hero and pulse');
+        if (browser) await compareBoards(browser, server.base);
+        console.log(`home-hero-first-paint: dated copy, fresh clock, withdrawals and independently verified Chat windows in HTML, hero and pulse${browser ? '; the server-drawn stat board is the browser board at 390 and 1280 px' : ''}`);
     } finally {
+        await browser?.close().catch(() => {});
         temp.cleanup();
     }
 }
