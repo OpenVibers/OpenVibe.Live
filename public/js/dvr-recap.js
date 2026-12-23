@@ -42,6 +42,7 @@ const dvrRecapState = {
     departureKind: null,
     departurePlayerKey: null,
     lastPlayhead: null,
+    arrival: null,
 };
 
 /** The canonical channel identity (username, case-insensitive; never the signed-in viewer or raw URL path). */
@@ -59,6 +60,12 @@ function _dvrRecapChannelKey() {
 function _dvrRecapStorageKey() {
     const channel = _dvrRecapChannelKey();
     return channel ? `ov.dvr.lastSeen:${channel}` : null;
+}
+
+/** Where the viewer was watching when they left, beside the departure checkpoint (see _dvrRecapLoad). */
+function _dvrRecapWatchedKey() {
+    const channel = _dvrRecapChannelKey();
+    return channel ? `ov.dvr.lastWatched:${channel}` : null;
 }
 
 /** Whether the app is on a channel route (not Home/etc.): only there may an arrival rearm the recap. */
@@ -169,16 +176,23 @@ function _dvrRecapDepartureMs() {
 /**
  * The departure checkpoint: { wall, seen } — the verified live moment the viewer left at (how long they were away is
  * measured from it, on the wall clock) and the moment they were watching then (the highlights after it are the missed
- * ones). Stored as "wall,seen", or one number when they are the same moment (a viewer at live, or an older checkpoint).
+ * ones). The checkpoint key keeps one number, the live moment, as the previous release wrote and reads it (a tab still
+ * on it shares this storage); the watched moment is "wall,seen" under its own key, and counts only beside the very
+ * checkpoint it was saved with: a checkpoint written without it (an older tab) is a viewer at live.
  */
 function _dvrRecapLoad() {
     const key = _dvrRecapStorageKey();
     if (!key) return null;
     let raw = null;
     try { raw = localStorage.getItem(key); } catch { return null; }
-    const [wall, seen] = String(raw == null ? '' : raw).split(',').map(Number);
+    const wall = Number(raw == null ? '' : raw);
     if (!(wall > 0)) return null;
-    return { wall, seen: seen > 0 ? Math.min(seen, wall) : wall };
+    let seen = wall;
+    try {
+        const [w, s] = String(localStorage.getItem(_dvrRecapWatchedKey()) || '').split(',').map(Number);
+        if (w === wall && s > 0) seen = Math.min(s, wall);
+    } catch { /* the live moment alone */ }
+    return { wall, seen };
 }
 
 /** The watched moment of the departure checkpoint (0: none). */
@@ -187,13 +201,33 @@ function _dvrRecapLoadLast() {
     return cp ? cp.seen : 0;
 }
 
+/**
+ * The return being decided: { wall, seen } — the verified live moment the viewer came back at, and where they were
+ * watching then (null until it can be read). The decision may wait (a playhead still loading, a marker feed still in
+ * flight); what plays on screen meanwhile was watched, not missed, and is not time away. A playhead first read later is
+ * taken back by the time on screen since the return.
+ */
+function _dvrRecapNoteArrival() {
+    const clock = _dvrRecapClockMs();
+    if (clock == null) return null;
+    let a = dvrRecapState.arrival;
+    if (!a) a = dvrRecapState.arrival = { wall: clock, seen: null };
+    if (a.seen == null) {
+        const watched = _dvrRecapWatchedMs();
+        if (watched != null) a.seen = watched - Math.max(0, clock - a.wall);
+    }
+    return a;
+}
+
 /** Save the checkpoint: the watched moment `ms`, left at the verified live moment `wall` (the same moment at live). */
 function _dvrRecapSaveLast(ms = _dvrRecapClockMs(), wall = ms) {
     const key = _dvrRecapStorageKey();
     if (!key || !Number.isFinite(ms) || ms <= 0) return false;
     const seen = Math.round(ms);
-    const left = Number.isFinite(wall) ? Math.round(wall) : seen;
-    try { localStorage.setItem(key, left > seen ? `${left},${seen}` : String(seen)); return true; } catch { return false; }
+    const left = Number.isFinite(wall) && Math.round(wall) > seen ? Math.round(wall) : seen;
+    try { localStorage.setItem(key, String(left)); } catch { return false; }
+    try { localStorage.setItem(_dvrRecapWatchedKey(), `${left},${seen}`); } catch { /* read as a viewer at live */ }
+    return true;
 }
 
 /** Identity of the original live player (stream session), stable across marker-feed refreshes. */
@@ -350,6 +384,7 @@ function _dvrRecapRecordDeparture(kind = 'route') {
     dvrRecapState.departureKind = kind;
     dvrRecapState.departurePlayerKey = departingKey || null;
     dvrRecapState.arrivalPending = false;
+    dvrRecapState.arrival = null;
     _dvrRecapHide(false);
     // Checkpoint where the viewer was watching, not the live edge: a rewound viewer has not seen the highlights
     // between their playhead and live yet.
@@ -369,6 +404,8 @@ function _dvrRecapRearm() {
     dvrRecapState.departureKind = null;
     dvrRecapState.departurePlayerKey = null;
     dvrRecapState.arrivalPending = true;
+    dvrRecapState.arrival = null;
+    _dvrRecapNoteArrival();
     return true;
 }
 
@@ -477,20 +514,23 @@ function _dvrRecapCheck() {
         else return true;
     }
     if (!dvrRecapState.arrivalPending) return false;
+    // The moment of the return, noted before any wait below, so that waiting never counts as time away.
+    const arrival = _dvrRecapNoteArrival();
     if (dvrState.markerFlight) return false; // wait for the refreshed bound rows before deciding
     if (!_dvrRecapStorageKey()) return false;
-    // The viewer's current position: a player still rewound on return only owes the highlights it played past
-    // while hidden, not the ones still ahead of it. A rewound playhead still loading is not a position: wait for it
-    // (the arrival stays pending and the 3 s poll asks again) rather than consume the arrival or guess live.
-    const now = _dvrRecapWatchedMs();
-    if (now == null) return false;
+    // The viewer's position when they came back: a player still rewound on return only owes the highlights it played
+    // past while hidden, not the ones still ahead of it. A rewound playhead still loading is not a position: wait for
+    // it (the arrival stays pending and the 3 s poll asks again) rather than consume the arrival or guess live.
+    if (!arrival || arrival.seen == null) return false;
+    const now = arrival.seen;
     const last = _dvrRecapLoad();
-    if (!last) { dvrRecapState.arrivalPending = false; return false; }
+    if (!last) { dvrRecapState.arrivalPending = false; dvrRecapState.arrival = null; return false; }
     // Wait for the verified marker feed to resolve for this session before deciding.
     if (!Array.isArray(dvrState.markers)) return false;
-    // Away: wall clock to wall clock. Missed: playhead to playhead.
-    const rows = _dvrRecapCollect(last.seen, now, _dvrRecapClockMs() - last.wall);
+    // Away: wall clock to wall clock, up to the return. Missed: playhead to playhead, up to the return.
+    const rows = _dvrRecapCollect(last.seen, now, arrival.wall - last.wall);
     dvrRecapState.arrivalPending = false;
+    dvrRecapState.arrival = null;
     if (!rows.length) return false;
     return _dvrRecapShow(rows);
 }

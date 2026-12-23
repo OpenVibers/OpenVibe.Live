@@ -567,7 +567,16 @@ assert.ok(read('public/js/stream-player.js').includes("new CustomEvent('ov-live:
     // Rewound, hide the tab, close it, come back later to a new player at live.
     leave();
     assert.strictEqual(api._dvrRecapLoadLast(), S(110), 'the departure checkpoint is where the viewer was watching');
-    assert.strictEqual(storage.get('ov.dvr.lastSeen:alex'), `${S(420)},${S(110)}`, 'and when they left, on the verified clock');
+    assert.strictEqual(storage.get('ov.dvr.lastWatched:alex'), `${S(420)},${S(110)}`, 'and when they left, on the verified clock');
+    // previous-release: a tab still on it shares this storage and reads the checkpoint as one number
+    // (`Number(localStorage.getItem(key)) || 0`): it is the live moment the viewer left at, as that release wrote it.
+    assert.strictEqual(Number(storage.get('ov.dvr.lastSeen:alex')) || 0, S(420), 'previous-release: the checkpoint stays one number it can read');
+    {
+        const kept = new Map(storage);
+        storage.set('ov.dvr.lastSeen:alex', String(S(430)));   // that older tab leaves later and writes its own
+        assert.strictEqual(api._dvrRecapLoadLast(), S(430), 'previous-release: a watched moment saved with another checkpoint is not used');
+        storage.clear(); for (const [k, v] of kept) storage.set(k, v);
+    }
     fire('win', 'pagehide');
     assert.strictEqual(api._dvrRecapLoadLast(), S(110));
     nowMs = S(480);
@@ -728,6 +737,46 @@ assert.ok(read('public/js/stream-player.js').includes("new CustomEvent('ov-live:
     assert.match(player, /dvrState\.activeAt = rec \? rec\.at : null;\n\s*dvrState\.activeVod = rec \? rec\.vod_id : null;/, 'the recording part\'s start with its VOD');
     assert.match(extract('jumpToLive'), /dvrState\.playingFrom = null;/, 'going live forgets the source given');
     assert.match(extract('destroyDVR'), /dvrState\.playingFrom = dvrState\.activeVod = dvrState\.hlsVod = dvrState\.fileVod = null;/, 'a reset forgets it all');
+
+    // on-screen: a decision that has to wait (a playhead still loading, a slow marker feed) is about the moment the
+    // viewer came back. What plays on screen while it waits was watched, not missed, and is not time away.
+    activeRows = [40, 120, 150, 200, 250, 280, 290, 320, 360, 400].map(mkRow);
+    // Rewound: back at stream 190 s with the playhead still loading; it is readable 60 s later at stream 250 s.
+    reset({ markers: activeRows }); nowMs = S(420); await seek(100);
+    leave();                                          // checkpoint: stream 110 s
+    nowMs += 120 * 1000; video.currentTime = 180; video.readyState = 1;
+    back();
+    assert.strictEqual(api.dvrRecapState.arrivalPending, true, 'on-screen: the arrival waits for the playhead');
+    nowMs += 60 * 1000; loaded(240);
+    tick();
+    assert.deepStrictEqual(offered(), [120, 150], 'on-screen: +200 and +250 played on screen after the return, they were not missed');
+    // At live, the marker feed is slow: away 20 s, then 20 s on screen while it loads. 20 s is not long enough away.
+    reset({ markers: activeRows }); nowMs = S(300);
+    leave();
+    nowMs = S(320);
+    dvrState.markerFlight = {};
+    back();
+    nowMs = S(340);
+    dvrState.markerFlight = null;
+    tick();
+    assert.deepStrictEqual(offered(), [], 'on-screen: a 20 s absence is not made 40 s by a slow marker feed');
+    // At live, away 60 s, then 20 s on screen while the feed loads, and a highlight is made live in that time.
+    reset({ markers: activeRows }); nowMs = S(300);
+    leave();
+    nowMs = S(360);
+    dvrState.markerFlight = {};
+    back();
+    nowMs = S(380);
+    activeRows = activeRows.concat(mkRow(370));
+    dvrState.markerFlight = null;
+    tick();
+    assert.deepStrictEqual(offered(), [320, 360], 'on-screen: the +370 highlight the viewer watched live is not offered');
+    // A new departure starts a new absence: its arrival is measured afresh.
+    api._dvrRecapHide(false);
+    leave();
+    nowMs = S(420);
+    back();
+    assert.deepStrictEqual(offered(), [400], 'on-screen: the next return is measured from its own arrival');
 
     ctx._dvrModel = plainModel;
     box.removeChild(video);
