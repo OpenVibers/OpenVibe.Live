@@ -1472,4 +1472,9 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+// The Rundown's pages (/rundown, its topics, episodes and streamers): staff hid something or a streamer kept
+// themself out (server/rundown/read.js), so a kept page may still carry the words in its description.
+function invalidateRundown() {
+    for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
+}
+module.exports = { invalidateChannels, invalidateRundown, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

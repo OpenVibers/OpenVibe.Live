@@ -50,6 +50,9 @@ async function recountTopics(topicIds) {
         const left = await db.get('SELECT COUNT(*) AS n FROM rundown_segments WHERE topic_id = ? AND status = \'live\'', [id]);
         if (!Number(left && left.n)) await db.run('DELETE FROM rundown_topics WHERE id = ?', [id]);
     }
+    // Every delete path ends here: the Rundown pages rendered for anonymous readers (server/seo/pages.js, five
+    // minutes) are dropped too, so none keeps the deleted words in its description.
+    try { require('../seo/pages').invalidateRundown(); } catch (e) { console.warn('[Rundown] rendered pages not dropped:', e.message); }
 }
 
 /** The sharing row of an episode goes with it: there is nothing left to share. */

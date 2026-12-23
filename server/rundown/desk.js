@@ -459,6 +459,12 @@ async function writeEpisode(stream, user) {
 
 /** A fresh episode (its stream ended within ANNOUNCE_WITHIN_H hours) goes to global chat, at most ANNOUNCE_PER_HOUR an hour. */
 async function announce(stream, user, title) {
+    // Asked again at the last moment, not taken from the insert: an opt-out (or a staff hide) that finished while the
+    // picture was set up leaves the episode 'out', and its title never goes to global chat. Nothing below waits
+    // before the message is handed over.
+    const still = await db.get(`SELECT 1 FROM rundown_episodes e WHERE e.stream_id = ? AND e.status = 'live'
+        AND NOT EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = e.user_id)`, [stream.id]);
+    if (!still) return false;
     const ended = toMs(stream.ended_at);
     if (!ended || Date.now() - ended > ANNOUNCE_WITHIN_H * 3600_000) return false;
     const now = Date.now();
@@ -508,8 +514,10 @@ async function topicWork(topicId) {
         // Nothing public left to write from: no page (one written from takes that are not public since goes), and
         // the topic is not due again until new takes come.
         if (liveIds.length) {
-            await saveTopicCoverage(topicId, [], skippedIds);
-            await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_at = ov_now() WHERE id = ?', [topicId]);
+            await db.tx(async () => {
+                await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_at = ov_now() WHERE id = ?', [topicId]);
+                await saveTopicCoverage(topicId, [], skippedIds);
+            });
         }
         return null;
     }
@@ -541,23 +549,37 @@ async function applyTopic(topicId, ctx, out) {
     // Written from a take deleted since: dropped, the page untouched (the delete cleared it; it is due again from
     // what is left).
     if (!await takesKept(ctx)) return { called: true, failed: true };
-    // Older takes the 30-take bound skipped may be gone since: they are left out of the coverage.
-    const ids = [...ctx.sentIds, ...ctx.skippedIds];
-    const still = new Set((ids.length ? await db.all('SELECT id FROM rundown_segments WHERE id = ANY(?)', [ids]) : []).map((r) => Number(r.id)));
     const usable = !!(out && out.summary) && !filters.addsAccusation(`${out.headline || ''} ${out.summary}`, ctx.source) && !filters.privateDetail(`${out.headline || ''} ${out.summary}`);
-    await saveTopicCoverage(topicId, ctx.sentIds.filter((id) => still.has(id)), ctx.skippedIds.filter((id) => still.has(id)), { keepPage: !usable });
-    if (!usable) {
-        await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [ctx.watermark, topicId]);
-        return { called: true, failed: true };
-    }
-    // Written only if every take is still shown at the write itself: a hide or opt-out that landed after the check
-    // above (it clears the page) is not undone by this write.
     const sent = ctx.sentIds.map(Number);
-    const wrote = await db.run(`UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?
-        AND (SELECT COUNT(*) FROM rundown_segments s WHERE s.id = ANY(?) AND ${TAKE_SHOWN('s')}) = ?`,
-    [clean(out.headline, 100), clean(out.summary, 700), ctx.watermark, topicId, sent, sent.length]);
-    if (!(wrote && wrote.changes)) return { called: true, failed: true };
-    return { called: true };
+    // The text and the record of the takes it was written from (read.js PAGE_SHOWN) change together, in one
+    // transaction, the topic row locked: a reader never gets the old text under the new takes (an old page written
+    // from a take that is private since, shown because the new record names only public takes), and a hide or
+    // opt-out (read.js recountTopicPages, which takes the same row) clears the page after this write, never before it.
+    return await db.tx(async () => {
+        if (!await db.get('SELECT id FROM rundown_topics WHERE id = ? FOR UPDATE', [topicId])) return { called: true, failed: true };
+        // Older takes the 30-take bound skipped may be gone since: they are left out of the coverage.
+        const ids = [...sent, ...ctx.skippedIds];
+        const still = new Set((ids.length ? await db.all('SELECT id FROM rundown_segments WHERE id = ANY(?)', [ids]) : []).map((r) => Number(r.id)));
+        const sentLeft = sent.filter((id) => still.has(id)), skippedLeft = ctx.skippedIds.filter((id) => still.has(id));
+        if (!usable) {
+            // No new page: the standing one keeps its own record. The takes of this pass are only marked handled
+            // (included false, so the topic is not due again for them), never as what the standing page was written
+            // from; a page with no record (written before 12-17) keeps none, so it stays shown only while every
+            // take on the topic is public.
+            if (!await takesKept(ctx)) return { called: true, failed: true };
+            await saveTopicCoverage(topicId, [], [...sentLeft, ...skippedLeft], { keepPage: true });
+            await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [ctx.watermark, topicId]);
+            return { called: true, failed: true };
+        }
+        // Written only if every take is still shown at the write itself: a hide or opt-out that landed after the
+        // check above is not undone by this write, and then nothing of this answer is kept.
+        const wrote = await db.run(`UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?
+            AND (SELECT COUNT(*) FROM rundown_segments s WHERE s.id = ANY(?) AND ${TAKE_SHOWN('s')}) = ?`,
+        [clean(out.headline, 100), clean(out.summary, 700), ctx.watermark, topicId, sent, sent.length]);
+        if (!(wrote && wrote.changes)) return { called: true, failed: true };
+        await saveTopicCoverage(topicId, sentLeft, skippedLeft);
+        return { called: true };
+    });
 }
 
 async function refreshTopic(topicId) {

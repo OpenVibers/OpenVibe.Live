@@ -147,7 +147,11 @@ function topicFilters(st, { users, prefix, viewer }) {
     const where = ["t.status = 'live'", VISIBLE('s')];
     const params = { viewer: viewer == null ? null : Number(viewer) };
     if (st.q) {
-        where.push("(t.search_tsv @@ websearch_to_tsquery('english', @q) OR s.user_id = ANY(@prefix))");
+        // The topic's search words hold its headline and summary (migration 0031): while its page is not shown
+        // (read.js PAGE_SHOWN: written from a take that is hidden, kept out or not Everyone since), only its name
+        // matches, so a search never finds a topic by the words of a page nobody may read.
+        where.push(`((t.search_tsv @@ websearch_to_tsquery('english', @q) AND (to_tsvector('english', coalesce(t.title, '')) @@ websearch_to_tsquery('english', @q) OR ${read.PAGE_SHOWN('t')}))
+            OR s.user_id = ANY(@prefix))`);
         params.q = st.q;
         params.prefix = prefix;
     }

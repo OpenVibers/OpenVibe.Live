@@ -48,7 +48,12 @@ page is written again from what is left. Hiding a take or keeping yourself out a
 clears its page, as a delete does; the topic is then due again from the takes left. A page is shown only while every
 take it was written from is still Everyone, so an episode or recording made non-public after its page was written takes
 the page down at once (the topic and its public takes stay). A streamer who keeps themself out while the desk writes
-their stream keeps nothing: no take, no episode, no announcement. A finished row keeps no input, and goes with its topic.
+their stream keeps nothing: no take, no episode, no announcement (asked again right before the title goes to global
+chat). A page's text and its record of the takes it was written from change together, in one transaction; a rewrite
+that brings no page only marks its takes handled, so a page with no record stays shown only while every take on its
+topic is public. A search finds a topic by its page's words only while that page is shown. A hide, an opt-out or a
+delete drops the Rundown pages rendered for anonymous readers, so none keeps the words in its description. A finished
+row keeps no input, and goes with its topic.
 
 ## What is kept, and what never is
 

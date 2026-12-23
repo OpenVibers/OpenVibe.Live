@@ -484,18 +484,26 @@ async function react(type, id, voter, reaction) {
 async function recountTopicPages(rows, { clear = true } = {}) {
     const ids = [...new Set((rows || []).map((r) => r && r.topic_id).filter((t) => t != null).map(Number))];
     if (!ids.length) return 0;
-    if (clear) {
-        await require('./delete').cancelTopicJobs(ids);
-        // The cleared page's record of its takes goes too: the takes left are uncovered, so the desk writes the page
-        // again from them (two or more), as it does for a topic never written.
-        await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ANY(?)', [ids]);
-    }
+    if (clear) await require('./delete').cancelTopicJobs(ids);
+    // The topics first: this takes the rows the desk locks while it writes a page (desk.js applyTopic), so a page
+    // being written is committed before it is cleared here, and its record goes after it, never before.
     await db.run(`UPDATE rundown_topics t SET
         takes = (SELECT COUNT(*) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live'),
         streamers = (SELECT COUNT(DISTINCT s.user_id) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live')
         ${clear ? ', headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL' : ''}
         WHERE t.id = ANY(?)`, [ids]);
+    // The cleared page's record of its takes goes too: the takes left are uncovered, so the desk writes the page
+    // again from them (two or more), as it does for a topic never written.
+    if (clear) await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ANY(?)', [ids]);
     return ids.length;
+}
+
+/**
+ * Something left the public Rundown (a hide, an opt-out): the server-rendered Rundown pages kept for anonymous
+ * readers (server/seo/pages.js, five minutes) are dropped, so none of them keeps the words in its description.
+ */
+function forgetRenderedPages() {
+    try { require('../seo/pages').invalidateRundown(); } catch (e) { console.warn('[Rundown] rendered pages not dropped:', e.message); }
 }
 
 /** Staff take an item down (status hidden); a hidden topic leaves every list. */
@@ -504,6 +512,7 @@ async function hide(type, id) {
     else if (type === 'episode') await db.run("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ?", [parseInt(id, 10)]);
     else if (type === 'topic') await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE slug = ?", [String(id)]);
     else throw Object.assign(new Error('Unknown item'), { status: 400 });
+    forgetRenderedPages();
     return { hidden: true };
 }
 
@@ -520,10 +529,11 @@ async function setOptOut(userId, out) {
         await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'live' WHERE user_id = ? AND status = 'out' RETURNING topic_id", [userId]), { clear: false });
         await db.run("UPDATE rundown_episodes SET status = 'live' WHERE user_id = ? AND status = 'out'", [userId]);
     }
+    forgetRenderedPages();
     return { opted_out: !!out };
 }
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
 module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, voices, onAir, audiencesFor, who, REACTIONS, KINDS, person,
-    VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
+    VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
