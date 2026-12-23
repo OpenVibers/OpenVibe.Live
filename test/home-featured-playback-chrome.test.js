@@ -39,7 +39,8 @@ function fixture() {
     sessionStorage.setItem('ov_label_prefs', JSON.stringify({
         at: Date.now(), subject: 'viewer', prefs: { language: 'show', spoilers: 'blur', graphic: 'hide' },
     }));
-    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '" data-ov-labels-all="' + s.label + '"' : '';
+    // window.previousRelease: a tab still on the last release's app.js (no data-ov-labels-all) loads this file after a deploy.
+    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' + (window.previousRelease ? '' : ' data-ov-labels-all="' + s.label + '"') : '';
     window.api = async url => {
         if (url.includes('/chat')) return { available: true, messages: [] };
         if (url.includes('?not=') && window.nextRequest) return window.nextRequest;
@@ -212,6 +213,17 @@ async function exercise() {
         one('.ov-labels-gate').click();
         await settle();
         await playable();
+    });
+    await run('previous release app.js: Show starts the player', async () => {
+        window.previousRelease = true;
+        try {
+            await mount(playlist, 'spoilers');
+            check(one('.hf').getAttribute('data-ov-labels-state') === 'blur', 'Shared blurs it');
+            still();
+            one('.ov-labels-gate').click();
+            await settle();
+            await playable();
+        } finally { window.previousRelease = false; }
     });
     for (const native of [false, true]) {
         const protocol = native ? 'native HLS' : 'hls.js';

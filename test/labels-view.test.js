@@ -16,13 +16,13 @@ const { ovLabelsOf, ovLabelsAttr, ovLabelChips } = ctx.h;
 
 const stream = { username: 'carol', content_labels: { labels: ['language', '18+', 'bogus'], suggested: ['nudity'] } };
 assert.deepStrictEqual([...ovLabelsOf(stream)], ['language', '18+'], 'only the labels in force, only known ones');
-assert.strictEqual(ovLabelsAttr(stream), ' data-ov-labels="language,18+" data-ov-labels-all="language,18+" data-ov-labels-owner="@carol"');
+assert.strictEqual(ovLabelsAttr(stream), ' data-ov-labels="language,18+" data-ov-labels-all="language,18+" data-ov-labels-by="@carol"');
 assert.ok(ovLabelChips(stream).includes('<li class="ovk-label" data-label="language">Strong language</li>'), 'chips in words');
 assert.ok(ovLabelChips(stream).includes('ovk-label--adult'), '18+ in the warning colour');
 assert.strictEqual(ovLabelChips({ content_labels: { labels: [], suggested: ['nudity'] } }), '', 'a suggestion is not a label');
-assert.strictEqual(ovLabelsAttr({ username: 'x', content_labels: '{"labels":["graphic"],"suggested":[]}' }), ' data-ov-labels="graphic" data-ov-labels-all="graphic" data-ov-labels-owner="@x"', 'a JSON string is read too');
+assert.strictEqual(ovLabelsAttr({ username: 'x', content_labels: '{"labels":["graphic"],"suggested":[]}' }), ' data-ov-labels="graphic" data-ov-labels-all="graphic" data-ov-labels-by="@x"', 'a JSON string is read too');
 ctx.currentUser = { username: 'Carol' };
-assert.strictEqual(ovLabelsAttr(stream), ' data-ov-labels-all="language,18+" data-ov-labels-owner="@carol"', 'the streamer\'s own stream is never marked for them');
+assert.strictEqual(ovLabelsAttr(stream), ' data-ov-labels-all="language,18+" data-ov-labels-by="@carol"', 'the streamer\'s own stream is never marked for them');
 
 const home = read('public/js/app-home.js');
 assert.match(home, /<a class="stream-card[^"]*"[^>\n]*\$\{ovLabelsAttr\(s\)\}/, 'the home card is marked (a live one also wears is-live and its frame, ask 286)');

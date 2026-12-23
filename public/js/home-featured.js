@@ -249,7 +249,8 @@
         st.gateObs?.disconnect();
         const card = st.el && st.el.querySelector('.hf');
         // data-ov-labels-all: the streamer's own card is unmarked for them, and marked again if they sign out or switch.
-        if (!card || !card.hasAttribute('data-ov-labels-all') || typeof MutationObserver === 'undefined') return;
+        // data-ov-labels alone: a tab still on the previous release's app.js, which loads this file after a deploy.
+        if (!card || !(card.hasAttribute('data-ov-labels-all') || card.hasAttribute('data-ov-labels')) || typeof MutationObserver === 'undefined') return;
         let was = gated();
         st.gateObs = new MutationObserver(() => {
             const now = gated();

@@ -3167,7 +3167,11 @@ function ovLabelsOf(item) {
     if (item && (item.is_nsfw === true || Number(item.is_nsfw) === 1)) list.push('18+');
     return [...new Set(list)].filter((l) => Object.prototype.hasOwnProperty.call(OV_LABEL_NAMES, l));
 }
-/** The exact owner marker Shared's ov-labels.js reads (data-ov-labels-owner): '@name', lower-cased, or '' without one. */
+/**
+ * Who posted it, as Live decides it: '@name', lower-cased, or '' without one. Kept in Live's own data-ov-labels-by,
+ * never in Shared's data-ov-labels-owner: Live's navbar runs auth: 'external', so ov-labels.js keeps the name it saw
+ * when it loaded and an owner mark it can read would keep the last person's 18+ things ungated after a sign-out.
+ */
 function ovOwnerMark(user) {
     const name = user && typeof user.username === 'string' ? user.username.trim().toLowerCase() : '';
     return name ? `@${name}` : '';
@@ -3177,7 +3181,7 @@ function ovIsMine(item) {
 }
 /**
  * ' data-ov-labels="…"' for a card or player (empty for none). The full list and the poster's exact @name ride along
- * (data-ov-labels-all, data-ov-labels-owner), so a sign-in, sign-out or switch after the card was drawn re-decides
+ * (data-ov-labels-all, data-ov-labels-by), so a sign-in, sign-out or switch after the card was drawn re-decides
  * whose it is (ovSyncLabelOwners); the attribute Shared and the 18+ blur act on is left off for the viewer's own.
  */
 function ovLabelsAttr(item) {
@@ -3185,7 +3189,7 @@ function ovLabelsAttr(item) {
     if (!labels.length) return '';
     const all = esc(labels.join(','));
     const owner = ovOwnerMark(item);
-    return `${ovIsMine(item) ? '' : ` data-ov-labels="${all}"`} data-ov-labels-all="${all}"${owner ? ` data-ov-labels-owner="${esc(owner)}"` : ''}`;
+    return `${ovIsMine(item) ? '' : ` data-ov-labels="${all}"`} data-ov-labels-all="${all}"${owner ? ` data-ov-labels-by="${esc(owner)}"` : ''}`;
 }
 /** Unmarked (the viewer's own, or no labels now): the label and every cover Shared put on it (Show, the 18+ gate) come off. */
 function ovUnmarkLabels(el) {
@@ -3207,7 +3211,7 @@ function ovSyncLabelOwners(scope) {
     const base = scope && scope.querySelectorAll ? scope : document;
     const me = ovOwnerMark(currentUser);
     for (const el of base.querySelectorAll('[data-ov-labels-all]')) {
-        const mine = !!me && el.getAttribute('data-ov-labels-owner') === me;
+        const mine = !!me && el.getAttribute('data-ov-labels-by') === me;
         if (mine) { if (el.hasAttribute('data-ov-labels')) ovUnmarkLabels(el); continue; }
         if (el.hasAttribute('data-ov-labels')) continue;
         el.setAttribute('data-ov-labels', el.getAttribute('data-ov-labels-all'));
@@ -3227,7 +3231,7 @@ function ovMarkLabels(el, item, { opened = false } = {}) {
     const labels = ovLabelsOf(item);
     const owner = ovOwnerMark(item);
     if (labels.length) el.setAttribute('data-ov-labels-all', labels.join(',')); else el.removeAttribute('data-ov-labels-all');
-    if (labels.length && owner) el.setAttribute('data-ov-labels-owner', owner); else el.removeAttribute('data-ov-labels-owner');
+    if (labels.length && owner) el.setAttribute('data-ov-labels-by', owner); else el.removeAttribute('data-ov-labels-by');
     // The thing's own page (the channel's player): hide covers it rather than emptying the page (openvibe-shared 4.94.0).
     el.toggleAttribute('data-ov-labels-opened', Boolean(opened && labels.length));
     if (labels.length && !ovIsMine(item)) el.setAttribute('data-ov-labels', labels.join(','));

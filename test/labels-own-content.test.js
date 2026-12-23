@@ -92,14 +92,15 @@ ctx.currentUser = {};
 assert.strictEqual(ovIsMine({ username: 'undefined', content_labels: { labels: ['18+'] } }), false, 'an account without a name owns nothing');
 ctx.currentUser = { username: 'carol' };
 assert.strictEqual(ovIsMine({ content_labels: { labels: ['18+'] } }), false, 'a thing without a poster is nobody\'s');
-assert.ok(!ovLabelsAttr({ content_labels: { labels: ['18+'] } }).includes('data-ov-labels-owner'), 'and carries no owner');
-assert.ok(ovLabelsAttr({ username: 'a"b', content_labels: { labels: ['18+'] } }).includes('data-ov-labels-owner="@a&quot;b"'), 'the name is escaped');
+assert.ok(!ovLabelsAttr({ content_labels: { labels: ['18+'] } }).includes('data-ov-labels-by'), 'and carries no owner');
+assert.ok(ovLabelsAttr({ username: 'a"b', content_labels: { labels: ['18+'] } }).includes('data-ov-labels-by="@a&quot;b"'), 'the name is escaped');
 
 // 1. Drawn for a guest, then the streamer signs in late: her own card loses its label and every cover on it.
 ctx.currentUser = null;
 const hers = card(ovLabelsAttr(carols));
 assert.strictEqual(hers.getAttribute('data-ov-labels'), 'language,18+', 'a guest gets the label');
-assert.strictEqual(hers.getAttribute('data-ov-labels-owner'), '@carol', 'with the exact owner marker Shared also reads');
+assert.strictEqual(hers.getAttribute('data-ov-labels-by'), '@carol', 'with the exact owner marker, Live\'s own');
+assert.strictEqual(hers.hasAttribute('data-ov-labels-owner'), false, 'not Shared\'s, which keeps the account it loaded with (labels-signout-shared)');
 const someoneElse = card(ovLabelsAttr({ username: 'dave', content_labels: { labels: ['graphic'] } }));
 page.push(hers, someoneElse);
 const gate = sharedCovers(hers);
@@ -155,13 +156,13 @@ assert.strictEqual(player.hasAttribute('data-ov-gate-opened'), false);
 
 // The names of Shared's covers this releases are the ones Shared uses (openvibe-shared ov-labels.js, ov-gate.js).
 const shared = read('node_modules/openvibe-shared/ov-labels.js');
-for (const word of ["media.classList.add('ov-labels-cover')", "gate.className = 'ov-labels-gate'", "classList.add('ov-gate-wait')", "kinds.push('adult')", "const owner = el.getAttribute('data-ov-labels-owner')", "owner.charAt(0) === '@'"]) {
+for (const word of ["media.classList.add('ov-labels-cover')", "gate.className = 'ov-labels-gate'", "classList.add('ov-gate-wait')", "kinds.push('adult')"]) {
     assert.ok(shared.includes(word), `Shared ov-labels.js still has ${word}`);
 }
 assert.ok(read('node_modules/openvibe-shared/ov-gate.js').includes("const SEL = '[data-ov-gate]'"), 'ov-gate still looks at every [data-ov-gate]');
 
 // The featured card's player waits on its marking and follows it when it is marked again later.
 const featured = read('public/js/home-featured.js');
-assert.ok(featured.includes("!card.hasAttribute('data-ov-labels-all')"), 'the featured card watches a card that carries labels, its own included');
+assert.ok(featured.includes("!(card.hasAttribute('data-ov-labels-all') || card.hasAttribute('data-ov-labels'))"), 'the featured card watches a card that carries labels, its own included, and one the previous release marked');
 assert.ok(featured.includes("attributeFilter: ['data-ov-labels', 'data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state']"), 'and sees it marked again');
 console.log('labels-own-content: all passed');
