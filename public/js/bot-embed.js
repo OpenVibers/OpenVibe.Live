@@ -284,6 +284,19 @@
         return { x: Math.round(x0 - fr.left), y: Math.round(y0 - fr.top), w: Math.round(x1 - x0), h: Math.round(y1 - y0) };
     }
 
+    /**
+     * The element that shows the stream's picture (12-23, plan 84: a JSMPEG stream told the stage nothing while live, and
+     * the drawn rect only once a viewer rewound to the recording): the <video> while it has a picture (WebRTC, HLS, FLV,
+     * and every recording the DVR plays), else the JSMPEG canvas while it is shown and its decoder has sized it (a canvas
+     * no decoder sized is the browser's empty 300x150, not the stream). The same choice as player-shape.js's.
+     */
+    function shownPicture(video, canvas) {
+        if (video && Number(video.videoWidth) > 0) return video;
+        if (!canvas || (canvas.style && canvas.style.display === 'none')) return video || null;
+        const sized = typeof canvas.hasAttribute === 'function' && canvas.hasAttribute('width') && canvas.hasAttribute('height');
+        return sized && Number(canvas.width) > 0 && Number(canvas.height) > 0 ? canvas : video || null;
+    }
+
     /** Tell the frame the pointer is moving on the page (the overlay wakes from its idle fade). */
     function notifyActivity(frame, botEmbed) {
         const src = embedSrc(botEmbed);
@@ -322,7 +335,7 @@
         } catch { return null; }
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, win = typeof window !== 'undefined' ? window : null }) {
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, canvas = null, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -501,23 +514,41 @@
         // The stream's own shape (12-03, the stage): the frame over the player lays a game on the video, and a stream that
         // is not 16:9 would put every tap off. Sent when the frame loads and whenever the video's size changes.
         let videoEl = null;
+        let canvasEl = null;
+        let canvasWatch = null;
         let shapeSent = '';
         const sendShape = () => {
             const v = typeof video === 'function' ? video() : video;
             if (v !== videoEl) {
-                if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
+                if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); videoEl.removeEventListener('transitionend', sendShape); }
                 videoEl = v || null;
-                if (videoEl && typeof videoEl.addEventListener === 'function') { videoEl.addEventListener('loadedmetadata', sendShape); videoEl.addEventListener('resize', sendShape); }
+                // transitionend: a surface is revealed from scale(1.03) (channel.css .is-revealed); its box is measured
+                // again once it has settled, not 2 s later.
+                if (videoEl && typeof videoEl.addEventListener === 'function') { videoEl.addEventListener('loadedmetadata', sendShape); videoEl.addEventListener('resize', sendShape); videoEl.addEventListener('transitionend', sendShape); }
             }
-            const w = videoEl ? Number(videoEl.videoWidth) : 0;
-            const h = videoEl ? Number(videoEl.videoHeight) : 0;
+            // A JSMPEG stream draws its live picture on a canvas (12-23, plan 84): its decoder sets the canvas's size, so a
+            // new picture size or the canvas shown again is said at once, as a video's own events do.
+            const c = typeof canvas === 'function' ? canvas() : canvas;
+            if (c !== canvasEl) {
+                if (canvasWatch) { canvasWatch.disconnect(); canvasWatch = null; }
+                if (canvasEl && typeof canvasEl.removeEventListener === 'function') canvasEl.removeEventListener('transitionend', sendShape);
+                canvasEl = c || null;
+                if (canvasEl && typeof canvasEl.addEventListener === 'function') canvasEl.addEventListener('transitionend', sendShape);
+                const MO = win.MutationObserver || (typeof MutationObserver === 'function' ? MutationObserver : null);
+                if (canvasEl && typeof MO === 'function') {
+                    try { canvasWatch = new MO(sendShape); canvasWatch.observe(canvasEl, { attributes: true, attributeFilter: ['width', 'height', 'style'] }); } catch { canvasWatch = null; }
+                }
+            }
+            const el = shownPicture(videoEl, canvasEl);
+            const w = !el ? 0 : el === canvasEl ? Number(el.width) : Number(el.videoWidth);
+            const h = !el ? 0 : el === canvasEl ? Number(el.height) : Number(el.videoHeight);
             if (!(w > 0 && h > 0)) return;
             // The picture as drawn (12-12): the stage lays its play area on exactly that, not a guess from the shape.
             let rect = null;
             try {
-                if (typeof frame.getBoundingClientRect === 'function' && typeof videoEl.getBoundingClientRect === 'function') {
-                    const style = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(videoEl) : null;
-                    rect = drawnRect(videoEl.getBoundingClientRect(), frame.getBoundingClientRect(), w, h, style ? style.objectFit : 'contain', style ? style.objectPosition : '');
+                if (typeof frame.getBoundingClientRect === 'function' && typeof el.getBoundingClientRect === 'function') {
+                    const style = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
+                    rect = drawnRect(el.getBoundingClientRect(), frame.getBoundingClientRect(), w, h, style ? style.objectFit : 'contain', style ? style.objectPosition : '');
                 }
             } catch { rect = null; }
             const text = `${w}x${h}${rect ? `@${rect.x},${rect.y},${rect.w},${rect.h}` : ''}`;
@@ -550,7 +581,9 @@
             if (shapeTimer && typeof win.clearInterval === 'function') win.clearInterval(shapeTimer);
             if (typeof win.removeEventListener === 'function') win.removeEventListener('resize', onWinResize);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', shapeLoad);
-            if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
+            if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); videoEl.removeEventListener('transitionend', sendShape); }
+            if (canvasWatch) { canvasWatch.disconnect(); canvasWatch = null; }
+            if (canvasEl && typeof canvasEl.removeEventListener === 'function') canvasEl.removeEventListener('transitionend', sendShape);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onLoad);
             if (typeof win.removeEventListener === 'function') {
                 win.removeEventListener('ov:theme', onTheme);
@@ -559,5 +592,5 @@
         };
     }
 
-    return { drawnRect, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
+    return { drawnRect, shownPicture, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
 });

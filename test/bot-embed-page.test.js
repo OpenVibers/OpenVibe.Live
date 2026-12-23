@@ -549,6 +549,23 @@ async function check(name, fn) {
             stop();
         });
 
+        await check('listen(): a JSMPEG stream\'s live canvas is placed by its own object-fit and object-position (plan 84, 12-23)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const box = R(0, 0, 1280, 720);
+            const win = {
+                addEventListener: () => {}, removeEventListener: () => {}, setInterval: () => 1, clearInterval: () => {},
+                getComputedStyle: (el) => (el.id === 'video-canvas' ? { objectFit: 'none', objectPosition: 'calc(100% - 10px) calc(100% - 20px)' } : { objectFit: 'contain', objectPosition: '50% 50%' }),
+            };
+            const sent = [];
+            const frame = { contentWindow: { postMessage: (m, origin) => sent.push([m, origin]) }, style: {}, closest: () => null, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const video = { id: 'video-element', videoWidth: 0, videoHeight: 0, style: { display: 'none' }, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => R(0, 0, 0, 0) };
+            const canvas = { id: 'video-canvas', width: 640, height: 360, style: { display: 'block' }, hasAttribute: (n) => n === 'width' || n === 'height', addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), video: () => video, canvas: () => canvas });
+            const shapes = sent.filter(([m]) => m.type === 'ov-bot-video').map(([m]) => ({ width: m.width, height: m.height, rect: m.rect }));
+            assert.deepStrictEqual(shapes, [{ width: 640, height: 360, rect: { x: 630, y: 340, w: 640, h: 360 } }], 'the canvas pinned 10 px from the right, 20 px from the bottom');
+            stop();
+        });
+
         await check('listen(): the stage hears how much of its foot the player\'s controls cover, again when it changes (Maticus, 12-12)', async () => {
             const timers = [];
             const win = { addEventListener: () => {}, removeEventListener: () => {}, setInterval: (f) => { timers.push(f); return 1; }, clearInterval: () => {} };
