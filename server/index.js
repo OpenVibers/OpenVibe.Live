@@ -626,12 +626,13 @@ function readIpBan(ip) {
     return Promise.race([read, timeout]).finally(() => clearTimeout(timer));
 }
 let banUnknownWarnedAt = 0;
-function refuseUnverifiedBan(req, res) {
+function refuseUnverifiedBan(req, res, { json = false } = {}) {
     if (Date.now() - banUnknownWarnedAt > 60000) {
         banUnknownWarnedAt = Date.now();
         console.warn('[Ban] network ban check could not be verified (database slow or failing): refusing requests with 503');
     }
     res.status(503).set({ 'Cache-Control': 'no-store', 'Retry-After': '5' });
+    if (json) return res.json({ ok: false, error: 'Temporarily unavailable. Please try again.' });
     if (req.path.startsWith('/api/') || req.path.startsWith('/ws/')) return res.json({ error: 'Temporarily unavailable' });
     return res.type('text/plain').send('OpenVibe.Live is unavailable for a moment. Please try again shortly.');
 }
@@ -1312,9 +1313,13 @@ function verifyBannedUidCookie(value) {
     const a = Buffer.from(m[2]), b = Buffer.from(expected);
     return a.length === b.length && require('crypto').timingSafeEqual(a, b) ? Number(m[1]) : null;
 }
+// Both ban-page routes read the network ban with the same time limit as every other request (readIpBan). The
+// middleware lets /banned through on an unverified ban, so here an unknown ban answers "try again" (503): it never
+// counts as "no ban", which let Continue clear the sticky cookie, and a stalled database no longer holds the page.
 app.post('/banned/continue', async (req, res) => {
     const user = await banRequestUser(req);
-    const ipBan = await (async () => { try { return await db.getIpBan(req.ip, null); } catch { return null; } })();
+    const ipBan = await readIpBan(req.ip);
+    if (ipBan === BAN_UNKNOWN) return refuseUnverifiedBan(req, res, { json: true });
     let subject = null;
     if (user && user.is_banned) subject = await db.getUserById(user.id);
     else if (ipBan && ipBan.user_id) subject = await db.getUserById(ipBan.user_id);
@@ -1344,7 +1349,8 @@ app.post('/banned/continue', async (req, res) => {
 
 app.get('/banned', async (req, res) => {
     const user = await banRequestUser(req);
-    const ipBan = await (async () => { try { return await db.getIpBan(req.ip, null); } catch { return null; } })();
+    const ipBan = await readIpBan(req.ip);
+    if (ipBan === BAN_UNKNOWN) return refuseUnverifiedBan(req, res);
     if (user && !user.is_banned && (!ipBan || isBanExemptAdminUser(user))) { res.clearCookie('ov_banned'); res.clearCookie('ov_banned_name'); return res.redirect('/'); }
     // Make the ban stick to this browser: from now on every visit — signed in or not — lands here.
     const isSecure = String(config.baseUrl || '').startsWith('https');
