@@ -122,7 +122,8 @@ async function role(robotId, subject) {
 
 /**
  * A person's own robots (Go live's "Robot on this stream", 12-12): Bot's GET /api/v1/robots?owner=<subject> with Live's
- * token (Network grant bot.robot.read). → [{ id, name, online }]; Bot unreachable or refusing throws BotUnavailable.
+ * token (Network grant bot.robot.read). → [{ id, name, online }]; Bot unreachable, refusing or answering
+ * something other than a list throws BotUnavailable.
  */
 async function robotsOf(subject) {
     if (!subject) return [];
@@ -138,8 +139,11 @@ async function robotsOf(subject) {
     } catch (err) { note(err); throw new BotUnavailable(err.message); }
     if (res.status === 401) { tokens.invalidate && tokens.invalidate(); }
     if (!res.ok) throw new BotUnavailable(`answered ${res.status}`);
-    const out = await res.json().catch(() => ({}));
-    return (Array.isArray(out.robots) ? out.robots : []).filter((r) => r && typeof r.id === 'string')
+    // An answer that is not Bot's list (a proxy's page, a cut body) is not "no robots": callers that decide on it
+    // (slot-robots ownerOwns) must hear that Bot did not answer.
+    const out = await res.json().catch(() => null);
+    if (!out || !Array.isArray(out.robots)) throw new BotUnavailable('answered something other than a robot list');
+    return out.robots.filter((r) => r && typeof r.id === 'string')
         .map((r) => ({ id: r.id, name: typeof r.name === 'string' ? r.name.slice(0, 80) : null, online: !!(r.online || r.connected) }));
 }
 

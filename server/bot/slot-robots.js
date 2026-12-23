@@ -12,8 +12,9 @@
  *                           chatRobotFor's answer as before. On, a named stream must be a live (not agent) stream of
  *                           this channel, and the robot its slot shows must be one Bot lists as the channel owner's own
  *                           (robotsOf, asked on every word, no cache); anything else (none shown, an ended or another
- *                           channel's stream, a robot the owner does not own, no Network subject, Bot unreachable)
- *                           is no robot: a slot's robot id is typed in, never checked with Bot when it is saved
+ *                           channel's stream, a robot the owner does not own, no Network subject) is no robot: a
+ *                           slot's robot id is typed in, never checked with Bot when it is saved. A lookup that fails
+ *                           (the database, Network's subject, Bot) throws BotUnavailable, never "none"
  *   mayTicket(channel, robotId) → whether the channel page may hand out a Drive ticket for that robot: the channel's
  *                           own, or one any of its slots shows
  */
@@ -55,18 +56,24 @@ function perStreamEnabled() {
 
 /**
  * Whether Bot lists this robot as one the channel's owner owns, asked now (a robot given away or removed stops at once).
- * No Network subject, Bot unreachable or refusing, a malformed answer: false.
+ * No Network subject: false. Network's subject lookup or Bot failing (unreachable, refusing, a malformed answer) throws
+ * BotUnavailable: an outage is not "not the owner's" (Chat stays quiet for two minutes on no_robot, 20 s on
+ * robot_unavailable).
  */
 async function ownerOwns(channel, robotId) {
     if (!embed.validRobotId(robotId)) return false;
-    try {
-        const subject = await require('../auth/identity-sync').subjectOf(channel.user_id);
-        if (!subject) return false;
-        const robots = await require('./bot-client').robotsOf(subject);
-        return Array.isArray(robots) && robots.some((r) => r && r.id === robotId);
-    } catch { return false; }
+    const bot = require('./bot-client');
+    let subject;
+    try { subject = await require('../auth/identity-sync').subjectOf(channel.user_id); }
+    catch (err) { throw new bot.BotUnavailable(`subject lookup failed: ${err && err.message}`); }
+    if (!subject) return false;
+    let robots;
+    try { robots = await bot.robotsOf(subject); }
+    catch (err) { throw err instanceof bot.BotUnavailable ? err : new bot.BotUnavailable(String(err && err.message)); }
+    return Array.isArray(robots) && robots.some((r) => r && r.id === robotId);
 }
 
+/** → the robot id, or null when there is none to send to; throws BotUnavailable when a lookup it needs failed. */
 async function streamRobotFor(channel, streamId) {
     if (!channel) return null;
     if (!perStreamEnabled() || streamId === undefined || streamId === null || streamId === '') return chatRobotFor(channel);
@@ -79,7 +86,7 @@ async function streamRobotFor(channel, streamId) {
             LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
             WHERE s.id = ? AND s.user_id = ? AND s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
         `, [id, channel.user_id]);
-    } catch { return null; }
+    } catch (err) { throw new (require('./bot-client').BotUnavailable)(`stream lookup failed: ${err && err.message}`); }
     if (!row) return null;
     const robot = embed.robotFor(channel, row);
     if (!robot) return null;

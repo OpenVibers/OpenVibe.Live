@@ -8,9 +8,11 @@
  *   - Switch off (the default): the stream is ignored, the channel's guess (chatRobotFor) as before, and Bot is not asked.
  *   - Switch on: the word, a stage vote and a line word reach only that stream's robot, and only when Bot's list of the
  *     owner's robots holds it, asked on every word (a robot dropped from the list stops at once). A slot's robot id is
- *     typed in and never checked when saved, so anything unverified fails closed: a robot the owner does not own, Bot
- *     unreachable, an owner with no Network subject, a slot that shows none, an ended, another channel's or a malformed
- *     stream all send nothing. Without a stream, the channel's guess as before.
+ *     typed in and never checked when saved, so anything unverified fails closed: a robot the owner does not own, an
+ *     owner with no Network subject, a slot that shows none, an ended, another channel's or a malformed stream all send
+ *     nothing (no_robot, "This channel has no robot"). Bot unreachable or the stream lookup failing send nothing too,
+ *     but as robot_unavailable ("did not answer"): an outage is not a channel without a robot. Without a stream, the
+ *     channel's guess as before.
  * The real route runs behind its service-token guard on the test database; Bot's client is stubbed, so nothing reaches
  * a robot or a device.
  *
@@ -121,11 +123,12 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
     const ON = () => { process.env.LIVE_CHAT_STREAM_ROBOT = '1'; };
     const OFF = () => { delete process.env.LIVE_CHAT_STREAM_ROBOT; };
     const WORDS = ['forward', 'button:2', 'button:drive'];
-    const nothingSent = async (body, why) => {
+    const nothingSent = async (body, why, reason = 'no_robot') => {
         for (const command of WORDS) {
             const { r, sent: s } = await only({ ...body, command });
             assert.strictEqual(r.body.ok, false, `${why}, ${command}: ${JSON.stringify(r.body)}`);
-            assert.strictEqual(r.body.reason, 'no_robot', `${why}, ${command}: ${JSON.stringify(r.body)}`);
+            assert.strictEqual(r.body.reason, reason, `${why}, ${command}: ${JSON.stringify(r.body)}`);
+            if (reason === 'robot_unavailable') assert.strictEqual(r.body.message, 'The robot service did not answer. Try again in a moment.', `${why}, ${command}`);
             assert.deepStrictEqual(s, [], `${why}, ${command}: nothing reaches a robot`);
         }
     };
@@ -181,10 +184,16 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'given back');
         });
 
-        await check('switch on: Bot unreachable or the owner without a Network subject sends nothing', async () => {
+        await check('switch on: Bot unreachable or the stream lookup failing sends nothing, as robot_unavailable', async () => {
             botDown = true;
-            await nothingSent({ stream_id: live.B }, 'Bot down');
-            botDown = false;
+            try { await nothingSent({ stream_id: live.B }, 'Bot down', 'robot_unavailable'); } finally { botDown = false; }
+            const get = db.get;
+            db.get = async (sql, params) => { if (/bot_attach/.test(sql)) throw new Error('connection terminated'); return get.call(db, sql, params); };
+            try { await nothingSent({ stream_id: live.B }, 'stream lookup failed', 'robot_unavailable'); } finally { db.get = get; }
+            assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'back once both answer');
+        });
+
+        await check('switch on: the owner without a Network subject sends nothing (no_robot)', async () => {
             await raw.prepare("UPDATE linked_accounts SET service = 'unlinked' WHERE user_id = 1").run();
             try { await nothingSent({ stream_id: live.B }, 'no owner subject'); }
             finally { await raw.prepare("UPDATE linked_accounts SET service = 'network' WHERE user_id = 1").run(); }

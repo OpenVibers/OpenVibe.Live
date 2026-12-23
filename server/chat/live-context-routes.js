@@ -609,6 +609,16 @@ function lineWords(queue, action) {
     return 'You are in line for the robot.';
 }
 
+// The robot a chat word or TTS clip goes to (streamRobotFor): { robot } (null: none), or { unavailable: true } when a
+// lookup it needs failed (the database, Network or Bot did not answer). An outage answers robot_unavailable, never
+// no_robot: Chat stays quiet for two minutes on a no and only 20 s on an outage, and tells the chatter which it was.
+async function wordRobot(channel, streamId) {
+    if (!channel) return { robot: null };
+    try { return { robot: await require('../bot/slot-robots').streamRobotFor(channel, streamId) }; }
+    catch { return { unavailable: true }; }
+}
+const ROBOT_UNAVAILABLE = { ok: false, reason: 'robot_unavailable', message: 'The robot service did not answer. Try again in a moment.' };
+
 // The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`). With
 // LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when Bot
 // lists that robot as the channel owner's; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
@@ -620,7 +630,9 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (lineAction) {
         const owner = await db.getUserById(int(req.body.streamer_user_id));
         const ch = owner ? await db.getChannelByUserId(owner.id) : null;
-        const lineRobot = ch ? await require('../bot/slot-robots').streamRobotFor(ch, req.body.stream_id) : null;
+        const line = await wordRobot(ch, req.body.stream_id);
+        if (line.unavailable) return res.json(ROBOT_UNAVAILABLE);
+        const lineRobot = line.robot;
         if (!lineRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
         let who = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
         if (!who && int(req.body.from_user_id)) who = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
@@ -648,7 +660,9 @@ effectsRouter.post('/hardware', async (req, res) => {
     const user = await db.getUserById(int(req.body.streamer_user_id));
     if (!user) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(user.id);
-    const chatRobot = channel ? await require('../bot/slot-robots').streamRobotFor(channel, req.body.stream_id) : null;
+    const picked = await wordRobot(channel, req.body.stream_id);
+    if (picked.unavailable) return res.json(ROBOT_UNAVAILABLE);
+    const chatRobot = picked.robot;
     if (!chatRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
     let subject = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
     if (!subject && int(req.body.from_user_id)) subject = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
@@ -697,8 +711,8 @@ effectsRouter.post('/hardware', async (req, res) => {
 // remembers for a while. `{ skip: true }`: a Mod skipped or cleared the channel's TTS, and the robot stops its clip too.
 // The robot is the one over the stream the line was said on (plan card 84), the same choice as /hardware: with
 // LIVE_CHAT_STREAM_ROBOT=1 (off by default) a `stream_id` from Chat plays the clip, or stops it, only on the robot that
-// live stream's slot shows, and only when Bot lists it as the owner's; anything else is no_robot. Off, or with no stream
-// named, the channel's robot as before (server/bot/slot-robots.js streamRobotFor).
+// live stream's slot shows, and only when Bot lists it as the owner's; anything else is no_robot, and a lookup that failed
+// robot_unavailable. Off, or with no stream named, the channel's robot as before (server/bot/slot-robots.js streamRobotFor).
 const ROBOT_SPEECH_MAX = 1000 * 1024;
 effectsRouter.post('/robot-speech', async (req, res) => {
     const b = req.body || {};
@@ -708,7 +722,9 @@ effectsRouter.post('/robot-speech', async (req, res) => {
     const owner = await db.getUserById(int(b.streamer_user_id));
     if (!owner) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(owner.id);
-    const speakRobot = channel ? await require('../bot/slot-robots').streamRobotFor(channel, b.stream_id) : null;
+    const picked = await wordRobot(channel, b.stream_id);
+    if (picked.unavailable) return res.json({ ok: false, reason: 'robot_unavailable' });
+    const speakRobot = picked.robot;
     if (!speakRobot) return res.json({ ok: false, reason: 'no_robot' });
     const subject = await require('../auth/identity-sync').subjectOf(owner.id);
     if (!subject) return res.json({ ok: false, reason: 'no_subject' });

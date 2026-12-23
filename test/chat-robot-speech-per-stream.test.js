@@ -7,8 +7,10 @@
  * POST /internal/chat-effects/robot-speech with a clip, or with `skip: true` when a Mod skips or clears it.
  *   - Switch off (the default): the stream is ignored, the channel's robot as before, and Bot's list is not read.
  *   - Switch on: a clip and a skip reach only that stream's robot; two streams' clips at once each reach their own. A
- *     slot that shows none, another channel's, a malformed or an ended stream, a robot the owner does not own and Bot
- *     unreachable all send nothing (no_robot). With no stream named, the channel's robot as before.
+ *     slot that shows none, another channel's, a malformed or an ended stream and a robot the owner does not own send
+ *     nothing (no_robot). Bot unreachable, answering 503 or something other than its list, the stream lookup or the
+ *     owner's Network subject lookup failing also send nothing, but as robot_unavailable: Chat stays quiet 20 s on that,
+ *     two minutes on no_robot, so an outage must not read as "no robot". With no stream named, the channel's robot.
  * The real route runs behind its service-token guard on the test database; Bot's client is stubbed, so nothing reaches
  * a robot or a speaker.
  *
@@ -64,6 +66,7 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         sent.push([robotId, subject, body.skip ? 'skip' : body.id]);
         return { robot_id: robotId, result: 'sent' };
     };
+    const realRobotsOf = bot.robotsOf;
     let owned = [LOOI, SHRIMP];
     let botDown = false;
     const asked = [];
@@ -105,10 +108,10 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         req.end(data);
     });
     const only = async (body) => { sent.length = 0; const r = await speak(body); return { r, robots: sent.map((x) => x[0]), sent: sent.slice() }; };
-    const nothingSent = async (body, why) => {
+    const nothingSent = async (body, why, reason = 'no_robot') => {
         for (const extra of [{}, { skip: true, audio: undefined }]) {
             const { r, sent: s } = await only({ ...body, ...extra });
-            assert.deepStrictEqual(r.body, { ok: false, reason: 'no_robot' }, `${why}${extra.skip ? ', skip' : ''}`);
+            assert.deepStrictEqual(r.body, { ok: false, reason }, `${why}${extra.skip ? ', skip' : ''}`);
             assert.deepStrictEqual(s, [], `${why}${extra.skip ? ', skip' : ''}: nothing reaches a robot`);
         }
     };
@@ -154,13 +157,67 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             assert.deepStrictEqual(sent.map((x) => `${x[0]} ${x[2]}`).sort(), [`${LOOI} tts-both-a`, `${SHRIMP} tts-both-b`]);
         });
 
-        await check('switch on: a robot the owner does not own, or Bot unreachable, plays nothing', async () => {
+        await check('switch on: a robot the owner does not own plays nothing (no_robot)', async () => {
             owned = [LOOI];
             await nothingSent({ stream_id: live.B }, 'SHRIMP not the owner\'s');
             owned = [LOOI, SHRIMP];
-            botDown = true;
-            try { await nothingSent({ stream_id: live.B }, 'Bot down'); } finally { botDown = false; }
             assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'back as soon as it is the owner\'s again');
+        });
+
+        await check('switch on: Bot unreachable plays nothing, as robot_unavailable (not no_robot, which Chat keeps 2 min)', async () => {
+            botDown = true;
+            try { await nothingSent({ stream_id: live.B }, 'Bot down', 'robot_unavailable'); } finally { botDown = false; }
+            assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'back as soon as Bot answers');
+        });
+
+        await check('switch on: Bot\'s real list read over HTTP; a 503 or an answer that is not its list is robot_unavailable', async () => {
+            // A stand-in for Network's token endpoint and Bot's GET /api/v1/robots?owner=, answering as `mode` says.
+            let mode = 'list';
+            const owners = [];
+            const stub = http.createServer((req, res) => {
+                res.setHeader('content-type', 'application/json');
+                if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'live-bot-token', token_type: 'Bearer', expires_in: 300 }));
+                owners.push(new URL(req.url, 'http://x').searchParams.get('owner'));
+                if (mode === '503') { res.statusCode = 503; return res.end('{}'); }
+                if (mode === 'html') { res.setHeader('content-type', 'text/html'); return res.end('<html>maintenance</html>'); }
+                if (mode === 'other') return res.end(JSON.stringify({ error: 'later' }));
+                return res.end(JSON.stringify({ robots: mode === 'none' ? [] : [{ id: LOOI }, { id: SHRIMP }] }));
+            }).listen(0, '127.0.0.1');
+            if (!stub.listening) await new Promise((r) => stub.once('listening', r));
+            const stubUrl = `http://127.0.0.1:${stub.address().port}`;
+            const ENV = ['OV_OAUTH_CLIENT_SECRET', 'OV_NETWORK_INTERNAL_URL', 'LIVE_BOT_INTERNAL_URL'];
+            const saved = ENV.map((k) => process.env[k]);
+            Object.assign(process.env, { OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_NETWORK_INTERNAL_URL: stubUrl, LIVE_BOT_INTERNAL_URL: stubUrl });
+            bot.robotsOf = realRobotsOf;
+            try {
+                assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'Bot lists SHRIMP as the owner\'s');
+                assert.deepStrictEqual(owners, [OWNER_SUBJECT]);
+                for (const m of ['503', 'html', 'other']) {
+                    mode = m;
+                    await nothingSent({ stream_id: live.B }, `Bot answered ${m}`, 'robot_unavailable');
+                }
+                mode = 'none';
+                await nothingSent({ stream_id: live.B }, 'Bot lists no robot of the owner\'s');
+            } finally {
+                bot.robotsOf = async (subj) => {
+                    asked.push(subj);
+                    if (botDown) throw new bot.BotUnavailable('down');
+                    return subj === OWNER_SUBJECT ? owned.map((id) => ({ id, name: id, online: true })) : [];
+                };
+                ENV.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+                stub.close();
+            }
+        });
+
+        await check('switch on: the stream lookup or the owner\'s subject lookup failing is robot_unavailable, not no_robot', async () => {
+            const get = db.get;
+            db.get = async (sql, params) => { if (/bot_attach/.test(sql)) throw new Error('connection terminated'); return get.call(db, sql, params); };
+            try { await nothingSent({ stream_id: live.B }, 'stream lookup failed', 'robot_unavailable'); } finally { db.get = get; }
+            const identity = require('../server/auth/identity-sync');
+            const subjectOf = identity.subjectOf;
+            identity.subjectOf = async () => { throw new Error('Network did not answer'); };
+            try { await nothingSent({ stream_id: live.B }, 'subject lookup failed', 'robot_unavailable'); } finally { identity.subjectOf = subjectOf; }
+            assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'back once both answer');
         });
 
         await check('switch on: a stream that shows no robot plays nothing, not another stream\'s robot', async () => {
