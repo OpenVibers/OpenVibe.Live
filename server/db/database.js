@@ -2837,28 +2837,25 @@ async function resolveStreamRecordingMode(stream) {
     return clipsEnabled ? 'clips' : 'none';
 }
 // Effective VOD/clip visibility for a stream: per-slot setting first, else channel, else public.
-async function resolveStreamVodVisibility(stream) {
+// An agent stream's recording and clips are never more visible than the stream (plan 319): a private or unlisted
+// agent stream records private (Media's ids are numbers, so "unlisted" there would be a guessable link to a private
+// screen), and only a public one takes the slot or channel default. A lookup that fails is private, never public.
+const SLOT_VISIBILITY_SQL = (column) => `SELECT ms.${column} AS slot_visibility, ms.kind, a.visibility AS agent_visibility
+    FROM managed_streams ms LEFT JOIN agent_streams a ON a.managed_stream_id = ms.id WHERE ms.id = ?`;
+async function resolveSlotVisibility(stream, column) {
     try {
         if (stream && stream.managed_stream_id) {
-            const ms = await get('SELECT default_vod_visibility FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
-            if (ms && ms.default_vod_visibility) return ms.default_vod_visibility;
+            const ms = await get(SLOT_VISIBILITY_SQL(column), [stream.managed_stream_id]);
+            if (ms && ms.kind === 'agent' && ms.agent_visibility !== 'public') return 'private';
+            if (ms && ms.slot_visibility) return ms.slot_visibility;
         }
         const ch = stream && await getChannelByUserId(stream.user_id);
-        if (ch && ch.default_vod_visibility) return ch.default_vod_visibility;
-    } catch { /* fall through */ }
+        if (ch && ch[column]) return ch[column];
+    } catch { return 'private'; }
     return 'public';
 }
-async function resolveStreamClipVisibility(stream) {
-    try {
-        if (stream && stream.managed_stream_id) {
-            const ms = await get('SELECT default_clip_visibility, slot_clip_recording_enabled FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
-            if (ms && ms.default_clip_visibility) return ms.default_clip_visibility;
-        }
-        const ch = stream && await getChannelByUserId(stream.user_id);
-        if (ch && ch.default_clip_visibility) return ch.default_clip_visibility;
-    } catch { /* fall through */ }
-    return 'public';
-}
+async function resolveStreamVodVisibility(stream) { return await resolveSlotVisibility(stream, 'default_vod_visibility'); }
+async function resolveStreamClipVisibility(stream) { return await resolveSlotVisibility(stream, 'default_clip_visibility'); }
 // Whether clip creation is enabled for a stream's slot (per-stream toggle).
 async function isStreamClipRecordingEnabled(stream) {
     try {

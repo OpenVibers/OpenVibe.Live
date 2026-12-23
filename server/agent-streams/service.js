@@ -415,6 +415,8 @@ async function setVisibility(row, visibility) {
     });
     await sharing.setAudience(row, visibility);
     syncChatRoom(next);
+    // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
+    if (visibility !== 'public') await require('./recording-privacy').narrow(next, { force: true });
     if (secret) next.unlisted_secret = secret;
     return next;
 }

@@ -830,12 +830,19 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
             if (later) return fail(res, 409, 'not_final', 'Only the final passed step can be clipped');
         }
         const media = require('../media-client');
+        // Media makes a clip public when it is sent no visibility: never more visible than the stream or its recording.
+        const publication = require('../ai/clip-publication');
+        const visibility = publication.visibilityFor({
+            vodVisibility: await publication.vodVisibility({ id: row.vod_id }),
+            wanted: row.visibility === 'public' ? 'public' : 'private',
+        });
         const made = await media.createClip({
             vod_id: row.vod_id,
             start_s: window.start_s,
             end_s: window.end_s,
             title: String(step.title).slice(0, 120),
             user_id: req.viewer.id,
+            visibility,
         }).catch((err) => { throw Object.assign(new Error(err.message || 'Media refused the clip'), { status: 502, code: 'clip_failed' }); });
         res.status(201).json({ clip: made });
     } catch (err) {
