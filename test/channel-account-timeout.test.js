@@ -7,6 +7,10 @@
  *     two requests at once, its Markdown twins, a HEAD and its feed all answer 503 within the account time limit, with
  *     Retry-After and no-store; the page keeps the navigation and a "Try again" link to the same address, noindex;
  *   - the guard's own read of the account hanging: the guard's 503 within its limit, no identity, no redirect;
+ *   - the account read failing with an error is the same 503 (page, section, twin, feed), never "not found", and a
+ *     banned account whose read failed never shows its feed or sections;
+ *   - a channel slot page (/@alice/<slot>, the SPA fallback): the same 503 in time; its canonical read hanging costs
+ *     only the canonical;
  *   - a late answer after the 503 changes nothing and is not cached; a working database, and a channel that does
  *     not exist, answer as before (200 page, 404).
  *
@@ -39,18 +43,21 @@ const ALICE = { id: 7, username: 'alice', display_name: 'Alice', is_banned: 0 };
 const LOCAL_ROW = { is_banned: 0, deleted_at: null, subject_id: null, service_user_id: null, banned: null, projected: null,
     projected_id: null, other_owner: false, other_link: false, unlinked_projection: false };
 let stall = null;
+let fail = null;      // names the read that answers with an error (a database that refuses, not one that stalls)
+let banned = false;   // Alice's account is banned
 const held = [];
 const reads = { channel: 0, user: 0 };
-const answer = (name, value) => (stall === name ? new Promise((resolve) => held.push(() => resolve(value))) : Promise.resolve(value));
+const answer = (name, value) => (fail === name ? Promise.reject(new Error('connect ECONNREFUSED'))
+    : stall === name ? new Promise((resolve) => held.push(() => resolve(value))) : Promise.resolve(value));
 db.getChannelByUsername = async (u) => { reads.channel++; return answer('channel', u.toLowerCase() === 'alice' ? ALICE_CH : null); };
 db.getUserByUsername = async (u) => answer('byName', u.toLowerCase() === 'alice' ? ALICE : null);
-db.getUserById = async (id) => { reads.user++; return answer('user', id === 7 ? ALICE : null); };
+db.getUserById = async (id) => { reads.user++; return answer('user', id === 7 ? { ...ALICE, is_banned: banned ? 1 : 0 } : null); };
 db.getPublicChannelByUserId = async () => null;
 db.getStreamerOverview = async () => null;
 db.getLiveStreamsByUserId = async () => [];
 db.all = async (sql, [key]) => answer('guard', key === 'alice' ? [LOCAL_ROW] : []);
 db.get = async () => null;
-const late = async () => { stall = null; held.splice(0).forEach((go) => go()); await new Promise((r) => setTimeout(r, 50)); };
+const late = async () => { stall = null; fail = null; banned = false; held.splice(0).forEach((go) => go()); await new Promise((r) => setTimeout(r, 50)); };
 
 // Upstreams other than the database answer at once (empty).
 require('../server/net/network-json')._setNetwork({ async json() { throw Object.assign(new Error('not found'), { status: 404 }); } });
@@ -158,6 +165,46 @@ async function check(name, fn) {
             assert(r.ms >= 2500, `waited ${r.ms} ms, the guard's limit is 3 s`);
             assert.strictEqual(r.body, 'Channel temporarily unavailable');
             assert.strictEqual(r.headers.get('location'), null);
+        });
+
+        await check('the account read fails (an error, not a stall): 503 "try again", never "not found"', async () => {
+            fail = 'channel';
+            const page = await get('/@alice');
+            unavailable(page, 'page');
+            assert.match(page.body, /<title>Try again in a moment — OpenVibe\.Live<\/title>/);
+            unavailable(await get('/@alice?section=videos'), 'section');
+            unavailable(await get('/@alice.md'), 'twin', { type: /text\/markdown/ });
+            unavailable(await get('/@alice/feed.xml'), 'feed', { type: /text\/plain/ });
+        });
+
+        await check("a banned account's read fails while its channel row answers: never its feed or sections", async () => {
+            banned = true;
+            fail = 'user';
+            unavailable(await get('/@alice/feed.xml'), 'feed', { type: /text\/plain/ });
+            const section = await get('/@alice?section=videos');
+            unavailable(section, 'section');
+            assert.doesNotMatch(section.body, /Alice · Videos/);
+        });
+
+        await check('a channel slot page (/@alice/<slot>): a hanging or failing account read is a 503 in time', async () => {
+            stall = 'channel';
+            const r = await get('/@alice/main');
+            unavailable(r, '/@alice/main', { limit: 4000 });
+            assert.match(r.body, /<title>Try again in a moment — OpenVibe\.Live<\/title>/);
+            assert.match(r.body, /<a href="\/@alice\/main">Try again<\/a>/);
+            await late();
+            fail = 'channel';
+            unavailable(await get('/@alice/main'), 'failing', { limit: 4000 });
+        });
+
+        await check("a channel slot page: its canonical read hangs, the page answers in time without one", async () => {
+            stall = 'byName';
+            const r = await get('/@alice/main');
+            assert.strictEqual(r.status, 200);
+            assert(r.ms < 2500, `answered in ${r.ms} ms`);
+            assert.doesNotMatch(r.body, /rel="canonical"/);
+            await late();
+            assert.match((await get('/@alice/main')).body, /<link rel="canonical" href="[^"]*\/@alice">/);
         });
 
         await check('a channel that does not exist is still a 404', async () => {

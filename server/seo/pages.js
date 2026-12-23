@@ -304,25 +304,29 @@ const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
 // The account is the one read a channel page, its twin and its feeds cannot do without: when the database has not
-// answered it in ACCOUNT_WAIT_MS, they answer 503 "try again" at once instead of holding the request (plan 79 OPS-06).
-// A late answer is dropped; nothing is cached from it.
+// answered it in ACCOUNT_WAIT_MS, or answered with an error, they answer 503 "try again" at once instead of holding the
+// request or saying "not found" (plan 79 OPS-06). A failed read is never "no account" and never "not banned". A late
+// answer is dropped; nothing is cached from it.
 const ACCOUNT_WAIT_MS = 1500;
 class ChannelAccountTimeout extends Error {
-    constructor() { super('channel account lookup timed out'); this.name = 'ChannelAccountTimeout'; this.status = 503; }
+    constructor(cause) {
+        super(cause ? 'channel account lookup failed' : 'channel account lookup timed out', cause ? { cause } : undefined);
+        this.name = 'ChannelAccountTimeout'; this.status = 503;
+    }
 }
 function _accountWithin(read) {
     let timer;
     const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new ChannelAccountTimeout()), ACCOUNT_WAIT_MS); });
-    return Promise.race([read(), late]).finally(() => clearTimeout(timer));
+    const answer = Promise.resolve().then(read).catch((err) => { throw new ChannelAccountTimeout(err); });
+    return Promise.race([answer, late]).finally(() => clearTimeout(timer));
 }
 
 /** The account behind /@<name>: its channel row, or just the account when it has none yet. Throws ChannelAccountTimeout. */
 async function _channelAccount(username, identity) {
     const { ch, user } = await _accountWithin(async () => {
-        let ch = null;
-        try { ch = identity ? await db.getPublicChannelByUserId(identity.userId) : await db.getChannelByUsername(username); } catch { ch = null; }
-        let user = null;
-        try { user = await db.getUserById(identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id); } catch { user = null; }
+        const ch = await (identity ? db.getPublicChannelByUserId(identity.userId) : db.getChannelByUsername(username)) || null;
+        const id = identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id;
+        const user = id == null ? null : await db.getUserById(id) || null;
         return { ch, user };
     });
     if (identity && (!user || user.username.toLowerCase() !== username.toLowerCase()
@@ -1331,8 +1335,8 @@ async function shellHtml(urlPath, status, retryUrl = null) {
     }
     const slot = p.match(/^\/@([A-Za-z0-9_]{3,24})\/[^/]+\/?$/);
     if (slot) {
-        let user = null;
-        try { user = await db.getUserByUsername(slot[1]); } catch { user = null; }
+        // At most ACCOUNT_WAIT_MS: a stalled database costs the slot page its canonical, never a held request.
+        const user = await _accountWithin(() => db.getUserByUsername(slot[1])).catch(() => null);
         if (user) head += `\n    <link rel="canonical" href="${esc(abs(`/@${user.username}`))}">\n`;
     }
     return head + rest;
