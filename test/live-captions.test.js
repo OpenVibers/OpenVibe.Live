@@ -191,10 +191,18 @@ function makeCtx(extra) {
         assert.strictEqual(srvCues.length, 1, 'the server cue reached the session');
         assert.deepEqual([srvCues[0].text, srvCues[0].engine, srvCues[0].engineMs], ['from the server', 'server', 42], 'cue shape with measured latency');
         assert.strictEqual(srv.stats().lastLatencyMs, 42, 'stats carry the server latency');
+        assert.ok(!('lang' in srvCues[0]), 'a server cue with no language says none');
+        // Plan 67 (AI-MEDIA-01): the language the server decoded in (#1711) reaches the studio, checked.
+        for (const cb of [...listeners]) cb({ text: 'hola a todos', t0_ms: 900, t1_ms: 1800, lang: 'ES' });
+        for (const cb of [...listeners]) cb({ text: 'olá', t0_ms: 1800, t1_ms: 2400, lang: 'pt-BR' });
+        for (const junk of ['english', 'en_US', 'en-"><b', 'zh-hant-tw', 7]) for (const cb of [...listeners]) cb({ text: 'x', t0_ms: 0, t1_ms: 1, lang: junk });
+        assert.deepEqual(srvCues.slice(1).map((c) => ('lang' in c ? c.lang : 'unknown')), ['es', 'pt-br', 'unknown', 'unknown', 'unknown', 'unknown', 'unknown'],
+            'a server cue keeps a plain language tag, lower-cased, and drops a junk one');
+        const beforeStop = srvCues.length;
         srv.stop();
         assert.strictEqual(stops, 1, 'stop fences the server queue (05:06)');
         for (const cb of [...listeners]) cb({ text: 'late', t0_ms: 0, t1_ms: 1 });
-        assert.strictEqual(srvCues.length, 1, 'unsubscribed after stop');
+        assert.strictEqual(srvCues.length, beforeStop, 'unsubscribed after stop');
     }
 
     console.log('live-captions: pcm16, segmenter stamps, honest availability, choice rules, Web Speech opt-in gate + cues, on-device order + latency');
