@@ -300,6 +300,26 @@ const mock = http.createServer(async (req, res) => {
                 if (earlier) assert.ok(posts[0].includes(heading), `${name}: ${label}: the first attempt was styled`);
                 assert.ok(!posts[earlier].includes(heading), `${name}: ${label} sends no style`);
             }
+            // The whole confirmation interval counts, starting before the confirming Chat read: Chat's
+            // snapshot may be from the start of a slow read, so a read that alone outlasts the bound is
+            // stale even when the final Live checks after it are instant. Both clocks move, as in a
+            // real slow answer; a prompt read still styles.
+            const { performance } = require('node:perf_hooks');
+            for (const [label, shift, styled] of [['slow confirming Chat read', 3000, false], ['prompt confirming Chat read', 1000, true]]) {
+                await reset();
+                const realNow = Date.now, realPerf = performance.now;
+                gateChat = async () => {
+                    if (chatQueries.length !== confirmingRead) return;
+                    Date.now = () => realNow() + shift;
+                    performance.now = () => realPerf.call(performance) + shift;
+                };
+                try { await enter(); } finally { Date.now = realNow; delete performance.now; }
+                assert.equal(performance.now, realPerf, 'performance clock restored');
+                assert.equal(chatQueries.length, confirmingRead, `${name}: ${label} was reached`);
+                assert.equal(posts.length, earlier + 1, `${name}: ${label} still plans`);
+                if (earlier) assert.ok(posts[0].includes(heading), `${name}: ${label}: the first attempt was styled`);
+                assert.equal(posts[earlier].includes(heading), styled, `${name}: ${label} ${styled ? 'styles' : 'sends no style'}`);
+            }
         }
 
         await reset();
