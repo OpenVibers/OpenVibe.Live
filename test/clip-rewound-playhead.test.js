@@ -50,7 +50,7 @@ async function check(name, fn) {
         `INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
          VALUES (?, ?, ?, ?, 'x', ?, '2025-01-01 00:00:00')`).run(id, username, username, `${username}@x`, role);
     await addUser(3, 'alice', 'streamer');
-    for (let i = 0; i < 20; i++) await addUser(20 + i, `viewer${i}`, 'user');   // one per clip: the per-person cooldown
+    for (let i = 0; i < 40; i++) await addUser(20 + i, `viewer${i}`, 'user');   // one per clip: the per-person cooldown
     let viewer = 20;
     const nextViewer = () => viewer++;
     await db.ensureChannel(3);
@@ -230,6 +230,38 @@ async function check(name, fn) {
         assert.strictEqual(r.json.playhead_unknown, true);
         assert.ok(!r.json.no_recording, 'the player must not fall back to its live-edge buffer');
         assert.strictEqual(made.length, 0, 'nothing cut');
+    });
+
+    // The joined recording carries a window only for a caller who may see every part it covers: part 2 private, a
+    // stranger clipping across the join got one recording-time clip over part 2's seconds (201), though a clip inside
+    // part 2 alone is 404. Media takes a recording clip's visibility as sent, so it is the most hidden covered part's.
+    await check('hidden-part-across-join: no recording clip over a part the caller cannot see, nor more visible than it', async () => {
+        VODS[7002].visibility = 'private'; VODS[7002].is_public = 0;
+        try {
+            const r = await clip(620);
+            assert.strictEqual(r.status, 404, `a stranger across a private part 2 → ${r.status} ${r.text} (made ${JSON.stringify(made)})`);
+            assert.strictEqual(made.length, 0, 'nothing cut');
+            made = [];
+            const own = await call('POST', '/api/vods/clips', 3, { stream_id: streamId, live: true, duration: 30, playhead: 620 });
+            assert.strictEqual(own.status, 201, `the streamer → ${own.status} ${own.text}`);
+            assert.strictEqual(Number(made[0].recording_time), 1, 'the streamer may clip across the join');
+            assert.strictEqual(made[0].visibility, 'private', 'never more visible than its private part');
+        } finally { VODS[7002].visibility = 'public'; VODS[7002].is_public = 1; }
+        VODS[7002].visibility = 'unlisted';
+        try {
+            const r = await clip(620);
+            assert.strictEqual(r.status, 201, `across an unlisted part 2 → ${r.status} ${r.text}`);
+            assert.strictEqual(Number(made[0].recording_time), 1);
+            assert.strictEqual(made[0].visibility, 'unlisted', `an unlisted part's seconds stay unlisted, got ${made[0].visibility}`);
+        } finally { VODS[7002].visibility = 'public'; }
+        VODS[7001].visibility = 'private'; VODS[7001].is_public = 0;
+        try {
+            const r = await clip(620);
+            assert.strictEqual(r.status, 201, `part 1 private, part 2 public → ${r.status} ${r.text}`);
+            assert.strictEqual(Number(made[0].vod_id), 7002, 'what the stranger may see: part 2\u2019s own seconds');
+            assert.ok(!made[0].recording_time, 'not the recording over the private part 1');
+            near(made[0].start_s, 0, 'start'); near(made[0].end_s, 10, 'end');
+        } finally { VODS[7001].visibility = 'public'; VODS[7001].is_public = 1; }
     });
 
     await check('switch off: the playhead is ignored and the live edge is clipped, as before', async () => {

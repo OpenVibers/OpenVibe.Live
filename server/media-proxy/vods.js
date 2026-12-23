@@ -1225,7 +1225,7 @@ async function rewoundClip(req, res, stream, playhead, title) {
     const end = Math.min(playhead, Math.max(0, now - 1.5));   // never past flushed footage
     const start = Math.max(0, end - dur);
     if (end - start < 1) return res.status(400).json({ error: 'Not enough of the stream before that moment to clip.' });
-    const place = await playheadPlace(stream, start, end);
+    const place = await playheadPlace(stream, start, end, req.user);
     if (!place) return res.status(409).json({ error: 'This stream was not being recorded at that moment, so it cannot be clipped.' });
     let vod;
     try { vod = await media.getVod(place.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
@@ -1239,7 +1239,9 @@ async function rewoundClip(req, res, stream, playhead, title) {
             title: defaultClipTitle(title, stream.title),
             user_id: req.user.id,
             stream_id: stream.id,
-            visibility: await db.resolveStreamClipVisibility(stream),
+            // On the joined recording Media takes the visibility as sent (it caps only a part's own clip): never more
+            // visible than the most hidden part the window covers.
+            visibility: lowerVisibility(await db.resolveStreamClipVisibility(stream), place.visibility || 'public'),
             ...(place.recording ? { recording_time: 1 } : {}),
         });
     } catch (err) {
@@ -1251,6 +1253,35 @@ async function rewoundClip(req, res, stream, playhead, title) {
     return res.status(201).json({ clip, vod_id: place.vodId, part: place.part, playhead: end, ...(place.recording ? { recording_time: true } : {}) });
 }
 
+const VISIBILITY_RANK = { private: 0, unlisted: 1, public: 2 };
+/** A Media row's visibility (legacy rows: is_public), unknown → private. */
+const visibilityOf = (row) => (VISIBILITY_RANK[row && row.visibility] != null ? row.visibility
+    : (row && row.is_public && row.is_public !== '0' ? 'public' : 'private'));
+/** The more hidden of two visibilities. */
+const lowerVisibility = (a, b) => {
+    const x = VISIBILITY_RANK[a] != null ? a : 'private';
+    const y = VISIBILITY_RANK[b] != null ? b : 'private';
+    return VISIBILITY_RANK[x] <= VISIBILITY_RANK[y] ? x : y;
+};
+
+/**
+ * The joined recording may carry a window only when the caller may see every part it covers (and the recording's own
+ * VOD): a clip over a part they could not open by itself would show its seconds. → the most hidden visibility among
+ * them, or null (a part hidden from the caller, or Media could not say).
+ */
+async function recordingScope(user, rec, parts, start, end) {
+    const covered = parts.filter((p) => p.stream_offset_sec != null && p.stream_offset_sec < end && p.stream_offset_sec + p.duration_sec > start);
+    if (!covered.length) return null;
+    let floor = 'public';
+    for (const id of new Set([Number(rec.vod_id), ...covered.map((p) => Number(p.vod_id))])) {
+        let vod = null;
+        try { vod = await media.getVod(id); } catch { return null; }
+        if (!vod || !await access.canView(user, vod)) return null;
+        floor = lowerVisibility(floor, visibilityOf(vod));
+    }
+    return floor;
+}
+
 /**
  * Where a rewound window goes: the part holding its end (clipPlace) when the window fits in it; when it began in an
  * earlier part, the stream's joined Media recording in recording time. With no joined recording yet, or a start that
@@ -1258,7 +1289,7 @@ async function rewoundClip(req, res, stream, playhead, title) {
  * than a second after, a part's start (the part holding its end recorded under a second of it) is still clipped: on the
  * joined recording, else from the part before, which recorded the rest.
  */
-async function playheadPlace(stream, start, end) {
+async function playheadPlace(stream, start, end, user) {
     let place = await clipPlace(stream, start, end);
     if (place && place.end - place.start >= end - start - 0.15) return place;
     const recordings = require('../streaming/recordings');
@@ -1271,9 +1302,10 @@ async function playheadPlace(stream, start, end) {
     if (rec && Number(rec.vod_id) > 0 && parts.length >= 2) {
         const from = recordings.toRecordingTime(parts, start);
         const to = recordings.toRecordingTime(parts, end);
-        if (from != null && to != null && to - from >= 1) {
+        const visibility = from != null && to != null && to - from >= 1 ? await recordingScope(user, rec, parts, start, end) : null;
+        if (visibility) {
             const r = (n) => Math.round(n * 10) / 10;
-            return { vodId: Number(rec.vod_id), part: null, start: r(from), end: r(to), recording: true };
+            return { vodId: Number(rec.vod_id), part: null, start: r(from), end: r(to), recording: true, visibility };
         }
     }
     if (!place) {
