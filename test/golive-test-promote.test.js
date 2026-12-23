@@ -172,7 +172,7 @@ const enabled = (stream) => stream.getTracks().map((t) => t.enabled);
 const wsFns = ['_glTestHold', '_glTestStudio', '_glTestGoLive', '_glPreviewStart'].map((n) => extract(workspaceSrc, n)).join('\n');
 
 /** The private test and the card's preview camera, loaded together against fakes. */
-function loadTest({ alreadyLive = false, starts = true } = {}) {
+function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
     const opened = [];
     const carried = [];
     const seen = {};
@@ -217,6 +217,7 @@ function loadTest({ alreadyLive = false, starts = true } = {}) {
         toast: () => {}, state,
     };
     g.goLiveFromWorkspace = async () => {
+        if (during) await during();   // what happens while going live waits (a save, the camera)
         const s = g._glPv.stream;
         seen.tracks = s ? enabled(s) : null;
         seen.carried = carried.slice();
@@ -284,6 +285,32 @@ function loadTest({ alreadyLive = false, starts = true } = {}) {
     assert.strictEqual(busy.ended, 1, 'and the test gives way to the studio');
     const busyRefused = await goLiveNow({ micOff: true, camOff: false, starts: false, alreadyLive: true });
     assert.strictEqual(busyRefused.ended, 1, 'a refusal beside a live stream is a refusal too (back to the card at once)');
+
+    // While Go live now waits, the choices are already carried: the dimmed rail still takes a key or a screen reader's
+    // press, which showed Mic off while the stream went out with the mic on; and a camera that finished opening then
+    // (a Flip just before the press) was turned off again, so the readiness check read it as "no picture".
+    {
+        let t = null;
+        let mic = null;
+        t = loadTest({ during: async () => { mic = t.press('mic'); } });
+        await t.api.reopen();
+        t.api.open();
+        await t.api.goLive();
+        assert.deepStrictEqual(t.carried.slice(1), [{ micOff: false, camOff: false, slot: 5 }], 'Go live now carried the mic on');
+        assert.ok(!mic.classList.contains('is-off'), 'a Mic press while going live does not show Mic off over a stream that goes out with it on');
+        assert.deepStrictEqual(t.seen.tracks, [true, true], 'and does not turn the camera\'s microphone off behind the carried choice');
+    }
+    {
+        let t = null;
+        t = loadTest({ during: async () => { await t.api.reopen(); } });
+        await t.api.reopen();
+        t.api.open();
+        t.press('cam');
+        await t.api.goLive();
+        assert.strictEqual(t.opened.length, 2, 'a camera opened while going live waited');
+        assert.deepStrictEqual(t.carried.slice(1), [{ micOff: false, camOff: true, slot: 5 }], 'Camera off is carried');
+        assert.deepStrictEqual(t.seen.tracks, [true, true], 'the camera opened meanwhile stays on for the readiness check (going live turns it off)');
+    }
 
     // Going live takes the choices after the readiness check and before the stream exists on the server, in the slot
     // it is made in, and uses them up once the stream exists.

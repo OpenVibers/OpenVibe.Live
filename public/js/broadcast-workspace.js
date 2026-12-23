@@ -2566,9 +2566,11 @@ let _glTS = null;   // { root, video, timer, left, meter, poll }
 const _glTestOnPhone = () => !!(window.matchMedia && window.matchMedia('(max-width: 760px), (pointer: coarse) and (max-height: 520px)').matches);
 
 /** The open private test's Mic and Camera choices on `stream`'s tracks (plan 71): they belong to the test, not to one
- *  camera, so a camera opened again (Flip, Settings, a new lens) keeps them. */
+ *  camera, so a camera opened again (Flip, Settings, a new lens) keeps them. Once Go live now is pressed they are the
+ *  studio's (carried), and a camera that finishes opening then stays on for the readiness check (going live applies
+ *  them before anything is sent). */
 function _glTestHold(stream) {
-    if (!_glTS || !stream) return;
+    if (!_glTS || _glTS.going || !stream) return;
     for (const t of stream.getAudioTracks()) t.enabled = !_glTS.micOff;
     for (const t of stream.getVideoTracks()) t.enabled = !_glTS.camOff;
 }
@@ -2599,7 +2601,9 @@ function _glTestStudio() {
             e('button', { type: 'button', class: 'bcs-end', onclick: () => _glTestStudioEnd() }, 'End test')));
     // The choice is the test's own (_glTS.micOff/camOff), held on whichever camera is open (_glTestHold).
     const toggle = (kind, b) => {
-        if (!_glTS) return;
+        // Going live already carries the choices made before the press: a later one (a key or a screen reader reaches the
+        // dimmed rail) would show Mic off while the stream goes out with the mic on.
+        if (!_glTS || _glTS.going) return;
         const k = kind === 'audio' ? 'micOff' : 'camOff';
         _glTS[k] = !_glTS[k];
         _glTestHold(_glPv.stream);
