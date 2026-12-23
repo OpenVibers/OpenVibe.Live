@@ -37,7 +37,9 @@ const SERVER_DRAWN = { 'features/home.css': [
     '.hero-copy-controls:has([aria-hidden="true"].hero-slogan-timer):has(.hero-copy-pause[hidden])',
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
-    '.hero .hero-net :is(a, .hn-here, .hn-more)',
+    '.hero-apps',
+    // Only the generated headline has it, and a run may see the authored one.
+    '.hero-rotate',
     '#page-home .hero-stats.is-swapping',
     'html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home',
     'html[data-ov-contrast=more] #page-home',
