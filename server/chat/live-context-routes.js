@@ -87,7 +87,8 @@ const ARCHIVE_PUBLIC_SQL = `CASE WHEN
         )
     )
  THEN 1 ELSE 0 END`;
-const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;
+const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.broadcast_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;
+
 const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 

@@ -51,6 +51,8 @@ router.put('/channel/:username/bot', (req, res, next) => (embed.enabled() ? next
         if (hasRobot) patch.bot_robot_id = robotId;
         if (hasMode) patch.bot_controls_mode = mode;
         await db.updateChannel(channel.user_id, patch);
+        // A relayed !word on the channel's streams that follow its robot plays the new one (or none) from now on.
+        if (hasRobot) require('../integrations/chat-relay-service').forgetStageRobots({ userId: channel.user_id });
         res.json({ ok: true, bot_embed: embed.channelEmbed({ bot_robot_id: robotId, bot_controls_mode: mode }) });
     } catch (err) {
         console.error('[BotEmbed] Bind error:', err.message);

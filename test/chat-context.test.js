@@ -337,6 +337,8 @@ const waitFor = async (pred, what, ms = 3000) => {
     const fixtureMedia = async (id) => db.run(
         "UPDATE streams SET media_seen_at = datetime(started_at, '+1 second') WHERE id = ?", [id]);
     await fixtureMedia(streamId);
+    const broadcastRoot = streamId - 1;
+    await d.prepare('UPDATE streams SET broadcast_id = ? WHERE id = ?').run(broadcastRoot, streamId);
     await d.prepare('INSERT INTO channel_moderators (channel_id, user_id, added_by) VALUES (?, ?, ?)').run(channel.id, mod, streamer);
     await d.prepare('INSERT INTO follows (follower_id, streamer_id) VALUES (?, ?)').run(viewer, streamer);
     await db.setSetting('tts_enabled', 'true');
@@ -414,11 +416,14 @@ const waitFor = async (pred, what, ms = 3000) => {
         const s = (await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body;
         assert.strictEqual(s.stream.archive_public, 1, 'stream projection confirms public chat for the archive');
         assert.strictEqual(s.stream.user_id, streamer);
+        assert.strictEqual(Number(s.stream.broadcast_id), broadcastRoot, 'stream projection carries the durable broadcast chain id for Chat stream events');
         assert.strictEqual(s.owner.username, 'streamer');
         assert.strictEqual(s.channel.id, channel.id);
         assert.ok(!('stream_key' in s.stream));
+        const pageRows = (await call('GET', '/internal/chat-context/streams?after_id=0&limit=1000', { token: READ })).body.rows;
+        assert.strictEqual(Number(pageRows.find((r) => r.id === streamId).broadcast_id), broadcastRoot, 'paged stream projection also carries broadcast_id');
         const active = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
-        assert.ok(active.some((r) => r.id === streamId && r.is_live === 1));
+        assert.ok(active.some((r) => r.id === streamId && r.is_live === 1 && Number(r.broadcast_id) === broadcastRoot));
         // Only actually published public streams confirm channel chat archive eligibility.
         const endedRes = await db.createStream({
             user_id: streamer, channel_id: channel.id, managed_stream_id: normalSlot, title: 'Ended public',
