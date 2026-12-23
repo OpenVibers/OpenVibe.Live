@@ -350,13 +350,23 @@ function _dvrRecapPlay() {
 }
 
 /**
- * The viewer took the player over during the reel (LIVE, the bar, a highlight step, play/pause): stop the reel where
- * they put it, never seek them away again, and count the recap as seen.
+ * The viewer took the player over during the reel (LIVE, the bar, a highlight step, play/pause, the seek keys): stop
+ * the reel where they put it, never seek them away again, and count the recap as seen. Only what moves or stops the
+ * picture counts: volume, fullscreen, chat, stats, clip and the moment's share link leave the reel playing.
+ * The bar is taken on pointerdown: its touch seek cancels touchstart (stream-player.js setupDVRSeek), so a phone
+ * never sends it a click, and a mouse drag released off the bar clicks somewhere else. The keys are the player's own
+ * (ArrowLeft / ArrowRight anywhere in #video-container).
  */
+const DVR_RECAP_TAKEOVER_CLICK = '#dvr-progress-wrap, #btn-play-pause, #dvr-live-btn';
 function _dvrRecapTakeover(e) {
-    if (!dvrRecapState.playing) return false;
-    const t = e && e.target;
-    if (!t || typeof t.closest !== 'function' || !t.closest('#dvr-progress-wrap, .video-controls')) return false;
+    if (!dvrRecapState.playing || !e) return false;
+    const t = e.target;
+    if (!t || typeof t.closest !== 'function') return false;
+    if (e.type === 'keydown') {
+        if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || !t.closest('#video-container')) return false;
+    } else if (e.type === 'pointerdown') {
+        if (!t.closest('#dvr-progress-wrap') || t.closest('#dvr-share-btn, .dvr-step-btn')) return false;
+    } else if (!t.closest(DVR_RECAP_TAKEOVER_CLICK) || t.closest('#dvr-share-btn')) return false;
     _dvrRecapHide(true);
     return true;
 }
@@ -436,7 +446,7 @@ function _dvrRecapInit() {
     }
     if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
         // Capture phase: runs before the control's own handler (some stop propagation).
-        document.addEventListener('click', _dvrRecapTakeover, true);
+        for (const type of ['click', 'pointerdown', 'keydown']) document.addEventListener(type, _dvrRecapTakeover, true);
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {
                 if (!dvrRecapState.away) _dvrRecapRecordDeparture('hidden');

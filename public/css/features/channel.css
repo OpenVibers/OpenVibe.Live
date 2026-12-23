@@ -2814,11 +2814,13 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 .rs-lite #page-channel :is(.ch-fab-face, .ch-fab-talk > b) { animation: none; }
 
 /* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights, in the theme's colours
-   (light and dark), with 44 px buttons on touch. */
+   (light and dark), with 44 px buttons on touch. It sits above the player's bar (the DVR bar, 29 px, over the
+   controls, 54 px): over it, it took the presses meant for the bar (on a phone the whole bar), so the viewer could
+   not seek to take the player back from the reel. */
 .dvr-recap {
     position: absolute;
     left: 12px;
-    bottom: 64px;
+    bottom: 92px;
     z-index: 15;
     max-width: min(420px, calc(100% - 24px));
     padding: 10px 12px;
@@ -2848,10 +2850,16 @@ html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-fac
 .dvr-recap-actions button:hover { background: var(--bg-hover); }
 .dvr-recap-actions button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .dvr-recap-actions button:disabled { opacity: 0.65; cursor: default; }
-.dvr-recap-actions .dvr-recap-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.dvr-recap-actions .dvr-recap-primary:hover { background: color-mix(in srgb, var(--accent) 85%, var(--text-primary)); }
+/* The filled button's pair that reads at 4.5:1 in every theme (white on --accent is 3.68:1 in the default Vibe);
+   its hover darkens, which keeps the label at 5.4:1 or better. */
+.dvr-recap-actions .dvr-recap-primary { background: var(--accent-strong, var(--accent)); border-color: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, var(--on-accent)); }
+.dvr-recap-actions .dvr-recap-primary:hover { background: color-mix(in srgb, var(--accent-strong, var(--accent)) 88%, black); }
 @media (pointer: coarse) { .dvr-recap-actions button { min-height: 44px; padding: 8px 16px; } }
 @media (max-width: 480px) {
-    .dvr-recap { left: 8px; right: 8px; bottom: 54px; max-width: none; padding: 9px 10px; }
+    /* A phone's 16:9 player is 180 px tall at 320 px wide: the panel stays compact enough to fit above the bar. */
+    .dvr-recap { left: 8px; right: 8px; bottom: 87px; max-width: none; padding: 7px 10px; }
+    .dvr-recap-title, .dvr-recap-sub { line-height: 1.25; }
+    .dvr-recap-sub { margin-bottom: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .dvr-recap-actions button { flex: 1 1 0; }
 }
+@media (max-width: 360px) { .dvr-recap-title { display: none; } }
