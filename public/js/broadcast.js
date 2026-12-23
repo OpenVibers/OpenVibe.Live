@@ -2098,8 +2098,8 @@ async function showJSMPEGInstructions(stream) {
         const ep = data.endpoint || {};
         const host = location.hostname;
         // An OpenRestream-ingested slot: OpenRestream's JSMPEG server (video and audio share it) and only a key hint.
-        const videoServer = ep.jsmpegUrl ? ep.jsmpegUrl.replace(/\/$/, '') : `http://${host}:${ep.videoPort || 9710}`;
-        const audioServer = ep.jsmpegUrl ? videoServer : `http://${host}:${ep.audioPort || 9711}`;
+        const videoServer = ep.jsmpegUrl ? ep.jsmpegUrl.replace(/\/$/, '') : ep.videoServer || `http://${host}:${ep.videoPort || 9710}`;
+        const audioServer = ep.jsmpegUrl ? videoServer : ep.audioServer || `http://${host}:${ep.audioPort || 9711}`;
         const key = data.stream_key || ep.streamKeyHint || 'N/A';
         const baseUrl = `${videoServer}/${key}/640/480/`;
         const audioUrl = `${audioServer}/${key}/`;
