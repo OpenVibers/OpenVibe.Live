@@ -15,6 +15,20 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 
+// The booted server/index.js loads a fresh copy of server/db/database.js; only the shared test database preload
+// (test/run.js) makes it see the rows seeded here. Started bare (`node test/<file>`), run again under that preload
+// instead of seeding the checkout's own data/ and booting against a second, empty database.
+if (!globalThis.__ovLiveTestDb && process.env.OV_BAN_RO_PRELOADED !== '1') {
+    const { spawnSync } = require('child_process');
+    const { pathToFileURL } = require('url');
+    const preload = pathToFileURL(path.join(__dirname, 'helpers', 'pg-preload.mjs')).href;
+    const r = spawnSync(process.execPath, ['--import', preload, __filename], {
+        stdio: 'inherit', env: { ...process.env, OV_BAN_RO_PRELOADED: '1' },
+    });
+    process.exit(r.status == null ? 1 : r.status);
+}
+assert.ok(globalThis.__ovLiveTestDb, 'runs on the migrated Live test database (test/helpers/pg-preload.mjs)');
+
 const db = require('../server/db/database');
 
 function freePort() {
