@@ -8,17 +8,19 @@
    earliest reported moment to the live edge; the part the recording does not have yet, and any unplayable part
    (no verified end, or playable: false), are drawn apart, not landable.
 
-     model({ parts, recordingStart, recorded, liveEdge })
+     model({ parts, recordingStart, recorded, liveEdge, displayEdge })
          parts           the parts before the recording one: [{ at, end, playable? }] in stream seconds, in any order;
                          end: null/playable: false → stays on the bar, nothing to play
          recordingStart  where the recording part's media begins, in stream seconds
          recorded        seconds of the recording part playable now (its playlist's total)
-         liveEdge        the stream's elapsed time right now
+         liveEdge        the stream's elapsed time right now (raw: every decision reads it)
+         displayEdge     optional: where the bar ends (edgeTracker's smooth edge); the bar's one ruler, so fraction()
+                         and streamSec() — the rail, the hover, a press, markers, gaps — all map through it
 
      model.start, model.total   the bar's first moment and length (stream seconds)
      model.dvrEnd               newest playable moment of the recording part
      model.gap                 how far the recording's end is behind the live edge (seconds)
-     model.live                 the live edge the bar ends at
+     model.live                 the raw live edge (the bar ends there unless displayEdge is given)
      model.pending              0–1: where the not-yet-recorded part begins
      model.unavailable          [{ from, to }] 0–1: the stretches of the bar with nothing to play
      model.parts                the parts that can be played, in time order
@@ -29,6 +31,7 @@
      model.resolve(streamSec)   where a seek aimed there really goes: { part, local, toLive, pending, behind, partRef }
                                 (partRef: the part object itself, for an earlier part; null for the recording part)
 
+     edgeTracker()              → read(rawEdge, { key, server, now, t }) → { raw, smooth }: the display edge (below)
      samePart(a, b)             one part by two names: same object, or same VOD under a rebuilt object
      playlist(text)             an HLS playlist's own numbers: { total, segments, ended }
 */
@@ -72,7 +75,7 @@
         const start = all.length ? Math.min(all[0].at, recordingStart) : recordingStart;
         // The bar ends at the live edge, and never before the newest playable moment.
         const live = Math.max(dvrEnd, num(o.liveEdge) || 0);
-        // One ruler (#1623).
+        // The bar's one ruler (#1623): the display edge when given, never before the newest playable moment.
         const de = num(o.displayEdge);
         const total = Math.max(1e-6, (de == null ? live : Math.max(dvrEnd, de)) - start);
 
@@ -171,43 +174,37 @@
         } catch { return null; }
     }
 
-    // Display edge (#1623).
+    // The display edge (#1623): where the bar ends. It is the raw live edge plus an offset. Between re-anchors it moves
+    // exactly as the raw edge does (a clock that stands still stands still: no growth is assumed). A re-anchor (a new
+    // server clock from a poll, the first server clock after the uptime's, another part key) moves the raw edge by its
+    // correction; the offset takes that correction up, so the bar does not jump, and gives it back at EDGE_SLEW seconds
+    // per second of real time (1 s per 20-second poll). An offset beyond EDGE_RESET is a discontinuity, adopted at once.
+    // Callers keep the raw edge for every decision (live or not, keyboard, links, Share, recap).
+    const EDGE_SLEW = 0.05;
+    const EDGE_RESET = 60;
     function edgeTracker() {
-        let s = null; let raw = 0; let key = null; let srv = false; let at = 0; let lastT = null;
+        let raw = null; let off = 0; let key = null; let server = false; let anchor; let tPrev = 0;
+        // Seconds an anchor's clock has run by `when` (ms): none for an anchor that stands still (Infinity).
+        const ran = (at, when) => (at === Infinity ? 0 : Math.max(0, (when - (num(at) || 0)) / 1000));
         return (candidate, o) => {
             const oo = o || {};
             const c = num(candidate);
-            if (c == null) return { raw, smooth: s != null ? s : raw };
+            if (c == null) return { raw: raw || 0, smooth: (raw || 0) + off };
+            const t = num(oo.t) != null ? num(oo.t) : Date.now();
             const k = oo.key != null ? String(oo.key) : '';
-            const now = num(oo.now) || 0;
-            const t = num(oo.t);
-            if (t == null) { // poll-step mode (no wall clock)
-                if (s == null || k !== key) { s = c; raw = c; key = k; srv = !!oo.server; at = now; }
-                else {
-                    raw = c;
-                    if (oo.server && !srv) { s = c; srv = true; }
-                    else if (!oo.server) s = c;
-                    else if (now !== at) {
-                        const expect = s + Math.max(0, (now - at) / 1000);
-                        const d = c - expect;
-                        s = Math.abs(d) > 60 ? c : Math.max(s, expect + clamp(d, -1, 1));
-                    }
-                    at = now;
+            const srv = !!oo.server;
+            if (raw != null) {
+                if (k !== key || srv !== server || oo.now !== anchor) {
+                    // Where the old anchor puts the edge now; the difference is the correction, not growth.
+                    const predicted = raw + ran(anchor, t) - ran(anchor, tPrev);
+                    off -= c - predicted;
+                    if (!(Math.abs(off) <= EDGE_RESET)) off = 0;
                 }
-                return { raw, smooth: s };
+                const give = EDGE_SLEW * Math.max(0, (t - tPrev) / 1000);
+                off = Math.abs(off) <= give ? 0 : off - Math.sign(off) * give;
             }
-            // Wall-clock mode: real-elapsed advance, 1 s/poll correction slew, part-key carry, clamped adoption (Muse 9 #1623).
-            const dt = lastT == null ? 0 : Math.max(0, (t - lastT) / 1000);
-            const fresh = now !== at;
-            const budget = dt + (fresh ? 1 : 0);
-            if (s == null) s = c;
-            else if (k !== key) { const off = c - raw; s = Math.abs(off - dt) > 60 ? c : s + clamp(off, -budget, budget); }
-            else if (oo.server && !srv) s += clamp(c - s, -budget, budget);
-            else if (!oo.server) s = c;
-            else { const grown = s + dt; const d = c - grown; s = fresh && Math.abs(d) > 60 ? c : grown + (fresh ? clamp(d, -1, 1) : 0); }
-            if (oo.server) srv = true;
-            raw = c; key = k; at = now; lastT = t;
-            return { raw, smooth: s };
+            raw = c; key = k; server = srv; anchor = oo.now; tPrev = t;
+            return { raw, smooth: raw + off };
         };
     }
 
@@ -225,5 +222,5 @@
         return { total, segments, ended };
     }
 
-    return { model, edgeTracker, playlist, parseSeek, momentIso, momentLink, samePart, LIVE_SLACK, END_MARGIN };
+    return { model, edgeTracker, playlist, parseSeek, momentIso, momentLink, samePart, LIVE_SLACK, END_MARGIN, EDGE_SLEW, EDGE_RESET };
 });

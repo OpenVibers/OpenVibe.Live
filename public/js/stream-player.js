@@ -3349,22 +3349,27 @@ async function _probeDvrPlaylist() {
     } catch { /* the last measurement stands */ }
 }
 
-// Raw edge (#1623).
-function _dvrLiveEdge() {
+/** The stream's raw live edge in stream seconds: the server's clock when the history gave it, else the uptime's. */
+function _dvrLiveEdge(now = Date.now()) {
     return dvrState.serverNow != null
-        ? dvrState.serverNow + Math.max(0, (Date.now() - dvrState.serverNowAt) / 1000)
+        ? dvrState.serverNow + Math.max(0, (now - dvrState.serverNowAt) / 1000)
         : getLiveStreamElapsedSeconds();
 }
 
-
-/** The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the live edge. */
+/**
+ * The bar's time model (public/js/dvr-time.js): the parts, the recording's start and playable end, the raw live edge
+ * (every decision), and the display edge the bar is drawn and pressed on (#1623: a poll's re-anchor does not jump it).
+ */
 function _dvrModel() {
+    const now = Date.now();
+    const raw = _dvrLiveEdge(now);
+    const edge = (dvrState._edgeTracker ||= OVDvrTime.edgeTracker());
     return OVDvrTime.model({
         parts: dvrState.earlier,
         recordingStart: dvrState.activeAt != null ? dvrState.activeAt : 0,
         recorded: _dvrRecorded(),
-        liveEdge: _dvrLiveEdge(),
-        displayEdge: (dvrState._edgeTracker ||= OVDvrTime.edgeTracker())(_dvrLiveEdge(), { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, now: dvrState.serverNowAt, t: Date.now() }).smooth,
+        liveEdge: raw,
+        displayEdge: edge(raw, { key: `${dvrState.epoch}:${dvrState.streamId}`, server: dvrState.serverNow != null, now: dvrState.serverNowAt, t: now }).smooth,
     });
 }
 

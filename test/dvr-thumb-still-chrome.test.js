@@ -3,13 +3,16 @@
  * The rewound seek thumb does not jump by itself (12-20, the owner's phone note, L6): while rewound and
  * PAUSED (the playhead fixed at 300 s into a 600 s stream), the history poll re-anchors the live edge every
  * ~20 s — here simulated at 10 s (−8 s) and 30 s (+25 s). The real public/js/stream-player.js and
- * dvr-time.js run in Chrome at 390 px; the fill width is sampled every 250 ms for 60 s.
- *   - no single step moves the thumb by more than the bar's real growth plus the edge tracker's 1 s slew
+ * dvr-time.js run in Chrome at 390 px on the page's own clock (Date.now, stepped 250 ms a sample, no waiting);
+ * the fill width is sampled every 250 ms of that clock for 60 s.
+ *   - no single step moves the thumb by more than the bar's real growth plus the edge tracker's slew
  *     (0.35 % of the bar here) — a poll re-anchor must not jump it;
- *   - after 60 s the thumb sits where the grown bar puts a fixed 300 s moment (no drift to an edge).
+ *   - after 60 s the thumb sits where the grown bar puts a fixed 300 s moment (no drift to an edge);
+ *   - with the stream's clock frozen (serverNowAt: Infinity, as dvr-seek-chrome.test.js holds it) the thumb
+ *     does not move at all.
  * Before the tracker, the −8 s re-anchor alone stepped the thumb +0.64 % in one sample.
  *
- *   node test/dvr-thumb-still-chrome.test.js   (OV_SKIP_BROWSER=1 or no Chrome: skipped; ~65 s)
+ *   node test/dvr-thumb-still-chrome.test.js   (OV_SKIP_BROWSER=1 or no Chrome: skipped)
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -54,8 +57,8 @@ const server = http.createServer((req, res) => {
     if (file) { res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(fs.readFileSync(path.join(ROOT, 'public/js', file))); }
     res.writeHead(404); return res.end();
 });
-const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const SETUP = `(() => {
+  window.__clock = 1e12; Date.now = () => window.__clock;
   const v = document.getElementById('video-element');
   Object.defineProperty(v, 'currentTime', { configurable: true, get: () => 300, set: () => {} });
   dvrState.active = true; dvrState.isLive = false; dvrState.epoch = 3; dvrState.streamId = 3413;
@@ -66,7 +69,7 @@ const SETUP = `(() => {
   updateDVRUI();
   return document.getElementById('dvr-progress-fill').style.width;
 })()`;
-const SAMPLE = `(() => { updateDVRUI(); return parseFloat(document.getElementById('dvr-progress-fill').style.width || '0'); })()`;
+const SAMPLE = `(() => { window.__clock += 250; updateDVRUI(); return parseFloat(document.getElementById('dvr-progress-fill').style.width || '0'); })()`;
 const POLL_BACK = `(() => { dvrState.serverNow = 602; dvrState.serverNowAt = Date.now(); return true; })()`;
 const POLL_FWD = `(() => { dvrState.serverNow = 655; dvrState.serverNowAt = Date.now(); return true; })()`;
 
@@ -77,20 +80,15 @@ const POLL_FWD = `(() => { dvrState.serverNow = 655; dvrState.serverNowAt = Date
     try {
         const p = await h.openPage(browser, await browser.newContext(), { width: 390, height: 844 });
         await p.goto(`${base}/`);
-        await pause(500);
         const first = await p.evaluate(SETUP);
         assert.ok(Math.abs(parseFloat(first) - 50) < 1, `thumb starts at the paused moment (got ${first})`);
         const widths = [parseFloat(first)];
-        const t0 = Date.now();
-        let backDone = false; let fwdDone = false;
-        while (Date.now() - t0 < 60000) {
-            const elapsed = Date.now() - t0;
-            if (!backDone && elapsed >= 10000) { await p.evaluate(POLL_BACK); backDone = true; }
-            if (!fwdDone && elapsed >= 30000) { await p.evaluate(POLL_FWD); fwdDone = true; }
+        for (let i = 1; i <= 240; i++) {
+            if (i === 40) await p.evaluate(POLL_BACK);
+            if (i === 120) await p.evaluate(POLL_FWD);
             widths.push(await p.evaluate(SAMPLE));
-            await pause(250);
         }
-        assert.ok(Date.now() - t0 >= 59000, `sampled for a full minute (${widths.length} samples)`);
+        assert.strictEqual(await p.evaluate('window.__clock - 1e12'), 60000, `sampled for a full minute (${widths.length} samples)`);
         let maxStep = 0; let maxAt = -1;
         for (let i = 1; i < widths.length; i++) {
             const step = Math.abs(widths[i] - widths[i - 1]);
@@ -103,12 +101,20 @@ const POLL_FWD = `(() => { dvrState.serverNow = 655; dvrState.serverNowAt = Date
         // keeps growing; the thumb must glide across the join under the same step bound.
         await p.evaluate(`(() => { dvrState.epoch = 4; dvrState.serverNow = 657; dvrState.serverNowAt = Date.now(); dvrState.recorded = 602; return true; })()`);
         const joinWidths = [];
-        const jt0 = Date.now();
-        while (Date.now() - jt0 < 8000) { joinWidths.push(await p.evaluate(SAMPLE)); await pause(250); }
+        for (let i = 0; i < 32; i++) joinWidths.push(await p.evaluate(SAMPLE));
         let joinMax = 0;
         for (let i = 1; i < joinWidths.length; i++) joinMax = Math.max(joinMax, Math.abs(joinWidths[i] - joinWidths[i - 1]));
         assert.ok(Math.abs(joinWidths[0] - last) <= 0.35, `no snap in the first sample after the join (was ${last}%, became ${joinWidths[0]}%)`);
         assert.ok(joinMax <= 0.35, `thumb glides across the part join (max step ${joinMax.toFixed(3)}%)`);
+        // The stream's clock frozen (dvr-seek-chrome.test.js holds it so for exact numbers): a minute of the page's
+        // clock does not move the thumb. The wall-clock tracker grew the bar anyway, and the thumb crept left.
+        // (A fresh tracker, so no correction from the polls above is still being given back.)
+        await p.evaluate(`(() => { dvrState._edgeTracker = null; dvrState.serverNowAt = Infinity; return true; })()`);
+        const frozenFrom = await p.evaluate(SAMPLE);
+        for (let i = 0; i < 240; i++) {
+            const w = await p.evaluate(SAMPLE);
+            assert.strictEqual(w, frozenFrom, `a frozen stream clock keeps the thumb still (sample ${i}: ${w}% vs ${frozenFrom}%)`);
+        }
         console.log(`dvr-thumb-still-chrome: ok (${widths.length} samples over 60 s, max step ${maxStep.toFixed(3)}%)`);
     } finally {
         await browser.close();
