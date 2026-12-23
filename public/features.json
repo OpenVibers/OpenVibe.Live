@@ -284,6 +284,14 @@
         "/js/home-tour.js"
       ]
     },
+    "tv": {
+      "css": [
+        "/css/tv.css"
+      ],
+      "js": [
+        "/js/tv-nav.js"
+      ]
+    },
     "guide": {
       "css": [
         "/css/ov-guide.css",
