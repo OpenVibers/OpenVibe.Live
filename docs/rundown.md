@@ -41,7 +41,8 @@ at the door is the ordinary call at once. A topic with an open batch is not due 
 take, an episode, all of a streamer's Rundown or a VOD cancels the kept work of the topics it touched (its input blanked
 at once); the next tick asks AI to cancel the run (a run not yet handed to a provider is never charged), meters it only
 if it was charged anyway, and never applies it or sends it again. An answer written from a take that is gone since (by
-any path) is dropped, and the page is written again from what is left. A finished row keeps no input, and goes with its
+any path), or that staff hid or whose streamer keeps themself out since, is dropped and never sent again as a
+fallback; the page is written again from what is left. A finished row keeps no input, and goes with its
 topic.
 
 ## What is kept, and what never is

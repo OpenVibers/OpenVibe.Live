@@ -84,6 +84,7 @@ const ai = http.createServer((req, res) => {
     require('../server/ai/llm');   // installs the ai_usage recorder
     const desk = require('../server/rundown/desk');
     const del = require('../server/rundown/delete');
+    const read = require('../server/rundown/read');
 
     await db.createUser({ username: 'batchgoose', email: 'batchgoose@example.test', password_hash: 'x', display_name: 'batchgoose', stream_key: 'batchgoose'.padEnd(32, '0') });
     const user = await db.get('SELECT id FROM users WHERE username = ?', ['batchgoose']);
@@ -318,6 +319,31 @@ const ai = http.createServer((req, res) => {
         try { assert.deepStrictEqual(await desk.refreshTopic(ds), { called: true, failed: true }); } finally { onPost = null; }
         assert.strictEqual((await page(ds)).headline, null, 'the page stays cleared by the delete');
         process.env.RUNDOWN_TOPIC_BATCH = 'on';
+
+        // A take staff hid while its batch waited (still a row, status 'hidden'): the late answer is not applied.
+        restart();
+        const hd = await topic('hidden-take');
+        await desk.refreshTopic(hd);
+        row = await job(hd);
+        await read.hide('segment', (await takeIds(hd))[0]);
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { headline: 'From a hidden take', summary: 'Hidden.' }, provenance: { model: 'm-batch' }, usage: { cost_usd: 0.001 } });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.strictEqual((await page(hd)).headline, null, 'never applied from a take staff hid');
+        // A streamer who keeps themself out while the batch waited: the fallback never sends their words again.
+        await db.createUser({ username: 'batchout', email: 'batchout@example.test', password_hash: 'x', display_name: 'batchout', stream_key: 'batchout'.padEnd(32, '0') });
+        const outUser = await db.get('SELECT id FROM users WHERE username = ?', ['batchout']);
+        const oo = await topic('opted-out-take');
+        await db.run('UPDATE rundown_segments SET user_id = ? WHERE id = ?', [outUser.id, (await takeIds(oo))[0]]);
+        await desk.refreshTopic(oo);
+        row = await job(oo);
+        assert.ok(JSON.stringify(row.input).includes('batchout'));
+        await read.setOptOut(outUser.id, true);
+        runs.get(row.run_id).status = 'expired';
+        runsBefore2 = runPosts().length;
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.strictEqual(runPosts().length, runsBefore2, 'the fallback is not sent with an opted-out streamer\'s take');
+        assert.strictEqual((await job(oo)).status, 'failed');
+        assert.strictEqual((await page(oo)).headline, null);
 
         // ── 9. A run AI no longer knows (404 run.not_found) falls back at once; any other 404 or no answer waits ──
         restart();

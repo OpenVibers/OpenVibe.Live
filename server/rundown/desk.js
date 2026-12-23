@@ -491,14 +491,15 @@ async function topicWork(topicId) {
 }
 
 /**
- * Every take an answer was written from is still there. Deleted is deleted (server/rundown/delete.js): a take deleted
- * while its topic's rewrite was out (its streamer, its VOD, its stream or account deleted) must not come back on the
- * page, nor be sent to AI again.
+ * Every take an answer was written from is still there and still shown. Deleted is deleted (server/rundown/delete.js):
+ * a take deleted while its topic's rewrite was out (its streamer, its VOD, its stream or account deleted) must not come
+ * back on the page, nor be sent to AI again. The same goes for a take staff hid ('hidden') or whose streamer keeps
+ * themself out ('out'): the row is still there, but its words are not shown, so they are not written up or re-sent.
  */
 async function takesKept(ctx) {
     const sent = ((ctx && ctx.sentIds) || []).map(Number);
     if (!sent.length) return false;
-    const row = await db.get('SELECT COUNT(*) AS n FROM rundown_segments WHERE id = ANY(?)', [sent]);
+    const row = await db.get("SELECT COUNT(*) AS n FROM rundown_segments WHERE id = ANY(?) AND status = 'live'", [sent]);
     return Number(row && row.n) === sent.length;
 }
 
