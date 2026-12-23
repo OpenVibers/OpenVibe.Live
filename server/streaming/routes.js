@@ -2240,6 +2240,8 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
                 } catch { /* the history is not the save */ }
             }
         }
+        // A relayed !word on this slot's streams plays the robot it shows now, not the one cached before the save.
+        if (hasOwn(fields, 'bot_attach')) chatRelayService.forgetStageRobots({ managedStreamId: msId });
         // The one PIP an older page sets (pip_source_msid, pip_defaults) becomes the slot's whole PIP list (stream_pips).
         if (hasOwn(req.body, 'pip_source_msid')) {
             let d = {};
@@ -2724,8 +2726,14 @@ async function createGoLive(req, managedStream, { title, description, category, 
 
     // A row reserved for OpenRestream is not a publication. Its authenticated
     // start event supplies the actual clock before announcing this slot.
+    // A camera PIP is a stream of its own, but not a second go-live: when this slot is listed as a PIP of
+    // another live stream, the host already announced the channel. Create and record the camera stream,
+    // but do not send another cross-site go-live toast or chat link.
     if (!awaitOpenrePublication) {
-        try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
+        const liveEvents = require('./live-events');
+        if (await require('./announce-gate').shouldAnnounceGoLive(stream, req.user)) {
+            try { liveEvents.announceGoLive(stream, req.user); } catch { /* */ }
+        }
     }
 
     return { status: 201, body: { stream, endpoint } };
