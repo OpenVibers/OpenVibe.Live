@@ -123,7 +123,10 @@ async function apply(event) {
                     for (const sid of ended) { try { require('../streaming/broadcast-server').endStream(sid); } catch { /* */ } }
                     const stream = await db.getCurrentBroadcastAnnounceStream(streamId);
                     if (stream) {
-                        try { require('../streaming/live-events').announceGoLive(stream, user, { onlyCurrent: true }); } catch { /* */ }
+                        const liveEvents = require('../streaming/live-events');
+                        if (await require('../streaming/announce-gate').shouldAnnounceGoLive(stream, user)) {
+                            try { liveEvents.announceGoLive(stream, user, { onlyCurrent: true }); } catch { /* */ }
+                        }
                         void verifyPredecessor(stream).catch(logProofError);
                     }
                     console.log(`[OpenRestream] session ${sessionId} mirrored into stream ${streamId} (${user.username}, slot ${slot.id})`);
@@ -276,7 +279,10 @@ async function announceIfConfirmed(streamId) {
         if (proof.awaiting) { await verifyPredecessor(stream, proof); return; }
     }
     const owner = await db.getUserById(stream.user_id);
-    if (owner) await require('../streaming/live-events').announceGoLive(stream, owner, { wakeUnannounced: true });
+    if (owner) {
+        const liveEvents = require('../streaming/live-events');
+        if (await require('../streaming/announce-gate').shouldAnnounceGoLive(stream, owner)) await liveEvents.announceGoLive(stream, owner, { wakeUnannounced: true });
+    }
 }
 
 // A recovered outcome can resolve the new part only while that part is still the current slot binding.
