@@ -250,17 +250,19 @@ router.get('/:id/file', optionalAuth, async (req, res) => {
     try { clip = await media.getClip(id); } catch { /* missing, or Media is down */ }
     if (clip && access.isPrivate(clip)) {
         if (!await access.canView(req.user, clip)) return clipNotFound(res);
-        try {
-            const signed = await media.signedMediaUrl('clip', id, 900);
-            if (signed && signed.url) return res.redirect(302, media.publicUrl(signed.url));
-        } catch (err) {
-            // Media refused for now (rate limit, down, slow): the plain URL would be its missing-clip 404 for a
-            // clip that exists. Say "try again" (503 + Retry-After) instead of "gone".
+        // The plain URL is Media's missing-clip 404 for a private clip, so it is the answer only when Media says the
+        // clip is gone. Refused for now (rate limit, down, slow): "try again" (503 + Retry-After). Any other failure,
+        // a 5xx or an answer with no URL: 502, never "gone" for a clip that exists.
+        let signed = null;
+        try { signed = await media.signedMediaUrl('clip', id, 900); } catch (err) {
             if (media.isTemporaryRefusal(err)) {
                 res.set('Retry-After', String(media.retryAfterSeconds(err)));
                 return res.status(503).json({ error: 'Clip is busy, try again', retry: true });
             }
+            if (err && err.name === 'MediaApiError' && err.status === 404) return res.redirect(302, media.clipUrl(id));
         }
+        if (signed && signed.url) return res.redirect(302, media.publicUrl(signed.url));
+        return res.status(502).json({ error: 'Media could not sign the clip, try again', retry: true });
     }
     res.redirect(302, media.clipUrl(id));
 });

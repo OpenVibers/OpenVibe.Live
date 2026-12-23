@@ -5,7 +5,9 @@
 //   - identical signed lookups in flight are one call to Media, and a signed URL is kept while it has life left;
 //   - a URL near its expiry, a failed lookup, a read for a person and a public object's answer are never kept;
 //   - a write to the item forgets its signed URL; each caller gets its own copy;
-//   - a 429 keeps Media's Retry-After, and GET /api/clips/:id/file answers 503 + Retry-After, not a 302 to a 404.
+//   - a kept URL is reused only in its first five minutes, so a caller gets nearly the life it asked for;
+//   - a 429 keeps Media's Retry-After, and GET /api/clips/:id/file answers 503 + Retry-After, not a 302 to a 404;
+//     any other signing failure is 502, and only Media's own 404 is the plain (missing-clip) URL.
 const assert = require('assert');
 const http = require('http');
 
@@ -29,6 +31,9 @@ const media = require('../server/media-client');
         calls.push(`${opts.method || 'GET'} ${u.pathname}`);
         if (gate) await gate;
         if (mode === 'limited') return new Response(JSON.stringify({ error: 'Too many requests' }), { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '7' } });
+        if (mode === 'broken') return new Response(JSON.stringify({ error: 'boom' }), { status: 500, headers: { 'content-type': 'application/json' } });
+        if (mode === 'html') return new Response('<html>a proxy page</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+        if (mode === 'gone') return new Response(JSON.stringify({ error: 'Clip not found' }), { status: 404, headers: { 'content-type': 'application/json' } });
         const expires = new Date(Date.now() + lifeS * 1000).toISOString();
         let body = {};
         if (u.pathname.endsWith('/signed-url')) body = { url: `/c/${u.pathname.split('/')[5]}?exp=1&sig=s${calls.length}`, expires_at: expires };
@@ -70,6 +75,32 @@ const media = require('../server/media-client');
     await media.deleteClip(7);
     await media.signedMediaUrl('clip', 7, 900);
     assert.strictEqual(count('/clips/7/signed-url'), 3, 'a write to the clip forgets its signed URL');
+
+    // A long ask gets nearly the life it asked for: a kept URL is reused only in its first five minutes (an AI
+    // transcript pass asks six hours and needs them; it was handed one with three hours left).
+    lifeS = 6 * 3600;
+    const realNow = Date.now;
+    const t0 = realNow();
+    try {
+        await media.signedMediaUrl('vod', 40, 6 * 3600);
+        Date.now = () => t0 + 4 * 60 * 1000;
+        const early = await media.signedMediaUrl('vod', 40, 6 * 3600);
+        assert.strictEqual(count('/vods/40/signed-url'), 1, 'reused within its first five minutes');
+        assert.ok(Date.parse(early.expires_at) - Date.now() >= (6 * 3600 - 300) * 1000);
+        Date.now = () => t0 + (2 * 3600 + 59 * 60) * 1000;
+        const late = await media.signedMediaUrl('vod', 40, 6 * 3600);
+        assert.strictEqual(count('/vods/40/signed-url'), 2, 'a six-hour ask three hours on is signed afresh');
+        assert.ok(Date.parse(late.expires_at) - Date.now() >= (6 * 3600 - 300) * 1000, 'and has nearly six hours left, not three');
+        Date.now = () => t0 + 3 * 60 * 1000;
+        await media.signedMediaUrl('clip', 41, 900);
+        Date.now = () => t0 + 8 * 60 * 1000;
+        const player = await media.signedMediaUrl('clip', 41, 900);
+        assert.strictEqual(count('/clips/41/signed-url'), 2, "a player's 15-minute URL is not reused once five minutes old");
+        assert.ok(Date.parse(player.expires_at) - Date.now() >= 600 * 1000);
+    } finally {
+        Date.now = realNow;
+    }
+    lifeS = 900;
 
     // Objects: a private object's signed URL is kept, a public answer is not.
     lifeS = 3600;
@@ -118,6 +149,19 @@ const media = require('../server/media-client');
         assert.strictEqual(busy.headers.location, undefined);
         const stranger = await get('/api/clips/11/file');
         assert.strictEqual(stranger.status, 404, 'a stranger still gets the missing-clip answer, before any signing');
+        // Any other failure is not "gone" either: a 5xx or an answer with no URL is 502, only Media's 404 is the plain URL.
+        mode = 'broken';
+        const broken = await get('/api/clips/12/file', { 'x-test-owner': '1' });
+        assert.strictEqual(broken.status, 502, "Media's 500 on signing is 502, not a redirect to a missing-clip 404");
+        assert.strictEqual(broken.headers.location, undefined);
+        mode = 'html';
+        const odd = await get('/api/clips/13/file', { 'x-test-owner': '1' });
+        assert.strictEqual(odd.status, 502, 'an answer with no signed URL is 502, not a redirect to a missing-clip 404');
+        assert.strictEqual(odd.headers.location, undefined);
+        mode = 'gone';
+        const gone = await get('/api/clips/14/file', { 'x-test-owner': '1' });
+        assert.strictEqual(gone.status, 302, 'a clip Media says is gone goes to its plain URL (the missing-clip answer)');
+        assert.strictEqual(gone.headers.location, 'http://public.test/c/14');
         mode = 'ok';
         const ok = await get('/api/clips/11/file', { 'x-test-owner': '1' });
         assert.strictEqual(ok.status, 302);

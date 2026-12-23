@@ -521,13 +521,16 @@ async function getVod(vodId, opts = {}) {
 }
 
 /**
- * Signed URLs Live asks for with its own token (no acting person, no caller headers or deadline) are kept while they
- * have at least half their asked life (and a minute) left, and identical lookups in flight are one call (2026-12: a
- * private proxy spent Media's per-service request budget re-signing the same items after a restart). The kept URL is
- * handed out only behind the route's own access check, exactly as a fresh one is, and never past its own expiry; a
- * failed lookup is never kept, and a write to the item through this client forgets it. Each caller gets its own copy.
+ * Signed URLs Live asks for with its own token (no acting person, no caller headers or deadline) are kept for the first
+ * SIGNED_REUSE_MAX_S of their life (at most half of it), and identical lookups in flight are one call (2026-12: a
+ * private proxy spent Media's per-service request budget re-signing the same items after a restart). So a caller
+ * always gets nearly the life it asked for: an AI transcript pass asks six hours and needs them, and was handed one
+ * with three left when a URL was kept until half its life. The kept URL is handed out only behind the route's own
+ * access check, exactly as a fresh one is, and never past its own expiry; a failed lookup is never kept, and a write
+ * to the item through this client forgets it. Each caller gets its own copy.
  */
 const SIGNED_KEEP_MAX = 500;
+const SIGNED_REUSE_MAX_S = 300;
 const signedUrls = new Map();   // `${kind}:${id}:${ttl}` → { promise, until (ms; null while in flight) }
 function _forgetSigned(apiPath) {
     const m = /^\/(vods|clips|objects)\/([^/?]+)/.exec(String(apiPath || ''));
@@ -542,6 +545,7 @@ async function signedLookup(key, ttlS, opts, load) {
         const kept = await hit.promise;
         return kept && { ...kept };
     }
+    const askedAt = Date.now();
     const entry = { promise: load(), until: null };
     signedUrls.set(key, entry);
     if (signedUrls.size > SIGNED_KEEP_MAX) signedUrls.delete(signedUrls.keys().next().value);
@@ -549,8 +553,12 @@ async function signedLookup(key, ttlS, opts, load) {
     try { out = await entry.promise; }
     catch (err) { if (signedUrls.get(key) === entry) signedUrls.delete(key); throw err; }
     if (signedUrls.get(key) === entry) {
-        const until = Date.parse(out && out.expires_at) - Math.max(60, ttlS / 2) * 1000;
-        if (out && out.url && Number.isFinite(until) && until > Date.now()) entry.until = until;
+        // Reused only while the URL still has its asked life less the reuse window: a shorter life than asked
+        // (Media's own cap) is never kept, and the window counts from before the call, whatever the clocks say.
+        const ttl = Number(ttlS);
+        const reuseS = Math.min(SIGNED_REUSE_MAX_S, ttl / 2);
+        const until = Math.min(askedAt + reuseS * 1000, Date.parse(out && out.expires_at) - (ttl - reuseS) * 1000);
+        if (out && out.url && ttl > 0 && Number.isFinite(until) && until > Date.now()) entry.until = until;
         else signedUrls.delete(key);
     }
     return out && { ...out };
