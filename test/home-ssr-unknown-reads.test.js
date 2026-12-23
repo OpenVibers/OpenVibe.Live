@@ -93,6 +93,20 @@ const hang = () => new Promise(() => {});
     meta = await render();
     assert.equal(meta.homeStats.viewersNow, 9, 'a count that answers replaces the stored sum');
 
+    // 7. The hero's first frame comes from the stored picks (main's rule since #1661), not from the credited moments:
+    //    a stalled credit lookup must neither drop the preloaded frame nor mark the page partial.
+    const getState = db.getState;
+    db.getState = async (key) => key === 'home_hero_moments'
+        ? JSON.stringify({ moments: [{ vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg' }] })
+        : getState(key);
+    db.getPeopleByIds = hang;
+    t0 = Date.now();
+    meta = await render();
+    assert.ok(Date.now() - t0 < 1000, 'the hero frame does not wait on the credits');
+    assert.equal(meta.heroImage, 'https://img.example/frame.jpg', 'the first pick is preloaded');
+    assert.equal(meta.cacheTtlMs, undefined, 'no part of the page is missing');
+    db.getState = getState;
+
     console.log('home SSR unknown reads: checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });
