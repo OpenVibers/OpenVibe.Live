@@ -54,7 +54,7 @@ async function run() {
             audience = 'public';
             assert.equal((await getMoment(path)).display_name, 'Public credit');
             audience = 'people';
-            assert.equal((await getMoment(path)).display_name, null, path + ' rechecks a warm credit');
+            assert.equal(await getMoment(path), undefined, path + ' rechecks a warm moment: a people-only recording leaves');
         }
 
         await reads.siteStats();
