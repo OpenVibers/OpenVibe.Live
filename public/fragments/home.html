@@ -8,45 +8,32 @@
         <!-- The server can fill the headline from the public batch before scripts run.
              No aria-live: rotation must not repeatedly interrupt screen-reader users. -->
         <p class="hero-tagline">
-            <span id="hero-tagline-static">Go live from your browser, watch streams and catch up on recordings from independent creators.</span>
+            <span id="hero-tagline-static">Go live from your browser and watch independent creators.</span>
             <span id="hero-tagline-generated" hidden><span class="hero-activity" id="hero-activity">Live streaming</span> for <span class="hero-rotate" id="hero-rotate"></span></span>
         </p>
-        <!-- The quip, countdown and Pause share a card. The thin bar tracks time until the next batch. -->
-        <div class="hero-say-slot">
-            <div class="hero-say" id="hero-say">
+        <div class="hero-say" id="hero-say">
+            <p class="hero-quip visible" id="hero-quip" data-authored-copy="No investors. No suits. Just vibes.">No investors. No suits. Just vibes.</p>
+            <div class="hero-copy-controls">
                 <span class="hero-say-ai" aria-hidden="true">AI</span>
-                <p class="hero-quip visible" id="hero-quip" data-authored-copy="No investors. No suits. Just vibes.">No investors. No suits. Just vibes.</p>
-                <div class="hero-copy-controls">
-                    <div class="hero-slogan-timer" id="hero-slogan-timer" aria-hidden="true"></div>
-                    <button class="hero-copy-pause" id="hero-copy-pause" type="button" aria-label="Pause hero text" aria-pressed="false" hidden>Pause text</button>
-                </div>
-                <i class="hero-say-bar" aria-hidden="true"></i>
+                <div class="hero-slogan-timer" id="hero-slogan-timer" aria-hidden="true"></div>
+                <button class="hero-copy-pause" id="hero-copy-pause" type="button" aria-label="Pause hero text" aria-pressed="false" hidden><i data-ov-icon="pause" aria-hidden="true"></i></button>
             </div>
         </div>
         <div class="hero-cta" data-fx-viewport>
             <div class="hero-primary">
-                <button style="--i:0" class="hb hb-stream" onclick="currentUser ? navigate('/broadcast') : showModal('register')"><span class="hb-ico"><i class="fa-solid fa-broadcast-tower"></i></span><span class="hb-label">Go live <small>in your browser</small></span><i class="fa-solid fa-chevron-right hb-go" aria-hidden="true"></i></button>
-                <p class="hero-golive-note" aria-label="Ways to go live"><span class="hw hw-rt"><i class="fa-solid fa-bolt" aria-hidden="true"></i>Real-time, low latency:</span><span class="hw"><b>Browser</b> (WebRTC)</span><span class="hw"><b>OBS</b> (WHIP)</span><span class="hw"><b>JSMPEG</b></span><span class="hw"><b>RTMP</b></span><span class="hw"><b>Phone</b></span><span class="hw-br" aria-hidden="true"></span><span class="hw">No follower minimum</span><a class="hw hw-how" href="/docs/broadcasting">How it works <span aria-hidden="true">→</span></a></p>
+                <button type="button" class="hb-stream" onclick="currentUser ? navigate('/broadcast') : showModal('register')"><i data-ov-icon="live" aria-hidden="true"></i> Go live <small>in your browser</small></button>
+                <nav class="hero-methods" aria-label="Ways to go live">
+                    <a href="/docs/broadcasting#webrtc-browser"><i data-ov-icon="window" aria-hidden="true"></i><b>Browser</b><small>WebRTC</small></a>
+                    <a href="/docs/broadcasting#whip-obs-ffmpeg-gstreamer--or-any-web-page"><i data-ov-icon="computer" aria-hidden="true"></i><b>OBS</b><small>WHIP</small></a>
+                    <a href="/docs/broadcasting#rtmp-obsstreamlabs"><i data-ov-icon="upload" aria-hidden="true"></i><b>RTMP</b><small>Encoder</small></a>
+                    <a href="/docs/broadcasting#jsmpeg-ffmpeg"><i data-ov-icon="terminal" aria-hidden="true"></i><b>JSMPEG</b><small>FFmpeg</small></a>
+                    <a href="/docs/broadcasting#the-live-studio-on-a-phone"><i data-ov-icon="camera" aria-hidden="true"></i><b>Phone</b><small>Camera</small></a>
+                </nav>
+                <p class="hero-golive-note">Real-time · No follower minimum · <a href="/docs/broadcasting">How it works →</a></p>
             </div>
-            <!-- Keep the primary action ahead of the directory links, which can wrap above the phone appbar. -->
-            <p class="hero-net" aria-label="OpenVibe is more than Live"><a href="https://openvibe.expert/" style="--c:#8b5cf6">AI Experts</a><a href="https://openvibe.actor/" style="--c:#a78bfa">Agents</a><a href="https://openvibe.bot/" style="--c:#22c7c7">Bot</a><a href="https://openvibe.chat/" style="--c:#34d399">Chat</a><a href="https://openvibe.codes/" style="--c:#4f7cff">Codes</a><a href="https://openvibe.community/" style="--c:#29b6f6">Community</a><a href="https://openvibe.compare/" style="--c:#2bc4ad">Compare</a><a href="https://openvibe.games/" style="--c:#ffb347">Games</a><b class="hn-here" aria-current="page" style="--c:#ff4d6d">Live<i class="hn-sheen" aria-hidden="true"></i></b><a href="https://openvibe.video/" style="--c:#ff8a5c">Video</a><a href="https://openvibe.services/" style="--c:#c77cf2">Services</a><a href="https://openvibe.exchange/" style="--c:#d65cd8">Exchange</a><a class="hn-more" href="https://openvibe.network/#network" aria-label="50 more OpenVibe sites"><span class="hn-faces" aria-hidden="true"><b style="--c:#22c7c7"></b><b style="--c:#ffb347"></b><b style="--c:#29b6f6"></b></span>50 more</a></p>
-            <nav class="hero-links" aria-label="More from OpenVibe">
-                <a href="https://openvibe.tools" style="--i:1" class="hb hb-tools"><span class="hb-ico"><i class="fa-solid fa-screwdriver-wrench"></i></span><span class="hb-label">Tools</span><i class="fa-solid fa-chevron-right hb-go" aria-hidden="true"></i></a>
-                <a href="https://openvibe.games" style="--i:2" class="hb hb-game"><span class="hb-ico"><i class="fa-solid fa-gamepad"></i></span><span class="hb-label">Game</span><i class="fa-solid fa-chevron-right hb-go" aria-hidden="true"></i></a>
-                <a href="/documentation" onclick="return handleLinkClick(event, '/documentation')" style="--i:3" class="hb hb-vibe"
-                   data-ovtip-title="Mod it, bot it, build on it"
-                   data-ovtip-icon="fa-sparkles"
-                   data-ovtip-accent="#f472b6"
-                   data-ovtip-place="top"
-                   data-ovtip="Chat, streams, clips, overlays, robots, sound commands, whole games &mdash; every feature here has an <b>open API</b>, and the entire site is <b>open source</b>. <em>You do not need to know how to code.</em> Tell your agent what you want: it finds the code, makes the change and opens the pull request for you."
-                   data-ovtip-foot="<i class=&quot;fa-solid fa-heart&quot;></i> We love what people build here &mdash; come make something"
-                   data-ovtip-build="Start building with your agent"
-                   data-ovtip-build-href="https://openvibe.codes/?mode=openvibe&amp;prompt=I%20want%20to%20change%20OpenVibe%20Live%3A%20"
-                   data-ovtip-go="API docs"><span class="hb-ico"><i class="fa-solid fa-sparkles"></i></span><span class="hb-label">Build <span class="hb-amp">&amp; Mod</span> <small>API docs</small></span><i class="fa-solid fa-chevron-right hb-go" aria-hidden="true"></i></a>
-                <a href="https://github.com/OpenVibers/OpenVibe.Live" target="_blank" style="--i:4" class="hb hb-github" rel="noopener"><span class="hb-ico"><i class="fa-brands fa-github"></i></span><span class="hb-label">GitHub</span><i class="fa-solid fa-chevron-right hb-go" aria-hidden="true"></i></a>
-                <a href="https://discord.gg/M6MuRUaeJj" target="_blank" style="--i:5" class="hb hb-discord" rel="noopener noreferrer"><span class="hb-ico"><i class="fa-brands fa-discord"></i></span><span class="hb-label">Discord</span><i class="fa-solid fa-chevron-right hb-go" aria-hidden="true"></i></a>
-            </nav>
         </div>
+        <!-- OpenVibe's other apps, drawn by the server (server/web/home-app-row.js). -->
+        <div class="hero-apps" id="hero-apps"></div>
         <!-- Signed-in streamers with setup left to do see their next task here, in the row of
              things to do rather than a screen below (public/js/guides-live.js → setupHeroNextUp). -->
         <div class="tour-quest-slot hero-quest-slot" id="hero-next-up" data-fx-viewport hidden></div>
