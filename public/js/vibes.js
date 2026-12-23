@@ -54,8 +54,10 @@ async function _initSubscribe() {
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:#8b5cf6;color:#fff;border:none" onclick="doSubscribe('${username}','powerchat')"><i class="fa-solid fa-bolt"></i> Subscribe via ${name}’s PowerChat — $${price.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px"><i class="fa-solid fa-star" style="color:#f59e0b"></i> Recommended — no fee, the money goes straight to ${name}.</div>`;
     }
+    box.dataset.siteTotalCents = '';
     if (pc.site) {
         const total = Number(pc.siteTotalUsd || price);
+        box.dataset.siteTotalCents = String(Math.round(total * 100));   // what this button says is paid, sent with it
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:${pc.direct ? 'var(--bg-tertiary)' : '#8b5cf6'};color:${pc.direct ? 'var(--text-primary)' : '#fff'};border:1px solid var(--border)" onclick="doSubscribe('${username}','powerchat_site')"><i class="fa-solid fa-bolt"></i> Subscribe via OpenVibe’s PowerChat — $${total.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px">Includes a ${Number(pc.feePct || 0)}% platform fee${pc.direct ? ` — subscribe through ${name}’s own PowerChat above to avoid it` : ''}.</div>`;
     }
@@ -79,7 +81,10 @@ async function doSubscribe(username, provider) {
         // The price this dialog showed; the server refuses it unless it is still what Billing charges.
         const priceCents = Number(box.dataset.priceCents) || 0;
         if (!priceCents) return toast('This channel’s price couldn’t be confirmed. Try again in a moment.', 'error');
-        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents } });
+        // And the total its button showed: the site's PowerChat adds a fee, every other way is the price itself.
+        const totalCents = provider === 'powerchat_site' ? Number(box.dataset.siteTotalCents) || 0 : priceCents;
+        if (!totalCents) return toast('This way to pay isn’t available right now.', 'error');
+        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents, total_cents: totalCents } });
         if (data.powerchat && data.url) {
             window.open(data.url, '_blank', 'noopener');
             toast(data.note || 'Complete your tip on PowerChat — your subscription activates automatically once it confirms.', 'success');
@@ -90,7 +95,7 @@ async function doSubscribe(username, provider) {
         if (data.ok) { toast('Subscribed! 🎉', 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
     } catch (e) {
         toast(e.message || 'Subscription failed', 'error');
-        if (e && e.data && (e.data.price_changed || e.data.not_sold)) _initSubscribe();   // show what Billing sells now
+        if (e && e.data && (e.data.price_changed || e.data.not_sold || e.data.route_unavailable)) _initSubscribe();   // show what Billing sells now
     }
 }
 

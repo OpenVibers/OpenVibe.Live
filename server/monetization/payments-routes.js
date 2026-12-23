@@ -87,7 +87,10 @@ router.post('/subscribe', requireAuth, money.guardWrite, async (req, res) => {
         // The price the buyer was shown (the dialog sends it); Billing's own tier-1 price is confirmed either way.
         const quoted = req.body.price_cents;
         if (quoted !== undefined && quoted !== null && !(Number.isSafeInteger(quoted) && quoted > 0)) return res.status(400).json({ error: 'price_cents must be a whole number of cents' });
-        const r = await billingActions.subscribe(req, { streamer, provider, autoRenewRaw: req.body.auto_renew, quotedCents: quoted ?? null });
+        // The full amount on the button pressed (a site-routed PowerChat checkout adds Billing's fee to the price).
+        const quotedTotal = req.body.total_cents;
+        if (quotedTotal !== undefined && quotedTotal !== null && !(Number.isSafeInteger(quotedTotal) && quotedTotal > 0)) return res.status(400).json({ error: 'total_cents must be a whole number of cents' });
+        const r = await billingActions.subscribe(req, { streamer, provider, autoRenewRaw: req.body.auto_renew, quotedCents: quoted ?? null, quotedTotalCents: quotedTotal ?? null });
         return res.status(r.status).json(r.body);
     } catch (err) {
         if (billingActions.sendError(res, err, { insufficientStatus: 402, insufficient: (d) => `Not enough Vibes${d.required ? ` (need ${d.required})` : ''}`, self: 'You cannot subscribe to yourself' })) return;
