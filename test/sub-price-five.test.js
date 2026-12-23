@@ -15,6 +15,9 @@
 // checkout); the route is the one pressed (a streamer's own PowerChat that went away is not swapped for the site's, which
 // adds a fee); and the owner's replay of a Vibes subscription whose debit never reached Billing checks the tier again
 // (archived since, priced otherwise since, or the member at another tier: not replayed).
+// The fourth review: a buyer's retry that went through used a fresh key, so the owner's replay of the original, unused
+// key would buy a second month. A replay for a member who holds the membership, or whose membership was paid after the
+// action was made, is reconciled in Live's journal with no debit.
 //   NODE_OPTIONS=--import=./test/helpers/pg-preload.mjs node test/sub-price-five.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -278,9 +281,9 @@ async function serverChecks() {
         // 1. The owner's resolution: an unpriced subscription write (as Live sent them before) is not replayed; a priced
         // one replays at its own price.
         const ref = (id) => ({ type: 'user', id });
-        const journal = async (key, body) => {
+        const journal = async (key, body, user = 2, streamer = 4) => {
             await raw.prepare(`INSERT INTO billing_actions (action, idempotency_key, live_user_id, live_ref, method, path, request_json, status)
-                VALUES ('subscribe', ?, 2, 'streamer:4', 'POST', '/subscriptions', ?, 'unknown')`).run(key, JSON.stringify(body));
+                VALUES ('subscribe', ?, ?, ?, 'POST', '/subscriptions', ?, 'unknown')`).run(key, user, `streamer:${streamer}`, JSON.stringify(body));
             return (await raw.prepare('SELECT id FROM billing_actions WHERE idempotency_key = ?').get(key)).id;
         };
         const unpriced = await journal('live:subscribe:unpriced-1', { subscriber: ref(SID.ann), streamer: ref(SID.carl), source: 'credit', auto_renew: true, on_behalf_of: ref(SID.ann) });
@@ -306,6 +309,38 @@ async function serverChecks() {
         res = await billingActions.resolveAction(priced);
         assert.equal(res.status, 200, JSON.stringify(res.body));
         assert.equal(annNow - billing.credit[SID.ann], 500, 'the replay debits the price it was sent with');
+
+        // 1. (The fourth review.) Dan's $5 purchase of bob never reached Billing (its outcome unknown, its key unused);
+        // his retry from the dialog went through with a fresh key. The owner's replay of the original key would debit
+        // another $5 and push the paid-through date a month on: it is reconciled instead, with no debit.
+        const danOriginal = { subscriber: ref(SID.dan), streamer: ref(SID.bob), source: 'credit', price_cents: 500, auto_renew: true, on_behalf_of: ref(SID.dan) };
+        const danFirst = await journal('live:subscribe:dan-first', danOriginal, 5, 3);
+        const danSecond = await journal('live:subscribe:dan-second', danOriginal, 5, 3);
+        r = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks', price_cents: 500, total_cents: 500 });
+        assert.equal(r.status, 200, r.text);
+        const danPaid = billing.credit[SID.dan];
+        const danThrough = subOf(SID.dan, SID.bob).current_period_end;
+        n = billing.calls.length;
+        res = await billingActions.resolveAction(danFirst);
+        assert.equal(billing.credit[SID.dan], danPaid, 'no second $5 debit');
+        assert.equal(subOf(SID.dan, SID.bob).current_period_end, danThrough, 'the paid-through date stays where the retry put it');
+        assert.deepEqual(charges(n), [], 'the unused original key is not sent to Billing');
+        assert.equal(res.status, 200, JSON.stringify(res.body));
+        assert.deepEqual({ reconciled: res.body.reconciled, debited: res.body.debited, reason: res.body.reason, status: res.body.status }, { reconciled: true, debited: false, reason: 'active', status: 'done' });
+        const danRow = await raw.prepare('SELECT status, billing_ref FROM billing_actions WHERE id = ?').get(danFirst);
+        assert.deepEqual({ ...danRow }, { status: 'done', billing_ref: subOf(SID.dan, SID.bob).id }, 'the key is closed: it can never debit again');
+        res = await billingActions.resolveAction(danFirst);
+        assert.equal(res.status, 200); assert.deepEqual(charges(n), [], 'resolving it again sends nothing either');
+        // The same once that membership has lapsed: it was paid after the action was made, so the action is not a
+        // purchase still owed. Reconciled, no debit, no new month.
+        subOf(SID.dan, SID.bob).current_period_end = new Date(Date.now() - 1000).toISOString();
+        const lapsed = subOf(SID.dan, SID.bob).current_period_end;
+        res = await billingActions.resolveAction(danSecond);
+        assert.equal(billing.credit[SID.dan], danPaid, 'no new month bought for a lapsed membership the retry paid');
+        assert.equal(subOf(SID.dan, SID.bob).current_period_end, lapsed);
+        assert.deepEqual(charges(n), []);
+        assert.equal(res.status, 200, JSON.stringify(res.body));
+        assert.deepEqual({ reconciled: res.body.reconciled, debited: res.body.debited, reason: res.body.reason }, { reconciled: true, debited: false, reason: 'changed_since' });
         billing.state.tierOne = 1200;
 
         // 1. A member whose last membership here was another tier: Billing would keep that tier, so nothing is sold.

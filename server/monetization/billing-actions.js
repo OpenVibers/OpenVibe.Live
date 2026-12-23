@@ -630,8 +630,15 @@ async function adminStatus() {
  * pair's tier as it is now and is not checked against the tier's status: Live checks both again first, as subscribe()
  * did when the buyer pressed the button. Tier 1 archived since, sold at another price since, or the pair's membership
  * at another tier: not replayed, and its outcome is read in Billing.
+ *
+ * Nor is it replayed when the member holds this membership already, or it was paid or changed after the action was
+ * made: subscribe() refused an active member, and a buyer's retry that went through carried a fresh key, so this key
+ * either reached Billing with that purchase (nothing more to learn) or never did (sending it now debits a second
+ * month nobody pressed for). Billing cannot be asked about a key without sending it, so the action is reconciled in
+ * Live's journal, done with no debit, and the key can never debit again: { reconcile } names the membership.
  */
-async function refuseSubscriptionReplay(body, key) {
+const journalTime = (t) => Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(String(t)) ? String(t) : `${String(t).replace(' ', 'T')}Z`);
+async function refuseSubscriptionReplay(body, key, row = {}) {
     const lookUp = 'Look it up in Billing by its idempotency key instead.';
     const cents = Number(body.price_cents);
     if (!(cents > 0)) {
@@ -639,6 +646,18 @@ async function refuseSubscriptionReplay(body, key) {
     }
     const subscriber = body.subscriber && body.subscriber.id;
     const streamer = body.streamer && body.streamer.id;
+    const pair = ((await api.listSubscriptions({ subscriber, streamer })).subscriptions || [])[0];
+    const tier = pair && pair.tier != null ? Number(pair.tier) : 1;
+    if (tier !== 1) {
+        return { status: 409, body: { error: `Not replayed: this member’s membership of the channel is tier ${tier} now, and the replay would extend it at the tier-1 price. ${lookUp}`, replay_refused: true, tier_mismatch: true, idempotency_key: key } };
+    }
+    if (pair) {
+        const now = Date.now();
+        const active = !!(pair.current_period_end && Date.parse(pair.current_period_end) > now);
+        const made = journalTime(row.created_at);
+        const since = !!(pair.updated_at && Number.isFinite(made) && Date.parse(pair.updated_at) >= made);
+        if (active || since) return { reconcile: { pair, why: active ? 'active' : 'changed_since' } };
+    }
     const price = await confirmedPrice(streamer, cents);
     if (price.refusal) {
         const why = price.refusal.body.not_sold ? 'tier 1 of this channel is not sold now'
@@ -646,12 +665,25 @@ async function refuseSubscriptionReplay(body, key) {
                 : 'Billing’s price for it could not be confirmed';
         return { status: price.refusal.status, body: { ...price.refusal.body, error: `Not replayed: ${why}. ${lookUp}`, replay_refused: true, idempotency_key: key } };
     }
-    const pair = ((await api.listSubscriptions({ subscriber, streamer })).subscriptions || [])[0];
-    const tier = pair && pair.tier != null ? Number(pair.tier) : 1;
-    if (tier !== 1) {
-        return { status: 409, body: { error: `Not replayed: this member’s membership of the channel is tier ${tier} now, and the replay would extend it at the tier-1 price. ${lookUp}`, replay_refused: true, tier_mismatch: true, idempotency_key: key } };
-    }
     return null;
+}
+
+/** Close a subscription action in the journal without sending it: done, no debit, the membership it found named. */
+async function reconcileSubscription(row, { pair, why }) {
+    const note = why === 'active'
+        ? 'the member already holds this membership, so the action was closed without a debit'
+        : 'the membership was paid or changed after this action was made, so the action was closed without a debit';
+    const out = { reconciled: true, debited: false, reason: why, subscription: pair };
+    await db.getDb().prepare(`UPDATE billing_actions SET status = 'done', billing_ref = ?, response_json = ?, error = NULL, updated_at = ov_now()
+        WHERE id = ? AND status <> 'done'`).run(pair.id ? String(pair.id) : null, JSON.stringify(out), row.id);
+    return {
+        status: 200,
+        body: {
+            action: row.action, status: 'done', billing_ref: pair.id ? String(pair.id) : null, reconciled: true, debited: false, reason: why,
+            paid_through: pair.current_period_end || null, idempotency_key: row.idempotency_key,
+            note: `Not replayed: ${note}. Its key was never sent again; if it reached Billing before, Billing holds that one purchase.`,
+        },
+    };
 }
 
 /** Owner: re-send an action whose outcome is unknown (same key, same body) to learn it. */
@@ -661,7 +693,8 @@ async function resolveAction(id) {
     if (row.status === 'done') return { status: 200, body: { action: row.action, status: 'done', billing_ref: row.billing_ref } };
     const body = JSON.parse(row.request_json);
     if (row.action === 'subscribe') {
-        const refusal = await refuseSubscriptionReplay(body, row.idempotency_key);
+        const refusal = await refuseSubscriptionReplay(body, row.idempotency_key, row);
+        if (refusal && refusal.reconcile) return await reconcileSubscription(row, refusal.reconcile);
         if (refusal) return refusal;
     }
     const { out } = await perform({ action: row.action, method: row.method, path: row.path, body, key: row.idempotency_key, liveUserId: row.live_user_id, liveRef: row.live_ref });

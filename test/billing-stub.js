@@ -191,16 +191,18 @@ async function startBilling({ network }) {
             const share = Math.floor((price * 70) / 100);
             if (bal(credit, sub) < cost) return problem(res, 409, 'billing.insufficient_funds', `insufficient credit: ${bal(credit, sub)} < ${cost} vibes-bits`, { details: { available: bal(credit, sub), required: cost } });
             credit[sub] -= cost; payable[str] = bal(payable, str) + share;
-            const end = new Date(Date.now() + 30 * 86_400_000).toISOString();
+            // ops/subscriptions.js: the period starts at the end of a still-running one (an early renewal), else now.
+            const start = s && s.current_period_end && Date.parse(s.current_period_end) > Date.now() ? Date.parse(s.current_period_end) : Date.now();
+            const end = new Date(start + 30 * 86_400_000).toISOString();
             if (!s) { s = { id: newId('sub'), subscriber: { type: 'user', id: sub }, streamer: { type: 'user', id: str }, tier, provider: 'credit', status: 'active', auto_renew: !!b.auto_renew, cancel_at_period_end: false, price_cents: price, created_at: new Date().toISOString() }; subs.push(s); }
-            Object.assign(s, { status: 'active', tier, price_cents: price, current_period_end: end, auto_renew: !!b.auto_renew });
+            Object.assign(s, { status: 'active', tier, price_cents: price, current_period_end: end, auto_renew: !!b.auto_renew, updated_at: new Date().toISOString() });
             const t = txn({ type: 'subscription', from_subject: sub, to_subject: str, metadata: { tier, price_cents: price, cost_bits: cost, share_bits: share, renewal: false } });
             return send(res, 201, { subscription: s, entitlement: { active: true, expires_at: end }, transaction: t });
         }
         if (method === 'POST' && (m = path.match(/^\/subscriptions\/([^/]+)\/cancel$/))) {
             const s = subs.find((x) => x.id === m[1]);
             if (!s) return problem(res, 404, 'billing.subscription_not_found', `no subscription ${m[1]}`);
-            Object.assign(s, { cancel_at_period_end: true, auto_renew: false });
+            Object.assign(s, { cancel_at_period_end: true, auto_renew: false, updated_at: new Date().toISOString() });
             return send(res, 200, { subscription: s, provider_sync: 'not_needed' });
         }
         if (method === 'GET' && path === '/subscriptions') {
