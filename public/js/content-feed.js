@@ -62,6 +62,8 @@
     }
     const icon = (name, cls) => el('i', { class: `fa-solid ${name}${cls ? ` ${cls}` : ''}`, 'aria-hidden': 'true' });
     const spa = (href, attrs, ...kids) => el('a', { href, 'data-spa': '1', ...attrs }, ...kids);
+    /** A person's link. The feed gives their fixed address (/u/usr_…); here the name is known, so the link is the channel itself. */
+    const personHref = (p) => (/^\/u\/usr_/.test(p.href || '') && p.username ? channelPath(p.username) : p.href);
 
     function compact(n) {
         const v = Math.max(0, Number(n) || 0);
@@ -145,7 +147,7 @@
         if (it.channel) {
             const chName = String(it.channel.username || it.channel.display_name || '');
             const who = [avatar(it.channel), el('span', { class: 'cf-name' }, '@', el('span', nameAttrs(it.channel), chName))];
-            row.append(it.channel.href ? spa(it.channel.href, { class: 'cf-chan' }, ...who) : el('span', { class: 'cf-chan' }, ...who));
+            row.append(it.channel.href ? spa(personHref(it.channel), { class: 'cf-chan' }, ...who) : el('span', { class: 'cf-chan' }, ...who));
         }
         const bits = el('span', { class: 'cf-facts' });
         if (it.ai_label) bits.append(el('span', { class: 'cf-ailabel', text: it.ai_label }));
@@ -192,7 +194,7 @@
         if (it.by) {
             const byName = it.by.display_name || it.by.username || '';
             const bySpan = el('span', nameAttrs(it.by), byName);
-            body.append(el('div', { class: 'cf-by' }, icon('fa-scissors'), ' Clipped by ', it.by.href ? spa(it.by.href, {}, bySpan) : bySpan));
+            body.append(el('div', { class: 'cf-by' }, icon('fa-scissors'), ' Clipped by ', it.by.href ? spa(personHref(it.by), {}, bySpan) : bySpan));
         }
         if (it.excerpt) body.append(el('p', { class: 'cf-excerpt', text: it.excerpt }));
         const viewAttr = typeof ovViewsOptedOut === 'function' && ovViewsOptedOut() ? {} : { 'data-ov-view': `media:clip:${it.id}` };
