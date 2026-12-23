@@ -736,6 +736,18 @@ function _ovRaiseToasts() {
             if (r.top >= h + 16) t.style.top = '8px';
             else if (innerHeight - r.bottom >= h + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
             else t.hidePopover();
+        } else if (t.children.length) {
+            // 12-22 recheck of #1674: on a phone the toasts span the window and sat on the dialog's own × (Donate's "No
+            // Vibes yet" note as it opened, "Enter a valid amount") and took the tap meant for it. Over the dialog's card
+            // they move into the free space above or below it; with no room they stay in sight (an error must be read)
+            // and let the taps through to the card's buttons.
+            const card = document.querySelector('#modal-overlay:popover-open .modal');
+            const r = card ? card.getBoundingClientRect() : null, b = t.getBoundingClientRect();
+            if (r && b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top) {
+                if (r.top >= b.height + 16) t.style.top = '8px';
+                else if (innerHeight - r.bottom >= b.height + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
+                else t.classList.add('ov-toast-through');
+            }
         }
     } catch { /* no top layer */ }
 }
