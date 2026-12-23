@@ -3,7 +3,8 @@
  * Restream places by the order people first restream (the owner's decision of 2026-12-07; migrations/0048,
  * server/streaming/restream-places.js): every destination free for the first 10, then 5, 3 and 2; the rank is taken
  * when a person adds their first destination, never by looking; a slot past its places is refused with the reason;
- * what a slot had on launch day is kept until 2027-03-08.
+ * what a slot had on launch day is kept until 2027-03-08. Places bought through Billing (its restream places plan)
+ * count in the limit; the 402 and Go live show Billing's quote with a button that buys exactly that offer.
  *
  *   node test/restream-places.test.js
  */
@@ -46,9 +47,9 @@ let server;
     app.use(express.json());
     app.use('/api/restream', require('../server/streaming/restream-routes'));
     server = http.createServer(app).listen(0);
-    const call = (method, p, user, body) => new Promise((resolve, reject) => {
+    const call = (method, p, user, body, extra = {}) => new Promise((resolve, reject) => {
         const data = body ? JSON.stringify(body) : null;
-        const req = http.request({ port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', 'x-test-user': String(user) } }, (res) => {
+        const req = http.request({ port: server.address().port, path: p, method, headers: { 'content-type': 'application/json', 'x-test-user': String(user), ...extra } }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => { let json = null; try { json = JSON.parse(text); } catch { /* */ } resolve({ status: res.statusCode, json }); });
@@ -92,7 +93,7 @@ let server;
     assert.strictEqual(r.status, 402, 'the third place is past this rank\'s two');
     assert.strictEqual(r.json.code, 'restream.places');
     assert.match(r.json.error, /person to restream: 2 places free\. This stream already sends to 2\./);
-    assert.match(r.json.error, /\$5 a month/);
+    assert.doesNotMatch(r.json.error, /coming/, 'no "coming": the offer is Billing\'s');
     assert.strictEqual(Number((await db.get('SELECT COUNT(*) AS n FROM restream_destinations WHERE user_id = ?', [users[1]])).n), 2);
 
     // Launch-day grace: a slot that had 4 keeps 4 until the date, then the rank's places apply.
@@ -117,10 +118,79 @@ let server;
     assert.ok((await add(users[1], slotB, 3)).status < 300, 'the third place is now allowed');
     client.api.entitlements = realEnt; identity.subjectOf = realSubj; places._memberCache.clear();
 
+    // Places bought through Billing (kind 'restream_places', scope = the places) count in the limit and say so.
+    const real = { request: client.request, quote: client.api.restreamPlaces, rates: client.api.rates };
+    assert.strictEqual(typeof client.api.restreamPlaces, 'function', 'billing-client.api.restreamPlaces exists');
+    const SUBJ = 'usr_01JAB2C3D4E5F6G7H8J9K0PXCS';
+    identity.subjectOf = async () => SUBJ;
+    client._reset();
+    client.api.rates = async () => ({ vibes_scale: 2 });
+    require('../server/monetization/vibes-scale')._state.at = 0;
+    let held = [];
+    client.api.entitlements = async () => ({ entitlements: held });
+    held = [{ kind: 'restream_places', scope: '10', active: true, expires_at: '2027-01-21T00:00:00.000Z' }];
+    places._memberCache.clear();
+    const paid = await places.allowanceOf(users[1]);
+    assert.strictEqual(paid.limit, 10, 'bought places raise the limit');
+    assert.strictEqual(paid.bought_places, 10);
+    assert.match(places.say(paid), /^You bought every destination until 2027-01-21\. You were the/);
+
+    // Not bought: the 402 carries Billing's quote (its price, never Live's) and the offer to send back.
+    const OFFER = { places: 10, price_cents: 500, cost_bits: 500, per: 'month' };
+    let quote = { available: true, places: 10, offer: OFFER, plan: null };
+    client.api.restreamPlaces = async (subject) => { assert.strictEqual(subject, SUBJ); return quote; };
+    held = [];
+    places._memberCache.clear();
+    r = await add(users[1], slotB, 4);
+    assert.strictEqual(r.status, 402);
+    assert.match(r.json.error, /This stream already sends to 3\. Get every destination for 5\.00 Vibes a month\.$/);
+    assert.deepStrictEqual(r.json.places.more.offer, OFFER);
+    r = await call('GET', '/api/restream/places', users[1]);
+    assert.strictEqual(r.json.more.available, true);
+    assert.strictEqual(r.json.more.price_text, '5.00 Vibes a month');
+    quote = { available: false, reason: 'not offered yet', places: 10, plan: null };
+    r = await add(users[1], slotB, 4);
+    assert.match(r.json.error, /More places are not on sale yet; a membership includes 5\.$/, 'off at Billing: nothing to buy');
+    assert.strictEqual(r.json.places.more.available, false);
+    quote = { available: true, places: 10, offer: OFFER, plan: null };
+
+    // Buying sends Billing exactly the offer the person saw, for that person, with the browser's key; then it counts.
+    const sent = [];
+    client.request = async (method, path, o) => { sent.push({ method, path, ...o }); held = [{ kind: 'restream_places', scope: '10', active: true, expires_at: '2027-01-21T00:00:00.000Z' }]; return { plan: { places: 10, active: true } }; };
+    r = await call('POST', '/api/restream/places/buy', users[1], { offer: { ...OFFER, cost_bits: '1' } });
+    assert.strictEqual(r.status, 400, 'an offer that is not the quote\'s is refused');
+    assert.strictEqual(sent.length, 0, 'and never reaches Billing');
+    r = await call('POST', '/api/restream/places/buy', users[1], { offer: OFFER }, { 'idempotency-key': 'places-test-key-1' });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.deepStrictEqual(sent.map((x) => [x.method, x.path]), [['POST', '/restream-places']]);
+    assert.deepStrictEqual(sent[0].body, { subject: { type: 'user', id: SUBJ }, offer: OFFER, site: 'live' });
+    assert.strictEqual(sent[0].idempotencyKey, `live:restream_places:u${users[1]}:cplaces-test-key-1`);
+    assert.strictEqual(r.json.limit, 10, 'the bought places count at once');
+    assert.ok((await add(users[1], slotB, 4)).status < 300, 'the fourth place is now allowed');
+
+    // The bought plan shows when it renews, with a way to stop it.
+    quote = { available: true, offer: OFFER, plan: { places: 10, active: true, auto_renew: true, period_end: '2027-01-21T00:00:00.000Z' } };
+    r = await call('GET', '/api/restream/places', users[1]);
+    assert.deepStrictEqual([r.json.more.can_stop, r.json.more.text], [true, 'Your places renew on 2027-01-21.']);
+    r = await call('POST', '/api/restream/places/stop', users[1], {}, { 'idempotency-key': 'places-test-stop-1' });
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual([sent[1].path, sent[1].body], ['/restream-places/cancel', { subject: { type: 'user', id: SUBJ } }]);
+
+    // Not enough Vibes: 402, said plainly, nothing more.
+    client.request = async () => { throw new client.BillingCallError('refused', { status: 409, code: 'billing.insufficient_funds', detail: 'insufficient' }); };
+    r = await call('POST', '/api/restream/places/buy', users[1], { offer: OFFER }, { 'idempotency-key': 'places-test-key-2' });
+    assert.deepStrictEqual([r.status, r.json.error], [402, 'Not enough Vibes for more places. Nothing was charged.']);
+    Object.assign(client, { request: real.request });
+    client.api.restreamPlaces = real.quote; client.api.rates = real.rates;
+    client.api.entitlements = realEnt; identity.subjectOf = realSubj; places._memberCache.clear(); client._reset();
+
     // The Go live page says it, above the destinations (text only, never markup).
     const ws = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'js', 'broadcast-workspace.js'), 'utf8');
     assert.ok(ws.includes("api('/restream/places')"), 'the page reads the places');
     assert.ok(/function _wsShowRestreamPlaces[\s\S]{0,400}line\.textContent = p\.text;/.test(ws), 'and shows the sentence as text');
+    assert.ok(/say\.textContent = more\.text;/.test(ws), 'Billing\'s quote as text');
+    assert.ok(/async function _wsBuyRestreamPlaces[\s\S]{0,300}await _wsConfirmAction\(/.test(ws), 'buying asks first, with the price');
+    assert.ok(ws.includes("'/restream/places/buy', { offer: more.offer }"), 'and sends back the offer it showed');
 
     server.close();
     quiet('restream-places: all checks passed');

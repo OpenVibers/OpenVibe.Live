@@ -4484,6 +4484,58 @@ function _wsShowRestreamPlaces(container, p) {
     if (!p || !p.text) { if (line) line.remove(); return; }
     if (!line) { line = document.createElement('p'); line.className = 'bc-ws-restream-places'; container.before(line); }
     line.textContent = p.text;
+    // Billing's quote for more places and a button to buy it, or the bought plan and a button to stop its renewal.
+    let box = container.parentElement.querySelector(':scope > .bc-ws-restream-more');
+    const more = p.more;
+    if (!more || !more.text) { if (box) box.remove(); return; }
+    if (!box) { box = document.createElement('div'); box.className = 'bc-ws-restream-more'; container.before(box); }
+    const say = document.createElement('span');
+    say.textContent = more.text;
+    box.replaceChildren(say);
+    const act = more.available && more.offer ? { label: 'Buy', run: () => _wsBuyRestreamPlaces(more, btn) }
+        : (more.can_stop ? { label: 'Stop renewing', run: () => _wsStopRestreamPlaces(btn) } : null);
+    if (!act) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `btn btn-small ${more.available ? 'btn-primary' : 'btn-outline'}`;
+    btn.textContent = act.label;
+    btn.addEventListener('click', act.run);
+    box.append(btn);
+}
+
+// One Idempotency-Key per purchase: a retry after no answer sends the same one, so Billing charges at most once.
+let _wsPlacesAttempt = null;
+async function _wsBuyRestreamPlaces(more, btn) {
+    const ok = await _wsConfirmAction(`${more.text} Paid from your Vibes to OpenVibe. It renews each month until you stop it.`,
+        { title: 'More restream places', okLabel: `Pay ${more.price_text}`, okClass: 'btn-primary' });
+    if (!ok) return;
+    const sig = JSON.stringify(more.offer);
+    if (!_wsPlacesAttempt || _wsPlacesAttempt.sig !== sig) {
+        _wsPlacesAttempt = { sig, key: `places-${window.crypto && crypto.randomUUID ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`}` };
+    }
+    await _wsPlacesCall('/restream/places/buy', { offer: more.offer }, _wsPlacesAttempt.key, btn, 'Could not buy places');
+}
+
+async function _wsStopRestreamPlaces(btn) {
+    const ok = await _wsConfirmAction('Your places stay until the month you paid for ends, then they stop.', { title: 'Stop renewing?', okLabel: 'Stop renewing' });
+    if (ok) await _wsPlacesCall('/restream/places/stop', {}, `places-stop-${Date.now().toString(36)}`, btn, 'Could not stop renewing');
+}
+
+async function _wsPlacesCall(path, body, key, btn, failed) {
+    btn.disabled = true;
+    try {
+        const out = await api(path, { method: 'POST', headers: { 'Idempotency-Key': key }, body });
+        if (path.endsWith('/buy')) _wsPlacesAttempt = null;
+        toast(out.text || 'Done', 'success');
+        if (window.OpenVibeNavbar && typeof window.OpenVibeNavbar.refreshWallet === 'function') window.OpenVibeNavbar.refreshWallet();
+    } catch (e) {
+        // A refusal (no Vibes, a changed price) ends the attempt; no answer may have charged: keep the key for a retry.
+        if (e && e.status >= 400 && e.status < 500) _wsPlacesAttempt = null;
+        toast((e && e.message) || failed, 'error');
+    } finally {
+        btn.disabled = false;
+    }
+    await _wsLoadRestreamDests(_wsState.selectedId);
 }
 
 function _wsRenderSlotRsCard() {

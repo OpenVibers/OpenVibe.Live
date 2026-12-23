@@ -1,36 +1,45 @@
 'use strict';
 /**
  * Restream places by the order people first restream (migrations/0048_restream_places.sql; the owner's decision of
- * 2026-12-07): two places free, more for $5 a month. The first 10 people to restream get every destination free, the
+ * 2026-12-07): two places free, more through Billing's monthly plan (at Billing's price). The first 10 people to restream get every destination free, the
  * next 100 get 5, the next 500 get 3, then 2. Anyone who had more on launch day keeps them until 2027-03-08.
  *
  *   placesForRank(rank)         the free places a rank gives (0 = every destination)
- *   allowanceOf(userId)         { rank, places, limit, grace_count, grace_until, free_for_all } — the rank is taken
- *                               the first time it is asked for (the first destination a person adds)
+ *   allowanceOf(userId)         { rank, places, limit, membership, bought_places, bought_until, grace_count, grace_until,
+ *                               free_for_all } — the rank is taken the first time it is asked for (the first destination
+ *                               a person adds)
  *   limitOf(row, nowMs)         how many destinations a slot may have now
  *   say(allowance)              the plain sentence the Go live page shows
+ *   offerFor(userId, allowance) Billing's quote for more places, or the plan the person bought (null when none applies)
+ *   buy(req, offer) / stop(req) buy the offer the person saw / stop its renewal, through Billing
  */
 const db = require('../db/database');
 
-// A membership's places (the owner's 12-07 §10): Plus restreams to 5, Pro to every destination. Read from Billing's
-// entitlements, cached a minute a person; unreadable is no membership (the rank's places still hold).
+// What Billing says a person holds (cached a minute a person; unreadable is neither, the rank's places still hold):
+// a membership's places (the owner's 12-07 §10: Plus restreams to 5, Pro to every destination), and the places a
+// 'restream_places' plan bought (12-07 §9; Billing's restream places plan, scope = the places it brings).
 const MEMBER_PLACES = { plus: 5, pro: 10 };
 const memberCache = new Map();
-async function membershipOf(userId, { billing = require('../monetization/billing-client').api, subjectOf = require('../auth/identity-sync').subjectOf, nowMs = Date.now() } = {}) {
+async function billingPlacesOf(userId, { billing = require('../monetization/billing-client').api, subjectOf = require('../auth/identity-sync').subjectOf, nowMs = Date.now() } = {}) {
     const hit = memberCache.get(userId);
-    if (hit && nowMs - hit.at < 60_000) return hit.plan;
-    let plan = null;
+    if (hit && nowMs - hit.at < 60_000) return hit.value;
+    const value = { plan: null, bought: 0, bought_until: null };
     try {
         const subject = await subjectOf(userId);
         if (subject) {
             const out = await billing.entitlements(subject);
-            const m = (out && out.entitlements || []).find((e) => e.kind === 'membership' && e.active !== false);
-            plan = m ? String(m.scope) : null;
+            for (const e of (out && out.entitlements) || []) {
+                if (e.active === false) continue;
+                if (e.kind === 'membership' && !value.plan) value.plan = String(e.scope);
+                const n = Number.parseInt(e.scope, 10);
+                if (e.kind === 'restream_places' && n > value.bought) { value.bought = n; value.bought_until = e.expires_at || e.ends_at || null; }
+            }
         }
-    } catch { plan = null; }
-    memberCache.set(userId, { plan, at: nowMs });
-    return plan;
+    } catch { value.plan = null; value.bought = 0; value.bought_until = null; }
+    memberCache.set(userId, { value, at: nowMs });
+    return value;
 }
+const membershipOf = async (userId, opts) => (await billingPlacesOf(userId, opts)).plan;
 
 const CAP = 10;                 // Live's limit of destinations a slot, whatever the places (restream-routes.js)
 const TIERS = [[10, 0], [110, 5], [610, 3]];
@@ -58,8 +67,7 @@ async function allowanceOf(userId, nowMs = Date.now(), { take = true } = {}) {
     if (!row && !take) {
         const next = Number((await db.get('SELECT COALESCE(MAX(rank), 0) + 1 AS next FROM restream_places')).next);
         const places = placesForRank(next);
-        return { rank: next, places, free_for_all: places === 0, limit: limitOf({ places }, nowMs), grace_count: 0, grace_until: null, preview: true,
-            more: { price_usd_month: 5, note: 'More places for $5 a month are coming; a membership includes 5.' } };
+        return { rank: next, places, free_for_all: places === 0, limit: limitOf({ places }, nowMs), grace_count: 0, grace_until: null, preview: true };
     }
     for (let attempt = 0; !row && attempt < 5; attempt += 1) {
         try {
@@ -80,17 +88,19 @@ async function allowanceOf(userId, nowMs = Date.now(), { take = true } = {}) {
     }
     if (!row) throw new Error('restream places could not be assigned');
     const rank = Number(row.rank);
-    const member = await membershipOf(userId, { nowMs });
-    const memberPlaces = member ? (MEMBER_PLACES[member] || 0) : 0;
+    const held = await billingPlacesOf(userId, { nowMs });
+    const memberPlaces = held.plan ? (MEMBER_PLACES[held.plan] || 0) : 0;
+    const bought = Math.min(CAP, held.bought);
     return {
         rank,
         places: Number(row.places),
-        free_for_all: Number(row.places) === 0 || memberPlaces >= CAP,
-        limit: Math.min(CAP, Math.max(limitOf(row, nowMs), memberPlaces)),
-        membership: member,
+        free_for_all: Number(row.places) === 0 || memberPlaces >= CAP || bought >= CAP,
+        limit: Math.min(CAP, Math.max(limitOf(row, nowMs), memberPlaces, bought)),
+        membership: held.plan,
+        bought_places: bought,
+        bought_until: bought ? held.bought_until : null,
         grace_count: Number(row.grace_count) || 0,
         grace_until: row.grace_until || null,
-        more: { price_usd_month: 5, note: 'More places for $5 a month are coming; a membership includes 5.' },
     };
 }
 
@@ -103,10 +113,62 @@ function say(a) {
     if (!a) return '';
     if (a.preview) return a.free_for_all ? `Restream now and you are the ${ordinal(a.rank)}: every destination free.` : `Restream now and you are the ${ordinal(a.rank)}: ${a.places} places free.`;
     const who = `You were the ${ordinal(a.rank)} person to restream`;
-    if (a.membership && a.limit > (a.places || 0) && a.places !== 0) return `${a.membership === 'pro' ? 'Pro' : 'Plus'} member: ${a.limit >= CAP ? 'every destination' : `${a.limit} places`}. ${who}.`;
+    const all = (n) => (n >= CAP ? 'every destination' : `${n} places`);
+    if (a.bought_places && a.bought_places >= a.limit && a.places !== 0) return `You bought ${all(a.limit)}${a.bought_until ? ` until ${String(a.bought_until).slice(0, 10)}` : ''}. ${who}.`;
+    if (a.membership && a.limit > (a.places || 0) && a.places !== 0) return `${a.membership === 'pro' ? 'Pro' : 'Plus'} member: ${all(a.limit)}. ${who}.`;
     if (a.free_for_all) return `${who}: every destination is free.`;
     const base = `${who}: ${a.places} places free.`;
     return a.limit > a.places && a.grace_until ? `${base} You keep the ${a.limit} you had until ${a.grace_until.slice(0, 10)}.` : base;
 }
 
-module.exports = { placesForRank, limitOf, allowanceOf, say, membershipOf, CAP, _memberCache: memberCache };
+// ── More places through Billing (its restream places plan; off there until the owner switches it on and prices it) ──
+const SITE = 'live';
+const NOT_YET = 'More places are not on sale yet; a membership includes 5.';
+
+/**
+ * What the Go live page and the 402 offer: Billing's quote (the price is Billing's, never Live's), or the plan the
+ * person already bought and whether it renews. Nothing to offer before the first destination or at every destination.
+ */
+async function offerFor(userId, a, { trace } = {}) {
+    if (!a || a.preview || (a.limit >= CAP && !a.bought_places)) return null;
+    const billing = require('../monetization/billing-client');
+    let q;
+    try { q = await billing.api.restreamPlaces(await billing.subjectFor(userId), { trace }); } catch {
+        return { available: false, text: 'More places cannot be priced right now. Try again soon.' };
+    }
+    const plan = q && q.plan && q.plan.active ? q.plan : null;
+    if (plan) {
+        const day = String(plan.period_end || '').slice(0, 10);
+        return { available: false, plan: { places: plan.places, period_end: plan.period_end, auto_renew: plan.auto_renew },
+            can_stop: Boolean(plan.auto_renew), text: plan.auto_renew ? `Your places renew on ${day}.` : `Your places end on ${day} and do not renew.` };
+    }
+    if (a.limit >= CAP) return null;
+    const o = q && q.available ? q.offer : null;
+    if (!o || !(Number(o.places) > a.limit)) return { available: false, text: NOT_YET };
+    const vs = require('../monetization/vibes-scale');
+    const price = `${vs.text(o.cost_bits, await vs.current())} Vibes a month`;
+    return { available: true, offer: o, places: o.places, price_text: price, text: `Get ${o.places >= CAP ? 'every destination' : `${o.places} places`} for ${price}.` };
+}
+
+/** The quote's offer as the browser sends it back: every field a whole number, unchanged, or null. */
+function offerFromBody(v) {
+    const o = v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+    const int = (x) => Number.isSafeInteger(x) && x >= 0;
+    if (!o || !int(o.places) || o.places < 1 || !int(o.price_cents) || !int(o.cost_bits) || o.per !== 'month') return null;
+    return { places: o.places, price_cents: o.price_cents, cost_bits: o.cost_bits, per: 'month' };
+}
+
+/** One Billing write for the person, journaled and keyed like every money action (billing-actions.perform). */
+async function placesWrite(req, action, path, extra) {
+    const actions = require('../monetization/billing-actions');
+    const billing = require('../monetization/billing-client');
+    const sid = await billing.subjectFor(req.user.id);
+    const { out } = await actions.perform({ action, path, body: { subject: billing.ref(sid), ...extra }, key: actions.actionKey(action, req),
+        liveUserId: req.user.id, liveRef: 'restream_places', trace: req.headers });
+    memberCache.delete(req.user.id);
+    return out;
+}
+const buy = (req, offer) => placesWrite(req, 'restream_places', '/restream-places', { offer, site: SITE });
+const stop = (req) => placesWrite(req, 'restream_places_cancel', '/restream-places/cancel', {});
+
+module.exports = { placesForRank, limitOf, allowanceOf, say, membershipOf, offerFor, offerFromBody, buy, stop, CAP, NOT_YET, _memberCache: memberCache };
