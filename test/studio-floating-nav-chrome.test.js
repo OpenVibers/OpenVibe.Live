@@ -106,7 +106,9 @@ async function phone(browser, srv, keys, who, width, height, writes) {
         if (/\/api\/streams/.test(p.request.url) && !/^(GET|HEAD|OPTIONS)$/.test(p.request.method)) writes.push(`${p.request.method} ${p.request.url}`);
     });
     page.on('Network.webSocketCreated', (p) => { if (/\/ws\/(broadcast|call)/.test(p.url)) writes.push(`WebSocket ${p.url}`); });
-    await gotoReady(page, srv.base + '/broadcast', { timeout: 20000 });
+    // Signed in, the page shows its address as /@name/studio (app.js showStudioAddress): /broadcast alone is ready only
+    // when the poll beats that replaceState, and a slower machine waits out the timeout on a page that is up.
+    await gotoReady(page, srv.base + '/broadcast', { timeout: 20000, canonicalPath: `/@${encodeURIComponent(who.username)}/studio`, mounted: '#page-broadcast.active' });
     await h.eventually(async () => assert.ok(await page.evaluate(`(() => !!document.querySelector('#page-broadcast.active')
         && !!document.querySelector('.ovnav-callout') && !!document.querySelector('.openvibe-navbar [data-ov-status="waiting"]'))()`),
     `${width}: the broadcast page is up and the Dock says an agent waits`), { timeout: 20000 });
