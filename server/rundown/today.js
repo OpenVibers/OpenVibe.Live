@@ -290,6 +290,9 @@ async function settleDay(date) {
  */
 async function forgetTakes(takes) {
     invalidatePages();
+    // Marked again now that the rows are gone: a check that ran between the first mark and the delete still saw the
+    // takes, found the day clean and took the mark, so a clean-up that fails below would otherwise leave nothing to retry.
+    await markWithdrawn(takes);
     let cleared = 0;
     for (const date of daysOf(takes)) if (await settleDay(date)) cleared++;
     return cleared;

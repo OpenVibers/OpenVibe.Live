@@ -159,7 +159,7 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 - **The day's summaries go too.** "Today's rundown" card and the day's cited summary are stored per day, and each
   lists every take it was written from (`take_ids`, `source_ids`). One is stored and served only while all of those
   takes are still public, so a take deleted (or made private) while the AI was writing leaves nothing behind,
-  whichever finished first. A delete marks each day of its takes before the rows go, then drops a summary that read a
+  whichever finished first. A delete marks each day of its takes before the rows go and again after, then drops a summary that read a
   deleted take (or one from before summaries listed their takes); one that never read it stays, and so does a clean
   one written meanwhile. If that clean-up fails, the delete still succeeds, the summary is not served, and the day's
   mark stays until the Today job's next check (every 5 minutes) finishes it; a deleted VOD whose write-up could not be

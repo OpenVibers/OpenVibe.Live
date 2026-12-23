@@ -212,6 +212,44 @@ const db = require('../server/db/database');
     assert.ok(!await db.get('SELECT 1 FROM rundown_segments WHERE vod_id = 4712'), 'the next check drops it');
     assert.strictEqual(await db.getSetting(today.KEY(D9)), null, 'and the card written from it');
     assert.strictEqual(await db.getState(`${today.PENDING_VOD}4712`), null);
+    // A check that runs while a delete is between its mark and its rows going finds every take still there, so it
+    // settles the day and takes the mark. The delete marks the day again once its rows are gone, so a clean-up of its
+    // own that then fails is still finished by the next check (12-23: the card kept the deleted take's words for good).
+    const D10 = '2026-11-21';
+    const mStream = await stream(ann, 'Mark race');
+    await take(mStream, ann, `${D10} 09:00:00`, 'Mark race stays');
+    const mGone = await take(mStream, ann, `${D10} 10:00:00`, 'MARKSECRET take');
+    await cardFor(D10, Date.parse(`${D10}T12:00:00Z`));
+    await realSet(day.summaryKey(D10), JSON.stringify({ status: 'ready', generated_at: Date.now(), sentences: [{ text: 'MARKSECRET cited.', take_ids: [mGone] }], source_ids: [mGone] }));
+    let checked = false;
+    db.run = async (sql, params) => {
+        if (!checked && /DELETE FROM rundown_reactions/.test(sql)) { checked = true; await today.retryPending(); }
+        return /DELETE FROM site_settings/.test(sql) ? broken() : realRun(sql, params);
+    };
+    let r5;
+    try { r5 = await del.deleteTake(mGone, { id: ann }); } finally { db.run = realRun; }
+    assert.ok(checked, 'the check ran between the mark and the delete');
+    assert.strictEqual(r5.takes, 1);
+    assert.ok(await db.getState(today.PENDING + D10), 'the day still owes its clean-up after the check that ran meanwhile');
+    await today.retryPending();
+    assert.doesNotMatch(String(await db.getSetting(today.KEY(D10))), /MARKSECRET/, 'the next check drops the card');
+    assert.strictEqual(await db.getSetting(day.summaryKey(D10)), null, 'and the cited summary');
+    assert.strictEqual(await db.getState(today.PENDING + D10), null);
+    // The same for a deleted VOD (desk.forgetVod), whose clean-up failure is not retried as a VOD.
+    const D11 = '2026-11-22';
+    await take(mStream, ann, `${D11} 09:00:00`, 'Mark race VOD stays');
+    await take(mStream, ann, `${D11} 10:00:00`, 'MARKVODSECRET take', 4713);
+    await cardFor(D11, Date.parse(`${D11}T12:00:00Z`));
+    checked = false;
+    db.run = async (sql, params) => {
+        if (!checked && /DELETE FROM rundown_reactions/.test(sql)) { checked = true; await today.retryPending(); }
+        return /DELETE FROM site_settings/.test(sql) ? broken() : realRun(sql, params);
+    };
+    try { await desk.forgetVod(4713); } finally { db.run = realRun; }
+    assert.ok(checked);
+    await today.retryPending();
+    assert.doesNotMatch(String(await db.getSetting(today.KEY(D11))), /MARKVODSECRET/, 'the deleted VOD\'s take leaves the card too');
+    assert.strictEqual(await db.getState(today.PENDING + D11), null);
     // Unaffected siblings: cards of days no delete touched stay.
     assert.deepStrictEqual(await today.get(D2), c2);
     assert.deepStrictEqual(await today.get(D7), clean);
