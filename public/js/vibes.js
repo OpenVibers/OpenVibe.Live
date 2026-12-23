@@ -155,7 +155,7 @@ async function doSubscribe(username, provider) {
             return;
         }
         if (data.url) { window.location.href = data.url; return; }
-        if (data.ok) { toast('Subscribed! 🎉', 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
+        if (data.ok) { toast(data.debit_mismatch ? data.note : 'Subscribed! 🎉', data.debit_mismatch ? 'warning' : 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
     } catch (e) {
         // A refusal ends this purchase; no answer, or a 5xx, may have charged it: keep the key for the retry.
         if (e && e.status >= 400 && e.status < 500) _subscribeAttempt = null;

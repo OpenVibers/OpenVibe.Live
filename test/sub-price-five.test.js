@@ -627,6 +627,48 @@ async function serverChecks() {
             assert.deepEqual(charges(n), [], 'no debit at a rate nobody could confirm');
         }
 
+        // (The tenth review, 2 and 3.) The rate changes after Live's last read of it, as the write reaches Billing. Billing
+        // (as on its main) prices the debit at its rate of that moment and does not hold it to the cost_bits Live sends: only
+        // Billing can refuse that inside its debit. Live does not hide it: the buyer is told what was taken, not only
+        // "Subscribed!", and the action is listed for the owner, for a press and for the owner's replay alike.
+        {
+            billing.state.tierOne = 500; billing.credit[SID.erin] = 5000;
+            const rateMovesAtTheDebit = (c) => { if (c.method === 'POST' && c.path === '/subscriptions') billing.state.bitsPerUsd = 137; };
+            billing.state.onCall = rateMovesAtTheDebit;
+            try { r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'bucks', price_cents: 500, total_cents: 500, price_units: 500 }); } finally { billing.state.onCall = null; billing.state.bitsPerUsd = null; }
+            assert.equal(r.status, 200, r.text);
+            assert.deepEqual([r.json.ok, r.json.debit_mismatch, r.json.approved_units, r.json.charged_units], [true, true, 500, 685], r.text);
+            assert.match(r.json.note, /took 685 Vibes.*not the 500 you were shown/);
+            assert.equal(5000 - billing.credit[SID.erin], 685, 'what Billing took, as the buyer is told');
+            const pressed = await raw.prepare("SELECT id, status, error FROM billing_actions WHERE live_user_id = 6 AND action = 'subscribe' ORDER BY id DESC LIMIT 1").get();
+            assert.equal(pressed.status, 'done');
+            assert.match(pressed.error, /^billing\.debit_mismatch: Billing took 685 Vibes, not the 500 the buyer approved/);
+            // The dialog says it, as a warning.
+            {
+                const p = page();
+                p.showSubscribeModal('carl');
+                await p.answer(0, channel(500));
+                p.box().dataset.priceUnits = '500';
+                p.ctl.reply = () => Promise.resolve(r.json);
+                await p.doSubscribe('carl', 'bucks');
+                assert.deepEqual(p.toasts.at(-1), ['warning', r.json.note]);
+            }
+            billing.subs.splice(billing.subs.indexOf(subOf(SID.erin, SID.carl)), 1);
+            // The owner's replay of a write whose outcome was unknown: the same check after its debit.
+            billing.credit[SID.erin] = 5000;
+            const lostId = await journal('live:subscribe:tenth-1', { subscriber: ref(SID.erin), streamer: ref(SID.carl), source: 'credit', price_cents: 500, cost_bits: 500, auto_renew: true, on_behalf_of: ref(SID.erin) }, 6, 4);
+            billing.state.onCall = rateMovesAtTheDebit;
+            try { res = await billingActions.resolveAction(lostId); } finally { billing.state.onCall = null; billing.state.bitsPerUsd = null; }
+            assert.equal(res.status, 200, JSON.stringify(res.body));
+            assert.deepEqual([res.body.status, res.body.debit_mismatch, res.body.approved_units, res.body.charged_units], ['done', true, 500, 685], JSON.stringify(res.body));
+            assert.match((await raw.prepare('SELECT error FROM billing_actions WHERE id = ?').get(lostId)).error, /^billing\.debit_mismatch:/);
+            const attention = (await billingActions.adminStatus()).actions.attention.map((a) => a.id);
+            assert.ok(attention.includes(pressed.id) && attention.includes(lostId), 'both are listed for the owner');
+            billing.subs.splice(billing.subs.indexOf(subOf(SID.erin, SID.carl)), 1);
+            await raw.prepare('DELETE FROM billing_actions WHERE id IN (?, ?)').run(pressed.id, lostId);
+            billing.credit[SID.erin] = 5000;
+        }
+
         // 3. An archived tier 1 is not for sale: not offered as a price, and refused before any charge.
         billing.state.tierOne = 800; billing.state.tierOneStatus = 'archived';
         const arch = await call('GET', '/api/payments/channel/carl', 6);

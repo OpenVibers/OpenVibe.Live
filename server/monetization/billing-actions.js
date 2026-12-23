@@ -408,6 +408,29 @@ async function unitsFor(cents) {
     const per = Number(rates && rates.bits_per_usd);
     return per > 0 ? Math.max(0, Math.round((cents * per) / 100)) : null;
 }
+/**
+ * The Vibes Billing's debit took, as its transaction says (metadata.cost_bits); null when the answer does not say.
+ * Billing turns a price into Vibes at its rate of the moment it debits and does not hold that number to the one Live
+ * sent (cost_bits), so a rate that changes after Live's last read of it takes another number; only Billing can refuse
+ * that inside its debit. Live does not hide it: such an action is written down for the owner (/api/admin/money lists it
+ * among those needing attention) and the buyer is told what was taken, never only "Subscribed!".
+ */
+function debitedUnits(out) {
+    const n = out && out.transaction && out.transaction.metadata ? out.transaction.metadata.cost_bits : null;
+    return Number.isSafeInteger(n) ? n : null;
+}
+const DEBIT_MISMATCH = 'billing.debit_mismatch';
+async function debitMismatch(actionId, approved, taken) {
+    const what = taken == null ? 'Billing’s answer does not say how many Vibes it took' : `Billing took ${taken} Vibes`;
+    await db.getDb().prepare('UPDATE billing_actions SET error = ?, updated_at = ov_now() WHERE id = ?')
+        .run(`${DEBIT_MISMATCH}: ${what}, not the ${approved} the buyer approved`, actionId);
+    console.warn(`[Billing] subscribe action ${actionId}: ${what}, not the ${approved} approved; see /api/admin/money`);
+    return {
+        debit_mismatch: true, approved_units: approved, charged_units: taken,
+        note: `Subscribed, but ${taken == null ? 'Billing did not say how many Vibes it took' : `Billing took ${taken} Vibes for it`}, not the ${approved} you were shown. The site owner has been told.`,
+    };
+}
+
 /** The checkout Billing made asks another amount than the button the buyer pressed: no link, the new total named. */
 function totalChanged(baseCents, totalCents) {
     const fee = totalCents - baseCents;
@@ -475,7 +498,7 @@ async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents
         if (lastTier !== 1) return { status: 409, body: { error: `Your membership of this channel is tier ${lastTier}; Live sells tier 1 only. Nothing was charged.`, tier_mismatch: true } };
         const autoRenew = autoRenewRaw === undefined ? true : !!autoRenewRaw;
         const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', price_cents: price.cents, cost_bits: units, auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
-        const { out, replayed } = await perform({ action: 'subscribe', path: '/subscriptions', body, key: actionKey('subscribe', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
+        const { out, replayed, actionId } = await perform({ action: 'subscribe', path: '/subscriptions', body, key: actionKey('subscribe', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         const sub = out.subscription || {};
         // A stored answer for this key is only a purchase if it debited. The owner may have closed the key without a
         // debit (reconcileSubscription: done, debited false); a buyer's retry of that key then bought nothing, and must
@@ -510,7 +533,9 @@ async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents
             } catch { /* non-critical */ }
         }
         invalidateEntitlement(req.user.id, streamer.id);
-        return { status: 200, body: { ok: true, subscription: { streamer: streamer.username, current_period_end: sub.current_period_end, auto_renew: !!sub.auto_renew } } };
+        const taken = debitedUnits(out);
+        const mismatch = taken === units ? null : await debitMismatch(actionId, units, taken);
+        return { status: 200, body: { ok: true, subscription: { streamer: streamer.username, current_period_end: sub.current_period_end, auto_renew: !!sub.auto_renew }, ...mismatch } };
     }
 
     const viaPowerchat = provider === 'powerchat' || provider === 'powerchat_site';
@@ -698,7 +723,7 @@ function isSubscriberCached(subscriberId, streamerId) {
 async function adminStatus() {
     const d = db.getDb();
     const counts = Object.fromEntries((await d.prepare('SELECT status, COUNT(*) AS n FROM billing_actions GROUP BY status').all()).map((r) => [r.status, r.n]));
-    const attention = await d.prepare("SELECT id, action, idempotency_key, live_user_id, live_ref, status, error, attempts, created_at, updated_at FROM billing_actions WHERE status IN ('unknown', 'pending') ORDER BY id DESC LIMIT 50").all();
+    const attention = await d.prepare(`SELECT id, action, idempotency_key, live_user_id, live_ref, status, error, attempts, created_at, updated_at FROM billing_actions WHERE status IN ('unknown', 'pending') OR (status = 'done' AND error LIKE '${DEBIT_MISMATCH}:%') ORDER BY id DESC LIMIT 50`).all();
     let reachable = null;
     try { reachable = (await api.ready()).ok; } catch { reachable = false; }
     let rates = null;
@@ -823,7 +848,10 @@ async function resolveNow(id) {
         if (refusal) return refusal;
     }
     const { out } = await perform({ action: row.action, method: row.method, path: row.path, body, key: row.idempotency_key, liveUserId: row.live_user_id, liveRef: row.live_ref });
-    return { status: 200, body: { action: row.action, status: 'done', billing_ref: refOf(out) } };
+    // A replayed Vibes subscription is held to the Vibes its buyer approved, as a press is (debitedUnits).
+    const taken = row.action === 'subscribe' ? debitedUnits(out) : null;
+    const mismatch = row.action === 'subscribe' && taken !== body.cost_bits ? await debitMismatch(row.id, body.cost_bits, taken) : null;
+    return { status: 200, body: { action: row.action, status: 'done', billing_ref: refOf(out), ...mismatch } };
 }
 
 module.exports = {
