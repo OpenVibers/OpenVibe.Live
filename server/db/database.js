@@ -180,6 +180,30 @@ async function getUserByUsername(username) {
     return await get('SELECT * FROM users WHERE lower(username) = lower(?)', [username]);
 }
 
+/**
+ * The name each of these people set for themselves, in one read: Map(lowercase username -> display name, else the
+ * username as stored). 12-20 (the owner, home AI Moments showing "alex" on one card and "Alex" on the next: "doesn't always
+ * use my set display name … throughout"): anything that has only a username asks here before it shows a person.
+ */
+async function getDisplayNames(usernames) {
+    const names = [...new Set((usernames || []).map((u) => String(u || '').trim().toLowerCase()).filter(Boolean))].slice(0, 500);
+    const out = new Map();
+    if (!names.length) return out;
+    const rows = await all(`SELECT username, display_name FROM users WHERE lower(username) IN (${names.map(() => '?').join(',')})`, names).catch(() => []);
+    for (const r of rows) out.set(String(r.username).toLowerCase(), String(r.display_name || '').trim() || r.username);
+    return out;
+}
+
+/** People by account id, in one read: Map(id -> { username, display_name }) (display_name falls back to the username). */
+async function getPeopleByIds(ids) {
+    const list = [...new Set((ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500);
+    const out = new Map();
+    if (!list.length) return out;
+    const rows = await all(`SELECT id, username, display_name FROM users WHERE id IN (${list.map(() => '?').join(',')})`, list);
+    for (const r of rows) out.set(Number(r.id), { username: r.username, display_name: String(r.display_name || '').trim() || r.username });
+    return out;
+}
+
 async function getUserByStreamKey(key) {
     return await get('SELECT * FROM users WHERE stream_key = ?', [key]);
 }
@@ -1396,6 +1420,14 @@ async function getTimelineSpeechSince(streamId, afterId = 0, limit = 40) {
                 ORDER BY id DESC LIMIT ?`, [streamId, afterId || 0, Math.min(200, Math.max(1, limit))])).reverse();
 }
 
+/** The newest speech rows at or before a cursor id (oldest first): the live captions feed re-reads them for late translations. */
+async function getTimelineSpeechUpTo(streamId, upToId, limit = 10) {
+    return (await all(`SELECT id, start_sec, end_sec, text, lang, text_en, created_at
+                FROM stream_timeline_events
+                WHERE stream_id = ? AND kind = 'speech' AND id <= ?
+                ORDER BY id DESC LIMIT ?`, [streamId, upToId || 0, Math.min(50, Math.max(1, limit))])).reverse();
+}
+
 /**
  * Eligible live-viewer timeline rows after a stable row-id cursor, oldest id first.
  * Only speech and sound rows are returned; text_en/lang ride along so translated speech reaches English
@@ -1936,6 +1968,38 @@ async function setPipsForManagedStream(managedStreamId, pips) {
             [first ? first.source_msid : null, first ? JSON.stringify({ x: first.x, y: first.y, w: first.w }) : '{}', managedStreamId]);
     });
     return list;
+}
+
+/**
+ * Whether a live stream is a camera PIP of another live stream on the same account. Starting that camera slot is a
+ * stream of its own, not a second channel go-live; a cross-user PiP (a co-host's slot) still announces its own channel.
+ * Fail open on a lookup error: a transient DB problem must never block an announcement.
+ */
+async function isLivePipOfSameOwner(stream, userId) {
+    try {
+        let msid = null;
+        let uid = Number(userId) || null;
+        if (stream && typeof stream === 'object') {
+            msid = Number(stream.managed_stream_id) || null;
+            if (!uid) uid = Number(stream.user_id) || null;
+            if (!msid && stream.id != null) {
+                const row = await get('SELECT managed_stream_id, user_id FROM streams WHERE id = ?', [stream.id]);
+                if (!row) return false;
+                msid = Number(row.managed_stream_id) || null;
+                if (!uid) uid = Number(row.user_id) || null;
+            }
+        } else if (stream != null) {
+            const row = await get('SELECT managed_stream_id, user_id FROM streams WHERE id = ?', [stream]);
+            if (!row) return false;
+            msid = Number(row.managed_stream_id) || null;
+            if (!uid) uid = Number(row.user_id) || null;
+        }
+        if (!Number.isInteger(msid) || msid <= 0 || !Number.isInteger(uid) || uid <= 0) return false;
+        const host = await get(`SELECT 1 AS found FROM stream_pips p
+            JOIN streams host ON host.managed_stream_id = p.managed_stream_id AND host.is_live = 1
+            WHERE p.source_msid = ? AND host.user_id = ? LIMIT 1`, [msid, uid]);
+        return !!(host && host.found);
+    } catch { return false; }
 }
 
 /** A person's slots, as PIP sources: id, title, slug, and whether each is live now. */
@@ -4610,6 +4674,8 @@ async function addToDonationGoal(id, amount) {
 
 module.exports = {
     aiTextFromJson: _aiTextFromJson,
+    getDisplayNames,
+    getPeopleByIds,
     // Startup repair that initDb() defers by a few seconds; exported so tests can run it directly.
     adoptOrphanedTimelineRows,
     publicStream,
@@ -4619,6 +4685,7 @@ module.exports = {
     scheduleClipNotifyState, bumpClipNotifyNowState, markClipNotifiedState, getDueClipNotifies, clipAiWindow, setClipAiWindow,
     getDb, initDb, bootstrapOwner, run, get, all, tx, close,
     getTimelineSpeechSince,
+    getTimelineSpeechUpTo,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
     createDonationGoal, updateDonationGoal, deleteDonationGoal, addToDonationGoal,
@@ -4631,7 +4698,7 @@ module.exports = {
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getBroadcastDevice, setBroadcastDevice,
-    getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, MAX_PIPS,
+    getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, isLivePipOfSameOwner, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
