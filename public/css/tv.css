@@ -1,0 +1,17 @@
+/* TV mode (plan 178): loaded only in a browser that opted in with ?tv=1 (public/js/app.js, feature "tv"), and every
+   rule is scoped to :root.ov-tv, so phones and desktops look exactly as before. Theme tokens only. */
+
+/* Text read from across a room: a quarter larger, on top of the person's own Display text size. */
+:root.ov-tv { font-size: calc(125% * var(--ov-text-scale, 1)); }
+/* A 1080p TV browser is about 1920 px wide: half again as large there. */
+@media (min-width: 1600px) {
+    :root.ov-tv { font-size: calc(150% * var(--ov-text-scale, 1)); }
+}
+
+/* Where the remote is: a thick ring in the theme's accent, kept off the screen's edges when the page scrolls to it. */
+:root.ov-tv :focus-visible {
+    outline: 4px solid var(--accent-strong, var(--accent)) !important;
+    outline-offset: 3px !important;
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 30%, transparent) !important;
+}
+:root.ov-tv :where(a[href], button, input, select, textarea, summary, [tabindex]) { scroll-margin: 15vh 5vw; }

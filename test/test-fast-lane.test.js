@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { planFast, useFast } = require('./helpers/fast-tests');
+const { useFast } = require('./helpers/fast-tests');
 
 const source = path.join(__dirname, '..');
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'live-test-lane-'));
@@ -14,6 +14,8 @@ const dir = path.join(root, 'test');
 const selected = 'home-lite.test.js';
 const another = 'restream-issues.test.js';
 const ordinary = 'db-fixture.test.js';
+// what the two tests read, for the copy they run in
+const READS = ['public/css/home-fx.css', 'public/css/style.css', 'public/index.html', 'public/js/home-fx.js', 'server/streaming/restream-issues.js'];
 const put = (file, text) => {
     const to = path.join(root, file);
     fs.mkdirSync(path.dirname(to), { recursive: true });
@@ -26,11 +28,14 @@ const env = { NODE_OPTIONS: '', LIVE_TEST_STORE: '', OV_LIVE_TEST_NO_DB: '', OV_
 try {
     // Real Live entry and locked Shared runner. A hermetic observer stands in only
     // for the migrated DB in this temporary project; no service or container needed.
-    const manifest = require('./helpers/no-db-tests.json');
-    for (const file of ['package.json', 'test/run.js', 'test/helpers/fast-tests.js', 'test/helpers/no-db-tests.json',
-        'test/helpers/no-db-guard.js', `test/${selected}`, `test/${another}`, ...manifest.tests[selected], ...manifest.tests[another]]) {
-        if (manifest.paths[file] !== null) copy(file);
+    const named = require('./helpers/no-db-tests.json');
+    for (const file of named) {
+        const first = fs.readFileSync(path.join(__dirname, file), 'utf8').match(/\brequire\([^)]*\);?/);
+        assert.equal(first && first[0], "require('./helpers/no-db-guard.js');", `${file} is on the no-DB list, so it loads the guard before anything else`);
     }
+    for (const file of ['package.json', 'test/run.js', 'test/helpers/fast-tests.js', 'test/helpers/no-db-tests.json',
+        'test/helpers/no-db-guard.js', `test/${selected}`, `test/${another}`, ...READS]) copy(file);
+    const { planFast } = require(path.join(root, 'test/helpers/fast-tests.js'));   // reads the list beside it
     fs.mkdirSync(path.join(root, 'node_modules'));
     fs.symlinkSync(path.dirname(require.resolve('openvibe-shared/test-runner')), path.join(root, 'node_modules', 'openvibe-shared'), 'junction');
     put('test/helpers/pg-preload.mjs', `
@@ -73,22 +78,16 @@ if (process.env.FIXTURE_SKIP === '1') console.log('fixture: skipped (strict demo
     cli(['--fast'], { preloads: [selected, another, ordinary], summary: /3\/3 test files passed/ });
     cli([...fast, 'home-lite'], { preloads: [selected], extraEnv: { LIVE_TEST_STORE: 'pg' } });
 
-    const baseline = planFast(dir, [...fast, 'home-lite', 'restream']);
-    fs.appendFileSync(path.join(dir, selected), '\n// edit to test source\n');
-    assert.equal(baseline.unchanged(), false);
-    cli([...fast, 'home-lite', 'restream'], { preloads: [selected], summary: /2\/2 test files passed \(1 no-DB/ });
-    copy(`test/${selected}`);
+    // a change of what the test reads keeps it on the lane; a test that drops the guard leaves it
     fs.appendFileSync(path.join(root, 'public/css/home-fx.css'), '\n/* dependency edit */\n');
-    cli([...fast, 'home-lite', 'restream'], { preloads: [selected], summary: /2\/2 test files passed \(1 no-DB/ });
-    copy('public/css/home-fx.css');
-    const css = path.join(root, 'public/css/home-fx.css');
-    fs.renameSync(css, css + '.real');
-    fs.symlinkSync(css + '.real', css);
-    assert.deepEqual(planFast(dir, [...fast, 'home-lite']).ordinary, [selected], 'even identical symlinked bytes fail closed');
-    fs.rmSync(css);
-    fs.renameSync(css + '.real', css);
-    put('test/helpers/package.json', '{}');
-    cli([...fast, 'home-lite'], { preloads: [selected] }); // an unreviewed resolution boundary
+    cli([...fast, 'home-lite', 'restream'], { preloads: [], summary: /2\/2 test files passed \(2 no-DB/ });
+    const guard = "require('./helpers/no-db-guard.js');", source1 = fs.readFileSync(path.join(dir, selected), 'utf8');
+    assert.ok(source1.includes(guard));
+    put(`test/${selected}`, source1.replace(guard, ''));
+    assert.deepEqual(planFast(dir, [...fast, 'home-lite']).ordinary, [selected], 'without the guard it runs the ordinary way');
+    put(`test/${selected}`, source1.replace(guard, `${guard}\nrequire('../server/db/database');`));
+    cli([...fast, 'home-lite'], { preloads: [], code: 1 });   // it needs the database now: red, by name
+    put(`test/${selected}`, source1);
 
     for (const key of ['__ovLiveTestDb', '__ovLiveTestDbClose', '__ovLiveDdl']) {
         for (const access of [`globalThis.${key}`, `globalThis.${key} = {}`]) {
@@ -99,7 +98,13 @@ if (process.env.FIXTURE_SKIP === '1') console.log('fixture: skipped (strict demo
             assert.ok(poisoned.stderr.includes(`No-DB test touched ${key}`), poisoned.stderr);
         }
     }
+    for (const name of ['openvibe-sdk/db', '../../server/db/database', './db/database.js', 'pg', '@electric-sql/pglite']) {
+        const loaded = spawnSync(process.execPath, ['-e', `require('./test/helpers/no-db-guard.js'); try { require('${name}'); } catch (e) { console.error(e.message); }`],
+            { cwd: root, env: { ...process.env, ...env, OV_LIVE_TEST_NO_DB: '1' }, encoding: 'utf8' });
+        assert.equal(loaded.status, 1, loaded.stdout + loaded.stderr);
+        assert.ok(loaded.stderr.includes(`No-DB test loaded ${name}`), loaded.stderr);
+    }
 } finally {
     fs.rmSync(root, { recursive: true, force: true });
 }
-console.log('test-fast-lane: stable inventory; strict and full/PG fallbacks; file, dependency and DB guards verified');
+console.log('test-fast-lane: stable inventory; strict and full/PG fallbacks; only guarded tests take the lane; the guard refuses the database, by name');
