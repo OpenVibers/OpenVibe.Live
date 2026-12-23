@@ -2136,7 +2136,8 @@ function _renderHomePulse(p) {
     const watchedWeek = p.watchedWeek;
     if (watchedWeek && Number(watchedWeek.hours) > 0) {
         add('WATCHED THIS WEEK', { name: 'Viewers' }, Number(watchedWeek.hours),
-            ['hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
+            // Hours the sampler did not fully cover are a floor (watchedWeek.complete), as LIVE NOW's partial total is.
+            [watchedWeek.complete === true ? 'hours of live watched' : 'at least this many hours of live watched', versus(watchedWeek.hours, watchedWeek.before)].filter(Boolean).join(' · '), '/vods',
             { icon: 'eye', big: new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(Number(watchedWeek.hours)) });
     }
     const peakHour = p.busiestHour;

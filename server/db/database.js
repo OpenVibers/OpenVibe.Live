@@ -2301,11 +2301,15 @@ async function getHomePulse() {
             WHERE u.created_at >= datetime('now','-7 days') AND ${person} ORDER BY u.created_at DESC LIMIT 1`)),
         // Watch hours and the busiest hour count people, not AI: viewer_samples.viewers is the total (people + AI)
         // and ai_viewers its AI part, so the human part is viewers - ai_viewers (Task CO review).
-        safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS hours,
-                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before,
-                COUNT(DISTINCT floor(extract(epoch FROM ov_ts(sampled_at)) / 300)) FILTER (WHERE sampled_at >= datetime('now','-7 days')) AS samples,
-                COUNT(DISTINCT floor(extract(epoch FROM ov_ts(sampled_at)) / 300)) FILTER (WHERE sampled_at < datetime('now','-7 days')) AS samples_before
-            FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
+        // Each five-minute slot counts once, its samples averaged, for the hours as for the coverage (W3-USAGE-02 review):
+        // a restart samples again inside a slot already sampled, and that repeat is the same five minutes, not five more,
+        // so two weeks alike never read "up 3%" because one had more restarts.
+        safe(() => get(`SELECT ROUND(SUM(v) FILTER (WHERE this) * 5 / 60.0, 1) AS hours,
+                ROUND(SUM(v) FILTER (WHERE NOT this) * 5 / 60.0, 1) AS before,
+                COUNT(*) FILTER (WHERE this) AS samples, COUNT(*) FILTER (WHERE NOT this) AS samples_before
+            FROM (SELECT floor(extract(epoch FROM ov_ts(sampled_at)) / 300) AS slot, sampled_at >= datetime('now','-7 days') AS this,
+                    AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0)) AS v
+                FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days') GROUP BY 1, 2) slots`)),
         safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0))::numeric, 1)::float8 AS viewers
             FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers - COALESCE(ai_viewers, 0) > 0
             GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 1`)),
@@ -2359,9 +2363,11 @@ async function getHomePulse() {
         // The two weeks are compared only when the sampler covered each of them (W3-USAGE-02 review): an outage in either
         // week is fewer samples, not fewer viewers, so a day missing would read as "down 14%" and two weeks of one
         // sampled hour each would still compare. Otherwise before is null, never a guess; a fully sampled week with
-        // nobody watching is a measured zero and stays 0.
+        // nobody watching is a measured zero and stays 0. This week's hours are the count only when it was covered
+        // (complete); a week the sampler missed part of is a floor, its missing slots unknown, not nobody watching.
         watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours),
-            before: sampledWeek(watched.samples) && sampledWeek(watched.samples_before) ? Number(watched.before) || 0 : null } : null,
+            before: sampledWeek(watched.samples) && sampledWeek(watched.samples_before) ? Number(watched.before) || 0 : null,
+            complete: sampledWeek(watched.samples) } : null,
         busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,

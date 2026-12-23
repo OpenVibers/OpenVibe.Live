@@ -69,13 +69,16 @@ const H = 3600_000, D = 24 * H;
     let w = await watchedWith(WEEK - 288, { n: WEEK, viewers: 1 });
     assert.equal(w.hours, 144, 'six sampled days of one viewer');
     assert.equal(w.before, null, 'a week missing a day is not compared with a full one');
+    // home-pulse-more::partial-week-floor: a day the sampler missed is unknown, not a day nobody watched, so the week's
+    // hours are a floor (complete false) and the page says "at least".
+    assert.equal(w.complete, false, 'partial-week-floor: a week missing a day is a floor');
     w = await watchedWith(12, { n: 12, viewers: 1 });
     assert.equal(w.hours, 1);
     assert.equal(w.before, null, 'one sampled hour in each week is not a comparison');
     w = await watchedWith(WEEK, { n: WEEK, viewers: 0 });
-    assert.deepEqual(w, { hours: 168, before: 0 }, 'a fully sampled week with nobody watching is a measured zero');
+    assert.deepEqual(w, { hours: 168, before: 0, complete: true }, 'a fully sampled week with nobody watching is a measured zero');
     w = await watchedWith(WEEK, { n: WEEK, viewers: 2 });
-    assert.deepEqual(w, { hours: 168, before: 336 }, 'two fully sampled weeks compare');
+    assert.deepEqual(w, { hours: 168, before: 336, complete: true }, 'two fully sampled weeks compare');
     // home-pulse-more::distinct-slots (W3-USAGE-02 review C1): coverage is distinct five-minute slots, not rows. A
     // restart samples again at once: 1,728 sampled slots and 288 repeats in them are 2,016 rows but a week missing a day.
     await raw.prepare('DELETE FROM viewer_samples').run();
@@ -86,11 +89,23 @@ const H = 3600_000, D = 24 * H;
     const rows = await db.get(`SELECT COUNT(*)::int AS n FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days')`);
     assert.equal(rows.n, WEEK, 'the week has a full week of rows');
     assert.equal((await db.getHomePulse()).watchedWeek.before, null, 'distinct-slots: 1,728 slots and 288 repeats are not a covered week');
+    // home-pulse-more::repeats-weigh-once: the hours count each five-minute slot once, as the coverage does. Two fully
+    // sampled weeks of one viewer, this one with 60 restarts that sampled again inside a slot, are the same week: the
+    // repeats are not 5 more hours and "up 3% on last week".
+    await raw.prepare('DELETE FROM viewer_samples').run();
+    await grid(1, WEEK, 1);
+    await raw.prepare(`INSERT INTO viewer_samples (sampled_at, viewers, live_streams)
+        SELECT sampled_at, viewers, live_streams FROM viewer_samples ORDER BY sampled_at DESC LIMIT 60`).run();
+    await grid(WEEK_MIN + 1, WEEK, 1);
+    assert.deepEqual((await db.getHomePulse()).watchedWeek, { hours: 168, before: 168, complete: true }, 'repeats-weigh-once: a repeat in a slot is not more watching');
 
     await raw.prepare('DELETE FROM viewer_samples').run();
     await grid(1, WEEK, 0);
     await grid(WEEK_MIN + 1, WEEK, 0);
-    for (const [w, v] of [[1 * H, 12], [25 * H, 12], [2 * D, 6], [8 * D, 6]]) await sample(w, v);
+    for (const [w, v] of [[1 * H, 12], [25 * H, 12], [2 * D, 6], [8 * D, 6]]) {
+        await raw.prepare(`DELETE FROM viewer_samples WHERE floor(extract(epoch FROM ov_ts(sampled_at)) / 300) = floor(extract(epoch FROM ov_ts(?::text)) / 300)`).run(ago(w));
+        await sample(w, v);
+    }
     await stream(9306, 930, 3 * D, 3 * D - H, 900, 1);        // Ann on a second day this week
     await follow(935, 931, 2 * D);                              // Ben: three new followers this week (Eve, Faye, Ann);
     await follow(930, 931, 4 * D);                              // Ann has two (Eve, Faye)
@@ -149,6 +164,7 @@ const H = 3600_000, D = 24 * H;
     assert.match(text('NEW FOLLOWS TODAY'), /2.*across 2 channels/);
     assert.match(text('NEW PEOPLE THIS WEEK'), /Fayepulse.*2.*people joined · newest: Fayepulse/);
     assert.match(text('WATCHED THIS WEEK'), /2\.5.*hours of live watched · up 400% on last week/);
+    assert.doesNotMatch(text('WATCHED THIS WEEK'), /at least/, 'partial-week-floor: a covered week is the count');
     assert.match(text('BUSIEST HOUR'), /when the most people watch · about 12 viewers/);
     const busiest = cards.find((card) => card.querySelector('.pulse-kicker').textContent === 'BUSIEST HOUR');
     assert.equal(busiest.getAttribute('href'), 'https://openvibe.network/stats#h-live', 'the card opens the public Live stats section');
@@ -178,6 +194,7 @@ const H = 3600_000, D = 24 * H;
     const text2 = (k) => { const c = again.find((x) => x.querySelector('.pulse-kicker').textContent === k); return c ? c.textContent.replace(/\s+/g, ' ') : ''; };
     assert.match(text2('LIVE NOW'), /Annpulse.*4.*at least this many watching/, 'a total missing a place is a floor');
     assert.match(text2('WATCHED THIS WEEK'), /2\.5.*hours of live watched$/, 'an unknown week before: no comparison');
+    assert.match(text2('WATCHED THIS WEEK'), /at least this many hours of live watched$/, 'partial-week-floor: a week the sampler did not cover is a floor');
     assert.match(text2('CLIPS MADE THIS WEEK'), /clips made · none last week$/, 'a known zero before says so');
     assert.match(text2('FIRST-TIME CHATTERS THIS WEEK'), /chatted for the first time$/);
     assert.match(text2('RETURNING VIEWERS THIS WEEK'), /came back within 30 days$/);
