@@ -456,6 +456,42 @@ async function check(name, fn) {
         }
     });
 
+    await check('channel vods: the page is counted in recordings, so a 14-part recording neither loses parts nor crowds out older ones (review Live#1625)', async () => {
+        // Media's own list (server/vod/routes.js, include_parts): a recording's later parts are listed only when
+        // asked for, and the first part carries the recording summary. The default 12-row page therefore holds
+        // 12 recordings; the 14 parts come from the per-recording read, oldest first.
+        const saved = VODS; const plain = media.listVods;
+        const rec = (seq) => ({ recording_id: 77, seq, parts: 14, start_ms: (seq - 1) * 600000, duration_ms: 8400000, first_vod_id: 9101 });
+        const parts = Array.from({ length: 14 }, (_, i) => ({ id: 9101 + i, stream_id: 5151, user_id: 3, visibility: 'public',
+            title: i ? `Long Show (Part ${i + 1})` : 'Long Show', duration_seconds: 600, created_at: day(0.5 - i / 100), recording: rec(i + 1) }));
+        const older = Array.from({ length: 11 }, (_, i) => ({ id: 9201 + i, stream_id: 5200 + i, user_id: 3, visibility: 'public',
+            title: `Older ${i + 1}`, duration_seconds: 60, created_at: day(2 + i) }));
+        VODS = [...parts, ...older];
+        media.listVods = async (q = {}, o) => {
+            const out = await plain(q, o);
+            if (!q.include_parts) {
+                const kept = out.vods.length;
+                out.vods = VODS.filter((v) => matches(v, q) && visible(v, q) && !(v.recording && v.recording.seq > 1))
+                    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(q.offset || 0, (q.offset || 0) + (q.limit || 50));
+                out.total -= kept - out.vods.length;
+            }
+            return out;
+        };
+        try {
+            const r = await call('GET', '/api/streams/channel/alice');
+            assert.strictEqual(r.status, 200, r.text.slice(0, 200));
+            const main = asked.find((q) => q.kind === 'vods' && Number(q.user_id) === 3 && q.stream_id == null);
+            assert.ok(main && !main.include_parts, 'the channel page lists recordings, not parts');
+            assert.deepStrictEqual(r.json.vods.map((v) => v.id), [9101, ...older.map((v) => v.id)], 'one row for the recording, every older recording still on the page');
+            const first = r.json.vods[0];
+            assert.strictEqual(first.duration_seconds, 8400, '2h20m, not the first part\'s 10:00');
+            assert.deepStrictEqual((first.recording_parts || []).map((pp) => pp.id), parts.map((pp) => pp.id), 'parts 1 to 14, none dropped');
+            assert.ok(!first.recording_parts_partial, 'every part was read');
+        } finally {
+            VODS = saved; media.listVods = plain;
+        }
+    });
+
     await check('setup hub: the paste task counts the person\'s own pastes', async () => {
         const r = await call('GET', '/api/streams/setup-progress', 3);
         assert.strictEqual(r.status, 200);

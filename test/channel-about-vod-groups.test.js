@@ -109,4 +109,14 @@ assert.ok(html.includes('src="https://img.test/1.jpg"'), 'cover thumbnail comes 
 assert.ok(!html.includes('(Part 5)'), 'no part is shown as a separate card title');
 assert.ok(html.includes('Solo Stream') && html.includes('/watch/vod/601'), 'a single VOD still renders as its own card');
 assert.ok(html.includes('Cooking (Part 2)') && html.includes('Cooking'), 'unidentified rows render separately, never title-merged');
+{
+    // Each part link is a touch target (review Live#1625: they were 29 px high at 390): at least 44 px
+    // tall, and no later rule for the part links takes that away.
+    const css = fs.readFileSync(path.join(root, 'public', 'css', 'features', 'channel.css'), 'utf8');
+    const rules = [...css.matchAll(/(^|[}\s,])\.ch-about-part(?![\w-])[^{]*\{([^}]*)\}/g)].map((m) => m[2]);
+    assert.ok(rules.length, 'the part links have a rule');
+    const heights = rules.map((r) => /(?:^|;|\s)min-height:\s*(\d+)px/.exec(r)).filter(Boolean).map((m) => Number(m[1]));
+    assert.ok(heights.length && heights.every((h) => h >= 44), `part links are at least 44 px tall (${heights.join(', ') || 'no min-height'})`);
+    assert.ok(rules.every((r) => !/(?:^|[;\s])(?:max-)?height:\s*(?!auto)/.test(r)), 'no fixed height caps a part link');
+}
 console.log('channel-about-vod-groups: verified recording identity, chronology, every part inside — ok');
