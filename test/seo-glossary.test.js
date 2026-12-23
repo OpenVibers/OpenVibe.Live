@@ -35,9 +35,9 @@ assert.strictEqual(clean.find((t) => t.id === 'whip').sameAs, 'https://www.wikid
 const noSummary = cleanTerms({ terms: [{ id: 'no-summary', label: 'No summary', url: 'https://openvibe.live/docs/x', summary: '' }] });
 assert.strictEqual(noSummary[0].summary, DEFAULT_SUMMARY, 'a term without a summary gets a plain definition');
 const fixedSummary = cleanTerms({ terms: [{ id: 'vods-clips', label: 'VODs and clips', url: 'https://openvibe.live/docs/vods-and-clips', summary: 'Recordings and clips of every stream' }] });
-assert.ok(!/every stream/i.test(fixedSummary[0].summary) && /JSMPEG streams are not recorded/.test(fixedSummary[0].summary), 'the registry claim that every stream is recorded is corrected');
+assert.ok(!/every stream/i.test(fixedSummary[0].summary) && /recorded streams \(browser, WHIP, RTMP and JSMPEG\)/.test(fixedSummary[0].summary), 'the registry claim that every stream is recorded is corrected');
 const fallbackVods = FALLBACK_TERMS.find((t) => t.id === 'vods-clips');
-assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not recorded/.test(fallbackVods.summary), 'the fallback does not say every stream is recorded');
+assert.ok(!/every stream/i.test(fallbackVods.summary) && /recorded streams \(browser, WHIP, RTMP and JSMPEG\)/.test(fallbackVods.summary), 'the fallback does not say every stream is recorded');
 
 (async () => {
     // The registry client caches by TTL and falls back to the curated Live terms if Network is down.
