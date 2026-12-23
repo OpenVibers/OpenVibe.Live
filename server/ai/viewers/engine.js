@@ -141,6 +141,10 @@ class AiViewersEngineV3 {
     }
     workerForUser(userId) { for (const w of this.workers.values()) if (w.userId === userId) return w; return null; }
 
+    /** Low novelty backoff (plan card 68): off unless the site setting ai_viewers_novelty_backoff is on. */
+    async _noveltyBackoffOn() {
+        try { const v = await db.getSetting('ai_viewers_novelty_backoff'); return v === true || v === 'true' || v === 1 || v === '1'; } catch { return false; }
+    }
     async _killSwitch() { const v = await db.getSetting('ai_viewers_enabled'); return v === false || v === 'false' || v === 0 || v === '0'; }
     /** The global Kill switch, failing closed if its setting cannot be read. */
     async _killActive() { try { return await this._killSwitch(); } catch { return true; } }
@@ -313,6 +317,7 @@ class AiViewersEngineV3 {
                     recentLines: [],                    // normalized last 30 bot lines (dedupe)
                     lastSeenMemoryId: null, lastPeriodicVisionAt: 0,
                     paused: pausedNow,
+                    noveltyBackoff: false,              // site switch ai_viewers_novelty_backoff, read each pass
                     mode: 'normal',
                     stats: { ticks: 0, lines: 0, skips: 0, cost: 0 },
                     startedAt: Date.now(), stopped: false,
@@ -680,6 +685,8 @@ class AiViewersEngineV3 {
         let ms = (active ? s.director_interval_sec : s.idle_interval_sec) * 1000;
         if (w.mode === 'economy') ms *= 1.5;
         if (w.mode === 'replies_only') ms *= 2;
+        // Most of the recent passes' lines were not new: ask the director less often (1 when the switch is off).
+        if (w.scheduler && typeof w.scheduler.intervalFactor === 'function') ms *= w.scheduler.intervalFactor();
         return ms;
     }
     // null = the site's AI; else the streamer's own key in AI, or { none } (quiet) — never the site's AI by accident.
@@ -702,6 +709,8 @@ class AiViewersEngineV3 {
             const st = await budget.status(w.userId);
             if (!await this._stillOwned(w)) return;
             w.mode = st.mode;
+            w.noveltyBackoff = await this._noveltyBackoffOn();
+            if (!this._isCurrent(w)) return;
             const quiet = settingsMod.isQuietNow(s);
             if (w.paused || (quiet && !(s.quiet_allow_replies && hardIntents.length)) || st.mode === 'silent' || !st.active) {
                 w.intents = [];
@@ -808,7 +817,12 @@ class AiViewersEngineV3 {
             lastBot = bot.username;
             out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId: null, threadSpec: raw.thread || null, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
-        const accepted = out.length ? w.scheduler.enqueue(out) : [];
+        const accepted = out.length ? w.scheduler.enqueue(out, { pass: true }) : [];
+        const factor = out.length ? w.scheduler.intervalFactor() : 1;
+        if (factor > 1 && w.scheduler.lastPassLowNovelty()) {
+            const p = w.scheduler.lastPass;
+            await poster.log(w, { event: 'info', reason: `${p.dropped} of ${p.checked} planned line(s) were not new; the director now waits ${factor}x longer` });
+        }
         for (const item of accepted) {
             const n = norm(item.text);
             w.recentLines.push(n); if (w.recentLines.length > 30) w.recentLines.shift();
@@ -956,6 +970,7 @@ class AiViewersEngineV3 {
         const heard = await context.heardBlock(w.stream, w.settings);
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
+            novelty_interval_factor: w.scheduler.intervalFactor(),
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
 

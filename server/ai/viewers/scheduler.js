@@ -7,6 +7,11 @@
 
 function rint(a, b, rand = Math.random) { return a + Math.floor(rand() * (b - a + 1)); }
 
+// Low novelty backoff (plan card 68, AI-MEDIA-02): when most of a director pass's lines are novelty
+// drops, the director is asking too often for a room with nothing new, so its interval doubles per
+// such pass in a row, up to this many times longer. Off unless the worker's noveltyBackoff is true.
+const NOVELTY_BACKOFF_MAX = 4;
+
 class Scheduler {
     constructor(worker, deps) {
         this.worker = worker;           // { streamId, settings, ... }
@@ -26,14 +31,21 @@ class Scheduler {
         this.lastBot = null;
         this.timer = null;
         this.stopped = false;
+        this.lastPass = null;           // { checked, dropped } novelty counts of the last director pass
+        this.lowNoveltyPasses = 0;      // director passes in a row where most checked lines were dropped
     }
 
     settings() { return this.worker.settings || {}; }
 
-    /** Queue planned lines (from a director pass). Returns the queued items accepted. */
-    enqueue(lines, { basePrio = 1 } = {}) {
+    /**
+     * Queue planned lines. Returns the queued items accepted. `pass: true` marks a director pass:
+     * its novelty drops are counted for the interval backoff (a quick reply is not a pass).
+     */
+    enqueue(lines, { basePrio = 1, pass = false } = {}) {
         const now = this.now();
         let accepted = [];
+        let checked = 0;
+        let dropped = 0;
         for (const l of lines) {
             // Only a verified direct answer to the streamer (replyToId grounded in a real
             // streamer message) is exempt from the novelty check; the target label alone
@@ -41,8 +53,9 @@ class Scheduler {
             // Exempt lines are still noted pending, so no bot echoes the answer back.
             const verifiedStreamer = l.target === 'streamer' && l.replyToId != null && l.replyToId !== '';
             if (!verifiedStreamer) {
+                checked++;
                 const verdict = this.novelty.check(l.text, { bot: l.bot, target: l.target });
-                if (!verdict.ok) { this.deps.dropped && this.deps.dropped(l, verdict.reason); continue; }
+                if (!verdict.ok) { dropped++; this.deps.dropped && this.deps.dropped(l, verdict.reason); continue; }
             }
             const noveltyId = this.novelty.notePending(l.text, l.bot);
             const jitter = rint(0, 2500, this.rand);
@@ -59,8 +72,25 @@ class Scheduler {
             this.queue = kept;
             accepted = accepted.filter((q) => kept.includes(q));
         }
+        if (pass) this._notePass(checked, dropped);
         this._arm();
         return accepted;
+    }
+
+    _notePass(checked, dropped) {
+        this.lastPass = { checked, dropped };
+        if (!checked) return;   // only verified streamer answers: says nothing about the room's novelty
+        if (dropped * 2 > checked) this.lowNoveltyPasses = Math.min(this.lowNoveltyPasses + 1, 10);
+        else this.lowNoveltyPasses = 0;
+    }
+
+    /** Whether the last director pass had most of its checked lines dropped as not new. */
+    lastPassLowNovelty() { const p = this.lastPass; return !!(p && p.checked && p.dropped * 2 > p.checked); }
+
+    /** How many times longer the director should wait (1 = normal; 1 whenever the switch is off). */
+    intervalFactor() {
+        if (this.worker.noveltyBackoff !== true || !this.lowNoveltyPasses) return 1;
+        return Math.min(NOVELTY_BACKOFF_MAX, 2 ** this.lowNoveltyPasses);
     }
 
     /** Drop everything not yet posted (config change / pause / stop). */
