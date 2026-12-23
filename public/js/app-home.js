@@ -1898,7 +1898,8 @@ function loadHomeFeedGlimpse() {
     if (state.scope === scope) return;
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
-    const wide = window.matchMedia('(min-width: 700px)');
+    // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
+    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -1906,7 +1907,7 @@ function loadHomeFeedGlimpse() {
     };
     const mount = async () => {
         if (!near || !live()) return;
-        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
@@ -1948,6 +1949,7 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
     wait();
     const start = () => { if (!near && live()) { near = true; void mount(); } };
