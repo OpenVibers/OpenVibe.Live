@@ -412,5 +412,19 @@ assert.deepStrictEqual(calls.pop(), [0, 6030], 'a click there goes on to the nex
     assert.equal(els['dvr-progress-fill'].style.width, '100%');
     assert.equal(els['dvr-time-display'].hidden, true);
 
+    // A genuine reset (review of #1623): the display edge's tracker lives on dvrState, and a new DVR session (another
+    // stream, within a minute of the last one's edge) must start from its own clock. Before destroyDVR cleared it, the
+    // old stream's edge was carried over and slewed in 1 s a poll: the bar stood ~39 s short of stream B's live edge for
+    // minutes, so its right end said "Live edge" while a click there landed 39 s behind.
+    vm.runInContext(extract('destroyDVR'), ctx);
+    els['dvr-time-display'].style = {};
+    set({ active: true, isLive: false, streamId: 'A', epoch: 3, duration: 600, seekable: true, hlsUrl: 'https://media.test/v/8001/dvr.m3u8', vodFile: null, earlier: [], activeAt: 0, playingPart: null, recorded: 300, serverNow: 600, serverNowAt: Date.now() });
+    near(vm.runInContext('_dvrSpan().total', ctx), 600, 0.5);
+    vm.runInContext('destroyDVR(); Object.assign(dvrState, { epoch: dvrState.epoch + 1, streamId: "B", active: true, isLive: false, seekable: true, hlsUrl: "https://media.test/v/8002/dvr.m3u8", activeAt: 0, recorded: 300, serverNow: 640, serverNowAt: Date.now() });', ctx);
+    near(vm.runInContext('_dvrSpan().total', ctx), 640, 0.5);
+    video.currentTime = 160;
+    ctx.updateDVRUI();
+    near(parseFloat(els['dvr-progress-fill'].style.width), 25, 0.1);
+
     console.log('player dvr parts: ok');
 })().catch((e) => { console.error(e); process.exit(1); });
