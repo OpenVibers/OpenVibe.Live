@@ -351,7 +351,7 @@
         if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
         signal.throwIfAborted();
         const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
-        const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
+        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
         const canvas = document.createElement('canvas');
         media.appendChild(canvas);
         const player = new JSMpeg.Player(url, { canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
