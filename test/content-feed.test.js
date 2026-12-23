@@ -87,6 +87,15 @@ media.listClips = async (q = {}) => {
     return { clips: rows.slice(q.offset || 0, (q.offset || 0) + (q.limit || 50)), total: rows.length };
 };
 
+// What the AI made follows its recording as it is now (server/media-proxy/recording-shown.js): Media is asked one VOD
+// at a time, and a caught-live frame or a recap follows the stream's recorded parts.
+media.getVod = async (id) => {
+    const v = VODS.find((x) => x.id === Number(id));
+    if (!v) throw new media.MediaApiError('Not found', 404);
+    return { ...v };
+};
+await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 600, 1)", [streamId]);
+
 // ── OpenVibe.Community stand-in ──
 const pastesClient = require('../server/pastes-client');
 const paste = (slug, mins, extra = {}) => ({ id: slug.length, slug, origin: 'user', type: 'paste', title: `Paste ${slug}`, content: `print("${slug}")`, language: 'python', visibility: 'public', burn_after_read: false, views: 0, likes: 0, username: 'bob', display_name: 'Bob', avatar_url: 'https://media.test/a/bob.png', owner_subject: sid(4), created_at: at(mins), ...extra });
