@@ -32,7 +32,8 @@ const CHECK_MS = 5 * 60 * 1000;      // how often the job looks for a due day
 const MIN_TAKES = 1;                 // one take is a day: the card says what was said, and grows with the day
 const MAX_TAKES = 30;                // the workflow takes at most 30 takes
 const MAX_FETCH = 400;               // a very busy day is sampled, not read whole
-const CARD_VERSION = 2;              // 2: the day's takes are listed for the model, and a card that denies them is dropped
+const CARD_VERSION = 3;              // 2: the day's takes are listed for the model, and a card that denies them is dropped;
+                                     // 3: the card lists every take it was written from (take_ids), and is served only while all are public
 const KEY = (date) => `rundown_today:${date}`;
 const PENDING = 'rundown_withdrawn:';        // app_state: a day whose summaries owe a clean-up (markWithdrawn)
 const PENDING_VOD = 'rundown_forget_vod:';   // app_state: a deleted VOD whose write-up could not be dropped (media-proxy/purge.js)
@@ -72,7 +73,7 @@ function cardInput(date, items) {
     return {
         date,
         takes: items.map((t) => ({
-            take_id: Number(t.id), streamer: t.channel && t.channel.username ? t.channel.username : 'someone',
+            take_id: Number(t.id), streamer: nameOf(t) || 'someone',
             when: t.time || null, topic: t.topic && t.topic.title ? t.topic.title : null,
             what: t.what || null, take: t.take || null,
         })),
@@ -119,6 +120,7 @@ function enrich(out, items, total) {
             line: h.line,
             stream_id: Number(t.stream_id),
             username: t.channel && t.channel.username ? t.channel.username : null,
+            display_name: nameOf(t),
             topic: t.topic && t.topic.title ? t.topic.title : null,
             url: takeUrl(t.stream_id, h.take_id),
         });
@@ -127,18 +129,47 @@ function enrich(out, items, total) {
     return { ...out, highlights };
 }
 
-/**
- * The stored card for that UTC day, or null. Served only while every take it was written from is still public
- * (day.sources): a card that read a take since deleted or made private, or one that does not list its takes, is not.
- */
-async function get(date) {
+/** The stored card for that UTC day, or null. */
+async function storedCard(date) {
     if (!date) return null;
     try {
         const raw = await db.getSetting(KEY(date));
         const card = raw ? JSON.parse(raw) : null;
         if (!(card && card.status === 'ready' && card.version === CARD_VERSION && card.date === date)) return null;
-        return Array.isArray(card.take_ids) && await day.sourcesPublic(card.take_ids) ? card : null;
+        return card;
     } catch { return null; }
+}
+
+async function get(date) {
+    return withNames(await storedCard(date));
+}
+
+/** The ids of the takes a card was written from (its headline and summary may draw on any of them). */
+function takeIds(items) {
+    return [...new Set((items || []).map((t) => Number(t && t.id)).filter((n) => Number.isInteger(n) && n > 0))];
+}
+
+/**
+ * 12-20 review: a card written before names were carried (or a person renamed since) still said "alexdn". 12-21 review: a
+ * handle can change hands, so a highlight is credited to its take's owner by account id (rundown_segments.user_id), with
+ * the name they set now. The summary and headline are the approved words as stored: they are not rewritten here and no
+ * AI is asked. 12-21 second review: the headline and summary can draw on any of the (up to 30) takes the card was written
+ * from, not only its three highlights, so the card is served (JSON and server-rendered alike) only while every one of
+ * them is still there and public: one withdrawn or deleted take withholds the whole card until the desk writes the next.
+ */
+async function withNames(card) {
+    if (!card) return null;
+    const hs = Array.isArray(card.highlights) ? card.highlights : [];
+    if (!Array.isArray(card.take_ids) || !card.take_ids.length) return null;
+    const ids = [...new Set([...card.take_ids, ...hs.map((h) => h && h.take_id)].map(Number))];
+    if (ids.some((n) => !Number.isInteger(n) || n <= 0)) return null;
+    const rows = await day.highlightCredits(card.date, ids).catch(() => null);
+    if (!rows || rows.length !== ids.length || rows.some((row) => !row.username)) return null;
+    const byTake = new Map(rows.map((row) => [Number(row.id), row]));
+    return { ...card, highlights: hs.map((h) => {
+        const who = byTake.get(Number(h.take_id));
+        return { ...h, username: who.username, display_name: who.display_name?.trim() || who.username };
+    }) };
 }
 
 async function siteOn() {
@@ -148,17 +179,18 @@ async function aiOn() {
     try { const llm = require('../ai/llm'); return await llm.isEnabled() && await llm.bulkWithinBudget(); } catch { return false; }
 }
 
-/** The takes a card was written from, so deleting one of them can find the card (forgetTakes). */
-const takeIds = (items) => (items || []).map((t) => Number(t && t.id)).filter((id) => Number.isInteger(id) && id > 0);
+/** The name a streamer set for themselves (12-20, the owner: "doesn't always use my set display name … throughout"): the AI
+ *  card and its fallback wrote "alex talked about …" from the username. */
+function nameOf(t) { return (t && t.channel && (t.channel.display_name || t.channel.username)) || null; }
 
 /** A card from today's takes themselves, used only when the AI answers nothing usable: honest, if plainer. */
 function fallbackCard(date, items, total, now, latest) {
     const sample = sampleTakes(items, 3);
-    const who = [...new Set(items.map((t) => t.channel && t.channel.username).filter(Boolean))].slice(0, 4);
+    const who = [...new Set(items.map((t) => nameOf(t)).filter(Boolean))].slice(0, 4);
     const topics = [...new Set(items.map((t) => t.topic && t.topic.title).filter(Boolean))].slice(0, 3);
     const headline = clamp(topics.length ? topics.slice(0, 2).join(' and ') : `${who.join(', ') || 'Today'} on the Rundown`, 100);
     const sentences = sample.map((t) => {
-        const name = (t.channel && t.channel.username) || 'A streamer';
+        const name = nameOf(t) || 'A streamer';
         const about = t.topic && t.topic.title ? ` talked about ${t.topic.title}` : ' was on';
         const said = t.take || t.what;
         return said ? `${name}${about}: ${said}` : `${name}${about}.`;
@@ -167,10 +199,10 @@ function fallbackCard(date, items, total, now, latest) {
     if (!headline || !summary || explicit.isExplicit(headline, summary, ...sample.map((t) => t.take || t.what || ''))) return null;
     const highlights = sample.map((t) => ({
         take_id: Number(t.id), line: clamp(t.take || t.what, 240), stream_id: Number(t.stream_id),
-        username: (t.channel && t.channel.username) || null, topic: (t.topic && t.topic.title) || null,
+        username: (t.channel && t.channel.username) || null, display_name: nameOf(t), topic: (t.topic && t.topic.title) || null,
         url: takeUrl(t.stream_id, t.id),
     })).filter((h) => h.line);
-    return { status: 'ready', version: CARD_VERSION, written_by: 'live', date, headline, summary, highlights, generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length, take_ids: takeIds(items) };
+    return { status: 'ready', version: CARD_VERSION, written_by: 'live', date, headline, summary, highlights, take_ids: takeIds(items), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length };
 }
 
 /**
@@ -184,8 +216,9 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     if (!ai && !await aiOn()) { console.log('[Rundown] today: AI is off or over its daily budget'); return null; }
     const { takes, total } = await takesFor(date);
     const latest = takes.reduce((n, t) => Math.max(n, Number(t.id) || 0), 0);
-    const stored = await get(date);
-    if (!force && !isDue(stored, { now, total, latest_take_id: latest })) return stored;
+    // Withdrawal affects publication, but does not reset the writing budget.
+    const stored = await storedCard(date);
+    if (!force && !isDue(stored, { now, total, latest_take_id: latest })) return withNames(stored);
     const sample = sampleTakes(takes);
     const input = cardInput(date, sample);
     let out = null;
@@ -194,7 +227,7 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     if (!out) { console.log(`[Rundown] today: no AI answer for ${date}`); return null; }
     const text = cardText(out);
     const card = text
-        ? { status: 'ready', version: CARD_VERSION, written_by: 'ai', date, ...enrich(text, sample, total), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length, take_ids: takeIds(sample) }
+        ? { status: 'ready', version: CARD_VERSION, written_by: 'ai', date, ...enrich(text, sample, total), take_ids: takeIds(sample), generated_at: now, latest_take_id: latest, take_count: total, take_sample: sample.length }
         : fallbackCard(date, sample, total, now, latest);
     if (!card) { console.log(`[Rundown] today: the AI answer for ${date} was filtered and the takes cannot make a card`); return null; }
     if (!text) console.log(`[Rundown] today: no usable AI answer for ${date}; wrote the card from its takes`);
@@ -310,7 +343,7 @@ function ssrHtml(card) {
     const rows = (card.highlights || []).map((h) => kit.row({
         href: h.url || takeUrl(h.stream_id, h.take_id),
         title: h.line,
-        sub: [h.username, h.topic].filter(Boolean).join(' · '),
+        sub: [h.display_name || h.username, h.topic].filter(Boolean).join(' · '),
     }));
     return kit.section({
         title: "Today's rundown", icon: 'spark', note: card.written_by === 'live' ? 'From today’s takes.' : 'Written by AI from today’s takes.',

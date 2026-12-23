@@ -33,9 +33,23 @@ async function forgetSummaries(segs) {
     catch (err) { console.warn('[Rundown] the day summaries of deleted takes are cleared at the next check:', err.message); return 0; }
 }
 
+/**
+ * A topic page rewrite kept for later (server/rundown/desk.js, RUNDOWN_TOPIC_BATCH) was asked from takes that are
+ * being deleted: it is cancelled and its kept input and snapshot blanked now, so its answer is never applied and its
+ * words never sent to AI again. The desk asks AI to cancel the run on its next pass. → rows cancelled
+ */
+async function cancelTopicJobs(topicIds) {
+    const ids = [...new Set((topicIds || []).map(Number).filter(Boolean))];
+    if (!ids.length) return 0;
+    const rows = await db.all(`UPDATE rundown_ai_jobs SET status = 'cancelled', input = '{}'::jsonb, context = '{}'::jsonb, updated_at = ?
+        WHERE kind = 'topic' AND item_id = ANY(?) AND status IN ('pending', 'fallback') RETURNING item_id`, [Date.now(), ids]);
+    return rows.length;
+}
+
 /** The topics these takes were filed under, recounted; a topic left with nothing is removed. */
 async function recountTopics(topicIds) {
     const ids = [...new Set((topicIds || []).map(Number).filter(Boolean))];
+    await cancelTopicJobs(ids);
     for (const id of ids) {
         await db.run(`UPDATE rundown_topics SET
             takes = (SELECT COUNT(*) FROM rundown_segments WHERE topic_id = ? AND status = 'live'),
@@ -134,4 +148,4 @@ async function restore(streamId, user) {
     return { restored: true, stream_id: id };
 }
 
-module.exports = { receipt, recountTopics, deleteTake, deleteEpisode, deleteAll, restore, markDeleted, forgetShare };
+module.exports = { receipt, cancelTopicJobs, recountTopics, deleteTake, deleteEpisode, deleteAll, restore, markDeleted, forgetShare };
