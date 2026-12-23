@@ -303,12 +303,28 @@ async function _channelSectionMeta(username, section, page, identity) {
 const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
-/** The account behind /@<name>: its channel row, or just the account when it has none yet. */
+// The account is the one read a channel page, its twin and its feeds cannot do without: when the database has not
+// answered it in ACCOUNT_WAIT_MS, they answer 503 "try again" at once instead of holding the request (plan 79 OPS-06).
+// A late answer is dropped; nothing is cached from it.
+const ACCOUNT_WAIT_MS = 1500;
+class ChannelAccountTimeout extends Error {
+    constructor() { super('channel account lookup timed out'); this.name = 'ChannelAccountTimeout'; this.status = 503; }
+}
+function _accountWithin(read) {
+    let timer;
+    const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new ChannelAccountTimeout()), ACCOUNT_WAIT_MS); });
+    return Promise.race([read(), late]).finally(() => clearTimeout(timer));
+}
+
+/** The account behind /@<name>: its channel row, or just the account when it has none yet. Throws ChannelAccountTimeout. */
 async function _channelAccount(username, identity) {
-    let ch = null;
-    try { ch = identity ? await db.getPublicChannelByUserId(identity.userId) : await db.getChannelByUsername(username); } catch { ch = null; }
-    let user = null;
-    try { user = await db.getUserById(identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id); } catch { user = null; }
+    const { ch, user } = await _accountWithin(async () => {
+        let ch = null;
+        try { ch = identity ? await db.getPublicChannelByUserId(identity.userId) : await db.getChannelByUsername(username); } catch { ch = null; }
+        let user = null;
+        try { user = await db.getUserById(identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id); } catch { user = null; }
+        return { ch, user };
+    });
     if (identity && (!user || user.username.toLowerCase() !== username.toLowerCase()
         || (ch && (ch.user_id !== identity.userId || ch.username.toLowerCase() !== username.toLowerCase())))) return null;
     if (!ch && !user) return null;
@@ -1280,9 +1296,10 @@ function render(meta, urlPath) {
  * the home page must not claim to be it:
  *   404 → "Page not found", robots noindex, no canonical, no og:url, no structured data, and a
  *         not-found body for readers without JavaScript;
+ *   503 → the same, titled "Try again in a moment", with a link back to `retryUrl` (sendChannelUnavailable);
  *   200 → the home canonical and og:url dropped (a channel slot, /@user/<slot>, names /@user).
  */
-async function shellHtml(urlPath, status) {
+async function shellHtml(urlPath, status, retryUrl = null) {
     let html = _base();
     if (!html) return null;
     const p = String(urlPath || '/');
@@ -1296,7 +1313,7 @@ async function shellHtml(urlPath, status) {
         .replace(/\s*<link\s+rel=["']canonical["'][^>]*>/ig, '')
         .replace(/\s*<meta\s+property=["']og:url["'][^>]*>/ig, '')
         .replace(/\s*<meta\s+name=["']twitter:url["'][^>]*>/ig, '');
-    if (status === 404) {
+    if (status === 404 || status === 503) {
         head = head
             .replace(/\s*<title>[\s\S]*?<\/title>/i, '')
             .replace(/\s*<meta\s+name=["']description["'][^>]*>/ig, '')
@@ -1304,6 +1321,11 @@ async function shellHtml(urlPath, status) {
             .replace(/\s*<meta\s+property=["']og:[^"']*["'][^>]*>/ig, '')
             .replace(/\s*<meta\s+name=["']twitter:[^"']*["'][^>]*>/ig, '')
             .replace(/\s*<script type="application\/ld\+json">[\s\S]*?<\/script>/ig, '');
+        if (status === 503) {
+            // The channel's account did not load in time (ChannelAccountTimeout): the navigation and a way to try again.
+            head += `\n    <title>Try again in a moment — ${SITE_NAME}</title>\n    <meta name="robots" content="noindex">\n    ${NOJS_STYLE}\n`;
+            return _prerender(head + rest, `<h1>Try again in a moment</h1><p>This page could not be loaded just now.</p><p><a href="${esc(retryUrl || p)}">Try again</a> · <a href="/">Go to the home page</a></p>`);
+        }
         head += `\n    <title>Page not found — ${SITE_NAME}</title>\n    <meta name="description" content="There is nothing at this address on ${SITE_NAME}.">\n    <meta name="robots" content="noindex">\n    ${NOJS_STYLE}\n`;
         return _prerender(head + rest, `<h1>Page not found</h1><p>There is nothing at this address on ${SITE_NAME}. It may have been deleted or made private, or the link may be mistyped.</p><p><a href="/">Go to the home page</a></p>`);
     }
@@ -1463,13 +1485,28 @@ async function middleware(req, res, next) {
         if (!fallback) return next();
         await send({ html: fallback, at, ttl: 0 });
     } catch (e) {
+        if (e instanceof ChannelAccountTimeout) return await sendChannelUnavailable(req, res, p);
         console.warn('[SEO] render failed for', p, '-', e.message);
         return next();
     }
+}
+
+/** 503 for a channel whose account did not load in time: the shell with the navigation and "Try again", never cached. */
+async function sendChannelUnavailable(req, res, p) {
+    console.warn('[SEO] channel account lookup timed out for', p);
+    let html = null;
+    // "Try again" reloads this address (its ?section= and ?page=), never one on another host (//… or /\…).
+    const here = String(req.originalUrl || '');
+    try { html = await shellHtml(p, 503, /^\/(?![/\\])/.test(here) ? here : p); } catch { html = null; }
+    res.status(503).set('Retry-After', '30').set('Cache-Control', 'no-store');
+    if (!html) return res.type('text/plain').send('This page could not be loaded just now. Try again in a moment.');
+    setRobotsHeader(res, html);
+    res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
+    return res.type('html').send(html);
 }
 
 // _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
