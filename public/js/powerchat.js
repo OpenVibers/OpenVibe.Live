@@ -60,7 +60,7 @@
                                 <button onclick="powerchatTestKind('channel_points', this)"><i class="fa-solid fa-coins"></i> Channel-points redeem</button>
                                 <button onclick="powerchatTestKind('host', this)"><i class="fa-solid fa-tower-broadcast"></i> Host alert</button>
                                 <button onclick="powerchatTestKind('chat', this)"><i class="fa-solid fa-comment"></i> Chat message</button>
-                                <button onclick="powerchatTestKind('view-count', this)"><i class="fa-solid fa-eye"></i> Viewer-count chip</button>
+                                <button onclick="powerchatTestKind('view-count', this)"><i class="fa-solid fa-user-group"></i> Viewer-count chip</button>
                             </div>
                         </div>
                     </div>
