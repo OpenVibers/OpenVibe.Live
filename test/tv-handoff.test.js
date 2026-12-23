@@ -99,6 +99,14 @@ const tick = () => new Promise((r) => setImmediate(r));
         assert.strictEqual(handoff.handoffUrl('not a url'), null);
     });
 
+    await check('a path that starts with // stays on this site: the code never names another host', () => {
+        assert.strictEqual(handoff.handoffUrl('https://openvibe.live//evil.example/login'), 'https://openvibe.live//evil.example/login');
+        assert.strictEqual(handoff.handoffUrl('https://openvibe.live/\\evil.example/login?t=5&x=1'), 'https://openvibe.live//evil.example/login?t=5');
+        for (const href of ['https://openvibe.live//evil.example/', 'https://openvibe.live///evil.example', 'http://localhost:3000//a.b/c']) {
+            assert.strictEqual(new URL(handoff.handoffUrl(href)).origin, new URL(href).origin, href);
+        }
+    });
+
     await check('the code is made by Shared\'s ov-qr.js, dark on white, from the clean link', () => {
         const link = handoff.handoffUrl('https://openvibe.live/@ann?token=x');
         const svg = handoff.qrMarkup(link, OVQR);
@@ -161,6 +169,41 @@ const tick = () => new Promise((r) => setImmediate(r));
         doc.querySelector('button.ov-tv-handoff-btn').click();
         win.on.popstate.forEach((f) => f());
         assert.ok(!dlg.open, 'Back to another page closes it');
+    });
+
+    await check('a page that rewrites its address while ov-qr.js loads still gets the code for the link it shows', async () => {
+        let release;
+        const { doc, win } = fakePage({ href: 'https://openvibe.live/broadcast', qr: OVQR });
+        win.ov.load = () => new Promise((r) => { release = () => { win.OVQR = OVQR; r(); }; });
+        handoff.install(doc);
+        doc.querySelector('button.ov-tv-handoff-btn').click();
+        win.location.href = 'https://openvibe.live/@ann/studio';   // showStudioAddress()'s replaceState: no popstate
+        release();
+        await tick();
+        const dlg = doc.querySelector('dialog.ov-tv-handoff');
+        const link = dlg.querySelector('p.ov-tv-handoff-link').textContent;
+        assert.strictEqual(link, 'openvibe.live/broadcast');
+        assert.strictEqual(dlg.querySelector('div.ov-tv-handoff-art').innerHTML, handoff.qrMarkup('https://openvibe.live/broadcast', OVQR),
+            'the code matches the link under it, not "Making the code…" for good');
+    });
+
+    await check('an earlier press that finishes late never draws over a later one', async () => {
+        const pending = [];
+        const { doc, win } = fakePage({ href: 'https://openvibe.live/@ann' });
+        win.ov.load = () => new Promise((r) => pending.push(() => { win.OVQR = OVQR; r(); }));
+        handoff.install(doc);
+        const btn = doc.querySelector('button.ov-tv-handoff-btn');
+        btn.click();
+        const dlg = doc.querySelector('dialog.ov-tv-handoff');
+        dlg.close();
+        win.location.href = 'https://openvibe.live/@bob';
+        btn.click();
+        pending[1]();
+        await tick();
+        pending[0]();
+        await tick();
+        assert.strictEqual(dlg.querySelector('div.ov-tv-handoff-art').innerHTML, handoff.qrMarkup('https://openvibe.live/@bob', OVQR));
+        assert.strictEqual(dlg.querySelector('p.ov-tv-handoff-link').textContent, 'openvibe.live/@bob');
     });
 
     await check('a page that must not be shared says so and draws no code', async () => {

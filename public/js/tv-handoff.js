@@ -26,7 +26,11 @@
             try { p = decodeURIComponent(part); } catch { return null; }
             if (KEY_PART.test(p)) return null;
         }
-        const out = new URL(u.pathname, u.origin);
+        // The page's own URL without its query and #part. Never new URL(pathname, origin): a path that starts with //
+        // (openvibe.live//evil.example/x answers the shell) would be read as another host's address.
+        const out = new URL(u.href);
+        out.search = '';
+        out.hash = '';
         const t = u.searchParams.get('t');
         if (t && TIME.test(t)) out.searchParams.set('t', t);
         return out.href;
@@ -88,6 +92,8 @@
         const dlg = dialogOf(doc, (e) => (tv.isBackKey ? tv.isBackKey(e) : e.key === 'GoBack'));
         const art = dlg.querySelector('.ov-tv-handoff-art'), linkEl = dlg.querySelector('.ov-tv-handoff-link');
         const link = handoffUrl(win.location.href);
+        const press = (dlg.__ovPress || 0) + 1;
+        dlg.__ovPress = press;
         art.replaceChildren();
         linkEl.textContent = link ? shownLink(link) : '';
         art.setAttribute('aria-label', link ? `A QR code for ${shownLink(link)}` : 'No QR code');
@@ -95,7 +101,9 @@
         else {
             art.textContent = 'Making the code…';
             loadQr(win).then((OVQR) => {
-                if (handoffUrl(win.location.href) !== link) return;   // the page changed meanwhile
+                // A later press owns the dialog now. Not "the address changed": a page that rewrites its own address
+                // (/broadcast → /@name/studio) would leave "Making the code…" up for good under the link it shows.
+                if (dlg.__ovPress !== press) return;
                 const markup = qrMarkup(link, OVQR);
                 if (markup) art.innerHTML = markup;   // made by ov-qr.js from the link, which it escapes
                 else art.textContent = 'The code could not be made. Type the address below instead.';
