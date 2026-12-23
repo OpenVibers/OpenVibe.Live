@@ -132,8 +132,36 @@ const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H
     await post(renewed);
     assert.deepStrictEqual(subAlerts[1], [3, { subscriberName: 'Ann', externalId: `billing:${renewed.payload.transaction_id}`, isResub: true, tier: '1' }], 'a Vibes renewal is a resub');
     assert.strictEqual(sent.length, 1, 'a renewal notifies nobody');
-    await post(settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, provider: null, metadata: { renewal: false } }));
-    assert.strictEqual(subAlerts.length, 2, 'a first Vibes-paid period is still left to the subscribe route');
+    // A first Vibes-paid period goes too, with the id the subscribe route uses, so PowerChat keeps one alert. The route
+    // alone is not enough: when Billing's answer to it times out after Billing settled, the route sends nothing (it
+    // threw, and the retry is a replay), and this event is the only one left.
+    const firstVibes = settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, provider: null, metadata: { renewal: false, tier: 1 } });
+    await post(firstVibes);
+    assert.deepStrictEqual(subAlerts[2], [3, { subscriberName: 'Ann', externalId: `billing:${firstVibes.payload.transaction_id}`, isResub: false, tier: '1' }],
+        'switch on: a first Vibes-paid period reaches PowerChat even when the subscribe route could not send it');
+    assert.strictEqual(sent.length, 1, 'and its subscriber, told on the page, is not told again');
+
+    // A slow PowerChat holds nothing of Live's own: the overlay feed's "X subscribed" goes out while the PowerChat call
+    // is still open (PowerChat's 429 Retry-After waits, or an answer that never comes, held it before).
+    const overlay = require('../server/overlay/overlay-alerts');
+    const realEmit = overlay.emit;
+    const fed = [];
+    overlay.emit = async (a) => { fed.push(a.naturalKey); };
+    const pcPlatform = require('../server/integrations/powerchat-platform');
+    const realForward = pcPlatform.forwardSubscription;
+    let release;
+    let pcOpen;
+    const pcCalled = new Promise((r) => { pcOpen = r; });
+    pcPlatform.forwardSubscription = (streamerId, o) => { subAlerts.push([streamerId, o]); pcOpen(); return new Promise((r) => { release = r; }); };
+    const slow = settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, provider: 'stripe', metadata: { renewal: false, tier: 1 } });
+    const applying = events.apply(slow);
+    await pcCalled;
+    await new Promise((r) => setImmediate(r));
+    assert.deepStrictEqual(fed, [`sub:${slow.payload.transaction_id}`], 'the overlay alert does not wait for PowerChat');
+    release();
+    assert.strictEqual(await applying, 'applied');
+    pcPlatform.forwardSubscription = realForward;
+    overlay.emit = realEmit;
 
     // The subscribe route keys its alert by the same Billing id, so the route and the settled event of one
     // transaction (a Vibes subscription bought again while past due is a renewal) are one alert on PowerChat.
