@@ -203,12 +203,15 @@ async function authenticateApiToken(rawToken) {
  *
  * Scopes were stored and shown in the token UI but never checked, so a "read" chat-bot token could
  * cash out, delete VODs, or — held by an admin — call every /api/admin route. The rule now:
- *   - money, staff and credential routes refuse API tokens outright;
+ *   - money, staff and credential routes refuse API tokens outright (a money route outside these prefixes, such as
+ *     restream places' buy and stop, is listed by its own path; money-authority.guardWrite refuses tokens too, and a
+ *     paid media request refuses them in media-queue.addRequest);
  *   - reads (GET/HEAD) need any scope;
  *   - writes need the scope that covers the area, and areas with no scope refuse tokens.
  * Session (JWT) auth is unaffected.
  */
-const TOKEN_DENIED_PREFIXES = ['/api/admin', '/api/mod', '/api/funds', '/api/payments', '/api/auth/stream-key', '/api/auth/tokens', '/api/cosmetics', '/api/analytics'];
+const TOKEN_DENIED_PREFIXES = ['/api/admin', '/api/mod', '/api/funds', '/api/payments', '/api/auth/stream-key', '/api/auth/tokens', '/api/cosmetics', '/api/analytics',
+    '/api/restream/places/buy', '/api/restream/places/stop'];
 const TOKEN_WRITE_SCOPES = [
     ['/api/chat', ['chat']], ['/api/dm', ['chat']], ['/api/emotes', ['chat']], ['/api/sounds', ['chat']], ['/api/tts', ['chat']],
     ['/api/streams', ['stream']], ['/api/restream', ['stream']], ['/api/robotstreamer', ['stream']], ['/api/thumbnails', ['stream']],
