@@ -21,7 +21,9 @@ const db = require('../server/db/database');
 
 (async () => {
     await db.initDb();
-    const mk = async (username) => { await db.createUser({ username, email: `${username}@x`, password_hash: 'x', display_name: username, stream_key: username.padEnd(32, '0') }); return (await db.get('SELECT id FROM users WHERE username = ?', [username])).id; };
+    // A database kept from an earlier run already has these people: each run's names are its own.
+    const run = Date.now().toString(36).slice(-5);
+    const mk = async (base) => { const username = `${base}_${run}`; await db.createUser({ username, email: `${username}@x`, password_hash: 'x', display_name: username, stream_key: username.padEnd(32, '0') }); return (await db.get('SELECT id FROM users WHERE username = ?', [username])).id; };
     // Live keeps these stamps as UTC text (ov_now()), whatever the session's time zone.
     const at = "to_char((now() AT TIME ZONE 'UTC') - make_interval(mins => ?), 'YYYY-MM-DD HH24:MI:SS')";
     const stream = async (uid, { live = false, startedAgo, endedAgo = null, broadcast = null }) => Number((await db.run(
