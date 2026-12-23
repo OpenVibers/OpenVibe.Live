@@ -110,7 +110,8 @@ const advance = (ms) => { nowOffset += ms; };
         await wait(50);
         const shapes = (await history.forStream(sid)).shapes;
         assert.deepStrictEqual(shapes.map((s) => [s.width, s.height, s.vod_id]), [[720, 1280, 6026], [960, 540, 6026]]);
-        assert.ok(shapes.every((s) => s.at >= 1599 && s.at <= 1603), `in stream time (${shapes.map((s) => s.at)})`);
+        const nowS = (Date.now() - startMs) / 1000;   // seconds into the stream now: a busy machine gets here late (1603.8 on 12-22)
+        assert.ok(shapes.every((s) => s.at >= 1599 && s.at <= nowS + 0.1), `in stream time (${shapes.map((s) => s.at)}, now ${nowS})`);
     });
 
     await check('a reconnect is kept with its gap', async () => {
