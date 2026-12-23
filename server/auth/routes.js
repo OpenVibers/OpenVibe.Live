@@ -590,13 +590,17 @@ router.post('/logout', (req, res) => {
 });
 
 // Sign-out-everywhere chain from openvibe.network: clear this site's cookies and hand the
-// browser back. The page-side localStorage copy is cleared by the tiny page below.
+// browser back. The page-side localStorage copy is cleared by the tiny page below. The page also forgets the small
+// player's video in this tab (sessionStorage 'ov-mini', Shared's mini.js; plan 216): a video carried here from another
+// OpenVibe site, or kept here for Back, never outlasts the sign-out, even when no page of this site loads before the
+// next sign-in. Its own try: a refused localStorage does not keep it.
 router.get('/logout', (req, res) => {
     clearSessionCookies(res);
     const next = safeNext(req.query.next);
     res.set('Cache-Control', 'no-store');
     res.type('html').send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Signing out…</title></head><body><script>
 try { ['token','ov_token','openvibe_accounts','openvibe_active_account','openvibe_anon_token'].forEach(function(k){ localStorage.removeItem(k); }); localStorage.setItem('ov_sso_hint','guest'); } catch (e) {}
+try { sessionStorage.removeItem('ov-mini'); } catch (e) {}
 location.replace(${JSON.stringify(next)});
 </script><noscript><a href="${next.replace(/"/g, '&quot;')}">Continue</a></noscript></body></html>`);
 });
