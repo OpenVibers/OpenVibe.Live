@@ -4285,8 +4285,11 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
 @media (any-pointer: coarse) and (max-width: 420px) {
     .bcs .bcs-top .bcs-health-t { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
+/* 12-22: End now carries its stop mark (8 px and a 6 px gap), so under 380 px the LIVE pill, End and the bar's sides give
+   that room back and the count stays on the top row at 320 (the targets stay 44 px, End keeps its word). */
 @media (any-pointer: coarse) and (max-width: 379px) {
-    .bcs-top { gap: 4px; padding-left: max(8px, env(safe-area-inset-left, 0px)); padding-right: max(8px, env(safe-area-inset-right, 0px)); }
+    .bcs-top { gap: 4px; padding-left: max(6px, env(safe-area-inset-left, 0px)); padding-right: max(6px, env(safe-area-inset-right, 0px)); }
     .bcs-top-l, .bcs-top-r { gap: 4px; }
-    .bcs .bcs-top .bcs-end { padding: 0 12px; }
+    .bcs .bcs-top .bcs-live { gap: 5px; padding: 0 9px 0 8px; }
+    .bcs .bcs-top .bcs-end { gap: 5px; padding: 0 10px; }
 }

@@ -13,6 +13,9 @@
  * and Vibe, upright-narrow (390) and wide (1280, the studio asked for by Full screen, then its controls shown), the four
  * top-bar controls (the count, Full screen, health, End) are 44 px targets in one row; a desktop with only a mouse keeps
  * the bar as it was (30 px pills, a 34 px End).
+ * 12-22 review: the pointers are set, not read from the host. Headless Chrome reports the machine's own input devices,
+ * and a CI runner has none (`pointer: none`), so "a mouse-only desktop" is a browser told so (Blink's pointer settings:
+ * 1 none | 2 coarse | 4 fine; hover 1 none | 2 hover), and the touch-screen laptop is one too.
  *
  *   node test/studio-controls-fit-chrome.test.js
  */
@@ -81,8 +84,11 @@ const MEASURE = `(() => {
 })()`;
 const overlap = (a, b) => a.l < b.r - 0.5 && b.l < a.r - 0.5 && a.t < b.b - 0.5 && b.t < a.b - 0.5;
 const TOP = ['bcs-viewers', 'bcs-focus', 'bcs-health', 'bcs-end'];
+// A mouse and nothing else, and a touch-screen laptop (a fine main pointer that hovers, a coarse one beside it).
+const MOUSE_ONLY = '--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2';
+const TOUCH_LAPTOP = '--blink-settings=primaryPointerType=4,availablePointerTypes=6,primaryHoverType=2,availableHoverTypes=2';
 
-/** The studio up in a window of w×hgt with no touch emulation (the browser's own pointers), in a theme. From 761 px
+/** The studio up in a window of w×hgt with no touch emulation (the pointers the browser was launched with), in a theme. From 761 px
  *  the studio is the one Full screen asks for, its controls then shown again (as a tap on "Controls" does). */
 async function desktopStudio(browser, base, w, hgt, theme) {
     const at = `${w}×${hgt} ${theme}`;
@@ -144,22 +150,26 @@ async function desktopStudio(browser, base, w, hgt, theme) {
             await p.close();
         }
         console.log('studio-controls-fit-chrome: the live phone studio at 320, 360, 390 and sideways: 44 px controls, one top row, nothing overlaps');
+    } finally { await browser.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
 
-        // A mouse and nothing else: the top bar as it was.
+    // A mouse and nothing else: the top bar as it was.
+    const tmp1 = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-studio-fit-'));
+    const mouse = await h.launch({ tmpDir: tmp1, args: [MOUSE_ONLY] });
+    try {
         for (const [w, hgt] of [[390, 844], [1280, 800]]) for (const theme of ['paper', 'vibe']) {
-            const { at, m } = await desktopStudio(browser, base, w, hgt, theme);
+            const { at, m } = await desktopStudio(mouse, base, w, hgt, theme);
             assert.deepStrictEqual(m.media, [false, true, false], `${at}: a mouse-only desktop`);
             for (const id of TOP) assert.ok(m.controls[id], `${at}: ${id} is on the picture`);
             assert.deepStrictEqual(TOP.map((id) => Math.round(m.controls[id].h)), [30, 30, 30, 34], `${at}: a mouse keeps the 30 px pills and the 34 px End`);
             assert.strictEqual(m.barTop, 10, `${at}: the bar keeps its 10 px top`);
         }
         console.log('studio-controls-fit-chrome: a mouse-only desktop at 390 and 1280, Paper and Vibe: the top bar unchanged');
-    } finally { await browser.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+    } finally { await mouse.close(); fs.rmSync(tmp1, { recursive: true, force: true }); }
 
     // hybrid-touch-and-landscape: a touch-screen laptop. Its main pointer is fine and it hovers; a coarse pointer (the
-    // screen) is there as well (Blink's own pointer settings: 2 coarse | 4 fine).
+    // screen) is there as well.
     const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-studio-fit-'));
-    const hybrid = await h.launch({ tmpDir: tmp2, args: ['--blink-settings=availablePointerTypes=6,availableHoverTypes=6'] });
+    const hybrid = await h.launch({ tmpDir: tmp2, args: [TOUCH_LAPTOP] });
     try {
         for (const [w, hgt] of [[390, 844], [1280, 800]]) for (const theme of ['paper', 'vibe']) {
             const { at, m } = await desktopStudio(hybrid, base, w, hgt, theme);
