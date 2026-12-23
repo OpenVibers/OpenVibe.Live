@@ -69,11 +69,12 @@ function budgetLeft() {
     return _calls.length < CALLS_PER_HOUR;
 }
 const AI_WAIT_MS = 200_000;
+const meterFor = (workflow, userId) => ({ kind: workflow.replace(/^live\./, '').replace(/\./g, '_'), role: 'chat', ownerUserId: userId, source: 'rundown' });
 async function ai(workflow, input, userId) {
     _calls.push(Date.now());
     // Background writing: AI gives these 180 s (its background timeout), so the desk waits that long and a little more
     // for the queue. At 60 s a quarter of the answers came after the desk had stopped waiting (2026-11-15).
-    return await require('../ai/ai-service').structured(workflow, input, { pollMs: AI_WAIT_MS, meter: { kind: workflow.replace(/^live\./, '').replace(/\./g, '_'), role: 'chat', ownerUserId: userId, source: 'rundown' } });
+    return await require('../ai/ai-service').structured(workflow, input, { pollMs: AI_WAIT_MS, meter: meterFor(workflow, userId) });
 }
 const clean = (t, n) => {
     const s = String(t == null ? '' : t).replace(/\s+/g, ' ').trim();
@@ -190,6 +191,8 @@ async function forgetVod(vodId) {
         await db.run('DELETE FROM rundown_episodes WHERE stream_id = ANY(?)', [episodes]);
     }
     const topics = [...new Set(segs.map((s) => s.topic_id).filter((t) => t != null).map(Number))];
+    // A topic page rewrite kept for later (the batch class) holds the deleted takes' words: cancelled, never applied.
+    await require('./delete').cancelTopicJobs(topics);
     for (const topicId of topics) {
         await recountTopic(topicId);
         await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL WHERE id = ?', [topicId]);
@@ -466,14 +469,15 @@ async function saveTopicCoverage(topicId, sentIds, skippedIds = []) {
     return sentIds.length;
 }
 
-async function refreshTopic(topicId) {
+/** What one topic page rewrite sends (input) and what its answer applies to (ctx), or null when there is nothing to send. */
+async function topicWork(topicId) {
     const topic = await db.get('SELECT id, title, takes, summary_takes FROM rundown_topics WHERE id = ?', [topicId]);
-    if (!topic) return { called: false };
+    if (!topic) return null;
     // The workflow takes at most 30 takes: send the newest ones, not the oldest 30, so a busy topic's page is written
     // from what was just said (12-17). Keep them in time order for the model.
     const takes = await db.all(`SELECT s.id, s.what, s.take, s.quotes_json, s.said_at, u.username, u.display_name FROM rundown_segments s JOIN users u ON u.id = s.user_id
         WHERE s.topic_id = ? AND s.status = 'live' ORDER BY s.said_at DESC, s.id DESC LIMIT 30`, [topicId]);
-    if (!takes.length) return { called: false };
+    if (!takes.length) return null;
     const sentIds = takes.map((t) => Number(t.id));
     const sentSet = new Set(sentIds);
     // Snapshot the live takes before the AI call, so takes arriving mid-call are not marked as handled/skipped.
@@ -481,22 +485,162 @@ async function refreshTopic(topicId) {
     const skippedIds = liveIds.filter((id) => !sentSet.has(id));
     takes.reverse();
     // The watermark advances only for the takes actually sent (30 of 35), never for older skipped backlog or mid-call takes.
-    const watermark = sentIds.length;
-    const out = await ai('live.rundown.topic', { topic: topic.title, takes: takes.map((t) => ({ streamer: t.display_name || t.username, when: String(t.said_at).slice(0, 10), what: t.what, take: t.take || null, quote: (parseJson(t.quotes_json, [])[0] || {}).text || null })) }, null);
+    const input = { topic: topic.title, takes: takes.map((t) => ({ streamer: t.display_name || t.username, when: String(t.said_at).slice(0, 10), what: t.what, take: t.take || null, quote: (parseJson(t.quotes_json, [])[0] || {}).text || null })) };
     const source = takes.map((t) => `${t.what} ${t.take || ''} ${parseJson(t.quotes_json, []).map((q) => q.text).join(' ')}`).join('\n');
-    await saveTopicCoverage(topicId, sentIds, skippedIds);
-    if (!out || !out.summary || filters.addsAccusation(`${out.headline || ''} ${out.summary}`, source) || filters.privateDetail(`${out.headline || ''} ${out.summary}`)) {
-        await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [watermark, topicId]);
+    return { input, ctx: { sentIds, skippedIds, watermark: sentIds.length, source } };
+}
+
+/**
+ * Every take an answer was written from is still there. Deleted is deleted (server/rundown/delete.js): a take deleted
+ * while its topic's rewrite was out (its streamer, its VOD, its stream or account deleted) must not come back on the
+ * page, nor be sent to AI again.
+ */
+async function takesKept(ctx) {
+    const sent = ((ctx && ctx.sentIds) || []).map(Number);
+    if (!sent.length) return false;
+    const row = await db.get('SELECT COUNT(*) AS n FROM rundown_segments WHERE id = ANY(?)', [sent]);
+    return Number(row && row.n) === sent.length;
+}
+
+/** Apply one topic answer (null: no answer) to the snapshot it was asked from. */
+async function applyTopic(topicId, ctx, out) {
+    if (!await db.get('SELECT 1 FROM rundown_topics WHERE id = ?', [topicId])) return { called: true, failed: true };
+    // Written from a take deleted since: dropped, the page untouched (the delete cleared it; it is due again from
+    // what is left).
+    if (!await takesKept(ctx)) return { called: true, failed: true };
+    // Older takes the 30-take bound skipped may be gone since: they are left out of the coverage.
+    const ids = [...ctx.sentIds, ...ctx.skippedIds];
+    const still = new Set((ids.length ? await db.all('SELECT id FROM rundown_segments WHERE id = ANY(?)', [ids]) : []).map((r) => Number(r.id)));
+    await saveTopicCoverage(topicId, ctx.sentIds.filter((id) => still.has(id)), ctx.skippedIds.filter((id) => still.has(id)));
+    if (!out || !out.summary || filters.addsAccusation(`${out.headline || ''} ${out.summary}`, ctx.source) || filters.privateDetail(`${out.headline || ''} ${out.summary}`)) {
+        await db.run('UPDATE rundown_topics SET summary_takes = ?, summary_at = ov_now() WHERE id = ?', [ctx.watermark, topicId]);
         return { called: true, failed: true };
     }
-    await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), watermark, topicId]);
+    await db.run('UPDATE rundown_topics SET headline = ?, summary = ?, summary_takes = ?, summary_at = ov_now() WHERE id = ?', [clean(out.headline, 100), clean(out.summary, 700), ctx.watermark, topicId]);
     return { called: true };
+}
+
+async function refreshTopic(topicId) {
+    const work = await topicWork(topicId);
+    if (!work) return { called: false };
+    if (topicBatchOn()) {
+        const queued = await startTopicBatch(topicId, work);
+        if (queued) return queued;
+    }
+    // The ordinary background call: the batch switch is off, or the batch class refused (the one fallback).
+    return await applyTopic(topicId, work.ctx, await ai('live.rundown.topic', work.input, null));
+}
+
+// ── The batch class (RUNDOWN_TOPIC_BATCH=on) ─────────────────
+// A topic page can wait: its rewrite is queued in OpenVibe.AI's batch class (the provider's own batch API, at its batch
+// price) and collected on a later tick. rundown_ai_jobs keeps the pending run id, the exact input and the snapshot the
+// answer applies to, so a restart loses nothing. The answer is applied once (the row is claimed first). A batch that
+// ends without an answer (or AI no longer knows it), or is still unanswered past its deadline and a grace, falls back
+// once to the ordinary background call, with an idempotency key so a restart during the fallback replays the same run,
+// never a second one; that run is metered after its claim, so a replay is metered once. Deleting a take, episode or
+// VOD cancels the kept work of its topics (delete.js cancelTopicJobs: status 'cancelled', its input blanked): never
+// applied, never sent again; the next pass asks AI to cancel the run and meters it only if it was charged anyway.
+// A finished row keeps no input (only its attempt number, for the next key), and goes when its topic does.
+const TOPIC_BATCH_DEADLINE_H = 3;
+const BATCH_GRACE_MS = 30 * 60 * 1000;
+const BATCH_COLLECT = 50;
+const OPEN = new Set(['queued', 'running', 'pending', 'waiting']);
+function topicBatchOn() { return /^(1|on|true|yes)$/i.test(String(process.env.RUNDOWN_TOPIC_BATCH || '').trim()); }
+const jsonOf = (v) => (typeof v === 'string' ? parseJson(v, {}) : v || {});
+
+/** Queue one topic rewrite in the batch class. → the refreshTopic result, or null: the batch was refused (fall back now). */
+async function startTopicBatch(topicId, work) {
+    const prior = await db.get("SELECT status, attempts FROM rundown_ai_jobs WHERE kind = 'topic' AND item_id = ?", [topicId]);
+    if (prior && ['pending', 'fallback', 'cancelled'].includes(prior.status)) return { called: false, pending: true };
+    const attempt = prior ? Number(prior.attempts) + 1 : 1;
+    const hash = require('crypto').createHash('sha256').update(JSON.stringify(work.input)).digest('hex').slice(0, 16);
+    const key = `rundown:topic:${topicId}:${hash}:${attempt}`;
+    const aiService = require('../ai/ai-service');
+    _calls.push(Date.now());
+    const r = await aiService.run('live.rundown.topic', work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, options: { latency: 'batch', deadline_hours: TOPIC_BATCH_DEADLINE_H } });
+    if (!r) return null;
+    if (!OPEN.has(r.status)) {
+        // Answered at once (a cached answer): apply it now. Ended without one: the ordinary call, once.
+        const out = aiService.usable(r);
+        if (!out) return null;
+        await aiService.meter(r, meterFor('live.rundown.topic', null));
+        return await applyTopic(topicId, work.ctx, out);
+    }
+    const now = Date.now();
+    await db.run(`INSERT INTO rundown_ai_jobs (kind, item_id, run_id, run_key, input, context, status, attempts, deadline_at, created_at, updated_at)
+        VALUES ('topic', ?, ?, ?, ?::jsonb, ?::jsonb, 'pending', ?, ?, ?, ?)
+        ON CONFLICT (kind, item_id) DO UPDATE SET run_id = excluded.run_id, run_key = excluded.run_key, input = excluded.input, context = excluded.context,
+            status = 'pending', attempts = excluded.attempts, deadline_at = excluded.deadline_at, created_at = excluded.created_at, updated_at = excluded.updated_at
+        WHERE rundown_ai_jobs.status IN ('done', 'failed')`,
+    [topicId, String(r.id), key, JSON.stringify(work.input), JSON.stringify(work.ctx), attempt, now + TOPIC_BATCH_DEADLINE_H * 3600_000, now, now]);
+    return { called: true, pending: true };
+}
+
+/** The one fallback: the ordinary background run under its own key, not metered here (metered after its claim). */
+async function fallbackRun(input, idempotencyKey) {
+    _calls.push(Date.now());
+    return await require('../ai/ai-service').run('live.rundown.topic', input, { pollMs: AI_WAIT_MS, idempotencyKey });
+}
+
+/** Collect the open batch runs: apply each answer once, fall back once. → { topics, calls } (calls: fallbacks sent). */
+async function collectBatches(maxCalls) {
+    const done = { topics: 0, calls: 0 };
+    const aiService = require('../ai/ai-service');
+    const meter = (r) => aiService.meter(r, meterFor('live.rundown.topic', null));
+    // A finished row whose topic is gone has nothing left to key: it goes.
+    await db.run(`DELETE FROM rundown_ai_jobs WHERE kind = 'topic' AND status IN ('done', 'failed')
+        AND NOT EXISTS (SELECT 1 FROM rundown_topics t WHERE t.id = rundown_ai_jobs.item_id)`);
+    const rows = await db.all("SELECT * FROM rundown_ai_jobs WHERE status IN ('pending', 'fallback', 'cancelled') ORDER BY created_at ASC LIMIT ?", [BATCH_COLLECT]);
+    // A finished row keeps no input: the takes' words are not held past their answer.
+    const claim = async (job, from, to) => !!await db.get(`UPDATE rundown_ai_jobs SET status = ?, updated_at = ?${['done', 'failed'].includes(to) ? ", input = '{}'::jsonb, context = '{}'::jsonb" : ''}
+        WHERE kind = ? AND item_id = ? AND run_id = ? AND status = ? RETURNING item_id`, [to, Date.now(), job.kind, job.item_id, job.run_id, from]);
+    for (const job of rows) {
+        const topicId = Number(job.item_id);
+        if (job.status === 'cancelled') {
+            // Its takes were deleted: never applied, never sent again. AI is asked to cancel the batch run (one not yet
+            // handed to a provider leaves its queue unpaid); one that answered anyway was charged, so it is metered.
+            // While AI does not answer, the row waits, at most until its deadline and the grace.
+            const r = (await aiService.cancelRun(job.run_id)) || await aiService.getRun(job.run_id);
+            if ((!r || OPEN.has(r.status)) && Date.now() < Number(job.deadline_at) + BATCH_GRACE_MS) continue;
+            if (await claim(job, 'cancelled', 'failed')) await meter(r);
+            continue;
+        }
+        if (job.status === 'pending') {
+            const r = await aiService.getRun(job.run_id);
+            const out = aiService.usable(r);
+            if (out) {
+                if (!await claim(job, 'pending', 'done')) continue;
+                await meter(r);
+                if (!(await applyTopic(topicId, jsonOf(job.context), out)).failed) done.topics++;
+                continue;
+            }
+            const ended = r && !OPEN.has(r.status);
+            if (!ended && Date.now() < Number(job.deadline_at) + BATCH_GRACE_MS) continue;   // still waiting its turn
+            if (done.calls >= maxCalls || !budgetLeft() || !await claim(job, 'pending', 'fallback')) continue;
+        } else if (done.calls >= maxCalls || !budgetLeft()) continue;
+        // A take it was written from is gone (a stream or account deleted): its words are not sent again.
+        if (!await takesKept(jsonOf(job.context))) { await claim(job, 'fallback', 'failed'); continue; }
+        // The one fallback (a restart while it ran resumes it here with the same key: the same run, not a second).
+        done.calls++;
+        const r = await fallbackRun(jsonOf(job.input), `${job.run_key}:fallback`);
+        const out = aiService.usable(r);
+        if (!await claim(job, 'fallback', out ? 'done' : 'failed')) {
+            // Cancelled while it ran (its takes were deleted): paid for, so metered; never applied.
+            if (await db.get("SELECT 1 FROM rundown_ai_jobs WHERE kind = ? AND item_id = ? AND run_id = ? AND status = 'cancelled'", [job.kind, job.item_id, job.run_id])) await meter(r);
+            continue;
+        }
+        // Metered after the claim: a restart before it replays the same run and meters it here, once.
+        await meter(r);
+        if (!(await applyTopic(topicId, jsonOf(job.context), out)).failed) done.topics++;
+    }
+    return done;
 }
 /** Topics with 2+ live takes not covered/skipped by the latest summary (or legacy count fallback), rewritten at most every 2 h. */
 async function staleTopics(limit, now = Date.now()) {
     const cutoff = sqlTime(now - TOPIC_REFRESH_MS);
     return await db.all(`SELECT t.id FROM rundown_topics t
         WHERE t.status = 'live' AND t.takes >= 2 AND (t.summary_at IS NULL OR t.summary_at <= ?)
+          AND NOT EXISTS (SELECT 1 FROM rundown_ai_jobs j WHERE j.kind = 'topic' AND j.item_id = t.id AND j.status IN ('pending', 'fallback', 'cancelled'))
           AND (
             (EXISTS (SELECT 1 FROM rundown_topic_summary_takes c WHERE c.topic_id = t.id)
               AND (SELECT COUNT(*) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live'
@@ -512,9 +656,12 @@ async function staleTopics(limit, now = Date.now()) {
 async function tick() {
     if (_busy || !await enabled() || !await aiOn()) return { skipped: true };
     _busy = true;
-    const done = { segments: 0, episodes: 0, topics: 0, calls: 0 };
+    const done = { segments: 0, episodes: 0, topics: 0, queued: 0, calls: 0 };
     try {
-        let calls = 0;
+        // Batch answers first: they are paid for already, and a due fallback counts as a call.
+        const collected = await collectBatches(CALLS_PER_TICK);
+        let calls = collected.calls;
+        done.topics += collected.topics;
         for (const stream of await candidates()) {
             if (calls >= CALLS_PER_TICK || !budgetLeft() || !await aiOn()) break;
             const user = await db.get('SELECT id, username, display_name FROM users WHERE id = ?', [stream.user_id]);
@@ -535,11 +682,11 @@ async function tick() {
         for (const t of await staleTopics(Math.max(0, CALLS_PER_TICK - calls))) {
             if (!budgetLeft() || !await aiOn()) break;
             const r = await refreshTopic(t.id);
-            if (r.called) { calls++; if (!r.failed) done.topics++; }
+            if (r.called) { calls++; if (r.pending) done.queued++; else if (!r.failed) done.topics++; }
         }
         done.calls = calls;
     } finally { _busy = false; }
-    if (done.segments || done.episodes || done.topics) console.log(`[Rundown] ${done.segments} segment(s), ${done.episodes} episode(s), ${done.topics} topic page(s) from ${done.calls} AI call(s)`);
+    if (done.segments || done.episodes || done.topics || done.queued) console.log(`[Rundown] ${done.segments} segment(s), ${done.episodes} episode(s), ${done.topics} topic page(s) from ${done.calls} AI call(s)${done.queued ? `, ${done.queued} topic page(s) queued in the batch class` : ''}`);
     return done;
 }
 
@@ -550,4 +697,4 @@ function start() {
 }
 function stop() { if (typeof _job === 'function') _job(); _job = null; }
 
-module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); } } };
+module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); } } };
