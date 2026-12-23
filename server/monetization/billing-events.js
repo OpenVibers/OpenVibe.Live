@@ -11,7 +11,11 @@
  *   settled subscription           "Subscribed!" to the subscriber when a provider paid it (a Vibes-paid one was bought
  *                                  on the page, which said so); a PowerChat-paid one also fires the sub alert on the
  *                                  streamer's PowerChat overlay (Live's subscribe route does that for Vibes-paid ones)
- *                                  and the overlay feed's sub alert (server/overlay/overlay-alerts.js)
+ *                                  and the overlay feed's sub alert (server/overlay/overlay-alerts.js). With
+ *                                  LIVE_POWERCHAT_BILLING_SUBS=1 (off by default) every subscription Billing settles
+ *                                  reaches the PowerChat overlay: Stripe, PayPal and NOWPayments ones and Vibes renewals
+ *                                  too. The PowerChat id is always the Billing transaction's (billing:<transaction id>),
+ *                                  so a redelivered or repeated alert is deduped by PowerChat.
  *   settled site-routed tip        a PowerChat tip paid to the site account for a creator: the channel's celebration
  *                                  (chat line, sound, goal, tip history), as integrations/powerchat-webhook.js does
  *   entitlement renewal_insufficient_credit / renewal_failed / expired / grace_ended / stripe_not_renewed
@@ -47,6 +51,14 @@ const nameOf = (u) => (u ? u.display_name || u.username : null);
 const usd = (cents) => `$${(Math.round(Number(cents) || 0) / 100).toFixed(2)}`;
 const day = (iso) => { const t = Date.parse(iso); return Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : null; };
 
+/** Whether a settled subscription goes to the streamer's PowerChat overlay from here. A first Vibes-paid period is
+ *  forwarded by Live's subscribe route; without LIVE_POWERCHAT_BILLING_SUBS=1 only PowerChat-paid ones are. */
+function forwardsToPowerchat(p, meta) {
+    if (p.provider === 'powerchat') return true;
+    if (process.env.LIVE_POWERCHAT_BILLING_SUBS !== '1') return false;
+    return !!p.provider || !!meta.renewal;
+}
+
 function notify(user, title, message, url = '/') {
     const { pushNotification } = require('../utils/notify');
     pushNotification({ user_id: user.id, type: 'PAYMENT', title, message, url });
@@ -65,17 +77,21 @@ async function plan(ev) {
             return async () => notify(buyer, 'Vibes credited 🎉', `${bits.toLocaleString()} Vibes were added to your balance${meta.paid_cents ? ` (${usd(meta.paid_cents)})` : ''}.`);
         }
         if (p.type === 'subscription') {
-            if (!p.provider) return null;
+            const toPowerchat = forwardsToPowerchat(p, meta);
+            if (!p.provider && !toPowerchat) return null;
             const [subscriber, streamer] = [await liveUser(p.from_subject), await liveUser(p.to_subject)];
             if (!subscriber || !streamer) return null;
             const until = day(meta.period_end);
             return async () => {
-                if (!meta.renewal) {
+                if (!meta.renewal && p.provider) {
                     notify(subscriber, 'Subscribed! ⭐', `Your subscription to ${nameOf(streamer)} is active${until ? ` until ${until}` : ''}.`, `/u/${encodeURIComponent(subjectId(p.to_subject))}`);
                 }
-                if (p.provider === 'powerchat') {
-                    await require('../integrations/powerchat-platform').forwardSubscription(streamer.id, {
-                        subscriberName: nameOf(subscriber), externalId: `billing:${p.transaction_id}`, isResub: !!meta.renewal,
+                if (toPowerchat) {
+                    const pc = require('../integrations/powerchat-platform');
+                    const tier = Number(meta.tier) >= 1 ? String(Math.round(Number(meta.tier))) : undefined;
+                    await pc.forwardSubscription(streamer.id, {
+                        subscriberName: nameOf(subscriber), externalId: pc.billingExternalId(p.transaction_id), isResub: !!meta.renewal,
+                        ...(tier ? { tier } : {}),
                     });
                 }
                 // The overlay alert feed: "X subscribed", keyed by the Billing transaction. A Vibes-paid

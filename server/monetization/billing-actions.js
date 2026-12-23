@@ -363,12 +363,15 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
         const { out, replayed } = await perform({ action: 'subscribe', path: '/subscriptions', body, key: actionKey('subscribe', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         const sub = out.subscription || {};
         if (!replayed) {
-            // Sub alert on the streamer's PowerChat overlay, keyed by the Billing transaction.
+            // Sub alert on the streamer's PowerChat overlay, keyed by the Billing transaction (the same id
+            // Billing's settled event uses in billing-events.js, so a repeat of this alert is deduped).
             try {
-                await require('../integrations/powerchat-platform').forwardSubscription(streamer.id, {
+                const pc = require('../integrations/powerchat-platform');
+                const txMeta = (out.transaction && out.transaction.metadata) || {};
+                await pc.forwardSubscription(streamer.id, {
                     subscriberName: req.user.display_name || req.user.username || 'Someone',
-                    externalId: `sub-billing:${out.transaction ? out.transaction.id : sub.id}`, tier: '1',
-                    isResub: !!(out.transaction && out.transaction.metadata && out.transaction.metadata.renewal),
+                    externalId: pc.billingExternalId(out.transaction ? out.transaction.id : sub.id), tier: String(txMeta.tier || sub.tier || 1),
+                    isResub: !!txMeta.renewal,
                 });
             } catch { /* non-critical */ }
             // The overlay alert feed: "X subscribed", keyed by the same Billing transaction.

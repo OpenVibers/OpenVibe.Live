@@ -110,6 +110,47 @@ const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H
         [2, 'Subscription update', 'Bob: A renewal payment failed; it is tried again until 2026-10-20. Your subscription is paused until it goes through.', `/u/${SID.bob}`],
     ], 'someone who cancelled is not told it ended, and a granted period needs no notice');
 
+    // Every subscription Billing settles reaches the PowerChat overlay keyed by its Billing id, behind
+    // LIVE_POWERCHAT_BILLING_SUBS (off by default: then only PowerChat-paid ones do, as above).
+    subAlerts.length = 0;
+    sent.length = 0;
+    const stripeSub = () => settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, provider: 'stripe', metadata: { renewal: false, tier: 2 } });
+    const vibesRenewal = () => settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, provider: null, metadata: { renewal: true, tier: 1 } });
+    await post(stripeSub());
+    await post(vibesRenewal());
+    assert.strictEqual(subAlerts.length, 0, 'switch off: a Stripe subscription and a Vibes renewal stay off the PowerChat overlay');
+    assert.strictEqual(sent.length, 1, 'switch off: the Stripe subscriber is still told');
+    process.env.LIVE_POWERCHAT_BILLING_SUBS = '1';
+    sent.length = 0;
+    const paidByCard = stripeSub();
+    await post(paidByCard);
+    await post(paidByCard);
+    assert.deepStrictEqual(subAlerts, [[3, { subscriberName: 'Ann', externalId: `billing:${paidByCard.payload.transaction_id}`, isResub: false, tier: '2' }]],
+        'a Stripe subscription: one alert with its Billing id and tier, however often it is delivered');
+    assert.strictEqual(sent.length, 1, 'and "Subscribed!" once');
+    const renewed = vibesRenewal();
+    await post(renewed);
+    assert.deepStrictEqual(subAlerts[1], [3, { subscriberName: 'Ann', externalId: `billing:${renewed.payload.transaction_id}`, isResub: true, tier: '1' }], 'a Vibes renewal is a resub');
+    assert.strictEqual(sent.length, 1, 'a renewal notifies nobody');
+    await post(settled('subscription', { from_subject: SID.ann, to_subject: SID.bob, provider: null, metadata: { renewal: false } }));
+    assert.strictEqual(subAlerts.length, 2, 'a first Vibes-paid period is still left to the subscribe route');
+
+    // The subscribe route keys its alert by the same Billing id, so the route and the settled event of one
+    // transaction (a Vibes subscription bought again while past due is a renewal) are one alert on PowerChat.
+    subAlerts.length = 0;
+    require('../server/overlay/overlay-alerts').emit = async () => {};
+    const billing = require('../server/monetization/billing-client');
+    billing.subjectFor = async (id) => (id === 3 ? SID.bob : SID.ann);
+    billing.request = async () => ({ transaction: { id: 'txn_01JAB2C3D4E5F6G7H8J9K0MNC3', metadata: { renewal: true, tier: 1 } }, subscription: { id: 'sub_1', current_period_end: null } });
+    billing.api.entitlement = async () => null;
+    const viaRoute = await require('../server/monetization/billing-actions').subscribe({ user: await db.getUserById(2), headers: {} }, { streamer: await db.getUserById(3), provider: 'bucks' });
+    assert.strictEqual(viaRoute.status, 200, JSON.stringify(viaRoute.body));
+    await post(settled('subscription', { transaction_id: 'txn_01JAB2C3D4E5F6G7H8J9K0MNC3', from_subject: SID.ann, to_subject: SID.bob, provider: null, metadata: { renewal: true, tier: 1 } }));
+    assert.strictEqual(subAlerts.length, 2);
+    assert.deepStrictEqual(subAlerts.map(([, o]) => o.externalId), ['billing:txn_01JAB2C3D4E5F6G7H8J9K0MNC3', 'billing:txn_01JAB2C3D4E5F6G7H8J9K0MNC3'], 'one PowerChat id for one Billing transaction');
+    assert.deepStrictEqual(subAlerts[0][1], subAlerts[1][1], 'and the same alert');
+    delete process.env.LIVE_POWERCHAT_BILLING_SUBS;
+
     server.close();
     quiet('billing events: all checks passed');
     process.exit(0);
