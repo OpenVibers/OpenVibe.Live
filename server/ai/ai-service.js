@@ -62,7 +62,7 @@ const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
  *   { cancelled: true }                                      the guard stopped it; nothing was sent
  *   { problem: { status, code, retry_after_seconds } }       AI refused or could not be reached
  */
-function _retryAfterSeconds(res) { const n = Number(res && res.headers && res.headers.get('retry-after')); return Number.isFinite(n) && n > 0 ? n : null; }
+function _retryAfterSeconds(res) { const n = Number(res && res.headers && res.headers.get('retry-after')); return n > 0 ? n : null; }   // a huge one is kept (the caller caps it)
 async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false, outcome = null } = {}) {
     const note = (o) => { if (outcome) Object.assign(outcome, o); };
     let headers;

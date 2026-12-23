@@ -53,7 +53,7 @@ async function viewerAttempt(workflow, input, { provider = null, ownerUserId = n
 function refusedFrom(problem) {
     const p = problem && typeof problem === 'object' ? problem : {};
     const secs = Number(p.retry_after_seconds);
-    return { kind: 'refused', status: Number(p.status) || 0, code: String(p.code || 'ai.no_answer').slice(0, 80), retryAfterMs: Number.isFinite(secs) && secs > 0 ? secs * 1000 : null };
+    return { kind: 'refused', status: Number(p.status) || 0, code: String(p.code || 'ai.no_answer').slice(0, 80), retryAfterMs: secs > 0 ? secs * 1000 : null };   // a huge hint stays huge (refusal.js caps it)
 }
 
 /**

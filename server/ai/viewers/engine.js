@@ -961,7 +961,7 @@ class AiViewersEngineV3 {
     }
 
     // ── Memory fold ──────────────────────────────────────────
-    async _fold(w, { requireCurrent = true } = {}) {
+    async _fold(w, { requireCurrent = true, held = false } = {}) {
         const allowed = async () => {
             if (!w || w.foldDisabled) return false;
             if (requireCurrent && !this._isCurrent(w)) return false;
@@ -976,25 +976,40 @@ class AiViewersEngineV3 {
             if (w.paused && !(ctrl && ctrl.paused === false)) return false;
             return true;
         };
+        // The closing fold of a stopped worker has no next fold, so it is held until the wait is over (allowed() still
+        // fences it then: Kill, Pause, a fold-disabling stop). Each hold arms one timer; a held fold may be held again
+        // when a run still in flight at the stop was refused meanwhile and pushed the wait out.
+        const holdClosing = (ms) => {
+            w.closingFoldHeld = true;
+            this._later(() => { this._fold(w, { requireCurrent: false, held: true }).catch(() => {}); }, ms);
+        };
         try {
-            // AI refused a run of this worker: the fold waits too (its lines stay in botLines for the next fold). The
-            // closing fold of a stopped worker has no next fold, so it is held once until the wait is over (allowed()
-            // still fences it then: Kill, Pause, a fold-disabling stop).
+            // AI refused a run of this worker: the fold waits too (its lines stay in botLines for the next fold).
             const heldMs = this._refusal(w).remainingMs();
             if (heldMs > 0) {
-                if (!requireCurrent && !w.closingFoldHeld) {
-                    w.closingFoldHeld = true;
-                    this._later(() => { this._fold(w, { requireCurrent: false }).catch(() => {}); }, heldMs);
-                }
+                if (!requireCurrent && (held || !w.closingFoldHeld)) holdClosing(heldMs);
                 return;
             }
             if (!await allowed()) return;
+            // A held fold runs after the stream, up to the 10-minute cap later: the owner may have cleared or deleted a
+            // bot meanwhile, so it folds the bots as they are now, never the worker's copy (a failed read folds nothing).
+            if (held) {
+                const fresh = [];
+                for (const b of w.bots || []) { const row = await db.getChannelAiBot(b.id); if (row) fresh.push(row); }
+                w.bots = fresh;
+                if (!await allowed()) return;
+            }
             const provider = await this._providerFor(w);
             if (!await allowed()) return;
             const ticket = this._refusal(w).begin();
             let attempt = null;
             const r = await fold.foldAll(w, { provider, guard: allowed, admit: async () => this._refusal(w).remainingMs() === 0, onOutcome: (a) => { attempt = a; } });
             this._settleRun(w, ticket, attempt);
+            // A refusal of another run landed while the closing fold was being prepared, so nothing was sent: hold it.
+            if (!r && !requireCurrent && (!attempt || attempt.kind === 'skipped')) {
+                const ms = this._refusal(w).remainingMs();
+                if (ms > 0) { holdClosing(ms); return; }
+            }
             if (r) {
                 if (!await allowed()) return;
                 w.stats.cost += r.cost || 0;

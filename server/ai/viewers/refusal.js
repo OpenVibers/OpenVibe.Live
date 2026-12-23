@@ -47,7 +47,7 @@ function createRefusalBackoff({ now = () => Date.now(), baseMs = REFUSAL_BASE_MS
             streak = Math.min(streak + 1, 20);
             let wait = Math.min(max, base * 2 ** (streak - 1));
             const retryAfter = hint && typeof hint === 'object' ? Number(hint.retryAfterMs) : NaN;
-            if (Number.isFinite(retryAfter) && retryAfter > 0) wait = Math.min(max, Math.max(wait, retryAfter));
+            if (retryAfter > 0) wait = Math.min(max, Math.max(wait, retryAfter));   // NaN is ignored; a huge one is the cap
             until = Math.max(until, clock() + wait);         // never shorten a wait already set (a longer hint stands)
             return remainingMs();
         },

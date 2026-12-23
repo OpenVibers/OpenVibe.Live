@@ -43,6 +43,8 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     ob2.succeeded(second);
     assert.strictEqual(ob2.refused(first, { retryAfterMs: 120_000 }), 120_000, 'a refusal that comes back late still starts the wait');
     assert.strictEqual(ob2.succeeded(ob2.begin()), true, 'a run admitted after it clears it');
+    const huge = createRefusalBackoff({ now: () => t });
+    assert.strictEqual(huge.refused(huge.begin(), { retryAfterMs: Infinity }), REFUSAL_MAX_MS, 'a retry-after too large for a number is the cap, not the base');
     const broken = createRefusalBackoff({ now: () => { throw new Error('clock'); }, baseMs: NaN, maxMs: -5 });
     assert.strictEqual(broken.refused(), REFUSAL_BASE_MS, 'bad options, no ticket and a throwing clock fall back safely');
 
@@ -59,6 +61,8 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     const llm = require('../server/ai/llm');
     const principal = require('../server/net/network-principal');
     const realPlan = director.plan;
+    const realFoldAll = fold.foldAll;
+    const pastStreams = require('../server/ai/viewers/past-streams');
 
     const logs = [];
     let tailCalls = 0, lastTailIntents = [], tailGate = null, visionCalls = 0, frameCalls = 0, posts = 0, enqueued = [];
@@ -173,6 +177,15 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     assert.strictEqual(fetched.length, 2, 'the run after the wait was sent');
     assert.strictEqual(w.refusal.remainingMs(), 0, 'a quiet success (taken, nothing usable) is no refusal');
     assert.strictEqual(w.refusal.streak(), 0, 'and resets the streak');
+    // A huge Retry-After (306 digits: a finite number of seconds, but Infinity in ms) is the 10-minute cap, not the base.
+    w = mkWorker();
+    fetchScript = [res(429, { code: 'quota.exceeded' }, { 'retry-after': '9'.repeat(306) })];
+    await engine._tick(w);
+    assert.strictEqual(w.refusal.remainingMs(), REFUSAL_MAX_MS, 'a huge Retry-After waits the cap');
+    w = mkWorker();   // 400 digits: too large even in seconds (Infinity), still the cap
+    fetchScript = [res(503, { code: 'ai.resting' }, { 'retry-after': '9'.repeat(400) })];
+    await engine._tick(w);
+    assert.strictEqual(w.refusal.remainingMs(), REFUSAL_MAX_MS, 'a Retry-After too large even in seconds waits the cap');
     assert.strictEqual(fetchScript.length, 0);
     global.fetch = async () => { throw new Error('no fetch past this point'); };
 
@@ -390,6 +403,111 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
         assert.strictEqual(foldCalls, killed ? 0 : 1, killed ? 'a Kill meanwhile still stops it' : 'then it runs once');
         assert.strictEqual(later.length, 1, 'and is held only once');
     }
+
+    // ── (4) The closing fold through the real fold, ai-run and ai-service (scripted fetch) ──
+    // A refusal that lands while the closing fold is being prepared (a director run still in flight at the stop comes
+    // back refused during the fold's slow past-stream read), a wait pushed out while the fold is held, and a bot the
+    // owner cleared or deleted during the hold.
+    fold.foldAll = realFoldAll;
+    const foldSent = [];
+    global.fetch = async (url, init) => {
+        const body = init && init.body ? JSON.parse(init.body) : null;
+        foldSent.push(body);
+        return res(200, runBody({ workflow: { key: 'live.viewers.fold' }, output: { memories: (body.input.personas || []).map(p => ({ bot: p.username, memory: `new ${p.username}` })) } }));
+    };
+    const rows = new Map();
+    const written = [];
+    db.getChannelAiBot = async (id) => rows.get(id) || null;
+    db.updateChannelAiBot = async (id, fields) => { written.push({ id, ...fields }); };
+    db.getChannelAiConfig = async () => ({ settings_json: '{}' });
+    db.mergeChannelAiConfigSettings = async () => {};
+    let pastGate = null;
+    pastStreams.loadPastStreams = async () => { if (pastGate) { const g = pastGate; pastGate = null; await g(); } return []; };
+    const mkFoldWorker = () => {
+        const fw = mkWorker();
+        fw.scheduler.stop = () => {};
+        fw.bots = [{ id: 1, username: 'bot1', brain_json: JSON.stringify({ memory: 'old memory of bot1' }) }, { id: 2, username: 'bot2', brain_json: JSON.stringify({ memory: 'old memory of bot2' }) }];
+        for (const b of fw.bots) rows.set(b.id, { ...b });
+        fw.botLines.set(1, ['one', 'two', 'three']);
+        fw.botLines.set(2, ['four', 'five', 'six']);
+        return fw;
+    };
+
+    // (a) The refusal lands during the closing fold's reads: nothing is sent, and the fold is held, not dropped.
+    w = mkFoldWorker();
+    foldSent.length = 0; later.length = 0; written.length = 0;
+    const inFlight = w.refusal.begin();           // a director run admitted before the stop, still out
+    pastGate = async () => { engine._settleRun(w, inFlight, { kind: 'refused', status: 429, code: 'quota.exceeded', retryAfterMs: null }); };
+    await engine.stopForStream(w.streamId);
+    await flush();
+    assert.strictEqual(foldSent.length, 0, 'no fold run is sent once a run of this worker was refused');
+    assert.strictEqual(later.length, 1, 'the closing fold is held when the refusal lands while it is prepared');
+    assert.strictEqual(later[0].ms, REFUSAL_BASE_MS, 'until the wait is over');
+    now += REFUSAL_BASE_MS;
+    later[0].fn();
+    await flush();
+    assert.strictEqual(foldSent.length, 1, 'then the closing fold is sent once');
+    assert.deepStrictEqual(written.map(x => x.id).sort(), [1, 2], 'and both memories are written');
+
+    // (b) Held, and the wait is pushed out meanwhile (a run still in flight at the stop is refused): held again.
+    w = mkFoldWorker();
+    foldSent.length = 0; later.length = 0; written.length = 0;
+    const stillOut = w.refusal.begin();
+    w.refusal.refused(w.refusal.begin(), null);   // the wait: 30 s
+    await engine.stopForStream(w.streamId);
+    await flush();
+    assert.strictEqual(later.length, 1, 'held at the stop');
+    now += 10_000;
+    engine._settleRun(w, stillOut, { kind: 'refused', status: 429, code: 'quota.exceeded', retryAfterMs: null });   // 60 s from now
+    now += 20_000;
+    later[0].fn();
+    await flush();
+    assert.strictEqual(foldSent.length, 0, 'nothing is sent while the longer wait runs');
+    assert.strictEqual(later.length, 2, 'the held fold is held again, not dropped');
+    assert.strictEqual(later[1].ms, 40_000, 'until the longer wait is over');
+    now += 40_000;
+    later[1].fn();
+    await flush();
+    assert.strictEqual(foldSent.length, 1, 'then it is sent once');
+
+    // (c) Held past the stream; meanwhile the owner clears bot1's memory and deletes bot2. The fold reads the bots as
+    // they are now: the cleared memory is not sent nor written back, the deleted bot's lines are not sent.
+    w = mkFoldWorker();
+    foldSent.length = 0; later.length = 0; written.length = 0;
+    w.refusal.refused(w.refusal.begin(), null);
+    await engine.stopForStream(w.streamId);
+    await flush();
+    rows.set(1, { ...rows.get(1), brain_json: JSON.stringify({ memory: '' }) });
+    rows.delete(2);
+    now += REFUSAL_BASE_MS;
+    later[0].fn();
+    await flush();
+    assert.strictEqual(foldSent.length, 1, 'the held fold is sent');
+    const sentText = JSON.stringify(foldSent[0]);
+    assert.ok(!sentText.includes('old memory of bot1'), 'the memory the owner cleared is not sent to AI');
+    assert.ok(!sentText.includes('bot2') && !sentText.includes('four'), "the deleted bot's lines are not sent");
+    assert.deepStrictEqual(written.map(x => x.id), [1], 'only the bot that still exists is written');
+    assert.ok(!JSON.stringify(written).includes('old memory of bot1'), 'and the cleared memory does not come back');
+    // A failed read folds nothing (never the stale copy).
+    w = mkFoldWorker();
+    foldSent.length = 0; later.length = 0;
+    w.refusal.refused(w.refusal.begin(), null);
+    await engine.stopForStream(w.streamId);
+    await flush();
+    db.getChannelAiBot = async () => { throw new Error('db down'); };
+    now += REFUSAL_BASE_MS;
+    later[0].fn();
+    await flush();
+    assert.strictEqual(foldSent.length, 0, 'a bot read that failed sends no fold');
+
+    // A worker shaped by the release running now (no refusal field, no closingFoldHeld) gets its wait on first use.
+    w = mkWorker();
+    delete w.refusal;
+    db.getChannelAiBot = async (id) => rows.get(id) || null;
+    assert.strictEqual(engine._cadenceMs(w), 20_000, 'an older worker paces as before');
+    assert.strictEqual((await engine.status(968)).ai_refused_wait_ms, 0, 'and its status reads no wait');
+    engine._settleRun(w, engine._refusal(w).begin(), { kind: 'refused', status: 429, code: 'quota.exceeded', retryAfterMs: null });
+    assert.ok(engine._refusal(w).remainingMs() > 0, 'then a refusal holds it like any other');
 
     assert.strictEqual(posts, 0, 'nothing was posted to chat');
     engine.workers.delete(9681);
