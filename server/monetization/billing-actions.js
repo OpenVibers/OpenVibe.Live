@@ -381,7 +381,34 @@ function totalChanged(baseCents, totalCents) {
     };
 }
 
-async function subscribe(req, { streamer, provider, autoRenewRaw, quotedCents = null, quotedTotalCents = null }) {
+/**
+ * One subscribe at a time per buyer and channel. Two presses that each carry a key of their own (a double-click with no
+ * Idempotency-Key, two tabs, an API caller) would both read "not subscribed" before either debit, and Billing, seeing two
+ * keys, would charge twice and extend the paid period twice. The second waits for the first, then reads the membership
+ * the first bought and is refused as already subscribed. Live is one process (openvibe-live.service), so a map is enough.
+ */
+const _subscribing = new Map();     // "<live user>:<live streamer>" -> the tail of that pair's queue
+let _onSubscribeQueued = null;      // test hook: called when a subscribe waits for another of the same pair
+async function onePerPair(pair, fn) {
+    const before = _subscribing.get(pair);
+    let done;
+    const mine = new Promise((r) => { done = r; });
+    const tail = (before || Promise.resolve()).then(() => mine);
+    _subscribing.set(pair, tail);
+    try {
+        if (before) { if (_onSubscribeQueued) _onSubscribeQueued(pair); await before; }
+        return await fn();
+    } finally {
+        done();
+        if (_subscribing.get(pair) === tail) _subscribing.delete(pair);
+    }
+}
+
+async function subscribe(req, opts) {
+    return await onePerPair(`${req.user.id}:${opts.streamer.id}`, () => subscribeNow(req, opts));
+}
+
+async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents = null, quotedTotalCents = null }) {
     const subscriber = await subjectFor(req.user.id);
     const to = await subjectFor(streamer.id, { role: 'recipient' });
     const ent = await api.entitlement(subscriber, to, { trace: req.headers, assertion: await assertionFor(req.headers, subscriber) });
@@ -402,6 +429,17 @@ async function subscribe(req, { streamer, provider, autoRenewRaw, quotedCents = 
         const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', price_cents: price.cents, auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
         const { out, replayed } = await perform({ action: 'subscribe', path: '/subscriptions', body, key: actionKey('subscribe', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         const sub = out.subscription || {};
+        // A stored answer for this key is only a purchase if it debited. The owner may have closed the key without a
+        // debit (reconcileSubscription: done, debited false); a buyer's retry of that key then bought nothing, and must
+        // not be told "Subscribed!". Nor is a replayed purchase whose month has ended a membership now.
+        if (replayed && (out.reconciled || out.debited === false)) {
+            invalidateEntitlement(req.user.id, streamer.id);
+            return { status: 409, body: { error: 'This subscription request was closed without a charge, so it bought nothing. Nothing was charged now; subscribe again to buy a month.', reconciled: true, debited: false } };
+        }
+        if (replayed && sub.current_period_end && !(Date.parse(sub.current_period_end) > Date.now())) {
+            invalidateEntitlement(req.user.id, streamer.id);
+            return { status: 409, body: { error: `This request was paid before, and the month it bought ended on ${String(sub.current_period_end).slice(0, 10)}. Nothing was charged now; subscribe again to buy a month.`, expired: true, current_period_end: sub.current_period_end } };
+        }
         if (!replayed) {
             // Sub alert on the streamer's PowerChat overlay, keyed by the Billing transaction.
             try {
@@ -528,7 +566,7 @@ function intentBase(intent) {
 }
 function intentPriced(intent, cents) { return intentBase(intent) === cents; }
 
-/** { subscribed, subscriberCount, priceCents, notSold } for the channel page. */
+/** { subscribed, subscriberCount, priceCents, notSold, memberPriceCents } for the channel page. */
 
 async function channelState(streamer, viewer, trace = null) {
     const to = await viewerOrNull(() => subjectFor(streamer.id, { role: 'recipient' }));
@@ -542,7 +580,14 @@ async function channelState(streamer, viewer, trace = null) {
     const now = Date.now();
     const count = (list.subscriptions || []).filter((s) => !s.current_period_end || Date.parse(s.current_period_end) > now).length;
     const offer = tierOneOffer(tiers);
-    return { subscribed: !!(ent && ent.active), subscriberCount: count, priceCents: offer && offer.sold ? offer.cents : null, ...(offer && !offer.sold ? { notSold: true } : {}) };
+    // A member pays the price of their own membership (Billing renews at it), not the channel's tier price: that price
+    // is theirs to see, and without it the channel's price is not what they pay.
+    const subscribed = !!(ent && ent.active);
+    const mine = subscribed ? (list.subscriptions || []).find((s) => s.subscriber && s.subscriber.id === me && Number(s.price_cents) > 0) : null;
+    return {
+        subscribed, subscriberCount: count, priceCents: offer && offer.sold ? offer.cents : null, ...(offer && !offer.sold ? { notSold: true } : {}),
+        ...(mine ? { memberPriceCents: Number(mine.price_cents) } : {}),
+    };
 }
 
 async function cancelSubscription(req, { id, streamerId }) {
@@ -708,4 +753,5 @@ module.exports = {
     isSubscriberCached, refreshEntitlement, invalidateEntitlement, adminStatus, resolveAction,
     entitlementOf,
     _reset() { _ent.clear(); _entInflight.clear(); _vip = null; },
+    _onSubscribeQueued(fn) { _onSubscribeQueued = fn || null; },
 };

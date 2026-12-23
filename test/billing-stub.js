@@ -245,6 +245,8 @@ async function startBilling({ network }) {
         const call = { method: req.method, path, query: Object.fromEntries(u.searchParams), key: req.headers['idempotency-key'] || null, body, cap: rule ? rule[2] : undefined, principal: v.ok ? v.claims.sub : null, traceparent: req.headers.traceparent || null, assertion: req.headers['x-ov-subject-assertion'] || null };
         calls.push(call);
         if (state.delayMs) await new Promise((r) => setTimeout(r, state.delayMs));
+        // state.onCall: awaited before the call is answered (a test holds one call while it watches what else arrives).
+        if (state.onCall) await state.onCall(call);
         if (!v.ok) return problem(res, 401, v.code, v.reason);
         if (!rule) return problem(res, 404, 'not_found', path);
         if (rule[2] && !(v.claims.cap || []).includes(rule[2])) return problem(res, 403, 'capability.denied', `${rule[2]} not granted`);

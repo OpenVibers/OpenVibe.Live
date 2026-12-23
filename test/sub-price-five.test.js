@@ -18,6 +18,10 @@
 // The fourth review: a buyer's retry that went through used a fresh key, so the owner's replay of the original, unused
 // key would buy a second month. A replay for a member who holds the membership, or whose membership was paid after the
 // action was made, is reconciled in Live's journal with no debit.
+// The fifth review: a double-click sends one purchase, and a retry the same key, while the server lets one subscribe
+// per buyer and channel run at a time (two keys would be two debits); a key the owner closed without a debit, or one
+// whose month has ended, is not reported as "Subscribed!"; and a member sees the price of their own membership, or a
+// price marked as not confirmed, never an unconfirmed one as definite.
 //   NODE_OPTIONS=--import=./test/helpers/pg-preload.mjs node test/sub-price-five.test.js
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -37,7 +41,7 @@ console.error = () => {};
 
 const SID = {
     ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2', carl: 'usr_01JAB2C3D4E5F6G7H8J9K0MNC3',
-    dan: 'usr_01JAB2C3D4E5F6G7H8J9K0MND4', erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNE5',
+    dan: 'usr_01JAB2C3D4E5F6G7H8J9K0MND4', erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNE5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0MNF6',
 };
 
 // ── The Subscribe dialog: the real functions from public/js/vibes.js, in linkedom ─────────────
@@ -53,18 +57,20 @@ function page() {
     const { document } = parseHTML('<!doctype html><html><body><div id="modal-overlay"><div id="modal-content"></div></div></body></html>');
     const asks = [];
     const posts = [];
+    const heads = [];
     const toasts = [];
+    const ctl = { reply: () => Promise.resolve({ ok: true }) };
     const env = {
         document, window: { OpenVibeNavbar: { refreshWallet: () => {} } }, currentUser: { id: 2 },
         esc: (s) => String(s), toast: (m, kind) => toasts.push([kind, m]), showModal: () => {}, closeModal: () => {},
         api: (p, opts) => {
-            if (opts && opts.method === 'POST') { posts.push(opts.body); return Promise.resolve({ ok: true }); }
+            if (opts && opts.method === 'POST') { posts.push(opts.body); heads.push((opts && opts.headers) || {}); return ctl.reply(); }
             return new Promise((resolve, reject) => asks.push({ path: p, resolve, reject }));
         },
     };
     const keys = Object.keys(env);
     // eslint-disable-next-line no-new-func
-    const fns = new Function(...keys, `${DIALOG.map(fnSource).join('\n')}\nreturn { ${DIALOG.join(', ')} };`)(...keys.map((k) => env[k]));
+    const fns = new Function(...keys, `let _subscribeInFlight = false; let _subscribeAttempt = null;\n${[...DIALOG, '_newRequestKey'].map(fnSource).join('\n')}\nreturn { ${DIALOG.join(', ')} };`)(...keys.map((k) => env[k]));
     const flush = () => new Promise((r) => setImmediate(r));
     const cfg = { enabled: true, paymentsMaster: true, providers: { stripe: true }, subPriceUsd: 5 };
     /** Answer the two reads one dialog made: [config, channel] from asks[i], asks[i + 1]. */
@@ -76,7 +82,7 @@ function page() {
     };
     const box = () => document.getElementById('subscribe-options');
     const heading = () => document.getElementById('sub-price-line').textContent;
-    return { ...fns, document, asks, posts, toasts, answer, box, heading, flush };
+    return { ...fns, document, asks, posts, heads, ctl, toasts, answer, box, heading, flush };
 }
 const channel = (cents, extra = {}) => ({ subject_id: 'usr_x', subscribed: false, subscriberCount: 1, priceUsd: cents / 100, priceConfirmed: true, priceCents: cents, powerchat: {}, ...extra });
 const FALLBACK = { subject_id: 'usr_x', subscribed: false, subscriberCount: 0, priceUsd: 5, priceConfirmed: false, priceCents: null, powerchat: {} };
@@ -153,6 +159,53 @@ async function dialogChecks() {
         await p.doSubscribe('dear', 'bucks');
         assert.deepEqual(p.posts.map((b) => [b.provider, b.price_cents, b.total_cents]), [['powerchat_site', 500, 550], ['powerchat', 500, 500], ['bucks', 500, 500]]);
     }
+    // 5. (The fifth review, 1.) A double-click while the first purchase is on its way: one POST, with a key; a retry
+    // after no answer sends that key again (Billing applies it once); a refusal or a success ends it.
+    {
+        const p = page();
+        p.showSubscribeModal('dear');
+        await p.answer(0, channel(500));
+        let release;
+        p.ctl.reply = () => new Promise((r) => { release = r; });
+        const first = p.doSubscribe('dear', 'bucks');
+        const second = p.doSubscribe('dear', 'bucks');
+        await p.flush();
+        assert.equal(p.posts.length, 1, 'the second click of a double-click posts nothing');
+        release({ ok: true });
+        await Promise.all([first, second]);
+        const key = (h) => h['Idempotency-Key'];
+        assert.match(key(p.heads[0]), /^subscribe-[A-Za-z0-9._-]{8,100}$/, 'the purchase carries an Idempotency-Key');
+        p.ctl.reply = () => Promise.reject({ status: 504, message: 'Billing did not confirm this in time.' });
+        await p.doSubscribe('dear', 'bucks');
+        await p.doSubscribe('dear', 'bucks');
+        assert.notEqual(key(p.heads[1]), key(p.heads[0]), 'a purchase after one that went through has a key of its own');
+        assert.equal(key(p.heads[2]), key(p.heads[1]), 'a retry after no answer sends the same key');
+        p.ctl.reply = () => Promise.reject({ status: 409, message: 'Already subscribed' });
+        await p.doSubscribe('dear', 'bucks');
+        assert.equal(key(p.heads[3]), key(p.heads[1]));
+        p.ctl.reply = () => Promise.resolve({ ok: true });
+        await p.doSubscribe('dear', 'bucks');
+        assert.notEqual(key(p.heads[4]), key(p.heads[3]), 'a refusal ends that purchase');
+        await p.doSubscribe('dear', 'stripe');
+        assert.notEqual(key(p.heads[5]), key(p.heads[4]), 'another way to pay is another purchase');
+    }
+    // 6. (The fifth review, 3.) A member: the price of their own membership when Billing named it; else the channel's,
+    // marked as not confirmed when Billing's tier price could not be read, and as the price for new members when it was.
+    {
+        const p = page();
+        p.showSubscribeModal('dear');
+        await p.answer(0, { ...FALLBACK, subscribed: true });
+        assert.match(p.heading(), /^\$5\.00\/month \(not confirmed\) · /, 'an unconfirmed price is marked for a member too');
+        p.showSubscribeModal('dear');
+        await p.answer(2, channel(500, { subscribed: true, memberPriceCents: 1200 }));
+        assert.match(p.heading(), /^\$12\.00\/month \(your membership\) · /, 'a member renewing at $12 sees $12');
+        p.showSubscribeModal('dear');
+        await p.answer(4, { ...FALLBACK, subscribed: true, memberPriceCents: 1200 });
+        assert.match(p.heading(), /^\$12\.00\/month \(your membership\) · /, 'their own price stands while the tier price is unknown');
+        p.showSubscribeModal('dear');
+        await p.answer(6, channel(500, { subscribed: true }));
+        assert.match(p.heading(), /^\$5\.00\/month for new members · /);
+    }
     quiet('  ✓ the dialog: an unconfirmed price is shown but not sold; heading and buttons come from one answer');
 }
 
@@ -182,8 +235,9 @@ async function serverChecks() {
     await addUser(4, 'carl', 'streamer');
     await addUser(5, 'dan', 'user');
     await addUser(6, 'erin', 'user');
+    await addUser(7, 'fay', 'user');
     const link = async (uid, sid) => await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', ?, ?)").run(uid, String(100 + uid), sid);
-    await link(2, SID.ann); await link(3, SID.bob); await link(4, SID.carl); await link(5, SID.dan); await link(6, SID.erin);
+    await link(2, SID.ann); await link(3, SID.bob); await link(4, SID.carl); await link(5, SID.dan); await link(6, SID.erin); await link(7, SID.fay);
     await db.ensureChannel(3); await db.ensureChannel(4);
     await db.setSetting('sub_site_route_fee_pct', '10');     // Live's own setting; Billing's fee is set apart below
 
@@ -197,9 +251,9 @@ async function serverChecks() {
     app.use('/api/payments', require('../server/monetization/payments-routes'));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    const call = async (method, p, user, body) => {
+    const call = async (method, p, user, body, headers = {}) => {
         const res = await fetch(`http://127.0.0.1:${server.address().port}${p}`, {
-            method, headers: { 'content-type': 'application/json', ...(user ? { 'x-test-user': String(user) } : {}) },
+            method, headers: { 'content-type': 'application/json', ...(user ? { 'x-test-user': String(user) } : {}), ...headers },
             body: body ? JSON.stringify(body) : undefined,
         });
         const text = await res.text();
@@ -207,7 +261,7 @@ async function serverChecks() {
         return { status: res.status, json, text };
     };
     const charges = (n) => billing.calls.slice(n).filter((c) => c.method === 'POST');
-    billing.fund(SID.ann, 5000); billing.fund(SID.dan, 5000); billing.fund(SID.erin, 5000);
+    billing.fund(SID.ann, 5000); billing.fund(SID.dan, 5000); billing.fund(SID.erin, 5000); billing.fund(SID.fay, 5000);
     billing.state.tierOne = 1200;          // bob's tier 1 is $12
     const pcCheckout = require('../server/integrations/powerchat-checkout');
     const pay = require('../server/monetization/payments');
@@ -257,6 +311,16 @@ async function serverChecks() {
         assert.equal(annBefore - billing.credit[SID.ann], 1200, 'the debit is $12');
         assert.deepEqual({ tier: subOf(SID.ann, SID.bob).tier, price: subOf(SID.ann, SID.bob).price_cents }, { tier: 1, price: 1200 }, 'a $12 tier-1 membership is stored');
         assert.equal(billing.txns.at(-1).metadata.cost_bits, 1200);
+        // 3. (The fifth review.) Ann is a $12 member: the channel answer names her own price, which Billing renews her at,
+        // with Billing's tier price confirmed or not; nobody else is told one.
+        billing.state.tiersFail = true;
+        let mine = await call('GET', '/api/payments/channel/bob', 2);
+        assert.deepEqual({ subscribed: mine.json.subscribed, confirmed: mine.json.priceConfirmed, member: mine.json.memberPriceCents }, { subscribed: true, confirmed: false, member: 1200 });
+        billing.state.tiersFail = false; billing.state.tierOne = 500;
+        mine = await call('GET', '/api/payments/channel/bob', 2);
+        assert.deepEqual({ cents: mine.json.priceCents, member: mine.json.memberPriceCents }, { cents: 500, member: 1200 }, 'her $12, not the $5 new members pay');
+        assert.ok(!('memberPriceCents' in (await call('GET', '/api/payments/channel/bob', 5)).json), 'a viewer who is not a member is told no member price');
+        billing.state.tierOne = 1200;
 
         // 3. The guards before the price still answer first, and charge nothing: anonymous, frozen, self, already active.
         n = billing.calls.length;
@@ -316,6 +380,8 @@ async function serverChecks() {
         const danOriginal = { subscriber: ref(SID.dan), streamer: ref(SID.bob), source: 'credit', price_cents: 500, auto_renew: true, on_behalf_of: ref(SID.dan) };
         const danFirst = await journal('live:subscribe:dan-first', danOriginal, 5, 3);
         const danSecond = await journal('live:subscribe:dan-second', danOriginal, 5, 3);
+        // (The fifth review, 2.) The same purchase as dan's dialog sent it, with its Idempotency-Key: its answer was lost.
+        const danKeyed = await journal('live:subscribe:u5:cdan-retry-0001', danOriginal, 5, 3);
         r = await call('POST', '/api/payments/subscribe', 5, { streamer: 'bob', provider: 'bucks', price_cents: 500, total_cents: 500 });
         assert.equal(r.status, 200, r.text);
         const danPaid = billing.credit[SID.dan];
@@ -341,6 +407,30 @@ async function serverChecks() {
         assert.deepEqual(charges(n), []);
         assert.equal(res.status, 200, JSON.stringify(res.body));
         assert.deepEqual({ reconciled: res.body.reconciled, debited: res.body.debited, reason: res.body.reason }, { reconciled: true, debited: false, reason: 'changed_since' });
+        // 2. (The fifth review.) The owner closes dan's keyed action the same way; dan's dialog then retries that key, late.
+        // The stored answer bought nothing: the retry is not told "Subscribed!", and nothing is charged.
+        res = await billingActions.resolveAction(danKeyed);
+        assert.equal(res.body.reconciled, true, JSON.stringify(res.body));
+        n = billing.calls.length;
+        const retryBody = { streamer: 'bob', provider: 'bucks', price_cents: 500, total_cents: 500, auto_renew: true };
+        r = await call('POST', '/api/payments/subscribe', 5, retryBody, { 'Idempotency-Key': 'dan-retry-0001' });
+        assert.equal(r.status, 409, r.text);
+        assert.ok(!r.json.ok, 'a key closed without a debit is not a purchase');
+        assert.deepEqual({ reconciled: r.json.reconciled, debited: r.json.debited }, { reconciled: true, debited: false });
+        assert.deepEqual(charges(n), []); assert.equal(billing.credit[SID.dan], danPaid);
+        // A keyed purchase that did debit, retried after the month it bought has ended: not reported as a membership now.
+        r = await call('POST', '/api/payments/subscribe', 5, retryBody, { 'Idempotency-Key': 'dan-retry-0002' });
+        assert.equal(r.status, 200, r.text); assert.equal(r.json.ok, true);
+        const ended = new Date(Date.now() - 1000).toISOString();
+        subOf(SID.dan, SID.bob).current_period_end = ended;
+        const keyed = await raw.prepare("SELECT id, response_json FROM billing_actions WHERE idempotency_key = 'live:subscribe:u5:cdan-retry-0002'").get();
+        const stored = JSON.parse(keyed.response_json); stored.subscription.current_period_end = ended;
+        await raw.prepare('UPDATE billing_actions SET response_json = ? WHERE id = ?').run(JSON.stringify(stored), keyed.id);
+        const danNow = billing.credit[SID.dan];
+        n = billing.calls.length;
+        r = await call('POST', '/api/payments/subscribe', 5, retryBody, { 'Idempotency-Key': 'dan-retry-0002' });
+        assert.equal(r.status, 409, r.text); assert.ok(!r.json.ok); assert.equal(r.json.expired, true);
+        assert.deepEqual(charges(n), []); assert.equal(billing.credit[SID.dan], danNow);
         billing.state.tierOne = 1200;
 
         // 1. A member whose last membership here was another tier: Billing would keep that tier, so nothing is sold.
@@ -361,6 +451,37 @@ async function serverChecks() {
         r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'carl', provider: 'bucks', price_cents: 1200, total_cents: 1320 });
         assert.equal(r.status, 409, r.text); assert.equal(r.json.total_cents, 1200);
         assert.deepEqual(charges(n), []);
+
+        // 1. (The fifth review.) Two presses at once, each with a key of its own (no Idempotency-Key: an API caller, two
+        // tabs). The first is held at Billing's debit; the second must not read "not subscribed" meanwhile and debit too.
+        {
+            let atDebit, open, secondRead, queued;
+            const debitReached = new Promise((r) => { atDebit = r; });
+            const gate = new Promise((r) => { open = r; });
+            const readAgain = new Promise((r) => { secondRead = r; });
+            const waiting = new Promise((r) => { queued = r; });
+            let reads = 0;
+            billing.state.onCall = async (c) => {
+                if (c.method === 'GET' && /^\/entitlements\//.test(c.path) && c.query.streamer === SID.carl && ++reads === 2) secondRead();
+                if (c.method === 'POST' && c.path === '/subscriptions') { atDebit(); await gate; }
+            };
+            billingActions._onSubscribeQueued(() => queued());
+            const fayBefore = billing.credit[SID.fay];
+            n = billing.calls.length;
+            const press = () => call('POST', '/api/payments/subscribe', 7, { streamer: 'carl', provider: 'bucks', price_cents: 1200, total_cents: 1200 });
+            const both = Promise.all([press(), press()]);
+            // Both answered with no debit held: say what they answered instead of waiting for a debit that never comes.
+            const unheld = both.then((xs) => { throw new Error(`both presses answered before a debit: ${xs.map((x) => `${x.status} ${x.text}`).join(' | ')}`); });
+            await Promise.race([debitReached, unheld]);
+            await Promise.race([readAgain, waiting, unheld]);   // the second read the membership, or waits for the first
+            billing.state.onCall = null;
+            open();
+            const answers = (await both).map((x) => x.status).sort();
+            billingActions._onSubscribeQueued(null);
+            assert.equal(fayBefore - billing.credit[SID.fay], 1200, 'one $12 debit for two presses');
+            assert.equal(charges(n).filter((c) => c.path === '/subscriptions').length, 1, 'one debit sent to Billing');
+            assert.deepEqual(answers, [200, 409], 'the second press is refused as already subscribed');
+        }
 
         // 3. An archived tier 1 is not for sale: not offered as a price, and refused before any charge.
         billing.state.tierOne = 800; billing.state.tierOneStatus = 'archived';
@@ -433,6 +554,10 @@ async function serverChecks() {
     }
 }
 
+// A check left waiting on a promise nobody settles would drain the event loop and end the process with 0: only the end
+// of the run below says it passed.
+process.exitCode = 1;
+process.on('exit', (code) => { if (code) quiet('sub-price-five: did not finish'); });
 (async () => {
     await dialogChecks();
     await serverChecks();

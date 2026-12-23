@@ -29,7 +29,13 @@ async function _initSubscribe() {
     const confirmedCents = info.priceConfirmed && Number(info.priceCents) > 0 ? Number(info.priceCents) : 0;
     box.dataset.priceCents = confirmedCents ? String(confirmedCents) : '';
     // An archived tier 1 is not for sale (Billing refuses it): no price at all, rather than the fallback.
-    const priceText = info.notSold ? 'Memberships not sold right now' : `$${Number(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2)}/month${confirmedCents || info.subscribed ? '' : ' (not confirmed)'}`;
+    // A member pays their own membership's price (Billing renews at it): that one, when Billing named it. Otherwise the
+    // channel's price is only the price for new members, and a price Billing did not confirm is marked, member or not.
+    const memberCents = info.subscribed && Number(info.memberPriceCents) > 0 ? Number(info.memberPriceCents) : 0;
+    const channelPrice = `$${Number(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2)}/month`;
+    const priceText = memberCents ? `$${(memberCents / 100).toFixed(2)}/month (your membership)`
+        : info.notSold ? 'Memberships not sold right now'
+            : `${channelPrice}${!confirmedCents ? ' (not confirmed)' : info.subscribed ? ' for new members' : ''}`;
     if (priceLine) priceLine.textContent = `${priceText} · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
@@ -74,7 +80,10 @@ async function _initSubscribe() {
 
 async function doSubscribe(username, provider) {
     if (!currentUser) return showModal('login');
+    // One purchase at a time: a second click while one is on its way does nothing (each would be a debit of its own).
+    if (_subscribeInFlight) return;
     const autoRenew = !!document.getElementById('sub-auto-renew')?.checked;
+    _subscribeInFlight = true;
     try {
         const box = document.getElementById('subscribe-options');
         if (box?.dataset.streamer !== username) return;
@@ -84,7 +93,13 @@ async function doSubscribe(username, provider) {
         // And the total its button showed: the site's PowerChat adds a fee, every other way is the price itself.
         const totalCents = provider === 'powerchat_site' ? Number(box.dataset.siteTotalCents) || 0 : priceCents;
         if (!totalCents) return toast('This way to pay isn’t available right now.', 'error');
-        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents, total_cents: totalCents } });
+        const body = { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents, total_cents: totalCents };
+        // One Idempotency-Key per purchase: pressing again after an unanswered request sends the same key, so Billing
+        // applies it at most once; any other purchase (another channel, price or way to pay) gets a key of its own.
+        const sig = JSON.stringify(body);
+        if (!_subscribeAttempt || _subscribeAttempt.sig !== sig) _subscribeAttempt = { sig, key: _newRequestKey('subscribe') };
+        const data = await api('/payments/subscribe', { method: 'POST', headers: { 'Idempotency-Key': _subscribeAttempt.key }, body });
+        _subscribeAttempt = null;
         if (data.powerchat && data.url) {
             window.open(data.url, '_blank', 'noopener');
             toast(data.note || 'Complete your tip on PowerChat — your subscription activates automatically once it confirms.', 'success');
@@ -94,10 +109,16 @@ async function doSubscribe(username, provider) {
         if (data.url) { window.location.href = data.url; return; }
         if (data.ok) { toast('Subscribed! 🎉', 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
     } catch (e) {
+        // A refusal ends this purchase; no answer, or a 5xx, may have charged it: keep the key for the retry.
+        if (e && e.status >= 400 && e.status < 500) _subscribeAttempt = null;
         toast(e.message || 'Subscription failed', 'error');
         if (e && e.data && (e.data.price_changed || e.data.not_sold || e.data.route_unavailable)) _initSubscribe();   // show what Billing sells now
+    } finally {
+        _subscribeInFlight = false;
     }
 }
+let _subscribeInFlight = false;
+let _subscribeAttempt = null;
 
 function showSubscribeModal(username) {
     const content = document.getElementById('modal-content');
@@ -455,9 +476,9 @@ async function doDonate() {
 }
 let _donateInFlight = false;
 let _donateAttempt = null;
-function _newRequestKey() {
-    if (window.crypto && typeof crypto.randomUUID === 'function') return `donate-${crypto.randomUUID()}`;
-    return `donate-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+function _newRequestKey(kind = 'donate') {
+    if (window.crypto && typeof crypto.randomUUID === 'function') return `${kind}-${crypto.randomUUID()}`;
+    return `${kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
 }
 
 function _cashoutLede() {

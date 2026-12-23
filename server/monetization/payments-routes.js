@@ -122,8 +122,8 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     const streamer = await require('../auth/usernames').activeUser(req.params.username);
     if (!streamer) return res.status(404).json({ error: 'Not found' });
-    let subscribed = false, subscriberCount = null, billingUnavailable = false, billingPriceCents = null, notSold = false;
-    try { ({ subscribed, subscriberCount, priceCents: billingPriceCents, notSold = false } = await billingActions.channelState(streamer, req.user || null, req.headers)); }
+    let subscribed = false, subscriberCount = null, billingUnavailable = false, billingPriceCents = null, notSold = false, memberPriceCents = null;
+    try { ({ subscribed, subscriberCount, priceCents: billingPriceCents, notSold = false, memberPriceCents = null } = await billingActions.channelState(streamer, req.user || null, req.headers)); }
     catch { billingUnavailable = true; }
     const priceUsd = billingPriceCents ? billingPriceCents / 100 : await pay._num('sub_price_usd', 5);
     let powerchat = { direct: false, site: false };
@@ -139,6 +139,8 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         subject_id: await require('../auth/identity-sync').subjectOf(streamer.id),
         subscribed, subscriberCount, priceUsd, priceConfirmed: !!billingPriceCents, priceCents: billingPriceCents || null,
         ...(notSold ? { notSold: true } : {}), ...(billingUnavailable ? { unavailable: true } : {}),
+        // The member's own price (what Billing renews them at), when the viewer is one.
+        ...(subscribed && memberPriceCents ? { memberPriceCents } : {}),
         powerchat: { ...powerchat, feePct, feeConfirmed, siteFeeUsd: siteFeeCents / 100, siteTotalUsd: (Math.round(priceUsd * 100) + siteFeeCents) / 100 },
     });
 });
