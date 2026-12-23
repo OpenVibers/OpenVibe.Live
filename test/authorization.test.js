@@ -201,6 +201,38 @@ async function check(name, fn) {
         assert.strictEqual(t('POST', '/api/chat/x%2F..%2F..%2Fstreams/1', ['chat']), false);
         assert.strictEqual(t('POST', '/api/chat/send', ['chat']), true);
         assert.strictEqual(t('POST', '/api/%63hat/send', ['chat']), true, 'a benign encoded spelling still routes by its scope');
+        // An absolute-form target (`GET http://host/api/admin/... HTTP/1.1`) is routed by Express by its path, so the gate
+        // weighs that path, not the string `http://host/...`.
+        for (const spelling of ['http://evil/api/admin/ai/explorer/42', 'HTTP://evil/API/ADMIN/users', 'https://x:1/api/funds/cashout?y=1', 'http:/api/admin/users', 'http://e\\api\\admin\\users', 'http://evil/api/auth/tokens/1%2F..%2F..%2F..%2Fstreams']) {
+            assert.strictEqual(t('GET', spelling, ['read', 'stream', 'chat']), false, spelling);
+        }
+        assert.strictEqual(t('POST', 'http://evil/api/admin/ai/viewers/42/stop', ['chat', 'stream']), false);
+        assert.strictEqual(t('POST', 'http://evil/api/chat/x%2F..%2F..%2Fstreams/1', ['chat']), false);
+    });
+
+    await check('API tokens: the gate sees the path Express routes an absolute-form request by', async () => {
+        const express = require('express');
+        const net = require('net');
+        const probe = express();
+        const gated = [];
+        probe.use((req, res, next) => { gated.push(auth.apiTokenAllows(req, ['read'])); next(); });
+        probe.get('/api/admin/ai/explorer/:id', (req, res) => res.send(`explorer ${parseInt(req.params.id, 10)}`));
+        probe.use((req, res) => res.status(404).send('none'));
+        const srv = await new Promise((resolve) => { const s = probe.listen(0, '127.0.0.1', () => resolve(s)); });
+        const send = (target) => new Promise((resolve, reject) => {
+            const sock = net.connect(srv.address().port, '127.0.0.1', () => sock.write(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+            let data = '';
+            sock.on('data', (c) => { data += c; });
+            sock.on('end', () => resolve(data.split('\r\n\r\n').slice(1).join('\r\n\r\n')));
+            sock.on('error', reject);
+        });
+        try {
+            for (const target of ['http://evil/api/admin/ai/explorer/42', '/api/admin/ai/explorer/42%2F..%2F..%2F..%2F..%2Fx']) {
+                gated.length = 0;
+                assert.strictEqual(await send(target), 'explorer 42', `${target} reaches the staff route`);
+                assert.deepStrictEqual(gated, [false], `${target}: a read token is refused`);
+            }
+        } finally { srv.close(); }
     });
 
     server.close();

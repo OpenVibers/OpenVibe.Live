@@ -7,6 +7,7 @@
 const { createNetworkKeys, verifyUserToken } = require('openvibe-sdk/auth');
 const fs = require('fs');
 const path = require('path');
+const nodeUrl = require('url');
 const { v4: uuidv4 } = require('uuid');
 const db = require('../db/database');
 
@@ -214,15 +215,24 @@ const TOKEN_WRITE_SCOPES = [
     ['/api/streams', ['stream']], ['/api/restream', ['stream']], ['/api/robotstreamer', ['stream']], ['/api/thumbnails', ['stream']],
     ['/api/vods', ['stream']], ['/api/clips', ['stream']], ['/api/media', ['stream', 'chat']],
 ];
+/** The path Express routes by, as its parseurl finds it: a plain `/…` target up to its `?`, anything else through
+ *  url.parse. An absolute-form target (`GET http://host/api/admin/x HTTP/1.1`, which Node accepts) routes as
+ *  /api/admin/x, so the gate must weigh that path too, not the string `http://host/…`. */
+function routedPath(raw) {
+    const s = String(raw || '');
+    if (s.startsWith('/') && !/[\t\n\f\r #\u00a0\ufeff]/.test(s)) return s.split('?')[0];
+    try { return nodeUrl.parse(s).pathname || ''; } catch { return ''; }
+}
 /** The spellings of one request path the token gate weighs, all lowercased (Express routes are case-insensitive):
- *  - raw: the path as sent, which is what nginx passes on and what Express routes by;
+ *  - raw: the path Express routes by (routedPath), which for an origin-form target is the path as sent and as nginx
+ *    passes it on;
  *  - segments: split on literal `/` first, then each segment decoded on its own, so an encoded `%2F` stays inside its
  *    segment (a route parameter) and `..` is kept as it is, because Express does not resolve it;
  *  - resolved: decoded, doubled slashes collapsed and dot segments resolved, the way a client or proxy might.
  * A refused prefix in ANY spelling refuses the token, and a write needs its scope in every decoded spelling, so an
  * encoded `..` cannot carry a staff route (e.g. /api/admin/ai/explorer/42%2F..%2F..%2F..%2F..%2Fx) out of its prefix. */
 function tokenGatePaths(raw) {
-    const path = String(raw || '').split('?')[0].toLowerCase();
+    const path = routedPath(raw).toLowerCase();
     const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
     const segments = '/' + path.split('/').filter(Boolean).map(decode).join('/');
     const parts = [];
