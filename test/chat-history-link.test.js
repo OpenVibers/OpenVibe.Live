@@ -21,6 +21,9 @@ for (const id of ['ch-chat-history-live', 'ch-chat-history-offline']) {
     assert.match(tag[0], /target="_blank"/, `${id} opens in a new tab (the archive is another service)`);
     assert.match(tag[0], /rel="noopener noreferrer"/, `${id} severs the opener`);
     assert.match(tag[0], /aria-label="Chat history"/, `${id} is labelled for assistive tech`);
+    // openvibe.chat/logs answers 404 until the owner opens it: no channel shows a button that leads nowhere. Its class sets
+    // display, so the attribute alone would not hide it. Goes with the pages' opening.
+    assert.match(tag[0], / hidden style="display:none;/, `${id} waits for the archive`);
 }
 
 // Extract the shipped builder verbatim between its markers and run it.
