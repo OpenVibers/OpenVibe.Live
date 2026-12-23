@@ -149,6 +149,12 @@ async function recordedChannel(clip) {
     return id && id !== Number(clip.user_id) ? await db.getChannelByUserId(id) : null;
 }
 
+/** Whose channel the clip is of, for what staff may not touch (an owner's): also when only Media's own record names it. */
+async function channelPerson(clip, ownerId) {
+    const id = ownerId || parseInt(clip.channel_user_id, 10);
+    return id ? await db.getUserById(id) : null;
+}
+
 async function canActorModerateClip(actor, clip) {
     if (!actor || !clip) return false;
     if (actor.id === clip.user_id) return true;
@@ -156,7 +162,7 @@ async function canActorModerateClip(actor, clip) {
     if (ownerId && actor.id === ownerId) return true;
     if (ownerId) { const ch = await db.getChannelByUserId(ownerId); if (ch && await permissions.isChannelMod(actor, ch.id)) return true; }
     const clipOwner = clip.user_id ? await db.getUserById(clip.user_id) : null;
-    const streamOwner = ownerId ? await db.getUserById(ownerId) : null;
+    const streamOwner = await channelPerson(clip, ownerId);
     return permissions.canModerateContentOwner(actor, clipOwner) &&
            permissions.canModerateContentOwner(actor, streamOwner);
 }
@@ -183,7 +189,7 @@ async function mayDelete(actor, clip, ownerId) {
         if (actor.id === clip.user_id && ch && ch.clips_allow_creator_delete) return true;
     }
     const clipOwner = clip.user_id ? await db.getUserById(clip.user_id) : null;
-    const streamOwner = ownerId ? await db.getUserById(ownerId) : null;
+    const streamOwner = await channelPerson(clip, ownerId);
     return permissions.canModerateContentOwner(actor, clipOwner) &&
            permissions.canModerateContentOwner(actor, streamOwner);
 }

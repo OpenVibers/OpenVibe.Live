@@ -254,6 +254,22 @@ async function check(name, fn) {
         } finally { READS.getVod = getVod; mediaCalls.length = 0; delete CLIPS[202]; delete CLIPS[203]; }
     });
 
+    await check('clips: staff may not touch a clip of an owner-rank channel, also when only the clip still names that channel', async () => {
+        const { deleteRight, visibilityRight } = require('../server/media-proxy/clips').rights;
+        const clip = { id: 204, user_id: BOB, channel_user_id: ALICE, vod_id: 100, visibility: 'private', status: 'ready' };
+        const staff = [{ id: 9001, role: 'admin' }, { id: 9002, role: 'global_mod' }];
+        const asked = async (c) => { const out = []; for (const who of staff) out.push(await deleteRight(who, c), await visibilityRight(who, c)); return out; };
+        const { getVod } = READS;
+        try {
+            READS.getVod = async () => { throw missing('VOD'); };
+            assert.deepStrictEqual(await asked(clip), ['yes', 'yes', 'yes', 'yes'], 'an ordinary channel: staff moderate it');
+            await raw.prepare('UPDATE users SET is_owner = 1 WHERE id = ?').run(ALICE);
+            assert.deepStrictEqual(await asked(clip), ['no', 'no', 'no', 'no'], 'an owner\'s channel, its recording gone');
+            assert.strictEqual(await deleteRight({ id: 9003, role: 'admin', is_owner: 1 }, clip), 'yes', 'an owner may');
+            assert.deepStrictEqual(await asked({ ...clip, channel_user_id: null }), ['yes', 'yes', 'yes', 'yes'], 'a clip that names no channel');
+        } finally { READS.getVod = getVod; await raw.prepare('UPDATE users SET is_owner = 0 WHERE id = ?').run(ALICE); }
+    });
+
     await check('clip trim: a trim Media refuses leaves the title, and a title that fails does not hide a trim it took', async () => {
         const { trimClip, updateClip } = media;
         const save = (start, end) => call('POST', '/api/clips/200/trim', ALICE, { start, end, title: 'Another name' });
