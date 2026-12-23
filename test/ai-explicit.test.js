@@ -107,7 +107,7 @@ const ok = (m) => { pass++; console.log(`  ✓ ${m}`); };
     const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
     const moments = read('server/ai/ai-moments-job.js');
     assert.ok(moments.includes("const explicit = require('./explicit');"));
-    assert.ok(/explicit\.isExplicit\(j\.desc, j\.title, near && near\.description, result\.desc\)\) \{[^\n]*return null; \}/.test(moments), 'the AI pick is dropped');
+    assert.ok(/explicit\.isExplicit\(j\.desc, j\.title, near && near\.description, result\.desc, result\.title\)\) \{[^\n]*return null; \}/.test(moments), 'the AI pick is dropped');
     // The signal pick (no AI): a frame whose note says sex acts is never a moment; an ordinary one still is.
     const db = require('../server/db/database');
     const aiAnalysis = require('../server/ai/ai-analysis');

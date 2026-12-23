@@ -382,7 +382,8 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
                 // The title too: the model's words for a scene it did not see never headline the frame.
                 const seen = _seen(near);
                 const result = { offset: t, title: _groundedTitle(j.title, vod, t, seen, _speechNear(ctx.said || ctx.transcript, t)), desc: _cleanText(seen, 400), speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
-                if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
+                // The title it would be posted under too: one not backed by the frame is the stream's own title at worst.
+                if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc, result.title)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
                 return _isEmptyScene(result.desc) ? null : result;
             }
         } catch { /* fall through to signal-based pick */ }
@@ -405,8 +406,10 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
         const near = _nearestMemory(ctx.frames || ctx.memories, offset);
         if (!near) continue;
         const desc = _seen(near);
-        if (explicit.isExplicit(near.description)) return null;   // never a moment of sexual content (server/ai/explicit.js)
-        return _isEmptyScene(desc) ? null : { offset, title: _fallbackTitle(vod, offset, desc), desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, c.by) };
+        const title = _fallbackTitle(vod, offset, desc);
+        // Never a moment of sexual content, in its frame's note or in the title it is posted under (server/ai/explicit.js).
+        if (explicit.isExplicit(near.description, title)) return null;
+        return _isEmptyScene(desc) ? null : { offset, title, desc, speech: _speechNear(ctx.said || ctx.transcript, offset), rows: _rowsNear(ctx.said || ctx.transcript, offset), lines: _linesNear(ctx, offset, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, offset, c.by) };
     }
     return null;
 }
@@ -420,11 +423,16 @@ function _isEmptyScene(text) {
 /**
  * The moment after the vision pass of its extracted frame: a real description of the frame replaces the note's, with
  * its tags, and the title is grounded again in it (a title kept from the note may not say what this frame shows).
+ * `sexual`: the title or description it would now be posted under says sex acts or porn (server/ai/explicit.js); a
+ * regrounded title can be the stream's own title, which no earlier check read.
  */
 function _seenInFrame({ desc, tags, title }, vis, vod, offset, speech = '') {
-    if (!vis || !vis.description || vis.description.length <= 25) return { desc, tags, title };
-    const seen = _cleanText(vis.description, 500);
-    return { desc: seen, tags: Array.isArray(vis.tags) && vis.tags.length ? vis.tags.slice(0, 8) : tags, title: _groundedTitle(title, vod, offset, seen, speech) };
+    let out = { desc, tags, title };
+    if (vis && vis.description && vis.description.length > 25) {
+        const seen = _cleanText(vis.description, 500);
+        out = { desc: seen, tags: Array.isArray(vis.tags) && vis.tags.length ? vis.tags.slice(0, 8) : tags, title: _groundedTitle(title, vod, offset, seen, speech) };
+    }
+    return { ...out, sexual: explicit.isExplicit(out.desc, out.title) };
 }
 function _memTags(m) {
     if (!m) return [];
@@ -641,7 +649,9 @@ async function tick(opts = {}) {
                             try {
                                 const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame');
                                 if (vis && explicit.isExplicit(vis.description, (vis.tags || []).join(' '))) sexual = true;
-                                ({ desc, tags, title } = _seenInFrame({ desc, tags, title }, vis, v, offset, moment.speech));
+                                const after = _seenInFrame({ desc, tags, title }, vis, v, offset, moment.speech);
+                                ({ desc, tags, title } = after);
+                                if (after.sexual) sexual = true;
                             } catch { /* keep the moment desc */ }
                         }
                     }

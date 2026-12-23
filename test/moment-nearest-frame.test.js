@@ -94,12 +94,18 @@ assert.deepStrictEqual(linesNear({ frames: [f(100, '{"description": null}'), f(1
     // The vision pass of the extracted frame: its description replaces the note's, and the title is grounded again.
     const race = 'A cyclist crosses the finish line of a bicycle race on a sunny road';
     const after = seenInFrame({ desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, { description: race, tags: ['bike'] }, v, 105);
-    assert.deepStrictEqual(after, { desc: race, tags: ['bike'], title: fallbackTitle(v, 105, race) }, 'a title kept from the note does not headline another frame');
+    assert.deepStrictEqual(after, { desc: race, tags: ['bike'], title: fallbackTitle(v, 105, race), sexual: false }, 'a title kept from the note does not headline another frame');
     assert.strictEqual(seenInFrame({ desc: race, tags: [], title: 'Bicycle Race Finish' }, { description: race }, v, 105).title, 'Bicycle Race Finish', 'one the frame backs stays');
     assert.deepStrictEqual(seenInFrame({ desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, { description: 'too short' }, v, 105),
-        { desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, 'no real vision description: nothing changes');
+        { desc: mug, tags: ['mug'], title: 'Mug On The Desk', sexual: false }, 'no real vision description: nothing changes');
     assert.deepStrictEqual(seenInFrame({ desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, null, v, 105),
-        { desc: mug, tags: ['mug'], title: 'Mug On The Desk' });
+        { desc: mug, tags: ['mug'], title: 'Mug On The Desk', sexual: false });
+    // A title the frame does not back is regrounded, and with no caption-like first clause it is the stream's own
+    // title: the vision pass passed the frame, but the paste would go out under that title, so it is not posted.
+    const waved = seenInFrame({ desc: mug, tags: [], title: 'Mug On The Desk' }, { description: 'Streamer waving: a wide view of the room, the desk and a lamp' },
+        { title: 'Porn reactions with chat' }, 105);
+    assert.strictEqual(waved.title, 'Porn reactions with chat at 1:45');
+    assert.strictEqual(waved.sexual, true, 'a regrounded title that says porn marks the frame as not to be posted');
 }
 
 // ── Through the picker (no AI: the objective signals) ─────────────────
@@ -251,6 +257,20 @@ const vod = { vod_id: 7, stream_id: 7, title: 'Fixture stream', duration: 7200 }
     assert.strictEqual(await moments.findBestMoment(vod, { flavor: 'paste' }), null, 'an empty scene with speech over it is still empty');
     frames = [f(100, 'A red mug on the desk — heard: "this is basically porn"')];
     assert.strictEqual(await moments.findBestMoment(vod, { flavor: 'paste' }), null, 'the explicit check still reads the whole note');
+
+    // The title a moment is posted under is checked too. A title the frame does not back falls back to a caption of the
+    // note, and a note too short for one gives the stream's own title: a stream called "Porn reactions with chat" would
+    // have its moment on the home titled so. The model's title alone was checked; the one posted was not.
+    const pornTitled = { ...vod, title: 'Porn reactions with chat' };
+    frames = [f(100, 'Streamer laughing.')];
+    aiOn = true;
+    answer = { t: 105, title: 'Funny Reaction Face', desc: 'The streamer laughs at the screen' };
+    assert.strictEqual(await moments.findBestMoment(pornTitled, { flavor: 'paste' }), null, 'no AI pick posted under a title that says porn');
+    answer = { t: 105, title: 'Streamer Laughing', desc: 'The streamer laughs' };
+    assert.strictEqual((await moments.findBestMoment(pornTitled, { flavor: 'paste' })).title, 'Streamer Laughing', 'one whose own title the frame backs still is');
+    aiOn = false;
+    assert.strictEqual(await moments.findBestMoment(pornTitled, { flavor: 'paste' }), null, 'nor a signal pick');
+    assert.strictEqual((await moments.findBestMoment(vod, { flavor: 'paste' })).title, 'Fixture stream at 1:45', 'an ordinary stream title still is one');
 
     process.stdout.write('moment-nearest-frame: ok\n');
     process.exit(0);
