@@ -89,7 +89,7 @@ assert.match(css, /@media \(max-width: 768px\)[\s\S]*\.vc-sidebar:has\(> \.vc-co
 // Every way out of a call takes the panel's is-open off, so the in-call layout ends with it.
 const vc = read('public/js/voice-channels.js');
 const hides = vc.match(/connPanel\.style\.display = 'none'[^\n]*/g) || [];
-assert.ok(hides.length >= 3);
+assert.ok(hides.length >= 1, 'the way out of a call (vcEndSession, shared by Leave, a switch and a refusal since #1740)');
 for (const line of hides) assert.match(line, /classList\.remove\('is-open'\)/, line);
 
 console.log('voice channels: signed in on open, panel and list share the sidebar — all checks passed');
