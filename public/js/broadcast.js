@@ -7697,6 +7697,10 @@ async function createBroadcastClip() {
     if (duration <= 0) { toast('End time must be after start time', 'error'); return null; }
     if (duration > 60) { toast('Clip cannot exceed 60 seconds', 'error'); return null; }
     if (_bcClipStart < 0) { toast('Invalid start time', 'error'); return null; }
+    // Who pressed Clip, taken before the request: its cut is followed, named and opened for this account only, also when the
+    // page's account changed before the answer came (ov-clip-jobs.js, clip-editor.js).
+    const by = currentUser?.id != null ? String(currentUser.id) : '';
+    const still = () => (currentUser?.id != null ? String(currentUser.id) : '') === by;
 
     // No title typed: the server names it after the stream for now, and the card below offers to name it (or the AI
     // does, from what was said and shown: server/ai/clip-title.js).
@@ -7723,17 +7727,17 @@ async function createBroadcastClip() {
         if (!res.ok) throw new Error(data.error || 'Failed to create clip');
 
         const made = data.clip || {};
-        const card = typed ? null : _offerClipName(made, duration);
+        const card = typed || !still() ? null : _offerClipName(made, duration, by);
         const name = () => (card && card.named) || typed;
         const said = (n) => (n ? `Clip "${n}"` : 'Your clip');
         // The server cuts it (Media's clip.cut job): say when it is ready, even after a reload.
         if (made.job_id && made.status === 'processing' && window.OVClipJobs) {
-            if (!card) toast(`${said(typed)} is saved — cutting it now…`, 'success');
+            if (!card && still()) toast(`${said(typed)} is saved — cutting it now…`, 'success');
             window.OVClipJobs.follow(made.id, made.job_id, {
                 onReady: () => toast(`${said(name())} is ready`, 'success'),
                 onFailed: (msg) => toast(`${said(name())} could not be cut: ${msg}`, 'error'),
-            }, undefined, currentUser?.id);   // the cut is this account's: a reload under another does not follow it
-        } else if (!card) {
+            }, undefined, by);   // the cut is this account's: a reload under another does not follow it
+        } else if (!card && still()) {
             toast(`${said(typed)} is saved`, 'success');
         }
 
@@ -7758,11 +7762,11 @@ async function createBroadcastClip() {
 /**
  * Right after a clip is made without a title (the phone studio's Clip button, the panel's Create Clip with the name
  * left empty): a card at the top offers to name it. It never blocks the stream's controls: Skip, Escape or 20 seconds
- * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. Returns the card's
- * state ({ named }) so later notices use the name.
+ * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. The name is saved as `by`,
+ * the account that made the clip, or not at all. Returns the card's state ({ named }) so later notices use the name.
  */
 const CLIP_NAME_SECONDS = 20;
-function _offerClipName(clip, seconds) {
+function _offerClipName(clip, seconds, by) {
     const state = { named: '' };
     if (!clip || !clip.id) return state;
     document.getElementById('bc-clip-name')?.remove();
@@ -7813,7 +7817,7 @@ function _offerClipName(clip, seconds) {
         save.textContent = 'Saving…';
         try {
             const res = await fetch(`/api/clips/${encodeURIComponent(clip.id)}/title`, {
-                method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: name }),
+                method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-OV-Expected-Account': by }, body: JSON.stringify({ title: name }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(data.error || 'Could not save the name');

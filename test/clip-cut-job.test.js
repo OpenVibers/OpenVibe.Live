@@ -212,6 +212,26 @@ console.error = () => {};
         && /_followClipCut\(clipId, clip\.job_id, by\)/.test(player) && /follow\(clipId, jobId, _clipCutHandlers, undefined, by\)/.test(player),
         'the initiator is taken at the press and kept with the cut');
 
+    // The studio's Clip button (createBroadcastClip): account 7 presses it and the page is 8's when the answer comes. The cut is
+    // kept as 7's, and 8 sees neither the naming card nor a toast; with no switch both name 7.
+    {
+        const studio = fs.readFileSync(path.join(__dirname, '../public/js/broadcast.js'), 'utf8');
+        const code = studio.slice(studio.indexOf('async function createBroadcastClip'), studio.indexOf('const CLIP_NAME_SECONDS'));
+        for (const after of ['8', '7']) {
+            const log = [];
+            const w = { console, currentUser: { id: 7 }, _bcClipStart: 0, _bcClipEnd: 30, _getBroadcastUptimeSeconds: () => 60, _updateBroadcastClipUI() {},
+                getActiveStreamState: () => ({ streamData: { id: 5 } }), document: { getElementById: () => null }, toast: (m) => log.push(['toast', m]),
+                _offerClipName: (clip, s, by) => { log.push(['card', clip.id, by]); return { named: '' }; } };
+            w.window = w;
+            w.OVClipJobs = { follow: (id, job, h, kind, by) => log.push(['follow', id, job, by]) };
+            w.fetch = async () => { w.currentUser = { id: Number(after) }; return { ok: true, json: async () => ({ clip: { id: 30, job_id: 'mjob_30', status: 'processing' } }) }; };
+            vm.runInNewContext(`${code}\nthis.press = createBroadcastClip;`, w);
+            assert.strictEqual((await w.press()).id, 30);
+            assert.deepStrictEqual(log, [...(after === '7' ? [['card', 30, '7']] : []), ['follow', 30, 'mjob_30', '7']], `then the page is ${after}'s`);
+        }
+        assert.ok(/clips\/\$\{encodeURIComponent\(clip\.id\)\}\/title`, \{\s*method: 'PUT', headers: \{[^}]*'X-OV-Expected-Account': by \}/.test(studio), 'the naming card saves as the account that made the clip');
+    }
+
     // A clip deleted in the editor: its trim's cut, already answered "succeeded" on the way, says nothing; a cut not yet
     // polled again stops; both are forgotten; another clip's cut goes on.
     const w7 = makeWindow();
