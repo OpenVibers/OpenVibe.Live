@@ -530,17 +530,17 @@ function _rundownKey(query) {
     const q = query || {};
     const parts = [];
     for (const k of ['topic', 'streamer', 'show', 'kind']) if (String(q[k] || '').trim()) parts.push(k + '=' + String(q[k]).trim().slice(0, 80));
-    if (String(q.q || '').trim()) parts.push('q');
+    for (const k of ['q', 'when', 'sort', 'video', 'following', 'mentions']) if (String(q[k] || '').trim()) parts.push(k);
     return parts.join('&');
 }
-async function _rundownMeta(p, query, page = 1) {
+async function _rundownMeta(p, query, page = 1, includeToday = true) {
     const read = require('../rundown/read');
     const crumbs = [{ name: 'Home', url: '/' }, { name: 'The Rundown', url: '/rundown' }];
     const base = { image: shareCard('live-rundown'), ogType: 'website' };
     let m;
     const combo = _rundownCanonical(p, query);
     if (combo) {
-        const plain = await _rundownMeta(p, null);
+        const plain = await _rundownMeta(p, null, page, false);
         if (!plain) return null;
         return { ...plain, canonicalPath: combo, robots: 'noindex,follow', jsonLd: [], snapshot: null };
     }
@@ -557,7 +557,7 @@ async function _rundownMeta(p, query, page = 1) {
         const episodes = feed && feed.episodes || [];
         // The AI Today card (server/rundown/today.js): the day in a few sentences, each highlight a link to its take.
         let todayHtml = '';
-        if (page === 1) {
+        if (includeToday && page === 1) {
             try { todayHtml = require('../rundown/today').ssrHtml(await require('../rundown/today').get(new Date().toISOString().slice(0, 10))); } catch { todayHtml = ''; }
         }
         const body = feed ? `<header class="rd-mast"><h1 class="rd-title">The Rundown</h1><p class="rd-tagline">${esc(desc)}</p></header>${todayHtml}<main class="rd-ssr-feed"><h2 class="rd-h2">Latest takes</h2>${takes.map((s) => `<article class="rd-card rd-take"><p class="rd-meta">${esc(s.user && (s.user.display_name || s.user.username) || '')} · ${esc(s.topic && s.topic.title || '')}</p><h3 class="rd-h3"><a href="/rundown/e/${s.stream_id}#rd-take-${s.id}">${esc(s.title)}</a></h3><p class="rd-what">${esc((s.quotes && s.quotes[0] && s.quotes[0].text) || s.what || '')}</p></article>`).join('')}<h2 class="rd-h2">Episodes</h2>${episodes.map((e) => `<article class="rd-card rd-episode"><h3 class="rd-h3"><a href="/rundown/e/${Number(e.stream_id)}">${esc(e.title)}</a></h3><p class="rd-logline">${esc(e.logline || '')}</p></article>`).join('')}${feed.next_page ? `<a class="rd-next" rel="next" href="/rundown?page=${feed.next_page}">More takes and episodes</a>` : ''}</main>` : null;
@@ -569,7 +569,7 @@ async function _rundownMeta(p, query, page = 1) {
             snapshot: page === 1 && body ? body : null };
     }
     if (p === '/rundown/topics') {
-        const plain = await _rundownMeta('/rundown', null);
+        const plain = await _rundownMeta('/rundown', null, page, false);
         if (plain) return { ...plain, canonicalPath: '/rundown', robots: 'noindex,follow', jsonLd: [], snapshot: null };
         let list = [];
         try { list = (await read.topics({})).topics; } catch { list = []; }
@@ -670,27 +670,44 @@ async function _homeMeta() {
     const title = 'OpenVibe.Live — Free Live Streaming From Your Browser, With or Without OBS';
     const description = 'Free live streaming from your browser or phone, with or without OBS: sub-second WebRTC, WHIP, free RTMP and JSMPEG. No downloads, no follower minimum. Open source, with chat, VODs, clips and multistreaming to Twitch, YouTube and Kick.';
 
+    // Each read waits at most LIST_WAIT_MS, all at once: a slow upstream leaves its part out, never the page. Live's own
+    // database counts as one (OPS-06): a stalled pool held the home's first byte for every read in turn, while the
+    // heading, the go-live steps and the docs links below need none of them. A read that timed out, failed or came back
+    // empty-handed is UNKNOWN, not "nothing there": it sets `partial` (the page is cached for SHORT_CACHE_MS, so it fills
+    // in soon) and the page makes no claim about it. Only a read that answered says there is nothing live.
+    const track = { partial: false };
+    const settle = async (promise) => {
+        let failed = false;
+        const r = await _within(Promise.resolve(promise).catch(() => { failed = true; return null; }), LIST_WAIT_MS);
+        if (r === _TIMED_OUT || r == null || failed) { track.partial = true; return null; }
+        return r;
+    };
     // Pull the actual live content so the source has real, crawlable text. The home page is the owner's clean
     // page (L1): a stream labelled 18+ is never listed here, whatever a viewer's prefs say.
-    let live = [];
-    try { live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12); } catch { /* */ }
-    // Each rail waits at most LIST_WAIT_MS: a slow upstream leaves its rail out, never the page.
+    const liveRead = settle((async () => require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12))());
     // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
-    let homeStats = null;
-    try { homeStats = { ...await db.getHomeStats() }; } catch { homeStats = null; }
-    if (homeStats) { try { homeStats.viewersNow = await require('../streaming/viewer-totals').liveTotal(); } catch { /* the stored sum */ } }
-    const track = { partial: false };
-    const settle = async (promise) => { const r = await _within(promise, LIST_WAIT_MS); if (r === _TIMED_OUT) { track.partial = true; return null; } return r; };
-    let [vods, clips, pastes, stats] = await Promise.all([
-        settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12)),
+    // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
+    const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
+    const viewersRead = settle((async () => await require('../streaming/viewer-totals').liveTotal())());
+    const heroRead = settle(require('../home/routes').heroMomentPicks());
+    let [live, homeStats, viewersNow, vods, clips, pastes] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12))]);
+    const liveKnown = Array.isArray(live);
+    live = live || []; vods = vods || []; clips = clips || []; pastes = pastes || [];
+    if (homeStats && viewersNow != null) homeStats.viewersNow = viewersNow;
+    // The second round, all at once under one bound: the archive counts (they need the stats) and the names of the
+    // channels behind the VODs and clips. Reads here used to follow one another (5.76 s against a 4 s budget).
+    const named = (row) => row.display_name || row.username;
+    const ownerIds = [...new Set([...vods, ...clips].filter((row) => !named(row) && row.user_id != null && row.user_id !== '').map((row) => row.user_id))];
+    const [stats, owners] = await Promise.all([
         homeStats ? settle(require('../media-proxy/lookups').withArchiveStats(homeStats)) : null,
+        Promise.all(ownerIds.map(async (id) => [id, _nameOf(await settle(_channelOwner(id)))])),
     ]);
-    vods = vods || []; clips = clips || []; pastes = pastes || [];
-    const ownerName = async (row, id) => row.display_name || row.username || _nameOf(await _channelOwner(id));
+    const ownerOf = new Map(owners);
+    const ownerName = (row, id) => named(row) || ownerOf.get(id) || null;
 
     const liveItems = live.map(s => ({ url: `/@${s.username}`, name: s.title || `${s.display_name || s.username} live`, by: s.display_name || s.username, meta: s.category || 'live' }));
-    const vodItems = (await Promise.all(vods.map(async v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: await ownerName(v, v.user_id), meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short }))));
-    const clipItems = (await Promise.all(clips.map(async c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: await ownerName(c, c.user_id), meta: _fmtDur(c.duration_seconds || c.duration) }))));
+    const vodItems = (vods.map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: ownerName(v, v.user_id), meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
+    const clipItems = (clips.map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: ownerName(c, c.user_id), meta: _fmtDur(c.duration_seconds || c.duration) })));
     const pasteItems = pastes.map(x => ({ url: pasteHref(x.slug), name: x.title || 'Paste', by: x.username || 'anon', meta: x.type === 'screenshot' ? 'image' : (x.language || 'text') }));
 
     const statLine = stats ? `<p>${SITE_NAME} hosts ${stats.streamers || 0} streamers, ${stats.vods || 0} VODs, ${stats.clips || 0} clips, ${stats.pastes || 0} pastes.</p>` : '';
@@ -706,7 +723,8 @@ async function _homeMeta() {
         `<a href="${abs('/docs/go-live-in-your-browser')}">How browser streaming works</a> · ` +
         `<a href="${abs('/docs/broadcasting')}">OBS, RTMP, WHIP and ffmpeg</a></p></section>` +
         statLine +
-        (liveItems.length ? _mediaSection('Live now', liveItems) : '<section><h2>Live now</h2><p>No one is streaming right now — be the first to go live.</p></section>') +
+        // Only a read that answered may say nobody is live; an unanswered one leaves the section out.
+        (liveItems.length ? _mediaSection('Live now', liveItems) : liveKnown ? '<section><h2>Live now</h2><p>No one is streaming right now — be the first to go live.</p></section>' : '') +
         _mediaSection('Recent VODs', vodItems) +
         _mediaSection('Recent clips', clipItems) +
         _mediaSection('Recent pastes', pasteItems);
@@ -748,8 +766,8 @@ async function _homeMeta() {
     // The hero's first AI-moment frame is the page's largest paint; named here, it is fetched with the HTML and
     // painted with the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP).
     let heroImage = null;
-    try { const first = (await require('../home/routes').heroMoments())[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
-    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: live.length, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
+    try { const first = ((await heroRead) || [])[0]; heroImage = first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null; } catch { heroImage = null; }
+    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, heroImage, homeStats, liveNow: liveKnown ? live.length : null, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
@@ -1389,10 +1407,11 @@ async function middleware(req, res, next) {
     const page = _pageParam(p, req.query);
     const combo = p.startsWith('/rundown') ? _rundownKey(req.query) : '';
     const section = CHANNEL_PATH_RE.test(p) && ['videos', 'clips', 'clips-taken', 'pastes'].includes(req.query.section) ? req.query.section : '';
-    const key = combo ? `${p}?${combo}` : (section ? `${p}?section=${section}${page > 1 ? `&page=${page}` : ''}` : (page > 1 ? `${p}?page=${page}` : p));
+    const keyQuery = [combo || (section && 'section=' + section), page > 1 && 'page=' + page].filter(Boolean).join('&');
+    const key = keyQuery ? p + '?' + keyQuery : p;
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
-    const noStore = req.liveIdentity || req.liveLocalProfile;
+    const noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
