@@ -1556,6 +1556,7 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 .ch-chat-reopen[hidden] { display: none; }
 /* Below 1181px the chat is an overlay or a bottom sheet with its own open/close button, so no hide/show here. */
 @media (max-width: 1180px) { .ch-chat-collapse, .ch-chat-reopen { display: none !important; } }
+#page-channel .ch-chat-reopen > :is(.ch-fab-back, .ch-fab-bubble, .mobile-chat-badge) { display: none; }   /* the phone's face, below */
 
 /* ── Resizing the chat (public/js/channel-chat-resize.js) ─────
    One grip per chat: on its left edge beside the stream (width), on its top edge as a bottom sheet (height). */
@@ -2420,9 +2421,13 @@ html[data-ov-motion="off"] .ch-bot-tabs button > :is(i, svg) { animation: none; 
     #page-channel.ch-is-live .stream-layout.has-vertical-video #ch-bot-section { display: none !important; }
 
     /* Folded: the round chat button in the corner brings the sheet back. */
-    body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen:not([hidden]) { width: 56px; height: 56px; padding: 0; gap: 0; justify-content: center; border-radius: 50%; }
-    body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-    body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen :is(.fa-comments, svg) { font-size: 22px; width: 22px; height: 22px; }
+    body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen:not([hidden]) { --fab: 58px; width: var(--fab); height: var(--fab); padding: 0; gap: 0; border-radius: 0; background: none; box-shadow: none; backdrop-filter: none; isolation: isolate;
+        -webkit-tap-highlight-color: transparent; animation: chFabIn .5s cubic-bezier(.2, 1.5, .4, 1); }
+    #page-channel .ch-chat-reopen > .ch-fab-back { display: block; }
+    #page-channel .ch-chat-reopen > .ch-fab-bubble { display: grid; }
+    #page-channel .ch-chat-reopen > .mobile-chat-badge { display: flex; }
+    body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen .ch-reopen-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen .fa-comments { display: none !important; }
     body:is(.on-channel-live, #page-channel.active.ch-is-live) .ch-chat-reopen .fa-angles-left { display: none !important; }
 
     /* The channel line, folded: who, live now and the title, with its actions; a tap on it (the chevron) opens the
@@ -2799,13 +2804,13 @@ html[data-ov-motion="off"] #page-channel.ch-is-live.ch-bot-activity .stream-layo
 #page-channel .mobile-chat-toggle.ch-fab:hover { background: none; }
 /* Pressed, the two bubbles close up. */
 #page-channel .mobile-chat-toggle.ch-fab:active { transform: none; }
-#page-channel .ch-fab:active .ch-fab-bubble { transform: scale(.92); }
-#page-channel .ch-fab:active .ch-fab-back { transform: scale(.86); }
+#page-channel :is(.ch-fab, .ch-chat-reopen):active .ch-fab-bubble { transform: scale(.92); }
+#page-channel :is(.ch-fab, .ch-chat-reopen):active .ch-fab-back { transform: scale(.86); }
 #page-channel .ch-fab:focus-visible { outline: none; }
-#page-channel .ch-fab:focus-visible .ch-fab-bubble { box-shadow: 0 0 0 3px var(--bg-primary), 0 0 0 6px var(--accent); }
-#page-channel .ch-fab .mobile-chat-badge { z-index: 1; top: -12px; right: -9px; min-width: 24px; height: 24px; border-radius: 12px; padding: 0 6px; font-size: .8rem; font-weight: 800;
+#page-channel :is(.ch-fab, .ch-chat-reopen):focus-visible .ch-fab-bubble { box-shadow: 0 0 0 3px var(--bg-primary), 0 0 0 6px var(--accent); }
+#page-channel :is(.ch-fab, .ch-chat-reopen) > .mobile-chat-badge { z-index: 1; top: -12px; right: -9px; min-width: 24px; height: 24px; border-radius: 12px; padding: 0 6px; font-size: .8rem; font-weight: 800;
     border: 3px solid var(--bg-primary); box-sizing: content-box; animation: chFabIn .4s cubic-bezier(.2, 1.6, .4, 1); }
-html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-fab-face, .ch-fab-talk > b, .ch-fab .mobile-chat-badge) { animation: none; }
+html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-face, .ch-fab-talk > b, .mobile-chat-badge) { animation: none; }
 .rs-lite #page-channel :is(.ch-fab-face, .ch-fab-talk > b) { animation: none; }
 
 /* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights. */
