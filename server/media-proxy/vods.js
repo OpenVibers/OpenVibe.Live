@@ -1185,6 +1185,23 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         if (effStream && !await db.isStreamClipRecordingEnabled(effStream)) {
             return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
         }
+        // Times in the whole recording: Media places the clip on the recording's first VOD over every part the window
+        // covers and takes its visibility as sent. Only a caller who may see each of those VODs, and never more visible
+        // than the most hidden (the rewound Clip button's rule, playheadPlace).
+        const recordingTime = ['1', 'true', true, 1].includes(req.body && req.body.recording_time);
+        let recordingFloor = null;
+        if (recordingTime && vod.stream_id) {
+            let joined;
+            try { joined = await joinedRecording(vod.stream_id); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
+            if (joined && joined.parts.some((p) => p.vod_id === Number(vod.id))) {
+                const covered = coveredParts(joined.parts, startTime, endTime);
+                if (covered.length) {
+                    try { recordingFloor = await recordingScope(req.user, [joined.rec.vod_id, ...covered.map((p) => p.vod_id)]); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
+                    if (!recordingFloor) return vodNotFound(res);
+                }
+            }
+        }
+        const visibility = effStream ? await db.resolveStreamClipVisibility(effStream) : 'public';
         const clip = await media.createClip({
             vod_id: parsedVodId,
             start_s: startTime,
@@ -1192,10 +1209,10 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             title: defaultClipTitle(sanitizedTitle, effStream?.title || vod.title),
             user_id: req.user.id,
             stream_id: effStreamId || undefined,
-            visibility: effStream ? await db.resolveStreamClipVisibility(effStream) : 'public',
+            visibility: recordingFloor ? lowerVisibility(visibility, recordingFloor) : visibility,
             // Times in the whole video of a stream recorded in parts (its watch page plays them as one): Media places
             // the clip on the recording, across a join too (docs/recordings.md).
-            ...(['1', 'true', true, 1].includes(req.body && req.body.recording_time) ? { recording_time: 1 } : {}),
+            ...(recordingTime ? { recording_time: 1 } : {}),
         });
         noteClip(req.user.id);
         await _notifyStreamerOfClip(effStreamId, req.user, sanitizedTitle, clip?.id);
@@ -1264,22 +1281,39 @@ const lowerVisibility = (a, b) => {
     return VISIBILITY_RANK[x] <= VISIBILITY_RANK[y] ? x : y;
 };
 
+/** A Media "not found" (the object is gone): every other failure is Media's, never "none". */
+const isMissing = (err) => !!(err && err.name === 'MediaApiError' && err.status === 404);
+
 /**
- * The joined recording may carry a window only when the caller may see every part it covers (and the recording's own
- * VOD): a clip over a part they could not open by itself would show its seconds. → the most hidden visibility among
- * them, or null (a part hidden from the caller, or Media could not say).
+ * The joined recording may carry a window only when the caller may see every VOD it covers (each part, and the
+ * recording's own VOD): a clip over a part they could not open by itself would show its seconds. → the most hidden
+ * visibility among them, or null (one hidden from the caller, or gone). Media failing to answer throws: never read as
+ * hidden or as none.
  */
-async function recordingScope(user, rec, parts, start, end) {
-    const covered = parts.filter((p) => p.stream_offset_sec != null && p.stream_offset_sec < end && p.stream_offset_sec + p.duration_sec > start);
-    if (!covered.length) return null;
+async function recordingScope(user, vodIds) {
+    const ids = [...new Set(vodIds.map(Number).filter((n) => n > 0))];
+    if (!ids.length) return null;
     let floor = 'public';
-    for (const id of new Set([Number(rec.vod_id), ...covered.map((p) => Number(p.vod_id))])) {
+    for (const id of ids) {
         let vod = null;
-        try { vod = await media.getVod(id); } catch { return null; }
+        try { vod = await media.getVod(id); } catch (err) { if (isMissing(err)) return null; throw err; }
         if (!vod || !await access.canView(user, vod)) return null;
         floor = lowerVisibility(floor, visibilityOf(vod));
     }
     return floor;
+}
+
+/** The parts a window of recording time covers; a part whose place Media did not give counts as covered. */
+const coveredParts = (parts, from, to) => parts.filter((p) => !Number.isFinite(p.start_sec) || !Number.isFinite(p.duration_sec)
+    || (p.start_sec < to && p.start_sec + p.duration_sec > from));
+
+/** The stream's joined Media recording and its parts, or null when Media has none (404). Any other failure throws. */
+async function joinedRecording(streamId) {
+    const recordings = require('../streaming/recordings');
+    let rec;
+    try { rec = await media.getRecording(recordings.keyOf(streamId)); } catch (err) { if (isMissing(err)) return null; throw err; }
+    if (!rec || !Array.isArray(rec.parts)) return null;
+    return { rec, parts: await recordings.presentParts(rec) };
 }
 
 /**
@@ -1293,16 +1327,14 @@ async function playheadPlace(stream, start, end, user) {
     let place = await clipPlace(stream, start, end);
     if (place && place.end - place.start >= end - start - 0.15) return place;
     const recordings = require('../streaming/recordings');
-    let rec = null;
-    let parts = [];
-    try {
-        rec = await media.getRecording(recordings.keyOf(stream.id));
-        parts = await recordings.presentParts(rec);
-    } catch { rec = null; }
+    const joined = await joinedRecording(stream.id);
+    const rec = joined && joined.rec;
+    const parts = joined ? joined.parts : [];
     if (rec && Number(rec.vod_id) > 0 && parts.length >= 2) {
         const from = recordings.toRecordingTime(parts, start);
         const to = recordings.toRecordingTime(parts, end);
-        const visibility = from != null && to != null && to - from >= 1 ? await recordingScope(user, rec, parts, start, end) : null;
+        const covered = from != null && to != null ? coveredParts(parts, from, to) : [];
+        const visibility = to - from >= 1 && covered.length ? await recordingScope(user, [rec.vod_id, ...covered.map((p) => p.vod_id)]) : null;
         if (visibility) {
             const r = (n) => Math.round(n * 10) / 10;
             return { vodId: Number(rec.vod_id), part: null, start: r(from), end: r(to), recording: true, visibility };

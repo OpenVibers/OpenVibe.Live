@@ -50,6 +50,7 @@ async function check(name, fn) {
         `INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
          VALUES (?, ?, ?, ?, 'x', ?, '2025-01-01 00:00:00')`).run(id, username, username, `${username}@x`, role);
     await addUser(3, 'alice', 'streamer');
+    await addUser(4, 'mod', 'global_mod');   // staff: may see a private part
     for (let i = 0; i < 40; i++) await addUser(20 + i, `viewer${i}`, 'user');   // one per clip: the per-person cooldown
     let viewer = 20;
     const nextViewer = () => viewer++;
@@ -262,6 +263,55 @@ async function check(name, fn) {
             assert.ok(!made[0].recording_time, 'not the recording over the private part 1');
             near(made[0].start_s, 0, 'start'); near(made[0].end_s, 10, 'end');
         } finally { VODS[7001].visibility = 'public'; VODS[7001].is_public = 1; }
+    });
+
+    // The same decision on the VOD clip route: { vod_id, recording_time: 1 } puts a clip on the joined recording too, and
+    // Media takes its visibility as sent. Only the recording's own VOD was checked: with part 2 private, a stranger got a
+    // public clip over part 2's seconds (201), and an unlisted part 2 came out public.
+    await check('recording-time-twin: a VOD clip in recording time keeps the same scope as the rewound one', async () => {
+        const vodClip = async (user, start, end) => { made = []; return call('POST', '/api/vods/clips', user, { vod_id: 7001, recording_time: 1, start_time: start, end_time: end }); };
+        VODS[7002].visibility = 'private'; VODS[7002].is_public = 0;
+        try {
+            const r = await vodClip(nextViewer(), 590, 615);
+            assert.strictEqual(r.status, 404, `a stranger across a private part 2 → ${r.status} ${r.text} (made ${JSON.stringify(made)})`);
+            assert.strictEqual(made.length, 0, 'nothing cut');
+            const inside = await vodClip(nextViewer(), 100, 130);
+            assert.strictEqual(inside.status, 201, `inside part 1 only → ${inside.status} ${inside.text}`);
+            assert.strictEqual(made[0].visibility, 'public', 'part 1 alone is public');
+            const own = await vodClip(4, 590, 615);
+            assert.strictEqual(own.status, 201, `staff, who may see part 2 → ${own.status} ${own.text}`);
+            assert.strictEqual(made[0].visibility, 'private', 'never more visible than its private part');
+        } finally { VODS[7002].visibility = 'public'; VODS[7002].is_public = 1; }
+        VODS[7002].visibility = 'unlisted';
+        try {
+            const r = await vodClip(nextViewer(), 590, 615);
+            assert.strictEqual(r.status, 201, `across an unlisted part 2 → ${r.status} ${r.text}`);
+            assert.strictEqual(made[0].visibility, 'unlisted', `an unlisted part's seconds stay unlisted, got ${made[0].visibility}`);
+        } finally { VODS[7002].visibility = 'public'; }
+    });
+
+    // Media failing to answer is not "no joined recording" nor "a hidden part": a recording read that answered 503 cut
+    // part 2's 10 s alone (201), as if the stream had no join; so did a part lookup that failed while checking the scope.
+    await check('media-failure-not-none: a failed recording or part read cuts nothing in its place', async () => {
+        const getRecording = media.getRecording;
+        const getVod = media.getVod;
+        const down = () => new media.MediaApiError('Media unavailable', 503, { error: 'Media unavailable' });
+        try {
+            media.getRecording = async () => { throw down(); };
+            let r = await clip(620);
+            assert.strictEqual(r.status, 503, `rewound, recording read 503 → ${r.status} ${r.text} (made ${JSON.stringify(made)})`);
+            assert.strictEqual(made.length, 0, 'nothing cut');
+            made = [];
+            r = await call('POST', '/api/vods/clips', nextViewer(), { vod_id: 7001, recording_time: 1, start_time: 590, end_time: 615 });
+            assert.strictEqual(r.status, 503, `VOD clip in recording time, recording read 503 → ${r.status} ${r.text}`);
+            assert.strictEqual(made.length, 0, 'nothing cut');
+            media.getRecording = getRecording;
+            let first = true;
+            media.getVod = async (id) => { if (Number(id) === 7001 && first) { first = false; throw down(); } return getVod(id); };
+            r = await clip(620);
+            assert.strictEqual(r.status, 503, `rewound, a part read 503 → ${r.status} ${r.text} (made ${JSON.stringify(made)})`);
+            assert.strictEqual(made.length, 0, 'nothing cut');
+        } finally { media.getRecording = getRecording; media.getVod = getVod; }
     });
 
     await check('switch off: the playhead is ignored and the live edge is clipped, as before', async () => {
