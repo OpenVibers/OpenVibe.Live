@@ -261,6 +261,13 @@ async function run({ channel, presser, row, element, trigger, source = 'press' }
             const nowState = await store.stateOf(row);
             if (Number(nowState.revision) > stateBefore) await announceState({ channel, row, element, state: nowState, live });
         } catch { /* the refusal is the answer */ }
+        // Another press at the same moment took the cooldown or the day's last use first: said as that, not as a fault.
+        if (result.code === 'limits' && limits.lost) {
+            const { code, scope, retryAfterMs } = limits.lost;
+            return refuse(code, code === 'cooldown' ? `This is on cooldown; try again in ${Math.ceil(retryAfterMs / 1000)} seconds.` : 'The daily limit for this element has been reached.', {
+                retry_after_ms: retryAfterMs, scope, refunded: points > 0 && !spent, points_spent: spent,
+            });
+        }
         return refuse(result.code, result.message, {
             retry_after_ms: result.retryAfterMs, scope: result.scope, refused_action: result.refusedAction,
             refunded: !!result.refunded, points_spent: result.refunded ? 0 : (Number(result.pointsSpent) || 0),
