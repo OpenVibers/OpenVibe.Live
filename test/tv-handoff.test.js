@@ -165,10 +165,50 @@ const tick = () => new Promise((r) => setImmediate(r));
         await tick();
         assert.strictEqual(dlg.querySelector('p.ov-tv-handoff-link').textContent, 'openvibe.live/@bob', 'the page shown now');
         assert.deepStrictEqual(loads, ['tv-qr'], 'ov-qr.js is not loaded twice');
-        assert.ok(dlg.fire('keydown', { key: 'GoBack' }).defaultPrevented && !dlg.open, 'the remote\'s Back closes it, not the page');
+        dlg.close();
         doc.querySelector('button.ov-tv-handoff-btn').click();
         win.on.popstate.forEach((f) => f());
         assert.ok(!dlg.open, 'Back to another page closes it');
+    });
+
+    await check('the remote\'s Back is tv-nav.js\'s: it closes the code, focus goes back to Phone, the page stays', async () => {
+        const tv = require('../public/js/tv-nav');
+        const { doc, win } = fakePage();
+        // What tv-nav.js reads of the page: the open dialogs, boxes, and history.
+        const proto = doc.createElement('div').constructor.prototype;
+        Object.assign(proto, {
+            hasAttribute(k) { return k in this.attrs; },
+            matches(sel) { return sel === ':modal' ? this.open : false; },
+            closest(sel) { return /dialog/.test(sel) && this.tagName === 'DIALOG' ? this : (this.parent ? this.parent.closest(sel) : null); },
+            contains(n) { for (let c = n; c; c = c.parent) if (c === this) return true; return false; },
+            getBoundingClientRect() { return this.tagName !== 'DIALOG' || this.open ? { left: 0, top: 0, right: 100, bottom: 50, width: 100, height: 50 } : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
+            dispatchEvent(ev) { this.fire(ev.type, ev); return !ev.defaultPrevented; },
+        });
+        const append = proto.appendChild;
+        proto.appendChild = function (n) { n.parent = this; return append.call(this, n); };
+        doc.querySelectorAll = (sel) => {
+            const all = [];
+            (function walk(n) { for (const c of n.children) { all.push(c); walk(c); } })(doc.body);
+            return /dialog/.test(sel) ? all.filter((n) => n.tagName === 'DIALOG' && (!/\[open\]/.test(sel) || n.open)) : [];
+        };
+        win.Event = class { constructor(type, o = {}) { this.type = type; this.cancelable = !!o.cancelable; } };
+        win.history = { length: 3, back() { win.wentBack = true; } };
+        handoff.install(doc);
+        const btn = doc.querySelector('button.ov-tv-handoff-btn');
+        btn.focus();
+        btn.click();
+        const dlg = doc.querySelector('dialog.ov-tv-handoff');
+        const close = dlg.querySelector('button.ov-tv-handoff-close');
+        tv.track(doc, close, btn);   // the focusin that moved focus from Phone into the dialog
+        await tick();
+        // The key goes to Close, bubbles through the dialog, and reaches tv-nav.js's document listener.
+        const e = { key: 'GoBack', keyCode: 0 };
+        e.preventDefault = () => { e.defaultPrevented = true; };
+        for (const f of dlg.on.keydown || []) f(e);
+        tv.onKey(e, doc);
+        assert.ok(!dlg.open, 'Back closed the code');
+        assert.ok(e.defaultPrevented && !win.wentBack, 'and not the page');
+        assert.strictEqual(doc.activeElement, btn, 'focus is back on the Phone button, not lost in the closed dialog');
     });
 
     await check('a page that rewrites its address while ov-qr.js loads still gets the code for the link it shows', async () => {

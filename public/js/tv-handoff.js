@@ -64,7 +64,7 @@
         return win.ov.load('tv-qr').then(() => win.OVQR || null, () => null);
     }
 
-    function dialogOf(doc, isBackKey) {
+    function dialogOf(doc) {
         let dlg = doc.querySelector('dialog.ov-tv-handoff');
         if (dlg) return dlg;
         dlg = el(doc, 'dialog', 'ov-tv-handoff');
@@ -78,8 +78,9 @@
         const close = el(doc, 'button', 'ov-tv-handoff-close', 'Close');
         close.type = 'button';
         close.addEventListener('click', () => dlg.close());
-        // A TV remote's Back closes the code instead of leaving the page (tv-nav.js skips a handled key).
-        dlg.addEventListener('keydown', (e) => { if (isBackKey(e)) { e.preventDefault(); dlg.close(); } });
+        // A TV remote's Back is tv-nav.js's: it closes the open dialog as Escape would (its cancel event, then close)
+        // and puts focus back on the Phone button, and the page stays. A Back handler here would take the key first
+        // and leave focus nowhere.
         dlg.append(h, art, link, note, close);
         doc.body.appendChild(dlg);
         return dlg;
@@ -88,8 +89,7 @@
     /** Opens the dialog with the code for the page shown now. */
     function open(doc) {
         const win = doc.defaultView;
-        const tv = win.ovTv || {};
-        const dlg = dialogOf(doc, (e) => (tv.isBackKey ? tv.isBackKey(e) : e.key === 'GoBack'));
+        const dlg = dialogOf(doc);
         const art = dlg.querySelector('.ov-tv-handoff-art'), linkEl = dlg.querySelector('.ov-tv-handoff-link');
         const link = handoffUrl(win.location.href);
         const press = (dlg.__ovPress || 0) + 1;

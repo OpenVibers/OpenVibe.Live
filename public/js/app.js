@@ -730,12 +730,16 @@ function _ovRaiseToasts() {
         // layer, lets clicks through, and when there is no room it waits under the layer, as before this change.
         const layers = [...document.querySelectorAll('[data-ov-top]:popover-open:not(#toast-container)')];
         t.classList.toggle('ov-toast-through', layers.length > 0);
-        if (layers.length && t.children.length) {
-            const r = layers[layers.length - 1].getBoundingClientRect();
-            const h = t.getBoundingClientRect().height;
-            if (r.top >= h + 16) t.style.top = '8px';
-            else if (innerHeight - r.bottom >= h + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
-            else t.hidePopover();
+        // 12-22: over the dialog's own card they move too, or stay in sight and let taps through.
+        const o = layers[layers.length - 1] || document.querySelector('#modal-overlay:popover-open .modal');
+        if (o && t.children.length) {
+            const r = o.getBoundingClientRect(), b = t.getBoundingClientRect();
+            if (layers.length || (b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) {
+                if (r.top >= b.height + 16) t.style.top = '8px';
+                else if (innerHeight - r.bottom >= b.height + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
+                else if (layers.length) t.hidePopover();
+                else t.classList.add('ov-toast-through');
+            }
         }
     } catch { /* no top layer */ }
 }
@@ -3106,6 +3110,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Covers /popout-chat.html AND the pretty /popout/<user>[/<id>] URLs.
     if (!location.pathname.startsWith('/popout')) {
         routeFromURL();
+        // Back from paying somewhere (?purchase=…, ?sub=…): vibes.js says what came of it.
+        if (/[?&](purchase|sub)=/.test(location.search) && window.ov) ov.load('money').then(() => showCheckoutOutcome()).catch(() => {});
     }
     // Real-user timings and errors, once idle (js/ov-rum.js, server/web/rum.js).
     if (window.ov) (window.requestIdleCallback || setTimeout)(() => ov.loadScript('/js/ov-rum.js'));
@@ -3131,11 +3137,6 @@ window.addEventListener('popstate', () => {
 
 
 
-/* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
-   hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
-// A device that confirmed 18+ before (Shared's ov-gate keeps it in ov_gates_v1) sees 18+ pictures clear from the first
-// paint; every other device sees them blurred until ov-gate asks (style.css, 12-12).
-try { const g = JSON.parse(localStorage.getItem('ov_gates_v1') || 'null'); if (g && g.adult) document.documentElement.classList.add('ov-adult-ok'); } catch { /* storage off: blurred until asked */ }
 // TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off, on the first load and on every
 // in-app move too (routeFromURL calls this), so a ?tv=0 link or Back to one ends it without a reload. Only when it is
 // on does the "tv" feature load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and
@@ -3151,6 +3152,12 @@ function ovTvSync() {
     if (on && window.ov && ov.load) ov.load('tv').catch(() => { /* in ov.diagnostics() */ });
 }
 ovTvSync();
+
+/* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
+   hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
+// A device that confirmed 18+ before (Shared's ov-gate keeps it in ov_gates_v1) sees 18+ pictures clear from the first
+// paint; every other device sees them blurred until ov-gate asks (style.css, 12-12).
+try { const g = JSON.parse(localStorage.getItem('ov_gates_v1') || 'null'); if (g && g.adult) document.documentElement.classList.add('ov-adult-ok'); } catch { /* storage off: blurred until asked */ }
 const OV_LABEL_NAMES = { nudity: 'Nudity', language: 'Strong language', graphic: 'Graphic', '18+': '18+', flashing: 'Flashing lights', spoilers: 'Spoilers' };
 function ovLabelsOf(item) {
     let raw = item && item.content_labels;
