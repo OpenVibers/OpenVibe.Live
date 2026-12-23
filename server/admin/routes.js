@@ -14,6 +14,7 @@
  * GET    /api/admin/money                  - Money authority (OpenVibe.Billing), freeze state, Billing health
  * POST   /api/admin/money/freeze           - Owner: freeze/unfreeze Live money writes { on, reason }
  * POST   /api/admin/money/actions/:id/resolve - Owner: re-send a Billing action whose outcome is unknown
+ * GET    /api/admin/security/stream-key-exposure - Owner: slots whose key may still be one exposed until 2026-09-17
  * GET    /api/admin/settings               - Get all site settings
  * PUT    /api/admin/settings               - Update site settings (bulk)
  * PUT    /api/admin/settings/:key          - Update a single setting
@@ -458,6 +459,17 @@ router.post('/money/actions/:id/resolve', permissions.requireOwner, async (req, 
     } catch (err) {
         if (billingActions.sendError(res, err)) return;
         res.status(500).json({ error: err.message });
+    }
+});
+
+// ── Stream keys exposed until 2026-09-17: which slots have not had a new key since (read-only, no keys) ──
+router.get('/security/stream-key-exposure', permissions.requireOwner, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        res.json(await require('./stream-key-exposure').report());
+    } catch (err) {
+        console.error('[Admin] Stream key exposure check failed:', err.message);
+        res.status(503).json({ error: 'Could not read the slots: nothing is verified', verified: null });
     }
 });
 
