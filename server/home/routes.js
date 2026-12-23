@@ -133,37 +133,86 @@ async function heroMedia() {
         }
     } catch { /* */ }
     // AI "crazy moments" — daily-rotated standout frames from the AI memory data, deep-linking
-    // to the exact VOD timestamp (populated by ai-moments-job). Only those heroMoments may show; this collage is kept
-    // for a while (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments).
-    for (const m of await heroMoments()) {
-        items.push({ kind: 'moment', title: m.title, thumbnail: m.thumbnail, href: m.href, username: m.username, expires_in: m.expires_in });
-    }
+    // to the exact VOD timestamp (populated by ai-moments-job). Only the picks that may show now (heroMomentPicks); this
+    // collage is kept for a while (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments).
+    try {
+        for (const m of await heroMomentPicks()) {
+            items.push({ kind: 'moment', title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), expires_in: m.expires_in });
+        }
+    } catch { /* */ }
     // The front page keeps its titles clean (owner, 2026-10-31: profanity is fine everywhere but the home page); an item
     // with a sweary title is simply not in the collage. Then shuffle for variety per request.
     const { frontPageOk } = require('./front-page-text');
     return _shuffle(items.filter((it) => frontPageOk(it.title))).slice(0, 28);
 }
 
-// The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used
-// for the full-bleed hero BACKGROUND that cross-fades through them.
-//
-// Read from the stored set at every call, never from a kept copy, and only what may be shown at this instant: a moment
-// the job confirmed (ai-moments-job.js stamps freshUntil: the freshness policy's deadline, 48 hours after its stream
-// ended, and at most 15 minutes past its last confirmation that the VOD and its paste are still up), whose channel has
-// not turned the AI off since (read now; an unreadable opt-out shows nothing). A moment without freshUntil has no known
-// age and is not shown. Each carries expires_in (ms from now), so a page drawn from it retires it on time (app-home.js).
-async function heroMoments({ now = Date.now() } = {}) {
+// null is a confirmed absent credit. An unavailable read also withholds the name,
+// but callers must not treat an outage as evidence that the owner is gone.
+async function publicMomentOwner(vodId, signal) {
+    const id = Number(vodId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
     try {
-        const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        const due = (Array.isArray(hm && hm.moments) ? hm.moments : [])
-            .filter((m) => m && m.vodId && m.userId != null && Number.isFinite(Number(m.freshUntil)) && Number(m.freshUntil) > now);
-        if (!due.length) return [];
-        const channels = await db.getChannelsByUserIds(due.map((m) => Number(m.userId)));
-        const optedIn = (m) => { const c = channels[Number(m.userId)]; return !c || c.ai_derivation_enabled == null || Number(c.ai_derivation_enabled) !== 0; };
-        return due.filter(optedIn)
-            .map(m => ({ ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) }))
-            .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''))
-            .map(m => ({ title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username, expires_in: Number(m.freshUntil) - now }));
+        // Live owns the broadcaster binding. Media confirms only the current audience
+        // of this exact finalized recording part, without serializing its details.
+        const binding = await db.get(`SELECT MIN(s.id) AS stream_id, MIN(s.user_id) AS user_id
+            FROM stream_history h JOIN streams s ON s.id = h.stream_id
+            WHERE h.kind = 'part' AND h.vod_id = ?
+            HAVING MIN(s.id) = MAX(s.id) AND COUNT(h.end_sec) = COUNT(*)`, [id]);
+        if (!binding) return undefined;
+        const proof = await media.rundownSourceAuthority(Number(binding.stream_id), id, { signal });
+        if (proof?.exists === false && proof.visibility === null) return null;
+        if (proof?.exists !== true) return undefined;
+        if (['private', 'link', 'people'].includes(proof.visibility)) return null;
+        if (proof.visibility !== 'public') return undefined;
+        const owner = Number(binding.user_id);
+        return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
+    } catch { return undefined; }
+}
+
+/**
+ * The stored AI picks that may be shown at this instant, read from the stored set at every call, never from a kept copy:
+ * a moment the job confirmed (ai-moments-job.js stamps freshUntil: the freshness policy's deadline, 48 hours after its
+ * stream ended, and at most 15 minutes past its last confirmation that the VOD and its paste are still up), whose channel
+ * has not turned the AI off since (read now). A moment without freshUntil has no known age and is not shown. Each
+ * carries expires_in (ms from `now`). Throws when the set or the opt-out cannot be read: its callers then show nothing.
+ */
+async function heroMomentPicks({ now = Date.now() } = {}) {
+    const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
+    const due = (Array.isArray(hm && hm.moments) ? hm.moments : [])
+        .filter((m) => m && m.vodId && m.userId != null && Number.isFinite(Number(m.freshUntil)) && Number(m.freshUntil) > now);
+    if (!due.length) return [];
+    const channels = await db.getChannelsByUserIds(due.map((m) => Number(m.userId)));
+    const optedIn = (m) => { const c = channels[Number(m.userId)]; return !c || c.ai_derivation_enabled == null || Number(c.ai_derivation_enabled) !== 0; };
+    return due.filter(optedIn)
+        .map(m => ({ ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug), expires_in: Number(m.freshUntil) - now }))
+        .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
+}
+
+// The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used for the full-bleed hero
+// BACKGROUND that cross-fades through them, credited only from a fresh public proof. expires_in is counted from when the
+// answer is put together (after the proofs), so a page drawn from it retires each moment on time (app-home.js).
+async function heroMoments() {
+    try {
+        const list = await heroMomentPicks();
+        // One fresh proof per source, even when several moments share a recording.
+        const ids = [...new Set(list.map((m) => Number(m.vodId)))];
+        const signal = AbortSignal.timeout(3000);
+        const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+        const owners = list.map((m) => {
+            const owner = proofs.get(Number(m.vodId));
+            if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
+            return owner;
+        });
+        const people = await db.getPeopleByIds(owners.filter((id) => id != null)).catch(() => null);
+        const sent = Date.now();
+        return list.map((m, i) => {
+            const owner = owners[i];
+            const who = people?.get(owner);
+            return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
+                username: who?.username || null, display_name: who?.display_name || null,
+                ...(owner === undefined || (owner != null && !people) ? { credit_status: 'unavailable' } : {}),
+                expires_in: Number(m.freshUntil) - sent };
+        }).filter((m) => m.expires_in > 0);
     } catch { return []; }
 }
 
@@ -179,11 +228,6 @@ function _withLiveMoments(payload, moments) {
             .map((it) => (it && it.kind === 'moment' ? { ...it, expires_in: live.get(it.href).expires_in } : it))
         : payload.media;
     return { ...payload, media, moments };
-}
-/** Seconds a shared cache may keep an answer: no longer than its first AI moment may still be shown. */
-function _momentsMaxAge(moments, seconds) {
-    const soonest = Math.min(...moments.map((m) => m.expires_in));
-    return Number.isFinite(soonest) ? Math.max(0, Math.min(seconds, Math.floor(soonest / 1000))) : seconds;
 }
 
 const { publicOk } = require('../ai/hero-copy');
@@ -592,24 +636,22 @@ let _pulseCache = { at: 0, data: null };
 let _pulseBuilding = null;
 router.get('/pulse', async (req, res) => {
     try {
-        // A kept pulse is sent with its AI moments as they are now, and no cache keeps it past the first one's deadline.
-        const send = async (data) => {
-            const moments = (await heroMoments()).slice(0, 10);
-            res.set('Cache-Control', `public, max-age=${_momentsMaxAge(moments, 30)}`);
-            return res.json({ ...data, moments });
-        };
-        const age = Date.now() - _pulseCache.at;
-        if (_pulseCache.data && age < 30_000) return await send(_pulseCache.data);
-        if (!_pulseBuilding) {
-            _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
-            _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
-        }
-        if (_pulseCache.data && age < 10 * 60_000) return await send(_pulseCache.data);
-        await send(await _pulseBuilding);
+        res.set('Cache-Control', 'no-store');
+        const [pulse, moments] = await Promise.all([pulsePayload(), heroMoments()]);
+        res.json({ ...pulse, moments: moments.slice(0, 10) });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
 });
+function pulsePayload() {
+    const age = Date.now() - _pulseCache.at;
+    if (_pulseCache.data && age < 30_000) return _pulseCache.data;
+    if (!_pulseBuilding) {
+        _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
+        _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
+    }
+    return _pulseCache.data && age < 10 * 60_000 ? _pulseCache.data : _pulseBuilding;
+}
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
@@ -980,6 +1022,7 @@ module.exports.FALLBACK_AUDIENCES = FALLBACK_AUDIENCES;
 module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
+module.exports.heroMomentPicks = heroMomentPicks;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
 // the first home page load after it used to wait on every upstream call cold (~2.3s measured right
