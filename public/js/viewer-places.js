@@ -74,7 +74,7 @@
                 if (action) action.addEventListener('click', extra.action.onClick);
                 box.replaceChildren(el('div', { class: 'ovp-sub', text: extra.title || '' }),
                     el('ul', { class: 'ovp-list' }, ...extra.rows.map((r) => el('li', { class: `ovp-row ovp-state is-${r.state || 'idle'}` },
-                        el('span', { class: 'ovp-ico' }, el('span', { class: 'ovp-sdot', 'aria-hidden': 'true' })),
+                        el('span', { class: 'ovp-ico', 'aria-hidden': 'true' }, r.icon ? el('i', { 'data-ov-icon': r.icon }) : el('span', { class: 'ovp-sdot' })),
                         el('span', { class: 'ovp-name', text: r.name }), el('span', { class: 'ovp-n', text: r.text || '' })))),
                     ...(action ? [action] : []));
             }
