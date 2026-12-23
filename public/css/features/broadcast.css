@@ -2569,7 +2569,7 @@ body.bc-studio-on #bc-stats-overlay.bc-stats-overlay {
 body.bc-studio-on .bc-mobile-chat-fab,
 body.bc-studio-on #navbar-mount,
 body.bc-studio-on .navbar,
-body.bc-studio-on .ovnav-appbar,
+body.bc-studio-on .ovnav-appbar { display: none !important; }
 body.bc-studio-on .ovnav-callout { display: none !important; }
 /* The app's bottom bar (openvibe-shared appbar.js) sat over the studio's rail and cut off its last buttons (moosely,
    2026-10-31): the studio is a full screen of its own, as a camera app is. The Dock's bubble ("An agent is waiting for
