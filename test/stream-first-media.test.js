@@ -19,7 +19,7 @@ const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
 const { fixture: jsmpegSample, TS_SIZE } = require('./helpers/jsmpeg-first-media-fixtures');
 const { summarizeHistory } = require('../server/home/recent-facts');
 const http = require('http');
-const { EventEmitter, once } = require('events');
+const { EventEmitter } = require('events');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 1000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(10); } };
 // Send real transport chunks to the HTTP relay; optionally disconnect before the declared request ends.
@@ -36,14 +36,11 @@ const post = (port, key, data, { abort = false } = {}) => new Promise((resolve) 
         else req.end();
     }, 10);
 });
-// This fixture exercises real HTTP ingest, not the production port numbering. Bind each listener at port 0
-// so the kernel assigns and holds the port in one operation (no find-free/rebind race across test processes).
+// This fixture exercises real HTTP ingest, not the production port numbering. Base port 0 lets the kernel assign
+// and hold each port in one operation (no find-free/rebind race across test processes).
 const openRelayChannel = async (relay, key) => {
-    relay.nextVideoPort = relay.nextAudioPort = 0;
-    relay.createChannel(key);
-    const { videoServer, audioServer } = relay.channels.get(key);
-    await Promise.all([videoServer, audioServer].map(s => s.listening ? null : once(s, 'listening')));
-    return { videoPort: videoServer.address().port, audioPort: audioServer.address().port };
+    relay.basePort = 0;
+    return relay.createChannel(key);
 };
 
 (async () => {
@@ -334,7 +331,9 @@ const openRelayChannel = async (relay, key) => {
     assert.ok(watch >= 0 && watch < preSrc.indexOf('await '), 'the publisher is watched before anything is awaited');
     assert.ok(preSrc.indexOf('publisher.bind(streamId)') > preSrc.indexOf('await '), 'and its evidence is attached to the stream once it is known');
     const relaySrc = read('server/streaming/jsmpeg-relay.js');
-    assert.strictEqual(relaySrc.split("require('./first-media').jsmpegRequestNotifier(streamKey)").length - 1, 2, 'each encoder request, picture or sound, has its own notifier');
+    const handlerSrc = relaySrc.slice(relaySrc.indexOf("req.method === 'POST'"), relaySrc.indexOf("req.on('data'"));
+    assert.ok(handlerSrc.includes("require('./first-media').jsmpegRequestNotifier(streamKey, {"), 'each encoder request has its own notifier');
+    assert.ok(relaySrc.includes("makeServer('video', videoWss)") && relaySrc.includes("makeServer('audio', audioWss)"), 'picture and sound ports share that request handler');
     assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
     const end = doneSrc.indexOf('endRtmpSession(id, streamPath)');
