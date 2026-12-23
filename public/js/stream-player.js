@@ -811,17 +811,21 @@ function _showCameraPausedNote() {
  * their player. `screen` is what the server says the picture is; a note that is already up takes the new words.
  */
 function _showCameraDarkNote(screen) {
-    const text = screen
-        ? 'The streamer\'s screen share shows only black right now. Your player is fine; the sound goes on.'
-        : 'The streamer\'s camera shows only black right now. Your player is fine; the sound goes on.';
+    // 12-20 (the owner: "the black detection is bad and in the way"): a short pill at the foot of the picture; the whole
+    // sentence is its title and what a screen reader hears. Only the picture: this viewer may have the sound off.
+    const text = screen ? 'Screen share is black' : 'Camera is black';
+    const full = screen
+        ? 'The streamer\'s screen share shows only black right now. Your player is fine.'
+        : 'The streamer\'s camera shows only black right now. Your player is fine.';
     const shown = document.getElementById('camera-dark-note');
-    if (shown) { shown.querySelector('span').textContent = text; return; }
+    if (shown) { shown.querySelector('span').textContent = text; shown.title = full; shown.setAttribute('aria-label', full); return; }
     const container = document.getElementById('video-container');
     if (!container) return;
     const el = document.createElement('div');
     el.id = 'camera-dark-note';
     el.className = 'camera-paused-note camera-dark-note';
     el.setAttribute('role', 'status');
+    el.title = full; el.setAttribute('aria-label', full);
     const icon = document.createElement('i');
     icon.className = 'fa-solid fa-eye-slash';
     icon.setAttribute('aria-hidden', 'true');
@@ -948,15 +952,49 @@ function createRecvTransportWithIceFallback(device, params, iceServers) {
     } catch (error) {
         // WebKit rejects the valid ?transport=tcp TURN form while Chromium accepts it.
         // Keep the base TURN endpoint and credentials, then retry the same transport.
-        if (error?.name !== 'SyntaxError' || !/TURN URL query string/i.test(error.message)) throw error;
-        const compatible = iceServers.flatMap((server) => {
-            const urls = (Array.isArray(server.urls) ? server.urls : [server.urls])
-                .filter((url) => !/^turns?:[^?]+\?/i.test(url));
-            return urls.length ? [{ ...server, urls: urls.length === 1 ? urls[0] : urls }] : [];
-        });
-        if (compatible.length === iceServers.length && compatible.every((server, index) => server.urls === iceServers[index].urls)) throw error;
-        console.warn('[Player] Browser rejected TURN transport query; retrying with base ICE endpoints');
-        return device.createRecvTransport({ ...params, iceServers: compatible });
+        if (error?.name !== 'SyntaxError') throw error;
+        // The list this browser accepts: the plain TURN URL loses its transport query, the TLS URL keeps
+        // its own, and a URL the browser refuses is left out.
+        const list = (keepTlsQuery) => {
+            const out = [];
+            const seen = new Set();
+            for (const server of iceServers) {
+                const urls = [];
+                for (const raw of [].concat(server.urls || [])) {
+                    const url = String(raw || '').trim();
+                    const next = /^turns:/i.test(url) && keepTlsQuery ? url : url.replace(/\?.*$/, '');
+                    if (!next || seen.has(next)) continue;
+                    seen.add(next);
+                    urls.push(next);
+                }
+                if (urls.length) out.push({ ...server, urls: urls.length === 1 ? urls[0] : urls });
+            }
+            return out;
+        };
+        // One unusable URL makes the browser refuse the whole list, so each URL is offered on its own.
+        const accepted = () => {
+            const out = [];
+            for (const server of iceServers) {
+                const urls = [].concat(server.urls || []).filter((url) => {
+                    try { new RTCPeerConnection({ iceServers: [{ urls: url, username: server.username, credential: server.credential }], iceTransportPolicy: 'relay' }).close(); return true; }
+                    catch { return false; }
+                });
+                if (urls.length) out.push({ ...server, urls: urls.length === 1 ? urls[0] : urls });
+            }
+            return out;
+        };
+        for (const build of [() => list(true), () => list(false), () => accepted()]) {
+            const compatible = build();
+            if (!compatible.length || JSON.stringify(compatible) === JSON.stringify(iceServers)) continue;
+            try {
+                console.warn('[Player] Browser rejected the ICE list; retrying with the endpoints it accepts');
+                return device.createRecvTransport({ ...params, iceServers: compatible });
+            } catch (err) {
+                if (err?.name !== 'SyntaxError') throw err;
+            }
+        }
+        // Every retry failed: the first error names the list the operator configured, so it is the one to raise.
+        throw error;
     }
 }
 

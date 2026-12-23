@@ -263,7 +263,8 @@ function createTickFixture(options = {}) {
                 pending() { return this.queue.length; },
                 botShare() { return 0; },
                 linesLastMinute() { return 0; },
-                enqueue(lines) { this.queue.push(...lines); },
+                // Like the real scheduler (#1599): the lines it accepted come back.
+                enqueue(lines) { this.queue.push(...lines); return lines; },
             },
             ...extra,
         };

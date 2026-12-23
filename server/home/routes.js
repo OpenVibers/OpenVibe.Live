@@ -133,7 +133,8 @@ async function heroMedia(momentBatch) {
             });
         }
     } catch { /* */ }
-    // Cache the shuffle, never the moment's eligibility.
+    // Cache the shuffle, never the moment's eligibility. A collage card carries no credit: a name is shown only from a
+    // fresh public proof (heroMoments).
     const moments = await momentBatch;
     items.push(...moments.map(m => ({ ...momentCard(m), kind: 'moment' })));
     // The front page keeps its titles clean (owner, 2026-10-31: profanity is fine everywhere but the home page); an item
@@ -142,31 +143,77 @@ async function heroMedia(momentBatch) {
     return _shuffle(items.filter((it) => frontPageOk(it.title))).slice(0, 28);
 }
 
-async function readHeroMoments() {
+// null is a confirmed absent credit. An unavailable read also withholds the name,
+// but callers must not treat an outage as evidence that the owner is gone.
+async function publicMomentOwner(vodId, signal) {
+    const id = Number(vodId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
     try {
-        const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        const { frontPageOk } = require('./front-page-text');
-        return (hm.moments || [])
-            .filter(m => m?.vodId && frontPageOk(m.title || ''))
-            .map(m => ({ ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) }))
-            .filter(m => m.thumbnail);
-    } catch { return []; }
+        // Live owns the broadcaster binding. Media confirms only the current audience
+        // of this exact finalized recording part, without serializing its details.
+        const binding = await db.get(`SELECT MIN(s.id) AS stream_id, MIN(s.user_id) AS user_id
+            FROM stream_history h JOIN streams s ON s.id = h.stream_id
+            WHERE h.kind = 'part' AND h.vod_id = ?
+            HAVING MIN(s.id) = MAX(s.id) AND COUNT(h.end_sec) = COUNT(*)`, [id]);
+        if (!binding) return undefined;
+        const proof = await media.rundownSourceAuthority(Number(binding.stream_id), id, { signal });
+        if (proof?.exists === false && proof.visibility === null) return null;
+        if (proof?.exists !== true) return undefined;
+        if (['private', 'link', 'people'].includes(proof.visibility)) return null;
+        if (proof.visibility !== 'public') return undefined;
+        const owner = Number(binding.user_id);
+        return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
+    } catch { return undefined; }
+}
+
+// The saved batch as it stands: not yet checked against the selected frame's current eligibility.
+async function heroMomentPicks() {
+    const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
+    return (hm.moments || [])
+        .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
+        .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
+}
+
+async function readHeroMoments() {
+    try { return await heroMomentPicks(); } catch { return []; }
 }
 
 function momentCard(m) {
-    return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), username: m.username };
+    return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0) };
 }
+// A verified moment as the collage's card (the same fields, without the credit).
+function momentCardOf({ title, thumbnail, href }) { return { title, thumbnail, href }; }
 
 // Verify the selected local JPEG at each handoff, even with a warm shell or pulse.
 // Legacy guarded or external image URLs keep their existing handling.
-async function heroMoments() {
+async function heroMomentFrames() {
     const moments = await readHeroMoments();
-    const cards = await Promise.all(moments.map(async m => {
-        if (isHeroFrameUrl(m.thumbnail)
-            && !await currentHeroFrame({ db, media }, m.thumbnail, m.vodId, { timeoutMs: 750 })) return null;
-        return momentCard(m);
-    }));
-    return cards.filter(Boolean);
+    const current = await Promise.all(moments.map(m => !isHeroFrameUrl(m.thumbnail)
+        || currentHeroFrame({ db, media }, m.thumbnail, m.vodId, { timeoutMs: 750 }).then(Boolean, () => false)));
+    return moments.filter((_, i) => current[i]);
+}
+
+async function heroMoments() {
+    try {
+        const list = await heroMomentFrames();
+        // One fresh proof per source, even when several moments share a recording.
+        const ids = [...new Set(list.map((m) => Number(m.vodId)))];
+        const signal = AbortSignal.timeout(3000);
+        const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+        const owners = list.map((m) => {
+            const owner = proofs.get(Number(m.vodId));
+            if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
+            return owner;
+        });
+        const people = await db.getPeopleByIds(owners.filter((id) => id != null)).catch(() => null);
+        return list.map((m, i) => {
+            const owner = owners[i];
+            const who = people?.get(owner);
+            return { ...momentCard(m),
+                username: who?.username || null, display_name: who?.display_name || null,
+                ...(owner === undefined || (owner != null && !people) ? { credit_status: 'unavailable' } : {}) };
+        });
+    } catch { return []; }
 }
 
 const { publicOk } = require('../ai/hero-copy');
@@ -500,8 +547,7 @@ router.get('/hero', async (req, res) => {
         res.set('Cache-Control', 'no-store');
         // An older client still expects numeric Chat fields during mixed-version deploys.
         const counts = req.query.chat === 'fresh' ? require('../chat/chat-reads').homeCounts() : null;
-        const [hit, slogans, chatCounts] = await Promise.all([heroPayload(), heroSlogans(), counts]);
-        const moments = await heroMoments();
+        const [hit, slogans, chatCounts, moments] = await Promise.all([heroPayload(), heroSlogans(), counts, heroMoments()]);
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
         const stats = { ...hit.payload.stats, ...chatCounts };
@@ -509,11 +555,12 @@ router.get('/hero', async (req, res) => {
         let media = old.media;
         // A cached collage may contain a pointer retired by a new moment batch. Keep the
         // other cached cards and do not reshuffle on an unchanged batch.
-        if (JSON.stringify(moments) !== JSON.stringify(old.moments)) {
+        const cards = moments.map(momentCardOf);
+        if (JSON.stringify(cards) !== JSON.stringify(old.moments)) {
             const first = media.findIndex(item => item.kind === 'moment');
             media = media.filter(item => item.kind !== 'moment');
-            media.splice(first < 0 ? Math.max(0, media.length - moments.length) : first,
-                0, ...moments.map(item => ({ ...item, kind: 'moment' })));
+            media.splice(first < 0 ? Math.max(0, media.length - cards.length) : first,
+                0, ...cards.map(item => ({ ...item, kind: 'moment' })));
             media = media.slice(0, 28);
         }
         res.json({ ...old, media, moments, stats, slogans });
@@ -590,19 +637,21 @@ let _pulseBuilding = null;
 router.get('/pulse', async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store');
-        const send = async data => res.json({ ...data, moments: (await heroMoments()).slice(0, 10) });
-        const age = Date.now() - _pulseCache.at;
-        if (_pulseCache.data && age < 30_000) return await send(_pulseCache.data);
-        if (!_pulseBuilding) {
-            _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
-            _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
-        }
-        if (_pulseCache.data && age < 10 * 60_000) return await send(_pulseCache.data);
-        await send(await _pulseBuilding);
+        const [pulse, moments] = await Promise.all([pulsePayload(), heroMoments()]);
+        res.json({ ...pulse, moments: moments.slice(0, 10) });
     } catch (err) {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
 });
+function pulsePayload() {
+    const age = Date.now() - _pulseCache.at;
+    if (_pulseCache.data && age < 30_000) return _pulseCache.data;
+    if (!_pulseBuilding) {
+        _pulseBuilding = buildPulse().finally(() => { _pulseBuilding = null; });
+        _pulseBuilding.catch((err) => console.error('[Home] pulse error:', err.message));
+    }
+    return _pulseCache.data && age < 10 * 60_000 ? _pulseCache.data : _pulseBuilding;
+}
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
@@ -972,6 +1021,8 @@ module.exports.FALLBACK_AUDIENCES = FALLBACK_AUDIENCES;
 module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
+module.exports.heroMomentPicks = heroMomentPicks;
+module.exports.heroMomentFrames = heroMomentFrames;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
 // the first home page load after it used to wait on every upstream call cold (~2.3s measured right

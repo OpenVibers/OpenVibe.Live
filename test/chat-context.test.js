@@ -328,6 +328,8 @@ const waitFor = async (pred, what, ms = 3000) => {
     await db.createChannel({ user_id: streamer, title: 'Streamer TV' });
     const channel = await db.getChannelByUserId(streamer);
     const streamId = Number((await db.createStream({ user_id: streamer, channel_id: channel.id, title: 'Live now' })).lastInsertRowid);
+    const broadcastRoot = streamId - 1;
+    await d.prepare('UPDATE streams SET broadcast_id = ? WHERE id = ?').run(broadcastRoot, streamId);
     await d.prepare('INSERT INTO channel_moderators (channel_id, user_id, added_by) VALUES (?, ?, ?)').run(channel.id, mod, streamer);
     await d.prepare('INSERT INTO follows (follower_id, streamer_id) VALUES (?, ?)').run(viewer, streamer);
     await db.setSetting('tts_enabled', 'true');
@@ -404,11 +406,14 @@ const waitFor = async (pred, what, ms = 3000) => {
         // 4. Streams, channel policy (language; settings and moderator ids are Chat's now), follows, bans with version.
         const s = (await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body;
         assert.strictEqual(s.stream.user_id, streamer);
+        assert.strictEqual(Number(s.stream.broadcast_id), broadcastRoot, 'stream projection carries the durable broadcast chain id for Chat stream events');
         assert.strictEqual(s.owner.username, 'streamer');
         assert.strictEqual(s.channel.id, channel.id);
         assert.ok(!('stream_key' in s.stream));
+        const pageRows = (await call('GET', '/internal/chat-context/streams?after_id=0&limit=1000', { token: READ })).body.rows;
+        assert.strictEqual(Number(pageRows.find((r) => r.id === streamId).broadcast_id), broadcastRoot, 'paged stream projection also carries broadcast_id');
         const active = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
-        assert.ok(active.some((r) => r.id === streamId && r.is_live === 1));
+        assert.ok(active.some((r) => r.id === streamId && r.is_live === 1 && Number(r.broadcast_id) === broadcastRoot));
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them
         // locally; Live answers only the channel row and the language it owns.

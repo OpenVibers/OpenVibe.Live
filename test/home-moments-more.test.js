@@ -46,8 +46,8 @@ function setup(pages) {
     vm.createContext(ctx);
     vm.runInContext(`const HOME_MOMENTS_PAGE = ${page[1]};
 const _homeMoments = { next: null, done: false, loading: false, seen: new Set(), io: null, row: null };
-${fn('_homeMomentKeys')}\n${fn('homeMomentCard')}\n${fn('_homeMomentFromFeed')}\n${fn('homeMomentsStart')}\n${fn('homeMomentsTail')}\n${fn('homeMomentsMore')}
-this.api = { homeMomentCard, homeMomentsStart, homeMomentsMore, state: _homeMoments };`, ctx);
+${fn('_homeMomentKeys')}\n${fn('homeMomentCard')}\n${fn('homeMomentWho')}\n${fn('_homeMomentPickCards')}\n${fn('homeMomentsPicks')}\n${fn('_homeMomentFromFeed')}\n${fn('homeMomentsStart')}\n${fn('homeMomentsTail')}\n${fn('homeMomentsMore')}
+this.api = { homeMomentCard, homeMomentsPicks, homeMomentsStart, homeMomentsMore, state: _homeMoments };`, ctx);
     return { ctx, document, observed, asked, row: document.getElementById('row') };
 }
 const settle = () => new Promise((r) => setImmediate(r));
@@ -122,8 +122,127 @@ const settle = () => new Promise((r) => setImmediate(r));
         assert.ok(s.row.lastElementChild.classList.contains('moment-end'), 'the end card still leads to /moments');
     }
 
-    // The pulse draws twice (kept copy, then fresh): the same picks keep the row and the cards it loaded since.
-    assert.match(src, /if \(momentsRow\.dataset\.picks !== picks \|\| !momentsRow\.childElementCount\) \{/);
+    // The pulse draws twice (kept copy, then fresh) and again on a warm visit: the same picks keep the row, the cards it
+    // loaded since and the focus, but each pick's credit follows the fresh answer (12-21 review: it kept the old line).
+    {
+        const s = setup([{ next: 'C2', items: [{ kind: 'paste', title: 'Feed one', image_url: 'https://openvibe.community/p/f1/screenshot', href: '/p/f1', moment_href: '/vod/9001?t=5' }] }]);
+        const pick = (who) => [{ title: 'Pick', thumbnail: 'https://openvibe.community/p/pk/screenshot', href: '/vod/9000?t=1', ...who }];
+        const credit = () => { const u = s.row.firstElementChild.querySelector('.moment-user'); return u ? u.textContent : null; };
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: null, display_name: null }));
+        assert.strictEqual(credit(), null, 'no owner known, no name');
+        s.observed[s.observed.length - 1].fire();
+        await settle();
+        const first = s.row.firstElementChild;
+        const fed = [...s.row.querySelectorAll('.moment-card')].find((a) => /Feed one/.test(a.textContent));
+        assert.ok(fed, 'a feed card was appended');
+        const askedBefore = s.asked.length;
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: 'alex', display_name: 'Alex' }));
+        assert.strictEqual(credit(), 'Alex', 'missing → known: the name appears');
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: 'alex', display_name: 'Alexander' }));
+        assert.strictEqual(credit(), 'Alexander', 'a rename follows');
+        s.ctx.api.homeMomentsPicks(s.row, pick({ username: null, display_name: null }));
+        assert.strictEqual(credit(), null, 'known → missing: the old name goes');
+        assert.strictEqual(s.row.firstElementChild, first, 'the pick card is the same node (focus stays)');
+        assert.ok(fed.parentNode === s.row, 'the appended feed card stays');
+        assert.strictEqual(s.asked.length, askedBefore, 'no feed restart');
+        // New picks still redraw.
+        s.ctx.api.homeMomentsPicks(s.row, [{ title: 'Other', thumbnail: 'https://openvibe.community/p/o/screenshot', href: '/vod/9002?t=1', username: 'b', display_name: 'B' }]);
+        assert.notStrictEqual(s.row.firstElementChild, first, 'other picks redraw the row');
+        assert.strictEqual(s.row.firstElementChild.querySelector('.moment-user').textContent, 'B');
+    }
+    // A repeated response still needs a fresh check before its cached pick can paint: the kept copy draws no pick (no
+    // picture, no name), the fresh answer draws it with its credit.
+    {
+        const pulse = { moments: [{ href: '/vod/1', thumbnail: 'https://img.example/pick', display_name: 'Now Public', username: 'creator' }] };
+        const painted = [];
+        const ctx = {
+            apiSWR: async (_path, render, { onFresh }) => { render(pulse, true); onFresh(pulse); },
+            _renderHomePulse: (p) => painted.push([...p.moments].filter((m) => m.thumbnail).map((m) => [m.username, m.display_name])),
+            document: { getElementById: () => null }, homeMomentsWithhold: () => {},
+        };
+        await vm.runInNewContext('let _homePulseRequest = 0;\n' + fn('loadHomePulse') + '\nloadHomePulse()', ctx);
+        assert.deepStrictEqual(painted, [[], [['creator', 'Now Public']]]);
+    }
+    // 12-21 review: an older pulse reply landing after a newer no-credit one must not put the name back, and a failed
+    // request after the kept copy expired must not leave the last visit's credit up. The pick cards and the feed cards
+    // after them stay the same nodes (focus stays); only the picks' credit waits for the latest public proof.
+    {
+        const s = setup([{ next: null, items: [{ kind: 'paste', title: 'Feed one', image_url: 'https://openvibe.community/p/f1/screenshot', href: '/p/f1', moment_href: '/vod/9001?t=5', channel: { username: 'tessy', display_name: 'Tessy' } }] }]);
+        s.row.id = 'home-moments-row';
+        const pick = (who) => ({ moments: [{ title: 'Pick', thumbnail: 'https://openvibe.community/p/pk/screenshot', href: '/vod/9000?t=1', ...who }] });
+        const credit = () => { const u = s.row.firstElementChild.querySelector('.moment-user'); return u ? u.textContent : null; };
+        const pending = [];
+        Object.assign(s.ctx, {
+            apiSWR: (_path, _render, { onFresh }) => new Promise((resolve, reject) => {
+                pending.push({ answer: (p) => { onFresh(p); resolve(p); }, fail: () => reject(new Error('offline')) });
+            }),
+            _renderHomePulse: (p) => s.ctx.api.homeMomentsPicks(s.row, p.moments),
+        });
+        vm.runInContext(`let _homePulseRequest = 0;\n${fn('homeMomentsWithhold')}\n${fn('loadHomePulse')}\nthis.loadHomePulse = loadHomePulse;`, s.ctx);
+        const first = s.ctx.loadHomePulse();
+        pending[0].answer(pick({ username: 'alex', display_name: 'Alex' }));
+        await first;
+        assert.strictEqual(credit(), 'Alex');
+        s.observed[s.observed.length - 1].fire();
+        await settle();
+        const card = s.row.firstElementChild;
+        const fed = [...s.row.querySelectorAll('.moment-card')].find((a) => /Feed one/.test(a.textContent));
+        assert.ok(fed && fed.querySelector('.moment-user'), 'a credited feed card was appended');
+
+        const older = s.ctx.loadHomePulse();
+        assert.strictEqual(credit(), null, 'while a request is out, the old credit is withheld');
+        const newer = s.ctx.loadHomePulse();
+        pending[2].answer(pick({ username: null, display_name: null }));
+        await newer;
+        pending[1].answer(pick({ username: 'alex', display_name: 'Alex' }));
+        await older;
+        assert.strictEqual(credit(), null, 'an older reply never restores a name the newer one withheld');
+
+        const ok = s.ctx.loadHomePulse();
+        pending[3].answer(pick({ username: 'alex', display_name: 'Alex' }));
+        await ok;
+        assert.strictEqual(credit(), 'Alex', 'the latest proof names the owner again');
+        const failed = s.ctx.loadHomePulse();
+        pending[4].fail();
+        await failed;
+        assert.strictEqual(credit(), null, 'a failed request (no kept copy) leaves no old credit visible');
+        assert.strictEqual(s.row.firstElementChild, card, 'the pick card is the same node throughout (focus stays)');
+        assert.ok(fed.parentNode === s.row && fed.querySelector('.moment-user').textContent === 'Tessy', 'feed cards and their own credit stay');
+    }
+    // Exercise the real storage write as well as the mounted rail across an offline revisit.
+    {
+        const s = setup([{ next: null, items: [{ kind: 'paste', title: 'Appended', image_url: 'https://img.example/feed', href: '/p/feed' }] }]);
+        s.row.id = 'home-moments-row';
+        const pending = [];
+        const storage = new Map();
+        const pulse = (id) => ({ moments: [{ title: id, href: '/vod/' + id, thumbnail: 'https://img.example/pick' }] });
+        const render = s.ctx.api.homeMomentsPicks;
+        Object.assign(s.ctx, {
+            api: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+            _renderHomePulse: (p) => render(s.row, p.moments),
+            localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+        });
+        const swr = ['_swrKey', '_swrTrim', 'apiSWR', 'homeMomentsWithhold', 'loadHomePulse'].map(fn).join('\n');
+        vm.runInContext(`let _homePulseRequest = 0; const _SWR_SCHEMA = 2, _SWR_PREFIX = 'test:';\n${swr}`, s.ctx);
+        const older = s.ctx.loadHomePulse();
+        const newer = s.ctx.loadHomePulse();
+        pending[1].resolve(pulse('2'));
+        await newer;
+        s.observed.at(-1).fire();
+        await settle();
+        const nodes = [...s.row.children];
+        assert.ok(nodes.some(node => node.textContent.includes('Appended')));
+        pending[0].resolve(pulse('1'));
+        await older;
+        const [key, value] = [...storage][0];
+        assert.equal(JSON.parse(value).d.moments[0].href, '/vod/2', 'an older response cannot overwrite storage');
+        storage.set(key, JSON.stringify({ ...JSON.parse(value), d: pulse('1') }));
+        const offline = s.ctx.loadHomePulse();
+        pending[2].reject(new Error('offline'));
+        await offline;
+        assert.ok(nodes.length === s.row.children.length && nodes.every((node, i) => s.row.children[i] === node),
+            'cached picks cannot replace mounted cards, including the focused node and appended feed');
+    }
     // And a card is built from nodes, never from a markup string with the feed's words in it.
     assert.ok(!/innerHTML[^;\n]*\$\{[^}]*(title|image|href)/.test(fn('homeMomentCard')), 'no feed text through innerHTML');
     console.log('home moments: the picks, then the feed a page at a time, never twice, then "Every moment"');

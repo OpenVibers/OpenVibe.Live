@@ -57,6 +57,7 @@ function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
 async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, hooks = null) {
+    const runNotFound = !!hooks?.runNotFound;
     const refused = (status) => { try { hooks?.onAdmissionRefused?.(status); } catch { /* */ } };
     const unsent = () => {
         // A 401 first attempt didn't admit work either, even if its one retry can't be sent.
@@ -85,6 +86,8 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
         principal.invalidate(AUDIENCE);
         return await _fetchJson(method, path, body, timeoutMs, true, guard, hooks);
     }
+    // AI's own answer that it has no such run (run.not_found), for a caller that keeps run ids: not an outage.
+    if (runNotFound && res.status === 404 && json && json.code === 'run.not_found') return { runNotFound: true };
     // A terminal run POST denied by authentication/permission/quota did not admit model work.
     // Neither a recovered 401 nor an HTTP admission refusal is a content policy-floor result.
     if (method === 'POST' && [401, 402, 403, 429].includes(res.status)) refused(res.status);
@@ -101,9 +104,11 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
 
 /**
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
- * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs }
+ * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs, options }
+ * options are the run's own options, e.g. { latency: 'batch', deadline_hours } (with waitMs 0 the queued run comes
+ * back at once; the caller keeps its id and collects the answer later with getRun).
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, onDispatch = null, onUnsent = null, onAdmissionRefused = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, onDispatch = null, onUnsent = null, onAdmissionRefused = null } = {}) {
     if (!enabled()) { try { onUnsent?.(); } catch { /* */ } return null; }
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -112,6 +117,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         // The AI task the run is for (12-13): its model order, preference, size and budgets on Exchange's Images page apply.
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
+        options: options || undefined,
     }, wait + 15000, false, guard, { onDispatch, onUnsent, onAdmissionRefused });
     let r = created && created.run;
     if (!r) return null;
@@ -126,6 +132,29 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
     }
     if (r.error && r.error.code === 'ai.resting') _lastProblem = { ...RESTING, detail: r.error.detail || RESTING.detail };
     return r;
+}
+
+/**
+ * One run by id as it is now (any status); { id, status: 'not_found' } when AI answers that it has no such run (it
+ * will never answer); null when AI did not answer at all (unreachable, refused).
+ */
+async function getRun(runId) {
+    if (!enabled() || !runId) return null;
+    const json = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(runId)}`, null, 15000, false, null, { runNotFound: true });
+    if (json && json.runNotFound) return { id: String(runId), status: 'not_found' };
+    return (json && json.run) || null;
+}
+
+/**
+ * Cancel one of Live's own runs (POST /api/v1/runs/:id/cancel): a batch run not yet handed to a provider leaves its
+ * queue and is never charged. → the run as it is now, { id, status: 'not_found' }, or null (already finished: AI
+ * answers 409; or no answer at all).
+ */
+async function cancelRun(runId) {
+    if (!enabled() || !runId) return null;
+    const json = await _fetchJson('POST', `/api/v1/runs/${encodeURIComponent(runId)}/cancel`, null, 15000, false, null, { runNotFound: true });
+    if (json && json.runNotFound) return { id: String(runId), status: 'not_found' };
+    return (json && json.run) || null;
 }
 
 /**
@@ -310,4 +339,4 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
 }
 
 module.exports = {
-    refusalRule, enabled, run, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };
+    refusalRule, enabled, run, getRun, cancelRun, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE };

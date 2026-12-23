@@ -56,7 +56,12 @@ Object.assign(ctx, {
     },
     _renderHomePulse: p => renders.push(p),
 });
-vm.runInContext(src.slice(pulseStart, pulseEnd), ctx);
+ctx.document.getElementById = () => null;
+const fnSrc = (name) => {
+    const at = src.indexOf(`function ${name}(`);
+    return src.slice(at, src.indexOf('\n}\n', at) + 3);
+};
+vm.runInContext(`let _homePulseRequest = 0;\n${fnSrc('_homeMomentPickCards')}${fnSrc('homeMomentsWithhold')}${src.slice(pulseStart, pulseEnd)}`, ctx);
 (async () => {
     const loadPulse = vm.runInContext('loadHomePulse', ctx);
     await loadPulse();
