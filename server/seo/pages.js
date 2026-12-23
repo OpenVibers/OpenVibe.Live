@@ -1478,6 +1478,10 @@ async function middleware(req, res, next) {
         await send({ html: fallback, at, ttl: 0 });
     } catch (e) {
         console.warn('[SEO] render failed for', p, '-', e.message);
+        // A channel whose read failed goes on as an error, past the agent layer (which would read it again and, if
+        // that read answered, send this page as `public, max-age=300` where it is no-store), to agent-pages.js's
+        // handler, which sends it on to the app page.
+        if (e instanceof ChannelReadError) return next(e);
         return next();
     }
 }

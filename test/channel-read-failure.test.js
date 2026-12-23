@@ -3,7 +3,8 @@
 // every failed read as null, so during a database outage /@name/feed.xml answered 404 (feed readers drop it), the
 // /@name.md twin was not a "try again", and a channel row read without its owner's row showed a banned channel as not
 // banned. Now a failed read throws ChannelReadError: the feed answers 503, the named twin 503, the HTML page still
-// goes on to the app page (never a 500), and a channel that is really missing is still not found.
+// goes on to the app page (never a 500), and a channel that is really missing is still not found. The page whose read
+// failed once is not drawn again by the agent layer for shared caches, and the popout and embed say 503, not 404.
 const assert = require('assert');
 const http = require('http');
 const express = require('express');
@@ -16,16 +17,23 @@ const media = require('../server/media-client');
 const lookups = require('../server/media-proxy/lookups');
 const follows = require('../server/social/network-follows');
 const links = require('../server/social/links');
+const egress = require('../server/net/egress');
 
 const CH = { id: 9, user_id: 7, username: 'alice', display_name: 'Alice', bio: 'Builds things.' };
 const USER = { id: 7, username: 'alice', display_name: 'Alice', is_banned: 0 };
 let down = new Set();   // the db reads that fail now
-let rows = { ch: CH, user: USER };
-const answer = (name, value) => async () => { if (down.has(name)) throw new Error(`${name}: connection terminated`); return value(); };
+let flaky = 0;          // how many of the next reads fail, whichever they are (a database that blinks)
+const SLOT = { id: 265, slug: 'cam', title: 'Cam' };
+let rows = { ch: CH, user: USER, slot: SLOT };
+const answer = (name, value) => async () => {
+    if (down.has(name) || (flaky > 0 && flaky-- > 0)) throw new Error(`${name}: connection terminated`);
+    return value();
+};
 db.getChannelByUsername = answer('channel', () => rows.ch);
 db.getPublicChannelByUserId = answer('channel', () => rows.ch);
 db.getUserByUsername = answer('user', () => rows.user);
 db.getUserById = answer('user', () => rows.user);
+db.get = answer('slot', () => (rows.slot === undefined ? SLOT : rows.slot));
 db.getStreamerOverview = async () => null;
 db.getLiveStreamsByUserId = async () => [];
 follows.followerCount = async () => 0;
@@ -33,6 +41,7 @@ links.channelSocialLinks = async () => ({ links: [] });
 media.listVods = async () => ({ vods: [], total: 0 });
 media.listClips = async () => ({ clips: [], total: 0 });
 lookups.userPastes = async () => ({ pastes: [], total: 0 });
+egress.fetchText = async () => { throw new Error('no network in this test'); };   // the embed's frame list: its fallback
 
 const pages = require('../server/seo/pages');
 const feeds = require('../server/seo/feeds');
@@ -105,6 +114,62 @@ const outage = async (names, fn) => { down = new Set(names); try { return await 
             const negotiated = await fetch(`${base}/@alice`, { headers: { accept: 'text/markdown' } });
             assert.strictEqual(negotiated.status, 200, 'a page asked for by Accept alone stays the page');
         });
+    });
+    // 4. One failed read, then the database answers again: the SEO renderer's read failed, so the page goes on to the
+    // app page. The agent layer must not read it again and send the channel page itself as `public, max-age=300` (a
+    // shared cache would keep a page the renderer makes no-store: rename and revocation safety).
+    const guarded = express();
+    guarded.use((req, res, next) => { req.liveLocalProfile = true; next(); });   // what channelGuard sets for /@name
+    guarded.use(pages.middleware);
+    require('../server/agent-pages').mount(guarded);
+    guarded.get('*', (req, res) => res.status(200).set('Cache-Control', 'no-cache').type('html').send('<!doctype html><title>app page</title>'));
+    guarded.use((err, req, res, _next) => res.status(500).json({ error: 'Internal server error' }));
+    await serve(guarded, async (base) => {
+        const healthy = await fetch(`${base}/@alice`);
+        assert.deepStrictEqual([healthy.status, healthy.headers.get('cache-control')], [200, 'no-store'], 'the renderer\'s page is no-store');
+        for (const path of ['/@alice', '/@alice?section=clips']) {
+            flaky = 1;
+            const r = await fetch(base + path);
+            const text = await r.text();
+            flaky = 0;
+            assert.deepStrictEqual([r.status, r.headers.get('cache-control'), /app page/.test(text)], [200, 'no-cache', true], `${path} after one failed read: the app page, not a page drawn again for shared caches`);
+        }
+    });
+
+    // 5. The popout and the embed decide the same thing (does this channel exist): a failed read is 503, not 404.
+    const embed = express();
+    const channelEmbed = require('../server/streaming/channel-embed');
+    embed.get('/embed/:username', channelEmbed.page);
+    embed.get(['/@:username/popout', '/@:username/:slot/popout'], channelEmbed.popout);
+    await serve(embed, async (base) => {
+        const paths = ['/@alice/popout', '/@alice/cam/popout', '/@alice/265/popout', '/embed/alice'];
+        for (const path of paths) assert.strictEqual((await fetch(base + path)).status, 200, `${path} answers`);
+        const unavailable = async (path, why) => {
+            const r = await fetch(base + path);
+            assert.deepStrictEqual([r.status, r.headers.get('retry-after'), r.headers.get('cache-control')], [503, '30', 'no-store'], `${path}: ${why}`);
+            assert.match(await r.text(), /could not be read just now/);
+        };
+        await outage(['user'], async () => {
+            for (const path of paths.filter((x) => x.endsWith('/popout'))) await unavailable(path, 'the account read failed');
+            assert.strictEqual((await fetch(`${base}/embed/alice`)).status, 200, 'the embed\'s channel read answered');
+        });
+        await outage(['channel', 'user'], () => unavailable('/embed/alice', 'both reads failed'));
+        rows = { ch: null, user: USER };
+        await outage(['user'], () => unavailable('/embed/alice', 'no channel row yet and the account read failed'));
+        rows = { ch: CH, user: USER };
+        await outage(['slot'], async () => {
+            await unavailable('/@alice/cam/popout', 'the slot read failed');
+            assert.strictEqual((await fetch(`${base}/@alice/popout`)).status, 200, 'the channel popout reads no slot');
+        });
+        // The channel read alone failed but the account answered: the embed still has its channel.
+        await outage(['channel'], async () => assert.strictEqual((await fetch(`${base}/embed/alice`)).status, 200));
+        // Missing for real is still 404: no account, no slot, and no account behind a failed channel read.
+        rows = { ch: null, user: null, slot: null };
+        for (const path of paths) assert.strictEqual((await fetch(base + path)).status, 404, `${path}: no such channel`);
+        await outage(['channel'], async () => assert.strictEqual((await fetch(`${base}/embed/alice`)).status, 404, 'the account read answered: not found'));
+        rows = { ch: CH, user: USER, slot: null };
+        assert.strictEqual((await fetch(`${base}/@alice/nope/popout`)).status, 404, 'no such slot');
+        rows = { ch: CH, user: USER, slot: SLOT };
     });
     console.log('channel read failure: ok');
 })().catch((e) => { console.error = process.stderr.write.bind(process.stderr); console.error(e && e.stack || e); process.exit(1); });

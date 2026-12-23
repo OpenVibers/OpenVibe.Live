@@ -57,7 +57,8 @@ function mount(app) {
     });
     // A channel whose database read failed (pages.ChannelReadError) is not "not found": its named Markdown twin
     // (/@name.md, ?format=markdown) says "try again" (503, never cached). Anything else goes on to the page, as when
-    // the renderer finds nothing (a page asked for by Accept alone stays the page).
+    // the renderer finds nothing (a page asked for by Accept alone stays the page). The SEO renderer sends its own
+    // ChannelReadError here too, past the agent layer, so a page whose read failed is not drawn again with a shared cache.
     app.use((err, req, res, next) => {
         if (!(err instanceof pages.ChannelReadError) || res.headersSent) return next(err);
         const url = new URL(req.url, 'https://agent.invalid');
