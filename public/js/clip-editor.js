@@ -309,6 +309,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
         close();
         _clipWorkChanged(work);
         if (data.title_saved === false) toast('The clip was trimmed, but its title could not be saved: open it again to name it', 'warning');
+        else if (data.title_saved === null) toast('The clip was trimmed. Whether its title was saved is not known: open it again to check', 'warning');
         // A trim is cut again on the server: follow that cut like the first one.
         if (data.job_id && window.OVClipJobs) {
             toast('Saving your trimmed clip…', 'info');

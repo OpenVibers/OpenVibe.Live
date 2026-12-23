@@ -450,6 +450,9 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
             const out = await media.listClips({ user_id: req.user.id, include_private: 1, limit: 1000 });
             for (const c of (out?.clips || [])) {
                 if (!tooOld(c)) continue;
+                // A clip of another channel is under that channel's rules here too, as it is one by one (clips.js).
+                const { deleteRight, visibilityRight } = require('./clips').rights;
+                if (await (action === 'delete' ? deleteRight : visibilityRight)(req.user, c) !== 'yes') continue;
                 if (action === 'delete') { if (await media.deleteClip(c.id).then(() => true, () => false)) await purge.afterDelete('clip', c.id); }
                 else await media.updateClip(c.id, { visibility: action }).catch(() => {});
                 clipCount++;

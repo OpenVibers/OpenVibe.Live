@@ -233,10 +233,24 @@ async function check(name, fn) {
             READS.getVod = getVod;
             assert.deepStrictEqual(await all(), tries.map(() => [403, null]), 'known again: Alice\'s channel does not let makers');
             assert.deepStrictEqual(mediaCalls, [], 'nothing reached Media');
-            // The recording is gone for good, and no stream names a channel: the clip is its maker's.
+            // Bob's own bulk actions follow Alice's channel too: the list and "older than", delete and visibility.
+            const bulks = async () => { const out = []; for (const action of ['delete', 'public']) {
+                out.push((await call('POST', '/api/clips/bulk', BOB, { ids: [202], action })).json.done);
+                const old = (await call('POST', '/api/vods/bulk-delete-old', BOB, { olderThanDays: 1, deleteVods: false, action })).json;
+                out.push((old.deleted || old.updated).clips);
+            } return out; };
+            assert.deepStrictEqual([await bulks(), mediaCalls], [[0, 0, 0, 0], []], 'no bulk action goes round the channel');
+            // The recording is gone for good: the channel written on the clip keeps its rule for makers...
             READS.getVod = async () => { throw missing('VOD'); };
+            assert.deepStrictEqual(await all(), tries.map(() => [403, null]), 'the clip still names Alice');
+            assert.deepStrictEqual([await bulks(), mediaCalls], [[0, 0, 0, 0], []]);
+            // ...also when that rule allows it, and a clip that names no channel is its maker's.
+            await raw.prepare('UPDATE channels SET clips_allow_creator_delete = 1 WHERE id = ?').run(chanA.id);
             assert.strictEqual((await call('DELETE', '/api/clips/202', BOB)).status, 200);
-            assert.deepStrictEqual(mediaCalls.map(([k, id]) => [k, id]), [['deleteClip', 202]]);
+            await raw.prepare('UPDATE channels SET clips_allow_creator_delete = 0 WHERE id = ?').run(chanA.id);
+            CLIPS[202].channel_user_id = null;
+            assert.deepStrictEqual(await bulks(), [1, 1, 1, 1]);
+            assert.deepStrictEqual(mediaCalls.map(([k, id]) => [k, id]), [['deleteClip', 202], ['deleteClip', 202], ['deleteClip', 202], ['updateClip', 202], ['updateClip', 202]]);
         } finally { READS.getVod = getVod; mediaCalls.length = 0; delete CLIPS[202]; delete CLIPS[203]; }
     });
 
@@ -251,9 +265,21 @@ async function check(name, fn) {
             media.trimClip = async () => ({ id: 200, status: 'processing', job_id: 'mjob_0123456789' });
             media.updateClip = async () => { throw new media.MediaApiError('no', 422, { error: 'no' }); };
             const cut = await save(1, 4);
-            assert.deepStrictEqual([cut.status, cut.json.title_saved, cut.json.title, cut.json.job_id], [200, false, 'Alice clip', 'mjob_0123456789'], cut.text);
+            assert.deepStrictEqual([cut.status, cut.json.title_saved, cut.json.title, cut.json.job_id], [200, false, CLIPS[200].title, 'mjob_0123456789'], cut.text);
+            // Media wrote the title and only its answer was lost; or nobody can say.
+            const was = CLIPS[200].title;
+            media.updateClip = async () => { CLIPS[200].title = 'Another name'; throw new media.MediaApiError('timeout', 504, {}); };
+            const lost = await save(1, 4);
+            assert.deepStrictEqual([lost.status, lost.json.title_saved, lost.json.title], [200, true, 'Another name'], lost.text);
+            CLIPS[200].title = was;
+            const { getClip } = READS;
+            media.updateClip = async () => { READS.getClip = async () => { throw new media.MediaApiError('away', 503, {}); }; throw new media.MediaApiError('timeout', 504, {}); };
+            const dunno = await save(1, 4);
+            READS.getClip = getClip;
+            assert.deepStrictEqual([dunno.status, dunno.json.title_saved], [200, null], dunno.text);
             // Only the title was asked for (the whole clip kept): its failure is the answer.
             media.trimClip = async () => ({ id: 200, status: 'ready', unchanged: true });
+            media.updateClip = async () => { throw new media.MediaApiError('no', 422, { error: 'no' }); };
             assert.strictEqual((await save(0, 5)).status, 422);
         } finally { Object.assign(media, { trimClip, updateClip }); mediaCalls.length = 0; }
     });
