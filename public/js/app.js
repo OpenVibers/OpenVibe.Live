@@ -1626,6 +1626,7 @@ function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
     try { document.getElementById('seo-prerender')?.remove(); } catch { /* */ }
+    ovTvSync(); // ?tv=1 / ?tv=0 on an in-app move or Back turns TV mode on or off (plan 178)
     setPageTitle(null); // reset to default; per-route loaders set it once content loads
     const path = window.location.pathname;
     const segments = path.split('/').filter(Boolean);
@@ -1663,6 +1664,10 @@ function routeFromURL() {
         // Channels, VODs and clips through OpenVibe.Search (public/js/app-search.js).
         showPage('search');
         whenRouteReady('search', () => loadSearchPage());
+    } else if (segments.length === 2 && segments[0] === 'u' && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(segments[1])) {
+        // A person's fixed address (notifications, copied channel links). A full load is sent on by the server
+        // (server/auth/usernames.js); inside the app it is looked up here, so a tap costs no page load and no playing stream.
+        openChannelBySubject(segments[1]);
     } else if ((segments[0] === 'vod' || segments[0] === 'clip') && segments[1]) {
         // Recordings and clips are watched on openvibe.video (the server 301s these paths too).
         const _t = parseFloat(new URLSearchParams(window.location.search).get('t'));
@@ -1778,6 +1783,16 @@ function routeFromURL() {
 }
 
 /** The page for an address no route knows (or a channel nobody has): say so, and offer the way back in. */
+/** /u/usr_… opened inside the app: the channel under its current name, in the same history entry. */
+async function openChannelBySubject(subject) {
+    const at = location.pathname;
+    let name = '', gone = false;
+    try { name = (await api(`/streams/channel/by-subject/${subject}`))?.channel?.username || ''; } catch (e) { gone = !!e && e.status === 404; }
+    if (location.pathname !== at) return;   // they went somewhere else while it was looked up
+    if (normalizeChannelUsername(name)) return navigate(channelPath(name) + location.search + location.hash, true);
+    showNotFound(gone || name ? { title: 'This channel is not here' } : { title: 'Could not open this channel', message: 'The channel did not load. Check your connection and try again.' });
+}
+
 function showNotFound({ title = 'Page not found', message = 'Nothing lives at this address. The link may be mistyped, or what it pointed to was removed or made private.' } = {}) {
     const el = document.getElementById('page-not-found');
     if (el) {
@@ -3117,6 +3132,22 @@ window.addEventListener('popstate', () => {
 });
 
 
+
+// TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off, on the first load and on every
+// in-app move too (routeFromURL calls this), so a ?tv=0 link or Back to one ends it without a reload. Only when it is
+// on does the "tv" feature load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and
+// desktops are unchanged; turning it off removes .ov-tv, which every TV rule and the arrow handler require.
+function ovTvSync() {
+    const tv = new URLSearchParams(location.search).get('tv');
+    let on = tv === '1';
+    try {
+        if (tv === '1') localStorage.setItem('ov_tv', '1'); else if (tv === '0') localStorage.removeItem('ov_tv');
+        else on = localStorage.getItem('ov_tv') === '1';
+    } catch { /* storage off: only this page's ?tv=1 turns it on */ }
+    document.documentElement.classList.toggle('ov-tv', on);
+    if (on && window.ov && ov.load) ov.load('tv').catch(() => { /* in ov.diagnostics() */ });
+}
+ovTvSync();
 
 /* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
    hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
