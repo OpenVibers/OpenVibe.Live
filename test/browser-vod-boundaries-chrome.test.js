@@ -99,15 +99,35 @@ async function exercise() {
             const name = video === compositeTrack ? 'composite' : video === cameraTrack ? 'camera' : 'other';
             timeline.push(name + ' recorder');
             this.addEventListener('stop', () => timeline.push(name + ' stop'));
+            // A segment stopped before the encoder's first output holds no bytes (a busy CI runner took longer than a
+            // few frames). The fixture asks for data until there is some and hands broadcast.js one final event with
+            // every byte of the segment, so its upload queue sees what a 30 s segment gives it.
+            const held = [];
+            let merged = false;
+            this.encoded = new Promise((resolve) => { this.sawBytes = resolve; });
+            this.addEventListener('dataavailable', (e) => {
+                if (merged) return;
+                e.stopImmediatePropagation();
+                if (e.data.size) { held.push(e.data); this.sawBytes(); }
+                if (this.state !== 'inactive') return;   // a probe: kept for the final event
+                merged = true;
+                this.dispatchEvent(new BlobEvent('dataavailable', { data: new Blob(held, { type: e.data.type }) }));
+            });
             if (name === 'camera') queueMicrotask(() => cameraRecorder(this));   // after startVodRecording starts it
         }
     };
     await composite.feed();
+    // Frames until the recorder has encoded some, asking for its data after each batch (no timers).
+    const encodes = async (recorder, src) => {
+        let done = false;
+        recorder.encoded.then(() => { done = true; });
+        while (!done) { await src.feed(); if (!done) recorder.requestData(); }
+    };
     await camera.feed();
     _vodDeviceSave(7);
     const original = ss.vodRecorder;
     check(original?.stream.getVideoTracks()[0] === compositeTrack, 'the recording starts on the composite');
-    await composite.feed();
+    await encodes(original, composite);
 
     window.fixtureStep = 'native Stop sharing';
     let viewers = 0;
@@ -118,7 +138,7 @@ async function exercise() {
     const next = await cameraRecording;
     check(viewers === 1 && !broadcastState.settings.screenShare, 'viewers return to the camera');
     check(ss.vodRecorder === next && next.state === 'recording' && original.state === 'inactive', 'the composite segment is closed');
-    await camera.feed();
+    await encodes(next, camera);
 
     window.fixtureStep = 'stop/save';
     _vodDeviceStop(7);
