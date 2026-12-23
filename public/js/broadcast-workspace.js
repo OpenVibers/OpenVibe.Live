@@ -2575,6 +2575,21 @@ function _glTestHold(stream) {
     for (const t of stream.getVideoTracks()) t.enabled = !_glTS.camOff;
 }
 
+/** The test's Mic and Camera choices go live with it (plan 71): one turned off here stays off from the first frame
+ *  sent. They wait in the studio for the stream this slot starts (a refusal's Try again included) and become that
+ *  stream's own switches, so another stream live from this browser keeps its own. The tracks come back on here, on this
+ *  device only, so the readiness check sees the real camera (a disabled one reads as giving nothing); going live turns
+ *  them off again before the stream exists (broadcast.js bcStudio.keep). From here the test's switches are fixed
+ *  (going). False: no studio to carry them. */
+function _glTestCarry(ts) {
+    ts.going = true;
+    const studio = window.bcStudio;
+    if (!studio || typeof studio.carry !== 'function') return false;
+    studio.carry({ micOff: !!ts.micOff, camOff: !!ts.camOff, slot: typeof _wsState !== 'undefined' ? _wsState.selectedId : null });
+    if (_glPv.stream) _glPv.stream.getTracks().forEach((t) => { t.enabled = true; });
+    return true;
+}
+
 function _glTestStudio() {
     if (_glTS) { _glTestStudioEnd(); return; }
     const stream = _glPv.stream;
@@ -2668,16 +2683,7 @@ async function _glTestGoLive() {
         if (c.width && c.height) { c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); v.poster = c.toDataURL('image/jpeg', 0.72); }
     } catch { /* the frame could not be kept: the screen goes dark for a moment */ }
     v.srcObject = null;
-    // The test's Mic and Camera choices go live with it (plan 71): one turned off here stays off from the first frame
-    // sent. They wait in the studio for the stream this slot starts (a refusal's Try again included) and become that
-    // stream's own switches, so another stream live from this browser keeps its own. The tracks come back on here, on
-    // this device only, so the readiness check sees the real camera (a disabled one reads as giving nothing); going
-    // live turns them off again before the stream exists (broadcast.js bcStudio.keep).
-    const studio = window.bcStudio;
-    if (studio && typeof studio.carry === 'function') {
-        studio.carry({ micOff: !!ts.micOff, camOff: !!ts.camOff, slot: typeof _wsState !== 'undefined' ? _wsState.selectedId : null });
-        if (_glPv.stream) _glPv.stream.getTracks().forEach((t) => { t.enabled = true; });
-    }
+    _glTestCarry(ts);
     const before = new Set(typeof broadcastState !== 'undefined' && broadcastState.streams ? broadcastState.streams.keys() : []);
     const pill = ts.root.querySelector('.bcs-test-pill');
     if (pill) pill.replaceChildren(Object.assign(document.createElement('span'), { className: 'bcs-live-dot' }), document.createTextNode('Going live'));
@@ -4253,6 +4259,11 @@ async function startGoLiveFromWorkspace(accept = null) {
         toast('You switched slots while this one was saving. Press Go live again.', 'info');
         return;
     }
+    // A private test is still open and this press is not its Go live now (the card's Go Live behind it reached by a key,
+    // a guide, a press made before the test was opened and waiting on the save): the camera handed over below is the
+    // test's, with its Mic or Camera turned off, so its choices go live with it as Go live now's do (plan 71), and the
+    // test gives way. Without that the studio's switches started on and turned the test's muted mic back on.
+    if (_glTS && !_glTS.going && _glTestCarry(_glTS)) _glTestStudioEnd({ quiet: true });
     // The studio opens the camera itself: the preview lets go of it first (a phone cannot open one camera twice).
     // 12-13 (@savita, Android 10 / Chrome 138: closing the preview's camera and opening it again at once hung or failed
     // on 5 of 8 go-lives): a browser camera go-live takes the preview's open camera and mic as they are instead, when they

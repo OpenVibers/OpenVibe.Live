@@ -169,7 +169,10 @@ const enabled = (stream) => stream.getTracks().map((t) => t.enabled);
     assert.deepStrictEqual([a._camOff, b._camOff], [true, true]);
 }
 
-const wsFns = ['_glTestHold', '_glTestStudio', '_glTestGoLive', '_glPreviewStart'].map((n) => extract(workspaceSrc, n)).join('\n');
+// _glTestCarry is the test's hand-over, shared by Go live now and any other go-live while a test is open; taken when it
+// is there, so the checks below fail on what goes out rather than on a missing name.
+const hasFn = (src, n) => new RegExp(`function ${n}\\(`).test(src);
+const wsFns = ['_glTestHold', '_glTestCarry', '_glTestStudio', '_glTestGoLive', '_glPreviewStart'].filter((n) => n !== '_glTestCarry' || hasFn(workspaceSrc, n)).map((n) => extract(workspaceSrc, n)).join('\n');
 
 /** The private test and the card's preview camera, loaded together against fakes. */
 function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
@@ -592,6 +595,105 @@ function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
         assert.strictEqual(newCam.enabled, false, 'and goes out off there, as that stream\'s Camera switch says');
         assert.deepStrictEqual(synced, [['rs', 7], ['sfu', 7], ['handlers', 7]], 'that stream\'s outputs are synced, not the tab made active meanwhile');
         assert.strictEqual(other.localStream.getVideoTracks()[0].enabled, true, 'the other stream is untouched');
+    }
+
+    // 9. The twin entry: a go-live that is not the test's own Go live now (the card's Go Live behind the open test, reached
+    //    by a key; a guide's Go live; a press made before the test was opened, still waiting on the save) hands over the
+    //    test's camera too. It used to carry nothing: the studio's switches started on and its first tick turned the
+    //    test's muted mic back on for viewers, while the test still showed Mic off; a camera turned off there read as
+    //    "no picture". Now it carries the open test's choices as Go live now does, and the test gives way.
+    {
+        const findAct = (n, act) => {
+            for (const k of n.children || []) {
+                if (k && typeof k === 'object') { if (k.attrs && k.attrs['data-act'] === act) return k; const f = findAct(k, act); if (f) return f; }
+            }
+            return null;
+        };
+        /** The workspace's go-live, the private test, createNewStream and the studio, all real, on fakes for the page. */
+        const twinRig = () => {
+            const bs = { selectedMethod: 'webrtc', selectedWebRTCSub: 'browser', selectedBrowserSource: 'camera', settings: {}, streams: new Map(), activeStreamId: null };
+            const studio = loadStudio(() => bs.streams.get(bs.activeStreamId) || null);
+            const bc = Object.assign({}, studio.api, { celebrate: () => true });
+            const preview = streamOf(track('audio'), track('video'));
+            const els = { 'bc-title': { value: 'Live' }, 'bc-description': { value: '' }, 'bc-managed-stream': { value: '5' } };
+            const r = { studio, bs, preview, problems: [], posts: [], duringSave: null };
+            const g = {
+                window: { bcStudio: bc, _glCameraAllowed: true, location: { href: 'https://openvibe.live/broadcast' } }, bcStudio: bc,
+                document: {
+                    getElementById: (id) => els[id] || null, createTextNode: (t) => t, body: { classList: classList(), append() {} },
+                    createElement: (t) => (t === 'canvas' ? { getContext: () => ({ drawImage() {} }), toDataURL: () => 'data:' } : fakeElement(t)),
+                },
+                MutationObserver: class { observe() {} disconnect() {} },
+                localStorage: { setItem() {}, getItem: () => null }, navigator: { userAgent: 'test' }, performance: { now: () => 0 },
+                fetch: () => Promise.resolve(), setTimeout: () => 0, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+                console: { log() {}, warn() {}, error() {} }, toast: () => {},
+                broadcastState: bs, _glPv: { stream: preview }, _glT: {}, _GL_TEST_SECONDS: 30, _glTS: null, _goLiveRunning: false,
+                _wsState: { selectedId: 5, selectedMs: { id: 5, streaming_method: 'browser', browser_mode: 'camera' }, profile: {} },
+                _wsFlushSave: async () => { if (r.duringSave) { const f = r.duringSave; r.duringSave = null; await f(); } },
+                createStreamState: () => ({}),
+                // The camera go-live takes the preview's open camera as it is (broadcast.js _takeGoLiveHandoff).
+                captureMediaInto: async (ss) => { const h = g.window._glHandoff; g.window._glHandoff = null; ss.localStream = h ? h.stream : streamOf(track('audio'), track('video')); },
+                // A disabled camera gives the readiness check nothing.
+                _bcMediaVerdict: async (ss) => ({ ok: ss.localStream.getVideoTracks()[0].enabled }), _bcVerdictAccepted: (v) => v.ok,
+                _goLiveCaptureMode: () => 'camera', _goLiveMediaProblem: (x) => r.problems.push(x),
+                api: async (url, opts) => { if (opts && opts.method === 'POST') { r.posts.push(opts.body); return { stream: { id: 100, managed_stream_id: 5 } }; } return {}; },
+                buildBroadcastTabs: async () => {},
+            };
+            r.g = g;
+            r.ws = runIn(workspaceSrc, ['_glTestHold', '_glTestCarry', '_glTestStudio', '_glTestGoLive', '_glTestStudioEnd', 'goLiveFromWorkspace', 'startGoLiveFromWorkspace'].filter((n) => n !== '_glTestCarry' || hasFn(workspaceSrc, n)), g);
+            g.createNewStream = runIn(bcSrc, ['createNewStream'], g).createNewStream;
+            r.open = () => r.ws._glTestStudio();
+            r.press = (act) => { const b = findAct(g._glTS.root, act); assert.ok(b, `the test's ${act} button`); b.listeners.click({ currentTarget: b }); return b; };
+            r.live = () => bs.streams.get(100) || null;
+            return r;
+        };
+
+        // The card's Go Live while the test is open with Mic off.
+        const a = twinRig();
+        a.open();
+        assert.ok(a.press('mic').classList.contains('is-off'), 'the test shows Mic off');
+        await a.ws.goLiveFromWorkspace();
+        assert.ok(a.live(), 'the stream started');
+        assert.strictEqual(a.live().localStream, a.preview, 'with the test\'s own camera and microphone');
+        a.studio.tick();
+        a.studio.tick();
+        assert.deepStrictEqual(enabled(a.live().localStream), [false, true], 'Go Live from behind the test: the mic turned off in the test stays off once live (the studio turned it on)');
+        assert.deepStrictEqual([a.live()._micOff, a.live()._camOff], [true, false], 'they are the stream\'s own switches');
+        assert.strictEqual(a.g._glTS, null, 'and the test gives way, not left over the studio showing Mic off');
+        assert.strictEqual(a.studio.api.pick(5), null, 'started in full: the choice is used up');
+
+        // The same with Camera off: not refused as "no picture", and it goes out dark.
+        const b = twinRig();
+        b.open();
+        b.press('cam');
+        await b.ws.goLiveFromWorkspace();
+        assert.deepStrictEqual(b.problems, [], 'a camera turned off in the test does not block a Go Live from behind it');
+        assert.ok(b.live(), 'the stream started');
+        b.studio.tick();
+        assert.deepStrictEqual(enabled(b.live().localStream), [true, false], 'and goes out with the camera off');
+
+        // A press made before the test was opened, still waiting on the save: the test opened meanwhile is what goes live.
+        const c = twinRig();
+        c.duringSave = async () => { c.open(); c.press('mic'); };
+        await c.ws.goLiveFromWorkspace();
+        assert.ok(c.live(), 'the stream started');
+        c.studio.tick();
+        assert.deepStrictEqual(enabled(c.live().localStream), [false, true], 'a test opened during the save: its Mic off holds once live');
+
+        // Go live now itself is unchanged: carried once at its press, the rail fixed from then on.
+        const d = twinRig();
+        d.open();
+        d.press('mic');
+        await d.ws._glTestGoLive();
+        assert.ok(d.live(), 'Go live now started the stream');
+        d.studio.tick();
+        assert.deepStrictEqual(enabled(d.live().localStream), [false, true], 'Go live now: Mic off holds');
+
+        // No test open: an ordinary Go Live carries nothing and goes out as it was.
+        const e = twinRig();
+        await e.ws.goLiveFromWorkspace();
+        e.studio.tick();
+        assert.deepStrictEqual(enabled(e.live().localStream), [true, true], 'an ordinary Go Live keeps both on');
     }
 
     console.log('golive-test-promote: all passed');
