@@ -91,12 +91,53 @@ const today = require('../server/rundown/today');
     assert.strictEqual(card.status, 'ready');
     assert.strictEqual(card.version, today.CARD_VERSION);
     assert.strictEqual(card.take_count, 3);
+    assert.deepStrictEqual(card.take_ids, ids, 'the card lists every take it was written from, not only its highlights');
     assert.strictEqual(card.highlights.length, 1, 'only a real take becomes a highlight');
     assert.deepStrictEqual(card.highlights[0], {
-        take_id: ids[1], line: 'The fridge take that started it all.', stream_id: streamId, username: 'goosely', topic: null, url: `/rundown/e/${streamId}#rd-take-${ids[1]}`,
+        take_id: ids[1], line: 'The fridge take that started it all.', stream_id: streamId, username: 'goosely', display_name: 'goosely', topic: null, url: `/rundown/e/${streamId}#rd-take-${ids[1]}`,
     });
     assert.deepStrictEqual(await today.get(date), card, 'the card is stored and read back');
     assert.strictEqual(await today.get('2026-11-10'), null, 'another day has no card');
+
+    await db.run("UPDATE users SET display_name = 'Renamed creator' WHERE id = ?", [goose]);
+    const publicCard = await today.get(date);
+    assert.equal(publicCard.highlights[0].display_name, 'Renamed creator');
+    for (const [withdraw, restore] of [
+        ["UPDATE rundown_segments SET status='out' WHERE stream_id=?", "UPDATE rundown_segments SET status='live' WHERE stream_id=?"],
+        ["UPDATE rundown_segments SET status='hidden' WHERE stream_id=?", "UPDATE rundown_segments SET status='live' WHERE stream_id=?"],
+        ["INSERT INTO rundown_visibility(stream_id, vod_audience) VALUES (?, 'people')", 'DELETE FROM rundown_visibility WHERE stream_id=?'],
+        ["INSERT INTO shares(service, kind, resource_id, owner_subject, audience) VALUES ('live','rundown-episode',CAST(? AS text),'{}','link')",
+            "DELETE FROM shares WHERE resource_id=CAST(? AS text)"],
+    ]) {
+        await db.run(withdraw, [streamId]);
+        const withdrawn = await today.get(date);
+        assert.equal(withdrawn, null, 'the public day JSON omits a card with a withdrawn highlight');
+        assert.equal(today.ssrHtml(withdrawn), '', 'the same withdrawal applies to the server-rendered card');
+        await db.run(restore, [streamId]);
+    }
+    // 12-21 second review: the headline and summary may draw on any take the card was written from. A take that is no
+    // highlight, withdrawn or deleted, withholds the card from the JSON and the server render alike; the stored words stay.
+    const storedRaw = await db.getSetting(today.KEY(date));
+    for (const [withdraw, restore] of [
+        ["UPDATE rundown_segments SET status='out' WHERE id=?", "UPDATE rundown_segments SET status='live' WHERE id=?"],
+        ["UPDATE rundown_segments SET status='hidden' WHERE id=?", "UPDATE rundown_segments SET status='live' WHERE id=?"],
+    ]) {
+        await db.run(withdraw, [ids[0]]);
+        assert.equal(await today.get(date), null, 'a withdrawn contributing take withholds the card');
+        await db.run(restore, [ids[0]]);
+    }
+    const legacy = JSON.parse(storedRaw);
+    delete legacy.take_ids;
+    await db.setSetting(today.KEY(date), JSON.stringify(legacy));
+    assert.equal(await today.get(date), null, 'a card that does not say which takes it came from is not served');
+    await db.setSetting(today.KEY(date), storedRaw);
+    assert.ok(await today.get(date), 'every contributing take public again: the card is back');
+    await db.run("UPDATE rundown_segments SET status='hidden' WHERE id=?", [ids[1]]);
+    let rewrites = 0;
+    assert.equal(await today.refresh(date, { now: now + 1, ai: async () => { rewrites++; } }), null);
+    assert.equal(rewrites, 0, 'withdrawing one highlight leaves the existing writing cadence in place');
+    await db.run("UPDATE rundown_segments SET status='live' WHERE id=?", [ids[1]]);
+    await db.run("UPDATE users SET display_name = 'goosely' WHERE id = ?", [goose]);
 
     // Not due: the next looks return the same card and never call AI.
     let calls = 0;
@@ -113,6 +154,15 @@ const today = require('../server/rundown/today');
     const again = await today.refresh(date, { now: now + 40 * 60000, ai: noAi });
     assert.strictEqual(again.headline, 'Fridges, again');
     assert.strictEqual(calls, 0, 'no new take after the rewrite: no call');
+    assert.strictEqual(again.take_ids.length, 4);
+    const before = await db.getSetting(today.KEY(date));
+    await db.run('DELETE FROM rundown_segments WHERE id = ?', [ids[0]]);
+    const gone = await today.get(date);
+    assert.strictEqual(gone, null, 'a deleted contributing take withholds the card');
+    assert.strictEqual(today.ssrHtml(gone), '');
+    assert.strictEqual(await today.refresh(date, { now: now + 41 * 60000, ai: noAi }), null, 'refresh does not serve it either');
+    assert.strictEqual(calls, 0, 'and asks no AI to rewrite it');
+    assert.strictEqual(await db.getSetting(today.KEY(date)), before, 'the approved words are kept as stored, not rewritten');
 
     console.log('rundown today card: cadence, storage, filter and render OK');
 })().catch((e) => { console.error(e); process.exit(1); });
