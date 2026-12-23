@@ -286,6 +286,70 @@ console.warn = () => {};
         await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);
     }
 
+    // ── A head preset points the head like chat's camera words, on any head (server/bot/chat-look.js) ──
+    {
+        reset();
+        const ROBOT = 'rob_01J8Z4M2Q0R7T9YV3K6N8P1W2Y';
+        await raw.prepare('UPDATE channels SET bot_robot_id = ? WHERE id = ?').run(ROBOT, channel.id);
+        const stubbed = bot.command;
+        // A pan-tilt head (the Adeept): Bot has no `head` actuator there and refuses it before any cooldown.
+        let actuators = ['pan', 'tilt'];
+        bot.command = async (...args) => {
+            sent.bots.push(args);
+            const { name } = args[2].value;
+            if (!actuators.includes(name)) throw new bot.BotRefusal('bot.unknown_actuator', `this robot has no actuator ${name}`, 422);
+            return { id: args[2].id, result: 'ack' };
+        };
+        const preset = async (p) => await make({
+            name: `Look ${p}`, position: 80, capabilities: ['robot.head_preset'],
+            recipe: recipe({ actions: [{ kind: 'robot.head_preset', product: 'bot', preset: p }] }),
+        });
+        const moved = () => sent.bots.filter((a) => a[2].kind === 'actuator' && actuators.includes(a[2].value.name)).map((a) => [a[2].value.name, a[2].value.value]);
+        const up = await preset('up');
+        let r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: up.id });
+        assert.equal(r.ok, true, `up on a pan-tilt head is the tilt's top, not "no actuator head": ${JSON.stringify(r)}`);
+        assert.deepEqual(moved(), [['tilt', 1]]);
+        assert.ok(sent.bots.every((a) => a[0] === ROBOT && a[1] === BOB && a[2].ms === undefined && a[2].kind === 'actuator'), 'as the presser, a place with no pulse');
+        reset();
+        const center = await preset('center');
+        r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: center.id });
+        assert.equal(r.ok, true, JSON.stringify(r));
+        assert.deepEqual(moved(), [['pan', 0], ['tilt', 0]], 'centre is pan 0 and tilt 0 on a pan-tilt head');
+        // A head that only nods (Cozmo, LOOI) gets exactly what it got before: head -1.
+        reset();
+        actuators = ['head'];
+        const down = await preset('down');
+        r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: down.id });
+        assert.equal(r.ok, true, JSON.stringify(r));
+        assert.deepEqual(sent.bots.map((a) => [a[2].value.name, a[2].value.value]), [['head', -1]]);
+        // One newest look per robot across chat and the deck: a chat !lookcenter whose tilt waits out Bot's cooldown does
+        // not land its old tilt 0 on top of a deck press of "up" that came after it.
+        reset();
+        actuators = ['pan', 'tilt'];
+        const chatLook = require('../server/bot/chat-look');
+        let cooled = true;
+        bot.command = async (...args) => {
+            sent.bots.push(args);
+            const { name } = args[2].value;
+            if (!actuators.includes(name)) throw new bot.BotRefusal('bot.unknown_actuator', `this robot has no actuator ${name}`, 422);
+            if (name === 'tilt' && args[1] === CID && cooled) { cooled = false; throw new bot.BotRefusal('bot.cooldown', 'wait 200 ms between actuator commands', 429); }
+            return { id: args[2].id, result: 'ack' };
+        };
+        let release;
+        const waited = new Promise((resolve) => { release = resolve; });
+        const centring = chatLook.look(bot, ROBOT, CID, 'center', { wait: () => waited }).then((out) => ({ out }), (err) => ({ err }));
+        for (let i = 0; i < 20 && !sent.bots.some((a) => a[1] === CID && a[2].value.name === 'tilt'); i++) await new Promise((resolve) => setImmediate(resolve));
+        r = await press.fromPress({ channel: await store.channelByUsername('ann'), presser: bob, id: up.id });
+        assert.equal(r.ok, true, JSON.stringify(r));
+        release();
+        const old = await centring;
+        assert.equal(old.err && old.err.code, 'look.superseded', `the older centre is superseded by the deck's look: ${JSON.stringify(old)}`);
+        const tilts = sent.bots.filter((a) => a[2].value.name === 'tilt').map((a) => [a[1], a[2].value.value]);
+        assert.deepEqual(tilts, [[CID, 0], [BOB, 1]], 'the old centre never sends its tilt 0 again after the deck\'s up');
+        bot.command = stubbed;
+        await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);
+    }
+
     // ── A chat command through Chat's own effect path ────────────────────────
     {
         reset();

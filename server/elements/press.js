@@ -34,7 +34,9 @@ const STATUS = {
     invalid: 400, trigger: 400, signed_out: 401, disabled_action: 409,
 };
 
-const ROBOT_PRESETS = { up: 1, center: 0, down: -1 };
+// A head preset is chat's camera word of the same spot (server/bot/chat-look.js): head ±1/0 on a head that nods, tilt and
+// pan on a pan-tilt head, and one newest look per robot across chat and the deck.
+const ROBOT_PRESETS = new Set(['up', 'center', 'down']);
 
 const refuse = (code, message, extra = {}) => ({ ok: false, code, message, status: STATUS[code] || 400, ...extra });
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -161,9 +163,9 @@ async function send({ channel, presser, user, row, element, live, action, pressI
             if (!user || !user.id) return { ok: false, message: 'Sign in to move the robot.' };
             const subject = await subjectOf(user);
             if (!subject) return { ok: false, message: 'Sign in with OpenVibe.Network to move the robot.' };
-            const angle = ROBOT_PRESETS[String(action.preset).toLowerCase()];
-            if (angle === undefined) return { ok: false, message: `"${String(action.preset).slice(0, 40)}" is not a head preset (up, center or down).` };
-            return await robotCommand(robotId, subject, { kind: 'actuator', value: { name: 'head', value: angle } });
+            const where = String(action.preset).toLowerCase();
+            if (!ROBOT_PRESETS.has(where)) return { ok: false, message: `"${String(action.preset).slice(0, 40)}" is not a head preset (up, center or down).` };
+            return await robotLook(robotId, subject, where);
         }
         case 'robot.headlight': {
             const robotId = await require('../bot/slot-robots').chatRobotFor(channel).catch(() => channel.bot_robot_id || null);
@@ -185,6 +187,19 @@ async function send({ channel, presser, user, row, element, live, action, pressI
         }
         default:
             return { ok: false, message: `${action.kind} is not available in stage 1 of Elements.` };
+    }
+}
+
+// A look that a newer one (chat's or the deck's) overtook was still carried out: Bot acked its first command.
+async function robotLook(robotId, subject, where) {
+    const chatLook = require('../bot/chat-look');
+    try {
+        const answer = await chatLook.look(bot, robotId, subject, where);
+        return { ok: true, result: answer && answer.result !== undefined ? answer.result : null };
+    } catch (e) {
+        if (e instanceof chatLook.LookSuperseded) return { ok: true, result: 'superseded' };
+        if (e instanceof bot.BotRefusal) return { ok: false, message: e.message || 'The robot refused it.', code: e.code };
+        return { ok: false, message: 'The robot is not reachable right now.' };
     }
 }
 
