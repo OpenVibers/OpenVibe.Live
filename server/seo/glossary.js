@@ -11,6 +11,12 @@ const DEFAULT_URL = () => `${String(config.openvibeToolsUrl || process.env.OV_NE
 const TTL_MS = 5 * 60 * 1000;
 const STALE_MS = 24 * 60 * 60 * 1000;
 const TIMEOUT_MS = 4000;
+// Bounds on the registry reply, read before parsing and sorting (the same limits as openvibe-shared's terms linker):
+// a larger body or a longer list is refused, so the last good answer or the curated terms stay up.
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_TERMS = 10000;
+// The most Live terms one glossary page lists; the registry order decides which are kept.
+const MAX_LIVE_TERMS = 500;
 const DEFAULT_SUMMARY = 'Official page on the OpenVibe network.';
 const SUMMARY_FIXES = {
     'vods-clips': 'Recordings and clips of recorded streams (browser, WHIP, RTMP and JSMPEG).',
@@ -40,12 +46,13 @@ function isLiveTerm(t) {
     return host === 'openvibe.live' || host === 'www.openvibe.live';
 }
 
-/** Keep only safe, well-formed Live terms, in a stable order. */
+/** Keep only safe, well-formed Live terms, in a stable order: at most MAX_TERMS are looked at, MAX_LIVE_TERMS kept. */
 function cleanTerms(payload) {
-    const list = payload && Array.isArray(payload.terms) ? payload.terms : [];
+    const list = payload && Array.isArray(payload.terms) ? payload.terms.slice(0, MAX_TERMS) : [];
     const seen = new Set();
     const out = [];
     for (const t of list) {
+        if (out.length >= MAX_LIVE_TERMS) break;
         if (!isLiveTerm(t)) continue;
         let url;
         try { url = new URL(String(t.url)).href; } catch { continue; }
@@ -67,7 +74,46 @@ function cleanTerms(payload) {
     return out;
 }
 
-function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = TTL_MS, staleMs = STALE_MS, now = () => Date.now() } = {}) {
+const tooLarge = (max) => new Error(`terms registry answered more than ${max} bytes`);
+
+async function cancelBody(res) {
+    try { if (res && res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* already closed */ }
+}
+
+/**
+ * The registry reply's text, refusing more than maxBytes: a declared Content-Length over the limit is refused unread,
+ * a stream is read chunk by chunk and cancelled at the limit, and text() is a fallback for bodies without a stream.
+ */
+async function readBounded(res, maxBytes) {
+    const headers = res && res.headers;
+    const declared = Number(headers && typeof headers.get === 'function' ? headers.get('content-length') : NaN);
+    if (Number.isFinite(declared) && declared > maxBytes) { await cancelBody(res); throw tooLarge(maxBytes); }
+    if (res && res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = Buffer.from(value);
+            total += chunk.length;
+            if (total > maxBytes) {
+                try { await reader.cancel(); } catch { /* already closed */ }
+                throw tooLarge(maxBytes);
+            }
+            chunks.push(chunk);
+        }
+        return Buffer.concat(chunks, total).toString('utf8');
+    }
+    if (res && typeof res.text === 'function') {
+        const text = String(await res.text());
+        if (Buffer.byteLength(text, 'utf8') > maxBytes) throw tooLarge(maxBytes);
+        return text;
+    }
+    throw new Error('terms registry reply has no readable body');
+}
+
+function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = TTL_MS, staleMs = STALE_MS, maxBytes = MAX_BODY_BYTES, now = () => Date.now() } = {}) {
     const fetcher = fetchImpl || ((...args) => globalThis.fetch(...args));
     const url = termsUrl || process.env.LIVE_TERMS_URL || DEFAULT_URL();
     let cached = null;
@@ -78,10 +124,13 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);
         try {
             const res = await fetcher(url, { headers: { Accept: 'application/json' }, signal: ctrl.signal });
-            if (!res || !res.ok) throw new Error(`terms registry ${res && res.status}`);
-            const body = await res.json();
-            const terms = cleanTerms(body);
+            if (!res || !res.ok) { await cancelBody(res); throw new Error(`terms registry ${res && res.status}`); }
+            const text = await readBounded(res, maxBytes);
+            let body;
+            try { body = JSON.parse(text); } catch { throw new Error('terms registry malformed'); }
             if (!body || typeof body !== 'object' || !Array.isArray(body.terms)) throw new Error('terms registry malformed');
+            if (body.terms.length > MAX_TERMS) throw new Error(`terms registry lists more than ${MAX_TERMS} terms`);
+            const terms = cleanTerms(body);
             return { version: cleanText(body.version, 80) || null, terms, at: now(), fallback: false };
         } finally {
             clearTimeout(timer);
@@ -160,7 +209,8 @@ function createGlossary({ fetchImpl, termsUrl, timeoutMs = TIMEOUT_MS, ttlMs = T
 
 const singleton = createGlossary();
 module.exports = {
-    createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS, DEFAULT_SUMMARY, SUMMARY_FIXES,
+    createGlossary, cleanTerms, isLiveTerm, readBounded, FALLBACK_TERMS, DEFAULT_SUMMARY, SUMMARY_FIXES,
+    MAX_BODY_BYTES, MAX_TERMS, MAX_LIVE_TERMS,
     get: () => singleton.get(), refresh: () => singleton.refresh(), register: (app) => singleton.register(app),
     cacheTtlMs: singleton.cacheTtlMs, registryExpiresAt: singleton.registryExpiresAt, fallbackAnswer: singleton.fallbackAnswer,
     _url: DEFAULT_URL,
