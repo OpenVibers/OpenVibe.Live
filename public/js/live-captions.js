@@ -235,6 +235,9 @@
                 if (stopped || !cue || !cue.text) return;
                 const out = { text: String(cue.text), final: true, engine: 'server', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 };
                 if (typeof cue.engineMs === 'number' && Number.isFinite(cue.engineMs)) out.engineMs = cue.engineMs;
+                // lang (plan 67, AI-MEDIA-01): the language the server decoded the words in, kept
+                // only as a plain tag ('es', 'pt-br'); anything else is left off (unknown).
+                if (typeof cue.lang === 'string' && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i.test(cue.lang)) out.lang = cue.lang.toLowerCase();
                 opts.onCue(out);
             }) : () => {};
             return { stop() {
