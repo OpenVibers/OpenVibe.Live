@@ -766,6 +766,8 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+// Moved and guessed addresses (/videos, /recordings …) 301 to the page that has them, query kept: one table.
+require('./web/moved-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,

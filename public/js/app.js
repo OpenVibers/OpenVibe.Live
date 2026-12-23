@@ -1720,6 +1720,10 @@ function routeFromURL() {
         whenRouteReady('recap', () => { if (typeof loadRecapPage === 'function') loadRecapPage(segments[1]); });
     } else if (segments[0] === 'arena') {
         location.replace(location.pathname);   // the server sends it on to The Rundown
+    } else if (segments.length === 1 && /^(videos|recordings)$/i.test(segments[0])) {
+        // A moved or guessed address (server/web/moved-pages.js): the server's 301 takes it to its page, query kept.
+        location.replace(location.pathname + location.search + location.hash);
+        return;
     } else if (segments[0] === 'rundown') {
         showPage('rundown');
         whenRouteReady('rundown', () => { if (typeof loadRundownPage === 'function') loadRundownPage(segments); });
