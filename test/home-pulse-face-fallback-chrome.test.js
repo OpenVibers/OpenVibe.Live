@@ -25,7 +25,11 @@ const source = fs.readFileSync(path.join(root, 'public/js/app-home.js'), 'utf8')
 const start = source.indexOf('function _renderHomePulse(');
 const end = source.indexOf('/* ── "While you were away"', start);
 assert.ok(start >= 0 && end > start, '_renderHomePulse is in app-home.js');
-const slice = source.slice(start, end);
+// With the two functions it asks for a picture at its shown size (app.js) and, when that does not come, the whole one once.
+const whole = (/function _wholeOnce\(img, url\) \{[\s\S]*?\n\}/.exec(source) || [])[0];
+const sized = (/function ovImgW\(url, w\) \{[\s\S]*?\n\}/.exec(fs.readFileSync(path.join(root, 'public/js/app.js'), 'utf8')) || [])[0];
+assert.ok(whole && sized, 'the picture functions are there');
+const slice = `${sized}\n${whole}\n${source.slice(start, end)}`;
 // a 2x2 opaque PNG
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP4z8DAwMDAxMDAwMDAAAANHQEDasKb6QAAAABJRU5ErkJggg==', 'base64');
 // a 96x96 opaque PNG of noise (stored, not squeezed), big enough that half of it carries its size and a few rows
