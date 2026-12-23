@@ -20,6 +20,9 @@ const today = require('../server/rundown/today');
     assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 10 }), true, 'a new take after 30 minutes');
     assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 8 }), false, 'an older cursor never rewrites');
     assert.strictEqual(today.isDue({ generated_at: now - 1000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 9 }), true, 'a card from before this version is not a card');
+    assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 9, withheld: true }), true, 'a withheld card is rewritten after 30 minutes, new take or not');
+    assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 29 * 60000, latest_take_id: 9 }, { now, total: 10, latest_take_id: 9, withheld: true }), false, 'but not before');
+    assert.strictEqual(today.isDue({ version: today.CARD_VERSION, generated_at: now - 31 * 60000, latest_take_id: 9 }, { now, total: 0, latest_take_id: null, withheld: true }), false, 'nor with no public take left');
 
     // ── Sampling: first and last of the day, no duplicates, up to 30 ──
     const items = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, title: `take ${i + 1}` }));
@@ -163,6 +166,16 @@ const today = require('../server/rundown/today');
     assert.strictEqual(await today.refresh(date, { now: now + 41 * 60000, ai: noAi }), null, 'refresh does not serve it either');
     assert.strictEqual(calls, 0, 'and asks no AI to rewrite it');
     assert.strictEqual(await db.getSetting(today.KEY(date)), before, 'the approved words are kept as stored, not rewritten');
+    // 12-22 recheck: a quiet day brings no newer take, so the withheld card used to stay gone for the rest of the day.
+    // Half an hour after the last write it is written again from the takes that are public now, and served.
+    const back = await today.refresh(date, { now: now + 62 * 60000, ai: async () => ({ headline: 'Fridges, still', summary: 'goosely stayed on the fridges.', highlights: [{ take_id: ids[0], line: 'A deleted take.' }, { take_id: ids[2], line: 'The last fridge take.' }] }) });
+    assert.ok(back, 'a withheld card is rewritten after the half hour, with no newer take');
+    assert.strictEqual(back.headline, 'Fridges, still');
+    assert.ok(!back.take_ids.includes(ids[0]), 'the rewrite reads only the takes that are public now');
+    assert.deepStrictEqual(back.highlights.map((h) => h.take_id), [ids[2]], 'a highlight of the deleted take is dropped');
+    assert.strictEqual((await today.get(date)).headline, 'Fridges, still', 'and the page has its Today card again');
+    assert.deepStrictEqual(await today.refresh(date, { now: now + 70 * 60000, ai: noAi }), await today.get(date), 'a served card waits for a newer take as before');
+    assert.strictEqual(calls, 0);
 
     console.log('rundown today card: cadence, storage, filter and render OK');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -14,7 +14,8 @@
  *   ssrHtml(card)   the server-rendered card (kit markup); the page's script draws the same card in the browser
  *
  * The job is due-based, not clock-based: the first three takes of the day make a card, then it is rewritten only
- * when at least REFRESH_MS has passed since the last one AND a take newer than the card's latest has arrived.
+ * when at least REFRESH_MS has passed since the last one AND a take newer than the card's latest has arrived (or the
+ * stored card is withheld because one of its takes is no longer public).
  * It starts nothing under LIVE_DRILL (a restore drill answers reads only).
  */
 const db = require('../db/database');
@@ -76,12 +77,16 @@ function cardInput(date, items) {
 
 /**
  * Is a card due? Never before MIN_TAKES; the first card is due at once; after that it waits out REFRESH_MS and
- * needs a take newer than the one the stored card last saw.
+ * needs a take newer than the one the stored card last saw, or a stored card that is withheld.
  */
-function isDue(stored, { now = Date.now(), total = 0, latest_take_id = null } = {}) {
+function isDue(stored, { now = Date.now(), total = 0, latest_take_id = null, withheld = false } = {}) {
     if (Number(total) < MIN_TAKES) return false;
     if (!stored || stored.version !== CARD_VERSION || !Number(stored.generated_at)) return true;
     if (now - Number(stored.generated_at) < REFRESH_MS) return false;
+    // 12-22 recheck: a card withheld because one of its takes was hidden, opted out, made private or deleted came back
+    // only with a newer take, so on a quiet day the Rundown had no Today card at all. It is rewritten from the takes
+    // that are public now, still at most once per REFRESH_MS.
+    if (withheld) return true;
     const seen = Number(stored.latest_take_id || 0);
     return latest_take_id != null && Number(latest_take_id) > seen;
 }
@@ -212,7 +217,8 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     const latest = takes.reduce((n, t) => Math.max(n, Number(t.id) || 0), 0);
     // Withdrawal affects publication, but does not reset the writing budget.
     const stored = await storedCard(date);
-    if (!force && !isDue(stored, { now, total, latest_take_id: latest })) return withNames(stored);
+    const shown = await withNames(stored);
+    if (!force && !isDue(stored, { now, total, latest_take_id: latest, withheld: !!stored && !shown })) return shown;
     const sample = sampleTakes(takes);
     const input = cardInput(date, sample);
     let out = null;
