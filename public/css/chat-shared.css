@@ -103,6 +103,10 @@
 .ctx-btn-warn { color: var(--warning-text, var(--warning, #f39c12)); }
 .ctx-btn-warn i { color: var(--warning-text, var(--warning, #f39c12)); }
 .ctx-btn-warn:hover { background: rgba(243,156,18,0.12); }
+.ctx-retry-note { padding-bottom: 0; color: var(--text-muted); }
+.ctx-retry[aria-disabled="true"] { opacity: 0.7; cursor: progress; }
+/* The card's buttons are full 44 px targets on touch screens. */
+@media (pointer: coarse) { .chat-context-menu .ctx-btn { min-height: 44px; } }
 
 /* Deleted message fade-out */
 .chat-msg-deleted {
@@ -494,6 +498,31 @@
     color: inherit;
     cursor: auto;
     user-select: text;
+}
+
+/* Term chips (plan-link-graph-1218 piece 5): OpenVibe site names and features in live chat. The user's setting
+   removes the anchor's href when off, so the selector styles only enabled links and off is plain text. */
+.chat-text a.ov-term[href], .fullscreen-chat-text a.ov-term[href] {
+    display: inline;
+    padding: 0 4px;
+    margin: 0 1px;
+    border-radius: 5px;
+    color: var(--accent-light, var(--accent, #a78bfa));
+    background: color-mix(in srgb, var(--accent, #8b5cf6) 12%, transparent);
+    font-weight: 600;
+    text-decoration: none;
+    white-space: normal;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+}
+.chat-text a.ov-term[href]:hover, .chat-text a.ov-term[href]:focus-visible,
+.fullscreen-chat-text a.ov-term[href]:hover, .fullscreen-chat-text a.ov-term[href]:focus-visible {
+    background: color-mix(in srgb, var(--accent, #8b5cf6) 22%, transparent);
+    text-decoration: underline;
+}
+.chat-text a.ov-term[href]:focus-visible, .fullscreen-chat-text a.ov-term[href]:focus-visible {
+    outline: 2px solid var(--accent, #8b5cf6);
+    outline-offset: 1px;
 }
 
 /* A /tts message in chat: what was read aloud, tagged. */
