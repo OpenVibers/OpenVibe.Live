@@ -9,7 +9,8 @@
                                                         action: { label, onClick } } (the live studio's restreams)
    OVViewerPlaces.update()                              redraws it from getPlaces() (call when counts change)
    OVViewerPlaces.close()
-   OVViewerPlaces.total(places), .summary(places)       the sum, and "4 on OpenVibe, 5 on Twitch" */
+   OVViewerPlaces.total(places), .summary(places)       the sum, and "4 on OpenVibe, 5 on Twitch"
+   OVViewerPlaces.placeName(place)                      a row's name: "AI viewers (not counted)" when left out of the sum */
 (function () {
     'use strict';
     const LOOK = {
@@ -42,12 +43,15 @@
         return (places || []).map((p) => (p.count == null ? `live on ${p.name}` : `${fmt(p.count)} on ${p.name}`)).join(', ');
     }
 
+    // The row's words: a place left out of the total says so, or its number reads as part of the sum above it.
+    const placeName = (p) => (p.counted === false ? `${p.name} (not counted)` : String(p.name));
+
     function row(p) {
         const look = LOOK[p.key] || LOOK.custom;
         const badge = look.mark
             ? el('span', { class: 'ov-mark', 'data-size': '16', 'data-static': '1', 'aria-hidden': 'true' })
             : el('i', { class: look.icon, 'aria-hidden': 'true' });
-        const name = el('span', { class: 'ovp-name', text: p.name });
+        const name = el('span', { class: 'ovp-name', text: placeName(p) });
         const label = p.url && /^https?:\/\//i.test(p.url)
             ? el('a', { class: 'ovp-link', href: p.url, target: '_blank', rel: 'noopener' }, name, el('i', { class: 'fa-solid fa-arrow-up-right-from-square ovp-out', 'aria-hidden': 'true' }))
             : name;
@@ -151,5 +155,5 @@
         draw();
     }
 
-    window.OVViewerPlaces = { toggle, update, close, total, summary, isOpen: () => !!open };
+    window.OVViewerPlaces = { toggle, update, close, total, summary, placeName, isOpen: () => !!open };
 })();
