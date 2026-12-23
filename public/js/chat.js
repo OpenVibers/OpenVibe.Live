@@ -5066,19 +5066,64 @@ async function loadContextMenuProfile(menu, username, userId, isAnon) {
         renderAnonContextMenu(menu, username, userId);
         return;
     }
+    // Only the newest try may draw: a late answer from an earlier one never replaces a newer card.
+    const attempt = (menu._profileAttempt || 0) + 1;
+    menu._profileAttempt = attempt;
     try {
         // At most eight seconds: a profile that takes longer leaves the basic card, which already works.
         const profile = await api(`/chat/user/${encodeURIComponent(username)}/profile`, { signal: AbortSignal.timeout(8000) });
-        if (!menu.isConnected) return;   // dismissed meanwhile
-        renderContextMenu(menu, profile, username);
-    } catch {
-        if (menu.isConnected) menu.innerHTML = basicContextCard(username);
+        if (!menu.isConnected || menu._profileAttempt !== attempt) return;   // dismissed or retried meanwhile
+        redrawContextCardKeepingFocus(menu, () => renderContextMenu(menu, profile, username));
+    } catch (err) {
+        if (!menu.isConnected || menu._profileAttempt !== attempt) return;
+        // A timeout, a dropped connection or a server error (Chat restarting in a deploy) can pass: offer to try
+        // again. A 4xx answer (no such person, not allowed) will not change, so the plain card stays.
+        const status = Number(err && err.status) || 0;
+        const canRetry = !(status >= 400 && status < 500 && status !== 408 && status !== 429);
+        redrawContextCardKeepingFocus(menu, () => { menu.innerHTML = basicContextCard(username, { retry: canRetry }); });
+        const btn = menu.querySelector('.ctx-retry');
+        if (btn) btn.addEventListener('click', () => {
+            // aria-disabled, not disabled: a disabled button gives the keyboard focus back to the page.
+            if (btn.getAttribute('aria-disabled') === 'true') return;
+            btn.setAttribute('aria-disabled', 'true');
+            btn.lastChild.textContent = ' Trying again…';
+            loadContextMenuProfile(menu, username, userId, false);
+        });
     }
 }
 
-/** The name card before (or without) the profile: the name, Message and Channel. Shown at once, never a spinner. */
-function basicContextCard(username) {
+/**
+ * Redraw the name card without losing the keyboard focus. The redraw replaces the button that had it (Try again, or
+ * Message while the profile loads), and the browser would hand the focus to the page: it goes to the same action in
+ * the new card, else to Try again, else to the card's first button. A card the focus had already left is not taken
+ * over, and a closed card is never redrawn (the callers return first).
+ */
+function redrawContextCardKeepingFocus(menu, draw) {
+    const had = document.activeElement;
+    const inside = !!had && had !== menu && menu.contains(had);
+    const action = inside ? had.getAttribute('onclick') : null;
+    draw();
+    if (!inside || menu.contains(document.activeElement)) return;
+    const target = (action && Array.from(menu.querySelectorAll('[onclick]')).find((el) => el.getAttribute('onclick') === action))
+        || menu.querySelector('.ctx-retry')
+        || menu.querySelector('button:not([disabled]), a[href]');
+    if (target) { target.focus(); return; }
+    menu.tabIndex = -1;
+    menu.focus();
+}
+
+/**
+ * The name card before (or without) the profile: the name, Message and Channel. Shown at once, never a spinner.
+ * With `retry`, the profile did not arrive in time: a short note and a Try again button follow the actions.
+ */
+function basicContextCard(username, { retry = false } = {}) {
     const name = String(username || '?');
+    const retryHtml = retry ? `
+            <div class="ctx-divider"></div>
+            <div class="ctx-system-note ctx-retry-note" role="status">The rest of this card didn't load.</div>
+            <div class="ctx-actions">
+                <button type="button" class="ctx-btn ctx-retry"><i class="fa-solid fa-rotate-right"></i> Try again</button>
+            </div>` : '';
     return `
             <div class="ctx-header">
                 <span class="ctx-avatar-letter">${esc(name)[0].toUpperCase()}</span>
@@ -5089,7 +5134,7 @@ function basicContextCard(username) {
             <div class="ctx-actions">
                 <button class="ctx-btn" data-username="${esc(name)}" onclick="ctxWhisper(this.dataset.username)"><i class="fa-solid fa-comment"></i> Message</button>
                 <button class="ctx-btn" data-username="${esc(name)}" onclick="ctxViewChannel(this.dataset.username)"><i class="fa-solid fa-user"></i> Channel</button>
-            </div>
+            </div>${retryHtml}
         `;
 }
 
