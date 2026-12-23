@@ -48,9 +48,13 @@ const pages = {
         item('blog', 'e', 60, 'Blog story'),
         item('report', 'f', 50, 'Report post'),
         item('community', 'g', 90, 'Community post'),
-    ] },
+    ], next_cursor: 'p3' },
+    // Only a 4-column screen reads this far: 6 cards end the 390 and 1280 glimpses on page two.
+    p3: { items: [item('games', 'h', 120, 'Games post')] },
 };
-const expectedTitles = ['A Live post', 'Chat update', 'Wiki page', 'News story', 'Report post', 'Blog story'];
+const expectedTitles = ['A Live post', 'Chat update', 'Wiki page', 'News story', 'Report post', 'Blog story', 'Community post', 'Games post'];
+// Whole rows only (the owner, 12-20: "no empty space"): 1 column of 3, 3 columns of 6, and from 1500 px 4 columns of 8.
+const slice = (width) => (width === 390 ? 3 : width >= 1500 ? 8 : 6);
 const fixtureScript = [
     'var currentUser = null;',
     'window.__feedRequests = []; window.__open = []; window.__shared = []; window.__auth = []; window.__signin = 0; window.__held = null; window.__hold = location.pathname === "/held";',
@@ -186,13 +190,14 @@ async function checkCard(page, width) {
         };
     }).toString() + ')()');
     // Settled state: exactly the slice for this width, titles in feed order.
-    assert.equal(info.rendered, width === 390 ? 3 : 6, 'settled glimpse renders exactly its slice');
-    assert.deepEqual(info.titles.slice(0, width === 390 ? 3 : 6), expectedTitles.slice(0, width === 390 ? 3 : 6));
+    assert.equal(info.rendered, slice(width), width + 'px: settled glimpse renders exactly its slice');
+    assert.deepEqual(info.titles, expectedTitles.slice(0, slice(width)));
     assert.ok(info.templated && info.sharedMounted && info.photo, 'the actual Shared card and loaded picture');
     // 12-20 (the owner: "make use of the full width available, no empty space"): three columns from 1100 px
-    assert.equal(info.columns, width === 390 ? 1 : 3);
+    assert.equal(info.columns, width === 390 ? 1 : width >= 1500 ? 4 : 3);
+    assert.equal(info.rendered % info.columns, 0, width + 'px: every row of the glimpse is full');
     assert.equal(info.actualMark, 'live', 'actual Shared OpenVibe.Live mark variant');
-    if (width === 1280) assert.deepEqual([info.visualBrand, info.longFits], ['OpenVibe.Live', true]);
+    if (width >= 1280) assert.deepEqual([info.visualBrand, info.longFits], ['OpenVibe.Live', true]);
     assert.deepEqual([info.author, info.level], ['Alex Example', 'Lv 23']);
     assert.deepEqual(info.actions, ['41 views', '3 comments', 'Like, 7 likes', 'Share']);
     assert.ok(!info.clipped && info.ctaHeight >= 44 && info.ctaBelow, 'layout and touch target');
@@ -206,13 +211,13 @@ async function checkCard(page, width) {
     let browser;
     try {
         browser = await h.launch({ tmpDir: tmp, args: [...localChromeArgs, '--disable-dev-shm-usage'] });
-        for (const width of [390, 1280]) {
+        for (const width of [390, 1280, 1600]) {
             const page = await h.openPage(browser, await browser.newContext(), { width, height: 900 });
             await imageFixture(page);
             await page.goto(base + '/', { maxMs: 5500 });
             assert.deepEqual(await page.evaluate('[window.__feedRequests.length, !!window.OpenVibeHome]'), [0, false], 'below the first screen plus 800px, no requests or bundle');
             await scrollToGlimpse(page);
-            const n = width === 390 ? 3 : 6;
+            const n = slice(width);
             await wait(page, count(n) + ' && !!document.getElementById("ovh-styles")?.sheet && !!document.querySelector(".ovfd-glimpse-more") && document.querySelector(".ovfd-media img")?.naturalWidth > 0');
             await checkCard(page, width);
             for (const { id, variables } of BUILTIN_THEMES.filter(theme => theme.id === 'paper' || theme.id === 'vibe')) {
@@ -243,7 +248,7 @@ async function checkCard(page, width) {
             }
             assert.deepEqual(page.state.urls.filter(url => url.startsWith(base + feedScript)), [base + feedScript + '?v=' + feedHash], 'one hashed Shared script load');
             console.log('home-feed-glimpse-chrome: ' + width + 'px canonical cards and layout');
-            assert.deepEqual(await page.evaluate('window.__feedRequests'), width === 390 ? [''] : ['', 'p2']);
+            assert.deepEqual(await page.evaluate('window.__feedRequests'), width === 390 ? [''] : width >= 1500 ? ['', 'p2', 'p3'] : ['', 'p2']);
             await page.evaluate("document.querySelector('.ovfd-glimpse-more').click()");
             assert.deepEqual(await page.evaluate('window.__open'), [['', 'feed']]);
             await page.evaluate("document.querySelector('.ovfd-like').click(); document.querySelector('[aria-label=Share]').click(); document.querySelector('.ovfd-reply').click();");
@@ -291,7 +296,7 @@ async function checkCard(page, width) {
         assert.equal(await held.evaluate('document.getElementById("home-feed-glimpse-list").textContent.includes("Detached stale result")'), false);
         assert.deepEqual(await held.evaluate('window.__feedRequests'), ['', ''], 'retry after a real failure, not for ordinary revisits');
         await held.close();
-        console.log('home-feed-glimpse-chrome: 390/1280 Shared marks, level, picture, actions; 3/6, lazy/paged, fresh SPA reuse, resize, timeout and stale result suppression');
+        console.log('home-feed-glimpse-chrome: 390/1280/1600 Shared marks, level, picture, actions; 3/6/8 in full rows, lazy/paged, fresh SPA reuse, resize, timeout and stale result suppression');
     } finally {
         try { await browser?.close(); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
     }
