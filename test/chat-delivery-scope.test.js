@@ -55,6 +55,7 @@ const vmCode = [
      }
      function _renderHistoryMainMsg(m) { if (_chatKeep(m, _chatActiveScope()) && !_chatRowAlreadyRendered(messages, _chatId(m.id))) messages.appendChild(paint(m,_chatActiveScope())); }
      function _buildCrossfeedEl(m) { return paint(m,'global'); }
+     function renderStreamEventCard(ev) { const el = document.createElement('div'); el.className = 'chat-msg system chat-stream-ev'; el.dataset.streamEvId = ev.id; messages.appendChild(el); }
      function renderChatEventCard(ev, opts) { const { msg, scope }=opts.delivery; if (!_chatRowAlreadyRendered(messages,_chatId(ev.id),scope)) messages.appendChild(paint(msg,scope,true)); }`,
 ].join('\n');
 vm.runInContext(vmCode, env);
@@ -101,4 +102,34 @@ run('_handleGlobalFeedMessage', fresh);
 assert.equal(shown(6), 1);
 const parts = run('_historyPieces', { kind: 'stream', data: { messages: [localPrimary, room(7, 'expired', { auto_delete_at: stamp(-1) })] }, globalMsgs: [pureGlobal, mirrored, fresh] }, 1);
 assert.deepEqual([...parts.flatMap(p => [...p.data.messages, ...p.globalMsgs])].map(m => m.id), [6, 1]);
-console.log('chat delivery scope: Global delete/purge/clear, stale cache, normalized IDs, pending notice and expiry past hydration');
+
+// A room clear: the pane's unmarked rows (system lines, stream-event cards) go, the status row and Global's rows stay;
+// every cache of this channel is scrubbed, events too, including pre-scope entries of a sibling slot; others keep theirs.
+messages.replaceChildren();
+const unmarked = (cls) => { const el = document.createElement('div'); el.className = cls; messages.appendChild(el); return el; };
+run('_renderChatHistoryData', { messages: [] }, [{ ...mirror(60, 'Global row in the room pane'), timestamp: stamp(2) }]);
+const sysLine = unmarked('chat-msg system'), evCard = unmarked('chat-msg system chat-stream-ev'), status = unmarked('chat-msg system chat-conn-status');
+const oldEv = { id: 'e1', kind: 'reconnect', gap_s: 2, timestamp: stamp(-3) };
+const legacy = (rows, events) => JSON.stringify({ at: Date.now(), kind: 'stream', data: { messages: rows, events } });
+storage.set('ovchat:v1:anon:s10', legacy([room(50, 'sibling slot, pre-scope cache', { stream_id: 10, channel_user_id: 7 })], [oldEv]));
+storage.set('ovchat:v1:anon:s12', legacy([room(52, 'live sibling slot, rows without a channel', { stream_id: 12 })], [oldEv]));
+storage.set('ovchat:v1:anon:s11', legacy([room(51, 'another channel', { stream_id: 11, channel_user_id: 8 })], [oldEv]));
+run('_chatCacheWrite', 's9', { kind: 'stream', data: { messages: [room(53, 'this room')], events: [oldEv] }, globalMsgs: [] });
+js('chatLiveSlots = [{ live_session_id: 9 }, { live_session_id: 12 }]');
+js("_chatLiveNoticesDuringHydrate = [{ ev: { id: 'e9', timestamp: new Date().toISOString() }, seq: 1 }, { node: null, seq: 2 }]");
+run('_chatApplyClear', 'c7');
+assert.ok(sysLine.classList.contains('chat-msg-deleted') && evCard.classList.contains('chat-msg-deleted'), 'unmarked room rows cleared');
+assert.ok(!status.classList.contains('chat-msg-deleted'), 'the connection status row stays');
+assert.equal(shown(60), 1, "Global's row in the pane is not the room's to clear");
+assert.equal(js('_chatLiveNoticesDuringHydrate.filter((n) => n.ev).length'), 0, 'a held stream event does not come back after the swap');
+const cachedRoom = (key) => JSON.parse(storage.get(`ovchat:v1:anon:${key}`)).data;
+for (const key of ['s9', 's10', 's12']) assert.deepEqual([cachedRoom(key).messages.length, cachedRoom(key).events.length], [0, 0], `cleared cache ${key}`);
+assert.deepEqual([cachedRoom('s11').messages.length, cachedRoom('s11').events.length], [1, 1], "another channel's cache is untouched");
+// History captured before the clear (older chunks, a held refresh) draws only events newer than it.
+messages.replaceChildren();
+const newEv = { id: 'e2', kind: 'reconnect', gap_s: 4, timestamp: stamp(5) };
+run('_renderChatHistoryData', { messages: [], events: [oldEv, newEv] }, []);
+assert.deepEqual([...messages.querySelectorAll('[data-stream-ev-id]')].map((el) => el.dataset.streamEvId), ['e2']);
+run('_chatCacheWrite', 's9', { kind: 'stream', data: { messages: [], events: [oldEv, newEv] }, globalMsgs: [] });
+assert.deepEqual(cachedRoom('s9').events.map((ev) => ev.id), ['e2'], 'a refresh after the clear does not re-cache cleared events');
+console.log('chat delivery scope: Global delete/purge/clear, room clear across pane/held/older/old and new caches, stale cache, normalized IDs, pending notice and expiry past hydration');

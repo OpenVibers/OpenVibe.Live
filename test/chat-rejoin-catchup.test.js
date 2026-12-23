@@ -46,6 +46,8 @@ function makeContainer() {
         _chatRejoinGen: 0,
         _chatActiveScope: () => 'c7',
         _chatObserveRemoved: () => {},
+        clearedAt: 0,   // a room clear's time: stream events at or before it are not caught up
+        _chatKeepEvent: (ev, scope) => scope === 'c7' && Date.parse(ev.timestamp) > state.clearedAt,
         _chatRowAlreadyRendered: (element, id) => !!element.querySelector(`[data-msg-id="${id}"]`),
         getChatEl: () => ({ messages: state.container }),
         CSS: { escape: (v) => String(v) },
@@ -99,6 +101,17 @@ function makeContainer() {
     assert.deepStrictEqual(drawnEvents, [6, 8], 'event IDs already on screen (6 live-rendered, 7 pushed) are deduped');
     assert.deepStrictEqual(drawnMessages, [11, 12], 'only the new chat row is added');
 
+    // After a room clear, a catch-up does not bring back the stream events the clear removed.
+    state.clearedAt = Date.parse('2026-12-18T10:02:45Z');
+    payload = { messages: [], events: [
+        { id: 9, kind: 'reconnect', gap_s: 4, timestamp: '2026-12-18T10:02:40Z' },
+        { id: 10, kind: 'reconnect', gap_s: 6, timestamp: '2026-12-18T10:02:50Z' },
+    ] };
+    await vm.runInContext('_catchUpRejoinedStream(502, container)', state);
+    assert.deepStrictEqual(drawnEvents, [6, 8, 10], 'a stream event from before the clear is not caught up');
+    state.clearedAt = 0;
+    drawnEvents.pop();   // the navigation checks below count the cards from before this case
+
     // A late fetch for stream 503 must not append after navigating to stream 504, even on the same container.
     let release;
     deferred = { promise: new Promise((r) => { release = r; }) };
@@ -123,7 +136,7 @@ function makeContainer() {
             _chatUserScrolledUp: false, _onNewChatMessageWhileScrolledUp: () => {}, scrollChat: () => {},
             queueFullscreenChatEntry: () => {}, speakTTS: (t) => spoken.push(t), spawnChatParticles: () => {},
             goalArtHTML: () => '',
-            _loadingHistory: false,
+            _loadingHistory: false, _chatHydrating: false,
             getChatEl: () => ({ messages: { appendChild: (el) => nodes.push(el), querySelector: () => null } }),
             CSS: { escape: String },
         };
