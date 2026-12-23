@@ -43,8 +43,8 @@ preview with sample content; pick the look on the card, and the look is in the l
 - **Starting, break and ending screens** (`/obs/scene/<starting|brb|ending>/<you>`): full-screen pages for when
   you're off camera, with a countdown on Starting soon. Size them 1920 × 1080.
 - **Your stream as a source** (`/@<you>/popout`, or `/@<you>/<slot>/popout` for one slot): just your picture and
-  sound, filling the source, for a scene that shows your stream over other things. Its card's switches, **Clean
-  overlay** and **Hide the volume control** (both off), build the link to copy. Link options:
+  sound, filling the source, for a scene that shows your stream over other things. Its card's switches,
+  **Clean overlay** and **Hide the volume control** (both off), build the link to copy. Link options:
   - `overlay=1`: a clean overlay. Only the picture shows, on a clear ground: no black frame, no loading card, no
     "Tap for sound" note and no "offline" line. Nothing shows while you are offline.
   - `controls=0`: no volume control, even when the mouse moves (the arrow keys and M still work). Use it with or
