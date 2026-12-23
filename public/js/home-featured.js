@@ -363,11 +363,23 @@
     // not counted.
     const RELAY_TICK_MS = 2000;
     const RELAY_QUIET_TICKS = 5;
+    const JSMPEG_SRC = '/js/jsmpeg.min.js';
     async function playJsmpeg(endpoint, media, signal) {
-        if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
+        // 12-23 (#1754 review): the player script's load has the same 10 s as the first frame (as flv.js's has): a request
+        // that never answered left the card with no picture, no still and no retry, for good. Past it startPlayer
+        // shows the stills and retries, and the retry asks for the script under a URL of its own (loadScript).
+        if (typeof JSMpeg === 'undefined') {
+            const scope = startScope(signal);
+            const deadline = setTimeout(() => scope.abort(new Error('jsmpeg: the player script did not arrive')), RELAY_TICK_MS * RELAY_QUIET_TICKS);
+            try {
+                await loadScript(JSMPEG_SRC, scope.signal);
+            } finally {
+                clearTimeout(deadline);
+                scope.abort();
+            }
+        }
         signal.throwIfAborted();
-        const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
-        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
+        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${relayPort(endpoint)}`;
         const canvas = document.createElement('canvas');
         canvas.className = 'hf-pending';
         let player = null;
@@ -1060,9 +1072,17 @@
         return st.visible && !document.hidden && st.request?.leaving !== st.current;
     }
 
+    // 12-23 (#1754 review): a JSMPEG endpoint names its relay (an address or a port). One without (the relay has no channel
+    // for the stream; an older server still sends { videoPort: null }) is no relay: guessing port 9710 opened another
+    // stream's picture under this card's title.
+    const relayPort = (e) => Number(e && (e.videoPort || e.video_port || e.wsPort)) || 0;
     function relayEndpoint(s) {
         if (s.protocol === 'rtmp') return s.endpoint?.flvUrl;
-        if (s.protocol === 'jsmpeg') return s.endpoint;
+        if (s.protocol === 'jsmpeg' && (s.endpoint?.wsUrl || relayPort(s.endpoint))) return s.endpoint;
+    }
+    function relayKey(s) {
+        const e = relayEndpoint(s);
+        return e && typeof e === 'object' ? `${e.wsUrl || ''} ${relayPort(e)}` : String(e || '');
     }
 
     async function startPlayer(s) {
@@ -1127,12 +1147,20 @@
             render(d);
             return;
         }
+        // 12-23 (#1754 review): the relay the poll names is the stream's now (a JSMPEG channel made after the card loaded,
+        // or made again on other ports); the card and its retries open that one, not the address it first got.
+        const relayMoved = relayKey(s) !== relayKey(st.current);
+        if (relayMoved) st.current.endpoint = s.endpoint;
         if (s.preview_url !== st.current.preview_url) {
             st.current.preview_url = s.preview_url;
-            if (!relayEndpoint(s)) {
+            if (!relayEndpoint(s) && !relayMoved) {
                 st.retries = 0;
                 startPlayer(st.current);
             }
+        }
+        if (relayMoved) {
+            st.retries = 0;
+            startPlayer(st.current);
         }
         syncRotateControls(d);
         updateCounts(s);

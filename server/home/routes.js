@@ -375,10 +375,15 @@ router.get('/featured', async (req, res) => {
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
         if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
         else if (pick.protocol === 'jsmpeg') {
+            // 12-23 (#1754 review): the relay's public address, as the channel page gets it (streaming/offers.js
+            // endpointFor): the page's own host with the port is dropped behind a CDN. A stream the relay holds no channel
+            // for (a restart forgot it) has no relay to play: the card's old guess, port 9710, is another stream's.
             try {
                 const key = pick.managed_stream_key || (await db.getUserById(pick.user_id))?.stream_key;
-                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key) || {};
-                stream.endpoint = { videoPort: info.videoPort || info.video_port || info.wsPort || null };
+                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key);
+                const videoPort = Number(info && (info.videoPort || info.video_port || info.wsPort)) || 0;
+                const wsUrl = videoPort ? require('../streaming/offers').jsmpegWsUrl(require('../config').jsmpeg?.publicUrl, videoPort) : null;
+                stream.endpoint = videoPort ? { videoPort, ...(wsUrl ? { wsUrl } : {}) } : null;
             } catch { stream.endpoint = null; }
         } else stream.endpoint = null;
         let moment = null;

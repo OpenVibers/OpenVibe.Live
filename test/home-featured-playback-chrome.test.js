@@ -112,6 +112,8 @@ app.get('/flv-asked', (req, res) => {
     flvWaiters.add(check);
     check();
 });
+// JSMpeg's script request never answers either (a case deletes the page's fake JSMpeg to reach it).
+app.get('/js/jsmpeg.min.js', () => {});
 app.get('/featured.css', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/css/features/featured.css')));
 for (const file of ['ov-labels.js', 'ov-labels.css']) {
     app.get('/' + file, (_req, res) => res.sendFile(path.join(path.dirname(require.resolve('openvibe-shared')), file)));
@@ -136,14 +138,14 @@ async function exercise() {
     const check = (condition, message) => { if (!condition) throw new Error(message); };
     const settle = () => scheduler.yield(); // pending promises and label observers run before the next task
     const playlist = 'https://preview.invalid/live.m3u8';
-    const mount = async (preview = playlist, label = '', native = false, protocol = 'webrtc') => {
+    const mount = async (preview = playlist, label = '', native = false, protocol = 'webrtc', endpoint = { videoPort: 9710, flvUrl: '/api/streams/rtmp-proxy/1.flv' }) => {
         if (sound() === 'Mute') one('.hf-sound').click();
         homeFeatured.stop();
         localStorage.removeItem('ov_home_featured_off');
         window.nextRequest = null;
         window.nativeHls = native;
         Object.defineProperty(document, 'hidden', { configurable: true, value: false });
-        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint: { videoPort: 9710, flvUrl: '/api/streams/rtmp-proxy/1.flv' }, preview_url: preview, label };
+        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint, preview_url: preview, label };
         homeFeatured.boot(true);
         await settle();
         OVLabels.apply();
@@ -248,6 +250,53 @@ async function exercise() {
             await settle();
             check(relay !== first, 'the relay is tried again');
             await relayPlays();
+        });
+    }
+    // 12-23 (#1754 review): the player script's load is inside the start's 10 s, and its failure is retried over the still.
+    await run('relay script that never arrives falls back and retries', async () => {
+        const fake = window.JSMpeg;
+        delete window.JSMpeg;
+        try {
+            await mount(null, '', false, 'jsmpeg');
+            check(!canvas() && !sound(), 'no relay before its script');
+            fire(10000);
+            await settle();
+            relayStill();
+            window.JSMpeg = fake;
+            fire(4000);
+            await settle();
+            relayPending();
+            await relayPlays();
+        } finally { window.JSMpeg = fake; }
+    });
+    // 12-23 (#1754 review): an endpoint that names no relay (no channel for the stream) is no relay: port 9710 is another's.
+    for (const preview of [null, playlist]) {
+        await run('relay endpoint without a port ' + (preview ? 'plays the preview' : 'shows stills'), async () => {
+            window.relay = null;
+            await mount(preview, '', false, 'jsmpeg', { videoPort: null });
+            check(!window.relay && !canvas(), 'no relay opened on a guessed port');
+            if (preview) await playable();
+            else still();
+        });
+    }
+    // 12-23 (#1754 review): the poll's endpoint is the stream's relay now (a channel made after the card loaded, or made
+    // again on other ports); a retry of the address the card first got opens a dead port or another stream's.
+    for (const from of [null, 9710]) {
+        await run('relay endpoint ' + (from ? 'moved' : 'appeared') + ' on the poll', async () => {
+            await mount(null, '', false, 'jsmpeg', { videoPort: from });
+            const first = window.relay;
+            if (from) await relayPlays();
+            else still();
+            stream.endpoint = { videoPort: 9714, wsUrl: 'ws://relay.invalid:9714' };
+            fire(30000);
+            await settle();
+            check(window.relay !== first && relay.url === 'ws://relay.invalid:9714', 'the relay is opened where the stream is now');
+            check(!first || first.destroyed, 'the old relay is released');
+            relayPending();
+            await relayPlays();
+            fire(30000);
+            await settle();
+            check(canvas() && !relay.destroyed && sound() === 'Mute', 'an unchanged endpoint keeps playing');
         });
     }
     await run('relay paused out of view is not timed out', async () => {
