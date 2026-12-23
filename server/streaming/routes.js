@@ -2884,16 +2884,8 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
         }
 
         if (stream.protocol === 'jsmpeg') {
+            // The recording starts at the publisher's first media (recorder.startOnJsmpegMedia), not here.
             endpoint = jsmpegRelay.getChannelInfo(msKey) || jsmpegRelay.createChannel(msKey);
-
-            // Start server-side VOD recording for JSMPEG (taps the relay WebSocket, zero delay to live)
-            const recMode = await db.resolveStreamRecordingMode(stream);
-            if (stream.is_live && recMode !== 'none' && !recorder.isRecording(stream.id)) {
-                recorder.startRecording(stream.id, 'jsmpeg', {
-                    streamKey: msKey,
-                    videoPort: endpoint.videoPort,
-                }, { mode: recMode });
-            }
 
             const jsmpegOrigin = new URL(config.jsmpeg.publicUrl || `http://${hostname}`);
             const videoUrl = new URL(`${msKey}/640/480/`, jsmpegOrigin);

@@ -6,11 +6,27 @@
  * 
  * Architecture (per RobotStreamer):
  *   FFmpeg → HTTP POST → this relay → WebSocket → browser canvas
+ *
+ * Recording: OpenVibe.Media's ffmpeg pulls `GET /<streamKey>/` on the video (and, when sound arrives there, the audio)
+ * port from 127.0.0.1 and gets what the publisher sends as `video/mp2t` (recorder.js, Media's /ingest/mpegts). Only a
+ * loopback socket that no proxy forwarded may read; a reader that falls 8 MB behind is dropped, never the publisher.
  */
 const http = require('http');
 const WebSocket = require('ws');
 
 const MAX_WS_BACKPRESSURE = 512 * 1024;
+const MAX_READER_BUFFER = 8 * 1024 * 1024;
+const MAX_READERS = 4;   // per port: a recording and its next part overlap for a moment, nothing needs more
+// A port counts as live for a new recording while its publisher sent within this long.
+const SOURCE_LIVE_MS = 5000;
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+/** A reader on this machine that came straight here: nginx (and any proxy) in front of the relay adds a forwarded header. */
+function isLocalReader(req) {
+    if (!LOOPBACK.has(req.socket?.remoteAddress)) return false;
+    const h = req.headers || {};
+    return !h['x-forwarded-for'] && !h.forwarded && !h['x-real-ip'];
+}
 
 function matchesStreamPath(url, streamKey) {
     try {
@@ -67,29 +83,52 @@ class JSMPEGRelay {
 
         // Shared data tap set — restream manager registers callbacks here
         const dataTaps = new Set();
+        // Recording readers (Media's ffmpeg) per port, and when each port's publisher last sent anything.
+        const readers = { video: new Set(), audio: new Set() };
+        const lastData = { video: 0, audio: 0 };
+        const masked = () => require('../utils/redact').maskKey(streamKey);
 
-        // ── Video relay ──────────────────────────────────────
-        const videoWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
-        const videoServer = http.createServer(async (req, res) => {
-            // FFmpeg sends MPEG1 data via HTTP POST
+        const makeServer = (kind, wss) => http.createServer(async (req, res) => {
             req.socket.setNoDelay(true);
+            if (req.method === 'GET' && matchesStreamPath(req.url, streamKey) && isLocalReader(req)
+                && readers[kind].size < MAX_READERS) {
+                res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
+                res.flushHeaders();
+                readers[kind].add(res);
+                res.on('close', () => readers[kind].delete(res));
+                return;
+            }
+            // FFmpeg sends MPEG1 video / MP2 audio via HTTP POST
             if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
                 // Only coded media proves the stream started. Keep each request's partial packets separate.
-                const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
+                const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey, {
+                    onMedia: () => { void require('./recorder').startOnJsmpegMedia(streamKey); },
+                });
                 req.on('data', (chunk) => {
+                    lastData[kind] = Date.now();
                     noteMedia(chunk);
                     // Broadcast to WebSocket viewers
-                    if (videoWss.clients.size > 0) {
-                        videoWss.clients.forEach(client => {
+                    if (wss.clients.size > 0) {
+                        wss.clients.forEach(client => {
                             if (client.readyState !== WebSocket.OPEN) return;
                             if (client.bufferedAmount > MAX_WS_BACKPRESSURE) return;
                             client.send(chunk, { binary: true, compress: false }, () => {});
                         });
                     }
+                    // Feed the recording readers; one that cannot keep up is cut off, never the publisher or viewers.
+                    for (const reader of readers[kind]) {
+                        if (reader.writableLength > MAX_READER_BUFFER) {
+                            readers[kind].delete(reader);
+                            reader.destroy();
+                            console.warn(`[JSMPEG] Dropped a ${kind} recording reader that fell 8 MB behind (${masked()})`);
+                            continue;
+                        }
+                        reader.write(chunk);
+                    }
                     // Feed data taps (restream FFmpeg processes)
                     if (dataTaps.size > 0) {
                         for (const tap of dataTaps) {
-                            try { tap('video', chunk); } catch (e) { console.error(`[JSMPEG] Video data tap error (${require("../utils/redact").maskKey(streamKey)}):`, e.message); }
+                            try { tap(kind, chunk); } catch (e) { console.error(`[JSMPEG] ${kind === 'video' ? 'Video' : 'Audio'} data tap error (${masked()}):`, e.message); }
                         }
                     }
                 });
@@ -103,53 +142,27 @@ class JSMPEGRelay {
             }
         });
 
+        // ── Video relay ──────────────────────────────────────
+        const videoWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
+        const videoServer = makeServer('video', videoWss);
+
         videoServer.on('upgrade', (req, socket, head) => {
             videoWss.handleUpgrade(req, socket, head, (ws) => {
                 videoWss.emit('connection', ws, req);
-                console.log(`[JSMPEG] Video viewer connected (${require("../utils/redact").maskKey(streamKey)}), total: ${videoWss.clients.size}`);
+                console.log(`[JSMPEG] Video viewer connected (${masked()}), total: ${videoWss.clients.size}`);
                 ws.on('close', () => {
-                    console.log(`[JSMPEG] Video viewer disconnected (${require("../utils/redact").maskKey(streamKey)}), total: ${videoWss.clients.size}`);
+                    console.log(`[JSMPEG] Video viewer disconnected (${masked()}), total: ${videoWss.clients.size}`);
                 });
             });
         });
 
         videoServer.listen(videoPort, () => {
-            console.log(`[JSMPEG] Video relay for ${require("../utils/redact").maskKey(streamKey)} on port ${videoPort}`);
+            console.log(`[JSMPEG] Video relay for ${masked()} on port ${videoPort}`);
         });
 
         // ── Audio relay ──────────────────────────────────────
         const audioWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
-        const audioServer = http.createServer(async (req, res) => {
-            req.socket.setNoDelay(true);
-            if (req.method === 'POST' && matchesStreamPath(req.url, streamKey) && !await refusedByOpenre(streamKey)) {
-                // The audio request has its own media detector, just like the video relay.
-                const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey);
-                req.on('data', (chunk) => {
-                    noteMedia(chunk);
-                    // Broadcast to WebSocket viewers
-                    if (audioWss.clients.size > 0) {
-                        audioWss.clients.forEach(client => {
-                            if (client.readyState !== WebSocket.OPEN) return;
-                            if (client.bufferedAmount > MAX_WS_BACKPRESSURE) return;
-                            client.send(chunk, { binary: true, compress: false }, () => {});
-                        });
-                    }
-                    // Feed data taps (restream FFmpeg processes)
-                    if (dataTaps.size > 0) {
-                        for (const tap of dataTaps) {
-                            try { tap('audio', chunk); } catch (e) { console.error(`[JSMPEG] Audio data tap error (${require("../utils/redact").maskKey(streamKey)}):`, e.message); }
-                        }
-                    }
-                });
-                req.on('end', () => {
-                    res.writeHead(200);
-                    res.end();
-                });
-            } else {
-                res.writeHead(404);
-                res.end();
-            }
-        });
+        const audioServer = makeServer('audio', audioWss);
 
         audioServer.on('upgrade', (req, socket, head) => {
             audioWss.handleUpgrade(req, socket, head, (ws) => {
@@ -158,13 +171,13 @@ class JSMPEGRelay {
         });
 
         audioServer.listen(audioPort, () => {
-            console.log(`[JSMPEG] Audio relay for ${require("../utils/redact").maskKey(streamKey)} on port ${audioPort}`);
+            console.log(`[JSMPEG] Audio relay for ${masked()} on port ${audioPort}`);
         });
 
         this.channels.set(streamKey, {
             videoWss, audioWss, videoServer, audioServer,
             videoPort, audioPort,
-            dataTaps,
+            dataTaps, readers, lastData,
         });
 
         return { videoPort, audioPort };
@@ -194,6 +207,21 @@ class JSMPEGRelay {
     }
 
     /**
+     * What Media should pull to record this key: `{ url, audioUrl }` (127.0.0.1 URLs holding the key: never log them),
+     * or null while no publisher has sent within SOURCE_LIVE_MS. Publishers mostly mux sound into the video port; some
+     * send sound alone to the audio port, which is passed only when it is live too. Sound alone records as sound alone.
+     */
+    recordingSources(streamKey, { now = Date.now(), liveMs = SOURCE_LIVE_MS } = {}) {
+        const ch = this.channels.get(streamKey);
+        if (!ch) return null;
+        const live = (kind) => ch.lastData[kind] > 0 && now - ch.lastData[kind] <= liveMs;
+        const url = (server, port) => `http://127.0.0.1:${server.address()?.port || port}/${encodeURIComponent(streamKey)}/`;
+        const audio = live('audio') ? url(ch.audioServer, ch.audioPort) : null;
+        if (live('video')) return { url: url(ch.videoServer, ch.videoPort), audioUrl: audio };
+        return audio ? { url: audio, audioUrl: null } : null;
+    }
+
+    /**
      * Get viewer count for a channel
      */
     getViewerCount(streamKey) {
@@ -210,6 +238,11 @@ class JSMPEGRelay {
         if (!ch) return;
 
         ch.dataTaps.clear();
+        // The recording readers end cleanly after the last bytes they were sent, so Media's ffmpeg finishes its file.
+        for (const kind of ['video', 'audio']) {
+            for (const reader of ch.readers[kind]) reader.end();
+            ch.readers[kind].clear();
+        }
         ch.videoWss.clients.forEach(c => c.close());
         ch.audioWss.clients.forEach(c => c.close());
         ch.videoServer.close();
@@ -243,3 +276,5 @@ class JSMPEGRelay {
 
 module.exports = new JSMPEGRelay();
 module.exports.JSMPEGRelay = JSMPEGRelay;
+module.exports.MAX_READER_BUFFER = MAX_READER_BUFFER;
+module.exports.isLocalReader = isLocalReader;

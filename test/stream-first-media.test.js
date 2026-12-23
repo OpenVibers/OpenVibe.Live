@@ -334,7 +334,9 @@ const openRelayChannel = async (relay, key) => {
     assert.ok(watch >= 0 && watch < preSrc.indexOf('await '), 'the publisher is watched before anything is awaited');
     assert.ok(preSrc.indexOf('publisher.bind(streamId)') > preSrc.indexOf('await '), 'and its evidence is attached to the stream once it is known');
     const relaySrc = read('server/streaming/jsmpeg-relay.js');
-    assert.strictEqual(relaySrc.split("require('./first-media').jsmpegRequestNotifier(streamKey)").length - 1, 2, 'each encoder request, picture or sound, has its own notifier');
+    const handlerSrc = relaySrc.slice(relaySrc.indexOf("req.method === 'POST'"), relaySrc.indexOf("req.on('data'"));
+    assert.ok(handlerSrc.includes("require('./first-media').jsmpegRequestNotifier(streamKey, {"), 'each encoder request has its own notifier');
+    assert.ok(relaySrc.includes("makeServer('video', videoWss)") && relaySrc.includes("makeServer('audio', audioWss)"), 'picture and sound ports share that request handler');
     assert.ok(!relaySrc.includes('mediaNoted'), 'no latch shared across requests');
     const doneSrc = rtmpSrc.slice(rtmpSrc.indexOf("this.nms.on('donePublish'"), rtmpSrc.indexOf("this.nms.on('prePlay'"));
     const end = doneSrc.indexOf('endRtmpSession(id, streamPath)');
