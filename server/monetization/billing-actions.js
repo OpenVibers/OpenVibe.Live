@@ -67,18 +67,22 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
     }
     const id = (await d.prepare('SELECT id FROM billing_actions WHERE idempotency_key = ?').get(key)).id;
     await d.prepare('UPDATE billing_actions SET attempts = attempts + 1, updated_at = ov_now() WHERE id = ?').run(id);
+    let answered = false;
     try {
         const out = await billing.request(method, path, { body, idempotencyKey: key, trace, assertion });
+        answered = true;
         await d.prepare(`UPDATE billing_actions SET status = 'done', http_status = 200, billing_ref = ?, response_json = ?, error = NULL, updated_at = ov_now() WHERE id = ?`)
             .run(refOf(out), JSON.stringify(out), id);
         return { out, replayed: !!out._replayed, actionId: id };
     } catch (err) {
         // A try that never reached Billing says nothing about an earlier one whose outcome is unknown: that stays unknown.
-        const missed = row && row.status === 'unknown' ? 'unknown' : 'failed';
+        // So is one Billing took and whose receipt could not be written here: it may well have charged the person.
+        const missed = answered || (row && row.status === 'unknown') ? 'unknown' : 'failed';
         const status = err instanceof BillingCallError ? ({ unknown: 'unknown', refused: 'refused' }[err.kind] || missed) : missed;
         await d.prepare('UPDATE billing_actions SET status = ?, http_status = ?, error = ?, updated_at = ov_now() WHERE id = ?')
             .run(status, err.status || null, `${err.code || err.kind || 'error'}: ${String(err.detail || err.message).slice(0, 300)}`, id);
         if (status === 'unknown') console.warn(`[Billing] ${action} ${key}: outcome unknown (${err.detail || err.message}); resolve from /api/admin/money`);
+        if (answered) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unsaved', detail: 'the payment was taken but could not be written down here' });
         throw err;
     }
 }

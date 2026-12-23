@@ -27,13 +27,13 @@ const said = [], S = { config: {}, channel: {}, balance: 0, direct: false, wait:
 window._appendTiers = (box) => { const n = document.createElement('p'); n.className = 'vip-tiers'; box.append(n); };
 var currentUser = { id: 1 };
 const toast = (text, type) => said.push([type, text]);
-window.ovVibes = { scale: 0, ready: async () => { window.ovVibes.scale = 2; }, text: (n) => (window.ovVibes.scale === 2 ? (n / 100).toFixed(2) : String(n)), format: String, units: Number, learn() {}, seen() {}, set() {} };
+window.ovVibes = { scale: 0, ready: async () => { if (!S.noBoot) window.ovVibes.scale = 2; }, text: (n) => (window.ovVibes.scale === 2 ? (n / 100).toFixed(2) : String(n)), format: String, units: Number, learn(v) { if (v === 0 || v === 2) window.ovVibes.scale = v; }, seen() {}, set() {} };
 window.OpenVibeNavbar = { openWallet: () => said.push(['wallet', '']), refreshWallet() {} };
 async function api(p) {
     if (p === '/payments/config' && S.wait) { const config = S.config; await new Promise((go) => S.wait.push(go)); return config; }
     if (p === '/payments/config') { if (!S.config) throw new Error('away'); return S.config; }
     if (p.startsWith('/payments/channel/')) return S.channel;
-    if (p === '/funds/balance') return { balance: S.balance };
+    if (p === '/funds/balance') return { balance: S.balance, scale: 2 };
     if (p.startsWith('/powerchat/donate-link')) return { mode: S.direct ? 'direct' : 'none' };
     return {};
 }
@@ -99,6 +99,11 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 assert.deepStrictEqual([own.pays, own.title, own.vip], [['bucks'], title, 0], at + 'Vibes a person has still subscribe: ' + JSON.stringify(own));
                 assert.deepStrictEqual(own.says, ['Subscribe with Vibes: $5 a month (5.00 Vibes)'], at + 'and the button says what it takes');
             }
+            // The question at boot failed: the balance itself says what its units are.
+            await p.evaluate('S.noBoot = true; window.ovVibes.scale = 0;');
+            const late = await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: CHANNEL, balance: 500 });
+            assert.deepStrictEqual(late.says, ['Subscribe with Vibes: $5 a month (5.00 Vibes)'], at + 'never "500 Vibes"');
+            await p.evaluate('S.noBoot = false;');
             // Closed and the price not confirmed: enough Vibes or not, there is no price to subscribe at, so only the words.
             const noPrice = await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: { ...CHANNEL, priceConfirmed: false, priceCents: null }, balance: 5000 });
             assert.deepStrictEqual([noPrice.pays, noPrice.title, noPrice.vip], [[], CLOSED.title, 0], at + JSON.stringify(noPrice));

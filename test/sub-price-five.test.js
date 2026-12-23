@@ -545,6 +545,13 @@ async function serverChecks() {
             try { await assert.rejects(billingActions.perform({ action: 'subscribe', path: '/subscriptions', key: poor.idempotency_key, body: JSON.parse((await raw.prepare('SELECT request_json FROM billing_actions WHERE id = ?').get(poor.id)).request_json) })); }
             finally { billingClient.request = request; }
             assert.equal((await last()).status, 'unknown', 'still to be learned');
+            // (The eighth review.) Billing took the payment and only its receipt could not be written here: unknown, never "charged nothing".
+            billingClient.request = async () => ({ debited: true, unsavable: 1n });
+            try { await assert.rejects(billingActions.perform({ action: 'subscribe', path: '/subscriptions', key: 'live:subscribe:unsaved-1', body: { a: 1 }, liveUserId: 5 }), (e) => e.kind === 'unknown'); }
+            finally { billingClient.request = request; }
+            const unsaved = await raw.prepare("SELECT id, status FROM billing_actions WHERE idempotency_key = 'live:subscribe:unsaved-1'").get();
+            assert.equal(unsaved.status, 'unknown');
+            await raw.prepare('DELETE FROM billing_actions WHERE id = ?').run(unsaved.id);
         }
 
         // 3. An archived tier 1 is not for sale: not offered as a price, and refused before any charge.

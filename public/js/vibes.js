@@ -108,7 +108,10 @@ async function _initSubscribe() {
         box.replaceChildren(_paymentsClosedNote(closed));   // OpenVibe.VIP's tiers are joined with the same money: not offered either
         return;
     }
-    if (rate) await window.ovVibes.ready();   // the units a wallet shows: 500 of them read as 5.00 Vibes
+    if (rate) {   // the units a wallet shows (500 of them read as 5.00 Vibes), also when only this balance could say
+        await window.ovVibes.ready();
+        window.ovVibes.learn(bal && bal.scale);
+    }
     html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes: ${_usd(price)} a month${rate ? ` (${vibesText(inVibes)} Vibes)` : ''}</button>`;   // the button names what it takes: closed, no other line does
     // Non-card methods can't be re-charged by the processor, so renewal draws from the
     // Vibes balance — this toggle covers the Vibes and PowerChat buttons.
