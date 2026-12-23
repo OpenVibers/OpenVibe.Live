@@ -9,6 +9,7 @@
 // here: /vod/:id, /clip/:id and /p/:slug 301 to OpenVibe.Video and OpenVibe.Community (mounted before this).
 // The docs (/docs/<name>.md) are their own Markdown files, served by server/docs/routes.js sendTwin.
 const pages = require('./seo/pages');
+const { setRobotsHeader } = require('./web/robots-header');
 
 const HANDED_OVER_RE = /^\/(?:vod|clip|p)\//;
 // A page whose one read hung or failed (pages._pageMeta's `unavailable`, OPS-06) has no twin yet: its twin is a 503 to
@@ -29,7 +30,7 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         const page = pages._pageParam(p, params);
         const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
         if (!meta) return null;
-        if (meta.unavailable) throw Object.assign(new Error('page read unavailable'), { [UNAVAILABLE]: true });
+        if (meta.unavailable) throw Object.assign(new Error('page read unavailable'), { [UNAVAILABLE]: { meta, path: p } });
         const html = pages.render(meta, p);
         return html ? { html, title: meta.title, updated: null } : null;
     }
@@ -61,7 +62,18 @@ function mount(app) {
     });
     app.use((err, req, res, next) => {
         if (!err || !err[UNAVAILABLE] || res.headersSent) return next(err);
-        res.status(503).set({ 'Retry-After': '30', 'Cache-Control': 'no-store', Vary: 'Accept', 'Content-Type': 'text/markdown; charset=utf-8' });
+        res.status(503).set({ 'Retry-After': '30', 'Cache-Control': 'no-store', Vary: 'Accept' });
+        // The layer renders the HTML page too when the SEO middleware passed it on (every HEAD does): that one stays the
+        // HTML page, with the headers its GET has (text/html, X-Robots-Tag), not a Markdown answer.
+        const url = new URL(req.originalUrl || req.url, 'https://agent.invalid');
+        const twin = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
+        const html = twin ? null : pages.render(err[UNAVAILABLE].meta, err[UNAVAILABLE].path);
+        if (html) {
+            setRobotsHeader(res, html);
+            res.set('Content-Type', 'text/html; charset=utf-8');
+            return res.end(req.method === 'HEAD' ? undefined : html);
+        }
+        res.set('Content-Type', 'text/markdown; charset=utf-8');
         return res.end(req.method === 'HEAD' ? undefined : '# Could not load this page just now\n\nAsk again in half a minute.\n');
     });
 }

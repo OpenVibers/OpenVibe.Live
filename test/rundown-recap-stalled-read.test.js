@@ -68,6 +68,19 @@ async function run() {
                 assert.equal(t.headers['retry-after'], '30', `${label}: ${twin} Retry-After`);
                 assert.match(t.text, /^# Could not load this page just now/, `${label}: ${twin} says so`);
             }
+            // A HEAD is never rendered by the SEO middleware: the agent layer renders it, and it must carry the headers its GET
+            // has (the HTML page, noindex), not the Markdown twin's.
+            const head = await server.request('HEAD', path, { headers: { accept: 'text/html' }, timeoutMs: 6000 });
+            assert.ok(!head.timedOut, `${label}: HEAD ${path} answered`);
+            assert.equal(head.status, 503, `${label}: HEAD ${path} is a 503`);
+            assert.match(head.headers['content-type'] || '', /^text\/html/, `${label}: HEAD ${path} is the HTML page, as its GET`);
+            assert.equal(head.headers['x-robots-tag'], r.headers['x-robots-tag'], `${label}: HEAD ${path} carries its GET's X-Robots-Tag`);
+            assert.equal(head.headers['x-robots-tag'], 'noindex,follow', `${label}: HEAD ${path} is not indexed`);
+            assert.equal(head.headers['cache-control'], 'no-store', `${label}: HEAD ${path} is kept nowhere`);
+            assert.equal(head.headers['retry-after'], '30', `${label}: HEAD ${path} Retry-After`);
+            const headTwin = await server.request('HEAD', `${path}.md`, { timeoutMs: 6000 });
+            assert.equal(headTwin.status, 503, `${label}: HEAD ${path}.md is a 503`);
+            assert.match(headTwin.headers['content-type'] || '', /^text\/markdown/, `${label}: HEAD ${path}.md is the Markdown twin`);
         };
 
         // Hung reads: every page answers fast. Two requests at once (and the twins behind them) share one read.
