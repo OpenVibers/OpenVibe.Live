@@ -214,8 +214,12 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .hero-latest:empty { visibility: hidden; min-height: 33px; }
 .pulse-grid { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 12px; scroll-snap-type: x mandatory; scrollbar-width: none; padding-block: 2px 8px; }
 .pulse-grid::-webkit-scrollbar { display: none; }
-.pulse-grid > .pulse-fact-card { flex: 0 0 230px; min-height: 192px; scroll-snap-align: start; }
-.pulse-fact-card { display: flex; flex-direction: column; gap: 8px; }
+.pulse-grid > .pulse-fact-card { flex: 0 0 230px; scroll-snap-align: start; }
+/* 12-22 (the owner: "lots of wasted/blank space and overly padded"): the name, then the number with what it counts beside
+   it, as one line to read; a card is as tall as its words (about 115 px, it was 204). Nothing is cut (the review, 12-22):
+   a heading wraps, and words with less than 5.5em beside a wide number ("11 h 59 m") go under it, whole. The review (12-22):
+   in DejaVu Sans, the Linux fallback, "10,415" left its words 6.1em, they went under and the row stood 142 px; with 5.5em
+   and 6 px between the lines a three-line caption beside the number, or one line under it, keeps a card under 136 px. */
 .pulse-fact-identity { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 750; }
 .pulse-fact-identity > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pulse-fact-face { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 50%; overflow: hidden; background: linear-gradient(145deg, var(--face-tint, var(--accent)), color-mix(in srgb, var(--face-tint, var(--accent)) 78%, #000 22%)); color: #fff; font-weight: 800; text-shadow: 0 1px 2px rgb(0 0 0 / .25); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .12); }
@@ -224,7 +228,9 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .pulse-fact-face img { width: 100%; height: 100%; object-fit: cover; }
 /* The face is the picture, whole (12-15): no letter under or over it; the letter only stands in for a missing picture. */
 .pulse-fact-face.has-pic { background: var(--bg-secondary); }
-.pulse-fact-face.has-pic img { grid-area: 1 / 1; display: block; }
+.pulse-fact-face > * { grid-area: 1 / 1; }
+.pulse-fact-face img { display: block; opacity: 0; }
+.pulse-fact-face.has-pic img { opacity: 1; }
 /* A network-wide card's face is its glyph on an accent tile, never a letter (12-15). */
 .pulse-fact-face.is-glyph { border-radius: 10px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
 .pulse-fact-face.is-glyph > i, .pulse-fact-face.is-glyph svg { width: 20px; height: 20px; }
@@ -235,14 +241,8 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .recent-streamer-go { grid-column: 1 / -1; display: inline-flex; align-items: center; justify-content: center; min-height: 40px; border-radius: 10px;
     font-size: .84rem; font-weight: 750; color: var(--text-primary); text-decoration: none; border: 1px dashed var(--border); }
 .recent-streamer-go:hover, .recent-streamer-go:focus-visible { border-color: var(--accent); color: var(--accent); }
-.pulse-fact-number { margin-top: auto; font-size: clamp(2rem, 3vw, 2.6rem); line-height: 1; font-variant-numeric: tabular-nums; }
-.pulse-fact-context { color: var(--text-secondary); font-size: .78rem; line-height: 1.35; min-height: 2.7em; }
-/* MOST DAYS LIVE (12-17, the owner screenshot): its "N of 7" is short text, so keep the number directly under the
-   name row, compact and on one caption line, while the card still stretches to the row's height like its neighbours. */
-.pulse-fact-card.is-compact { gap: 6px; }
-.pulse-fact-card.is-compact .pulse-kicker { margin-bottom: 0; }
-.pulse-fact-card.is-compact .pulse-fact-number { margin-top: 0; font-size: clamp(1.45rem, 2.2vw, 1.85rem); line-height: 1.05; }
-.pulse-fact-card.is-compact .pulse-fact-context { min-height: 0; white-space: nowrap; }
+.pulse-fact-number { font-size: 1.85rem; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pulse-fact-context { color: var(--text-secondary); font-size: .78rem; line-height: 1.3; min-width: 0; overflow-wrap: anywhere; text-wrap: pretty; }
 /* 12-15: every card's number on one line across the row (a context of two lines lifted its number), and on a wide
    screen the cards share the row rather than leave its end empty; past what fits, the row scrolls as before. */
 @media (min-width: 600px) { .pulse-grid > .pulse-fact-card { flex: 1 0 230px; max-width: 340px; } }
@@ -251,7 +251,11 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
     background: var(--bg-secondary); border: 1px solid var(--border);
     transition: border-color var(--ov-dur-2, 0.15s) var(--ov-ease-out, ease), transform var(--ov-dur-2, 0.15s) var(--ov-ease-out, ease);
 }
-.pulse-card.pulse-fact-card { display: flex; flex-direction: column; gap: 8px; }
+.pulse-card.pulse-fact-card { display: flex; flex-wrap: wrap; align-items: center; align-content: flex-start; gap: 6px 10px; padding: 10px 14px; }
+.pulse-fact-card > .pulse-kicker { flex: 1 0 100%; margin: 0; font-size: .7rem; line-height: 1.3; overflow-wrap: anywhere; }
+.pulse-fact-card > .pulse-fact-identity { flex: 1 0 100%; }
+.pulse-fact-card > .pulse-fact-number { flex: none; }
+.pulse-fact-card > .pulse-fact-context { flex: 1 1 5.5em; }
 .pulse-kicker { font-size: 0.75rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); margin-bottom: 7px; }
 .pulse-title { font-weight: 700; margin-bottom: 7px; }
 .pulse-sub { font-size: 0.78rem; color: var(--text-muted); margin-top: 5px; }
@@ -634,33 +638,6 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 @media (max-width: 640px) {
     .hero-stats { min-height: 182px; }
 }
-/* 12-18 (the owner: "Update and expand beyond Live"): what else OpenVibe is, under the go-live promise. Each word is its
-   own site in its own colour (the network home's words, the same order); Live is marked as the one you are on. */
-.hero-net {
-    display: flex; flex-wrap: wrap; justify-content: center; align-items: baseline; gap: 2px 13px;
-    margin: 8px auto 2px; max-width: 660px;
-    font-size: clamp(0.98rem, 1.6vw, 1.1rem); font-weight: 760; letter-spacing: .01em; line-height: 1.55;
-}
-.hero-net a, .hero-net b {
-    color: color-mix(in oklab, var(--c) 78%, #fff); text-decoration: none; border-radius: 6px; padding: 2px 1px;
-    background: none;   /* not the site's gradient link underline: only Live, the page you are on, is underlined */
-    text-shadow: 0 1px 12px rgba(0, 0, 0, .55);
-    transition: color var(--ov-dur-2, .2s) var(--ov-ease-out, ease), transform var(--ov-dur-2, .2s) var(--ov-ease-out, ease);
-}
-.hero-net a:hover { color: var(--c); transform: translateY(calc(-1px * var(--ov-move, 1))); }
-.hero-net a:focus-visible { outline: 2px solid var(--c); outline-offset: 2px; }
-.hero-net .hn-here { position: relative; color: var(--c); }
-.hero-net .hn-here::before {
-    content: ""; position: absolute; left: 1px; right: 6px; bottom: 0; height: 2px; border-radius: 2px;
-    background: var(--c); box-shadow: 0 0 10px var(--c);
-}
-.hero-net .hn-more {
-    padding: 1px 11px; border-radius: 999px; color: #fff; text-shadow: none; font-weight: 800;
-    background: linear-gradient(90deg, #8b5cf6, #ff4d6d);
-    box-shadow: 0 4px 16px -6px #ff4d6d;
-}
-@media (pointer: coarse) { .hero-net a, .hero-net b { padding: 7px 1px; } }
-@media (max-width: 760px) { .hero-net { gap: 0 11px; max-width: 23rem; font-size: 1rem; margin-top: 10px; } }
 .hero-stats { margin-bottom: 8px; }
 @media (max-width: 380px) { .hero-stats { min-height: 224px; } }
 .section-kicker {
@@ -1570,8 +1547,12 @@ html[data-ov-motion=off] .star-petals{display: none}
     border: 1px solid var(--ovnet-line); background: color-mix(in srgb, var(--bg-primary, #0a0f1c) 55%, transparent);
     color: var(--ovnet-soft); font-size: .75rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase;
 }
-.ovnet-dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 0 color-mix(in srgb, #22c55e 60%, transparent); animation: ovnetPing 2.2s ease-out infinite; }
-@keyframes ovnetPing { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, #22c55e 55%, transparent); } 80%, 100% { box-shadow: 0 0 0 10px transparent; } }
+/* A dot that pings: its ring is a second disc that grows and fades (transform and opacity), which the graphics chip draws
+   alone. A growing box-shadow made the whole page restyle and repaint sixty times a second, off screen too (12-22). */
+.ovnet-dot { position: relative; width: 8px; height: 8px; border-radius: 50%; background: #22c55e; }
+.ovnet-dot::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: #22c55e; pointer-events: none; animation: ovnetPing 2.2s ease-out infinite; }
+@keyframes ovnetPing { 0% { opacity: .55; transform: none; } 80%, 100% { opacity: 0; transform: scale(calc(1 + 2.5 * var(--ov-move, 1))); } }
+html[data-ov-motion=off] .ovnet-dot::after { animation: none; opacity: 0; }
 .ovnet-head h2 {
     margin: 0; color: var(--ovnet-ink); font-size: clamp(1.7rem, 4.6vw, 2.9rem); line-height: 1.08; font-weight: 850;
     letter-spacing: -.035em; text-wrap: balance;
@@ -1892,33 +1873,7 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* Task 75 (12-16): the nine timeline stat tiles are keyboard stops; show the accent ring on the focused one (#2080). */
 .hero-stat--clickable:focus-visible { outline: 2px solid var(--accent, #3b82f6); outline-offset: 2px; }
 
-/* the site words as chips in each app's own colour (v1, the owner liked these), the current site lit */
-.hero .hero-net{display:flex;flex-wrap:wrap;justify-content:center;gap:7px;margin:16px auto 6px;max-width:640px;padding:0}
-.hero .hero-net a,.hero .hero-net .hn-here,.hero .hero-net .hn-more{position:relative;display:inline-flex;align-items:center;gap:6px;min-height:34px;margin:0!important;padding:0 13px!important;border-radius:999px!important;font:650 14.5px/1 var(--font-heading,inherit);letter-spacing:.01em;text-decoration:none!important;white-space:nowrap;transition:transform .25s cubic-bezier(.2,.8,.2,1),background .25s,border-color .25s,box-shadow .25s}
-.hero .hero-net a:not(.hn-more){color:color-mix(in srgb,var(--c) 70%,#fff);background:color-mix(in srgb,var(--c) 9%,rgba(10,14,28,.35));border:1px solid color-mix(in srgb,var(--c) 26%,transparent);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
-.hero .hero-net a:not(.hn-more):hover{transform:translateY(-2px);background:color-mix(in srgb,var(--c) 20%,rgba(10,14,28,.35));border-color:color-mix(in srgb,var(--c) 55%,transparent);box-shadow:0 8px 20px -10px var(--c)}
-.hero .hero-net a::after,.hero .hero-net .hn-here::after{content:none!important}
-.hero .hero-net .hn-here{color:#fff!important;background:linear-gradient(135deg,var(--c),color-mix(in srgb,var(--c) 55%,#ff9f5a))!important;border:1px solid color-mix(in srgb,var(--c) 70%,#fff)!important;box-shadow:0 0 0 3px color-mix(in srgb,var(--c) 22%,transparent),0 10px 24px -10px var(--c)!important;padding-left:26px!important;overflow:hidden}
-.hero .hero-net .hn-here::before{content:"";position:absolute;left:11px;top:50%;width:8px;height:8px;margin-top:-4px;border-radius:50%;background:#fff;box-shadow:0 0 0 0 rgba(255,255,255,.7);animation:hn-pulse 2s ease-out infinite}
-.hero .hero-net .hn-here i.hn-sheen{position:absolute;inset:0;background:linear-gradient(105deg,transparent 30%,rgba(255,255,255,.35) 50%,transparent 70%);background-size:250% 100%;animation:hn-sheen 3.2s ease-in-out infinite;pointer-events:none}
-.hero .hero-net .hn-more{color:#fff!important;background:linear-gradient(135deg,#7c3aed,#db2777)!important;border:1px solid rgba(255,255,255,.22)!important;box-shadow:0 8px 22px -12px #db2777!important;padding-left:8px!important}
-.hero .hero-net .hn-more .hn-faces{display:inline-flex}
-.hero .hero-net .hn-more .hn-faces b{width:18px;height:18px;border-radius:6px;margin-left:-6px;border:1.5px solid #5b21b6;background:var(--c);box-shadow:0 1px 3px rgba(0,0,0,.3)}
-.hero .hero-net .hn-more .hn-faces b:first-child{margin-left:0}
-.hero .hero-net .hn-more:hover{transform:translateY(-2px);box-shadow:0 12px 26px -10px #db2777!important}
-@keyframes hn-pulse{0%{box-shadow:0 0 0 0 rgba(255,255,255,.7)}70%{box-shadow:0 0 0 7px rgba(255,255,255,0)}100%{box-shadow:0 0 0 0 rgba(255,255,255,0)}}
-@keyframes hn-sheen{0%,60%{background-position:120% 0}100%{background-position:-120% 0}}
-html[data-ov-motion=off] .hero .hero-net *,html[data-ov-motion=off] .hero .hero-net *::before{animation:none!important}
 
-/* the five quick tiles: equal, aligned */
-.hero .hero-links{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px!important;max-width:560px;margin:16px auto 0!important}
-.hero .hero-links .hb{display:grid!important;justify-items:center;align-content:center;gap:7px;min-height:78px!important;padding:10px 4px!important;border-radius:18px!important;background:var(--live-home-glass-fill)!important;border:1px solid var(--live-home-glass-edge)!important;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:inset 0 1px 0 rgba(255,255,255,.06)!important;transition:transform .2s cubic-bezier(.2,.8,.2,1),border-color .2s,background .2s}
-.hero .hero-links .hb:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--hbc) 55%,transparent)!important;background:var(--bg-hover)!important}
-.hero .hero-links .hb .hb-ico{width:36px!important;height:36px!important;border-radius:12px!important;display:grid;place-items:center;font-size:16px;color:var(--hbc)!important;background:color-mix(in srgb,var(--hbc) 16%,transparent)!important;border:1px solid color-mix(in srgb,var(--hbc) 30%,transparent)!important}
-.hero .hero-links .hb .hb-label{font:650 12.5px/1.1 var(--font-body,inherit)!important;color:var(--text-primary)!important;text-align:center}
-.hero .hero-links .hb .hb-label small,.hero .hero-links .hb .hb-amp,.hero .hero-links .hb .hb-go{display:none!important}
-.hero .hero-links .hb-tools{--hbc:#2dd4bf}.hero .hero-links .hb-game{--hbc:#4ade80}.hero .hero-links .hb-vibe{--hbc:#f472b6}.hero .hero-links .hb-github{--hbc:#cbd5e1}.hero .hero-links .hb-discord{--hbc:#818cf8}
-html[data-theme-mode=light] .hero .hero-links .hb{--hbc:var(--c)}
 /* the small links */
 .hero .hero-philosophy-links{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px 14px;margin:18px auto 14px;font-size:13px}
 .hero .hero-philosophy-links .hero-philosophy-sep,.hero .hero-legal>span[aria-hidden]{display:none}
@@ -1986,6 +1941,12 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
     font-size: 14px; border: 0; border-radius: 50%; color: inherit; background: transparent;
 }
 .hero-copy-pause:is(:hover, :focus-visible) { background: var(--live-home-glass-fill); color: var(--text-primary); }
+/* The row of apps runs from edge to edge of the page, wider than the words above it. Its height is kept free, so that it
+   moves nothing when it arrives after the page (someone who came from another page of the site). */
+/* As wide as the hero, not as the window: 100vw counts the scrollbar, so beside a classic one the row sat 7.5 px to the left. */
+.hero { container: hero / inline-size; }
+.hero-apps { width: 100vw; width: 100cqw; max-width: none; margin: 10px calc(50% - 50vw) 8px; margin-inline: calc(50% - 50cqw); min-height: 196px; }
+@media (min-width: 700px) { .hero-apps { min-height: 216px; } }
 .hero-primary { display: grid; justify-items: center; gap: 12px; width: 100%; }
 .hb-stream {
     display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 24px;
@@ -2016,17 +1977,6 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 @media (max-width: 640px) {
     #page-home .hero { padding-inline: 12px; }
     .hero-methods a { font-size: 13px; }
-}
-@media (max-width: 420px) {
-    .hero .hero-net { gap: 3px 5px; margin-top: 6px; }
-    .hero .hero-net :is(a, .hn-here, .hn-more) { min-height: 44px; min-width: 44px; justify-content: center; font-size: 13px; padding-inline: 10px !important; }
-    .hero .hero-net .hn-here { padding-left: 23px !important; }
-    .hero .hero-net .hn-more .hn-faces { display: none; }
-}
-/* light: the chips' names darken toward ink and their glass turns white */
-html[data-theme-mode="light"] .hero .hero-net a:not(.hn-more), html[data-theme-mode="light"] .hero .hero-net b:not(.hn-here) {
-    color: color-mix(in srgb, var(--c) 48%, #0f172a); background: color-mix(in srgb, var(--c) 10%, rgba(255, 255, 255, .78)); text-shadow: none;
-    border-color: color-mix(in srgb, var(--c) 34%, transparent);
 }
 
 /* Home glass: use Shared's surface contract when the pin carries it. The local defaults
@@ -2159,9 +2109,10 @@ html[data-ov-motion=off] .hero .hero-bg-layer.active { animation: none; transfor
     display: flex; align-items: center; gap: 8px; margin: 0; font-size: .72rem; font-weight: 800; letter-spacing: .14em;
     text-transform: uppercase; color: var(--text-muted);
 }
-#hero-stats .hsd-pulse { width: 8px; height: 8px; border-radius: 50%; background: #ff4d6d; animation: hsdPulse 2.2s var(--ov-ease-out, ease) infinite; }
-@keyframes hsdPulse { 0% { box-shadow: 0 0 0 0 rgba(255, 77, 109, .55); } 70%, 100% { box-shadow: 0 0 0 calc(8px * var(--ov-move, 1)) rgba(255, 77, 109, 0); } }
-html[data-ov-motion=off] #hero-stats .hsd-pulse { animation: none; }
+#hero-stats .hsd-pulse { position: relative; width: 8px; height: 8px; border-radius: 50%; background: #ff4d6d; }
+#hero-stats .hsd-pulse::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: #ff4d6d; pointer-events: none; animation: hsdPulse 2.2s var(--ov-ease-out, ease) infinite; }
+@keyframes hsdPulse { 0% { opacity: .55; transform: none; } 70%, 100% { opacity: 0; transform: scale(calc(1 + 2 * var(--ov-move, 1))); } }
+html[data-ov-motion=off] #hero-stats .hsd-pulse::after { animation: none; opacity: 0; }
 #hero-stats .hsd-now-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 #hero-stats .hsd-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 6px; min-width: 0; align-content: center; }
 #hero-stats .hsd .hero-stat {
@@ -2237,6 +2188,9 @@ html[data-ov-motion=off] #hero-stats .hsd-pulse { animation: none; }
     text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent), 0 1px 2px rgba(0, 0, 0, .35);
 }
 #page-home .digest-take-more:hover { color: color-mix(in srgb, var(--accent) 70%, #fff); }
+/* A finger needs 44 px. The touch rule near the top (min-height: 44px) comes before the base rule above (30 px), which
+   won by coming later, so on a phone "+N more" was a 30 px strip of text. */
+@media (pointer: coarse) { #page-home .digest-take-more { min-height: 44px; } }
 #page-home .digest-take-more .sr-only, #page-home .digest .sr-only {
     position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
