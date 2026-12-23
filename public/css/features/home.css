@@ -2188,6 +2188,9 @@ html[data-ov-motion=off] #hero-stats .hsd-pulse::after { animation: none; opacit
     text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent), 0 1px 2px rgba(0, 0, 0, .35);
 }
 #page-home .digest-take-more:hover { color: color-mix(in srgb, var(--accent) 70%, #fff); }
+/* A finger needs 44 px. The touch rule near the top (min-height: 44px) comes before the base rule above (30 px), which
+   won by coming later, so on a phone "+N more" was a 30 px strip of text. */
+@media (pointer: coarse) { #page-home .digest-take-more { min-height: 44px; } }
 #page-home .digest-take-more .sr-only, #page-home .digest .sr-only {
     position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
