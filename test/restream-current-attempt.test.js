@@ -221,6 +221,57 @@ const session = (streamId, destId) => ({
         assert.equal(manager._ingestRefreshing.size, 0, 'nothing left in flight');
         manager.stopAllForStream(901);
     }
+    // Review of 2d522524: the same, with the refresh finishing between the new Start reading the destination (the stored
+    // key) and reaching the refresh: it is over, so nothing is in flight to wait for, and the new Start pushed the stale
+    // key it had read. It now takes the key the refresh stored. The database stub keeps what the refresh writes.
+    {
+        const dbStub = require('../server/db/database');
+        const keep = { ...DESTS[5] }, write = dbStub.updateRestreamDestination;
+        dbStub.updateRestreamDestination = async (id, u) => { DESTS[id] = { ...DESTS[id], ...u }; };
+        manager._ingestRefreshedAt = new Map(); ingest = null;
+        require('../server/integrations/platform-oauth').resolveIngestForConnection = () => new Promise((resolve) => { ingest = resolve; });
+        const firstStart = fetch(`${base}/destinations/5/start`, { method: 'POST' }).then((r) => r.json());
+        for (let i = 0; i < 5 && !ingest; i++) await settle();
+        const firstIngest = ingest; ingest = null;
+        assert.ok(firstIngest, 'the first Start is asking the platform for the ingest');
+        await (await fetch(`${base}/destinations/5/stop`, { method: 'POST' })).json();
+        const userGate = gate(); hold.user = userGate;
+        const againStart = fetch(`${base}/destinations/5/start`, { method: 'POST' }).then((r) => r.json());
+        await userGate.reached;                      // the new Start has read the destination with the stored key k5
+        firstIngest({ server_url: 'rtmp://ingest.example/app', stream_key: 'fresh-late' });
+        assert.equal((await firstStart).attempt, null, 'the stopped Start made no attempt');
+        assert.equal(manager._ingestRefreshing.size, 0, 'the refresh is over before the new Start reaches it');
+        userGate.open();
+        const two = await againStart;
+        assert.ok(two.attempt > 0, 'the Start after the Stop starts');
+        assert.equal(ingest, null, 'the platform is asked once per go-live');
+        assert.equal(manager.sessions.get('901:5').destination.stream_key, 'fresh-late', 'the new Start pushes the key the finished refresh stored, not the one it read before');
+        manager.stopAllForStream(901);
+        dbStub.updateRestreamDestination = write; DESTS[5] = keep;
+    }
+
+    // Review of 2d522524: a Start stopped after it marked the go-live refreshed but before it asked the platform (reading
+    // the stream's title), with a new Start reaching the refresh meanwhile. The new Start saw the mark with nothing in
+    // flight and pushed the stored key; the stopped one then took the mark back, so this go-live was never refreshed. Now
+    // the new Start waits for the stopped one and, as it asked nothing, refreshes the ingest itself.
+    {
+        manager._ingestRefreshedAt = new Map(); ingest = null;
+        const g = gate(); hold.stream = g;
+        const stopped = manager.startRestream(901, DESTS[5], { protocol: 'jsmpeg', streamKey: 'sk' });
+        await g.reached;
+        manager.stopRestream(901, 5);
+        const next = manager.startRestream(901, DESTS[5], { protocol: 'jsmpeg', streamKey: 'sk' });
+        await settle();
+        g.open();
+        assert.equal(await stopped, null, 'the stopped Start starts nothing');
+        for (let i = 0; i < 5 && !ingest; i++) await settle();
+        assert.ok(ingest, 'the new Start asks the platform itself');
+        ingest({ server_url: 'rtmp://ingest.example/app', stream_key: 'fresh-own' });
+        const own = await next;
+        assert.equal(own && own.destination.stream_key, 'fresh-own', 'the new Start pushes the refreshed key, not the stored one');
+        assert.ok(manager._ingestRefreshedAt.has('901:5'), 'this go-live is marked refreshed');
+        manager.stopAllForStream(901);
+    }
     http.close();
 
     // ── Page ──

@@ -2297,12 +2297,22 @@ class RestreamManager extends EventEmitter {
         const rkey = `${streamId || 0}:${destination.id}`;
         const REFRESH_TTL = 30 * 60 * 1000;
         this._ingestRefreshing = this._ingestRefreshing || new Map();
-        if (Date.now() - (this._ingestRefreshedAt.get(rkey) || 0) < REFRESH_TTL) {
-            // This go-live's refresh may still be out: a Start stopped while the platform was answering leaves it
-            // running, and a new Start then must push the key it brings back, not the stored one it is replacing.
+        let waited = null;
+        while (Date.now() - (this._ingestRefreshedAt.get(rkey) || 0) < REFRESH_TTL) {
+            // This go-live's refresh may still be out: a Start stopped while it ran leaves it running, and a new
+            // Start then must push the key it brings back, not the stored one it is replacing.
             const inflight = this._ingestRefreshing.get(rkey);
-            const fresh = inflight ? await inflight.catch(() => null) : null;
-            return fresh ? { ...destination, ...fresh } : destination;
+            if (inflight && inflight !== waited) {
+                waited = inflight;
+                const fresh = await inflight.catch(() => null);
+                if (token.cancelled) return destination;
+                if (fresh) return { ...destination, ...fresh };
+                // It brought nothing: the platform failed (still marked: the stored key below), or its Start was
+                // stopped before the platform was asked (unmarked: this Start refreshes the ingest itself).
+                continue;
+            }
+            // The refresh is over and wrote its key to the database, possibly after the caller read this row.
+            return await this._storedIngest(destination);
         }
         const marked = Date.now();
         this._ingestRefreshedAt.set(rkey, marked); // mark now so restarts don't re-run it
@@ -2311,35 +2321,43 @@ class RestreamManager extends EventEmitter {
             const cutoff = Date.now() - REFRESH_TTL;
             for (const [k, t] of this._ingestRefreshedAt) if (t < cutoff) this._ingestRefreshedAt.delete(k);
         }
-        try {
+        // In flight from the moment it is marked, so a Start that sees the mark always waits for its outcome.
+        const refresh = (async () => {
             const platformOAuth = require('../integrations/platform-oauth');
             const stream = streamId ? await db.getStreamById(streamId) : null;
             if (token.cancelled) {
                 // Cancelled before the platform was asked: the next Start refreshes the ingest itself, not the
                 // stored key this one skipped.
                 if (this._ingestRefreshedAt.get(rkey) === marked) this._ingestRefreshedAt.delete(rkey);
-                return destination;
+                return null;
             }
             const title = (stream && stream.title) || destination.name || 'OpenVibe.Live';
-            const refresh = (async () => {
-                const ingest = await platformOAuth.resolveIngestForConnection(conn, { title });
-                if (!ingest || !ingest.stream_key) return null;
-                await db.updateRestreamDestination(destination.id, {
-                    server_url: ingest.server_url, stream_key: ingest.stream_key, connection_id: conn.id,
-                });
-                console.log(`[Restream] Refreshed ${destination.platform} ingest from linked account for dest ${destination.id}`);
-                return { server_url: ingest.server_url, stream_key: ingest.stream_key };
-            })();
-            this._ingestRefreshing.set(rkey, refresh);
-            try {
-                const fresh = await refresh;
-                if (fresh) return { ...destination, ...fresh };
-            } finally {
-                if (this._ingestRefreshing.get(rkey) === refresh) this._ingestRefreshing.delete(rkey);
-            }
+            const ingest = await platformOAuth.resolveIngestForConnection(conn, { title });
+            if (!ingest || !ingest.stream_key) return null;
+            await db.updateRestreamDestination(destination.id, {
+                server_url: ingest.server_url, stream_key: ingest.stream_key, connection_id: conn.id,
+            });
+            console.log(`[Restream] Refreshed ${destination.platform} ingest from linked account for dest ${destination.id}`);
+            return { server_url: ingest.server_url, stream_key: ingest.stream_key };
+        })();
+        this._ingestRefreshing.set(rkey, refresh);
+        try {
+            const fresh = await refresh;
+            if (fresh) return { ...destination, ...fresh };
         } catch (e) {
             console.warn(`[Restream] Could not refresh ${destination.platform} ingest from connection:`, e.message);
+        } finally {
+            if (this._ingestRefreshing.get(rkey) === refresh) this._ingestRefreshing.delete(rkey);
         }
+        return destination;
+    }
+
+    /** The destination with the ingest stored now (a refresh may have replaced it after the row was read). */
+    async _storedIngest(destination) {
+        try {
+            const row = await require('../db/database').getRestreamDestinationById(destination.id);
+            if (row && row.server_url && row.stream_key) return { ...destination, server_url: row.server_url, stream_key: row.stream_key };
+        } catch { /* the row as read */ }
         return destination;
     }
 
