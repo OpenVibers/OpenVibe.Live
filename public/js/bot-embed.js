@@ -431,16 +431,20 @@
         const sendShape = () => {
             const v = typeof video === 'function' ? video() : video;
             if (v !== videoEl) {
-                if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
+                if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); videoEl.removeEventListener('transitionend', sendShape); }
                 videoEl = v || null;
-                if (videoEl && typeof videoEl.addEventListener === 'function') { videoEl.addEventListener('loadedmetadata', sendShape); videoEl.addEventListener('resize', sendShape); }
+                // transitionend: a surface is revealed from scale(1.03) (channel.css .is-revealed); its box is measured
+                // again once it has settled, not 2 s later.
+                if (videoEl && typeof videoEl.addEventListener === 'function') { videoEl.addEventListener('loadedmetadata', sendShape); videoEl.addEventListener('resize', sendShape); videoEl.addEventListener('transitionend', sendShape); }
             }
             // A JSMPEG stream draws its live picture on a canvas (12-23, plan 84): its decoder sets the canvas's size, so a
             // new picture size or the canvas shown again is said at once, as a video's own events do.
             const c = typeof canvas === 'function' ? canvas() : canvas;
             if (c !== canvasEl) {
                 if (canvasWatch) { canvasWatch.disconnect(); canvasWatch = null; }
+                if (canvasEl && typeof canvasEl.removeEventListener === 'function') canvasEl.removeEventListener('transitionend', sendShape);
                 canvasEl = c || null;
+                if (canvasEl && typeof canvasEl.addEventListener === 'function') canvasEl.addEventListener('transitionend', sendShape);
                 const MO = win.MutationObserver || (typeof MutationObserver === 'function' ? MutationObserver : null);
                 if (canvasEl && typeof MO === 'function') {
                     try { canvasWatch = new MO(sendShape); canvasWatch.observe(canvasEl, { attributes: true, attributeFilter: ['width', 'height', 'style'] }); } catch { canvasWatch = null; }
@@ -488,8 +492,9 @@
             if (shapeTimer && typeof win.clearInterval === 'function') win.clearInterval(shapeTimer);
             if (typeof win.removeEventListener === 'function') win.removeEventListener('resize', onWinResize);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', shapeLoad);
-            if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
+            if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); videoEl.removeEventListener('transitionend', sendShape); }
             if (canvasWatch) { canvasWatch.disconnect(); canvasWatch = null; }
+            if (canvasEl && typeof canvasEl.removeEventListener === 'function') canvasEl.removeEventListener('transitionend', sendShape);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onLoad);
             if (typeof win.removeEventListener === 'function') {
                 win.removeEventListener('ov:theme', onTheme);
