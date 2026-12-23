@@ -176,6 +176,8 @@ let server;
     assert.strictEqual(r.status, 200);
     assert.deepStrictEqual([sent[1].path, sent[1].body], ['/restream-places/cancel', { subject: { type: 'user', id: SUBJ } }]);
 
+    // The plan ran out (no plan in Billing's quote): buying is open again.
+    quote = { available: true, places: 10, offer: OFFER, plan: null };
     // Not enough Vibes: 402, said plainly, nothing more.
     client.request = async () => { throw new client.BillingCallError('refused', { status: 409, code: 'billing.insufficient_funds', detail: 'insufficient' }); };
     r = await call('POST', '/api/restream/places/buy', users[1], { offer: OFFER }, { 'idempotency-key': 'places-test-key-2' });
@@ -231,6 +233,104 @@ let server;
     assert.strictEqual(r.json.limit, 10, 'and that subject\'s places count');
     assert.strictEqual((await places.allowanceOf(users[1])).bought_places, 10);
     principal.serviceHeaders = realHeaders; global.fetch = realFetch;
+
+    // A Billing that charges like its restream places plan (ops/restream-places.js join): each new key charges once, a key
+    // it has seen answers its receipt, and a purchase while a plan runs sells another month on top.
+    const U4 = 504;
+    await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 'x', 'streamer')`).run(U4, `rs${U4}`, `rs${U4}`, `rs${U4}@x`);
+    await db.run('INSERT INTO restream_places (user_id, rank, places) VALUES (?, ?, ?)', [U4, 5001, 2]);
+    const SUBJ4 = 'usr_01JAB2C3D4E5F6G7H8J9K0FRTH';
+    identity.subjectOf = async () => SUBJ4;
+    client._reset(); places._memberCache.clear();
+    const bill = { charges: 0, plan: null, keys: new Map() };
+    const held4 = async () => ({ entitlements: bill.plan ? [{ kind: 'restream_places', scope: '10', active: true, expires_at: bill.plan.period_end }] : [] });
+    client.api.entitlements = held4;
+    client.api.restreamPlaces = async () => ({ available: true, offer: OFFER, plan: bill.plan });
+    const billing4 = async (method, path, o) => {
+        assert.strictEqual(path, '/restream-places');
+        if (bill.keys.has(o.idempotencyKey)) return bill.keys.get(o.idempotencyKey);
+        bill.charges += 1;
+        bill.plan = { places: 10, active: true, auto_renew: true, period_end: bill.plan ? '2027-02-20T00:00:00.000Z' : '2027-01-21T00:00:00.000Z' };
+        const out = { plan: { ...bill.plan } };
+        bill.keys.set(o.idempotencyKey, out);
+        return out;
+    };
+    client.request = billing4;
+    const buyAs = (key) => call('POST', '/api/restream/places/buy', U4, { offer: OFFER }, { 'idempotency-key': key });
+
+    // A tab that still shows the offer after the person bought it elsewhere (or a second click): refused, no second month.
+    r = await buyAs('places-tab-a-1');
+    assert.deepStrictEqual([r.status, bill.charges], [200, 1]);
+    r = await buyAs('places-tab-b-1');
+    assert.deepStrictEqual([r.status, r.json.code, bill.charges], [409, 'restream_places.already_bought', 1], 'no second charge while the plan runs');
+    assert.match(r.json.error, /until 2027-01-21\. Nothing was charged\.$/);
+    r = await buyAs('places-tab-a-1');
+    assert.deepStrictEqual([r.status, bill.charges, r.json.plan.period_end], [200, 1, '2027-01-21T00:00:00.000Z'], 'the same purchase again is its receipt');
+
+    // Two purchases at once with two keys (two tabs): one charge, the other refused. The first charge is held until the
+    // second purchase has either asked Billing whether a plan runs (it would hear "no") or is waiting for the first.
+    bill.plan = null; bill.charges = 0; places._memberCache.clear();
+    const realBuy = places.buy, realQuote = client.api.restreamPlaces;
+    let firstTail, secondIn, secondAsked;
+    const secondEntered = new Promise((res) => { secondIn = res; });
+    const secondQuoted = new Promise((res) => { secondAsked = res; });
+    let entries = 0, quotes = 0;
+    places.buy = (...args) => {
+        const out = realBuy(...args);
+        entries += 1;
+        if (entries === 1) firstTail = places._buying.get(U4); else secondIn();
+        return out;
+    };
+    client.api.restreamPlaces = async (...args) => { quotes += 1; if (quotes === 2) secondAsked(); return await realQuote(...args); };
+    client.request = async (method, path, o) => {
+        if (bill.charges === 0) {
+            await secondEntered;
+            if (places._buying.get(U4) === firstTail) await secondQuoted;
+        }
+        return await billing4(method, path, o);
+    };
+    const both = await Promise.all([buyAs('places-once-a'), buyAs('places-once-b')]);
+    places.buy = realBuy; client.api.restreamPlaces = realQuote; client.request = billing4;
+    assert.deepStrictEqual([both.map((x) => x.status).sort(), bill.charges], [[200, 409], 1], 'two at once charge once');
+
+    // Billing charged and its answer was lost: the paid places count at once (not after a minute of the old answer), and
+    // the retry of that purchase gets its receipt, never "nothing was charged" and never a second charge.
+    bill.plan = null; bill.charges = 0; places._memberCache.clear();
+    assert.strictEqual((await places.allowanceOf(U4)).limit, 2, 'before: the rank\'s places, held for a minute');
+    client.request = async (method, path, o) => { await billing4(method, path, o); throw new client.BillingCallError('unknown', { detail: 'timed out' }); };
+    r = await buyAs('places-lost-1');
+    assert.strictEqual(r.status, 504);
+    assert.strictEqual((await places.allowanceOf(U4)).limit, 10, 'charged without an answer: the places count now');
+    client.request = billing4;
+    r = await buyAs('places-lost-1');
+    assert.deepStrictEqual([r.status, bill.charges, r.json.limit], [200, 1, 10], 'the retry is the receipt');
+
+    // A read of the places that began before a purchase and ends after it is not kept for a minute.
+    bill.plan = null; bill.charges = 0; places._memberCache.clear();
+    let entered, release;
+    const inside = new Promise((res) => { entered = res; });
+    const gate = new Promise((res) => { release = res; });
+    client.api.entitlements = async () => {
+        client.api.entitlements = held4;
+        const before = await held4();
+        entered();
+        await gate;
+        return before;
+    };
+    const early = places.allowanceOf(U4);
+    await inside;
+    r = await buyAs('places-race-1');
+    assert.deepStrictEqual([r.status, r.json.limit], [200, 10]);
+    release();
+    assert.strictEqual((await early).limit, 2, 'that read saw no places');
+    assert.strictEqual((await places.allowanceOf(U4)).limit, 10, 'and its old answer was not kept');
+
+    // Billing cannot say whether a plan runs: no purchase on a guess, and it says nothing was charged.
+    bill.plan = null; bill.charges = 0;
+    client.api.restreamPlaces = async () => { throw new client.BillingCallError('unavailable', { status: 503, detail: 'GET /restream-places: 503' }); };
+    r = await buyAs('places-unread-1');
+    assert.deepStrictEqual([r.status, r.json.code, bill.charges], [503, 'billing_unavailable', 0], 'an unreadable plan is not "no plan"');
+    client.api.restreamPlaces = realQuote;
 
     Object.assign(client, { request: real.request });
     client.api.restreamPlaces = real.quote; client.api.rates = real.rates;

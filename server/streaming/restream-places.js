@@ -22,6 +22,9 @@ const db = require('../db/database');
 // The person is the subject a purchase charges (billing-client subjectFor: their network link, else Network's map).
 const MEMBER_PLACES = { plus: 5, pro: 10 };
 const memberCache = new Map();
+// Bumped by each purchase or stop: a read that began before one ends never stores its answer (it may predate the charge).
+const memberWrites = new Map();
+const forget = (userId) => { memberCache.delete(userId); memberWrites.set(userId, (memberWrites.get(userId) || 0) + 1); };
 const HELD_MS = 60_000;
 const UNREADABLE_MS = 5_000;
 const chargedSubject = async (userId) => {
@@ -33,6 +36,7 @@ const chargedSubject = async (userId) => {
 async function billingPlacesOf(userId, { billing = require('../monetization/billing-client').api, subjectOf = chargedSubject, nowMs = Date.now() } = {}) {
     const hit = memberCache.get(userId);
     if (hit && nowMs - hit.at < hit.ttl) return hit.value;
+    const writes = memberWrites.get(userId) || 0;
     const value = { plan: null, bought: 0, bought_until: null };
     let ttl = HELD_MS;
     try {
@@ -47,7 +51,7 @@ async function billingPlacesOf(userId, { billing = require('../monetization/bill
             }
         }
     } catch { value.plan = null; value.bought = 0; value.bought_until = null; ttl = UNREADABLE_MS; }
-    memberCache.set(userId, { value, at: nowMs, ttl });
+    if ((memberWrites.get(userId) || 0) === writes) memberCache.set(userId, { value, at: nowMs, ttl });
     return value;
 }
 const membershipOf = async (userId, opts) => (await billingPlacesOf(userId, opts)).plan;
@@ -169,17 +173,57 @@ function offerFromBody(v) {
     return { places: o.places, price_cents: o.price_cents, cost_bits: o.cost_bits, per: 'month' };
 }
 
-/** One Billing write for the person, journaled and keyed like every money action (billing-actions.perform). */
-async function placesWrite(req, action, path, extra) {
+/**
+ * One Billing write for the person, journaled and keyed like every money action (billing-actions.perform). Whatever the
+ * answer, even none (Billing may have charged before the answer was lost), the places are read from Billing again.
+ */
+async function placesWrite(req, action, path, extra, { key, sid } = {}) {
     const actions = require('../monetization/billing-actions');
     const billing = require('../monetization/billing-client');
-    const sid = await billing.subjectFor(req.user.id);
-    const { out } = await actions.perform({ action, path, body: { subject: billing.ref(sid), ...extra }, key: actions.actionKey(action, req),
-        liveUserId: req.user.id, liveRef: 'restream_places', trace: req.headers });
-    memberCache.delete(req.user.id);
-    return out;
+    const subject = sid || await billing.subjectFor(req.user.id);
+    try {
+        const { out } = await actions.perform({ action, path, body: { subject: billing.ref(subject), ...extra }, key: key || actions.actionKey(action, req),
+            liveUserId: req.user.id, liveRef: 'restream_places', trace: req.headers });
+        return out;
+    } finally {
+        forget(req.user.id);
+    }
 }
-const buy = (req, offer) => placesWrite(req, 'restream_places', '/restream-places', { offer, site: SITE });
+
+// One purchase a person at a time in this process, so the second of two at once sees the plan the first bought.
+const buying = new Map();
+async function oneAtATime(userId, fn) {
+    const run = (buying.get(userId) || Promise.resolve()).then(fn);
+    const tail = run.then(() => {}, () => {});
+    buying.set(userId, tail);
+    try { return await run; } finally { if (buying.get(userId) === tail) buying.delete(userId); }
+}
+
+/**
+ * Buy the offer the person saw. Billing sells another month to a person whose plan still runs (it extends the plan), and
+ * Live never offers that: a Buy from a tab that still shows the old offer, or a second click, would charge a second
+ * month. So a new purchase asks Billing first and is refused, nothing charged, while a plan runs. A retry of a purchase
+ * this key already sent goes on to Billing unchecked: Billing answers its receipt, never a second charge.
+ */
+async function buy(req, offer) {
+    return await oneAtATime(req.user.id, async () => {
+        const actions = require('../monetization/billing-actions');
+        const billing = require('../monetization/billing-client');
+        const key = actions.actionKey('restream_places', req);
+        const sid = await billing.subjectFor(req.user.id);
+        const sent = await db.get('SELECT status FROM billing_actions WHERE idempotency_key = ?', [key]);
+        if (!sent || sent.status === 'refused') {
+            const q = await billing.api.restreamPlaces(sid, { trace: req.headers });
+            const plan = q && q.plan && q.plan.active ? q.plan : null;
+            if (plan) {
+                const day = String(plan.period_end || '').slice(0, 10);
+                throw new billing.BillingCallError('refused', { status: 409, code: 'restream_places.already_bought',
+                    detail: `You already have your places${day ? ` until ${day}` : ''}. Nothing was charged.` });
+            }
+        }
+        return await placesWrite(req, 'restream_places', '/restream-places', { offer, site: SITE }, { key, sid });
+    });
+}
 const stop = (req) => placesWrite(req, 'restream_places_cancel', '/restream-places/cancel', {});
 
-module.exports = { placesForRank, limitOf, allowanceOf, say, membershipOf, offerFor, offerFromBody, buy, stop, CAP, NOT_YET, _memberCache: memberCache };
+module.exports = { placesForRank, limitOf, allowanceOf, say, membershipOf, offerFor, offerFromBody, buy, stop, CAP, NOT_YET, _memberCache: memberCache, _buying: buying };
