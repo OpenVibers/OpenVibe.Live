@@ -114,6 +114,16 @@ const auto = require('../server/streaming/auto-title');
         const bare = async () => { await db.run('UPDATE streams SET title = ? WHERE id = ?', ['changed again mid-check', sid2]); };
         assert.strictEqual(await auto.runFor(stale, { llm: say('wiring the garage lights', bare), wordFilter: null, now, styles: [] }), 'streamer-edited');
         assert.strictEqual((await s2()).title, 'changed again mid-check', 'the conditional write leaves a changed title alone');
+        // The Go Live page's edit (PUT /managed/:id) writes the slot's title, then its history row: when the run checks
+        // between the two (or the best-effort row is never written), the slot's new title must still not be overwritten,
+        // and the live title not changed for it.
+        await old();
+        const slotEdit = async () => { await db.updateManagedStream(ms2, uid, { title: 'slot title typed mid-check' }); };
+        const before = (await s2()).title;
+        assert.strictEqual(await auto.runFor(await s2(), { llm: say('wiring the garage lights', slotEdit), wordFilter: null, now, styles: [] }), 'streamer-edited', "a slot edit during the check wins");
+        assert.strictEqual((await db.getManagedStreamById(ms2)).title, 'slot title typed mid-check', "no stale overwrite of the slot's title");
+        assert.strictEqual((await s2()).title, before, 'and the live title is left as it was');
+        assert.strictEqual((await auto.historyOf({ msId: ms2, limit: 1 }))[0].title !== 'wiring the garage lights', true, 'nothing kept as written');
     }
     console.log('auto title: a start title in their style, then what is happening, their edits win, every title kept');
     process.exit(0);

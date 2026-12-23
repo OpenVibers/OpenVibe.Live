@@ -176,13 +176,22 @@ async function titleFor({ slot, stream, userId, instructions, start }, deps = {}
     return t;
 }
 
+const STALE = Symbol('title changed meanwhile');
+
 /** Put a title on the slot and its live stream, mirror it where the slot mirrors titles, and keep it. Only over the
- * title the run started from: a title changed meanwhile (the streamer's edit) stays, and nothing is written. */
+ * titles the run started from, the stream's and the slot's, in one transaction: a title changed meanwhile (the
+ * streamer's edit on the stream, or on the slot from the Go Live page) stays, and nothing is written. */
 async function apply({ stream, slot, title, source }) {
     const d = db();
-    const put = await d.run("UPDATE streams SET title = ? WHERE id = ? AND COALESCE(title, '') = ?", [title, stream.id, stream.title || '']);
-    if (!put || !put.changes) return false;
-    await d.updateManagedStream(slot.id, slot.user_id, { title });
+    try {
+        await d.tx(async () => {
+            const put = await d.run("UPDATE streams SET title = ? WHERE id = ? AND COALESCE(title, '') = ?", [title, stream.id, stream.title || '']);
+            if (!put || !put.changes) throw STALE;
+            const own = await d.run("UPDATE managed_streams SET title = ?, updated_at = ov_now() WHERE id = ? AND user_id = ? AND COALESCE(title, '') = ?",
+                [title, slot.id, slot.user_id, slot.title || '']);
+            if (!own || !own.changes) throw STALE;
+        });
+    } catch (err) { if (err === STALE) return false; throw err; }
     try {
         const rs = await d.getRobotStreamerIntegrationForStream(slot.user_id, slot.id);
         if (rs && rs.token && rs.robot_id) require('../integrations/robotstreamer-service').syncRobotName(rs, title).catch(() => {});
