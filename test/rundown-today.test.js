@@ -177,5 +177,40 @@ const today = require('../server/rundown/today');
     assert.deepStrictEqual(await today.refresh(date, { now: now + 70 * 60000, ai: noAi }), await today.get(date), 'a served card waits for a newer take as before');
     assert.strictEqual(calls, 0);
 
+    // 12-23: staff hide a whole episode (rundown_episodes.status 'hidden'); its takes stay 'live'. The card is withheld
+    // (highlightCredits), so the rewrite must read the takes the card may be served from, not the day list that still
+    // carries that episode: else every half hour the AI is fed the hidden episode, writes a card that is withheld again,
+    // and the Rundown has no Today card for the rest of the day.
+    const ann = await mk('annhidden', 'Ann');
+    const annStream = Number((await db.createStream({ user_id: ann, title: 'Builds', category: 'Science & Technology', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Builds', ?, 'live')`, [annStream, ann, `${date} 17:00:00`]);
+    const annTake = Number((await db.get(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        VALUES (?, ?, NULL, 0, 40, 'Build', 'ann fixed a build live.', 'Ann take', 4, '[]', NULL, ?, 'live') RETURNING id`, [annStream, ann, `${date} 17:00:00`])).id);
+    const seen = [];
+    const writer = (headline) => async (_task, input) => { seen.push(input.takes.map((t) => t.take_id)); return { headline, summary: 'A day of fridges and builds.', highlights: [] }; };
+    const withAnn = await today.refresh(date, { now: now + 101 * 60000, ai: writer('Fridges and builds') });
+    assert.ok(withAnn.take_ids.includes(annTake), 'the new take is read');
+    assert.ok(await today.get(date), 'and the card is served');
+    await require('../server/rundown/read').hide('episode', annStream);
+    assert.strictEqual(await today.get(date), null, 'a hidden episode withholds the card');
+    const rewrittenWithout = await today.refresh(date, { now: now + 132 * 60000, ai: writer('Fridges only') });
+    assert.ok(!seen[seen.length - 1].includes(annTake), 'the AI is not given a take of the hidden episode');
+    assert.ok(rewrittenWithout && !rewrittenWithout.take_ids.includes(annTake), 'the rewrite leaves the hidden episode out');
+    assert.strictEqual((await today.get(date)).headline, 'Fridges only', 'and the card is served again');
+    const writes = seen.length;
+    await today.refresh(date, { now: now + 163 * 60000, ai: writer('Again') });
+    assert.strictEqual(seen.length, writes, 'no rewrite every half hour while the episode stays hidden');
+    // A failed check of the stored card's takes is not "withheld": the job writes nothing and the served card stays.
+    const dayMod = require('../server/rundown/day');
+    const realCredits = dayMod.highlightCredits;
+    const kept = await db.getSetting(today.KEY(date));
+    dayMod.highlightCredits = async (d, list) => (list.includes(annTake) ? realCredits(d, list) : Promise.reject(new Error('pool timeout')));
+    try {
+        await today.refresh(date, { now: now + 200 * 60000, ai: writer('From a failed lookup') }).catch(() => null);
+    } finally { dayMod.highlightCredits = realCredits; }
+    assert.strictEqual(seen.length, writes, 'a failed lookup asks the AI nothing');
+    assert.strictEqual(await db.getSetting(today.KEY(date)), kept, 'and the served card is not rewritten');
+    assert.strictEqual((await today.get(date)).headline, 'Fridges only');
+
     console.log('rundown today card: cadence, storage, filter and render OK');
 })().catch((e) => { console.error(e); process.exit(1); });

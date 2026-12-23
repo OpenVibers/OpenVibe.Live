@@ -40,7 +40,13 @@ const clamp = (t, n) => {
 };
 const takeUrl = (streamId, takeId) => `/rundown/e/${Number(streamId)}#rd-take-${Number(takeId)}`;
 
-/** Today's public takes, oldest first, up to MAX_FETCH (the day endpoint's own audience rule). */
+/**
+ * Today's public takes, oldest first, up to MAX_FETCH (the day endpoint's own audience rule), less any take the card
+ * could not be served with (withNames: highlightCredits also leaves out a take whose episode staff hid or its streamer
+ * took out). 12-23: the day list still carries a hidden episode's takes, so a card withheld for one was rewritten from
+ * it every half hour, the AI fed the hidden episode each time, and every new card withheld again. A failed lookup
+ * throws: it is not read as "all public".
+ */
 async function takesFor(date) {
     const out = [];
     let offset = 0, total = 0, got = 0;
@@ -51,7 +57,11 @@ async function takesFor(date) {
         got = page.all.length;
         offset += got;
     } while (got === 100 && out.length < Math.min(total, MAX_FETCH));
-    return { takes: out, total };
+    const ids = takeIds(out);
+    const servable = new Set((ids.length ? await day.highlightCredits(date, ids) : [])
+        .filter((row) => row && row.username).map((row) => Number(row.id)));
+    const takes = out.filter((t) => servable.has(Number(t.id)));
+    return { takes, total: Math.max(0, total - (out.length - takes.length)) };
 }
 
 /** Up to max takes, across the whole day (first and last kept), in time order. */
@@ -156,13 +166,14 @@ function takeIds(items) {
  * from, not only its three highlights, so the card is served (JSON and server-rendered alike) only while every one of
  * them is still there and public: one withdrawn or deleted take withholds the whole card until the desk writes the next.
  */
-async function withNames(card) {
+async function withNames(card, { strict = false } = {}) {
     if (!card) return null;
     const hs = Array.isArray(card.highlights) ? card.highlights : [];
     if (!Array.isArray(card.take_ids) || !card.take_ids.length) return null;
     const ids = [...new Set([...card.take_ids, ...hs.map((h) => h && h.take_id)].map(Number))];
     if (ids.some((n) => !Number.isInteger(n) || n <= 0)) return null;
-    const rows = await day.highlightCredits(card.date, ids).catch(() => null);
+    // A reader gets no card when the lookup fails; the job (strict) stops instead of reading the failure as "withheld".
+    const rows = strict ? await day.highlightCredits(card.date, ids) : await day.highlightCredits(card.date, ids).catch(() => null);
     if (!rows || rows.length !== ids.length || rows.some((row) => !row.username)) return null;
     const byTake = new Map(rows.map((row) => [Number(row.id), row]));
     return { ...card, highlights: hs.map((h) => {
@@ -217,7 +228,7 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     const latest = takes.reduce((n, t) => Math.max(n, Number(t.id) || 0), 0);
     // Withdrawal affects publication, but does not reset the writing budget.
     const stored = await storedCard(date);
-    const shown = await withNames(stored);
+    const shown = await withNames(stored, { strict: true });
     if (!force && !isDue(stored, { now, total, latest_take_id: latest, withheld: !!stored && !shown })) return shown;
     const sample = sampleTakes(takes);
     const input = cardInput(date, sample);
