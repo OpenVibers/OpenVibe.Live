@@ -493,7 +493,8 @@ class RobotStreamerService {
      * Save a slot's settings. RobotStreamer is asked again only when something it must check
      * changed: a new token, a different robot, or enabling a slot that is not configured yet.
      * Both settings forms resend the slot's current robot ID with every save, so an unchanged
-     * token or robot is a metadata save (enabled / mirror_chat), not a validation.
+     * token or robot is a metadata save (enabled / mirror_chat), not a validation, unless the
+     * slot stays enabled with a pair never checked (no last_validated_at: Login stored a new token).
      * `opts.revalidate` forces the check (the login route, which has just stored a fresh token);
      * `opts.beforeUpstream` is passed to validateConfiguration. `validated` says whether the
      * check ran: `integration.available_robots` is only meaningful when it did.
@@ -513,7 +514,7 @@ class RobotStreamerService {
             || (!!providedToken && providedToken !== String(existing?.token || ''))
             || (!!providedRobot && providedRobot !== String(existing?.robot_id || ''))
             || (!existing && updates.enabled)
-            || (!!updates.enabled && (!existing?.token || !existing?.robot_id));
+            || (!!updates.enabled && (!existing?.token || !existing?.robot_id || !existing?.last_validated_at));
 
         let availableRobots = [];
         if (needsValidation) {

@@ -204,11 +204,16 @@ router.post('/integration/login', requireAuth, async (req, res) => {
 
         const login = await robotStreamerService.loginWithCredentials(req.body?.user_name, req.body?.password);
 
-        // Persist the fetched token (write-only) so the user never has to paste it.
+        // Persist the fetched token (write-only) so the user never has to paste it. A token other
+        // than the stored one was never checked with the slot's robot: clear last_validated_at so
+        // the next enabling save asks RobotStreamer about the new pair (the forms resend the
+        // unchanged robot, which alone would not count as a change).
+        const before = await db.getRobotStreamerIntegrationBySlot(req.user.id, slotId);
         await db.upsertRobotStreamerIntegration(req.user.id, {
             token: login.token,
             owner_id: login.user_id || undefined,
             owner_name: login.user_name || undefined,
+            last_validated_at: String(before?.token || '') === String(login.token) ? undefined : null,
         }, slotId);
 
         // If the account has exactly one robot, fully configure + validate it now so

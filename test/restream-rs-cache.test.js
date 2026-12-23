@@ -6,6 +6,8 @@
  * list; Validate/Save/Login lists win over a slower GET; a provider refusal is never cached.
  * Review round 3: a list that could not be read is "unavailable", never a confirmed empty list, and
  * never replaces a confirmed one in either order (server answers, the Go Live sheet, the broadcast panel).
+ * Review round 4: a token Login stored for another account is checked with the slot's unchanged robot
+ * on the next enabling save (the forms resend that robot); a refusal enables nothing.
  *   node test/restream-rs-cache.test.js  (via ov test)
  */
 'use strict';
@@ -161,7 +163,7 @@ const check = (name, fn) => { try { fn(); console.error('ok - ' + name); } catch
     // (1) Both forms resend the unchanged robot ID; disabled "false"/"0" payloads; only real checks count.
     {
         const p = await person();
-        const s1 = await p.slot('a', { token: 'tok3', robot_id: '50', enabled: 1 });
+        const s1 = await p.slot('a', { token: 'tok3', robot_id: '50', enabled: 1, last_validated_at: new Date().toISOString() });
         await p.as('GET', `/integration?managed_stream_id=${s1}`);
         await p.fillBucket();
         const before = pageLoads;
@@ -552,6 +554,60 @@ const check = (name, fn) => { try { fn(); console.error('ok - ' + name); } catch
                 assert.equal(b.shown(), 'Confirmed');
             });
         }
+    }
+
+    // ── login-token-then-unchanged-robot-save (review round 4) ──
+    // Login stores the new account's token without checking it against the slot's robot. The forms
+    // then resend that unchanged robot: the save must still ask RobotStreamer about the new pair
+    // (counted against the bucket), and a refusal must neither enable nor mark the slot validated.
+    {
+        const T = 'login-token-then-unchanged-robot-save';
+        const p = await person();
+        const s1 = await p.slot('a', { token: 'tok-account-a', robot_id: '42', last_validated_at: new Date().toISOString(), stream_name: 'A robot' });
+        const login = await p.as('POST', '/integration/login', { managed_stream_id: s1, user_name: 'b', password: 'p' });
+        const afterLogin = await db.getRobotStreamerIntegrationBySlot(p.id, s1);
+        const seen = [];
+        loadPlan.push((t, r) => { seen.push(`${t}:${r}`); return { error: 'this token cannot load robot 42' }; });
+        const refused = await p.as('PUT', '/integration', { managed_stream_id: s1, token: '', robot_input: '42', enabled: true });
+        const rowRefused = await db.getRobotStreamerIntegrationBySlot(p.id, s1);
+        check(`${T}: login keeps the token but marks the pair unchecked`, () => {
+            assert.equal(login.status, 200, JSON.stringify(login.body));
+            assert.equal(afterLogin.token, 'tok');
+            assert.equal(afterLogin.robot_id, '42');
+            assert.equal(afterLogin.last_validated_at, null, 'the old account\'s validation does not cover the new token');
+        });
+        check(`${T}: the save checks the new token with the unchanged robot; a refusal enables nothing`, () => {
+            assert.deepEqual(seen, ['tok:42']);
+            assert.equal(refused.status, 400, JSON.stringify(refused.body));
+            assert.ok(!rowRefused.enabled);
+            assert.equal(rowRefused.last_validated_at, null);
+        });
+        const ok = await p.as('PUT', '/integration', { managed_stream_id: s1, token: '', robot_input: '42', enabled: true });
+        const rowOk = await db.getRobotStreamerIntegrationBySlot(p.id, s1);
+        const before = pageLoads;
+        const meta = await p.as('PUT', '/integration', { managed_stream_id: s1, token: '', robot_input: '42', mirror_chat: false });
+        check(`${T}: once checked, the pair saves enabled and later form saves are metadata again`, () => {
+            assert.equal(ok.status, 200, JSON.stringify(ok.body));
+            assert.ok(rowOk.enabled);
+            assert.ok(rowOk.last_validated_at);
+            assert.equal(meta.status, 200);
+            assert.equal(pageLoads, before);
+        });
+        const relogin = await p.as('POST', '/integration/login', { managed_stream_id: s1, user_name: 'b', password: 'p' });
+        const rowRelogin = await db.getRobotStreamerIntegrationBySlot(p.id, s1);
+        check(`${T}: logging in again to the same account (same token) keeps the validation`, () => {
+            assert.equal(relogin.status, 200);
+            assert.equal(rowRelogin.last_validated_at, rowOk.last_validated_at);
+        });
+        const p2 = await person();
+        const s2 = await p2.slot('a', { token: 'tok-account-a', robot_id: '42', last_validated_at: new Date().toISOString(), enabled: 1 });
+        await p2.as('POST', '/integration/login', { managed_stream_id: s2, user_name: 'b', password: 'p' });
+        await p2.fillBucket();
+        const off = await p2.as('PUT', '/integration', { managed_stream_id: s2, token: '', robot_input: '42', enabled: false });
+        check(`${T}: switching an unchecked slot off needs no check (200 with a full bucket)`, () => {
+            assert.equal(off.status, 200, JSON.stringify(off.body));
+            assert.equal(off.body.integration.enabled, false);
+        });
     }
 
     server.close();
