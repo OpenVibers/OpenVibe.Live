@@ -48,6 +48,7 @@ let _repeated = { at: 0, set: new Set() };
 let _langs = new Map();          // user id → { at, set } of the languages they speak
 const OWN_LANGUAGE_SHARE = 0.1;  // a language is theirs at 10% of their lines or more
 let _announced = [];
+let _unanswered = new Map();     // batch key → asks in a row whose answer was lost (startBatch)
 let _busy = false;
 let _job = null;
 
@@ -457,14 +458,14 @@ async function applyEpisode(streamId, ctx, out) {
     if (!title || filters.addsAccusation(`${out.title} ${out.logline || ''}`, source) || filters.privateDetail(`${out.title} ${out.logline || ''}`)) { await setProgress(stream.id, ctx.read_to_sec, 1); return { called: true, failed: true }; }
     const chapters = (out.chapters || []).map((c) => ctx.sentIds[c.index] ? { sec: ctx.secs[c.index], title: clean(c.title, 60), segment_id: ctx.sentIds[c.index] } : null).filter((c) => c && c.title);
     const rewrite = !!await db.get('SELECT 1 FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
-    // The checks above and the write are one statement: a delete (its takes, the write-up, the account) or an opt-out
-    // landing while the answer is applied leaves nothing behind, and nothing is pictured or announced.
+    // The checks above and the write are one statement: a delete (its takes, the write-up, the account), a take taken
+    // down or an opt-out landing while the answer is applied leaves nothing behind, and nothing is pictured or announced.
     const sent = ctx.sentIds.map(Number);
     const wrote = await db.get(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, chapters_json, vod_id, minutes, aired_at)
         SELECT ?::bigint, ?::bigint, ?::text, ?::text, ?::text, ?::text, ?::bigint, ?::integer, ?::text
         WHERE NOT EXISTS (SELECT 1 FROM rundown_deleted WHERE stream_id = ?::bigint)
           AND NOT EXISTS (SELECT 1 FROM arena_opt_outs WHERE user_id = ?::bigint)
-          AND (SELECT COUNT(*) FROM rundown_segments WHERE id = ANY(?::bigint[])) = ?::integer
+          AND (SELECT COUNT(*) FROM rundown_segments WHERE id = ANY(?::bigint[]) AND status = 'live') = ?::integer
         ON CONFLICT (stream_id) DO UPDATE SET title = excluded.title, logline = excluded.logline, recap = excluded.recap,
         chapters_json = excluded.chapters_json, vod_id = excluded.vod_id, minutes = excluded.minutes RETURNING stream_id`,
     [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), ctx.vod, ctx.minutes, ctx.aired_at,
@@ -530,14 +531,15 @@ async function topicWork(topicId) {
 }
 
 /**
- * Every take an answer was written from is still there. Deleted is deleted (server/rundown/delete.js): a take deleted
- * while its topic's rewrite was out (its streamer, its VOD, its stream or account deleted) must not come back on the
- * page, nor be sent to AI again.
+ * Every take an answer was written from is still there and still shown. Deleted is deleted (server/rundown/delete.js):
+ * a take deleted while its topic's rewrite or its episode was out (its streamer, its VOD, its stream or account
+ * deleted) must not come back on the page, nor be sent to AI again. A take staff took down (hidden) or its streamer's
+ * opt-out put away ('out') since counts as gone too: the ordinary path only ever writes from live takes.
  */
 async function takesKept(ctx) {
     const sent = ((ctx && ctx.sentIds) || []).map(Number);
     if (!sent.length) return false;
-    const row = await db.get('SELECT COUNT(*) AS n FROM rundown_segments WHERE id = ANY(?)', [sent]);
+    const row = await db.get("SELECT COUNT(*) AS n FROM rundown_segments WHERE id = ANY(?) AND status = 'live'", [sent]);
     return Number(row && row.n) === sent.length;
 }
 
@@ -595,7 +597,13 @@ const BATCH = {
 function batchOn(kind) { return /^(1|on|true|yes)$/i.test(String(process.env[BATCH[kind].env] || '').trim()); }
 const jsonOf = (v) => (typeof v === 'string' ? parseJson(v, {}) : v || {});
 
-/** Queue one topic rewrite or episode in the batch class. → the caller's result, or null: the batch was refused (fall back now). */
+/**
+ * Queue one topic rewrite or episode in the batch class. → the caller's result, or null: the batch was refused (fall
+ * back now). The run is attributed to whom the ordinary call would attribute it (the streamer, for an episode).
+ * When AI's answer to the ask is lost (no answer, a timeout, a 5xx, an answer without a run), AI may have queued the
+ * run anyway: no second run is started now. The next pass asks again under the same key, so AI hands back the run it
+ * made; only after MAX_FAILS such asks in a row does the item fall back to the ordinary call.
+ */
 async function startBatch(kind, itemId, work, userId) {
     const { workflow, apply } = BATCH[kind];
     const prior = await db.get('SELECT status, attempts FROM rundown_ai_jobs WHERE kind = ? AND item_id = ?', [kind, itemId]);
@@ -605,8 +613,18 @@ async function startBatch(kind, itemId, work, userId) {
     const key = `rundown:${kind}:${itemId}:${hash}:${attempt}`;
     const aiService = require('../ai/ai-service');
     _calls.push(Date.now());
-    const r = await aiService.run(workflow, work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, options: { latency: 'batch', deadline_hours: BATCH_DEADLINE_H } });
-    if (!r) return null;
+    const outcome = {};
+    const r = await aiService.run(workflow, work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, attribution: aiService.ownerRef(userId), outcome,
+        options: { latency: 'batch', deadline_hours: BATCH_DEADLINE_H } });
+    if (!r) {
+        const refused = outcome.status >= 400 && outcome.status < 500;
+        const lost = (_unanswered.get(key) || 0) + 1;
+        if (refused || lost >= MAX_FAILS) { _unanswered.delete(key); return null; }
+        _unanswered.set(key, lost);
+        if (_unanswered.size > 256) _unanswered.delete(_unanswered.keys().next().value);
+        return { called: true, failed: true };
+    }
+    _unanswered.delete(key);
     if (!OPEN.has(r.status)) {
         // Answered at once (a cached answer): apply it now. Ended without one: the ordinary call, once.
         const out = aiService.usable(r);
@@ -625,9 +643,10 @@ async function startBatch(kind, itemId, work, userId) {
 }
 
 /** The one fallback: the ordinary background run under its own key, not metered here (metered after its claim). */
-async function fallbackRun(workflow, input, idempotencyKey) {
+async function fallbackRun(workflow, input, idempotencyKey, userId) {
     _calls.push(Date.now());
-    return await require('../ai/ai-service').run(workflow, input, { pollMs: AI_WAIT_MS, idempotencyKey });
+    const aiService = require('../ai/ai-service');
+    return await aiService.run(workflow, input, { pollMs: AI_WAIT_MS, idempotencyKey, attribution: aiService.ownerRef(userId) });
 }
 
 /** Collect the open batch runs: apply each answer once, fall back once. → { topics, episodes, calls } (calls: fallbacks sent). */
@@ -681,7 +700,7 @@ async function collectBatches(maxCalls) {
         if (!await takesKept(jsonOf(job.context))) { await claim(job, 'fallback', 'failed'); continue; }
         // The one fallback (a restart while it ran resumes it here with the same key: the same run, not a second).
         done.calls++;
-        const r = await fallbackRun(spec.workflow, jsonOf(job.input), `${job.run_key}:fallback`);
+        const r = await fallbackRun(spec.workflow, jsonOf(job.input), `${job.run_key}:fallback`, await spec.owner(itemId));
         const out = aiService.usable(r);
         if (!await claim(job, 'fallback', out ? 'done' : 'failed')) {
             // Cancelled while it ran (its takes were deleted): paid for, so metered; never applied.
@@ -757,4 +776,4 @@ function start() {
 }
 function stop() { if (typeof _job === 'function') _job(); _job = null; }
 
-module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); } } };
+module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); _unanswered = new Map(); } } };

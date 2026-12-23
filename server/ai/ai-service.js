@@ -56,7 +56,10 @@ let _lastProblem = null;
 function lastProblem() { return _lastProblem; }
 const RESTING = { code: 'ai.resting', detail: 'AI is resting for a moment' };
 
-async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false } = {}) {
+// outcome (optional): its status is set to AI's HTTP status, or 0 when no answer came (no request sent, a network error,
+// a timeout), so a caller can tell a refusal (AI answered: nothing was made) from an unknown outcome (it may have been).
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false, outcome = null } = {}) {
+    if (outcome) outcome.status = 0;
     let headers;
     try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); return null; }
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
@@ -71,11 +74,12 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
             signal: AbortSignal.timeout(timeoutMs),
         });
     } catch (e) { warn(`${method} ${path} failed: ${e.message}`); return null; }
+    if (outcome) outcome.status = res.status;
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
         if (guard && !await guard()) return null;
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true, guard, { runNotFound });
+        return await _fetchJson(method, path, body, timeoutMs, true, guard, { runNotFound, outcome });
     }
     // AI's own answer that it has no such run (run.not_found), for a caller that keeps run ids: not an outage.
     if (runNotFound && res.status === 404 && json && json.code === 'run.not_found') return { runNotFound: true };
@@ -94,9 +98,10 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
  * Run a workflow and wait for it. Returns the run object (any terminal status) or null.
  * opts: { target, attribution, idempotencyKey, waitMs (default 60s), timeoutMs, options }
  * options are the run's own options, e.g. { latency: 'batch', deadline_hours } (with waitMs 0 the queued run comes
- * back at once; the caller keeps its id and collects the answer later with getRun).
+ * back at once; the caller keeps its id and collects the answer later with getRun). outcome: { status } of the create
+ * call (see _fetchJson), for a caller that must not start a second run when the first one's answer was lost.
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null } = {}) {
+async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, outcome = null } = {}) {
     if (!enabled()) return null;
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
@@ -106,7 +111,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
         options: options || undefined,
-    }, wait + 15000, false, guard);
+    }, wait + 15000, false, guard, { outcome });
     let r = created && created.run;
     if (!r) return null;
     // Still queued/running after the wait: poll (the service caps a wait at 60 s; pollMs keeps polling longer,

@@ -35,6 +35,9 @@ const runs = new Map();
 const byKey = new Map();
 const posts = [];
 let created = 0;
+let loseBatchReply = 0;   // the next N batch asks: AI makes the run, the reply is lost (a 502 from the proxy)
+let refuseBatch = false;  // AI refuses the batch class (429)
+let downBatch = 0;        // the next N batch asks: a 503 before anything is made
 const answer = (body) => ({ title: `Episode of ${body.input.title}`, logline: 'A night of takes.', recap: `${body.input.segments.length} takes.\n\nThen more.`, chapters: [{ index: 0, title: 'Opening' }] });
 const ai = http.createServer((req, res) => {
     let raw = '';
@@ -58,6 +61,8 @@ const ai = http.createServer((req, res) => {
         posts.push({ url: req.url, body });
         if (body.idempotency_key && byKey.has(body.idempotency_key)) return reply(200, { run: runs.get(byKey.get(body.idempotency_key)) });
         const batch = body.options && body.options.latency === 'batch';
+        if (batch && refuseBatch) return reply(429, { code: 'quota.exceeded', detail: 'no batch today' });
+        if (batch && downBatch > 0) { downBatch--; return reply(503, { code: 'unavailable' }); }
         created++;
         const id = `run_${String(created).padStart(26, '0')}`;
         const r = batch
@@ -65,6 +70,7 @@ const ai = http.createServer((req, res) => {
             : { id, status: 'succeeded', synthetic: false, workflow: { key: body.workflow, version: 1 }, output: answer(body), provenance: { model: 'm-ordinary' }, usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.002 } };
         runs.set(id, r);
         if (body.idempotency_key) byKey.set(body.idempotency_key, id);
+        if (batch && loseBatchReply > 0) { loseBatchReply--; return reply(502, { code: 'bad_gateway' }); }
         return reply(batch ? 202 : 200, { run: r });
     });
 });
@@ -114,6 +120,8 @@ const ai = http.createServer((req, res) => {
         const off = await stream('Fridges');
         assert.deepStrictEqual(await desk.writeEpisode(await streamRow(off), await userRow()), { called: true, episode: true });
         assert.strictEqual(runPosts()[0].body.options, undefined, 'no batch class while the switch is off');
+        const owner = { service: 'live', type: 'user', id: String(user.id) };
+        assert.deepStrictEqual(runPosts()[0].body.attribution, owner, 'the ordinary run is attributed to the streamer');
         assert.strictEqual((await episode(off)).title, 'Episode of Fridges');
         assert.ok(await picture(off), 'the picture is queued');
         assert.strictEqual(linesFor(off).length, 1, 'announced');
@@ -132,6 +140,7 @@ const ai = http.createServer((req, res) => {
         assert.deepStrictEqual(start.body.options, { latency: 'batch', deadline_hours: 3 }, 'the batch class with a 3 h deadline');
         assert.ok(/[?&]wait=0\b/.test(start.url), 'the desk does not wait for a batch run');
         assert.ok(new RegExp(`^rundown:episode:${queued}:[0-9a-f]{16}:1:batch$`).test(start.body.idempotency_key), start.body.idempotency_key);
+        assert.deepStrictEqual(start.body.attribution, owner, 'the batch run is attributed to the streamer, as the ordinary one is');
         let row = await job(queued);
         assert.strictEqual(row.status, 'pending');
         assert.strictEqual(row.run_id, runs.get(byKey.get(start.body.idempotency_key)).id);
@@ -182,6 +191,7 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(fb.options, undefined, 'the fallback is the ordinary class');
         assert.strictEqual(fb.idempotency_key, `${row.run_key}:fallback`);
         assert.deepStrictEqual(fb.input, row.input, 'the fallback sends the same input the batch had');
+        assert.deepStrictEqual(fb.attribution, owner, 'the fallback is attributed to the streamer');
         assert.strictEqual((await episode(expired)).title, 'Episode of Boxing');
         assert.strictEqual(linesFor(expired).length, 1);
 
@@ -286,6 +296,66 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(await episode(rc), undefined, 'a write-up deleted mid-apply does not come back');
         assert.strictEqual(await picture(rc), undefined, 'nor its picture');
         assert.strictEqual(linesFor(rc).length, 0, 'nor is it announced');
+
+        // ── 12. Staff take a take down while it waits: the answer is dropped, and the desk asks again from what is shown ──
+        const hd = await stream('Taken down');
+        restart();
+        await desk.writeEpisode(await streamRow(hd), await userRow());
+        row = await job(hd);
+        let shown = (await db.all('SELECT id FROM rundown_segments WHERE stream_id = ? ORDER BY start_sec', [hd])).map((x) => Number(x.id));
+        await read.hide('segment', shown[1]);
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { title: 'From a hidden take', logline: 'x', recap: 'x', chapters: [{ index: 1, title: 'Hidden' }] }, provenance: { model: 'm-batch-ep' }, usage: { cost_usd: 0.001 } });
+        restart();
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 }, 'an answer written from a take taken down is not applied');
+        assert.strictEqual(await episode(hd), undefined, 'the hidden take is not written up');
+        assert.strictEqual(linesFor(hd).length, 0, 'nor announced');
+        assert.strictEqual(await progress(hd), 0, 'the stream is written up again');
+        await desk.tick();
+        row = await job(hd);
+        assert.strictEqual(row.status, 'pending', 'asked again');
+        assert.deepStrictEqual(row.input.segments.map((x) => x.title), ['Taken down take 1'], 'from the take still shown');
+
+        // ── 13. ...and when the batch expires instead, the taken-down take's words are not sent by the fallback ──
+        const hx = await stream('Taken down, expired');
+        restart();
+        await desk.writeEpisode(await streamRow(hx), await userRow());
+        row = await job(hx);
+        shown = (await db.all('SELECT id FROM rundown_segments WHERE stream_id = ? ORDER BY start_sec', [hx])).map((x) => Number(x.id));
+        await read.hide('segment', shown[1]);
+        runs.get(row.run_id).status = 'expired';
+        restart();
+        before = runPosts().length;
+        await desk.collectBatches(4);
+        assert.strictEqual(runPosts().length, before, 'no fallback with a taken-down take\'s words');
+        assert.strictEqual(await episode(hx), undefined);
+        assert.strictEqual((await job(hx)).status, 'failed');
+
+        // ── 14. AI made the batch run but its reply was lost: no second (ordinary) run; the next pass gets the same run ──
+        const lost = await stream('Lost reply');
+        restart();
+        const made = created;
+        loseBatchReply = 1;
+        assert.deepStrictEqual(await desk.writeEpisode(await streamRow(lost), await userRow()), { called: true, failed: true }, 'nothing started in its place');
+        assert.strictEqual(created - made, 1, 'only the batch run exists');
+        assert.strictEqual(await episode(lost), undefined);
+        assert.deepStrictEqual(await desk.writeEpisode(await streamRow(lost), await userRow()), { called: true, pending: true });
+        row = await job(lost);
+        assert.strictEqual(created - made, 1, 'asked again under the same key: AI hands back the run it made');
+        assert.strictEqual(row.run_id, `run_${String(made + 1).padStart(26, '0')}`);
+        // A batch ask that keeps getting no answer falls back to the ordinary call, but not at once.
+        const lost3 = await stream('Lost three times');
+        restart();
+        downBatch = 3;
+        assert.strictEqual((await desk.writeEpisode(await streamRow(lost3), await userRow())).failed, true);
+        assert.strictEqual((await desk.writeEpisode(await streamRow(lost3), await userRow())).failed, true);
+        assert.deepStrictEqual(await desk.writeEpisode(await streamRow(lost3), await userRow()), { called: true, episode: true }, 'the third ask with no answer: the ordinary call');
+        assert.strictEqual(downBatch, 0);
+        // A batch AI refuses outright (it answered: nothing was made) is the ordinary call at once.
+        const nope = await stream('Refused');
+        restart();
+        refuseBatch = true;
+        try { assert.deepStrictEqual(await desk.writeEpisode(await streamRow(nope), await userRow()), { called: true, episode: true }); } finally { refuseBatch = false; }
+        assert.strictEqual(await job(nope), undefined);
     } finally {
         delete process.env.RUNDOWN_EPISODE_BATCH;
         network.close();
