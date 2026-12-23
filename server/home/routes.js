@@ -180,11 +180,13 @@ async function heroMomentPicks() {
         .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
-// When Media last said each recording is public (vod id → ms). A Media outage keeps showing a moment for at most
-// HERO_PUBLIC_GRACE_MS after that, never longer: a recording made private while Media cannot be asked still leaves the
-// Home hero within 15 minutes. A recording never confirmed public (an unknown or unbound one) is not shown at all.
+// Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
+// outage keeps showing a moment for at most HERO_PUBLIC_GRACE_MS after its last public answer, never longer: a recording
+// made private while Media cannot be asked still leaves the Home hero within 15 minutes. A recording never confirmed
+// public (an unknown or unbound one) is not shown at all. An answer to an older ask that lands late does not replace a
+// newer one: a slow "public" cannot bring back a moment a later ask was told is private.
 const HERO_PUBLIC_GRACE_MS = 15 * 60_000;
-const _heroPublicAt = new Map();
+const _heroAnswers = new Map();
 
 /**
  * The stored picks that may be shown now, each with its proof: `owner` is the recording's owner when Media says it is
@@ -197,13 +199,18 @@ async function heroShownMoments({ now = Date.now() } = {}) {
     const signal = AbortSignal.timeout(3000);
     const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
     for (const [id, owner] of proofs) {
-        if (owner) _heroPublicAt.set(id, now);
-        else if (owner === null) _heroPublicAt.delete(id);
+        if (!owner && owner !== null) continue;   // no answer: the last one stands
+        const last = _heroAnswers.get(id);
+        if (!last || now >= last.at) _heroAnswers.set(id, { at: now, public: Boolean(owner) });
     }
-    for (const [id, at] of _heroPublicAt) if (!proofs.has(id) || now - at > HERO_PUBLIC_GRACE_MS) _heroPublicAt.delete(id);
+    for (const [id, last] of _heroAnswers) {
+        if ((last.public && !proofs.has(id)) || now - last.at > HERO_PUBLIC_GRACE_MS) _heroAnswers.delete(id);
+    }
     return list.flatMap((m) => {
         const owner = proofs.get(Number(m.vodId));
-        if (owner === null || (owner === undefined && !_heroPublicAt.has(Number(m.vodId)))) return [];
+        const last = _heroAnswers.get(Number(m.vodId));
+        // Shown only while Media's newest answer is public: a private one from a later ask wins over this ask's own.
+        if (owner === null || !last?.public) return [];
         // A stored owner must match the recording's: otherwise the moment shows, crediting nobody.
         return [{ ...m, owner: owner && m.userId != null && Number(m.userId) !== owner ? undefined : owner }];
     });
@@ -1023,7 +1030,7 @@ module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
 module.exports.heroShownMoments = heroShownMoments;
-module.exports._heroPublicAt = _heroPublicAt;
+module.exports._heroAnswers = _heroAnswers;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
 // the first home page load after it used to wait on every upstream call cold (~2.3s measured right
