@@ -25,6 +25,9 @@ function decorAnnounceEnabled() {
 // operation (or after Inventory became unreadable) must not overwrite the newer verified state.
 let decorSeq = 0;
 const decorLatest = new Map();
+// The send still in progress per person (Chat's client retries a failed one for seconds): the next waits for it,
+// so an older look retried late cannot arrive at Chat after the newer one.
+const decorSending = new Map();
 
 /** Tell Chat right away when someone equips/unequips: its decor cache and every open chat redraw. */
 async function announceDecor(userId) {
@@ -37,7 +40,16 @@ async function announceDecor(userId) {
     try {
         const profile = await cosmetics.getCosmeticProfile(id, { strict: true });
         if (profile == null || decorLatest.get(id) !== seq) return;
-        await chatDelivery.invalidate({ user: id, decor: profile });
+        const before = decorSending.get(id);
+        const send = (async () => {
+            if (before) await before;
+            // A newer operation started while this one waited: its own announcement carries the latest look.
+            if (decorLatest.get(id) !== seq) return;
+            await chatDelivery.invalidate({ user: id, decor: profile });
+        })();
+        const tail = send.catch(() => {});
+        decorSending.set(id, tail);
+        try { await send; } finally { if (decorSending.get(id) === tail) decorSending.delete(id); }
     } catch (err) {
         console.warn(`[Cosmetics] decor announce failed: ${err.message}`);
     }

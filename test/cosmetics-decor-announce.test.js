@@ -23,12 +23,33 @@ async function until(fn, label, ms = 2000) {
 }
 
 const chatCalls = [];
+// Chat stand-in. `refuseHat` answers the next hat announcement 503 (Chat's client retries it), and holds that answer
+// until a newer announcement reaches Chat (or 250 ms pass): a newer one that does not wait would overtake the retry.
+const chatStub = { refuseHat: false, held: null };
 const chat = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
         res.setHeader('Content-Type', 'application/json');
-        if (req.url === '/internal/chat/invalidate') chatCalls.push({ auth: req.headers.authorization, body: JSON.parse(raw || '{}') });
+        if (req.url !== '/internal/chat/invalidate') return res.end(JSON.stringify({ ok: true }));
+        const body = JSON.parse(raw || '{}');
+        if (chatStub.held && !(body.decor && body.decor.hatFX)) chatStub.held();
+        if (chatStub.refuseHat && body.decor && body.decor.hatFX) {
+            chatStub.refuseHat = false;
+            chatCalls.push({ auth: req.headers.authorization, body, status: 503 });
+            let done = false;
+            const answer = () => {
+                if (done) return;
+                done = true;
+                chatStub.held = null;
+                res.statusCode = 503;
+                res.end(JSON.stringify({ error: 'busy' }));
+            };
+            chatStub.held = answer;
+            setTimeout(answer, 250);
+            return;
+        }
+        chatCalls.push({ auth: req.headers.authorization, body, status: 200 });
         res.end(JSON.stringify({ ok: true }));
     });
 });
@@ -156,7 +177,24 @@ const network = http.createServer((req, res) => {
         await until(() => chatCalls.length === mark + 1, 'latest clear announced');
         assert.deepStrictEqual(chatCalls[mark].body.decor, {});
 
-        console.info('cosmetics decor announce: gated rollout, strict empty vs unavailable, refusal quiet, latest equip/unequip wins in both orders');
+        // Order C: the equip's announcement reached Chat first but was refused and is retried; the newer unequip waits
+        // for that send, so the hat retried late cannot land at Chat after the clear.
+        require('../server/chat/chat-delivery').client._setRetryMs([20]);
+        cosmetics.getCosmeticProfile = async () => profile;
+        cosmetics.equipCosmetic = async () => { profile = crown; return { success: true, slot: 'hat' }; };
+        mark = chatCalls.length;
+        chatStub.refuseHat = true;
+        r = await post('/api/cosmetics/equip', { itemId: 'hat_crown' });
+        assert.strictEqual(r.status, 200);
+        await until(() => chatCalls.length === mark + 1 && chatCalls[mark].status === 503, 'the equip announcement refused once');
+        r = await post('/api/cosmetics/unequip', { slot: 'hat' });
+        assert.strictEqual(r.status, 200);
+        const applied = () => chatCalls.slice(mark).filter((c) => c.status === 200).map((c) => (c.body.decor.hatFX ? 'hat' : 'clear'));
+        await until(() => applied().length === 2, 'the retried equip and the clear both reached Chat');
+        assert.deepStrictEqual(applied(), ['hat', 'clear'], 'Chat applies the clear last: the newer unequip waited for the retried equip');
+        require('../server/chat/chat-delivery').client._setRetryMs(null);
+
+        console.info('cosmetics decor announce: gated rollout, strict empty vs unavailable, refusal quiet, latest equip/unequip wins in both read orders and when an older send is retried');
     } finally {
         server.close();
         chat.close();
