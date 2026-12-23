@@ -329,7 +329,7 @@ async function channelPage(req, res) {
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
             // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
-            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
@@ -846,7 +846,7 @@ router.get('/channel/:username/live', async (req, res) => {
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
             // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
-            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
@@ -2526,7 +2526,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         delete stream.managed_stream_key;
 
         if (stream.is_live) {
-            const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint });
+            const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) stream.endpoint = endpoint;
             await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
             if (stream.playback) res.set('Cache-Control', 'private, no-store');
@@ -2898,6 +2898,8 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
             urlHD.port = endpoint.videoPort;
             const audioUrl = new URL(`${msKey}/`, jsmpegOrigin);
             audioUrl.port = endpoint.audioPort;
+            endpoint.videoServer = videoUrl.origin;
+            endpoint.audioServer = audioUrl.origin;
             const lowLatencyFlags = '-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 -muxdelay 0.001 -flush_packets 1';
             endpoint.ffmpegCommand = `ffmpeg ${lowLatencyFlags} -thread_queue_size 512 -f v4l2 -framerate 24 -i /dev/video0 -thread_queue_size 512 -f alsa -i default -f mpegts -codec:v mpeg1video -s 640x480 -b:v 350k -maxrate 350k -bufsize 700k -g 12 -bf 0 -codec:a mp2 -b:a 96k -ar 44100 -ac 1 ${videoUrl}`;
             endpoint.ffmpegVideoOnly = `ffmpeg ${lowLatencyFlags} -thread_queue_size 512 -f v4l2 -framerate 24 -i /dev/video0 -f mpegts -codec:v mpeg1video -s 640x480 -b:v 350k -maxrate 350k -bufsize 700k -g 12 -bf 0 ${videoUrl}`;
