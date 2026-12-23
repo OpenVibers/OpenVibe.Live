@@ -9,7 +9,8 @@
  * reported. A streamer's own key ('byo') is not Live's money and is left out.
  *
  * The comparison is per workflow kind AND model, so a cheaper model is never mistaken for a batch saving, and it is
- * by cost per million tokens, since one write-up can be much longer than another. A saving is given only once both
+ * by tokens, input and output apart (verdict below), since one write-up can be much longer than another and a longer
+ * input is no saving. Cost per run and cost per million tokens are shown beside it. A saving is given only once both
  * sides have MIN_RUNS completed runs with tokens and the ordinary side cost something; otherwise `saving_share` is
  * null and `why` says what is missing. A failed query throws: the route answers 500, never "no saving".
  */
@@ -33,24 +34,38 @@ async function compare(days = 30) {
     const groups = new Map();
     for (const r of rows) {
         const key = `${r.kind}\u0000${r.model}`;
-        if (!groups.has(key)) groups.set(key, { kind: r.kind, model: r.model || null, tiers: [] });
+        if (!groups.has(key)) groups.set(key, { kind: r.kind, model: r.model || null, tiers: [], sums: new Map() });
         const tokens = Number(r.input_tokens) + Number(r.output_tokens);
+        groups.get(key).sums.set(r.tier, { runs: Number(r.runs), cost: Number(r.cost_usd), input: Number(r.input_tokens), output: Number(r.output_tokens) });
         groups.get(key).tiers.push({
             tier: r.tier, runs: Number(r.runs), cost_usd: round(Number(r.cost_usd)), input_tokens: Number(r.input_tokens), output_tokens: Number(r.output_tokens),
             cost_per_run: round(per(Number(r.cost_usd), Number(r.runs))), cost_per_mtok: round(per(Number(r.cost_usd) * 1e6, tokens)),
         });
     }
-    const workflows = [...groups.values()].map((g) => ({ ...g, batch_vs_standard: verdict(g.tiers) }));
+    const workflows = [...groups.values()].map(({ sums, ...g }) => ({ ...g, batch_vs_standard: verdict(sums.get('batch'), sums.get('standard')) }));
     return { days: Number(window.match(/\d+/)[0]), min_runs: MIN_RUNS, workflows };
 }
 
-function verdict(tiers) {
-    const batch = tiers.find((t) => t.tier === 'batch');
-    const ordinary = tiers.find((t) => t.tier === 'standard');
+/**
+ * The saving the batch runs are sure to have made, whatever the model's input and output prices.
+ *
+ * One blended cost per token is not enough: output tokens cost several times input tokens, so batch runs that only
+ * read longer inputs look cheaper per token at the very same price. Priced at the ordinary runs' own rates
+ * (p_in * input + p_out * output = their cost, both prices unknown and >= 0), the batch runs' tokens would have cost
+ * at least the smaller of cost * batch input / ordinary input and cost * batch output / ordinary output (the two ends
+ * of the prices that fit). The saving given is against that least ordinary cost, so it is never more than the real
+ * one; with the same mix of input and output on both sides it is the exact saving.
+ */
+function verdict(batch, ordinary) {
     if (!batch || batch.runs < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed batch runs of this model` };
     if (!ordinary || ordinary.runs < MIN_RUNS) return { saving_share: null, why: `fewer than ${MIN_RUNS} completed ordinary runs of this model` };
-    if (batch.cost_per_mtok == null || !ordinary.cost_per_mtok) return { saving_share: null, why: 'no ordinary cost to compare with' };
-    return { saving_share: round(1 - batch.cost_per_mtok / ordinary.cost_per_mtok, 3), why: 'cost per million tokens, batch against ordinary, same model' };
+    if (!(ordinary.cost > 0)) return { saving_share: null, why: 'no ordinary cost to compare with' };
+    const atOrdinary = [];
+    if (ordinary.input > 0) atOrdinary.push(ordinary.cost * batch.input / ordinary.input);
+    if (ordinary.output > 0) atOrdinary.push(ordinary.cost * batch.output / ordinary.output);
+    const least = atOrdinary.length ? Math.min(...atOrdinary) : 0;
+    if (!(least > 0)) return { saving_share: null, why: 'the ordinary runs cannot price the batch runs\' input and output' };
+    return { saving_share: round(1 - batch.cost / least, 3), why: 'the least saving whatever the input and output prices, batch against ordinary, same model' };
 }
 
 module.exports = { compare, MIN_RUNS };

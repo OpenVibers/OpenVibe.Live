@@ -139,14 +139,37 @@ const ai = http.createServer((req, res) => {
         report = await savings.compare(30);
         const m1 = report.workflows.find((w) => w.kind === 'rundown_episode' && w.model === 'm1');
         assert.deepStrictEqual(m1.tiers.map((t) => [t.tier, t.runs, t.cost_per_mtok]), [['batch', 5, 1], ['not reported', 5, 0.001], ['standard', 5, 4]]);
-        assert.deepStrictEqual(m1.batch_vs_standard, { saving_share: 0.75, why: 'cost per million tokens, batch against ordinary, same model' });
+        const sure = 'the least saving whatever the input and output prices, batch against ordinary, same model';
+        assert.strictEqual(m1.batch_vs_standard.saving_share, 0.75);
         assert.strictEqual(m1.tiers.find((t) => t.tier === 'batch').cost_per_run, 0.004, 'cost per run is shown too (byo left out)');
         const cheap = report.workflows.find((w) => w.kind === 'rundown_episode' && w.model === 'm-cheap');
         assert.deepStrictEqual(cheap.batch_vs_standard, { saving_share: null, why: 'fewer than 5 completed ordinary runs of this model' });
         assert.strictEqual(report.min_runs, 5);
         assert.strictEqual(report.days, 30);
 
-        // ── 8. A failed read is an error, never "no saving" ──
+        // ── 8. Same price on both sides ($1/M in, $5/M out), the batch runs only read longer inputs: they cost less per
+        // token (1.4 against 3 per million) but saved nothing, so no saving is claimed. With half the price on the
+        // same longer inputs, the saving given is never more than the real half; with the same mix it is exact. ──
+        const mix = (model, tier, input, output, cost) => meter({ kind: 'rundown_mix', model, service_tier: tier, input_tokens: input, output_tokens: output, cost_usd: cost });
+        for (let i = 0; i < 5; i++) {
+            await mix('same-price', 'standard', 1000, 1000, 0.006);
+            await mix('same-price', 'batch', 9000, 1000, 0.014);
+            await mix('half-price', 'standard', 1000, 1000, 0.006);
+            await mix('half-price', 'batch', 9000, 1000, 0.007);
+            await mix('same-mix', 'standard', 1000, 1000, 0.006);
+            await mix('same-mix', 'batch', 3000, 3000, 0.009);
+        }
+        report = await savings.compare(30);
+        const mixed = (model) => report.workflows.find((w) => w.kind === 'rundown_mix' && w.model === model);
+        assert.strictEqual(mixed('same-price').tiers.find((t) => t.tier === 'batch').cost_per_mtok, 1.4, 'cheaper per token');
+        assert.strictEqual(mixed('same-price').tiers.find((t) => t.tier === 'standard').cost_per_mtok, 3);
+        assert.ok(mixed('same-price').batch_vs_standard.saving_share <= 0, `no saving at the same price, got ${mixed('same-price').batch_vs_standard.saving_share}`);
+        const half = mixed('half-price').batch_vs_standard.saving_share;
+        assert.ok(half != null && half <= 0.5, `never more than the real half, got ${half}`);
+        assert.deepStrictEqual(mixed('same-mix').batch_vs_standard, { saving_share: 0.5, why: sure });
+        assert.strictEqual(m1.batch_vs_standard.why, sure);
+
+        // ── 9. A failed read is an error, never "no saving" ──
         const all = db.all;
         db.all = async () => { throw new Error('connection reset'); };
         await assert.rejects(() => savings.compare(30), /connection reset/);

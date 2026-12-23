@@ -51,8 +51,9 @@ was asked for batch but re-routed, or the one fallback after an expired batch, r
 Rows that name no tier (from before this release, or an AI that did not say) show as `not reported` and count as
 neither; a streamer's own key is left out. For each workflow kind that has a batch run (`rundown_topic`, and
 `rundown_episode` once its switch exists), each model shows its completed runs, their cost, cost per run and cost per
-million tokens by tier. `batch_vs_standard.saving_share` compares the two by cost per million tokens for the same
-model, and stays `null` (with `why`) until each side has 5 completed runs. Turning a batch switch on in production
+million tokens by tier. `batch_vs_standard.saving_share` is the least saving of the batch runs against the ordinary
+runs of the same model, whatever that model's input and output prices (a batch run that only read a longer input is
+no saving, though it costs less per token), and stays `null` (with `why`) until each side has 5 completed runs. Turning a batch switch on in production
 is the desktop's call; this read only reports.
 
 ## What is kept, and what never is
