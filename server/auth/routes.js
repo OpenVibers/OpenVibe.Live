@@ -342,6 +342,13 @@ function clearFlowCookies(res) {
  */
 const { safeNext } = require('./safe-next');
 const HINT_COOKIE = { httpOnly: false, path: '/', maxAge: 365 * 24 * 60 * 60 * 1000, sameSite: 'Lax' };
+// The sign-in and sign-out pages write `next` (a path the visitor's link chose) into an inline <script> and a link.
+// JSON.stringify leaves "</script>" and "<!--" as they are, and the CSP allows inline script, so
+// ?next=/x</script><script>… ran the link's own script on this site (after the sign-in page had put the token in
+// localStorage). The account's own name goes in the same script. In the script every "<" is \u003c and U+2028/U+2029
+// are escaped; in the link, HTML is escaped.
+const inScript = (v) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+const inAttr = (v) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 // ── Initiate OAuth Login (redirect to openvibe.network) ───────────
 router.get('/sso/login', async (req, res) => {
@@ -504,7 +511,7 @@ router.get('/callback', async (req, res) => {
 
         const { localUser, openvibeToolsToken, openvibeRefreshToken } = await establishNetworkSession(req, res, tokenData);
 
-        const userJson = JSON.stringify({ id: localUser.id, username: localUser.username, display_name: localUser.display_name || localUser.username, avatar_url: localUser.avatar_url || null });
+        const userJson = inScript({ id: localUser.id, username: localUser.username, display_name: localUser.display_name || localUser.username, avatar_url: localUser.avatar_url || null });
         res.send(`<!DOCTYPE html>
 <html><head><title>Logging in...</title></head>
 <body>
@@ -519,9 +526,9 @@ router.get('/callback', async (req, res) => {
         localStorage.setItem('openvibe_active_account', String(u.id));
         localStorage.setItem('ov_sso_hint', 'account');
     } catch(e) {}
-    window.location.replace(${JSON.stringify(next)});
+    window.location.replace(${inScript(String(next))});
 </script>
-<noscript><a href="${next.replace(/"/g, '&quot;')}">Click here to continue</a></noscript>
+<noscript><a href="${inAttr(next)}">Click here to continue</a></noscript>
 </body></html>`);
     } catch (err) {
         console.error('[Auth/SSO] Callback error:', err);
@@ -601,8 +608,8 @@ router.get('/logout', (req, res) => {
     res.type('html').send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Signing out…</title></head><body><script>
 try { ['token','ov_token','openvibe_accounts','openvibe_active_account','openvibe_anon_token'].forEach(function(k){ localStorage.removeItem(k); }); localStorage.setItem('ov_sso_hint','guest'); } catch (e) {}
 try { sessionStorage.removeItem('ov-mini'); } catch (e) {}
-location.replace(${JSON.stringify(next)});
-</script><noscript><a href="${next.replace(/"/g, '&quot;')}">Continue</a></noscript></body></html>`);
+location.replace(${inScript(String(next))});
+</script><noscript><a href="${inAttr(next)}">Continue</a></noscript></body></html>`);
 });
 
 // ── SSO Status (for client-side detection) ───────────────────

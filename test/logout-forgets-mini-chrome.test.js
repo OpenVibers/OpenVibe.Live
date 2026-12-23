@@ -93,6 +93,17 @@ const page = (body) => `<!doctype html><meta charset="utf-8"><meta name="viewpor
             await passThrough();
             assert.equal(await tab.evaluate("sessionStorage.getItem('ov-mini')"), null, 'a second pass is harmless ' + at);
 
+            // 2b. A `next` that closes the page's script runs nothing of its own: the browser goes on to that very path.
+            await gotoReady(tab, base + '/start');
+            await tab.evaluate("sessionStorage.removeItem('xss'); true");
+            const evil = '/after?q=</script><script>sessionStorage.setItem("xss","1")</script><!--';
+            await tab.send('Page.navigate', { url: base + '/api/auth/logout?next=' + encodeURIComponent(evil) });
+            await harness.eventually(async () => assert.ok(await tab.evaluate(
+                'location.pathname === "/after" && document.readyState === "complete"'), 'a next with a script in it still goes on ' + at), { timeout: 10000 });
+            const landed = await tab.evaluate("({ xss: sessionStorage.getItem('xss'), q: new URLSearchParams(location.search).get('q') })");
+            assert.equal(landed.xss, null, "the link's own script did not run on the sign-out page " + at);
+            assert.equal(landed.q, '</script><script>sessionStorage.setItem("xss","1")</script><!--', 'the path went on as it was ' + at);
+
             // 3. Live's own sign-out (the navbar's Sign out on Live) forgets it and stops an open small player.
             await gotoReady(tab, base + '/start');
             const own = await tab.evaluate(`(async () => {
