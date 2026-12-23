@@ -236,14 +236,16 @@ router.post('/stream/:streamId/chunk', requireAuth, memUpload.single('chunk'), a
             // with a header) on needs-header.
             const refused = chunkOpensVod(stream, req.file.buffer);
             if (refused) return res.status(409).json(refused);
+            const visibility = await db.resolveStreamVodVisibility(stream);
             const { id } = await media.createVod({
                 title: stream.title || 'Stream Recording',
                 stream_id: streamId,
                 managed_stream_id: stream.managed_stream_id || undefined,
                 user_id: stream.user_id,
-                visibility: await db.resolveStreamVodVisibility(stream),
+                visibility,
                 meta: { protocol: stream.protocol || 'browser', chunked: true },
             });
+            try { await require('../rundown/visibility').seedVodVisibility(streamId, visibility); } catch { /* best effort */ }
             rec = recorder.registerChunkSession(streamId, id);
             created = true;
         }
