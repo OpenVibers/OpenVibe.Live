@@ -32,7 +32,7 @@ const waitFor = async (fn, ms = 4000) => { const until = Date.now() + ms; for (;
 const { fixture } = require('./helpers/jsmpeg-first-media-fixtures');
 
 // ── A Media that behaves like the real one: it creates VODs, pulls the ingest URL, and finalizes on request ──
-const media = { vods: new Map(), next: 700, mpegts: true, pulls: [] };
+const media = { vods: new Map(), next: 700, mpegts: true, pulls: [], pullDelayMs: 0 };
 const fakeMedia = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -57,14 +57,16 @@ const fakeMedia = http.createServer((req, res) => {
                 const pull = { url, bytes: 0, status: 0, ended: false, type: '' };
                 vod.pulls.push(pull);
                 media.pulls.push(pull);
-                pull.req = http.get(url, (r) => {
-                    pull.status = r.statusCode;
-                    pull.type = r.headers['content-type'];
-                    r.on('data', (c) => { pull.bytes += c.length; });
-                    r.on('end', () => { pull.ended = true; });
-                    r.on('error', () => {});
-                });
-                pull.req.on('error', () => { pull.ended = true; });
+                setTimeout(() => {
+                    pull.req = http.get(url, (r) => {
+                        pull.status = r.statusCode;
+                        pull.type = r.headers['content-type'];
+                        r.on('data', (c) => { pull.bytes += c.length; });
+                        r.on('end', () => { pull.ended = true; });
+                        r.on('error', () => {});
+                    });
+                    pull.req.on('error', () => { pull.ended = true; });
+                }, media.pullDelayMs);
             }
             return send(202, { ok: true });
         }
@@ -114,7 +116,7 @@ const openChannel = async (relay, key) => {
     const db = require('../server/db/database');
     await db.initDb();
     const relay = require('../server/streaming/jsmpeg-relay');
-    const { JSMPEGRelay, isLocalReader, MAX_READER_BUFFER } = relay;
+    const { JSMPEGRelay, isLocalReader, MAX_READER_BUFFER, HEAD_MS, HEAD_BYTES } = relay;
     const recorder = require('../server/streaming/recorder');
     recorder._producerWatch = () => {};   // no SFU in this test
     recorder._tellBroadcaster = () => {};
@@ -151,7 +153,42 @@ const openChannel = async (relay, key) => {
         const soundKey = fixtureKey('sound');
         const soundPorts = await openChannel(tap, soundKey);
         await post(soundPorts.audio, soundKey, [fixture('audio')]);
-        assert.deepStrictEqual(tap.recordingSources(soundKey), { url: `http://127.0.0.1:${soundPorts.audio}/${soundKey}/`, audioUrl: null }, 'sound alone records as sound');
+        const soundSrc = tap.recordingSources(soundKey);
+        assert.deepStrictEqual({ ...soundSrc, from: null }, { url: `http://127.0.0.1:${soundPorts.audio}/${soundKey}/`, audioUrl: null, from: null }, 'sound alone records as sound');
+        assert.strictEqual(soundSrc.from, null, 'a publisher request that ended keeps no head');
+
+        // The recording comes ~2 s after the first byte: the start of the publisher's request is kept for it, so the VOD
+        // starts with the stream, and readerStartedAt gives its time 0.
+        const headKey = fixtureKey('head');
+        const headPorts = await openChannel(tap, headKey);
+        const open = http.request({ host: '127.0.0.1', port: headPorts.video, path: `/${headKey}/640/480/`, method: 'POST', agent: false });
+        open.on('error', () => {});
+        const first = [fixture('mixed'), fixture('mixed'), fixture('mixed')];
+        const headBytes = first.reduce((n, c) => n + c.length, 0);
+        for (const c of first) open.write(c);
+        const headCh = tap.channels.get(headKey);
+        assert.ok(await waitFor(() => headCh.heads.video?.bytes === headBytes), 'the head holds what was sent');
+        const headSrc = tap.recordingSources(headKey);
+        assert.strictEqual(headSrc.from, headCh.heads.video.at, 'a reader coming now starts at the first byte');
+        const since = Date.now();
+        assert.strictEqual(tap.readerStartedAt(headKey, headSrc.url, since), null, 'no reader came yet');
+        const early = await get(headPorts.video, `/${headKey}/`);
+        assert.ok(await waitFor(() => early.bytes === headBytes), 'a reader that comes late gets the request from its first byte');
+        assert.strictEqual(tap.readerStartedAt(headKey, headSrc.url, since), headSrc.from, "its time 0 is the head's first byte");
+        open.write(fixture('mixed'));
+        assert.ok(await waitFor(() => early.bytes === headBytes + fixture('mixed').length), 'then the live bytes, none twice');
+        headCh.heads.video.at -= HEAD_MS + 1;   // the clock moved on past the head
+        assert.strictEqual(tap.recordingSources(headKey).from, null, 'an old head is not offered');
+        const sinceLate = Date.now();
+        const late = await get(headPorts.video, `/${headKey}/`);
+        await sleep(100);
+        assert.strictEqual(late.bytes, 0, 'a reader after HEAD_MS gets only what comes next');
+        assert.ok(tap.readerStartedAt(headKey, headSrc.url, sinceLate) >= sinceLate, 'and its time 0 is when it came');
+        headCh.heads.video.at += HEAD_MS + 1;
+        open.write(Buffer.alloc(HEAD_BYTES, 0x47));
+        assert.ok(await waitFor(() => headCh.heads.video === null), 'a head past HEAD_BYTES is dropped, not grown');
+        open.end();
+        tap.destroyChannel(headKey);
 
         // A reader that stops reading is dropped at 8 MB; the publisher and a reader that keeps up are not.
         const slow = net.connect(ports.video, '127.0.0.1');
@@ -211,6 +248,7 @@ const openChannel = async (relay, key) => {
     const portsA = await openChannel(relay, keyA);
     const feed = (port, key, n) => post(port, key, Array.from({ length: n }, () => fixture('mixed')), 30);
     const pubA = feed(portsA.video, keyA, 120);
+    const fedA = 120 * fixture('mixed').length;
     assert.ok(await waitFor(() => recorder.getActiveRecording(a)?.mediaStartedAt), 'recording started from first media');
     const recA = recorder.getActiveRecording(a);
     assert.strictEqual(recA.type, 'mpegts');
@@ -221,6 +259,9 @@ const openChannel = async (relay, key) => {
     assert.ok(await waitFor(() => vodA.pulls[0].bytes > 0), 'Media receives the stream');
     assert.strictEqual(vodA.pulls[0].type, 'video/mp2t');
     assert.strictEqual(media.vods.size, 1, 'one VOD for many publisher chunks');
+    const pullA = await waitFor(() => relay.channels.get(keyA).attached.video);
+    assert.ok(pullA.from < pullA.at, "Media's pull got the stream from before it came");
+    assert.strictEqual(recA.mediaStartedAt, pullA.from, "the VOD's time 0 is the first byte Media got, not when the ingest answered");
 
     // A Media restart ends its ingest: the status check finishes that part and the heal starts the next one.
     vodA.status = 'finalized';
@@ -232,6 +273,7 @@ const openChannel = async (relay, key) => {
 
     // Ending the stream as DELETE /api/streams/:id does: stop (finalize), then the channel goes and its readers end.
     await pubA;
+    assert.ok(await waitFor(() => vodA.pulls[0].bytes === fedA), 'Media got every byte from the first, not only those after the recording started');
     recorder.stopRecording(a);
     relay.destroyChannel(keyA);
     assert.ok(await waitFor(() => vodA2.status === 'finalized'), 'ending the stream finalizes the VOD');
@@ -259,6 +301,21 @@ const openChannel = async (relay, key) => {
     assert.ok(!recorder.getActiveRecording(c) && !vodFor(c), 'mode none records nothing');
     relay.destroyChannel(keyC);
 
+    // e) The stream ends while the recorder waits for Media's pull to learn time 0: the part is not announced.
+    media.pullDelayMs = 800;
+    const keyE = fixtureKey('slot-e');
+    const e = await liveStream(uid, await slot(uid, 'jse', keyE));
+    const portsE = await openChannel(relay, keyE);
+    const pubE = feed(portsE.video, keyE, 40);
+    assert.ok(await waitFor(() => vodFor(e)?.ingest), 'Media was asked to pull');
+    recorder.stopRecording(e);
+    await sleep(1200);
+    assert.ok(!logged.some((l) => l.includes(`ingest started: stream ${e} `)), 'a stopped part is not announced as started');
+    assert.ok(!recorder.getActiveRecording(e) && await waitFor(() => vodFor(e).status === 'finalized'), 'it is finalized');
+    await pubE;
+    relay.destroyChannel(keyE);
+    media.pullDelayMs = 0;
+
     // d) A Media without the route yet: one clear line, and no ghost VOD.
     media.mpegts = false;
     const keyD = fixtureKey('slot-d');
@@ -279,7 +336,7 @@ const openChannel = async (relay, key) => {
     relay.destroyChannel(keyD);
 
     // The stream keys are in the pull URLs and never in a log line.
-    for (const key of [keyA, keyB, keyC, keyD]) assert.ok(!logged.some((l) => l.includes(key)), 'no log line holds a stream key');
+    for (const key of [keyA, keyB, keyC, keyD, keyE]) assert.ok(!logged.some((l) => l.includes(key)), 'no log line holds a stream key');
 
     relay.closeAll();
     fakeMedia.close();
