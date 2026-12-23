@@ -712,6 +712,10 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
         res.setHeader('Cache-Control', cache.assetHeaders(req.originalUrl, { hashed }));
         if (hashed) res.setHeader('CDN-Cache-Control', cache.IMMUTABLE);
         res.setHeader('Content-Type', type);
+        const urlPath = '/shared/' + fileName;
+        if (assets.servedSmall(urlPath)) {
+            return assets.sendSmall(res, () => res.status(503).type('text/plain').send('Unavailable'), filePath, urlPath, hashed ? req.query.v : null);
+        }
         res.sendFile(filePath, (err) => {
             // A listed file that cannot be read is this server's fault, and passing: never a cacheable answer
             // (its headers above said immutable; Cloudflare kept a 404 navbar through a deploy on 2026-10-17).
