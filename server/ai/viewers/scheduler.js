@@ -40,12 +40,14 @@ class Scheduler {
     /**
      * Queue planned lines. Returns the queued items accepted. `pass: true` marks a director pass:
      * its novelty drops are counted for the interval backoff (a quick reply is not a pass).
+     * `repeats` is how many of the pass's lines the caller already dropped as word-for-word repeats
+     * of recent lines: they are not new either, so they count as checked and dropped.
      */
-    enqueue(lines, { basePrio = 1, pass = false } = {}) {
+    enqueue(lines, { basePrio = 1, pass = false, repeats = 0 } = {}) {
         const now = this.now();
         let accepted = [];
-        let checked = 0;
-        let dropped = 0;
+        let checked = Math.max(0, repeats | 0);
+        let dropped = checked;
         for (const l of lines) {
             // Only a verified direct answer to the streamer (replyToId grounded in a real
             // streamer message) is exempt from the novelty check; the target label alone

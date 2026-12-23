@@ -795,6 +795,7 @@ class AiViewersEngineV3 {
         const out = [];
         let botTargets = 0;
         let lastBot = null;
+        let repeats = 0;   // word-for-word repeats of recent lines: not new, counted for the backoff
         for (const raw of plan.lines) {
             const bot = byName.get(String(raw.bot || '').toLowerCase());
             if (!bot) continue;
@@ -802,7 +803,7 @@ class AiViewersEngineV3 {
             let text = poster.clean(raw.text, s.max_words);
             if (!text) continue;
             const n = norm(text);
-            if (w.recentLines.includes(n)) continue;
+            if (w.recentLines.includes(n)) { repeats++; continue; }
             const mod = poster.moderate(text);
             if (!mod.ok) { await poster.log(w, { event: 'skip', bot_username: bot.username, text, reason: mod.reason }); continue; }
             const target = ['viewer', 'bot', 'streamer', 'ambient'].includes(raw.target) ? raw.target : 'ambient';
@@ -817,8 +818,9 @@ class AiViewersEngineV3 {
             lastBot = bot.username;
             out.push({ bot: bot.username, botRow: bot, text, target, replyTo: raw.reply_to || null, threadId: null, threadSpec: raw.thread || null, topic: raw.topic || null, delay_ms: Math.max(0, Math.min(45000, parseInt(raw.delay_ms, 10) || 0)), reason: clip(raw.reason, 120), replyToId: (target === 'streamer' && streamerIntent) ? streamerIntent.msgId : null });
         }
-        const accepted = out.length ? w.scheduler.enqueue(out, { pass: true }) : [];
-        const factor = out.length ? w.scheduler.intervalFactor() : 1;
+        const passed = out.length || repeats;
+        const accepted = passed ? w.scheduler.enqueue(out, { pass: true, repeats }) : [];
+        const factor = passed ? w.scheduler.intervalFactor() : 1;
         if (factor > 1 && w.scheduler.lastPassLowNovelty()) {
             const p = w.scheduler.lastPass;
             await poster.log(w, { event: 'info', reason: `${p.dropped} of ${p.checked} planned line(s) were not new; the director now waits ${factor}x longer` });

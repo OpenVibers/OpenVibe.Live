@@ -104,6 +104,24 @@ const stale = () => [L('ana', 'boss dungeon fight is huge'), L('bo', 'boss dunge
                 await engine._acceptPlan(w, plan([L('ana', 'rainy weather outside tonight'), L('bo', 'pizza order arrives soon')]), bots, []);
                 assert.equal(engine._cadenceMs(w), 20000, 'new lines again: back to 20 s');
             }
+
+            // Word-for-word repeats of recent lines are dropped by the engine before the scheduler
+            // sees them; they are not new either, so they count for the backoff.
+            {
+                logs.length = 0;
+                const { w } = rig({ noveltyBackoff: true, recentLines: [], bots, mode: 'normal', lastRealInputAt: Date.now() });
+                w.settings = { ...w.settings, max_words: 18, director_interval_sec: 20, idle_interval_sec: 60 };
+                const fresh = [L('ana', 'rainy weather outside tonight'), L('bo', 'pizza order arrives soon'), L('cy', 'that boss fight was wild')];
+                assert.equal(await engine._acceptPlan(w, plan(fresh), bots, []), 3);
+                assert.equal(engine._cadenceMs(w), 20000, 'all new: 20 s');
+                assert.equal(await engine._acceptPlan(w, plan(fresh), bots, []), 0, 'every line repeats a recent one');
+                assert.deepEqual(w.scheduler.lastPass, { checked: 3, dropped: 3 }, 'the repeats count as not new');
+                assert.equal(engine._cadenceMs(w), 40000, 'a pass of only repeats doubles the interval');
+                assert.match((logs.find((r) => r.event === 'info') || {}).reason || '', /3 of 3 planned line\(s\) were not new; the director now waits 2x longer/);
+                await engine._acceptPlan(w, plan([fresh[0], fresh[1], L('cy', 'my cat knocked the lamp over')]), bots, []);
+                assert.deepEqual(w.scheduler.lastPass, { checked: 3, dropped: 2 }, 'two repeats and one new line');
+                assert.equal(engine._cadenceMs(w), 80000, 'two of three not new is still a low novelty pass');
+            }
         } finally { poster.log = realLog; db.getSetting = realGet; }
     }
     console.log('ai-viewers-novelty-backoff: ok');
