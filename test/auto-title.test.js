@@ -159,6 +159,36 @@ const auto = require('../server/streaming/auto-title');
         assert.strictEqual(await auto.runFor(await s4(), { llm: ai('a quiet evening in'), wordFilter: null, now: nothing }), 'start');
         assert.ok(/just starting/.test(seen[0].system), 'nothing to check yet: the start prompt again');
     }
+
+    // Turned off or stopped while the AI writes: the page says "Auto title is off: write your own title" (or the stream
+    // is over), so the late answer writes nothing: not the live title, not the slot's, not the history. And a stream
+    // that ended before its turn in the tick gets no AI call at all.
+    {
+        const happening = { speech: 'we fix the bike chain', picture: 'A bike on a stand', sounds: '', chat: 'nice', any: true };
+        const cases = [
+            ['late-off', 'off', (ms) => auto.saveSettings(ms, uid, { enabled: false })],
+            ['late-stop', 'ended', (ms, sid) => db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?', [sid])],
+        ];
+        for (const [slug, want, during] of cases) {
+            const ms = (await db.createManagedStream({ user_id: uid, channel_id: null, slug, title: 'Bike day', description: '', category: 'IRL', protocol: 'webrtc', streaming_method: 'browser', stream_key: slug.slice(5, 6).repeat(32), is_nsfw: 0 })).lastInsertRowid;
+            const sid = (await db.run('INSERT INTO streams (user_id, managed_stream_id, title, is_live, started_at) VALUES (?, ?, ?, 1, ?) RETURNING id', [uid, ms, 'Bike day', started])).lastInsertRowid;
+            await auto.saveSettings(ms, uid, { enabled: true, every_minutes: 10 });
+            await auto.record({ userId: uid, msId: ms, streamId: sid, title: 'Bike day', source: 'start' });
+            await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', ms]);
+            const row = await db.get('SELECT id, user_id, managed_stream_id, title, category, started_at FROM streams WHERE id = ?', [sid]);
+            const late = { complete: async () => { await during(ms, sid); return { json: { title: 'fixing the bike chain' } }; } };
+            assert.strictEqual(await auto.runFor(row, { llm: late, wordFilter: null, now: happening, styles: [] }), want, `${slug}: the late answer is not written`);
+            assert.strictEqual((await db.get('SELECT title FROM streams WHERE id = ?', [sid])).title, 'Bike day', `${slug}: the live title stays`);
+            assert.strictEqual((await db.getManagedStreamById(ms)).title, 'Bike day', `${slug}: the slot's title stays`);
+            assert.strictEqual((await auto.historyOf({ msId: ms, limit: 1 }))[0].title, 'Bike day', `${slug}: nothing kept as written`);
+            if (want === 'ended') {
+                await db.run('UPDATE stream_auto_title SET last_run_at = ? WHERE managed_stream_id = ?', ['2026-01-01 00:00:00', ms]);
+                let asked = 0;
+                assert.strictEqual(await auto.runFor(row, { llm: { complete: async () => { asked++; return { json: { title: 'another bike title' } }; } }, wordFilter: null, now: happening, styles: [] }), 'ended', 'a tick row of a stream that ended since');
+                assert.strictEqual(asked, 0, 'no AI call for a stream that is over');
+            }
+        }
+    }
     console.log('auto title: a start title in their style, then what is happening, their edits win, every title kept');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
