@@ -202,6 +202,8 @@ async function forgetVod(vodId) {
         // With its record of the takes it was written from, so the takes left are uncovered and the topic is due.
         await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [topicId]);
     }
+    // The Rundown pages rendered for anonymous readers go too: none keeps the deleted recording's words.
+    require('./read').forgetRenderedPages();
     return { segments: segIds.length, episodes: episodes.length, topics: topics.length };
 }
 
@@ -365,11 +367,13 @@ async function keepSegments(stream, stretch, segments, user, others = []) {
         const vod = (span.find((l) => l.vod_id) || stretch.lines.find((l) => l.vod_id) || {}).vod_id || null;
         const useTitleSource = Boolean(topic && Number(stream.is_live) === 1 && titleSources.enabled());
         // A streamer who keeps themself out by the time the row is written (the opt-out ran during the AI call, or between
-        // two of these inserts): the row is stored 'out', as setOptOut would have marked it, never 'live'.
+        // two of these inserts): the row is stored 'out', as setOptOut would have marked it, never 'live'. A stream
+        // whose episode staff hid: 'hidden', as read.hide marked its other takes.
         const stored = await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, quip, score, quotes_json, mentions, vod_id, said_at, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN EXISTS (SELECT 1 FROM arena_opt_outs WHERE user_id = ?) THEN 'out' ELSE 'live' END)${useTitleSource ? ' RETURNING id' : ''}`,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN EXISTS (SELECT 1 FROM arena_opt_outs WHERE user_id = ?) THEN 'out'
+                WHEN EXISTS (SELECT 1 FROM rundown_episodes WHERE stream_id = ? AND status = 'hidden') THEN 'hidden' ELSE 'live' END)${useTitleSource ? ' RETURNING id' : ''}`,
         [stream.id, user.id, topic ? topic.id : null, Number(s.start) || 0, Number(s.end) || Number(s.start) || 0, title, what, take, quip,
-            score, JSON.stringify(quotes), await mentionsIn(spanText, user.id), vod, at, user.id]);
+            score, JSON.stringify(quotes), await mentionsIn(spanText, user.id), vod, at, user.id, stream.id]);
         if (topic) await recountTopic(topic.id);
         await ensureShare(stream.id, user.id);
         if (useTitleSource && stored?.changes) {

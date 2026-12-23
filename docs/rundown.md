@@ -51,9 +51,10 @@ the page down at once (the topic and its public takes stay). A streamer who keep
 their stream keeps nothing: no take, no episode, no announcement (asked again right before the title goes to global
 chat). A page's text and its record of the takes it was written from change together, in one transaction; a rewrite
 that brings no page only marks its takes handled, so a page with no record stays shown only while every take on its
-topic is public. A search finds a topic by its page's words only while that page is shown. A hide, an opt-out or a
-delete drops the Rundown pages rendered for anonymous readers, so none keeps the words in its description. A finished
-row keeps no input, and goes with its topic.
+topic is public. A search finds a topic by its page's words only while that page is shown. A hide, an opt-out, a
+delete, an episode or recording made non-public (the Share sheet, "Apply to all my existing episodes", Media's event,
+Live's own VOD pages) and a deleted VOD each drop the Rundown pages rendered for anonymous readers once the change is
+committed, so none keeps the words in its description. A finished row keeps no input, and goes with its topic.
 
 ## What is kept, and what never is
 
@@ -68,7 +69,7 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 - **Kind, not cruel.** The prompts forbid mocking anyone's race, religion, sexuality, gender or disability, sexual content about anyone, threats and self-harm jokes. Describing people is fine (2026-10-31). Swearing is fine.
 - **Names and pronouns.** Names are written exactly as given, and people are called by their name or "they".
 - **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`); an answer the AI was still writing when they opted out is dropped, and a take stored after the opt-out is stored `out`. Coming back restores it, never anything staff took down.
-- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic).
+- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic). Hiding an episode hides its takes too (a topic page written from one is cleared, and a take the desk stores later for that stream is stored hidden). No page, list or topic page shows an item whose streamer keeps themself out or whose episode staff hid, whatever the item's own status: that covers a take stored `live` while the opt-out or the hide landed, and takes of episodes hidden before this rule.
 
 ## Pictures
 

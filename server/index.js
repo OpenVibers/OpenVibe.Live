@@ -938,6 +938,8 @@ function shareRouterFor(req, res, next) {
         }) || null;
     }
     if (!_shareRouter) return next();
+    // A Rundown episode's audience changed: its kept anonymous pages go once the change is committed.
+    require('./rundown/sharing').watchShareWrite(req, res);
     return _shareRouter(req, res, next);
 }
 app.use(shareRouterFor);

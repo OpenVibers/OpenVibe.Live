@@ -52,21 +52,31 @@ function who(viewer) {
 }
 
 /**
- * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
- * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first).
+ * An item still kept on the Rundown by its owner and by staff, whatever its own status says: its streamer is not
+ * keeping themself out (an opt-out that raced the item's insert leaves it 'live'), and staff have not hidden the
+ * episode of its stream (that episode's takes go with it; ones from before that rule, or inserted while the hide
+ * landed, are still 'live').
  */
-const VISIBLE = (alias) => `(${alias}.user_id = @viewer OR (COALESCE(sh.audience, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'))`;
+const KEPT = (a) => `NOT EXISTS (SELECT 1 FROM arena_opt_outs ko WHERE ko.user_id = ${a}.user_id)
+    AND NOT EXISTS (SELECT 1 FROM rundown_episodes ke WHERE ke.stream_id = ${a}.stream_id AND ke.status = 'hidden')`;
+
+/**
+ * Who may see an item on a gathered page: the reader's own items, or items that are Everyone. "Everyone" means the
+ * episode's own setting is Everyone and the recording is not stricter than that (the recording decides first). Either
+ * way only an item still KEPT: nobody, its streamer included, sees what an opt-out or a staff hide took down.
+ */
+const VISIBLE = (alias) => `(${KEPT(alias)} AND (${alias}.user_id = @viewer OR (COALESCE(sh.audience, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public')))`;
 const AUDIENCE_JOINS = (alias) => `LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${alias}.stream_id AS text)
     LEFT JOIN rundown_visibility v ON v.stream_id = ${alias}.stream_id`;
 
 /**
- * A take everyone may see, the only kind a topic page is written from: live (not hidden by staff, not 'out'), its
- * streamer not keeping themself out (an opt-out that raced the take's insert), and its episode and recording both
+ * A take everyone may see, the only kind a topic page is written from: live (not hidden by staff, not 'out'), still
+ * KEPT (its streamer not keeping themself out, its episode not hidden by staff), and its episode and recording both
  * Everyone (VISIBLE above, for an anonymous reader). The desk asks it before it sends, applies or falls back
  * (server/rundown/desk.js); the pages ask it through PAGE_SHOWN.
  */
 const TAKE_SHOWN = (a) => `${a}.status = 'live'
-    AND NOT EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = ${a}.user_id)
+    AND ${KEPT(a)}
     AND NOT EXISTS (SELECT 1 FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${a}.stream_id AS text) AND sh.audience <> 'public')
     AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
 
@@ -499,8 +509,10 @@ async function recountTopicPages(rows, { clear = true } = {}) {
 }
 
 /**
- * Something left the public Rundown (a hide, an opt-out): the server-rendered Rundown pages kept for anonymous
- * readers (server/seo/pages.js, five minutes) are dropped, so none of them keeps the words in its description.
+ * Something left the public Rundown (a hide, an opt-out, an episode or recording no longer Everyone, a deleted VOD):
+ * the server-rendered Rundown pages kept for anonymous readers (server/seo/pages.js, five minutes) are dropped, so
+ * none of them keeps the words in its description. Called after the change is committed: a page rendered before it
+ * would otherwise be kept again.
  */
 function forgetRenderedPages() {
     try { require('../seo/pages').invalidateRundown(); } catch (e) { console.warn('[Rundown] rendered pages not dropped:', e.message); }
@@ -509,7 +521,13 @@ function forgetRenderedPages() {
 /** Staff take an item down (status hidden); a hidden topic leaves every list. */
 async function hide(type, id) {
     if (type === 'segment') await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE id = ? RETURNING topic_id", [parseInt(id, 10)]));
-    else if (type === 'episode') await db.run("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ?", [parseInt(id, 10)]);
+    else if (type === 'episode') {
+        // The episode's takes go with it: they are its parts, and a topic page written from one is cleared as for a
+        // take hidden on its own (the desk stores later takes of that stream hidden too, desk.js keepSegments).
+        const streamId = parseInt(id, 10);
+        const hid = await db.all("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ? RETURNING stream_id", [streamId]);
+        if (hid.length) await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE stream_id = ? AND status = 'live' RETURNING topic_id", [streamId]));
+    }
     else if (type === 'topic') await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE slug = ?", [String(id)]);
     else throw Object.assign(new Error('Unknown item'), { status: 400 });
     forgetRenderedPages();
@@ -536,4 +554,4 @@ async function setOptOut(userId, out) {
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
 module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, voices, onAir, audiencesFor, who, REACTIONS, KINDS, person,
-    VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
+    forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };

@@ -126,6 +126,8 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null) {
     await db.run(`INSERT INTO rundown_visibility (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
         ON CONFLICT (stream_id) DO UPDATE SET vod_audience = excluded.vod_audience, vod_members = excluded.vod_members,
             updated_at = excluded.updated_at`, [id, audience, JSON.stringify(list)]);
+    // The Rundown pages rendered for anonymous readers follow at once: none keeps a now-private take's words.
+    require('./read').forgetRenderedPages();
     return audience;
 }
 
@@ -145,6 +147,8 @@ async function seedVodVisibility(streamId, mediaVisibility, members = null) {
         : [];
     const row = await db.get(`INSERT INTO rundown_visibility (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
         ON CONFLICT (stream_id) DO NOTHING RETURNING vod_audience`, [id, audience, JSON.stringify(list)]);
+    // No row read as Everyone until now: a recording seeded stricter takes its stream's takes off the kept pages too.
+    if (row && row.vod_audience !== 'public') require('./read').forgetRenderedPages();
     return row ? row.vod_audience : null;
 }
 

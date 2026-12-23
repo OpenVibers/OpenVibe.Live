@@ -715,6 +715,127 @@ const ai = http.createServer((req, res) => {
         await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(otherStream)]);
         process.env.RUNDOWN_TOPIC_BATCH = 'on';
 
+        // ── 8p. An episode or recording made non-public, or its VOD deleted, drops the Rundown pages rendered for
+        // anonymous readers too: none keeps the now-private take's words in its description for the five minutes ──
+        delete process.env.RUNDOWN_TOPIC_BATCH;
+        assert.ok(/watchShareWrite\(req, res\);\s*\n\s*return _shareRouter\(req, res, next\);/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'index.js'), 'utf8')),
+            'server/index.js hands every Share sheet request to the Rundown\'s watcher before the share router');
+        const rundownSharing = require('../server/rundown/sharing');
+        assert.ok(rundownSharing.available(), 'the pinned openvibe-sdk has sharing');
+        const SUB = 'usr_01HQZX9K3M5N7P8R9T0V1W2XYZ';
+        const privApp = express();
+        const shareRouter = require('../server/agent-streams/sharing').router({
+            authenticate: async () => ({ subject: { type: 'user', id: SUB }, staff: false }),
+            describe: async () => ({}),
+        });
+        privApp.use((req, res, next) => { rundownSharing.watchShareWrite(req, res); return shareRouter(req, res, next); });   // as server/index.js
+        privApp.use(pages.middleware);
+        privApp.use((req, res) => res.status(404).end('fallback'));
+        const privServer = await new Promise((r) => { const sv = privApp.listen(0, '127.0.0.1', () => r(sv)); });
+        const privBase = `http://127.0.0.1:${privServer.address().port}`;
+        const described = async (path) => {
+            const html = await (await fetch(`${privBase}${path}`)).text();
+            return (/<meta\s+name="description"\s+content="([^"]*)"/.exec(html) || [])[1] || '';
+        };
+        // A page written from two public takes, one of them on a stream of its own; its page rendered and kept.
+        const keptRendered = async (slug) => {
+            const sid = Number((await db.createStream({ user_id: user.id, title: slug, category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+            assert.strictEqual(await rundownSharing.register(sid, SUB, 'public'), true);
+            const id = await topic(slug);
+            await db.run('UPDATE rundown_segments SET stream_id = ?, vod_id = ? WHERE id = ?', [sid, 900000 + sid, (await takeIds(id))[1]]);
+            assert.deepStrictEqual(await desk.refreshTopic(id), { called: true });
+            const words = `2 takes on ${slug.replace(/-/g, ' ')}.`;
+            assert.ok((await described(`/rundown/t/${slug}`)).includes(words), `${slug}: the summary is the description`);
+            assert.ok((await described(`/rundown/t/${slug}`)).includes(words), `${slug}: and kept`);
+            return { id, sid, vod: 900000 + sid, words };
+        };
+        try {
+            pages._clearCache();
+            // The Share sheet: the owner makes the episode Only me.
+            const viaSheet = await keptRendered('private-by-sheet');
+            const put = await fetch(`${privBase}/api/v1/rundown-episode/${viaSheet.sid}/share`, {
+                method: 'PUT', headers: { 'Content-Type': 'application/json', 'sec-fetch-site': 'same-origin' }, body: JSON.stringify({ audience: 'private', members: [] }),
+            });
+            assert.strictEqual(put.status, 200, `share PUT answered ${put.status}`);
+            assert.strictEqual(await rundownSharing.audienceOf(viaSheet.sid), 'private');
+            assert.ok(!(await described('/rundown/t/private-by-sheet')).includes(viaSheet.words), 'made Only me on the Share sheet: the kept page goes at once');
+            // "Apply to all my existing episodes" (rundown/settings.js → sharing.applyAudience).
+            const viaApply = await keptRendered('private-by-apply');
+            assert.strictEqual(await rundownSharing.applyAudience(SUB, [viaApply.sid], 'private'), 1);
+            assert.ok(!(await described('/rundown/t/private-by-apply')).includes(viaApply.words), 'made Only me for all episodes: the kept page goes at once');
+            // Media's event: the recording made private (MediaHub, openvibe.video; Live's own VOD pages take the same call).
+            const viaMedia = await keptRendered('private-by-recording');
+            const outcomes = require('../server/media-proxy/outcomes');
+            const heard = await outcomes.handle({ event: 'object.visibility_changed', eventId: 'evt_01HQZX9K3M5N7P8R9T0V1W2XY0',
+                data: { kind: 'vod', object_id: viaMedia.vod, stream_id: viaMedia.sid, visibility: 'private' } });
+            assert.strictEqual(heard.applied, true);
+            assert.ok(!(await described('/rundown/t/private-by-recording')).includes(viaMedia.words), 'the recording made private: the kept page goes at once');
+            // The VOD deleted (media-proxy/purge.js afterDelete → desk.forgetVod).
+            const viaPurge = await keptRendered('gone-with-vod');
+            await require('../server/media-proxy/purge').afterDelete('vod', viaPurge.vod);
+            assert.strictEqual((await page(viaPurge.id)).summary, null, 'the page written from the deleted recording is cleared');
+            assert.ok(!(await described('/rundown/t/gone-with-vod')).includes(viaPurge.words), 'the VOD deleted: the kept page goes at once');
+        } finally { privServer.close(); pages._clearCache(); }
+
+        // ── 8q. Staff hide an episode: its takes go with it, off every topic page and every list ──
+        const hiddenEp = Number((await db.createStream({ user_id: user.id, title: 'Hidden episode', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Hidden episode', '2026-12-21 10:00:00', 'live')", [hiddenEp, user.id]);
+        const epTopic = await topic('episode-hidden');
+        const epTake = (await takeIds(epTopic))[1];
+        await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [hiddenEp, epTake]);
+        assert.deepStrictEqual(await desk.refreshTopic(epTopic), { called: true });
+        assert.strictEqual((await read.topic('episode-hidden')).takes.length, 2, 'both takes shown before the hide');
+        await read.hide('episode', hiddenEp);
+        assert.strictEqual((await db.get('SELECT status FROM rundown_segments WHERE id = ?', [epTake])).status, 'hidden', 'the hidden episode\'s take is hidden with it');
+        const afterEpHide = await read.topic('episode-hidden');
+        assert.deepStrictEqual(afterEpHide.takes.map((t) => t.id), [(await takeIds(epTopic))[0]], 'the topic lists only the other take');
+        assert.strictEqual(afterEpHide.topic.summary, null, 'the page written from the hidden episode\'s take is cleared');
+        assert.strictEqual(Number((await db.get('SELECT takes FROM rundown_topics WHERE id = ?', [epTopic])).takes), 1, 'the topic is recounted');
+        // A take the desk stores later for that stream is stored hidden, never live.
+        const laterRow = { id: hiddenEp, user_id: user.id, title: 'Hidden episode', category: 'irl', is_live: 0, started_at: '2026-12-21 10:00:00', ended_at: '2026-12-21 11:00:00', read_to_sec: -1 };
+        for (let i = 0; i < 12; i++) {
+            await db.run("INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, text) VALUES (?, ?, 'speech', ?, ?, ?)", [hiddenEp, user.id, i * 10, i * 10 + 8, `batchgoose thinks hidden episodes should stay hidden for everyone part ${i}.`]);
+        }
+        const laterStretch = await desk.nextStretch(laterRow);
+        assert.strictEqual(await desk.keepSegments(laterRow, laterStretch, [{ topic: 'Episode hidden', kind: 'tech', title: 'Later take', what: 'batchgoose says more.', take: null, score: 4, start: 0, end: 110, quotes: [] }], { id: user.id, username: 'batchgoose' }), 1);
+        assert.deepStrictEqual((await db.all("SELECT status FROM rundown_segments WHERE stream_id = ? AND title = 'Later take'", [hiddenEp])).map((r) => r.status), ['hidden'], 'stored after the hide: hidden');
+        // An episode hidden before this rule, whose takes were left live: still never shown, nor a page written from them.
+        const oldHidden = Number((await db.createStream({ user_id: user.id, title: 'Old hidden episode', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Old hidden episode', '2026-12-21 10:00:00', 'live')", [oldHidden, user.id]);
+        const oldTopic = await topic('episode-hidden-before');
+        const oldTake = (await takeIds(oldTopic))[1];
+        await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [oldHidden, oldTake]);
+        assert.deepStrictEqual(await desk.refreshTopic(oldTopic), { called: true });
+        await db.run("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ?", [oldHidden]);   // the old hide: the take stays live
+        const oldRead = await read.topic('episode-hidden-before');
+        assert.ok(!oldRead.takes.some((t) => t.id === oldTake), 'a live take of a hidden episode is not listed');
+        assert.strictEqual(oldRead.topic.summary, null, 'nor is a page written from it shown');
+        assert.strictEqual(oldRead.topic.takes, 1, 'nor counted');
+        const oldBefore = runPosts().length;
+        await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [oldTopic]);
+        await desk.refreshTopic(oldTopic);
+        assert.ok(runPosts().slice(oldBefore).every((p) => !JSON.stringify(p.body.input).includes(`episode hidden before (2)`)), 'nor sent to AI for a page');
+
+        // ── 8r. A take left live by an opt-out that raced its insert is on no list: whoever reads, the streamer too ──
+        await db.createUser({ username: 'listrace', email: 'listrace@example.test', password_hash: 'x', display_name: 'listrace', stream_key: 'listrace'.padEnd(32, '0') });
+        const listRacer = await db.get('SELECT id FROM users WHERE username = ?', ['listrace']);
+        const outTopic = await topic('opted-out-lists');
+        const outTake = (await takeIds(outTopic))[1];
+        await db.run('UPDATE rundown_segments SET user_id = ? WHERE id = ?', [listRacer.id, outTake]);
+        assert.strictEqual((await read.topic('opted-out-lists')).takes.length, 2);
+        await db.run('INSERT INTO arena_opt_outs (user_id) VALUES (?)', [listRacer.id]);   // the opt-out row, its sweep missed the take
+        assert.strictEqual((await db.get('SELECT status FROM rundown_segments WHERE id = ?', [outTake])).status, 'live', 'the take the race left live');
+        for (const viewer of [null, { userId: listRacer.id, key: 'k' }]) {
+            const listed = await read.topic('opted-out-lists', { viewer });
+            assert.ok(!listed.takes.some((t) => t.id === outTake), `an opted-out streamer's live take is not listed (${viewer ? 'their own view' : 'anonymous'})`);
+            assert.strictEqual(listed.topic.takes, 1, 'nor counted');
+        }
+        const onList = (await read.topics({ limit: 100 })).topics.find((t) => t.slug === 'opted-out-lists');
+        assert.ok(onList, 'the topic is on the list (its other take is public)');
+        assert.strictEqual(onList.takes, 1, 'nor counted on the topics list');
+        await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [listRacer.id]);
+        process.env.RUNDOWN_TOPIC_BATCH = 'on';
+
         // ── 9. A run AI no longer knows (404 run.not_found) falls back at once; any other 404 or no answer waits ──
         restart();
         const nf = await topic('gone-at-ai');
