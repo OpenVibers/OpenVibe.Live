@@ -457,10 +457,19 @@ async function applyEpisode(streamId, ctx, out) {
     if (!title || filters.addsAccusation(`${out.title} ${out.logline || ''}`, source) || filters.privateDetail(`${out.title} ${out.logline || ''}`)) { await setProgress(stream.id, ctx.read_to_sec, 1); return { called: true, failed: true }; }
     const chapters = (out.chapters || []).map((c) => ctx.sentIds[c.index] ? { sec: ctx.secs[c.index], title: clean(c.title, 60), segment_id: ctx.sentIds[c.index] } : null).filter((c) => c && c.title);
     const rewrite = !!await db.get('SELECT 1 FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
-    await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, chapters_json, vod_id, minutes, aired_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (stream_id) DO UPDATE SET title = excluded.title, logline = excluded.logline, recap = excluded.recap,
-        chapters_json = excluded.chapters_json, vod_id = excluded.vod_id, minutes = excluded.minutes`,
-    [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), ctx.vod, ctx.minutes, ctx.aired_at]);
+    // The checks above and the write are one statement: a delete (its takes, the write-up, the account) or an opt-out
+    // landing while the answer is applied leaves nothing behind, and nothing is pictured or announced.
+    const sent = ctx.sentIds.map(Number);
+    const wrote = await db.get(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, chapters_json, vod_id, minutes, aired_at)
+        SELECT ?::bigint, ?::bigint, ?::text, ?::text, ?::text, ?::text, ?::bigint, ?::integer, ?::text
+        WHERE NOT EXISTS (SELECT 1 FROM rundown_deleted WHERE stream_id = ?::bigint)
+          AND NOT EXISTS (SELECT 1 FROM arena_opt_outs WHERE user_id = ?::bigint)
+          AND (SELECT COUNT(*) FROM rundown_segments WHERE id = ANY(?::bigint[])) = ?::integer
+        ON CONFLICT (stream_id) DO UPDATE SET title = excluded.title, logline = excluded.logline, recap = excluded.recap,
+        chapters_json = excluded.chapters_json, vod_id = excluded.vod_id, minutes = excluded.minutes RETURNING stream_id`,
+    [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), ctx.vod, ctx.minutes, ctx.aired_at,
+        stream.id, user.id, sent, sent.length]);
+    if (!wrote) return { called: true, failed: true };
     await setProgress(stream.id, ctx.read_to_sec, 1);
     await ensureShare(stream.id, user.id);
     // The episode's own picture: one pending row from these words; the job (pictures.js) makes it due-based.
@@ -629,6 +638,14 @@ async function collectBatches(maxCalls) {
     await db.run(`DELETE FROM rundown_ai_jobs WHERE status IN ('done', 'failed')
         AND ((kind = 'topic' AND NOT EXISTS (SELECT 1 FROM rundown_topics t WHERE t.id = rundown_ai_jobs.item_id))
           OR (kind = 'episode' AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.id = rundown_ai_jobs.item_id)))`);
+    // An episode still waiting for a stream that is gone (an erased account), a streamer who opted out since, or a
+    // write-up deleted since is cancelled like a deleted one: its words are blanked now and never sent again (no
+    // fallback), and AI is asked to cancel the run below.
+    const unwanted = await db.all(`SELECT j.item_id FROM rundown_ai_jobs j LEFT JOIN streams s ON s.id = j.item_id
+        WHERE j.kind = 'episode' AND j.status IN ('pending', 'fallback')
+          AND (s.id IS NULL OR EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = s.user_id)
+            OR EXISTS (SELECT 1 FROM rundown_deleted d WHERE d.stream_id = j.item_id))`);
+    if (unwanted.length) await require('./delete').cancelEpisodeJobs(unwanted.map((u) => u.item_id));
     const rows = await db.all("SELECT * FROM rundown_ai_jobs WHERE status IN ('pending', 'fallback', 'cancelled') ORDER BY created_at ASC LIMIT ?", [BATCH_COLLECT]);
     // A finished row keeps no input: the takes' words are not held past their answer.
     const claim = async (job, from, to) => !!await db.get(`UPDATE rundown_ai_jobs SET status = ?, updated_at = ?${['done', 'failed'].includes(to) ? ", input = '{}'::jsonb, context = '{}'::jsonb" : ''}

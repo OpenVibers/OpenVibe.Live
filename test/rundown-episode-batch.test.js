@@ -227,6 +227,65 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(runPosts().length, before, 'no fallback and no new ask for a deleted write-up');
         assert.strictEqual(await episode(dt), undefined);
         assert.strictEqual((await job(dt)).status, 'failed');
+
+        // ── 9. The streamer opts out while it waits and the batch expires: their words are not sent again ──
+        const read = require('../server/rundown/read');
+        const oo = await stream('Opted out');
+        restart();
+        await desk.writeEpisode(await streamRow(oo), await userRow());
+        row = await job(oo);
+        assert.strictEqual(row.status, 'pending');
+        await read.setOptOut(user.id, true);
+        runs.get(row.run_id).status = 'expired';
+        restart();
+        before = runPosts().length;
+        await desk.collectBatches(4);
+        assert.strictEqual(runPosts().length, before, 'no fallback for a streamer who opted out since');
+        assert.strictEqual(await episode(oo), undefined);
+        assert.ok(['cancelled', 'failed'].includes((await job(oo)).status), (await job(oo)).status);
+        assert.deepStrictEqual([(await job(oo)).input, (await job(oo)).context], [{}, {}], 'an opted-out streamer\'s words are not kept');
+        // ...and one still queued is cancelled at AI at once, unpaid.
+        await read.setOptOut(user.id, false);
+        const oq = await stream('Opted out, queued');
+        restart();
+        await desk.writeEpisode(await streamRow(oq), await userRow());
+        row = await job(oq);
+        await read.setOptOut(user.id, true);
+        await desk.collectBatches(4);
+        assert.strictEqual(runs.get(row.run_id).status, 'cancelled', 'the batch run is cancelled at AI');
+        assert.deepStrictEqual((await job(oq)).input, {}, 'its words are blanked');
+        await read.setOptOut(user.id, false);
+
+        // ── 10. The stream is erased while it waits (an erased account): the batch run is cancelled, its words blanked ──
+        const gone = await stream('Erased');
+        restart();
+        await desk.writeEpisode(await streamRow(gone), await userRow());
+        row = await job(gone);
+        await db.run('DELETE FROM streams WHERE id = ?', [gone]);
+        before = runPosts().length;
+        await desk.collectBatches(4);
+        assert.strictEqual(runs.get(row.run_id).status, 'cancelled', 'the batch run of an erased stream is cancelled at AI');
+        assert.deepStrictEqual([(await job(gone)).input, (await job(gone)).context], [{}, {}], 'an erased stream\'s words are not kept');
+        assert.strictEqual(runPosts().length, before, 'nothing sent');
+
+        // ── 11. The episode deleted while its answer is being applied (two requests at once): nothing comes back ──
+        const rc = await stream('Raced');
+        restart();
+        await desk.writeEpisode(await streamRow(rc), await userRow());
+        row = await job(rc);
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { title: 'Raced back', logline: 'x', recap: 'x' }, provenance: { model: 'm-batch-ep' }, usage: { cost_usd: 0.001 } });
+        const realGet = db.get;
+        let raced = false;
+        // The delete lands after the answer's checks passed and before its write.
+        db.get = async (sql, params) => {
+            if (!raced && /^SELECT 1 FROM rundown_episodes WHERE stream_id = \?$/.test(String(sql).trim())) { raced = true; await del.deleteEpisode(rc, { id: user.id }); }
+            return await realGet(sql, params);
+        };
+        try { assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 }); } finally { db.get = realGet; }
+        assert.ok(raced, 'the delete ran mid-apply');
+        assert.strictEqual(await episode(rc), undefined, 'a write-up deleted mid-apply does not come back');
+        assert.strictEqual(await picture(rc), undefined, 'nor its picture');
+        assert.strictEqual(linesFor(rc).length, 0, 'nor is it announced');
     } finally {
         delete process.env.RUNDOWN_EPISODE_BATCH;
         network.close();

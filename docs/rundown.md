@@ -51,7 +51,9 @@ the answer, so they appear when it lands, together. The announcement keeps its r
 stream's end); the 3 hour deadline and its 30 minute grace fit inside that. Deleting the episode, all of a streamer's
 Rundown or its VOD cancels it for good; deleting one take cancels it and the desk asks again from the takes that are
 left. An answer written from a take gone since, for a streamer who opted out since, or for a write-up deleted since is
-dropped. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
+dropped, even when the delete lands while the answer is being written. One still waiting when its streamer opts out or
+its stream is erased is cancelled like a deleted one: its words are blanked, never sent again, and AI is asked to cancel
+the run. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
 open row as a topic.
 
 ## What is kept, and what never is
