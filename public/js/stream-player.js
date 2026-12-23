@@ -4293,6 +4293,7 @@ function destroyDVR() {
     dvrState.recorded = null;
     dvrState.serverNow = null;
     dvrState.serverNowAt = 0;
+    dvrState._edgeTracker = null;   // a new session, its own edge (#1623)
     dvrState.seekSeq = 0;
     dvrState.active = false;
     dvrState.isLive = true;
