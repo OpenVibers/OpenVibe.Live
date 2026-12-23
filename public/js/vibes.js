@@ -41,23 +41,48 @@ function _paymentsClosedNote(p) {
     return box;
 }
 
+/** $5, $5.50: whole dollars without the cents. */
+const _usd = (n) => `$${Number(n).toFixed(2).replace(/\.00$/, '')}`;
+
 async function _initSubscribe() {
     const box = document.getElementById('subscribe-options');
     if (!box) return;
-    const username = box.dataset.streamer, priceLine = document.getElementById('sub-price-line');   // this opening's own
+    // The heading and the options belong to this dialog: both are taken before the wait, and nothing is written once
+    // the dialog was replaced (a reply for the channel opened before must not price the one open now).
+    const priceLine = document.getElementById('sub-price-line');
+    const username = box.dataset.streamer;
     let cfg, info;
     // The config only says what can be bought: without it a membership someone has still shows, and nothing is for sale.
     try { [cfg, info] = await Promise.all([api('/payments/config').catch(() => ({})), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
-    catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
+    catch { if (box.isConnected) box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
+    if (!box.isConnected) return;
     box.dataset.subject = info.subject_id || '';
     const closed = _paymentsClosed(cfg);
     if (priceLine) priceLine.hidden = !!closed && !info.subscribed;   // no price beside "not taking your money"
-    if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 5).toFixed(2).replace(/\.00$/, '')}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
+    // Only a price Billing confirmed can be bought: it is the price Billing charges. The site's fallback stays visible.
+    const confirmedCents = info.priceConfirmed && Number(info.priceCents) > 0 ? Number(info.priceCents) : 0;
+    box.dataset.priceCents = confirmedCents ? String(confirmedCents) : '';
+    // An archived tier 1 is not for sale (Billing refuses it): no price at all, rather than the fallback.
+    // A member pays their own membership's price (Billing renews at it): that one, when Billing named it. Otherwise the
+    // channel's price is only the price for new members, and a price Billing did not confirm is marked, member or not.
+    const memberCents = info.subscribed && Number(info.memberPriceCents) > 0 ? Number(info.memberPriceCents) : 0;
+    const channelPrice = `${_usd(info.priceUsd || cfg.subPriceUsd || 5)}/month`;
+    const priceText = memberCents ? `${_usd(memberCents / 100)}/month (your membership)`
+        : info.notSold ? 'Memberships not sold right now'
+            : `${channelPrice}${!confirmedCents ? ' (not confirmed)' : info.subscribed ? ' for new members' : ''}`;
+    if (priceLine) priceLine.textContent = `${priceText} · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
     if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (!closed && typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
-    const price = Number(info.priceUsd || cfg.subPriceUsd || 5);
+    const price = confirmedCents / 100;
     const anyPowerchat = !!(pc.direct || pc.site);
     if (!cfg.enabled && !anyPowerchat && !closed) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
+    if (!closed && !confirmedCents) {
+        box.innerHTML = info.notSold
+            ? '<p class="muted" style="text-align:center">This channel doesn’t sell memberships right now.</p>'
+            : '<p class="muted" style="text-align:center">This channel’s price couldn’t be confirmed right now, so subscribing is paused. Try again in a moment.</p>';
+        if (typeof _appendTiers === 'function') _appendTiers(box, username);
+        return;
+    }
     let html = '';
     const name = (typeof esc === 'function' ? esc(username) : String(username || ''));
     if (!closed && cfg.paymentsMaster && cfg.providers && cfg.providers.stripe) {
@@ -69,14 +94,16 @@ async function _initSubscribe() {
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:#8b5cf6;color:#fff;border:none" onclick="doSubscribe('${username}','powerchat')"><i class="fa-solid fa-bolt"></i> Subscribe via ${name}’s PowerChat — $${price.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px"><i class="fa-solid fa-star" style="color:#f59e0b"></i> Recommended — no fee, the money goes straight to ${name}.</div>`;
     }
+    box.dataset.siteTotalCents = '';
     if (!closed && pc.site) {
         const total = Number(pc.siteTotalUsd || price);
+        box.dataset.siteTotalCents = String(Math.round(total * 100));   // what this button says is paid, sent with it
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:${pc.direct ? 'var(--bg-tertiary)' : '#8b5cf6'};color:${pc.direct ? 'var(--text-primary)' : '#fff'};border:1px solid var(--border)" onclick="doSubscribe('${username}','powerchat_site')"><i class="fa-solid fa-bolt"></i> Subscribe via OpenVibe’s PowerChat — $${total.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px">Includes a ${Number(pc.feePct || 0)}% platform fee${pc.direct ? ` — subscribe through ${name}’s own PowerChat above to avoid it` : ''}.</div>`;
     }
     // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them, at Billing's rate.
     const bal = closed && currentUser ? await api('/funds/balance').catch(() => null) : null;
-    if (closed && !(bal && Number(bal.balance) >= Math.round(Math.round(price * 100) * (Number(cfg.vibesPerUsd) || 100) / 100))) {
+    if (closed && !(confirmedCents && bal && Number(bal.balance) >= Math.round(Math.round(price * 100) * (Number(cfg.vibesPerUsd) || 100) / 100))) {
         box.replaceChildren(_paymentsClosedNote(closed));   // OpenVibe.VIP's tiers are joined with the same money: not offered either
         return;
     }
@@ -94,11 +121,26 @@ async function _initSubscribe() {
 
 async function doSubscribe(username, provider) {
     if (!currentUser) return showModal('login');
+    // One purchase at a time: a second click while one is on its way does nothing (each would be a debit of its own).
+    if (_subscribeInFlight) return;
     const autoRenew = !!document.getElementById('sub-auto-renew')?.checked;
+    _subscribeInFlight = true;
     try {
         const box = document.getElementById('subscribe-options');
         if (box?.dataset.streamer !== username) return;
-        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew } });
+        // The price this dialog showed; the server refuses it unless it is still what Billing charges.
+        const priceCents = Number(box.dataset.priceCents) || 0;
+        if (!priceCents) return toast('This channel’s price couldn’t be confirmed. Try again in a moment.', 'error');
+        // And the total its button showed: the site's PowerChat adds a fee, every other way is the price itself.
+        const totalCents = provider === 'powerchat_site' ? Number(box.dataset.siteTotalCents) || 0 : priceCents;
+        if (!totalCents) return toast('This way to pay isn’t available right now.', 'error');
+        const body = { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents, total_cents: totalCents };
+        // One Idempotency-Key per purchase: pressing again after an unanswered request sends the same key, so Billing
+        // applies it at most once; any other purchase (another channel, price or way to pay) gets a key of its own.
+        const sig = JSON.stringify(body);
+        if (!_subscribeAttempt || _subscribeAttempt.sig !== sig) _subscribeAttempt = { sig, key: _newRequestKey('subscribe') };
+        const data = await api('/payments/subscribe', { method: 'POST', headers: { 'Idempotency-Key': _subscribeAttempt.key }, body });
+        _subscribeAttempt = null;
         if (data.powerchat && data.url) {
             window.open(data.url, '_blank', 'noopener');
             toast(data.note || 'Complete your tip on PowerChat — your subscription activates automatically once it confirms.', 'success');
@@ -107,8 +149,17 @@ async function doSubscribe(username, provider) {
         }
         if (data.url) { window.location.href = data.url; return; }
         if (data.ok) { toast('Subscribed! 🎉', 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
-    } catch (e) { toast(e.message || 'Subscription failed', 'error'); }
+    } catch (e) {
+        // A refusal ends this purchase; no answer, or a 5xx, may have charged it: keep the key for the retry.
+        if (e && e.status >= 400 && e.status < 500) _subscribeAttempt = null;
+        toast(e.message || 'Subscription failed', 'error');
+        if (e && e.data && (e.data.price_changed || e.data.not_sold || e.data.route_unavailable)) _initSubscribe();   // show what Billing sells now
+    } finally {
+        _subscribeInFlight = false;
+    }
 }
+let _subscribeInFlight = false;
+let _subscribeAttempt = null;
 
 function showSubscribeModal(username) {
     const content = document.getElementById('modal-content');
@@ -473,9 +524,9 @@ async function doDonate() {
 }
 let _donateInFlight = false;
 let _donateAttempt = null;
-function _newRequestKey() {
-    if (window.crypto && typeof crypto.randomUUID === 'function') return `donate-${crypto.randomUUID()}`;
-    return `donate-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+function _newRequestKey(kind = 'donate') {
+    if (window.crypto && typeof crypto.randomUUID === 'function') return `${kind}-${crypto.randomUUID()}`;
+    return `${kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
 }
 
 function _cashoutLede() {

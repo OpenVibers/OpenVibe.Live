@@ -23,7 +23,7 @@ const PROVIDERS_FRESH_MS = 60_000;
 const PROVIDERS_MAX_STALE_MS = 10 * 60_000;
 // Live's provider names → Billing's adapters.
 const BILLING_NAME = { paypal: 'paypal', stripe: 'stripe', crypto: 'nowpayments' };
-let _providers = { at: 0, value: null, pending: null };
+let _providers = { at: 0, value: null, rates: null, pending: null };
 // Billing's word on whether money is taken at all (the owner, 2026-12-22: not until OpenVibe is what it is meant to be):
 // null only while Billing says `payments.open: true`, else the words every selling screen shows. The last word stands as
 // long as the provider answer above; before the first one, and after it runs out, nobody can say, so nothing is sold.
@@ -39,15 +39,23 @@ function closedWords(rates) {
     const text = (v) => String(v || '').slice(0, 600);
     return { title: text(p.title) || 'Not for sale right now', message: text(p.message) || 'We are not taking payments right now.', note: text(p.note) };
 }
-async function billingProviders() {
+async function billingRates() {
     const age = Date.now() - _providers.at;
-    if (_providers.value && age < PROVIDERS_FRESH_MS) return _providers.value;
+    if (_providers.value && age < PROVIDERS_FRESH_MS) return _providers.rates;
     _providers.pending ||= billing.api.rates()
-        .then((r) => { _providers = { at: Date.now(), value: (r && r.providers) || {}, pending: null }; _closed = closedWords(r); _subPriceUsd = Number(r && r.subscription && r.subscription.price_cents) / 100 || null; _bitsPerUsd = Number(r && r.bits_per_usd) || null; })
+        .then((r) => { _providers = { at: Date.now(), value: (r && r.providers) || {}, rates: r || {}, pending: null }; _closed = closedWords(r); _subPriceUsd = Number(r && r.subscription && r.subscription.price_cents) / 100 || null; _bitsPerUsd = Number(r && r.bits_per_usd) || null; })
         .catch(() => { _providers.pending = null; _providers.failed = true; });
     await _providers.pending;
-    if (_providers.value && Date.now() - _providers.at < PROVIDERS_MAX_STALE_MS) return _providers.value;
-    return {};
+    if (_providers.value && Date.now() - _providers.at < PROVIDERS_MAX_STALE_MS) return _providers.rates;
+    return null;
+}
+async function billingProviders() { const r = await billingRates(); return r ? (r.providers || {}) : {}; }
+
+/** Billing's site-route fee on a subscription (the percent it adds to a site-routed PowerChat checkout), or null. */
+async function billingSiteFeePct() {
+    const r = await billingRates();
+    const pct = r && r.subscription ? Number(r.subscription.site_route_fee_pct) : NaN;
+    return Number.isFinite(pct) && pct >= 0 ? pct : null;
 }
 
 /** The closed words for a screen: null while things can be bought (Billing said so, within the times above). */
@@ -103,8 +111,8 @@ async function publicConfig() {
 }
 
 module.exports = {
-    isEnabled, publicConfig, offered, closed, closedWords,
-    _resetProviders() { _providers = { at: 0, value: null, pending: null }; _closed = UNKNOWN; },
+    isEnabled, publicConfig, offered, closed, closedWords, billingSiteFeePct,
+    _resetProviders() { _providers = { at: 0, value: null, rates: null, pending: null }; _closed = UNKNOWN; },
     // settings accessors (for routes)
     _get: s, _bool: b, _num: n,
 };

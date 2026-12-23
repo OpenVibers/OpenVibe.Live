@@ -10,7 +10,10 @@
  *                   capability per route, Idempotency-Key on every POST (replay returns the stored
  *                   answer with Idempotent-Replayed: true), problem+json errors, funds checks,
  *                   self-dealing refused by subject. Every call is recorded in `calls`.
- *                   state: { delayMs, fail500, closed } to simulate trouble.
+ *                   state: { delayMs, fail500, closed, tiersFail, ratesFail } to simulate trouble; prices as Billing prices them
+ *                   (ops/tiers.js, ops/subscriptions.js, ops/intents.js): state.tierOne / tierOneStatus a creator's
+ *                   tier 1, state.defaultPrice Billing's default (500), state.siteFeePct the site-route fee (10),
+ *                   state.afterTiers a hook run once after a tiers answer.
  */
 const http = require('http');
 const crypto = require('crypto');
@@ -98,11 +101,20 @@ async function startBilling({ network }) {
     const bal = (m, s) => m[s] || 0;
     const txn = (t) => { const x = { id: newId('txn'), status: 'settled', test: false, created_at: new Date().toISOString(), entries: [], metadata: {}, ...t }; txns.push(x); return x; };
     const subject = (v) => (v && typeof v === 'object' ? v.id : v);
+    const defaultPrice = () => state.defaultPrice || 500;
+    const siteFeePct = () => (state.siteFeePct == null ? 10 : state.siteFeePct);
+    /** ops/tiers.js priceFor: { cents } or { refusal: [status, code, detail] } (state.tierOne is every creator's tier 1). */
+    const priceFor = (tier) => {
+        if (tier === 1 && state.tierOne) return (state.tierOneStatus || 'active') === 'active' ? { cents: state.tierOne } : { refusal: [409, 'billing.tier_archived', 'tier 1 of this creator is no longer sold'] };
+        if (tier === 1) return { cents: defaultPrice() };
+        return { refusal: [422, 'billing.tier_unknown', `this creator sells no tier ${tier}`] };
+    };
 
     function route(method, path, q, b, res) {
         let m;
         if (method === 'GET' && path === '/rates') {
-            return send(res, 200, { bits_per_usd: state.bitsPerUsd || 100, min_purchase_bits: 100, subscription: { price_cents: 500, streamer_share_pct: 70, site_route_fee_pct: 10 }, cashout: { min_bits: 500, escrow_days: 14 }, providers: state.providers || { powerchat: true, stripe: true, nowpayments: true }, ...(state.payments === null ? {} : { payments: state.payments || { open: true } }) });
+            if (state.ratesFail) return problem(res, 503, 'billing.unavailable', 'rates unavailable');
+            return send(res, 200, { bits_per_usd: state.bitsPerUsd || 100, min_purchase_bits: 100, subscription: { price_cents: defaultPrice(), streamer_share_pct: 70, site_route_fee_pct: siteFeePct() }, cashout: { min_bits: 500, escrow_days: 14 }, providers: state.providers || { powerchat: true, stripe: true, nowpayments: true }, ...(state.payments === null ? {} : { payments: state.payments || { open: true } }) });
         }
         if (method === 'POST' && path === '/intents') {
             // Billing's own gate (ops/payments-open.js): no new intent while payments are closed.
@@ -110,8 +122,23 @@ async function startBilling({ network }) {
             const kind = b.kind;
             const i = { id: newId('pi'), provider: b.provider, provider_ref: b.provider === 'powerchat' ? null : `prov_${intents.length + 1}`, kind, subject: { type: 'user', id: subject(b.subject) }, streamer: b.streamer ? { type: 'user', id: subject(b.streamer) } : null, bits: kind === 'purchase' ? b.bits : 0, route: kind === 'subscription' ? (b.route === 'direct' ? 'direct' : (b.provider === 'powerchat' ? 'site' : null)) : null, auto_renew: !!b.auto_renew, status: 'created' };
             if (i.streamer && i.streamer.id === i.subject.id) return problem(res, 422, 'billing.self_dealing', 'you cannot subscribe to yourself');
-            i.fee_cents = i.route === 'site' ? 50 : 0;
-            i.amount_cents = kind === 'purchase' ? Math.round(b.bits * 1.5) : 500 + i.fee_cents;
+            if (kind === 'subscription') {
+                // ops/intents.js: tier 1 unless named, priced by Billing; the site route adds Billing's own fee; a direct
+                // PowerChat subscription names the streamer's account it is paid to.
+                const tier = b.tier == null ? 1 : Number(b.tier);
+                const p = priceFor(tier);
+                if (p.refusal) return problem(res, ...p.refusal);
+                if (i.route === 'direct' && b.provider === 'powerchat' && !/^[a-z0-9_.-]{1,64}$/.test(String(b.receiving_account || '').trim().toLowerCase())) {
+                    return problem(res, 422, 'billing.invalid_input', "a direct PowerChat subscription needs receiving_account (the streamer's PowerChat username)");
+                }
+                i.tier = tier;
+                i.fee_cents = i.route === 'site' ? Math.round((p.cents * siteFeePct()) / 100) : 0;
+                i.amount_cents = p.cents + i.fee_cents;
+                i.receiving_account = b.receiving_account || null;
+            } else {
+                i.fee_cents = 0;
+                i.amount_cents = Math.round(b.bits * 1.5);
+            }
             if (b.provider === 'powerchat') i.checkout_ref = `${kind === 'purchase' ? 'pcorder' : 'pcsub'}:${i.id}`;
             intents.push(i);
             return send(res, 201, { intent: i, checkout_url: b.provider === 'powerchat' ? null : `https://checkout.test/${i.id}` });
@@ -155,19 +182,29 @@ async function startBilling({ network }) {
         if (method === 'POST' && path === '/subscriptions') {
             const sub = subject(b.subscriber); const str = subject(b.streamer);
             if (sub === str) return problem(res, 422, 'billing.self_dealing', 'you cannot subscribe to yourself');
-            if (bal(credit, sub) < 500) return problem(res, 409, 'billing.insufficient_funds', `insufficient credit: ${bal(credit, sub)} < 500 vibes-bits`, { details: { available: bal(credit, sub), required: 500 } });
-            credit[sub] -= 500; payable[str] = bal(payable, str) + 350;
             let s = subs.find((x) => x.subscriber.id === sub && x.streamer.id === str);
-            const end = new Date(Date.now() + 30 * 86_400_000).toISOString();
-            if (!s) { s = { id: newId('sub'), subscriber: { type: 'user', id: sub }, streamer: { type: 'user', id: str }, tier: 1, provider: 'credit', status: 'active', auto_renew: !!b.auto_renew, cancel_at_period_end: false, price_cents: 500, created_at: new Date().toISOString() }; subs.push(s); }
-            Object.assign(s, { status: 'active', current_period_end: end, auto_renew: !!b.auto_renew });
-            const t = txn({ type: 'subscription', from_subject: sub, to_subject: str, metadata: { cost_bits: 500, share_bits: 350, renewal: false } });
+            // api/v1.js + ops/subscriptions.js: a named tier is priced by Billing; without one a body's price_cents is
+            // charged as it stands, at the pair's last tier (else 1).
+            const tier = b.tier != null ? Number(b.tier) : Number((s && s.tier) || 1);
+            let price;
+            if (b.tier == null && b.price_cents != null) price = Number(b.price_cents);
+            else { const p = priceFor(tier); if (p.refusal) return problem(res, ...p.refusal); price = p.cents; }
+            const cost = price;                                   // 100 bits a dollar
+            const share = Math.floor((price * 70) / 100);
+            if (bal(credit, sub) < cost) return problem(res, 409, 'billing.insufficient_funds', `insufficient credit: ${bal(credit, sub)} < ${cost} vibes-bits`, { details: { available: bal(credit, sub), required: cost } });
+            credit[sub] -= cost; payable[str] = bal(payable, str) + share;
+            // ops/subscriptions.js: the period starts at the end of a still-running one (an early renewal), else now.
+            const start = s && s.current_period_end && Date.parse(s.current_period_end) > Date.now() ? Date.parse(s.current_period_end) : Date.now();
+            const end = new Date(start + 30 * 86_400_000).toISOString();
+            if (!s) { s = { id: newId('sub'), subscriber: { type: 'user', id: sub }, streamer: { type: 'user', id: str }, tier, provider: 'credit', status: 'active', auto_renew: !!b.auto_renew, cancel_at_period_end: false, price_cents: price, created_at: new Date().toISOString() }; subs.push(s); }
+            Object.assign(s, { status: 'active', tier, price_cents: price, current_period_end: end, auto_renew: !!b.auto_renew, updated_at: new Date().toISOString() });
+            const t = txn({ type: 'subscription', from_subject: sub, to_subject: str, metadata: { tier, price_cents: price, cost_bits: cost, share_bits: share, renewal: false } });
             return send(res, 201, { subscription: s, entitlement: { active: true, expires_at: end }, transaction: t });
         }
         if (method === 'POST' && (m = path.match(/^\/subscriptions\/([^/]+)\/cancel$/))) {
             const s = subs.find((x) => x.id === m[1]);
             if (!s) return problem(res, 404, 'billing.subscription_not_found', `no subscription ${m[1]}`);
-            Object.assign(s, { cancel_at_period_end: true, auto_renew: false });
+            Object.assign(s, { cancel_at_period_end: true, auto_renew: false, updated_at: new Date().toISOString() });
             return send(res, 200, { subscription: s, provider_sync: 'not_needed' });
         }
         if (method === 'GET' && path === '/subscriptions') {
@@ -175,11 +212,17 @@ async function startBilling({ network }) {
         }
         if (method === 'GET' && (m = path.match(/^\/entitlements\/([^/]+)$/))) {
             const s = subs.find((x) => x.subscriber.id === m[1] && x.streamer.id === q.get('streamer') && x.status === 'active' && Date.parse(x.current_period_end) > Date.now());
-            return send(res, 200, { subject: { type: 'user', id: m[1] }, streamer: { type: 'user', id: q.get('streamer') }, active: !!s, expires_at: s ? s.current_period_end : null });
+            const pair = subs.find((x) => x.subscriber.id === m[1] && x.streamer.id === q.get('streamer'));
+            return send(res, 200, { subject: { type: 'user', id: m[1] }, streamer: { type: 'user', id: q.get('streamer') }, active: !!s, expires_at: s ? s.current_period_end : null, tier: pair ? Number(pair.tier) || 1 : null });
         }
         if (method === 'GET' && (m = path.match(/^\/tiers\/([^/]+)$/))) {
-            // A creator's tier prices (contracts 0.201.0): state.tierOne sets every creator's tier-1 price.
-            return send(res, 200, { streamer: { type: 'user', id: m[1] }, tiers: state.tierOne ? [{ tier: 1, price_cents: state.tierOne, status: 'active' }] : [], default_price_cents: 500, min_price_cents: 100, max_price_cents: 50000, max_tiers: 10 });
+            // A creator's tier prices (contracts 0.201.0): state.tierOne sets every creator's tier-1 price; state.tiersFail
+            // makes the lookup fail on its own (the rest of Billing answering).
+            if (state.tiersFail) return problem(res, 503, 'billing.unavailable', 'tiers unavailable');
+            const answer = { streamer: { type: 'user', id: m[1] }, tiers: state.tierOne ? [{ tier: 1, price_cents: state.tierOne, status: state.tierOneStatus || 'active' }] : [], default_price_cents: defaultPrice(), min_price_cents: 100, max_price_cents: 50000, max_tiers: 10 };
+            // state.afterTiers: runs once, right after this answer (a creator changing a price between a read and a write).
+            if (state.afterTiers) { const f = state.afterTiers; state.afterTiers = null; f(); }
+            return send(res, 200, answer);
         }
         if (method === 'GET' && (m = path.match(/^\/balances\/([^/]+)$/))) {
             return send(res, 200, { subject: { type: 'user', id: m[1] }, currency: 'vibes-bits', credit: bal(credit, m[1]), payable: bal(payable, m[1]), pending_payouts: 0, payable_value_cents: bal(payable, m[1]), bits_per_usd: 100 });
@@ -204,6 +247,8 @@ async function startBilling({ network }) {
         const call = { method: req.method, path, query: Object.fromEntries(u.searchParams), key: req.headers['idempotency-key'] || null, body, cap: rule ? rule[2] : undefined, principal: v.ok ? v.claims.sub : null, traceparent: req.headers.traceparent || null, assertion: req.headers['x-ov-subject-assertion'] || null };
         calls.push(call);
         if (state.delayMs) await new Promise((r) => setTimeout(r, state.delayMs));
+        // state.onCall: awaited before the call is answered (a test holds one call while it watches what else arrives).
+        if (state.onCall) await state.onCall(call);
         if (!v.ok) return problem(res, 401, v.code, v.reason);
         if (!rule) return problem(res, 404, 'not_found', path);
         if (rule[2] && !(v.claims.cap || []).includes(rule[2])) return problem(res, 403, 'capability.denied', `${rule[2]} not granted`);

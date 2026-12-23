@@ -214,17 +214,19 @@ async function check(name, fn) {
         assert.deepStrictEqual({ b: r.json.balance, c: r.json.cashout_balance }, { b: 100, c: 300 });
     });
 
-    await check('subscribe with Vibes → entitlement check, then POST /subscriptions (subscription.manage)', async () => {
+    await check('subscribe with Vibes → entitlement check, the confirmed tier-1 price, then POST /subscriptions (subscription.manage)', async () => {
         const n = billing.calls.length;
         const r = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks' });
         assert.strictEqual(r.status, 200, r.text);
         const c = callsSince(n);
         assert.deepStrictEqual(c.map((x) => [x.method, x.path.replace(/\?.*/, ''), x.cap]), [
             ['GET', `/entitlements/${SID.ann}`, 'billing.entitlement.check'],
+            ['GET', `/tiers/${SID.bob}`, 'billing.intent.create'],
             ['POST', '/subscriptions', 'billing.subscription.manage'],
         ]);
-        assert.strictEqual(c[1].body.source, 'credit'); assert.deepStrictEqual(c[1].body.streamer, { type: 'user', id: SID.bob });
-        assert.match(c[1].key, /^live:subscribe:/);
+        assert.strictEqual(c[2].body.source, 'credit'); assert.deepStrictEqual(c[2].body.streamer, { type: 'user', id: SID.bob });
+        assert.strictEqual(c[2].body.price_cents, 500, 'the confirmed tier-1 price is the debit'); assert.ok(!('tier' in c[2].body), 'no tier for Billing to price again');
+        assert.match(c[2].key, /^live:subscribe:/);
         assert.ok(r.json.subscription.current_period_end);
         const again = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks' });
         assert.strictEqual(again.status, 409); assert.strictEqual(again.json.error, 'Already subscribed');

@@ -371,17 +371,95 @@ async function entitlementOf(member, creator, trace = null) {
 
 function viewerOrNull(fn) { return fn().catch((e) => { if (e instanceof BillingCallError && e.kind === 'no_subject') return null; throw e; }); }
 
-async function subscribe(req, { streamer, provider, autoRenewRaw }) {
+/**
+ * The tier-1 price Billing will charge, confirmed before anything is bought. Without Billing's answer there is no
+ * price to buy at (the site setting is only something to show); an archived tier 1 is not for sale (Billing refuses a
+ * new membership of it); and a price the buyer was shown that is not Billing's any more is refused: a $12 channel is
+ * never bought from a dialog that said $5.
+ */
+async function confirmedPrice(to, quotedCents) {
+    const offer = tierOneOffer(await api.tiers(to).catch(() => null));
+    if (!offer) return { refusal: { status: 503, body: { error: 'The price of this subscription could not be confirmed right now. Nothing was charged; try again in a moment.', price_unconfirmed: true } } };
+    if (!offer.sold) return { refusal: { status: 409, body: { error: 'This channel does not sell memberships right now. Nothing was charged.', not_sold: true } } };
+    const cents = offer.cents;
+    if (quotedCents != null && Number(quotedCents) !== cents) return { refusal: priceChanged(cents) };
+    return { cents };
+}
+function priceChanged(cents) {
+    return { status: 409, body: { error: `This subscription costs $${(cents / 100).toFixed(2)}/month now. Nothing was charged; check the price and subscribe again.`, price_changed: true, price_cents: cents } };
+}
+const usd = (cents) => `$${(cents / 100).toFixed(2)}`;
+/** The checkout Billing made asks another amount than the button the buyer pressed: no link, the new total named. */
+function totalChanged(baseCents, totalCents) {
+    const fee = totalCents - baseCents;
+    return {
+        status: 409,
+        body: {
+            error: `This subscription costs ${usd(totalCents)} this way now${fee > 0 ? ` (${usd(baseCents)} plus a ${usd(fee)} platform fee)` : ''}. Nothing was charged; check the price and subscribe again.`,
+            price_changed: true, price_cents: baseCents, total_cents: totalCents,
+        },
+    };
+}
+
+/**
+ * One subscribe at a time per buyer and channel. Two presses that each carry a key of their own (a double-click with no
+ * Idempotency-Key, two tabs, an API caller) would both read "not subscribed" before either debit, and Billing, seeing two
+ * keys, would charge twice and extend the paid period twice. The second waits for the first, then reads the membership
+ * the first bought and is refused as already subscribed. Live is one process (openvibe-live.service), so a map is enough.
+ */
+const _subscribing = new Map();     // "<live user>:<live streamer>" -> the tail of that pair's queue
+let _onSubscribeQueued = null;      // test hook: called when a subscribe waits for another of the same pair
+async function onePerPair(pair, fn) {
+    const before = _subscribing.get(pair);
+    let done;
+    const mine = new Promise((r) => { done = r; });
+    const tail = (before || Promise.resolve()).then(() => mine);
+    _subscribing.set(pair, tail);
+    try {
+        if (before) { if (_onSubscribeQueued) _onSubscribeQueued(pair); await before; }
+        return await fn();
+    } finally {
+        done();
+        if (_subscribing.get(pair) === tail) _subscribing.delete(pair);
+    }
+}
+
+async function subscribe(req, opts) {
+    return await onePerPair(`${req.user.id}:${opts.streamer.id}`, () => subscribeNow(req, opts));
+}
+
+async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents = null, quotedTotalCents = null }) {
     const subscriber = await subjectFor(req.user.id);
     const to = await subjectFor(streamer.id, { role: 'recipient' });
     const ent = await api.entitlement(subscriber, to, { trace: req.headers, assertion: await assertionFor(req.headers, subscriber) });
     if (ent && ent.active) return { status: 409, body: { error: 'Already subscribed' } };
+    const price = await confirmedPrice(to, quotedCents);
+    if (price.refusal) return price.refusal;
 
     if (provider === 'bucks') {
+        // The button said the price itself: Vibes add no fee.
+        if (quotedTotalCents != null && Number(quotedTotalCents) !== price.cents) return totalChanged(price.cents, price.cents);
+        // The debit is the confirmed price itself: Billing charges a body's price_cents as it stands (a body naming a
+        // tier is priced again by Billing at the moment it debits, which a price change between the two reads, or an
+        // owner's replay of this action much later, would turn into a charge nobody was shown). Without a tier Billing
+        // keeps the pair's last tier, so a member whose last membership here was another tier is not sold one here.
+        const lastTier = ent && ent.tier != null ? Number(ent.tier) : 1;
+        if (lastTier !== 1) return { status: 409, body: { error: `Your membership of this channel is tier ${lastTier}; Live sells tier 1 only. Nothing was charged.`, tier_mismatch: true } };
         const autoRenew = autoRenewRaw === undefined ? true : !!autoRenewRaw;
-        const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
+        const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', price_cents: price.cents, auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
         const { out, replayed } = await perform({ action: 'subscribe', path: '/subscriptions', body, key: actionKey('subscribe', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         const sub = out.subscription || {};
+        // A stored answer for this key is only a purchase if it debited. The owner may have closed the key without a
+        // debit (reconcileSubscription: done, debited false); a buyer's retry of that key then bought nothing, and must
+        // not be told "Subscribed!". Nor is a replayed purchase whose month has ended a membership now.
+        if (replayed && (out.reconciled || out.debited === false)) {
+            invalidateEntitlement(req.user.id, streamer.id);
+            return { status: 409, body: { error: 'This subscription request was closed without a charge, so it bought nothing. Nothing was charged now; subscribe again to buy a month.', reconciled: true, debited: false } };
+        }
+        if (replayed && sub.current_period_end && !(Date.parse(sub.current_period_end) > Date.now())) {
+            invalidateEntitlement(req.user.id, streamer.id);
+            return { status: 409, body: { error: `This request was paid before, and the month it bought ended on ${String(sub.current_period_end).slice(0, 10)}. Nothing was charged now; subscribe again to buy a month.`, expired: true, current_period_end: sub.current_period_end } };
+        }
         if (!replayed) {
             // Sub alert on the streamer's PowerChat overlay, keyed by the Billing transaction.
             try {
@@ -411,12 +489,35 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
     if (viaPowerchat) {
         const checkout = require('../integrations/powerchat-checkout');
         const routes = await checkout.subscribeRoutes(streamer.id);
-        const wantSite = provider === 'powerchat_site' || !routes.direct;
+        // The route is the one the buyer pressed: a streamer's own PowerChat that went away is never swapped for the
+        // site's, which adds a fee nobody was shown.
+        const wantSite = provider === 'powerchat_site';
         if (wantSite && !routes.site) return { status: 400, body: { error: 'PowerChat payments are not available right now' } };
-        const body = { provider: 'powerchat', kind: 'subscription', subject: ref(subscriber), streamer: ref(to), route: wantSite ? 'site' : 'direct', auto_renew: !!autoRenewRaw, on_behalf_of: ref(subscriber) };
+        if (!wantSite && !routes.direct) {
+            return { status: 409, body: { error: 'This channel’s own PowerChat is not connected right now. Nothing was charged; choose another way to subscribe.', route_unavailable: true } };
+        }
+        // What the buyer pays: the total the button showed, else the base plus Billing's site fee as Live shows it.
+        let expectedTotal = quotedTotalCents != null ? Number(quotedTotalCents) : price.cents;
+        if (quotedTotalCents == null && wantSite) {
+            const pct = await require('./payments').billingSiteFeePct();
+            if (pct == null) return { status: 503, body: { error: 'The platform fee of this subscription could not be confirmed right now. Nothing was charged; try again in a moment.', price_unconfirmed: true } };
+            expectedTotal = price.cents + Math.round((price.cents * pct) / 100);
+        }
+        // A direct subscription is paid to the streamer's own PowerChat account, which Billing needs named.
+        const account = wantSite ? null : await checkout.directAccount(streamer.id);
+        if (!wantSite && !account) return { status: 400, body: { error: 'PowerChat payments are not available right now' } };
+        const body = { provider: 'powerchat', kind: 'subscription', subject: ref(subscriber), streamer: ref(to), route: wantSite ? 'site' : 'direct', ...(account ? { receiving_account: account } : {}), auto_renew: !!autoRenewRaw, on_behalf_of: ref(subscriber) };
         const { out } = await perform({ action: 'subscribe_intent', path: '/intents', body, key: actionKey('subscribe_intent', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         const intent = out.intent || {};
-        const link = await checkout.buildBillingSubscribeLink(intent, streamer.id);
+        // Billing priced the checkout itself: no link to pay unless it is the route pressed, at the tier price confirmed
+        // and the full total shown (a fee that rose between the dialog and the checkout is a total nobody was shown).
+        if (intent.route !== (wantSite ? 'site' : 'direct')) return { status: 409, body: { error: 'This way to pay changed. Nothing was charged; choose again.', route_unavailable: true } };
+        if (!intentPriced(intent, price.cents)) return { status: 409, body: priceChanged(intentBase(intent) || price.cents).body };
+        if (Number(intent.amount_cents) !== expectedTotal) return totalChanged(intentBase(intent) || price.cents, Number(intent.amount_cents) || 0);
+        // A direct link goes only to the account Billing was told (a tip anywhere else grants nothing): a streamer who
+        // reconnected another PowerChat account meanwhile gets no link from this checkout.
+        const link = await checkout.buildBillingSubscribeLink(intent, streamer.id, { account });
+        if (!link && !wantSite) return { status: 409, body: { error: 'This channel’s own PowerChat changed. Nothing was charged; choose again.', route_unavailable: true } };
         if (!link) return { status: 400, body: { error: 'PowerChat payments are not available right now' } };
         await assertPaymentsOpen();
         const totalUsd = (intent.amount_cents || 0) / 100;
@@ -439,6 +540,11 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
             cancel_url: `${base()}/u/${encodeURIComponent(to)}?sub=cancel`, on_behalf_of: ref(subscriber),
         };
         const { out } = await perform({ action: 'subscribe_intent', path: '/intents', body, key: actionKey('subscribe_intent', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
+        // The card checkout is the confirmed price, the total its button showed: checked before the buyer is sent to it.
+        if (!out.intent) return { status: 502, body: { error: 'Payment provider error. Try again.' } };
+        if (!intentPriced(out.intent, price.cents)) return { status: 409, body: priceChanged(intentBase(out.intent) || price.cents).body };
+        const cardTotal = quotedTotalCents != null ? Number(quotedTotalCents) : price.cents;
+        if (Number(out.intent.amount_cents) !== cardTotal) return totalChanged(intentBase(out.intent) || price.cents, Number(out.intent.amount_cents) || 0);
         if (!out.checkout_url) return { status: 502, body: { error: 'Payment provider error. Try again.' } };
         await assertPaymentsOpen();
         return { status: 200, body: { url: out.checkout_url } };
@@ -465,14 +571,27 @@ async function mySubscriptions(liveUserId, trace = null) {
     return subs.map((s) => presentSub(s, people));
 }
 
-/** { subscribed, subscriberCount } for the channel page. */
-/** What Billing charges for Live's subscription (tier 1): the creator's own price when set on VIP, else the default. */
-function tierOnePrice(t) {
+/**
+ * What Billing charges for Live's subscription (tier 1), as Billing's ops/tiers.js prices it: the creator's own tier-1
+ * row when there is one (set on VIP), else the default. An archived row is not for sale: { sold: false }, never the
+ * default. null when Billing did not answer.
+ */
+function tierOneOffer(t) {
     if (!t) return null;
-    const one = (t.tiers || []).find((x) => Number(x.tier) === 1 && x.status === 'active');
+    const one = (t.tiers || []).find((x) => Number(x.tier) === 1);
+    if (one && one.status !== 'active') return { sold: false, cents: null };
     const cents = one ? Number(one.price_cents) : Number(t.default_price_cents);
+    return cents > 0 ? { sold: true, cents } : null;
+}
+/** The tier price a subscription checkout was made at (Billing's metadata.tier_price_cents, else amount less fee). */
+function intentBase(intent) {
+    const m = (intent && intent.metadata) || {};
+    const cents = Number(m.tier_price_cents) > 0 ? Number(m.tier_price_cents) : Number(intent && intent.amount_cents) - Number((intent && intent.fee_cents) || 0);
     return cents > 0 ? cents : null;
 }
+function intentPriced(intent, cents) { return intentBase(intent) === cents; }
+
+/** { subscribed, subscriberCount, priceCents, notSold, memberPriceCents } for the channel page. */
 
 async function channelState(streamer, viewer, trace = null) {
     const to = await viewerOrNull(() => subjectFor(streamer.id, { role: 'recipient' }));
@@ -485,7 +604,15 @@ async function channelState(streamer, viewer, trace = null) {
     ]);
     const now = Date.now();
     const count = (list.subscriptions || []).filter((s) => !s.current_period_end || Date.parse(s.current_period_end) > now).length;
-    return { subscribed: !!(ent && ent.active), subscriberCount: count, priceCents: tierOnePrice(tiers) };
+    const offer = tierOneOffer(tiers);
+    // A member pays the price of their own membership (Billing renews at it), not the channel's tier price: that price
+    // is theirs to see, and without it the channel's price is not what they pay.
+    const subscribed = !!(ent && ent.active);
+    const mine = subscribed ? (list.subscriptions || []).find((s) => s.subscriber && s.subscriber.id === me && Number(s.price_cents) > 0) : null;
+    return {
+        subscribed, subscriberCount: count, priceCents: offer && offer.sold ? offer.cents : null, ...(offer && !offer.sold ? { notSold: true } : {}),
+        ...(mine ? { memberPriceCents: Number(mine.price_cents) } : {}),
+    };
 }
 
 async function cancelSubscription(req, { id, streamerId }) {
@@ -566,12 +693,81 @@ async function adminStatus() {
     return { internal_url: billing.baseUrl(), webhook_url: `${billing.publicUrl()}/webhooks/powerchat`, reachable, rates, actions: { counts, attention } };
 }
 
+/**
+ * Whether a Vibes subscription write may be sent again, or why not. A write without its price (before Live sent the
+ * confirmed price) would be priced by Billing at the moment of the replay: a debit nobody was shown. A priced one names
+ * no tier (Billing would price a named tier again), so if it never reached Billing, the debit it makes now takes the
+ * pair's tier as it is now and is not checked against the tier's status: Live checks both again first, as subscribe()
+ * did when the buyer pressed the button. Tier 1 archived since, sold at another price since, or the pair's membership
+ * at another tier: not replayed, and its outcome is read in Billing.
+ *
+ * Nor is it replayed when the member holds this membership already, or it was paid or changed after the action was
+ * made: subscribe() refused an active member, and a buyer's retry that went through carried a fresh key, so this key
+ * either reached Billing with that purchase (nothing more to learn) or never did (sending it now debits a second
+ * month nobody pressed for). Billing cannot be asked about a key without sending it, so the action is reconciled in
+ * Live's journal, done with no debit, and the key can never debit again: { reconcile } names the membership.
+ */
+const journalTime = (t) => Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(String(t)) ? String(t) : `${String(t).replace(' ', 'T')}Z`);
+async function refuseSubscriptionReplay(body, key, row = {}) {
+    const lookUp = 'Look it up in Billing by its idempotency key instead.';
+    const cents = Number(body.price_cents);
+    if (!(cents > 0)) {
+        return { status: 409, body: { error: `This subscription was sent without the price the buyer was shown, so replaying it could charge another price. ${lookUp}`, unpriced: true, idempotency_key: key } };
+    }
+    const subscriber = body.subscriber && body.subscriber.id;
+    const streamer = body.streamer && body.streamer.id;
+    const pair = ((await api.listSubscriptions({ subscriber, streamer })).subscriptions || [])[0];
+    const tier = pair && pair.tier != null ? Number(pair.tier) : 1;
+    if (tier !== 1) {
+        return { status: 409, body: { error: `Not replayed: this member’s membership of the channel is tier ${tier} now, and the replay would extend it at the tier-1 price. ${lookUp}`, replay_refused: true, tier_mismatch: true, idempotency_key: key } };
+    }
+    if (pair) {
+        const now = Date.now();
+        const active = !!(pair.current_period_end && Date.parse(pair.current_period_end) > now);
+        const made = journalTime(row.created_at);
+        const since = !!(pair.updated_at && Number.isFinite(made) && Date.parse(pair.updated_at) >= made);
+        if (active || since) return { reconcile: { pair, why: active ? 'active' : 'changed_since' } };
+    }
+    const price = await confirmedPrice(streamer, cents);
+    if (price.refusal) {
+        const why = price.refusal.body.not_sold ? 'tier 1 of this channel is not sold now'
+            : price.refusal.body.price_changed ? `tier 1 of this channel costs ${usd(price.refusal.body.price_cents)} now, not the ${usd(cents)} it was sent at`
+                : 'Billing’s price for it could not be confirmed';
+        return { status: price.refusal.status, body: { ...price.refusal.body, error: `Not replayed: ${why}. ${lookUp}`, replay_refused: true, idempotency_key: key } };
+    }
+    return null;
+}
+
+/** Close a subscription action in the journal without sending it: done, no debit, the membership it found named. */
+async function reconcileSubscription(row, { pair, why }) {
+    const note = why === 'active'
+        ? 'the member already holds this membership, so the action was closed without a debit'
+        : 'the membership was paid or changed after this action was made, so the action was closed without a debit';
+    const out = { reconciled: true, debited: false, reason: why, subscription: pair };
+    await db.getDb().prepare(`UPDATE billing_actions SET status = 'done', billing_ref = ?, response_json = ?, error = NULL, updated_at = ov_now()
+        WHERE id = ? AND status <> 'done'`).run(pair.id ? String(pair.id) : null, JSON.stringify(out), row.id);
+    return {
+        status: 200,
+        body: {
+            action: row.action, status: 'done', billing_ref: pair.id ? String(pair.id) : null, reconciled: true, debited: false, reason: why,
+            paid_through: pair.current_period_end || null, idempotency_key: row.idempotency_key,
+            note: `Not replayed: ${note}. Its key was never sent again; if it reached Billing before, Billing holds that one purchase.`,
+        },
+    };
+}
+
 /** Owner: re-send an action whose outcome is unknown (same key, same body) to learn it. */
 async function resolveAction(id) {
     const row = await db.getDb().prepare('SELECT * FROM billing_actions WHERE id = ?').get(id);
     if (!row) return { status: 404, body: { error: 'No such action' } };
     if (row.status === 'done') return { status: 200, body: { action: row.action, status: 'done', billing_ref: row.billing_ref } };
-    const { out } = await perform({ action: row.action, method: row.method, path: row.path, body: JSON.parse(row.request_json), key: row.idempotency_key, liveUserId: row.live_user_id, liveRef: row.live_ref });
+    const body = JSON.parse(row.request_json);
+    if (row.action === 'subscribe') {
+        const refusal = await refuseSubscriptionReplay(body, row.idempotency_key, row);
+        if (refusal && refusal.reconcile) return await reconcileSubscription(row, refusal.reconcile);
+        if (refusal) return refusal;
+    }
+    const { out } = await perform({ action: row.action, method: row.method, path: row.path, body, key: row.idempotency_key, liveUserId: row.live_user_id, liveRef: row.live_ref });
     return { status: 200, body: { action: row.action, status: 'done', billing_ref: refOf(out) } };
 }
 
@@ -582,4 +778,5 @@ module.exports = {
     isSubscriberCached, refreshEntitlement, invalidateEntitlement, adminStatus, resolveAction,
     entitlementOf,
     _reset() { _ent.clear(); _entInflight.clear(); _vip = null; },
+    _onSubscribeQueued(fn) { _onSubscribeQueued = fn || null; },
 };

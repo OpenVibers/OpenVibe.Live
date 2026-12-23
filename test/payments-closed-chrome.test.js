@@ -52,7 +52,7 @@ const server = http.createServer((req, res) => {
 const CLOSED = { open: false, title: 'We’re not taking your money yet', message: 'OpenVibe isn’t where we want it to be.', note: '' };
 const DUNNO = 'We can’t check payments right now';
 const SELLS = { enabled: true, paymentsMaster: true, providers: { stripe: true, powerchat: true }, subPriceUsd: 5, vibesPerUsd: 100 };
-const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceUsd: 5, powerchat: { direct: true, site: true, siteTotalUsd: 5.5, feePct: 10 } };
+const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceUsd: 5, priceConfirmed: true, priceCents: 500, powerchat: { direct: true, site: true, siteTotalUsd: 5.5, feePct: 10 } };
 
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
@@ -98,11 +98,14 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 const own = await subscribe({ config, channel: CHANNEL, balance: 500 });
                 assert.deepStrictEqual([own.pays, own.title, own.vip], [['bucks'], title, 0], at + 'Vibes a person has still subscribe: ' + JSON.stringify(own));
             }
+            // Closed and the price not confirmed: enough Vibes or not, there is no price to subscribe at, so only the words.
+            const noPrice = await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: { ...CHANNEL, priceConfirmed: false, priceCents: null }, balance: 5000 });
+            assert.deepStrictEqual([noPrice.pays, noPrice.title, noPrice.vip], [[], CLOSED.title, 0], at + JSON.stringify(noPrice));
             // A membership someone has shows without the config, and nothing beside it sells.
             const mine = await subscribe({ config: null, channel: { ...CHANNEL, subscribed: true }, balance: 0 });
             assert.deepStrictEqual([mine.pays, mine.subscribed, mine.vip], [[], true, 0], at + JSON.stringify(mine));
             // $4.99 at 137 Vibes a dollar costs 684: 683 is not enough.
-            const rate = { config: { ...SELLS, vibesPerUsd: 137, payments: CLOSED }, channel: { ...CHANNEL, priceUsd: 4.99 } };
+            const rate = { config: { ...SELLS, vibesPerUsd: 137, payments: CLOSED }, channel: { ...CHANNEL, priceUsd: 4.99, priceCents: 499 } };
             assert.deepStrictEqual([(await subscribe({ ...rate, balance: 683 })).pays, (await subscribe({ ...rate, balance: 684 })).pays], [[], ['bucks']], at + 'Billing’s rate');
 
             // Donate: no Buy button and no wallet when closed or unknown; the form and a creator's own PowerChat stay.
