@@ -577,7 +577,7 @@ async function analyze(kind, item) {
         // these exact bytes. The streaming result is unstamped even if its
         // response unexpectedly includes a matching hash.
         const analyzedHash = !streamedFallback && expectIngestHash &&
-            validAnalyzedHash(out.media_sha256) === expectIngestHash ? expectIngestHash : null;
+            validAnalyzedHash(out && out.media_sha256) === expectIngestHash ? expectIngestHash : null;
         const completedVodProof = vodProof && analyzedHash === vodProof.hash ? vodProof : null;
         const overview = out && out.overview && typeof out.overview.text === 'string' ? out.overview.text.trim() : '';
         const segments = hasTranscript ? out.transcript.segments.map(g => ({ start: g.start, end: g.end, text: g.text })) : [];
@@ -592,6 +592,10 @@ async function analyze(kind, item) {
                 await require('./explicit').guardAutoClip(item, overview);
                 require('./clip-title').soon(item.id);
             }
+        } else if (overviewHeld && overview && kind === 'clip' && (!state || !String(state.ai_overview || '').trim())) {
+            // Held, not published, but still judged: an AI-made clip whose text is sex acts goes private, and the hard
+            // line is quarantined and reported (explicit.js), exactly as when the overview is stored.
+            await require('./explicit').guardAutoClip(item, overview);
         }
         const partialSpeech = !!out && Array.isArray(out.gaps) && out.gaps.some(g => /^Speech-to-text failed/i.test(String(g)));
         // Speech is settled on its own: a refused summary with no (or a partial) transcript still retries speech-to-text

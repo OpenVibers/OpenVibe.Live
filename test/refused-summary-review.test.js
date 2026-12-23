@@ -1,7 +1,7 @@
 'use strict';
 // Refused transcript summaries stay in moderator review (plan new 174): when OpenVibe.AI's model refuses to summarise a
 // recording (hard floor, policy.floor_refused), media.analyze falls back to an overview that quotes the transcript.
-// Live never publishes that one: it holds the overview on the recording's AI state row (migration 0076), bound to the
+// Live never publishes that one: it holds the overview on the recording's AI state row (migration 0077), bound to the
 // analysis generation that owns the row, and queues the recording for the moderators (transcript_flags, reason
 // 'summary'). The transcript is stored and retried on its own. An ordinary summary and a valid extractive fallback are
 // published as before.
@@ -15,6 +15,8 @@
 //                                  missing transcript is still retried, without a second review.
 //   review-generation-both-orders  a stale result holds nothing; a clip replaced in place gets a review of its own even
 //                                  under the same line, while a replay of the same content adds no row.
+//   guard-held-clip                a held clip overview is not published but is still judged (explicit.js): an AI-made
+//                                  clip whose refused text is sex acts goes private, as it did when that text was stored.
 const assert = require('assert');
 const db = require('../server/db/database');
 const media = require('../server/media-client');
@@ -220,6 +222,56 @@ test('review-generation-both-orders', async () => {
     assert.ok(await flags.holdSummary({ kind: undefined, id: null, rule: 'minors', src: 'https://openvibe.media/files/x.mp4?signature=x' }));
     const file = (await flags.list({ status: 'open', limit: 200 })).flags.find((f) => f.path === '/files/x.mp4');
     assert.deepStrictEqual({ reason: file.reason, rule: file.rule, kind: file.kind, url: file.url }, { reason: 'summary', rule: 'minors', kind: 'media', url: null });
+});
+
+test('guard-held-clip', async () => {
+    const updates = [];
+    const update0 = media.updateClip;
+    media.updateClip = async (id, patch) => { updates.push([Number(id), patch.visibility]); return { id }; };
+    try {
+        // An AI-made public clip whose summary the floor refused: the fallback says it is porn. Not published, still hidden.
+        await db.setClipAiWindow(C + 30, '0.0-10.0');
+        respond = () => succeeded(analysis({ text: 'What it shows: pornographic footage. Highlights: "…"', source: 'extractive' }, [REFUSED_GAP]));
+        await remote.analyze('clip', { id: C + 30, user_id: 7, status: 'ready', auto_generated: true, visibility: 'public' });
+        let st = await db.getClipAiState(C + 30);
+        assert.ok(st.ai_overview_review && !st.ai_overview, 'held, not published');
+        assert.deepStrictEqual(updates, [[C + 30, 'private']], 'the AI-made clip goes private all the same');
+
+        // Already held, and a later run's overview is not refused: still held, still judged.
+        updates.length = 0;
+        respond = () => succeeded(analysis({ text: 'A sexually explicit scene in a bedroom.', source: 'local_model' }));
+        await remote.analyze('clip', { id: C + 30, user_id: 7, status: 'ready', auto_generated: true, visibility: 'public' });
+        st = await db.getClipAiState(C + 30);
+        assert.ok(!st.ai_overview, 'still held');
+        assert.deepStrictEqual(updates, [[C + 30, 'private']], 'judged while held');
+
+        // A held overview that reads fine changes nothing.
+        updates.length = 0;
+        await db.setClipAiWindow(C + 31, '0.0-10.0');
+        respond = () => succeeded(analysis({ text: 'A cooking stream. Highlights: "…"', source: 'extractive' }, [REFUSED_GAP]));
+        await remote.analyze('clip', { id: C + 31, user_id: 7, status: 'ready', auto_generated: true, visibility: 'public' });
+        assert.deepStrictEqual(updates, []);
+    } finally { media.updateClip = update0; }
+});
+
+test('whole-refusal-verified-vod', async () => {
+    // A VOD whose generation froze a byte proof (so the run asks AI to verify a hash) and whose whole run AI refused:
+    // there is no output, and that is the refusal's path, not a crash counted as an analysis failure.
+    const hex = 'a'.repeat(64);
+    const proof = { revision: hex, content: hex, objectId: 'med_x', hash: hex, userId: 7, url: `https://openvibe.media/o/med_x`, language: 'en' };
+    await db.run("INSERT INTO vod_ai_state (vod_id, transcript_attempts, ai_generation_attempt, ai_generation_token, ai_generation_proof_json) VALUES (?, 0, 0, 'tok-v', ?)", [V + 40, JSON.stringify(proof)]);
+    let asked = null;
+    respond = (body) => { asked = body; return { id: 'run_v', status: 'failed', error: { code: 'policy.floor_refused', rule: 'minors', detail: 'refused' } }; };
+    const before = remote.stats().failures;
+    const out = await remote.analyze('vod', { id: V + 40, user_id: 7, status: 'ready' });
+    assert.strictEqual(asked && asked.input && asked.input.media_sha256, hex, 'the run was asked to verify the bytes');
+    const st = await vodState(V + 40);
+    assert.strictEqual(st.ai_overview_review_rule, 'minors', 'held');
+    assert.ok(!st.ai_overview, 'nothing published');
+    assert.strictEqual(st.transcript_status, 'retry');
+    assert.ok(!/Cannot read/.test(String(st.transcript_error || '')), `no crash: ${st.transcript_error}`);
+    assert.strictEqual(remote.stats().failures, before, 'not counted as a failed analysis');
+    assert.deepStrictEqual(out, { refused: 'minors' });
 });
 
 (async () => {

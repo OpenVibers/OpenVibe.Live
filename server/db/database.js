@@ -1005,7 +1005,7 @@ function clipAiWindow(clip) {
  * Record the window a clip's AI state describes (migration 0012). A clip trimmed in place keeps its id with another
  * window: when `window` differs from the recorded one, its overview and transcript describe footage it no longer has,
  * so they are cleared and transcript_attempts moves on (media.analyze's idempotency key names it, so the next analysis
- * is a new run, not a replay of the old one). A held summary review (migration 0076) goes too: it judged the old cut, and
+ * is a new run, not a replay of the old one). A held summary review (migration 0077) goes too: it judged the old cut, and
  * a refusal of the new one is a review of its own. A row with no window yet just records it. `seedOnly` records it only
  * where none is recorded (the clip editor, before a trim, so a clip older than the column is compared too).
  * → true when the window changed and the state was cleared.
@@ -1112,7 +1112,7 @@ async function setClipTranscriptWithProof(clipId, transcript, segments, attemptN
             attemptNo, proof ? proof.plan : null, proof ? proof.stamp : null, proof ? proof.objectId : null, attemptNo, analyzedHash || null, clipId, attemptNo]);
 }
 /**
- * Hold a refused summary for moderator review on the recording's AI state row (migration 0076). With `attempt` the
+ * Hold a refused summary for moderator review on the recording's AI state row (migration 0077). With `attempt` the
  * write is guarded like the transcript's: it lands only while that analysis generation (a VOD's also by its frozen
  * token) still owns the row, so a stale result holds nothing. The first hold of the current content keeps its review
  * id, line and channel; a replay of that content finds it and keeps it. → { review, rule, user_id, fresh } or null
@@ -1177,7 +1177,7 @@ async function getVodsNeedingOverview(limit = 4) {
     // Also re-queue rows whose short was truncated ('…') but whose full text was never
     // stored (older builds threw it away) — once regenerated, ai_overview is set and the
     // row drops out of the queue.
-    // A summary held for moderator review (migration 0076) is settled: asking again only meets the same refusal.
+    // A summary held for moderator review (migration 0077) is settled: asking again only meets the same refusal.
     return await all(`SELECT vod_id AS id, s.* FROM vod_ai_state s
         WHERE (ai_overview IS NULL OR ai_overview = '') AND ai_overview_review IS NULL
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
@@ -1221,7 +1221,7 @@ async function getClipsNeedingTranscript(limit = 2) {
 }
 // In AI mode one workflow fills both fields. The transcript retry schedule also
 // throttles failed overview attempts, including rows with an older transcript.
-// A summary held for moderator review (migration 0076) needs no overview: the row
+// A summary held for moderator review (migration 0077) needs no overview: the row
 // comes back only while its transcript is missing (speech-to-text is retried on
 // its own schedule), never every tick for the same refusal.
 async function getMediaNeedingAiAnalysis(kind, limit = 6) {
