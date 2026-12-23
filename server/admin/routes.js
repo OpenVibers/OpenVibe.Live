@@ -483,6 +483,17 @@ router.get('/ai/usage', async (req, res) => {
     }
 });
 
+// Batch against ordinary: the cost of completed runs by the tier AI says they ran on (server/ai/batch-savings.js).
+// Read this before claiming a batch saving; a failed read is an error, never "no saving".
+router.get('/ai/batch-savings', async (req, res) => {
+    try {
+        res.json(await require('../ai/batch-savings').compare(parseInt(req.query.days, 10) || 30));
+    } catch (err) {
+        console.error('[Admin] Batch savings error:', err.message);
+        res.status(500).json({ error: 'Failed to compare batch and ordinary AI costs' });
+    }
+});
+
 // AI viewers fleet (admin): running workers + per-channel spend/status, kill controls.
 router.get('/ai/viewers/status', async (req, res) => {
     try {

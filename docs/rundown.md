@@ -44,6 +44,17 @@ if it was charged anyway, and never applies it or sends it again. An answer writ
 any path) is dropped, and the page is written again from what is left. A finished row keeps no input, and goes with its
 topic.
 
+**Before claiming a batch saving** (plan 237), read `GET /api/admin/ai/batch-savings?days=30` (admin;
+`server/ai/batch-savings.js`). Every metered run keeps the tier OpenVibe.AI says it really ran on
+(`ai_usage.service_tier`, migration `0077`): `batch` only for an answer from a provider's own batch API. A run that
+was asked for batch but re-routed, or the one fallback after an expired batch, ran ordinary and counts as `standard`.
+Rows that name no tier (from before this release, or an AI that did not say) show as `not reported` and count as
+neither; a streamer's own key is left out. For each workflow kind that has a batch run (`rundown_topic`, and
+`rundown_episode` once its switch exists), each model shows its completed runs, their cost, cost per run and cost per
+million tokens by tier. `batch_vs_standard.saving_share` compares the two by cost per million tokens for the same
+model, and stays `null` (with `why`) until each side has 5 completed runs. Turning a batch switch on in production
+is the desktop's call; this read only reports.
+
 ## What is kept, and what never is
 
 Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "quote of the day" was League of Legends' announcer ("You have slain an enemy"), credited to a streamer. The desk's rules (`server/rundown/filters.js` and the prompts in OpenVibe.AI):
@@ -275,7 +286,7 @@ When an episode is written within 6 hours of its stream ending, it is announced 
 | `ai_timeline_enabled` | `false` | the speech-to-text the desk reads: must be on |
 | `RUNDOWN_TOPIC_BATCH` (environment) | off | `on` queues topic page rewrites in OpenVibe.AI's batch class (above) |
 
-Tests: `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
+Tests: `test/ai-batch-savings.test.js` (the tier each run really ran on is metered on the batch, ordinary and `llm.complete` paths; asked-for batch, no tier, old rows and own keys never count as batch; per kind and model, a 5-run floor, a failed read is an error), `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
 
 ## The bar: search and filters
 
