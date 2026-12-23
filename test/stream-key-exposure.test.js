@@ -46,10 +46,13 @@ console.error = () => {};
     // Two slots as the running release left them: no record of their key, one made before the fix, one after.
     const old = await slot(KEYS[0], 'skx-old');
     const later = await slot(KEYS[1], 'skx-later');
+    // A slot on OpenRe.Stream: the switch wrote Live a new key before any record was kept, so it is unrecorded too.
+    const onre = await slot('9'.repeat(40), 'skx-openre');
     const ddl = globalThis.__ovLiveDdl || ((sql) => db.run(sql));
     await ddl(`ALTER TABLE managed_streams DISABLE TRIGGER managed_streams_key_stamp;
         UPDATE managed_streams SET stream_key_set_at = NULL, created_at = '2026-08-01 10:00:00' WHERE id = ${Number(old)};
         UPDATE managed_streams SET stream_key_set_at = NULL, created_at = '2026-10-02 10:00:00' WHERE id = ${Number(later)};
+        UPDATE managed_streams SET stream_key_set_at = NULL, ingest_authority = 'openre', openre_stream_id = 'std_01J0SKX0000000000000000000' WHERE id = ${Number(onre)};
         ALTER TABLE managed_streams ENABLE TRIGGER managed_streams_key_stamp;`);
     // A slot made now: its key is new, the database says so.
     const fresh = await slot(KEYS[2], 'skx-fresh');
@@ -89,7 +92,7 @@ console.error = () => {};
     for (const k of KEYS) assert.ok(!r.text.includes(k), 'no key in the answer');
     let body = JSON.parse(r.text);
     const mine = (b) => b.needs_new_key.filter((s) => s.username === 'skx_streamer').map((s) => s.id).sort((x, y) => x - y);
-    assert.deepStrictEqual(mine(body), [old, later].sort((x, y) => x - y), 'both unrecorded slots are listed, the new one is not');
+    assert.deepStrictEqual(mine(body), [old, later, onre].sort((x, y) => x - y), 'the unrecorded slots are listed, the new one is not');
     assert.strictEqual(body.verified, false, 'not verified while a key may still be the exposed one');
     assert.ok(body.may_still_be_exposed >= 2 && body.key_replaced_since_fix >= 1);
     assert.ok(body.no_record_but_made_after_fix >= 1, 'the slot made after the fix is counted apart, and still listed');
@@ -100,6 +103,39 @@ console.error = () => {};
     await Promise.all(['d', 'e'].map((c) => db.run('UPDATE managed_streams SET stream_key = ?, updated_at = ov_now() WHERE id = ?', [c.repeat(40), old])));
     await db.run("UPDATE managed_streams SET ingest_authority = 'openre', openre_stream_id = 'ors_x', stream_key = ?, updated_at = ov_now() WHERE id = ?", ['f'.repeat(40), later]);
     assert.ok(await stampOf(old) && await stampOf(later), 'every key write is stamped');
+
+    // "New key" on a slot OpenRe.Stream ingests (POST /api/streams/managed/:id/regenerate-key, the real route): OpenRe
+    // rotates its key, and Live's own key for the slot (refused while on OpenRe, usable again after a move back) is
+    // replaced too, so the slot leaves the list like any other once its streamer has pressed it.
+    const openreClient = require('../server/openre/openre-client');
+    const realOpenre = { enabled: openreClient.enabled, rotateKey: openreClient.rotateKey };
+    let rotations = 0;
+    openreClient.enabled = () => true;
+    openreClient.rotateKey = async () => { rotations += 1; return { key: { key: 'z'.repeat(40) }, ingest: {} }; };
+    require('../server/auth/identity-sync').subjectOf = async () => 'usr_01J0SKX0000000000000000000';
+    const streamsApp = express();
+    streamsApp.use(express.json());
+    streamsApp.use('/api/streams', require('../server/streaming/routes'));
+    const streamsServer = http.createServer(streamsApp);
+    await new Promise((r) => streamsServer.listen(0, '127.0.0.1', r));
+    const pressNewKey = async (id) => {
+        const res = await fetch(`http://127.0.0.1:${streamsServer.address().port}/api/streams/managed/${id}/regenerate-key`, { method: 'POST', headers: { 'x-test-user': '9103' } });
+        return { status: res.status, body: await res.json() };
+    };
+    const pressed = await pressNewKey(onre);
+    assert.strictEqual(pressed.status, 200, JSON.stringify(pressed.body));
+    assert.strictEqual(pressed.body.stream_key, 'z'.repeat(40), 'the streamer is shown OpenRe.Stream\'s new key');
+    assert.strictEqual(rotations, 1);
+    const liveKey = (await db.get('SELECT stream_key FROM managed_streams WHERE id = ?', [onre])).stream_key;
+    assert.ok(liveKey && liveKey !== '9'.repeat(40) && liveKey !== 'z'.repeat(40), 'Live\'s own key for the slot is new and not the one shown');
+    assert.ok(await stampOf(onre), 'and the database recorded it');
+    // OpenRe.Stream down: the press fails, Live's own key is still replaced (it is never shown, so nothing is lost).
+    openreClient.rotateKey = async () => { throw new openreClient.OpenReError('upstream 503', 503); };
+    const failed = await pressNewKey(onre);
+    assert.strictEqual(failed.status, 502);
+    assert.notStrictEqual((await db.get('SELECT stream_key FROM managed_streams WHERE id = ?', [onre])).stream_key, liveKey);
+    Object.assign(openreClient, realOpenre);
+    streamsServer.close();
 
     body = JSON.parse((await get(9101)).text);
     assert.deepStrictEqual(mine(body), [], 'once each streamer has a new key, none of theirs is listed');
