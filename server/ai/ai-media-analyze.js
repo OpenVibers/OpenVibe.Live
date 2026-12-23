@@ -557,7 +557,8 @@ async function analyze(kind, item) {
         const partialSpeech = Array.isArray(out.gaps) && out.gaps.some(g => /^Speech-to-text failed/i.test(String(g)));
         if (out.transcript.available && !partialSpeech) {
             const hasSpeech = !!(segments.length || String(out.transcript.text || '').trim());
-            if (hasSpeech || !state || !state.ai_transcript_json) {
+            const wroteWords = hasSpeech || !state || !state.ai_transcript_json;
+            if (wroteWords) {
                 if (kind === 'vod') {
                     const stored = await db.setVodTranscriptWithProof(item.id, out.transcript.text || ' ', segments, attemptNo, vodGeneration.token, completedVodProof);
                     if (!stored || Number(stored.changes) !== 1) return null;
@@ -575,7 +576,8 @@ async function analyze(kind, item) {
             const publishOutcome = await publishTracks(kind, item, segments, out.transcript.language,
                 kind === 'clip' ? genProof : completedVodProof, kind === 'clip' ? analyzedHash : null, isCurrent);
             if (publishOutcome === 'stale') return null;
-            await recordCaptionPublish(kind, item.id, publishOutcome, out.transcript.language);
+            // A run that kept the earlier words keeps their language too (card 67: the VOD names it to replays).
+            await recordCaptionPublish(kind, item.id, publishOutcome, wroteWords ? out.transcript.language : null);
             if (kind === 'clip' && publishOutcome !== 'retry') clipGenerations.delete(clipGenerationKey(item.id, attemptNo));
             await status(item.id, hasSpeech || (state && state.ai_transcript_json) ? 'done' : 'empty');
         } else if (out.streams && out.streams.audio === false) {

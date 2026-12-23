@@ -14,6 +14,7 @@ let calls = [];
 let refuse = false;
 let refuseTranslate = false;
 let stillRunning = false;
+let heardNothing = false;   // the run hears no speech (in English)
 function answer(body) {
     calls.push(body);
     if (refuse) return { status: 503, body: { code: 'media.no_space', detail: 'disk is full' } };
@@ -23,7 +24,7 @@ function answer(body) {
         id: `run_${calls.length}`, status: 'succeeded', synthetic: false,
         output: {
             overview: { text: 'A creator explains the project. Then the stream ends.', source: 'local_model' },
-            transcript: { available: true, language: 'en', text: 'Welcome everyone.', segments: [
+            transcript: heardNothing ? { available: true, language: 'en', text: '', segments: [] } : { available: true, language: 'en', text: 'Welcome everyone.', segments: [
                 { start: 1.25, end: 2.8, text: 'Welcome' },
                 { start: 2.9, end: 4.1, text: 'everyone.' },
             ] },
@@ -781,6 +782,21 @@ const server = http.createServer((req, res) => {
             recordings.presentParts = realPresent;
             db.getTimeline = realGetTimeline;
         }
+
+        // A second run that hears nothing keeps the first run's words, and so their language (card 67): the
+        // replay would otherwise say English over Spanish captions.
+        await db.run("INSERT INTO vod_ai_state (vod_id, transcript_status, ai_transcript_json, caption_publish_lang) VALUES (870, 'done', ?, 'es')",
+            [JSON.stringify([{ start: 1, end: 2, text: 'Hola a todos.' }])]);
+        heardNothing = true;
+        try { await remote.analyze('vod', { id: 870, status: 'ready', user_id: 7, duration_seconds: 30 }); } finally { heardNothing = false; }
+        const kept870 = await db.getVodAiState(870);
+        assert.deepStrictEqual(JSON.parse(kept870.ai_transcript_json).map((x) => x.text), ['Hola a todos.'], 'the words are kept');
+        assert.strictEqual(kept870.caption_publish_lang, 'es', 'and so is the language they were heard in');
+        // A run that does replace the words names its own language.
+        await remote.analyze('vod', { id: 870, status: 'ready', user_id: 7, duration_seconds: 30 });
+        const new870 = await db.getVodAiState(870);
+        assert.deepStrictEqual(JSON.parse(new870.ai_transcript_json).map((x) => x.text), ['Welcome', 'everyone.']);
+        assert.strictEqual(new870.caption_publish_lang, 'en');
 
         await db.run("INSERT INTO clip_ai_state (clip_id, ai_overview, ai_overview_short) VALUES (902, 'Kept clip', 'Kept clip')");
         global.fetch = async () => { throw new Error('AI connection refused'); };

@@ -316,6 +316,24 @@ const advance = (ms) => { nowOffset += ms; };
         assert.strictEqual((await call('GET', '/api/vods/6050')).json.vod.transcript_lang, undefined, '"auto" is no language');
     });
 
+    await check('new words never carry the language of the pass they replaced (card 67)', async () => {
+        VODS[6051] = { id: 6051, user_id: 80, title: 'Otra charla', visibility: 'public', is_public: 1, status: 'ready', hls_url: '/o/med_4/master.m3u8' };
+        const lang = async () => (await call('GET', '/api/vods/6051')).json.vod.transcript_lang;
+        await raw.prepare('INSERT INTO vod_ai_state (vod_id, ai_transcript_json, transcript_status, caption_publish_lang) VALUES (?, ?, ?, ?)')
+            .run(6051, JSON.stringify([{ start: 1, end: 2, text: 'Hola a todos.' }]), 'done', 'es');
+        assert.strictEqual(await lang(), 'es');
+        // An AI pass lands its words first and registers their language after (the AI call can be slow in between).
+        const token = 'tok-6051';
+        assert.ok(await db.freezeVodGeneration(6051, 0, token, null));
+        const stored = await db.setVodTranscriptWithProof(6051, 'Good evening.', [{ start: 1, end: 2, text: 'Good evening.' }], 0, token, null);
+        assert.strictEqual(Number(stored.changes), 1);
+        assert.strictEqual(await lang(), undefined, 'between the words and their registration, no old language');
+        await db.clearVodCaptionPublish(6051, null);
+        assert.strictEqual(await lang(), undefined, 'a pass that names no language leaves none');
+        await db.clearVodCaptionPublish(6051, 'en');
+        assert.strictEqual(await lang(), 'en', 'the new pass\'s own language once registered');
+    });
+
     await check('speech capture offsets are stream time across a restart', async () => {
         const fs = require('fs');
         const path = require('path');

@@ -1074,8 +1074,10 @@ async function freezeVodGeneration(vodId, attempt, token, proof) {
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ?`, [vodId, attempt, attempt]);
 }
 async function setVodTranscriptWithProof(vodId, transcript, segments, attempt, token, proof) {
+    // New words drop the old pass's language: recordCaptionPublish names theirs right after (card 67), and until
+    // then, or when the run names none, GET /api/vods/:id says no language rather than the replaced words' one.
     return await run(`UPDATE vod_ai_state SET ai_transcript_json = ?, transcript_partial_json = NULL, transcript_progress_sec = 0,
-        ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
+        caption_publish_lang = NULL, ai_proof_object_id = ?, ai_proof_revision = ?, ai_proof_sha256 = ?
         WHERE vod_id = ? AND COALESCE(transcript_attempts, 0) = ? AND ai_generation_attempt = ? AND ai_generation_token = ?`,
     [_segJson(segments) ?? (transcript ? JSON.stringify([]) : null), proof?.objectId || null, proof?.revision || null,
         proof?.hash || null, vodId, attempt, attempt, token]);
