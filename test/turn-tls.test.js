@@ -43,6 +43,19 @@ assert.strictEqual(turn.normalizeTurnsUrl('turns:turn.example.org:443?transport=
 assert.strictEqual(turn.turnEntries(config.turn.url, 'u7', 'TURNS:turn.example.org:443?transport=Udp')[2].urls, 'turns:turn.example.org:443?transport=udp',
     'the TLS entry in the list carries the lower-case transport');
 
+// The same holds for the configured TURN_URL itself, plain or TLS, whose entries lead the list (HTTP /api/auth/ice-servers
+// and the broadcast socket both build it here): Firefox refuses turn:...?transport=UDP or TCP as it refuses turns:...TCP.
+process.env.TURN_TLS_URL = 'turns:turn.example.org:443';
+assert.deepStrictEqual(turn.turnEntries('turn:turn.example.org:3478?transport=TCP', 'u7').map((x) => x.urls),
+    ['turn:turn.example.org:3478?transport=tcp', 'turns:turn.example.org:443'], 'an upper-case TCP TURN_URL goes out in lower case');
+assert.deepStrictEqual(turn.turnEntries('turn:turn.example.org:3478?transport=UDP', 'u7').map((x) => x.urls),
+    ['turn:turn.example.org:3478?transport=udp', 'turn:turn.example.org:3478?transport=tcp', 'turns:turn.example.org:443'],
+    'an upper-case UDP TURN_URL goes out in lower case');
+assert.deepStrictEqual(turn.turnEntries('turns:turn.example.org:443?transport=TCP', 'u7').map((x) => x.urls),
+    ['turns:turn.example.org:443?transport=tcp'], 'a TLS TURN_URL with an upper-case transport goes out in lower case');
+assert.deepStrictEqual(turn.turnEntries('turn:Turn.Example.org:3478', 'u7').map((x) => x.urls)[0], 'turn:Turn.Example.org:3478',
+    'nothing but the transport value is rewritten');
+
 // A turn: URL is not a TLS URL: refused, so the list never carries the plain TURN twice.
 process.env.TURN_TLS_URL = 'turn:turn.example.org:3478';
 assert.strictEqual(turn.turnEntries(config.turn.url, 'u7').length, 2, 'TURN_TLS_URL must be a turns: URL');

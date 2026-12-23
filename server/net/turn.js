@@ -116,7 +116,10 @@ function turnEntries(url, tag, tlsUrl = process.env.TURN_TLS_URL) {
     const configuredTcp = query.getAll('transport').length === 1 && query.get('transport').toLowerCase() === 'tcp';
     query.set('transport', 'tcp');
     const tcp = `${base}?${query}`;
-    const urls = configuredTcp ? [url] : [url, tcp];
+    // The configured URL is handed out as written, except for its transport value: Firefox refuses an upper-case
+    // one (?transport=TCP or UDP) and with it the whole list, where Chromium takes it (see normalizeTurnsUrl).
+    const primary = url.replace(/([?&]transport=)(tcp|udp)(?=[&#]|$)/gi, (m, key, value) => key + value.toLowerCase());
+    const urls = configuredTcp ? [primary] : [primary, tcp];
     const tlsValue = String(tlsUrl || '').trim();
     const tls = normalizeTurnsUrl(tlsValue);
     if (!tls && tlsValue) {
