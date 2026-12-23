@@ -42,6 +42,7 @@ const SHARED_LOADED = ['/shared/ov-home.js', '/shared/ov-window.js', '/shared/no
 // The first-paint subset of style.css (server/web/critical-css.js): generated, not a file in public/.
 const homeAppRow = require('./home-app-row');
 const critical = require('./critical-css');
+const drill = require('../drill');
 const glyphHtml = require('./glyphs-html');
 const CORE_CSS = '/css/style.core.css';
 const REF_RE = /(["'])(\/(?:js|css|shared|fragments)\/[A-Za-z0-9_./-]+?\.(?:js|css|html))(?:\?v=[A-Za-z0-9_.-]*)?\1/g;
@@ -62,7 +63,8 @@ const history = new Map();          // `${root}\0${urlPath}` -> [hashes] (releas
 // names, at serve time, as openvibe-shared's own server does (no build step). The home page's files: 427 -> 252 KB brotli.
 // Not the pinned libraries (/js/vendor, *.min.js), which are their releases' own bytes.
 const SMALL_RE = /^\/(?:js|css|shared)\/(?!vendor\/).+\.(?:js|css)$/;
-const servedSmall = (urlPath) => SMALL_RE.test(urlPath) && !/\.min\.(?:js|css)$/.test(urlPath);
+// A restore drill starts no programs (server/drill.js), so it serves the files themselves, under their own hashes.
+const servedSmall = (urlPath) => !drill.enabled && SMALL_RE.test(urlPath) && !/\.min\.(?:js|css)$/.test(urlPath);
 // Part of the hash of /js and /css files, so a change in HOW they are made small is a new address (the edge keeps an address
 // for a year). Shared's files keep their plain content hash: Shared's own loaders name them by it (scripts/sibling-revs.json).
 const SMALL_FORM = 'small-1';
