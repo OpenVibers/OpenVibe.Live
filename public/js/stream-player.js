@@ -3139,6 +3139,7 @@ async function initDVR(stream) {
     dvrState.epoch = (Number(dvrState.epoch) || 0) + 1;
     dvrState.playerGen = typeof _playerGen === 'number' ? _playerGen : null;
     dvrState.streamId = streamId;
+    try { if (localStorage.getItem('ov_dvr_landing') === '1') loadExternalScriptOnce('/js/dvr-landing.js').catch(() => {}); } catch { /* */ }
     // The stream start is a server fact, never the browser clock: when the stream object has none, ?t=<ISO> and the
     // share link wait for the stream history's verified started_at (see _pollDvrParts).
     let startedAt = stream.started_at;
@@ -3402,6 +3403,10 @@ function _dvrGo(m, r) {
     switchToDVR(r.local, r.partRef || null);
 }
 
+/** Where each seek's first frame lands (MEDIA-04): /js/dvr-landing.js, loaded only with localStorage ov_dvr_landing=1. */
+function _dvrArmLanding(video, part, local) { if (typeof OVDvrLanding === 'object') OVDvrLanding.arm(video, part, local); }
+function _dvrCancelLanding() { if (typeof OVDvrLanding === 'object') OVDvrLanding.cancel(); }
+
 /** Seek to a point of the bar (seconds from its start): the recording part, the earlier part that holds it, or live. */
 function _dvrSeekBar(barTime) {
     const m = _dvrModel();
@@ -3586,7 +3591,7 @@ function _dvrNudge(video, delta) {
     const playing = dvrState.playingPart || null;
     const r = m.resolve(m.at(playing, video.currentTime) + delta);
     if (r.toLive) return jumpToLive();
-    if (OVDvrTime.samePart(r.partRef, playing)) { video.currentTime = r.local; updateDVRUI(); return; }
+    if (OVDvrTime.samePart(r.partRef, playing)) { _dvrArmLanding(video, playing, r.local); video.currentTime = r.local; updateDVRUI(); return; }
     _dvrGo(m, r);
 }
 
@@ -4105,6 +4110,7 @@ function switchToDVR(targetTime, part = null) {
     // its first segment arrives before the element is ready. The click is lost.
     if (leavingLive) video.srcObject = null;
     dvrState.playingPart = part;
+    _dvrArmLanding(video, part, targetTime);
     if (part) {
         if (part.hls) _playDvrHls(video, targetTime, part.src);
         else _playDvrFile(video, targetTime, part.src);
@@ -4205,6 +4211,7 @@ function jumpToLive() {
 
     const liveBtn = document.getElementById('dvr-live-btn');
     _destroyDvrHls();   // the recording's playlist lets go of the video element first
+    _dvrCancelLanding();   // live is not a seek: nothing to measure
 
     if (playerType === 'webrtc') {
         // Restore WebRTC MediaStream
@@ -4282,6 +4289,8 @@ function destroyDVR() {
     if (dvrState.pollTimer) { clearTimeout(dvrState.pollTimer); dvrState.pollTimer = null; }
     if (dvrState.updateTimer) { clearInterval(dvrState.updateTimer); dvrState.updateTimer = null; }
     _destroyDvrHls();
+    _dvrCancelLanding();
+    dvrState.landing = null;   // the last seek's first shown frame (public/js/dvr-landing.js)
     dvrState.hlsUrl = null;
     dvrState.earlier = [];
     dvrState.partEnds = {};
