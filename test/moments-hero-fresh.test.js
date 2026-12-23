@@ -15,6 +15,13 @@
  *                          run between, and at once when the job removes it, the channel opts out, or the VOD or its
  *                          paste is withdrawn: /api/home/hero and /api/home/pulse with their caches warm, and a page
  *                          painted from an earlier answer (app-home.js) retires it on time.
+ *   withdrawn-unknown      a recording Media's fresh proof says is withdrawn (private, link-only, named people, gone)
+ *                          leaves the hero, the pulse and the server-rendered frame at once; a partial page of a
+ *                          stream's parts is "not known", never "withdrawn".
+ *   late-answer            a hero answer that lands after a later one was drawn does not paint its moments again.
+ *   picked-born-before     a moment picked in a run is confirmed again right before it is stored (its VOD made private
+ *                          while the run worked is never stored); a set stored by the release before this change (no
+ *                          freshUntil) makes the job pick at once instead of leaving the home without moments for hours.
  *
  *   node test/moments-hero-fresh.test.js
  */
@@ -156,6 +163,90 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
         assert.deepStrictEqual((await stored()).moments, [], 'a newer eligible VOD retires the archive pick');
     });
 
+    await check('withdrawn-unknown: a partial page of the stream\'s parts is not known, never "withdrawn"', async () => {
+        await reset();
+        const now = Date.now();
+        const s = await mkStream(now - 3 * HOUR, now - HOUR);
+        const shown = m(75, { userId: 3, streamId: s, endedAt: now - HOUR, capturedAt: now - 3 * HOUR, freshUntil: now + 60_000 });
+        siteList = { vods: [pub(75, s)] };
+        // A stream of many parts: Media's first page (20, oldest first) does not reach this VOD, and says there is more.
+        const page = Array.from({ length: 20 }, (_, i) => pub(1000 + i, s));
+        for (const more of [{ hasMore: true }, { total: 25 }, {}]) {
+            streamParts.set(s, { vods: page, ...more });
+            await store([shown]);
+            await moments.tick();
+            assert.deepStrictEqual((await stored()).moments.map((x) => [x.vodId, x.freshUntil]), [[75, shown.freshUntil]],
+                `${JSON.stringify(more)}: not known, so kept as it was and not extended`);
+        }
+        // The full list (it says it is the last page) without the VOD: verified withdrawn.
+        streamParts.set(s, { vods: page.slice(0, 5), hasMore: false });
+        await store([shown]);
+        await moments.tick();
+        assert.deepStrictEqual((await stored()).moments, [], 'a complete list without it: withdrawn');
+        // On a partial page that does list it: published, and the lease is renewed.
+        streamParts.set(s, { vods: [...page.slice(0, 19), pub(75, s)], hasMore: true });
+        await store([shown]);
+        await moments.tick();
+        assert.ok((await stored()).moments[0].freshUntil > shown.freshUntil, 'listed: confirmed');
+    });
+
+    // ── A run that picks: Media lists one fresh VOD with scene notes, the frame is extracted, the paste posted ──
+    require('../server/ai/ai-analysis').isEnabled = async () => false;   // the objective signals pick the frame
+    const registry = require('../server/ai/moment-registry');
+    registry.usedReason = async () => null; registry.isUsed = async () => false; registry.record = async () => {}; registry.usedOffsets = async () => [];
+    require('../server/media-proxy/lookups').clipStartTimes = async () => [];
+    const chatReads = require('../server/chat/chat-reads');
+    chatReads.spikeOffsets = async () => []; chatReads.streamStats = async () => null;
+    require('../server/media-proxy/live-thumbs').extractFrameToFile = async (src, at, out) => {
+        fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, Buffer.from('frame')); return true;
+    };
+    let onPaste = () => {};
+    pastes.createPaste = async (row) => { await onPaste(row); return { slug: row.slug, screenshot_url: `https://cdn.example/shot-${row.slug}.jpg` }; };
+    const pickable = async (vodId) => {
+        const now = Date.now();
+        const s = await mkStream(now - 3 * HOUR, now - HOUR);
+        await db.run('INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description) VALUES (?, 3, 120, ?)',
+            [s, `The host juggles three flaming torches over the stove while the cat watches from the fridge, take ${vodId}`]);
+        siteList = { vods: [pub(vodId, s)] };
+        streamParts.set(s, { vods: [pub(vodId, s)], hasMore: false });
+        return s;
+    };
+
+    await check('picked-born-before: a moment is confirmed again right before it is stored', async () => {
+        await reset();
+        // Control: published all along, it is stored and confirmed (a lease of at most LEASE_MS).
+        await pickable(90);
+        await store([], { updated_at: Date.now() - 7 * HOUR });
+        await moments.tick({ clip: false });
+        let after = (await stored()).moments;
+        assert.deepStrictEqual(after.map((x) => x.vodId), [90], 'a run that picks stores its moment');
+        assert.ok(after[0].freshUntil > Date.now() && after[0].freshUntil <= Date.now() + LEASE_MS);
+        // The owner makes the VOD private while the run works on it (here: as its paste is posted).
+        await reset();
+        const s = await pickable(91);
+        onPaste = () => { streamParts.set(s, { vods: [pub(91, s, { visibility: 'private', is_public: false })], hasMore: false }); };
+        await store([], { updated_at: Date.now() - 7 * HOUR });
+        await moments.tick({ clip: false });
+        onPaste = () => {};
+        after = await stored();
+        assert.deepStrictEqual(after.moments, [], 'withdrawn while the run worked: never stored, so no reader shows it');
+        assert.ok(after.updated_at > Date.now() - HOUR, 'the run itself counted');
+    });
+
+    await check('picked-born-before: a set stored before this change makes the job pick now, not in six hours', async () => {
+        await reset();
+        await pickable(92);
+        // The previous release's set: no stamps, so no reader shows it; its run was an hour ago (not due by the clock).
+        await store([m(1), m(2)], { updated_at: Date.now() - HOUR });
+        await moments.tick({ clip: false });
+        const after = (await stored()).moments;
+        assert.deepStrictEqual(after.map((x) => x.vodId), [92], 'the job picked at once; the unstamped moments are gone');
+        assert.ok(after.every((x) => Number(x.freshUntil) > Date.now()), 'what is stored can be shown');
+        // Once stamped, the clock decides again: the next check only confirms the set.
+        await moments.tick({ clip: false });
+        assert.deepStrictEqual((await stored()).moments.map((x) => x.vodId), [92]);
+    });
+
     // ════════════════════════════════════════════════════════════════════════════════════════════════════════════
     // The readers: /api/home/hero (kept 15 s, older answers up to 120 s) and /api/home/pulse (kept 30 s, up to 10 min).
     const realNow = Date.now;
@@ -179,7 +270,7 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
     const get = (p) => new Promise((resolve, reject) => {
         http.get(base + p, (res) => { let body = ''; res.on('data', (c) => { body += c; }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, json: JSON.parse(body || 'null') })); }).on('error', reject);
     });
-    const { heroMoments } = require('../server/home/routes');
+    const { heroMoments, heroMomentPicks } = require('../server/home/routes');
     const heroShows = async () => {
         const r = (await get('/api/home/hero')).json;
         return { moments: r.moments.map((x) => x.href), collage: r.media.filter((x) => x.kind === 'moment').map((x) => x.href), raw: r };
@@ -199,13 +290,14 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
             assert.ok(hero.raw.moments[0].expires_in > 0 && hero.raw.moments[0].expires_in <= 5000, 'it says how long it may be shown');
             let pulse = await pulseShows();
             assert.strictEqual(pulse.moments.length, 1);
-            assert.match(pulse.maxAge, /max-age=[0-5]$/, 'no cache keeps the pulse past the moment\'s deadline');
+            assert.strictEqual(pulse.maxAge, 'no-store', 'no cache keeps the pulse past the moment\'s deadline');
             // Six seconds later, both answers still warm in their caches: the moment is gone from all of them.
             Date.now = () => realNow() + 6000;
             hero = await heroShows();
             assert.deepStrictEqual([hero.moments, hero.collage], [[], []], 'the warm hero answer no longer shows it');
             assert.deepStrictEqual((await pulseShows()).moments, [], 'the warm pulse no longer shows it');
-            assert.deepStrictEqual(await heroMoments(), [], 'nor does any other reader (the SEO home page reads heroMoments)');
+            assert.deepStrictEqual(await heroMoments(), [], 'nor does any other reader');
+            assert.deepStrictEqual(await heroMomentPicks(), [], 'the SEO home page\'s frame (heroMomentPicks) neither');
             Date.now = realNow;
             // A moment without freshUntil (stored before this change) has no confirmed deadline: never shown.
             await store([m(51, { userId: 3, endedAt: realNow() - HOUR })]);
@@ -265,6 +357,33 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
             Date.now = realNow;
         });
 
+        await check('withdrawn-unknown: a recording Media says is withdrawn leaves every reader at once', async () => {
+            await reset();
+            const now = realNow();
+            const s = await mkStream(now - 3 * HOUR, now - HOUR);
+            await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, 80)", [s]);
+            await store([m(80, { userId: 3, streamId: s, endedAt: now - HOUR, capturedAt: now - 3 * HOUR, freshUntil: now + 10 * 60_000 })]);
+            const pages = require('../server/seo/pages');
+            const authority = media.rundownSourceAuthority;
+            try {
+                // Media's fresh proof, asked on every answer: the job has not run since, and the moment's lease is current.
+                for (const proof of [{ exists: true, visibility: 'private' }, { exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }, { exists: false, visibility: null }]) {
+                    media.rundownSourceAuthority = async () => proof;
+                    const hero = await heroShows();
+                    assert.deepStrictEqual([hero.moments, hero.collage], [[], []], `${JSON.stringify(proof)}: not in the hero`);
+                    assert.deepStrictEqual((await pulseShows()).moments, [], `${JSON.stringify(proof)}: not in the pulse`);
+                    assert.strictEqual(await pages._homeHeroImage(), null, `${JSON.stringify(proof)}: not the server-rendered frame`);
+                }
+                // Media not answering is not "withdrawn": the job's lease decides, and no name is given.
+                media.rundownSourceAuthority = async () => null;
+                const hero = await heroShows();
+                assert.deepStrictEqual([hero.moments.length, hero.raw.moments[0].display_name], [1, null]);
+                assert.strictEqual(await pages._homeHeroImage(), 'https://cdn.example/80.jpg');
+                media.rundownSourceAuthority = async () => ({ exists: true, visibility: 'public' });
+                assert.strictEqual((await get('/api/home/pulse')).json.moments[0].display_name, 'alice', 'public: shown and credited');
+            } finally { media.rundownSourceAuthority = authority; }
+        });
+
         await check('cold-warm-deadline: a page painted from an earlier answer retires a moment at its deadline', async () => {
             const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
             const start = src.indexOf("let _heroMediaKey = '';");
@@ -301,6 +420,31 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
             // The same answer again a moment later (its remaining time differs): the same pictures, no redraw.
             render({ media: [live], moments: [] }, clock);
             assert.deepStrictEqual(painted.splice(0), []);
+        });
+        await check('late-answer: a hero answer that lands after a later one does not paint its moments back', async () => {
+            const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app-home.js'), 'utf8');
+            const start = src.indexOf("let _heroMediaKey = '';");
+            const end = src.indexOf('\n}\n', src.indexOf('function _heroRenewMoments(')) + 3;
+            const painted = [], pending = [];
+            const ctx = {
+                renderHeroStats() {}, renderHeroBackground() {}, renderHeroCollage(media) { painted.push(media.map((x) => x.href)); },
+                document: { querySelector: () => ({}), getElementById: () => ({ classList: { contains: () => true } }) },
+                setTimeout() { return 0; }, clearTimeout() {},
+                api: () => new Promise((resolve) => pending.push(resolve)),
+            };
+            vm.createContext(ctx);
+            vm.runInContext(src.slice(start, end), ctx);
+            const renew = vm.runInContext('_heroRenewMoments', ctx);
+            const settle = () => new Promise((ok) => setImmediate(ok));
+            const moment = { kind: 'moment', title: 'M', thumbnail: 'https://cdn.example/m.jpg', href: '/v/1', expires_in: 10 * 60_000 };
+            const live = { kind: 'live', title: 'L', thumbnail: 'https://cdn.example/l.jpg', href: '/@ann' };
+            // Two asks in flight: the first answered before the moment was withdrawn, the second after; the second lands first.
+            renew(); renew();
+            pending[1]({ media: [live], moments: [] });
+            await settle();
+            pending[0]({ media: [live, moment], moments: [moment] });
+            await settle();
+            assert.deepStrictEqual(painted, [['/@ann']], 'the late answer does not put the withdrawn moment back');
         });
     } finally {
         Date.now = realNow;

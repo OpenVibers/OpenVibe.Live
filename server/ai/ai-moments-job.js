@@ -38,7 +38,15 @@ const SETTING = 'home_hero_moments';
 let _busy = false;
 
 async function _load() { try { return JSON.parse(await db.getState(SETTING) || '{}') || {}; } catch { return {}; } }
-async function _due() { const p = await _load(); return !p.updated_at || (Date.now() - p.updated_at) >= INTERVAL_MS; }
+/**
+ * A run is due every INTERVAL_MS, and at once while the stored set holds a moment made before freshUntil existed: no
+ * reader shows such a moment (its age is unknown), so waiting for the clock would leave the home without AI moments.
+ */
+async function _due() {
+    const p = await _load();
+    if (Array.isArray(p.moments) && p.moments.some((m) => m && !Number.isFinite(Number(m.freshUntil)))) return true;
+    return !p.updated_at || (Date.now() - p.updated_at) >= INTERVAL_MS;
+}
 
 const _ADJ = ['wild', 'epic', 'cursed', 'feral', 'unhinged', 'chaotic', 'legendary', 'peak', 'rogue', 'hazy', 'unreal', 'prime'];
 const _NOUN = ['moment', 'clip', 'frame', 'scene', 'vibe', 'snippet', 'flash', 'glimpse', 'beat', 'take'];
@@ -525,10 +533,13 @@ async function _derivationState(userId) {
 async function _vodPublished(m) {
     const vodId = Number(m.vodId);
     if (m.streamId != null) {
-        // A fresh, side-effect-free list of the stream's public parts; a stream missing from the answer is not known.
-        const parts = await lookups.publicPartsForStreams([Number(m.streamId)], { requireFresh: true });
-        if (!parts.has(Number(m.streamId))) return null;
-        return parts.get(Number(m.streamId)).some((v) => Number(v.id) === vodId);
+        // A fresh, side-effect-free list of the stream's public parts; a stream missing from the answer is not known,
+        // and neither is a VOD missing from a page that may not be the last one (Media's `incomplete`).
+        const sid = Number(m.streamId);
+        const parts = await lookups.publicPartsForStreams([sid], { requireFresh: true });
+        if (!parts.has(sid)) return null;
+        if (parts.get(sid).some((v) => Number(v.id) === vodId)) return true;
+        return parts.incomplete instanceof Set && !parts.incomplete.has(sid) ? false : null;
     }
     try {
         const v = await media.getVod(vodId);
@@ -660,6 +671,7 @@ async function tick(opts = {}) {
         // The VOD pool comes from OpenVibe.Media (most-viewed public VODs), overlaid with
         // Live-owned AI state (vod_ai_state) + stream-memory counts; legacy local rows
         // fill in if Media is unreachable.
+        const pooledAt = Date.now();   // this run's moments were last confirmed published here (_momentPool)
         let vods = (await _momentPool(VOD_POOL))
             .filter(v => v.vod_id && (v.memory_count > 0 || (v.ai_overview && v.ai_overview.length > 20)));
         const poolByVod = new Map(vods.map((v) => [v.vod_id, v]));
@@ -840,10 +852,13 @@ async function tick(opts = {}) {
 
         const usedLog = [...newUsedVods, ...(prev.usedVods || [])].slice(0, 300);
         const found = moments.length;
-        // The earlier set judged again now (after the picking, which can take minutes): only what can still be shown.
+        // This run's moments and the earlier set, judged again now (the picking can take minutes, and a VOD can be made
+        // private, its paste deleted or its channel opted out meanwhile): only what can still be shown is stored. A new
+        // moment's lease counts from when its VOD was last seen published (pooledAt) unless it is confirmed again now.
+        const picked = await _rejudge(moments.map((m) => heroStamp(m, poolByVod.get(m.vodId), pooledAt)), { healthy: true });
         const carried = await _rejudge(prev.moments, { healthy: true });
         const savedAt = Date.now();
-        const shown = keepHeroFull(moments.map((m) => heroStamp(m, poolByVod.get(m.vodId), savedAt)), carried, TARGET_N, (m) => Number(m.freshUntil) > savedAt);
+        const shown = keepHeroFull(picked, carried, TARGET_N, (m) => Number(m.freshUntil) > savedAt);
         await db.setState(SETTING, JSON.stringify({ moments: shown, usedVods: usedLog, rankCache: _rankCacheOut, updated_at: Date.now() }));
         console.log(`[AI-Moments] ${found} moment(s) from ${chosen.length}/${totalEligible} ranked VODs + pastes created${shown.length > found ? `; ${shown.length - found} kept from the last set` : ''}`);
     } catch (e) {

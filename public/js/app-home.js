@@ -1141,6 +1141,7 @@ async function loadHeroData() {
     // The cached collage can paint immediately. Stats from an earlier visit must
     // not override this page's confirmed counts or turn unavailable into a number.
     const request = ++view.statsRequest;
+    const ask = ++_heroAsked;   // this request's place among the hero's (_renderHeroData)
     let receivedStats = false;
     try {
         await apiSWR('/home/hero?chat=fresh', (data, cached, at) => {
@@ -1165,7 +1166,7 @@ async function loadHeroData() {
                         stats = { ...stats, ...live, recent: { ...stats.recent, ...live.recent } };
                     }
                 }
-                _renderHeroData({ ...data, stats });
+                _renderHeroData({ ...data, stats }, Date.now(), ask);
                 if (stats && view.statsStale) _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
                 _applyHeroSlogans(view, data?.slogans);
             },
@@ -1188,6 +1189,9 @@ async function loadHeroData() {
 // a profile of the home): it is drawn again only when its pictures change.
 let _heroMediaKey = '';
 let _heroRetire = null, _heroRenew = null;
+// Each request whose answer may draw the hero's pictures is numbered when it is sent (_heroAsked); an answer that lands
+// after a later one was drawn (_heroDrawnAsk) does not draw them again: it could put back a moment the later one left out.
+let _heroAsked = 0, _heroDrawnAsk = 0;
 /**
  * The AI moments that may still be painted. Each says how long it may be shown (expires_in, ms after the answer that
  * was received at `at`; server/home/routes.js heroMoments): one past it, or without it (a copy kept from before), is
@@ -1196,9 +1200,10 @@ let _heroRetire = null, _heroRenew = null;
 function _heroLiveMoments(list, at, now) {
     return (Array.isArray(list) ? list : []).filter((m) => m && Number.isFinite(m.expires_in) && at + m.expires_in > now);
 }
-function _renderHeroData(data, at = Date.now()) {
+function _renderHeroData(data, at = Date.now(), ask = null) {
     if (data && data.stats) renderHeroStats(data.stats);
     if (data && data.media) {
+        if (ask != null) { if (ask < _heroDrawnAsk) return; _heroDrawnAsk = ask; }
         const now = Date.now();
         const moments = _heroLiveMoments(data.moments, at, now);
         const media = data.media.filter((m) => !m || m.kind !== 'moment' || _heroLiveMoments([m], at, now).length);
@@ -1221,7 +1226,8 @@ function _renderHeroData(data, at = Date.now()) {
 /** A minute before a hero moment's deadline, the home still open: the hero's pictures asked again (_renderHeroData). */
 function _heroRenewMoments() {
     if (!document.getElementById('page-home')?.classList.contains('active') || typeof api !== 'function') return;
-    api('/home/hero').then((d) => { if (d && d.media) _renderHeroData({ media: d.media, moments: d.moments }); }).catch(() => {});
+    const ask = ++_heroAsked;
+    api('/home/hero').then((d) => { if (d && d.media) _renderHeroData({ media: d.media, moments: d.moments }, Date.now(), ask); }).catch(() => {});
 }
 
 // Playful countdown and one bounded recovery loop for the current home view.
@@ -2002,12 +2008,9 @@ async function loadHomePulse() {
     homeMomentsWithhold(row);
     try {
         await apiSWR('/home/pulse', (pulse, cached, at) => {
-            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: _homeMomentsUnnamed(pulse.moments) }, at);
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) }, at);
         }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
     } catch { /* keep the cached activity; the picks stay without a name */ }
-}
-function _homeMomentsUnnamed(moments) {
-    return (Array.isArray(moments) ? moments : []).map((m) => ({ ...m, username: null, display_name: null }));
 }
 let _pulseMomentsRetire = null, _pulseMomentsRenew = null;
 function _renderHomePulse(p, at = Date.now()) {
@@ -2269,7 +2272,7 @@ function _renderHomePulse(p, at = Date.now()) {
             const drawnBy = _homePulseRequest;
             _pulseMomentsRetire = setTimeout(() => {
                 // A newer request still waiting: the picks stay without a name until it answers (homeMomentsWithhold).
-                _renderHomePulse(drawnBy === _homePulseRequest ? p : { ...p, moments: _homeMomentsUnnamed(p.moments) }, at);
+                _renderHomePulse(drawnBy === _homePulseRequest ? p : { ...p, moments: (p.moments || []).map((m) => ({ ...m, username: null, display_name: null })) }, at);
             }, Math.max(0, soonest - now) + 50);
             _pulseMomentsRenew = setTimeout(() => {
                 if (document.getElementById('page-home')?.classList.contains('active')) loadHomePulse();

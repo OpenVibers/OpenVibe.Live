@@ -188,16 +188,32 @@ async function heroMomentPicks({ now = Date.now() } = {}) {
         .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
+/**
+ * The stored picks that may be shown now (heroMomentPicks), less those whose recording a fresh proof from Media says is
+ * withdrawn (gone, private, link-only or for named people): those are not shown at all, before the job's next check
+ * removes them. A proof not known this time (Media slow or down) leaves the job's lease to decide. → { list, proofs }
+ * (proofs: vodId → owner id, null when withdrawn, undefined when not known). One proof per recording.
+ */
+async function _shownPicks() {
+    const picks = await heroMomentPicks();
+    const ids = [...new Set(picks.map((m) => Number(m.vodId)))];
+    const signal = AbortSignal.timeout(3000);
+    const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+    return { list: picks.filter((m) => proofs.get(Number(m.vodId)) !== null), proofs };
+}
+
+/** The hero's first frame for the server-rendered home (seo/pages.js): the same moments as heroMoments, without waiting on names. */
+async function heroFrames() {
+    try { return (await _shownPicks()).list.filter((m) => Number(m.freshUntil) > Date.now()); } catch { return []; }
+}
+
 // The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used for the full-bleed hero
-// BACKGROUND that cross-fades through them, credited only from a fresh public proof. expires_in is counted from when the
-// answer is put together (after the proofs), so a page drawn from it retires each moment on time (app-home.js).
+// BACKGROUND that cross-fades through them, credited only from a fresh public proof (_shownPicks). expires_in is counted
+// from when the answer is put together (after the proofs), so a page drawn from it retires each moment on time
+// (app-home.js).
 async function heroMoments() {
     try {
-        const list = await heroMomentPicks();
-        // One fresh proof per source, even when several moments share a recording.
-        const ids = [...new Set(list.map((m) => Number(m.vodId)))];
-        const signal = AbortSignal.timeout(3000);
-        const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+        const { list, proofs } = await _shownPicks();
         const owners = list.map((m) => {
             const owner = proofs.get(Number(m.vodId));
             if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
@@ -1023,6 +1039,7 @@ module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
+module.exports.heroFrames = heroFrames;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
 // the first home page load after it used to wait on every upstream call cold (~2.3s measured right

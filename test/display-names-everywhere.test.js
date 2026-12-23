@@ -56,7 +56,7 @@ const { parseHTML } = require('linkedom');
         { vodId: 15, title: 'No owner', thumbnail: 'https://img.example/e.jpg', username: 'oldcarl', offset: 2, freshUntil },
     ] }));
     const credits = async () => (await home.heroMoments()).map((m) => m.display_name);
-    assert.deepEqual(await credits(), Array(3).fill(null), 'private VODs grant no current name; picks without an owner id are not shown');
+    assert.deepEqual(await credits(), [], 'a private VOD\'s moment is not shown, let alone named; picks without an owner id are not shown');
     assert.equal(details, 0, 'public credits never call the VOD detail handler');
     visibility = 'public';
     const moments = await home.heroMoments();
@@ -67,16 +67,17 @@ const { parseHTML } = require('linkedom');
     ], 'every AI Moment names its owner as they set it');
 
     const authority = media.rundownSourceAuthority;
-    for (const proof of [{ exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }, { visibility: 'public' }]) {
+    for (const proof of [{ exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }]) {
         media.rundownSourceAuthority = async () => proof;
-        assert.deepEqual(await credits(), Array(3).fill(null), 'only a confirmed public recording names its owner');
+        assert.deepEqual(await credits(), [], 'a recording not public is not shown');
     }
+    media.rundownSourceAuthority = async () => ({ visibility: 'public' });
+    assert.deepEqual(await credits(), Array(3).fill(null), 'only a confirmed public recording names its owner');
     media.rundownSourceAuthority = async () => null;
     const outage = await home.heroMoments();
     assert.ok(outage.slice(0, 4).every((m) => m.display_name === null && m.credit_status === 'unavailable'));
     media.rundownSourceAuthority = async () => ({ exists: false, visibility: null });
-    const absent = await home.heroMoments();
-    assert.ok(absent.slice(0, 4).every((m) => m.display_name === null && m.credit_status !== 'unavailable'));
+    assert.deepEqual(await home.heroMoments(), [], 'a recording Media no longer has is not shown');
     media.rundownSourceAuthority = authority;
     assert.deepEqual(await credits(), moments.map((m) => m.display_name));
     await db.run('UPDATE streams SET user_id = 7704 WHERE id = ?', [streams.get(11)]);

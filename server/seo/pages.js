@@ -1140,13 +1140,13 @@ function _summary(meta) {
 /**
  * The home's first AI-moment frame, the page's largest paint: named in the HTML, it is fetched with it and painted with
  * the first render instead of after app-home.js asks /api/home/hero for it (LCP 2.9 s → ~FCP). It is read for each page
- * sent (home/routes.js heroMomentPicks: only a moment that may be shown at this instant), never kept with the cached page,
- * so a moment past its 48 hours, withdrawn or opted out is not painted from a page built before. → a plain https URL or
- * null.
+ * sent (home/routes.js heroFrames: only a moment that may be shown at this instant, the hero's and the pulse's own
+ * decision, without waiting on the names), never kept with the cached page, so a moment past its 48 hours, withdrawn or
+ * opted out is not painted from a page built before. → a plain https URL or null.
  */
 async function _homeHeroImage() {
     try {
-        const first = (await require('../home/routes').heroMomentPicks())[0];
+        const first = (await require('../home/routes').heroFrames())[0];
         return first && /^https:\/\/[^\s"'()<>\\]+$/.test(first.thumbnail || '') ? first.thumbnail : null;
     } catch { return null; }
 }
