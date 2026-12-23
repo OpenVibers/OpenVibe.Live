@@ -101,7 +101,7 @@ async function check(name, fn) {
     for (const [off, text] of [[100, 'birds in part one'], [900, 'robot in part two']]) {
         await raw.prepare('INSERT INTO stream_memories (stream_id, user_id, offset_seconds, description) VALUES (?, 90, ?, ?)').run(sid, off, text);
     }
-    await raw.prepare(`INSERT INTO vod_ai_state (vod_id, ai_transcript_json) VALUES (7025, ?), (7026, ?)`)
+    await raw.prepare(`INSERT INTO vod_ai_state (vod_id, ai_transcript_json, caption_publish_lang) VALUES (7025, ?, 'en'), (7026, ?, 'es')`)
         .run(JSON.stringify([{ start: 10, end: 12, text: 'hello from part one' }]), JSON.stringify([{ start: 5, end: 7, text: 'and part two' }]));
     let joined = true;
     const REC = () => ({ id: 'med_REC', key: `stream:${sid}`, vod_id: 7025, duration_ms: 1899000, ...(joined ? { hls_url: 'https://openvibe.media/o/med_REC/master.m3u8' } : {}),
@@ -136,6 +136,8 @@ async function check(name, fn) {
         assert.deepStrictEqual([v.recording.id, v.recording.joined, v.recording.vod_id, v.recording.parts.length], ['med_REC', true, 7025, 2]);
         assert.deepStrictEqual(v.recording.parts[1], { vod_id: 7026, start_sec: 678, duration_sec: 1221, gap_before_sec: 3, stream_offset_sec: 709 });
         assert.deepStrictEqual(JSON.parse(v.ai_transcript_json).map((s) => [s.start, s.text]), [[10, 'hello from part one'], [683, 'and part two']], 'every part, in the video\'s time');
+        assert.deepStrictEqual(JSON.parse(v.ai_transcript_json).map((s) => s.lang), ['en', 'es'], 'each part\'s lines keep the language its full pass was in');
+        assert.strictEqual(v.transcript_lang, 'en', 'a tie goes to the first language heard');
         assert.ok(!('part' in v), 'not "part 1" any more');
     });
 

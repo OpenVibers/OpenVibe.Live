@@ -27,6 +27,7 @@ const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
 const { inVodTime } = require('./vod-time');
+const { captionLang, speechRowLang, trackLang } = require('../ai/caption-lang');
 const { mediaPlanOf, verifiedSourceRevision } = require('./source-revision');
 const purge = require('./purge');
 const { commentCount } = require('./comments');
@@ -713,6 +714,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 if (st.ai_transcript_json) {
                     vod.ai_transcript_json = st.ai_transcript_json;
                     try { vod.ai_transcript = JSON.parse(st.ai_transcript_json).map(s => s.text).join(' ').trim() || vod.ai_transcript; } catch { /* */ }
+                    // The full pass's language, as it was registered for the source captions track (M33).
+                    const lang = captionLang(st.caption_publish_lang);
+                    if (lang) vod.transcript_lang = lang;
                 }
                 vod.transcript_status = st.transcript_status || vod.transcript_status;
             }
@@ -724,6 +728,8 @@ router.get('/:id', optionalAuth, async (req, res) => {
                     vod.ai_transcript_json = JSON.stringify(live);
                     vod.ai_transcript = live.map((x) => x.text).join(' ');
                     vod.transcript_source = 'live';
+                    const lang = trackLang(live);
+                    if (lang) vod.transcript_lang = lang;
                 }
             }
         } catch { /* */ }
@@ -1322,19 +1328,27 @@ async function presentRecording(vod) {
     let live = false;
     for (const p of parts) {
         let rows = [];
-        const st = Number(p.vod_id) === Number(vod.id) ? null : await db.getVodAiState(p.vod_id).catch(() => null);
-        const own = Number(p.vod_id) === Number(vod.id) && vod.transcript_source !== 'live' ? vod.ai_transcript_json : (st && st.ai_transcript_json);
+        const mine = Number(p.vod_id) === Number(vod.id);
+        const st = mine ? null : await db.getVodAiState(p.vod_id).catch(() => null);
+        const own = mine && vod.transcript_source !== 'live' ? vod.ai_transcript_json : (st && st.ai_transcript_json);
+        // Each part's lines keep their language: a full pass says the one it was registered in, live captions their own.
+        const passLang = own ? (mine ? captionLang(vod.transcript_lang) : captionLang(st && st.caption_publish_lang)) : null;
         try { rows = own ? JSON.parse(own) : []; } catch { rows = []; }
         if (!rows.length) { rows = await liveTranscript(p.vod_id); if (rows.length) live = true; }
         for (const r of rows) {
             if (!r || !String(r.text || '').trim()) continue;
-            segs.push({ start: Math.round((p.start_sec + Number(r.start || 0)) * 100) / 100, end: r.end == null ? null : Math.round((p.start_sec + Number(r.end)) * 100) / 100, text: String(r.text).trim() });
+            const seg = { start: Math.round((p.start_sec + Number(r.start || 0)) * 100) / 100, end: r.end == null ? null : Math.round((p.start_sec + Number(r.end)) * 100) / 100, text: String(r.text).trim() };
+            const lang = captionLang(r.lang) || passLang;
+            if (lang) seg.lang = lang;
+            segs.push(seg);
         }
     }
     if (segs.length) {
         vod.ai_transcript_json = JSON.stringify(segs);
         vod.ai_transcript = segs.map((x) => x.text).join(' ');
         if (live) vod.transcript_source = 'live';
+        const lang = trackLang(segs);
+        if (lang) vod.transcript_lang = lang; else delete vod.transcript_lang;
     }
 }
 
@@ -1343,11 +1357,17 @@ async function liveTranscript(vodId) {
     if (!rows.length) return [];
     const history = require('../streaming/stream-history');
     const offset = (await history.vodOffsets([vodId])).get(Number(vodId)) || 0;
-    return rows.map((r) => ({
-        start: history.vodTime(r.start_sec, offset),
-        end: r.end_sec == null ? null : history.vodTime(r.end_sec, offset),
-        text: String(r.text).trim(),
-    }));
+    return rows.map((r) => {
+        const seg = {
+            start: history.vodTime(r.start_sec, offset),
+            end: r.end_sec == null ? null : history.vodTime(r.end_sec, offset),
+            text: String(r.text).trim(),
+        };
+        // The language the line was heard in, saved with it on the timeline (no tag there is English).
+        const lang = speechRowLang(r);
+        if (lang) seg.lang = lang;
+        return seg;
+    });
 }
 
 async function _notifyStreamerOfClip(streamId, clipper, title, clipId) {
