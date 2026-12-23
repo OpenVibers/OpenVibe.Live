@@ -119,7 +119,11 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
             titleLinkW: tcs.display === 'none' ? null : Math.round(lr.width),
             buttons: [...actions.querySelectorAll('button')].filter((b) => getComputedStyle(b).display !== 'none').map((b) => {
                 const r = b.getBoundingClientRect();
-                return { act: b.dataset.act, x: Math.round(r.x), w: Math.round(r.width), inside: r.left >= pr.left - 1 && r.right <= pr.right + 1 && r.top >= pr.top - 1 };
+                // Tappable: the button's own centre answers to it (not the resize corner, not clipped off).
+                const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                return { act: b.dataset.act, x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width),
+                    inside: r.left >= pr.left - 1 && r.right <= pr.right + 1 && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1,
+                    hit: !!hit && (hit === b || b.contains(hit)) };
             }),
             errors: [],
         };
@@ -166,7 +170,8 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
             const { m } = await measure(browser, { width, theme: 'dark', touch: width === 390, query });
             const label = `${width}px pip ${w}x${hgt} popout=${popout}`;
             for (const b of m.buttons) {
-                assert.ok(b.inside, `${label}: ${b.act} inside the PiP (x=${b.x} w=${b.w}, pip=${m.pip})`);
+                assert.ok(b.inside, `${label}: ${b.act} inside the PiP (x=${b.x} y=${b.y} w=${b.w}, pip=${m.pip})`);
+                assert.ok(b.hit, `${label}: ${b.act} answers a tap at its centre (x=${b.x} y=${b.y}, pip=${m.pip})`);
                 assert.ok(b.w >= 30, `${label}: ${b.act} target >= 30px (got ${b.w})`);
             }
             if (m.titleLinkW != null) assert.ok(m.titleLinkW >= 10, `${label}: title link not collapsed (w=${m.titleLinkW})`);
@@ -177,7 +182,8 @@ async function measure(browser, { width, theme, touch, query = '', state = null 
         const portraitMinimum = await measure(browser, { width: 390, theme: 'dark', touch: true, query: '?w=84&h=150' });
         const mute = portraitMinimum.m.buttons.find((b) => b.act === 'mute');
         assert.ok(mute, '84x150 portrait: Mute control is rendered');
-        assert.ok(mute.inside, `84x150 portrait: Mute is inside the PiP (x=${mute.x} w=${mute.w}, pip=${portraitMinimum.m.pip})`);
+        assert.ok(mute.inside, `84x150 portrait: Mute is inside the PiP (x=${mute.x} y=${mute.y} w=${mute.w}, pip=${portraitMinimum.m.pip})`);
+        assert.ok(mute.hit, `84x150 portrait: a tap on Mute's centre reaches Mute (x=${mute.x} y=${mute.y}, pip=${portraitMinimum.m.pip})`);
         assert.ok(mute.w >= 30, `84x150 portrait: Mute target is tappable (${mute.w}px)`);
         // A long channel/cam name ellipsizes in the pill; it never collapses the link to zero.
         for (const [w, hgt] of [[320, 180], [480, 270], [900, 506]]) {
