@@ -8,7 +8,10 @@ const path = require('path');
 const http = require('http');
 const express = require('express');
 const vm = require('vm');
-const { createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS, DEFAULT_SUMMARY } = require('../server/seo/glossary');
+const { createGlossary, cleanTerms, isLiveTerm, FALLBACK_TERMS, DEFAULT_SUMMARY, MAX_BODY_BYTES, MAX_TERMS, MAX_LIVE_TERMS } = require('../server/seo/glossary');
+
+// The registry's reply as fetch gives it: a real Response, read through the glossary's bounded body reader.
+const registryReply = (doc, init) => new Response(JSON.stringify(doc), { status: 200, headers: { 'content-type': 'application/json' }, ...init });
 
 const PAYLOAD = {
     version: 'v1',
@@ -35,15 +38,15 @@ assert.strictEqual(clean.find((t) => t.id === 'whip').sameAs, 'https://www.wikid
 const noSummary = cleanTerms({ terms: [{ id: 'no-summary', label: 'No summary', url: 'https://openvibe.live/docs/x', summary: '' }] });
 assert.strictEqual(noSummary[0].summary, DEFAULT_SUMMARY, 'a term without a summary gets a plain definition');
 const fixedSummary = cleanTerms({ terms: [{ id: 'vods-clips', label: 'VODs and clips', url: 'https://openvibe.live/docs/vods-and-clips', summary: 'Recordings and clips of every stream' }] });
-assert.ok(!/every stream/i.test(fixedSummary[0].summary) && /JSMPEG streams are not recorded/.test(fixedSummary[0].summary), 'the registry claim that every stream is recorded is corrected');
+assert.ok(!/every stream/i.test(fixedSummary[0].summary) && /recorded streams \(browser, WHIP, RTMP and JSMPEG\)/.test(fixedSummary[0].summary), 'the registry claim that every stream is recorded is corrected');
 const fallbackVods = FALLBACK_TERMS.find((t) => t.id === 'vods-clips');
-assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not recorded/.test(fallbackVods.summary), 'the fallback does not say every stream is recorded');
+assert.ok(!/every stream/i.test(fallbackVods.summary) && /recorded streams \(browser, WHIP, RTMP and JSMPEG\)/.test(fallbackVods.summary), 'the fallback does not say every stream is recorded');
 
 (async () => {
     // The registry client caches by TTL and falls back to the curated Live terms if Network is down.
     let calls = 0;
     let now = 1000;
-    const g = createGlossary({ fetchImpl: async () => { calls++; return { ok: true, status: 200, json: async () => PAYLOAD }; }, termsUrl: 'https://openvibe.network/api/v1/terms', now: () => now });
+    const g = createGlossary({ fetchImpl: async () => { calls++; return registryReply(PAYLOAD); }, termsUrl: 'https://openvibe.network/api/v1/terms', now: () => now });
     const first = await g.get();
     assert.strictEqual(first.version, 'v1');
     assert.deepStrictEqual(first.terms.map((t) => t.id), ['site:live', 'whip']);
@@ -63,13 +66,63 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     assert.strictEqual(downCalls, 2, 'an expired fallback retries the registry once');
     await down.get();
     assert.strictEqual(downCalls, 2, 'after a failed retry the fallback is served without hammering Network');
-    const malformed = createGlossary({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ nope: true }) }), termsUrl: 'https://openvibe.network/api/v1/terms' });
+    const malformed = createGlossary({ fetchImpl: async () => registryReply({ nope: true }), termsUrl: 'https://openvibe.network/api/v1/terms' });
     assert.strictEqual((await malformed.get()).fallback, true, 'a malformed registry answer falls back instead of throwing');
+
+    // The registry reply is bounded before it is parsed or sorted: bytes first, then the term count.
+    assert.strictEqual(MAX_BODY_BYTES, 2 * 1024 * 1024);
+    assert.strictEqual(MAX_TERMS, 10000);
+    const liveTerm = (i) => ({ id: `t${i}`, label: `Term ${String(i).padStart(4, '0')}`, url: `https://openvibe.live/docs/t${i}`, summary: 'A Live page.' });
+    const many = cleanTerms({ terms: Array.from({ length: MAX_LIVE_TERMS + 100 }, (_, i) => liveTerm(i)) });
+    assert.strictEqual(many.length, MAX_LIVE_TERMS, 'one glossary page lists at most MAX_LIVE_TERMS terms');
+    assert.strictEqual(many[0].id, 't0', 'the first registry terms are the ones kept');
+    const pastScan = cleanTerms({ terms: [...Array.from({ length: MAX_TERMS }, () => ({ id: 'x', label: 'x', url: 'https://openvibe.wiki/x' })), liveTerm(1)] });
+    assert.deepStrictEqual(pastScan, [], 'terms after the first MAX_TERMS are never looked at');
+
+    const LIMIT = 4096; // an ordinary small limit for the test, not the production one
+    const bounded = (reply) => createGlossary({ fetchImpl: async () => reply(), termsUrl: 'https://openvibe.network/api/v1/terms', maxBytes: LIMIT });
+    let declaredPulls = 0, declaredCancelled = false;
+    const declared = bounded(() => new Response(new ReadableStream({
+        pull(c) { declaredPulls++; c.enqueue(new Uint8Array(1024)); },
+        cancel() { declaredCancelled = true; },
+    }), { status: 200, headers: { 'content-length': String(LIMIT + 1) } }));
+    assert.strictEqual((await declared.get()).fallback, true, 'a declared body over the limit is refused');
+    assert.ok(declaredCancelled && declaredPulls <= 1, `a declared body over the limit is cancelled unread (${declaredPulls} reads)`);
+    let pulls = 0, cancelled = false;
+    const endless = bounded(() => new Response(new ReadableStream({
+        pull(c) { pulls++; c.enqueue(new TextEncoder().encode('{"terms":[' + ' '.repeat(1024))); },
+        cancel() { cancelled = true; },
+    }), { status: 200 }));
+    assert.strictEqual((await endless.get()).fallback, true, 'a streamed body over the limit is refused');
+    assert.ok(cancelled && pulls <= Math.ceil(LIMIT / 1024) + 2, `the stream is cancelled at the limit (${pulls} reads)`);
+    const fits = bounded(() => registryReply(PAYLOAD));
+    assert.strictEqual((await fits.get()).fallback, false, 'an ordinary reply under the limit is used');
+    // 10,001 tiny entries fit well under the byte limit, so only the count bound refuses them.
+    const tooMany = createGlossary({ fetchImpl: async () => registryReply({ version: 'v2', terms: [...Array.from({ length: MAX_TERMS }, () => 0), liveTerm(1)] }), termsUrl: 'https://openvibe.network/api/v1/terms' });
+    assert.strictEqual((await tooMany.get()).fallback, true, 'a registry listing more than MAX_TERMS terms is refused before cleaning and sorting');
+    assert.strictEqual((await bounded(() => new Response('{"terms":[', { status: 200 })).get()).fallback, true, 'bad JSON falls back');
+    assert.strictEqual((await bounded(() => new Response('[]', { status: 200 })).get()).fallback, true, 'a list instead of a document falls back');
+    assert.strictEqual((await bounded(() => ({ ok: true, status: 200, json: async () => PAYLOAD })).get()).fallback, true,
+        'a reply without a readable body is refused rather than parsed unbounded');
+    // An oversized reply after a good one keeps the last good registry terms, with the usual retry backoff.
+    let boundNow = 1000, boundCalls = 0, big = false;
+    const lastGoodBound = createGlossary({
+        fetchImpl: async () => { boundCalls++; return big ? new Response('x'.repeat(LIMIT + 1), { status: 200 }) : registryReply(PAYLOAD); },
+        termsUrl: 'https://openvibe.network/api/v1/terms', maxBytes: LIMIT, now: () => boundNow,
+    });
+    await lastGoodBound.get();
+    big = true;
+    boundNow += 6 * 60 * 1000;
+    const kept = await lastGoodBound.get();
+    assert.deepStrictEqual([kept.fallback, kept.version, kept.terms.map((t) => t.id), boundCalls], [false, 'v1', ['site:live', 'whip'], 2],
+        'an oversized reply keeps the last good registry terms');
+    await lastGoodBound.get();
+    assert.strictEqual(boundCalls, 2, 'and does not fetch again on every page until the backoff ends');
 
     // A failed retry may back off for the TTL, but it must not serve stale registry terms past 24 hours.
     let staleNow = 1000, staleCalls = 0, staleDown = false;
     const stale = createGlossary({
-        fetchImpl: async () => { staleCalls++; if (staleDown) throw new Error('down'); return { ok: true, status: 200, json: async () => PAYLOAD }; },
+        fetchImpl: async () => { staleCalls++; if (staleDown) throw new Error('down'); return registryReply(PAYLOAD); },
         termsUrl: 'https://openvibe.network/api/v1/terms', now: () => staleNow,
     });
     await stale.get();
@@ -101,7 +154,7 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
 
     // The SSR metadata and page: canonical, DefinedTermSet JSON-LD, term links, no invented wiki term.
     const oldFetch = globalThis.fetch;
-    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => PAYLOAD });
+    globalThis.fetch = async () => registryReply(PAYLOAD);
     try {
         // A fresh module instance for pages uses the default singleton; reset its cache by re-requiring if needed.
         const glossaryPath = require.resolve('../server/seo/glossary');
@@ -161,7 +214,7 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     reply = async () => ({ ok: false, status: 503 });
     await window.loadGlossaryPage();
     assert.strictEqual(fetches, 2, 'an HTTP failure also retries on the next SPA visit');
-    reply = async () => ({ ok: true, json: async () => ({ terms: [{ label: 'No summary term', url: 'https://openvibe.live/docs/x', summary: '' }] }) });
+    reply = async () => registryReply({ terms: [{ label: 'No summary term', url: 'https://openvibe.live/docs/x', summary: '' }] });
     await window.loadGlossaryPage();
     assert.strictEqual(fetches, 3);
     const dl = host.children.find((c) => c.tagName === 'dl');
@@ -169,15 +222,15 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     const card = dl.children[0];
     const dd = card.children.find((c) => c.tagName === 'dd');
     assert.ok(dd && dd.textContent.length > 0, 'a term without a summary still has a definition');
-    reply = async () => ({ ok: true, json: async () => ({ terms: [] }) });
+    reply = async () => registryReply({ terms: [] });
     await window.loadGlossaryPage();
     assert.strictEqual(fetches, 4, 'the next SPA visit rechecks even after a successful load');
     assert.match(host.children[0].textContent, /Try again/);
-    reply = async () => ({ ok: true, json: async () => ({ terms: [{ label: 'WHIP ingest', url: 'https://openvibe.live/docs/whip', summary: 'Publish with WHIP.' }] }) });
+    reply = async () => registryReply({ terms: [{ label: 'WHIP ingest', url: 'https://openvibe.live/docs/whip', summary: 'Publish with WHIP.' }] });
     await Promise.all([window.loadGlossaryPage(), window.loadGlossaryPage()]);
     assert.strictEqual(fetches, 5, 'a return retries the empty 200 without overlapping requests');
     assert.deepStrictEqual(host.children[0].children.map((item) => item.children[0].children[0].textContent), ['WHIP ingest']);
-    reply = async () => ({ ok: true, json: async () => ({ terms: [{ label: 'Curated term', url: 'https://openvibe.live/docs/curated' }] }) });
+    reply = async () => registryReply({ terms: [{ label: 'Curated term', url: 'https://openvibe.live/docs/curated' }] });
     await window.loadGlossaryPage();
     assert.strictEqual(fetches, 6, 'a later visit can replace formerly available terms');
     assert.deepStrictEqual(host.children[0].children.map((item) => item.children[0].children[0].textContent), ['Curated term']);
@@ -185,7 +238,7 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
     // Near the 24-hour stale cutoff neither the API nor the page cache may extend terms past it.
     const ctrl = { at: 1000, down: false, calls: 0 };
     const near = createGlossary({
-        fetchImpl: async () => { ctrl.calls++; if (ctrl.down) throw new Error('down'); return { ok: true, status: 200, json: async () => PAYLOAD }; },
+        fetchImpl: async () => { ctrl.calls++; if (ctrl.down) throw new Error('down'); return registryReply(PAYLOAD); },
         termsUrl: 'https://openvibe.network/api/v1/terms', now: () => ctrl.at,
     });
     await near.get();
@@ -209,7 +262,7 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
         assert.ok(JSON.parse(r.text).terms.length === 2);
     } finally { await new Promise((r) => nearServer.close(r)); }
     const emptyApp = express();
-    const emptyGlossary = createGlossary({ fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ version: 'v1', terms: [] }) }), termsUrl: 'https://openvibe.network/api/v1/terms' });
+    const emptyGlossary = createGlossary({ fetchImpl: async () => registryReply({ version: 'v1', terms: [] }), termsUrl: 'https://openvibe.network/api/v1/terms' });
     await emptyGlossary.get();
     emptyGlossary.register(emptyApp);
     const emptyServer = await new Promise((resolve) => { const s = emptyApp.listen(0, '127.0.0.1', () => resolve(s)); });
@@ -294,7 +347,7 @@ assert.ok(!/every stream/i.test(fallbackVods.summary) && /JSMPEG streams are not
                 throw new Error('test registry unavailable');
             }
             const terms = registry === 'full' ? [{ id: 'fixture-cutoff', label, summary: 'A fictional term.', url: 'https://openvibe.live/docs/fixture' }] : [];
-            return { ok: true, status: 200, json: async () => ({ version: 'fixture', terms }) };
+            return registryReply({ version: 'fixture', terms });
         };
         delete require.cache[glossaryPath];
         pg._clearCache();

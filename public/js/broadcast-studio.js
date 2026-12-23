@@ -729,6 +729,13 @@
     function captionSessionCurrent(session, sessionStreamId) {
         return Boolean(session) && st.captionsSession === session && activeId() === sessionStreamId;
     }
+    /** The language of the words in the preview (plan 67): the cue's own tag, so a screen reader
+     *  voices them in that language, or '' (unknown) when the cue has none or a malformed one,
+     *  never the tag of the line before it or the page's language. */
+    function captionPreviewLang(cue) {
+        const l = cue && cue.lang;
+        return typeof l === 'string' && /^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i.test(l) ? l.toLowerCase() : '';
+    }
     async function toggleCaptions() {
         if (st.captionsSession) { stopCaptions(); return; }
         if (st.captionsBusy) return;
@@ -763,7 +770,7 @@
                 modelUrl: cfg.modelUrl, loadModel: cfg.loadModel,
                 onCue: (cue) => {
                     const pv = $('bcs-cap-preview');
-                    if (pv && cue && cue.text && captionSessionCurrent(bound.session, sessionStreamId)) pv.textContent = cue.text;
+                    if (pv && cue && cue.text && captionSessionCurrent(bound.session, sessionStreamId)) { pv.textContent = cue.text; pv.lang = captionPreviewLang(cue); }
                     // Travel with the stream (step 4): browser-engine words go out now; server
                     // cues are already relayed by the server that recognised them. Always to the
                     // stream this session STARTED on (Review 5), never to whatever slot is
