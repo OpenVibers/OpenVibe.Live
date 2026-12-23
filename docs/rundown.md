@@ -41,9 +41,11 @@ at the door is the ordinary call at once. A topic with an open batch is not due 
 take, an episode, all of a streamer's Rundown or a VOD cancels the kept work of the topics it touched (its input blanked
 at once); the next tick asks AI to cancel the run (a run not yet handed to a provider is never charged), meters it only
 if it was charged anyway, and never applies it or sends it again. An answer written from a take that is gone since (by
-any path), or that staff hid or whose streamer keeps themself out since, is dropped and never sent again as a
-fallback; the page is written again from what is left. A finished row keeps no input, and goes with its
-topic.
+any path), that staff hid, whose streamer keeps themself out, or whose episode or recording is no longer Everyone, is
+dropped and never sent again as a fallback; every run POST (the batch ask, the ordinary call after a refused batch, the
+fallback) and its one 401 retry asks first, so a take withdrawn while a POST was out is not sent by the next one. The
+page is written again from what is left. Hiding a take or keeping yourself out also cancels the topic's kept work and
+clears its page, as a delete does. A finished row keeps no input, and goes with its topic.
 
 ## What is kept, and what never is
 
@@ -57,7 +59,7 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 - **Nothing that places a person.** The prompts forbid writing or quoting where anyone is, lives or will be (named places, events, schools, towns, time zones), their school, workplace or family. After the AI, `filters.privateDetail` drops any segment, quote, quip, episode text or topic page that names a time zone, a school, a street address, a phone number or an email address. When someone seems to be under 18, the desk is kind: no roasting and nothing about school.
 - **Kind, not cruel.** The prompts forbid mocking anyone's race, religion, sexuality, gender or disability, sexual content about anyone, threats and self-harm jokes. Describing people is fine (2026-10-31). Swearing is fine.
 - **Names and pronouns.** Names are written exactly as given, and people are called by their name or "they".
-- **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`). Coming back restores it, never anything staff took down.
+- **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`); an answer the AI was still writing when they opted out is dropped, and a take stored after the opt-out is stored `out`. Coming back restores it, never anything staff took down.
 - **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic).
 
 ## Pictures
@@ -127,6 +129,7 @@ The pages that put many people's items together show Everyone items and nothing 
 - the front page and stream by stream, the topics index, topic pages, trending, who's been talking, the streamer list, and the "more from the streamer" on an episode page;
 - the counts ("789 takes", "4 streamers") count Everyone items only;
 - a topic whose takes are all non-public disappears from those pages, and its page answers 404;
+- a topic's page (headline and summary) is written from its Everyone takes only: a take of a non-public episode or recording, or of a streamer who keeps themself out, is never sent to AI for it (a topic with none left has no page);
 - **the after-show report follows the same setting** (`/recap/:streamId`, `server/recap/routes.js`): a list of reports shows Everyone ones plus the streamer's own, and `GET /api/recap/:streamId` answers 404 to a reader the episode is not shared with.
 
 Who may open one episode: Everyone and Anyone with the link are open to anybody; Specific people is the people on the list; Only me is the streamer.

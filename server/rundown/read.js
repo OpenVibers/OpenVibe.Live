@@ -450,9 +450,28 @@ async function react(type, id, voter, reaction) {
     return { reactions: rx.counts.get(itemId) || {}, mine: rx.mine.get(itemId) || null };
 }
 
+/**
+ * Takes left the page (staff hid them, or their streamer keeps themself out; clear): each topic they were filed under is
+ * recounted, its kept rewrite cancelled (server/rundown/delete.js cancelTopicJobs: never applied, never sent again) and
+ * its page cleared, as a delete does. A page written from those takes must not stay up quoting them while one other
+ * take keeps the topic public; the desk writes it again from what is left (two takes or more) or leaves it empty.
+ * Takes that came back (clear: false) are only recounted.
+ */
+async function recountTopicPages(rows, { clear = true } = {}) {
+    const ids = [...new Set((rows || []).map((r) => r && r.topic_id).filter((t) => t != null).map(Number))];
+    if (!ids.length) return 0;
+    if (clear) await require('./delete').cancelTopicJobs(ids);
+    await db.run(`UPDATE rundown_topics t SET
+        takes = (SELECT COUNT(*) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live'),
+        streamers = (SELECT COUNT(DISTINCT s.user_id) FROM rundown_segments s WHERE s.topic_id = t.id AND s.status = 'live')
+        ${clear ? ', headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL' : ''}
+        WHERE t.id = ANY(?)`, [ids]);
+    return ids.length;
+}
+
 /** Staff take an item down (status hidden); a hidden topic leaves every list. */
 async function hide(type, id) {
-    if (type === 'segment') await db.run("UPDATE rundown_segments SET status = 'hidden' WHERE id = ?", [parseInt(id, 10)]);
+    if (type === 'segment') await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'hidden' WHERE id = ? RETURNING topic_id", [parseInt(id, 10)]));
     else if (type === 'episode') await db.run("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ?", [parseInt(id, 10)]);
     else if (type === 'topic') await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE slug = ?", [String(id)]);
     else throw Object.assign(new Error('Unknown item'), { status: 400 });
@@ -464,11 +483,12 @@ async function optedOut(userId) { return !!await db.get('SELECT 1 FROM arena_opt
 async function setOptOut(userId, out) {
     if (out) {
         await db.run('INSERT INTO arena_opt_outs (user_id) VALUES (?) ON CONFLICT DO NOTHING', [userId]);
-        await db.run("UPDATE rundown_segments SET status = 'out' WHERE user_id = ? AND status = 'live'", [userId]);
+        await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'out' WHERE user_id = ? AND status = 'live' RETURNING topic_id", [userId]));
         await db.run("UPDATE rundown_episodes SET status = 'out' WHERE user_id = ? AND status = 'live'", [userId]);
     } else {
         await db.run('DELETE FROM arena_opt_outs WHERE user_id = ?', [userId]);
-        await db.run("UPDATE rundown_segments SET status = 'live' WHERE user_id = ? AND status = 'out'", [userId]);
+        // Back: their takes count again (recounted; the pages are written again from them on the desk's next passes).
+        await recountTopicPages(await db.all("UPDATE rundown_segments SET status = 'live' WHERE user_id = ? AND status = 'out' RETURNING topic_id", [userId]), { clear: false });
         await db.run("UPDATE rundown_episodes SET status = 'live' WHERE user_id = ? AND status = 'out'", [userId]);
     }
     return { opted_out: !!out };

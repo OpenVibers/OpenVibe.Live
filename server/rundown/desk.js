@@ -70,11 +70,12 @@ function budgetLeft() {
 }
 const AI_WAIT_MS = 200_000;
 const meterFor = (workflow, userId) => ({ kind: workflow.replace(/^live\./, '').replace(/\./g, '_'), role: 'chat', ownerUserId: userId, source: 'rundown' });
-async function ai(workflow, input, userId) {
+async function ai(workflow, input, userId, { guard = null } = {}) {
     _calls.push(Date.now());
     // Background writing: AI gives these 180 s (its background timeout), so the desk waits that long and a little more
     // for the queue. At 60 s a quarter of the answers came after the desk had stopped waiting (2026-11-15).
-    return await require('../ai/ai-service').structured(workflow, input, { pollMs: AI_WAIT_MS, meter: meterFor(workflow, userId) });
+    // guard: asked again right before the run POST and before its one 401 retry (ai-service); false sends nothing.
+    return await require('../ai/ai-service').structured(workflow, input, { pollMs: AI_WAIT_MS, meter: meterFor(workflow, userId), guard: guard || undefined });
 }
 const clean = (t, n) => {
     const s = String(t == null ? '' : t).replace(/\s+/g, ' ').trim();
@@ -359,10 +360,12 @@ async function keepSegments(stream, stretch, segments, user, others = []) {
         }
         const vod = (span.find((l) => l.vod_id) || stretch.lines.find((l) => l.vod_id) || {}).vod_id || null;
         const useTitleSource = Boolean(topic && Number(stream.is_live) === 1 && titleSources.enabled());
-        const stored = await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, quip, score, quotes_json, mentions, vod_id, said_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${useTitleSource ? ' RETURNING id' : ''}`,
+        // A streamer who keeps themself out by the time the row is written (the opt-out ran during the AI call, or between
+        // two of these inserts): the row is stored 'out', as setOptOut would have marked it, never 'live'.
+        const stored = await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, quip, score, quotes_json, mentions, vod_id, said_at, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN EXISTS (SELECT 1 FROM arena_opt_outs WHERE user_id = ?) THEN 'out' ELSE 'live' END)${useTitleSource ? ' RETURNING id' : ''}`,
         [stream.id, user.id, topic ? topic.id : null, Number(s.start) || 0, Number(s.end) || Number(s.start) || 0, title, what, take, quip,
-            score, JSON.stringify(quotes), await mentionsIn(spanText, user.id), vod, at]);
+            score, JSON.stringify(quotes), await mentionsIn(spanText, user.id), vod, at, user.id]);
         if (topic) await recountTopic(topic.id);
         await ensureShare(stream.id, user.id);
         if (useTitleSource && stored?.changes) {
@@ -395,6 +398,9 @@ async function readStretch(stream, user) {
         return { called: true, failed: true };
     }
     _fails.delete(stream.id);
+    // They kept themselves out while the AI wrote: nothing of the answer is kept, and the desk stops reading the stream
+    // (as the tick does for a streamer already out).
+    if (await optedOut(user.id)) { await setProgress(stream.id, stream.read_to_sec, 1); return { called: true, kept: 0 }; }
     const kept = await keepSegments(stream, stretch, out.segments, user, out.others);
     await setProgress(stream.id, stretch.lastSec);
     return { called: true, kept };
@@ -475,14 +481,25 @@ async function topicWork(topicId) {
     if (!topic) return null;
     // The workflow takes at most 30 takes: send the newest ones, not the oldest 30, so a busy topic's page is written
     // from what was just said (12-17). Keep them in time order for the model.
+    // Only takes everyone may see (TAKE_SHOWN): the page is read by everyone, so it is never written from a take of a
+    // non-public episode or recording, nor from a streamer who keeps themself out.
     const takes = await db.all(`SELECT s.id, s.what, s.take, s.quotes_json, s.said_at, u.username, u.display_name FROM rundown_segments s JOIN users u ON u.id = s.user_id
-        WHERE s.topic_id = ? AND s.status = 'live' ORDER BY s.said_at DESC, s.id DESC LIMIT 30`, [topicId]);
-    if (!takes.length) return null;
+        WHERE s.topic_id = ? AND ${TAKE_SHOWN('s')} ORDER BY s.said_at DESC, s.id DESC LIMIT 30`, [topicId]);
     const sentIds = takes.map((t) => Number(t.id));
     const sentSet = new Set(sentIds);
-    // Snapshot the live takes before the AI call, so takes arriving mid-call are not marked as handled/skipped.
+    // Snapshot the live takes before the AI call, so takes arriving mid-call are not marked as handled/skipped. A live
+    // take that is not public is skipped too (recorded, so the topic is not due again for it every pass).
     const liveIds = (await db.all("SELECT id FROM rundown_segments WHERE topic_id = ? AND status = 'live'", [topicId])).map((r) => Number(r.id));
     const skippedIds = liveIds.filter((id) => !sentSet.has(id));
+    if (!takes.length) {
+        // Nothing public left to write from: no page (one written from takes that are not public since goes), and
+        // the topic is not due again until new takes come.
+        if (liveIds.length) {
+            await saveTopicCoverage(topicId, [], skippedIds);
+            await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_at = ov_now() WHERE id = ?', [topicId]);
+        }
+        return null;
+    }
     takes.reverse();
     // The watermark advances only for the takes actually sent (30 of 35), never for older skipped backlog or mid-call takes.
     const input = { topic: topic.title, takes: takes.map((t) => ({ streamer: t.display_name || t.username, when: String(t.said_at).slice(0, 10), what: t.what, take: t.take || null, quote: (parseJson(t.quotes_json, [])[0] || {}).text || null })) };
@@ -491,15 +508,27 @@ async function topicWork(topicId) {
 }
 
 /**
- * Every take an answer was written from is still there and still shown. Deleted is deleted (server/rundown/delete.js):
- * a take deleted while its topic's rewrite was out (its streamer, its VOD, its stream or account deleted) must not come
- * back on the page, nor be sent to AI again. The same goes for a take staff hid ('hidden') or whose streamer keeps
- * themself out ('out'): the row is still there, but its words are not shown, so they are not written up or re-sent.
+ * A take everyone may see, the only kind a topic page is written from: live (not hidden by staff, not 'out'), its
+ * streamer not keeping themself out (an opt-out that raced the take's insert), and its episode and recording both
+ * Everyone (the gathered pages' own rule, server/rundown/read.js VISIBLE for an anonymous reader).
+ */
+const TAKE_SHOWN = (a) => `${a}.status = 'live'
+    AND NOT EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = ${a}.user_id)
+    AND NOT EXISTS (SELECT 1 FROM shares sh WHERE sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(${a}.stream_id AS text) AND sh.audience <> 'public')
+    AND NOT EXISTS (SELECT 1 FROM rundown_visibility rv WHERE rv.stream_id = ${a}.stream_id AND rv.vod_audience <> 'public')`;
+
+/**
+ * Every take an answer was written from is still there and still shown to everyone. Deleted is deleted
+ * (server/rundown/delete.js): a take deleted while its topic's rewrite was out (its streamer, its VOD, its stream or
+ * account deleted) must not come back on the page, nor be sent to AI again. The same goes for a take staff hid
+ * ('hidden'), whose streamer keeps themself out, or whose episode or recording is no longer Everyone: the row is still
+ * there, but its words are not shown to everyone, so they are not written up or re-sent. Asked before applying an
+ * answer, before a fallback, and (as the run's guard) right before each run POST and its retry.
  */
 async function takesKept(ctx) {
     const sent = ((ctx && ctx.sentIds) || []).map(Number);
     if (!sent.length) return false;
-    const row = await db.get("SELECT COUNT(*) AS n FROM rundown_segments WHERE id = ANY(?) AND status = 'live'", [sent]);
+    const row = await db.get(`SELECT COUNT(*) AS n FROM rundown_segments s WHERE s.id = ANY(?) AND ${TAKE_SHOWN('s')}`, [sent]);
     return Number(row && row.n) === sent.length;
 }
 
@@ -528,8 +557,10 @@ async function refreshTopic(topicId) {
         const queued = await startTopicBatch(topicId, work);
         if (queued) return queued;
     }
-    // The ordinary background call: the batch switch is off, or the batch class refused (the one fallback).
-    return await applyTopic(topicId, work.ctx, await ai('live.rundown.topic', work.input, null));
+    // The ordinary background call: the batch switch is off, or the batch class refused (the one fallback). A take
+    // hidden, kept out or made non-public while the batch POST awaited its refusal (or while this call's token was
+    // fetched) stops it: the guard asks again right before the POST and before its retry.
+    return await applyTopic(topicId, work.ctx, await ai('live.rundown.topic', work.input, null, { guard: () => takesKept(work.ctx) }));
 }
 
 // ── The batch class (RUNDOWN_TOPIC_BATCH=on) ─────────────────
@@ -558,7 +589,7 @@ async function startTopicBatch(topicId, work) {
     const key = `rundown:topic:${topicId}:${hash}:${attempt}`;
     const aiService = require('../ai/ai-service');
     _calls.push(Date.now());
-    const r = await aiService.run('live.rundown.topic', work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, options: { latency: 'batch', deadline_hours: TOPIC_BATCH_DEADLINE_H } });
+    const r = await aiService.run('live.rundown.topic', work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, options: { latency: 'batch', deadline_hours: TOPIC_BATCH_DEADLINE_H }, guard: () => takesKept(work.ctx) });
     if (!r) return null;
     if (!OPEN.has(r.status)) {
         // Answered at once (a cached answer): apply it now. Ended without one: the ordinary call, once.
@@ -578,9 +609,9 @@ async function startTopicBatch(topicId, work) {
 }
 
 /** The one fallback: the ordinary background run under its own key, not metered here (metered after its claim). */
-async function fallbackRun(input, idempotencyKey) {
+async function fallbackRun(input, idempotencyKey, ctx) {
     _calls.push(Date.now());
-    return await require('../ai/ai-service').run('live.rundown.topic', input, { pollMs: AI_WAIT_MS, idempotencyKey });
+    return await require('../ai/ai-service').run('live.rundown.topic', input, { pollMs: AI_WAIT_MS, idempotencyKey, guard: () => takesKept(ctx) });
 }
 
 /** Collect the open batch runs: apply each answer once, fall back once. → { topics, calls } (calls: fallbacks sent). */
@@ -623,7 +654,7 @@ async function collectBatches(maxCalls) {
         if (!await takesKept(jsonOf(job.context))) { await claim(job, 'fallback', 'failed'); continue; }
         // The one fallback (a restart while it ran resumes it here with the same key: the same run, not a second).
         done.calls++;
-        const r = await fallbackRun(jsonOf(job.input), `${job.run_key}:fallback`);
+        const r = await fallbackRun(jsonOf(job.input), `${job.run_key}:fallback`, jsonOf(job.context));
         const out = aiService.usable(r);
         if (!await claim(job, 'fallback', out ? 'done' : 'failed')) {
             // Cancelled while it ran (its takes were deleted): paid for, so metered; never applied.

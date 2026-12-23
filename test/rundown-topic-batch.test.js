@@ -6,7 +6,9 @@
 // falls back once to an ordinary run with its own idempotency key (a restart mid-fallback replays that run, never a
 // second, and metered once); a batch refused at the door is the ordinary run at once. Deleted is deleted: deleting a
 // take, episode or VOD cancels its topics' kept work (input blanked, the run cancelled at AI, never applied nor sent
-// again), and an answer written from a take gone since is dropped. A run AI no longer knows falls back at once; a
+// again), and an answer written from a take gone since is dropped. So is one from a take staff hid, whose streamer
+// keeps themself out, or whose episode or recording is not Everyone: never sent (each run POST and its 401 retry ask
+// first), never applied, and a page already written from it is cleared. A run AI no longer knows falls back at once; a
 // finished row keeps no input, and goes with its topic.
 const assert = require('assert');
 const http = require('http');
@@ -17,6 +19,7 @@ process.env.OV_OAUTH_CLIENT_ID = 'live';
 process.env.OV_OAUTH_CLIENT_SECRET = 'live-secret';
 delete process.env.AI_SERVICE;
 delete process.env.RUNDOWN_TOPIC_BATCH;
+process.env.OV_CHAT_INTERNAL_URL = '';   // the desk's chat filter reads nothing here (no Chat in this test)
 
 const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
 const network = http.createServer((req, res) => {
@@ -38,6 +41,7 @@ let created = 0;
 let refuseBatch = false;
 let notFoundCode = 'run.not_found';
 let onPost = null;   // runs while AI "works" on a POSTed run: a delete in the middle of a call
+let unauthorizedOnce = false;   // the next run POST answers 401 (a rotated token): the caller retries once
 const answer = (body) => ({ headline: `Page for ${body.input.topic}`, summary: `${body.input.takes.length} takes on ${body.input.topic}.` });
 const ai = http.createServer((req, res) => {
     let raw = '';
@@ -60,6 +64,7 @@ const ai = http.createServer((req, res) => {
         const body = JSON.parse(raw);
         posts.push({ url: req.url, body });
         if (onPost) await onPost(body);
+        if (unauthorizedOnce) { unauthorizedOnce = false; return reply(401, { code: 'auth.invalid_token' }); }
         if (body.idempotency_key && byKey.has(body.idempotency_key)) return reply(200, { run: runs.get(byKey.get(body.idempotency_key)) });
         const batch = body.options && body.options.latency === 'batch';
         if (batch && refuseBatch) return reply(429, { code: 'quota.exceeded', detail: 'no batch today' });
@@ -344,6 +349,156 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(runPosts().length, runsBefore2, 'the fallback is not sent with an opted-out streamer\'s take');
         assert.strictEqual((await job(oo)).status, 'failed');
         assert.strictEqual((await page(oo)).headline, null);
+
+        // ── 8b. The immediate fallback asks first: a take hidden or kept out while the batch POST awaited its refusal
+        // is never sent by the ordinary run; nor by that run's 401 retry ──
+        const ordinaryPosts = () => runPosts().filter((x) => !x.body.options);
+        restart();
+        refuseBatch = true;
+        const rh = await topic('refused-then-hidden');
+        const rhTake = (await takeIds(rh))[0];
+        onPost = async (body) => { if (body.options && body.input.topic === 'refused then hidden') await read.hide('segment', rhTake); };
+        let ordinaryBefore = ordinaryPosts().length;
+        try { assert.deepStrictEqual(await desk.refreshTopic(rh), { called: true, failed: true }); } finally { onPost = null; }
+        assert.strictEqual(ordinaryPosts().length, ordinaryBefore, 'the ordinary fallback is not sent with a take staff hid during the batch POST');
+        assert.strictEqual((await page(rh)).headline, null);
+        await db.createUser({ username: 'batchrefout', email: 'batchrefout@example.test', password_hash: 'x', display_name: 'batchrefout', stream_key: 'batchrefout'.padEnd(32, '0') });
+        const refOut = await db.get('SELECT id FROM users WHERE username = ?', ['batchrefout']);
+        const ro = await topic('refused-then-out');
+        await db.run('UPDATE rundown_segments SET user_id = ? WHERE id = ?', [refOut.id, (await takeIds(ro))[0]]);
+        onPost = async (body) => { if (body.options && body.input.topic === 'refused then out') await read.setOptOut(refOut.id, true); };
+        ordinaryBefore = ordinaryPosts().length;
+        try { assert.deepStrictEqual(await desk.refreshTopic(ro), { called: true, failed: true }); } finally { onPost = null; }
+        assert.strictEqual(ordinaryPosts().length, ordinaryBefore, 'the ordinary fallback is not sent with the words of a streamer who opted out during the batch POST');
+        assert.strictEqual((await page(ro)).headline, null);
+        refuseBatch = false;
+        // The ordinary run's one retry (AI answered 401: a rotated token) asks again too.
+        delete process.env.RUNDOWN_TOPIC_BATCH;
+        const rr = await topic('hidden-before-retry');
+        const rrTake = (await takeIds(rr))[0];
+        unauthorizedOnce = true;
+        onPost = async (body) => { if (body.input.topic === 'hidden before retry') await read.hide('segment', rrTake); };
+        ordinaryBefore = ordinaryPosts().length;
+        try { assert.deepStrictEqual(await desk.refreshTopic(rr), { called: true, failed: true }); } finally { onPost = null; unauthorizedOnce = false; }
+        assert.strictEqual(ordinaryPosts().length - ordinaryBefore, 1, 'the 401 retry is not sent once the take is hidden');
+        assert.strictEqual((await page(rr)).headline, null);
+
+        // ── 8c. A page written before a take was hidden or kept out is cleared: anonymous readers never get it ──
+        const pagedHide = await topic('paged-then-hidden');
+        assert.deepStrictEqual(await desk.refreshTopic(pagedHide), { called: true });
+        assert.strictEqual((await read.topic('paged-then-hidden')).topic.summary, '2 takes on paged then hidden.');
+        await read.hide('segment', (await takeIds(pagedHide))[0]);
+        let shown = await read.topic('paged-then-hidden');
+        assert.strictEqual(shown.takes.length, 1, 'one public take keeps the topic up');
+        assert.strictEqual(shown.topic.summary, null, 'the summary quoting the hidden take is gone');
+        assert.strictEqual(shown.topic.headline, null);
+        await db.createUser({ username: 'pagedout', email: 'pagedout@example.test', password_hash: 'x', display_name: 'pagedout', stream_key: 'pagedout'.padEnd(32, '0') });
+        const pagedOutUser = await db.get('SELECT id FROM users WHERE username = ?', ['pagedout']);
+        const pagedOut = await topic('paged-then-out');
+        await db.run('UPDATE rundown_segments SET user_id = ? WHERE id = ?', [pagedOutUser.id, (await takeIds(pagedOut))[0]]);
+        assert.deepStrictEqual(await desk.refreshTopic(pagedOut), { called: true });
+        await read.setOptOut(pagedOutUser.id, true);
+        shown = await read.topic('paged-then-out');
+        assert.strictEqual(shown.takes.length, 1);
+        assert.strictEqual(shown.topic.summary, null, 'the summary quoting the opted-out streamer is gone');
+        assert.strictEqual(Number((await db.get('SELECT takes FROM rundown_topics WHERE id = ?', [pagedOut])).takes), 1, 'the topic is recounted');
+        await read.setOptOut(pagedOutUser.id, false);
+        assert.strictEqual(Number((await db.get('SELECT takes FROM rundown_topics WHERE id = ?', [pagedOut])).takes), 2, 'back: recounted again');
+        // A kept rewrite of the topic is cancelled by the hide: never applied, never sent again.
+        process.env.RUNDOWN_TOPIC_BATCH = 'on';
+        restart();
+        const hc = await topic('hidden-cancels');
+        await desk.refreshTopic(hc);
+        await read.hide('segment', (await takeIds(hc))[0]);
+        j = await job(hc);
+        assert.strictEqual(j.status, 'cancelled', 'the hide cancels the kept work');
+        assert.deepStrictEqual([j.input, j.context], [{}, {}], 'the hidden take\'s words are not kept');
+
+        // ── 8d. A take of a non-public episode or recording is never written into a page everyone reads ──
+        delete process.env.RUNDOWN_TOPIC_BATCH;
+        const privStream = Number((await db.createStream({ user_id: user.id, title: 'Private stream', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run("INSERT INTO rundown_visibility (stream_id, vod_audience) VALUES (?, 'private')", [privStream]);
+        const mixed = await topic('mixed-audience');
+        const [mixedPub, mixedPriv] = await takeIds(mixed);
+        await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [privStream, mixedPriv]);
+        assert.deepStrictEqual(await desk.refreshTopic(mixed), { called: true });
+        const sent = runPosts()[runPosts().length - 1].body.input;
+        assert.strictEqual(sent.takes.length, 1, 'only the public take is sent');
+        assert.ok(!JSON.stringify(sent).includes('mixed audience (2)'), 'the private recording\'s take is not sent to AI');
+        assert.strictEqual((await read.topic('mixed-audience')).topic.summary, '1 takes on mixed audience.', 'the page is written from the public take alone');
+        const cover = new Map((await db.all('SELECT take_id, included FROM rundown_topic_summary_takes WHERE topic_id = ?', [mixed])).map((r) => [Number(r.take_id), r.included]));
+        assert.deepStrictEqual([cover.get(mixedPub), cover.get(mixedPriv)], [true, false], 'the private take is recorded as skipped, so the topic is not due again for it');
+        // Every take non-public: nothing sent, no page, and not due again every pass.
+        const allPriv = await topic('all-private');
+        for (const id of await takeIds(allPriv)) await db.run('UPDATE rundown_segments SET stream_id = ? WHERE id = ?', [privStream, id]);
+        await db.run("UPDATE rundown_topics SET headline = 'Old', summary = 'Written when it was public.' WHERE id = ?", [allPriv]);
+        const allBefore = runPosts().length;
+        assert.deepStrictEqual(await desk.refreshTopic(allPriv), { called: false });
+        assert.strictEqual(runPosts().length, allBefore, 'nothing sent');
+        assert.deepStrictEqual([(await page(allPriv)).headline, (await page(allPriv)).summary], [null, null], 'no page left from takes nobody may see');
+        assert.ok(!(await desk.staleTopics(50)).some((t) => Number(t.id) === allPriv), 'not due again until new takes come');
+        // An episode made non-public while the batch waited: its late answer is not applied, its fallback never sent.
+        process.env.RUNDOWN_TOPIC_BATCH = 'on';
+        restart();
+        const flip = await topic('flipped-private');
+        await desk.refreshTopic(flip);
+        row = await job(flip);
+        await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'people')", [String(streamId)]);
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { headline: 'From a now-private take', summary: 'Private.' }, provenance: { model: 'm-batch' }, usage: { cost_usd: 0.001 } });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.strictEqual((await page(flip)).headline, null, 'never applied from a take no longer public');
+        const flip2 = await topic('flipped-private-fallback');
+        await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(streamId)]);
+        await desk.refreshTopic(flip2);
+        row = await job(flip2);
+        runs.get(row.run_id).status = 'expired';
+        await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(streamId)]);
+        runsBefore2 = runPosts().length;
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.strictEqual(runPosts().length, runsBefore2, 'the fallback is not sent once the episode is private');
+        assert.strictEqual((await job(flip2)).status, 'failed');
+        await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(streamId)]);
+
+        // ── 8e. A streamer who opts out while the desk writes up their stream: nothing is kept 'live' ──
+        await db.createUser({ username: 'deskrace', email: 'deskrace@example.test', password_hash: 'x', display_name: 'deskrace', stream_key: 'deskrace'.padEnd(32, '0') });
+        const racer = await db.get('SELECT id, username, display_name FROM users WHERE username = ?', ['deskrace']);
+        await db.ensureChannel(racer.id);
+        const raceStream = Number((await db.createStream({ user_id: racer.id, title: 'Race stream', category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run("UPDATE streams SET is_live = 0, started_at = '2026-12-21 10:00:00', ended_at = '2026-12-21 11:00:00' WHERE id = ?", [raceStream]);
+        const said = 'deskrace thinks the new fridge firmware update is a really bad idea for everybody who owns one';
+        for (let i = 0; i < 12; i++) {
+            await db.run("INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, text) VALUES (?, ?, 'speech', ?, ?, ?)", [raceStream, racer.id, i * 10, i * 10 + 8, `${said} part ${i}.`]);
+        }
+        const aiService = require('../server/ai/ai-service');
+        const realStructured = aiService.structured;
+        const segment = { topic: 'Fridge firmware disaster', kind: 'tech', title: 'Fridge firmware is a bad idea', what: 'deskrace says the new fridge firmware update is a bad idea.', take: 'Nobody asked for it.', score: 4, start: 0, end: 110, quotes: [] };
+        aiService.structured = async (workflow) => {
+            if (workflow !== 'live.rundown.segment') return null;
+            await read.setOptOut(racer.id, true);   // the opt-out finishes while AI writes the segments
+            return { segments: [segment] };
+        };
+        const raceRow = { id: raceStream, user_id: racer.id, title: 'Race stream', category: 'irl', is_live: 0, started_at: '2026-12-21 10:00:00', ended_at: '2026-12-21 11:00:00', read_to_sec: -1 };
+        let raced;
+        try { raced = await desk.readStretch(raceRow, racer); } finally { aiService.structured = realStructured; }
+        assert.deepStrictEqual(raced, { called: true, kept: 0 }, 'the answer is dropped');
+        assert.strictEqual((await db.all("SELECT id FROM rundown_segments WHERE stream_id = ? AND status = 'live'", [raceStream])).length, 0, 'no live take from a streamer who opted out mid-call');
+        assert.strictEqual(Number((await db.get('SELECT done FROM rundown_progress WHERE stream_id = ?', [raceStream])).done), 1, 'the desk stops reading their stream');
+        // The opt-out lands between the check and the insert: the row is stored 'out', never 'live'.
+        const stretch = await desk.nextStretch({ ...raceRow, read_to_sec: -1 });
+        assert.strictEqual(await desk.keepSegments(raceRow, stretch, [segment], racer), 1);
+        assert.deepStrictEqual((await db.all('SELECT status FROM rundown_segments WHERE stream_id = ?', [raceStream])).map((r) => r.status), ['out'], 'inserted after the opt-out: stored out');
+        const raceTopic = Number((await db.get('SELECT topic_id FROM rundown_segments WHERE stream_id = ?', [raceStream])).topic_id);
+        assert.ok(raceTopic > 0, 'the take was filed under its topic');
+        await db.run("UPDATE rundown_segments SET status = 'live' WHERE stream_id = ?", [raceStream]);   // a row the race left live
+        await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+            VALUES (?, ?, ?, 0, 5, 'Another take', 'batchgoose says firmware is fine.', NULL, 4, '[]', NULL, '2026-12-21 10:30:00', 'live')`, [streamId, user.id, raceTopic]);
+        const raceBefore = runPosts().length;
+        delete process.env.RUNDOWN_TOPIC_BATCH;
+        assert.deepStrictEqual(await desk.refreshTopic(raceTopic), { called: true });
+        process.env.RUNDOWN_TOPIC_BATCH = 'on';
+        assert.strictEqual(runPosts().length, raceBefore + 1);
+        assert.ok(!JSON.stringify(runPosts()[runPosts().length - 1].body.input).includes('deskrace'), 'the topic check never sends an opted-out streamer\'s words');
+        await read.setOptOut(racer.id, false);
 
         // ── 9. A run AI no longer knows (404 run.not_found) falls back at once; any other 404 or no answer waits ──
         restart();
