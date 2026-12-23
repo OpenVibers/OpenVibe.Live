@@ -10,10 +10,26 @@
 const OFFER_REF = 'streaming.offer@1';
 const MAX_OFFER_STREAMS = 64;
 
+/**
+ * Where a browser opens the JSMPEG relay: JSMPEG_PUBLIC_URL's host with the channel's picture port. The page's own host
+ * is wrong wherever the site sits behind a CDN, which passes 443 and drops the relay's ports.
+ */
+function jsmpegWsUrl(publicUrl, port) {
+    try {
+        const url = new URL(publicUrl);
+        if (!/^https?:$/.test(url.protocol) || !Number.isInteger(Number(port)) || Number(port) <= 0) return null;
+        return `${url.protocol === 'https:' ? 'wss' : 'ws'}://${url.hostname}:${Number(port)}`;
+    } catch { return null; }
+}
+
 /** The existing viewer endpoint. The stream key is internal to the relay lookup, never part of the result. */
-async function endpointFor(stream, { key, jsmpegRelay, webrtcEndpoint }) {
+async function endpointFor(stream, { key, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl }) {
     switch (stream && stream.protocol) {
-        case 'jsmpeg': return jsmpegRelay.getChannelInfo(key);
+        case 'jsmpeg': {
+            const info = jsmpegRelay.getChannelInfo(key);
+            const wsUrl = info && jsmpegWsUrl(jsmpegPublicUrl, info.videoPort);
+            return wsUrl ? { ...info, wsUrl } : info;
+        }
         case 'webrtc': return webrtcEndpoint(stream.id);
         case 'rtmp': return { flvUrl: `/api/streams/rtmp-proxy/${stream.id}.flv` };
         default: return undefined;
@@ -142,4 +158,4 @@ function createPlaybackProjection({ db, sfu, contracts }) {
     };
 }
 
-module.exports = { endpointFor, createPlaybackProjection, selectPlaybackProducers };
+module.exports = { endpointFor, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers };

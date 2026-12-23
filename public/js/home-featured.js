@@ -215,10 +215,17 @@
             scope.abort();
         }
         video.classList.remove('hf-pending');
+        // 12-22 recheck: flv.js keeps appending while the video is paused (the card scrolled away, a hidden tab), and a
+        // plain play() went on from the pause, as far behind live as the pause lasted, for good (15 s away: 15.8 s
+        // behind). Back in view it jumps to just behind the newest media, as the channel page does.
+        function toLiveEdge() {
+            const b = video.buffered;
+            if (b.length && b.end(b.length - 1) - video.currentTime > 3) video.currentTime = b.end(b.length - 1) - 0.6;
+        }
         return {
             video,
             pause() { try { video.pause(); } catch { /* */ } },
-            resume() { video.play().catch(() => { }); },
+            resume() { try { toLiveEdge(); } catch { /* */ } video.play().catch(() => { }); },
             setMuted(m) { video.muted = m; if (!m) video.play().catch(() => { }); },
             destroy,
         };
@@ -342,7 +349,8 @@
         return {
             video,
             pause() { video.pause(); },
-            resume() { video.play().catch(() => {}); },
+            // 12-22 recheck: a resume after a pause starts at the live edge too (20 s away was 22 s behind, for good).
+            resume() { try { seekLiveEdge(); } catch { /* */ } video.play().catch(() => {}); },
             setMuted(m) { video.muted = m; if (!m) video.play().catch(() => {}); },
             destroy,
         };
@@ -351,7 +359,7 @@
         if (typeof JSMpeg === 'undefined') await loadScript('/js/jsmpeg.min.js', signal);
         signal.throwIfAborted();
         const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
-        const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
+        const url = endpoint.wsUrl || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:${port}`;
         const canvas = document.createElement('canvas');
         media.appendChild(canvas);
         const player = new JSMpeg.Player(url, { canvas, audio: true, disableGl: false, pauseWhenHidden: true, videoBufferSize: 1024 * 1024 });
