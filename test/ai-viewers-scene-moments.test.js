@@ -989,15 +989,24 @@ test('a superseded consent denial or error cannot erase a newer baseline, before
 
 
 // Load the real handoff with only dummy references. No filesystem mutations or service calls are possible.
-function handoffFixture({ outcome = 'confirmed', pending = false, row, refusal = false } = {}) {
+// The dummy database keeps what another connection would see: the committed thumbnail_url and the
+// status of each transaction id, the way PostgreSQL's pg_xact_status reports it.
+//   outcome 'confirmed'      COMMIT acknowledged
+//   'lost-committed'         committed, the acknowledgement lost
+//   'late'                   the caller is told it failed while the COMMIT is still in flight; f.commitLate() lands it
+//   'rolled-back'            definitely rolled back after the rename
+//   'retry-refused'          a deadlock rolls the first attempt back; the SDK's retry finds the part gone and commits nothing
+//   'unreadable'             outcome unknown and the status read fails or answers nothing
+function handoffFixture({ outcome = 'confirmed', refusal = false, status } = {}) {
     const { readFileSync } = require('node:fs');
     const path = require('node:path');
     const vm = require('node:vm');
     const held = new Set(['private/ref-A']);
-    const read = deferred(), settleWrite = deferred();
     const part = { id: 1, user_id: 2, broadcast_id: 3, ai_derivation_enabled: 1, ai_derivation_generation: 4 };
     const reference = { staging: 'private', tempPath: 'private/ref-A', dir: 'published', file: 'ref-A', url: '/reference/A' };
-    let moves = 0, checks = 0;
+    const committed = { thumbnail_url: null };
+    const states = new Map();
+    let moves = 0, checks = 0, attempt = 0, xid = 700, pending = null, late = null;
     const fakeFs = {
         renameSync(from, to) {
             assert.ok(held.delete(from), 'only the existing dummy reference can move');
@@ -1011,20 +1020,46 @@ function handoffFixture({ outcome = 'confirmed', pending = false, row, refusal =
     };
     const db = {
         async tx(fn) {
-            await fn();
-            if (outcome !== 'confirmed') throw Error('dummy write acknowledgment unavailable');
-        },
-        async lockCurrentSceneStream() { return part; },
-        async setStreamMemoryThumbnail() { return { changes: refusal ? 0 : 1 }; },
-        async get(sql) {
-            checks++;
-            read.resolve();
-            if (pending) {
-                if (!/FOR SHARE\b/.test(sql)) return { thumbnail_url: null }; // old committed snapshot
-                await settleWrite.promise; // the row lock waits for the original write to settle
+            for (;;) {
+                attempt++;
+                const id = String(++xid);
+                pending = null;
+                states.set(id, 'in progress');
+                db.current = id;
+                await fn();
+                db.current = null;
+                if (outcome === 'retry-refused' && attempt === 1) { states.set(id, 'aborted'); continue; }
+                if (outcome === 'rolled-back') { states.set(id, 'aborted'); throw Error('dummy rollback'); }
+                if (outcome === 'late') {
+                    late = () => { states.set(id, 'committed'); if (pending) committed.thumbnail_url = pending; };
+                    throw Error('dummy commit outcome unknown');
+                }
+                states.set(id, 'committed');
+                if (pending) committed.thumbnail_url = pending;
+                if (outcome !== 'confirmed' && outcome !== 'retry-refused') throw Error('dummy write acknowledgment unavailable');
+                return;
             }
-            if (outcome === 'timeout') throw Error('dummy read deadline');
-            return row;
+        },
+        async lockCurrentSceneStream() { return outcome === 'retry-refused' && attempt > 1 ? null : part; },
+        async setStreamMemoryThumbnail(id, url) {
+            if (refusal) return { changes: 0 };
+            pending = url;
+            return { changes: 1 };
+        },
+        async get(sql, params) {
+            if (/pg_current_xact_id\(\)/.test(sql)) {
+                assert.ok(db.current, 'the transaction id is read inside the handoff transaction');
+                return { xid: db.current };
+            }
+            assert.strictEqual(db.current, null, 'settlement reads run after the handoff returned');
+            checks++;
+            if (/pg_xact_status/.test(sql)) {
+                if (outcome === 'unreadable') { if (status === 'throw') throw Error('dummy read deadline'); return status; }
+                return { state: states.get(String(params[0])) ?? null };
+            }
+            // Any other read sees only committed data: a late COMMIT is not visible yet.
+            if (/thumbnail_url/.test(sql)) return { ...committed };
+            throw Error('unexpected dummy read: ' + sql);
         },
     };
     const fakeRequire = name => {
@@ -1042,55 +1077,49 @@ function handoffFixture({ outcome = 'confirmed', pending = false, row, refusal =
     const publish = vm.runInNewContext(readFileSync(filename, 'utf8') + '\n_publishMomentFrame',
         { require: fakeRequire, console: { warn() {} }, module: { exports: {} } }, { filename });
     return {
-        read: read.promise, settle: settleWrite.resolve, moves: () => moves, checks: () => checks,
+        moves: () => moves, checks: () => checks, commitLate: () => late(), named: () => committed.thumbnail_url,
         remains: () => held.has('published/ref-A'), staged: () => held.has(reference.tempPath),
         run: () => publish(reference, part, part, 5),
     };
 }
 
-test('thumbnail readback does not destroy an unsettled reference', async () => {
-    for (const [description, row, keeps] of [
-        ['commit after old-null snapshot', { thumbnail_url: '/reference/A' }, true],
-        ['rollback after old-null snapshot', { thumbnail_url: null }, false],
-    ]) {
-        const f = handoffFixture({ outcome: 'lost', pending: true, row });
-        const result = f.run();
-        await f.read;
-        await settle();
-        const keptWhilePending = f.remains();
-        f.settle();
-        assert.strictEqual(await result, keeps, description);
-        assert.strictEqual(keptWhilePending, true, description);
-        assert.strictEqual(f.remains(), keeps, description);
-        assert.strictEqual(f.moves(), 1, 'readback never moves another reference');
-        assert.strictEqual(f.staged(), false, 'private staging is always removed');
-    }
+test('unknown handoff, late commit: the JPEG stays until the transaction is settled', async () => {
+    const f = handoffFixture({ outcome: 'late' });
+    assert.strictEqual(await f.run(), false, 'not reported as committed while the outcome is unknown');
+    assert.strictEqual(f.named(), null, 'a reader still sees the old row');
+    assert.strictEqual(f.remains(), true, 'an in-progress transaction keeps the JPEG it may name');
+    f.commitLate();
+    assert.strictEqual(f.named(), '/reference/A', 'the late COMMIT names the frame');
+    assert.strictEqual(f.remains(), true, 'and the frame it names exists');
+    assert.strictEqual(f.moves(), 1);
+    assert.strictEqual(f.staged(), false, 'private staging is always removed');
 });
 
-test('thumbnail readback retains unknown, removes only a definite different reference', async () => {
-    for (const [outcome, row, keeps] of [
-        ['lost', undefined, true],
-        ['lost', null, true],
-        ['lost', {}, true],
-        ['lost', { thumbnail_url: 42 }, true],
-        ['timeout', null, true],
-        ['lost', { thumbnail_url: '/reference/A' }, true],
-        ['lost', { thumbnail_url: '/older/reference' }, false],
-        ['lost', { thumbnail_url: null }, false],
+test('thumbnail handoff removes the JPEG only on a definite rollback', async () => {
+    for (const [description, options, result, keeps] of [
+        ['acknowledged commit', { outcome: 'confirmed' }, true, true],
+        ['committed, acknowledgement lost', { outcome: 'lost-committed' }, true, true],
+        ['rolled back after the rename', { outcome: 'rolled-back' }, false, false],
+        ['retried after a rollback, retry commits nothing', { outcome: 'retry-refused' }, false, false],
+        ['status read fails', { outcome: 'unreadable', status: 'throw' }, false, true],
+        ['status read answers nothing', { outcome: 'unreadable', status: undefined }, false, true],
+        ['status unknown (null)', { outcome: 'unreadable', status: { state: null } }, false, true],
+        ['status not a settlement', { outcome: 'unreadable', status: { state: 42 } }, false, true],
     ]) {
-        const f = handoffFixture({ outcome, row });
-        await f.run();
-        assert.strictEqual(f.remains(), keeps, String(outcome) + ' ' + JSON.stringify(row));
-        assert.strictEqual(f.moves(), 1);
-        assert.strictEqual(f.staged(), false);
+        const f = handoffFixture(options);
+        assert.strictEqual(await f.run(), result, description);
+        assert.strictEqual(f.remains(), keeps, description);
+        if (f.remains()) assert.ok(f.named() === '/reference/A' || options.outcome === 'unreadable', description + ': a kept JPEG is named or unsettled');
+        else assert.strictEqual(f.named(), null, description + ': a removed JPEG is never named');
+        assert.strictEqual(f.moves(), 1, description);
+        assert.strictEqual(f.staged(), false, description);
+        if (options.outcome === 'confirmed') assert.strictEqual(f.checks(), 0, 'a settled normal reply needs no settlement read');
     }
-    for (const refusal of [false, true]) {
-        const f = handoffFixture({ refusal });
-        assert.strictEqual(await f.run(), !refusal);
-        assert.strictEqual(f.moves(), refusal ? 0 : 1);
-        assert.strictEqual(f.checks(), 0, 'settled normal reply needs no readback');
-        assert.strictEqual(f.staged(), false);
-    }
+    const refused = handoffFixture({ refusal: true });
+    assert.strictEqual(await refused.run(), false);
+    assert.strictEqual(refused.moves(), 0, 'a refused handoff moves nothing');
+    assert.strictEqual(refused.checks(), 0);
+    assert.strictEqual(refused.staged(), false);
 });
 
 (async () => {

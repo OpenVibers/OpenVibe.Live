@@ -82,16 +82,21 @@ function _discardMomentFrame(frame) {
  * Publish the prepared frame only if the exact active part/consent is still current at this handoff.
  * The memory row is inserted without the frame's URL; this transaction points the row at the
  * frame and renames the JPEG into place under the same locks, so a stored frame URL always
- * names bytes that exist. An unknown outcome is reconciled from the row itself: the JPEG is
- * removed only when settled evidence shows the row names something else.
+ * names bytes that exist. An unknown outcome (the transaction threw after the rename) is settled
+ * by the database's own record of that transaction, never by reading the row: a readback can
+ * run before a late COMMIT lands. The JPEG is removed only once PostgreSQL reports every
+ * transaction that named it as aborted; committed, in progress or unreadable keeps it.
  */
 async function _publishMomentFrame(frame, stream, expected, memoryId) {
     if (!frame || !expected || memoryId == null) { _discardMomentFrame(frame); return false; }
     const fs = require('fs'), path = require('path');
     const publicPath = path.join(frame.dir, frame.file);
-    let renamed = false, committed = false;
+    let renamed = false, named = false, committed = false;
+    const xids = []; // every attempt that renamed the JPEG and could still commit naming it
     try {
+        // db.tx may run this again after a retryable failure: only the attempt that returned counts.
         await db.tx(async () => {
+            named = false;
             const locked = await db.lockCurrentSceneStream(stream.id);
             if (!locked) return;
             if (String(locked.user_id) !== String(stream.user_id)) return;
@@ -99,22 +104,32 @@ async function _publishMomentFrame(frame, stream, expected, memoryId) {
             if (Number(locked.ai_derivation_enabled) !== 1) return;
             const set = await db.setStreamMemoryThumbnail(memoryId, frame.url, { streamId: stream.id });
             if (Number(set?.changes) !== 1) return;
+            // The id this transaction wrote under (the UPDATE assigned it), for settling an unknown outcome.
+            const xid = (await db.get('SELECT pg_current_xact_id()::text AS xid'))?.xid;
+            if (!xid) throw new Error('no transaction id for the frame handoff');
             // A failed rename throws and rolls the URL back with it.
             fs.renameSync(frame.tempPath, publicPath);
-            renamed = true;
+            renamed = named = true;
+            xids.push(String(xid));
         });
-        committed = renamed;
+        committed = named;
     } catch (e) {
         console.warn('[AI-See] moment frame handoff:', e.message);
     }
     if (renamed && !committed) {
-        // A plain read can see the previous URL while the earlier write is still settling.
-        // Wait on that row within the database's query deadline; errors and missing rows are not proof.
-        let row;
-        try { row = await db.get('SELECT thumbnail_url FROM stream_memories WHERE id = ? FOR SHARE', [memoryId]); } catch { /* keep if unknown */ }
-        const url = row?.thumbnail_url;
-        if (url === frame.url || (url !== null && typeof url !== 'string')) committed = true;
-        else { try { fs.rmSync(publicPath, { force: true }); } catch { /* best effort */ } }
+        const states = [];
+        for (const xid of xids) {
+            let state = null;
+            try { state = (await db.get('SELECT pg_xact_status(?::xid8) AS state', [xid]))?.state ?? null; } catch { /* unknown: keep */ }
+            states.push(state);
+        }
+        if (states.includes('committed')) committed = true;
+        else if (states.length && states.every(state => state === 'aborted')) {
+            try { fs.rmSync(publicPath, { force: true }); } catch { /* best effort */ }
+        } else {
+            // In progress or unreadable: the COMMIT may still land, so the JPEG it would name stays.
+            console.warn('[AI-See] moment frame handoff unsettled; keeping', frame.url);
+        }
     }
     _discardMomentFrame(frame);
     return committed;

@@ -444,6 +444,46 @@ function deferred() {
         assert.equal((await db.getLatestStreamMemory(4439)).thumbnail_url, null);
         assert.deepEqual(await assertFramesResolve(4439, 'after a rolled-back handoff'), [], 'no orphaned public JPEG');
 
+        // Unknown handoff, late commit: the caller hears the handoff failed while its COMMIT is
+        // still in flight. A reader on another connection sees only committed data (the row has no
+        // URL yet) and the transaction as in progress; the COMMIT lands right after that read. The
+        // JPEG the row then names must still exist.
+        now += 10000;
+        output = { description: 'Handoff commits late', tags: ['legacy'], scene_tags_status: 'valid', scene_tags: [] };
+        const actualGet = db.get;
+        let lateCommit = null, settlementReads = 0;
+        afterAddHook = { id: 4440, run: async () => {
+            db.tx = (fn, opts) => new Promise((_, rejectCaller) => {
+                const gate = deferred();
+                lateCommit = frameTx(async t => {
+                    const out = await fn(t);
+                    db.get = async (sql, params = []) => {
+                        db.get = actualGet;
+                        settlementReads++;
+                        await t.query('SAVEPOINT other_reader');
+                        let row;
+                        try {
+                            await t.query('UPDATE stream_memories SET thumbnail_url = NULL WHERE stream_id = 4440');
+                            row = await t.prepare(sql).get(...params);
+                        } finally { await t.query('ROLLBACK TO SAVEPOINT other_reader'); }
+                        gate.resolve();
+                        await lateCommit;
+                        return row;
+                    };
+                    rejectCaller(new Error('fixture: frame handoff outcome unknown'));
+                    await gate.promise;
+                    return out;
+                }, opts);
+            });
+        } };
+        try {
+            assert.equal(await job.captureMemoryNow(stream(4440)), true, 'the committed memory still counts');
+        } finally { db.tx = frameTx; db.get = actualGet; }
+        assert.ok(lateCommit, 'the late-commit fault ran');
+        assert.equal(settlementReads, 1, 'the outcome was checked once, before the late COMMIT');
+        assert.ok((await db.getLatestStreamMemory(4440)).thumbnail_url, 'the late COMMIT named the frame');
+        assert.equal((await assertFramesResolve(4440, 'after a late-committing handoff')).length, 1, 'the named JPEG exists');
+
         // A worthy frame can still commit, but the former feature flag cannot resurrect
         // the unsafe automatic Paste send or retry under either consent state.
         await db.setSetting('ai_live_pastes_enabled', 'true');
