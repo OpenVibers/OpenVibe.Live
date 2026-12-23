@@ -193,6 +193,9 @@ async function forgetVod(vodId) {
     const topics = [...new Set(segs.map((s) => s.topic_id).filter((t) => t != null).map(Number))];
     // A topic page rewrite kept for later (the batch class) holds the deleted takes' words: cancelled, never applied.
     await require('./delete').cancelTopicJobs(topics);
+    // ...and so does an episode kept for later from them; like the episode deleted above, it is not written again.
+    const held = await require('./delete').cancelEpisodeJobs(streams);
+    if (held.length) await db.run('UPDATE rundown_progress SET done = 1, updated_at = ov_now() WHERE stream_id = ANY(?)', [held]);
     for (const topicId of topics) {
         await recountTopic(topicId);
         await db.run('UPDATE rundown_topics SET headline = NULL, summary = NULL, summary_takes = 0, summary_at = NULL WHERE id = ?', [topicId]);
@@ -209,6 +212,7 @@ async function candidates() {
         FROM streams s LEFT JOIN rundown_progress p ON p.stream_id = s.id
         WHERE COALESCE(p.done, 0) = 0 AND (s.is_live = 1 OR s.ended_at >= ? OR s.started_at >= ?)
           AND s.id NOT IN (SELECT stream_id FROM rundown_deleted)
+          AND NOT EXISTS (SELECT 1 FROM rundown_ai_jobs j WHERE j.kind = 'episode' AND j.item_id = s.id AND j.status IN ('pending', 'fallback', 'cancelled'))
           AND EXISTS (SELECT 1 FROM stream_timeline_events e WHERE e.stream_id = s.id AND e.kind = 'speech')
         ORDER BY s.is_live DESC, COALESCE(s.ended_at, s.started_at) DESC
         LIMIT 60`, [daysAgo(BACKFILL_DAYS), daysAgo(BACKFILL_DAYS)]);
@@ -411,30 +415,56 @@ async function writeEpisode(stream, user) {
         await setProgress(stream.id, stream.read_to_sec, 1);
         return { called: false };
     }
+    const work = await episodeWork(stream, user, segs);
+    if (batchOn('episode')) {
+        const queued = await startBatch('episode', stream.id, work, user.id);
+        if (queued) return queued;
+    }
+    return await applyEpisode(stream.id, work.ctx, await ai('live.rundown.episode', work.input, user.id));
+}
+
+/** What one episode write-up sends (input) and what its answer applies to (ctx: the takes, chapters' times, progress). */
+async function episodeWork(stream, user, segs) {
     const topics = new Map((await db.all('SELECT id, title FROM rundown_topics WHERE id = ANY(?)', [[...new Set(segs.map((s) => s.topic_id).filter(Boolean))]])).map((t) => [t.id, t.title]));
     let chat = null;
     const minutes = Math.max(0, Math.round((Number(stream.duration_seconds) || ((toMs(stream.ended_at) || Date.now()) - (toMs(stream.started_at) || Date.now())) / 1000) / 60));
-    const out = await ai('live.rundown.episode', {
+    const input = {
         streamer: user.display_name || user.username, title: String(stream.title || '').slice(0, 200), category: String(stream.category || '').slice(0, 80), minutes,
         peak_viewers: Number.isFinite(Number(stream.peak_viewers)) ? Number(stream.peak_viewers) : null, chat_messages: Number.isFinite(Number(chat)) ? Number(chat) : null,
         segments: segs.map((s) => ({ t: Math.round(Number(s.start_sec)), topic: topics.get(s.topic_id) || undefined, title: s.title, what: s.what, take: s.take || null, quotes: parseJson(s.quotes_json, []).map((q) => q.en || q.text).slice(0, 2) })),
-    }, user.id);
-    if (!out || !out.title || !out.recap) return { called: true, failed: true };
+    };
     const source = segs.map((s) => `${s.title} ${s.what} ${s.take || ''} ${parseJson(s.quotes_json, []).map((q) => q.text).join(' ')}`).join('\n');
+    return { input, ctx: { sentIds: segs.map((s) => Number(s.id)), secs: segs.map((s) => Math.round(Number(s.start_sec))), topics: [...topics.values()], source,
+        vod: (segs.find((s) => s.vod_id) || {}).vod_id || null, minutes, aired_at: stream.started_at || sqlTime(Date.now()), read_to_sec: stream.read_to_sec } };
+}
+
+/**
+ * Apply one episode answer (null: no answer) to the takes it was asked from. The picture is queued and the chat
+ * announcement sent here, from the answer's own words, so a write-up that waited in the batch class gets both when its
+ * answer lands, never before: there is nothing to show or link until then. The announcement keeps its rule (once, within
+ * ANNOUNCE_WITHIN_H of the stream's end); the batch deadline and its grace (3.5 h) fit inside it.
+ */
+async function applyEpisode(streamId, ctx, out) {
+    const stream = await db.get('SELECT id, user_id, started_at, ended_at FROM streams WHERE id = ?', [streamId]);
+    const user = stream && await db.get('SELECT id, username, display_name FROM users WHERE id = ?', [stream.user_id]);
+    // Its streamer gone or opted out, the write-up deleted, or a take it was written from deleted since: dropped. The
+    // stream stays unfinished unless deleted, so the desk writes it again from what is left.
+    if (!user || await optedOut(user.id) || await db.get('SELECT 1 FROM rundown_deleted WHERE stream_id = ?', [streamId]) || !await takesKept(ctx)) return { called: true, failed: true };
+    if (!out || !out.title || !out.recap) return { called: true, failed: true };
+    const source = ctx.source;
     const recap = filters.addsAccusation(out.recap, source) || filters.privateDetail(out.recap) ? null : clean(out.recap.replace(/\n\s*\n/g, ' ¶ '), 1400);
     const title = clean(out.title, 80);
-    if (!title || filters.addsAccusation(`${out.title} ${out.logline || ''}`, source) || filters.privateDetail(`${out.title} ${out.logline || ''}`)) { await setProgress(stream.id, stream.read_to_sec, 1); return { called: true, failed: true }; }
-    const chapters = (out.chapters || []).map((c) => segs[c.index] ? { sec: Math.round(Number(segs[c.index].start_sec)), title: clean(c.title, 60), segment_id: segs[c.index].id } : null).filter((c) => c && c.title);
-    const vod = (segs.find((s) => s.vod_id) || {}).vod_id || null;
+    if (!title || filters.addsAccusation(`${out.title} ${out.logline || ''}`, source) || filters.privateDetail(`${out.title} ${out.logline || ''}`)) { await setProgress(stream.id, ctx.read_to_sec, 1); return { called: true, failed: true }; }
+    const chapters = (out.chapters || []).map((c) => ctx.sentIds[c.index] ? { sec: ctx.secs[c.index], title: clean(c.title, 60), segment_id: ctx.sentIds[c.index] } : null).filter((c) => c && c.title);
     const rewrite = !!await db.get('SELECT 1 FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
     await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, chapters_json, vod_id, minutes, aired_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (stream_id) DO UPDATE SET title = excluded.title, logline = excluded.logline, recap = excluded.recap,
         chapters_json = excluded.chapters_json, vod_id = excluded.vod_id, minutes = excluded.minutes`,
-    [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), vod, minutes, stream.started_at || sqlTime(Date.now())]);
-    await setProgress(stream.id, stream.read_to_sec, 1);
+    [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), ctx.vod, ctx.minutes, ctx.aired_at]);
+    await setProgress(stream.id, ctx.read_to_sec, 1);
     await ensureShare(stream.id, user.id);
     // The episode's own picture: one pending row from these words; the job (pictures.js) makes it due-based.
-    try { await require('./pictures').ensure(stream, user, { title, logline: out.logline, recap }, [...topics.values()]); }
+    try { await require('./pictures').ensure(stream, user, { title, logline: out.logline, recap }, ctx.topics); }
     catch (e) { console.warn('[Rundown] picture not queued:', e.message); }
     if (!rewrite) await announce(stream, user, title).catch(() => {});   // written again (a re-read): announced once already
     return { called: true, episode: true };
@@ -523,17 +553,17 @@ async function applyTopic(topicId, ctx, out) {
 async function refreshTopic(topicId) {
     const work = await topicWork(topicId);
     if (!work) return { called: false };
-    if (topicBatchOn()) {
-        const queued = await startTopicBatch(topicId, work);
+    if (batchOn('topic')) {
+        const queued = await startBatch('topic', topicId, work, null);
         if (queued) return queued;
     }
     // The ordinary background call: the batch switch is off, or the batch class refused (the one fallback).
     return await applyTopic(topicId, work.ctx, await ai('live.rundown.topic', work.input, null));
 }
 
-// ── The batch class (RUNDOWN_TOPIC_BATCH=on) ─────────────────
-// A topic page can wait: its rewrite is queued in OpenVibe.AI's batch class (the provider's own batch API, at its batch
-// price) and collected on a later tick. rundown_ai_jobs keeps the pending run id, the exact input and the snapshot the
+// ── The batch class (RUNDOWN_TOPIC_BATCH=on, RUNDOWN_EPISODE_BATCH=on) ──
+// A topic page or an episode write-up can wait: its run is queued in OpenVibe.AI's batch class (the provider's own
+// batch API, at its batch price) and collected on a later tick. rundown_ai_jobs keeps the pending run id, the exact input and the snapshot the
 // answer applies to, so a restart loses nothing. The answer is applied once (the row is claimed first). A batch that
 // ends without an answer (or AI no longer knows it), or is still unanswered past its deadline and a grace, falls back
 // once to the ordinary background call, with an idempotency key so a restart during the fallback replays the same run,
@@ -541,61 +571,73 @@ async function refreshTopic(topicId) {
 // VOD cancels the kept work of its topics (delete.js cancelTopicJobs: status 'cancelled', its input blanked): never
 // applied, never sent again; the next pass asks AI to cancel the run and meters it only if it was charged anyway.
 // A finished row keeps no input (only its attempt number, for the next key), and goes when its topic does.
-const TOPIC_BATCH_DEADLINE_H = 3;
+// An episode row (kind 'episode', item_id the stream's id) works the same way; its stream is not a candidate while the
+// row is open, its picture and announcement wait for the answer (applyEpisode), and a delete of its takes, episode, VOD
+// or account cancels it (delete.js cancelEpisodeJobs): the desk then writes it again from what is left, if anything.
+const BATCH_DEADLINE_H = 3;
 const BATCH_GRACE_MS = 30 * 60 * 1000;
 const BATCH_COLLECT = 50;
 const OPEN = new Set(['queued', 'running', 'pending', 'waiting']);
-function topicBatchOn() { return /^(1|on|true|yes)$/i.test(String(process.env.RUNDOWN_TOPIC_BATCH || '').trim()); }
+const BATCH = {
+    topic: { workflow: 'live.rundown.topic', env: 'RUNDOWN_TOPIC_BATCH', count: 'topics', apply: (id, ctx, out) => applyTopic(id, ctx, out), owner: async () => null },
+    episode: { workflow: 'live.rundown.episode', env: 'RUNDOWN_EPISODE_BATCH', count: 'episodes', apply: (id, ctx, out) => applyEpisode(id, ctx, out),
+        owner: async (id) => ((await db.get('SELECT user_id FROM streams WHERE id = ?', [id])) || {}).user_id || null },
+};
+function batchOn(kind) { return /^(1|on|true|yes)$/i.test(String(process.env[BATCH[kind].env] || '').trim()); }
 const jsonOf = (v) => (typeof v === 'string' ? parseJson(v, {}) : v || {});
 
-/** Queue one topic rewrite in the batch class. → the refreshTopic result, or null: the batch was refused (fall back now). */
-async function startTopicBatch(topicId, work) {
-    const prior = await db.get("SELECT status, attempts FROM rundown_ai_jobs WHERE kind = 'topic' AND item_id = ?", [topicId]);
+/** Queue one topic rewrite or episode in the batch class. → the caller's result, or null: the batch was refused (fall back now). */
+async function startBatch(kind, itemId, work, userId) {
+    const { workflow, apply } = BATCH[kind];
+    const prior = await db.get('SELECT status, attempts FROM rundown_ai_jobs WHERE kind = ? AND item_id = ?', [kind, itemId]);
     if (prior && ['pending', 'fallback', 'cancelled'].includes(prior.status)) return { called: false, pending: true };
     const attempt = prior ? Number(prior.attempts) + 1 : 1;
     const hash = require('crypto').createHash('sha256').update(JSON.stringify(work.input)).digest('hex').slice(0, 16);
-    const key = `rundown:topic:${topicId}:${hash}:${attempt}`;
+    const key = `rundown:${kind}:${itemId}:${hash}:${attempt}`;
     const aiService = require('../ai/ai-service');
     _calls.push(Date.now());
-    const r = await aiService.run('live.rundown.topic', work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, options: { latency: 'batch', deadline_hours: TOPIC_BATCH_DEADLINE_H } });
+    const r = await aiService.run(workflow, work.input, { waitMs: 0, idempotencyKey: `${key}:batch`, options: { latency: 'batch', deadline_hours: BATCH_DEADLINE_H } });
     if (!r) return null;
     if (!OPEN.has(r.status)) {
         // Answered at once (a cached answer): apply it now. Ended without one: the ordinary call, once.
         const out = aiService.usable(r);
         if (!out) return null;
-        await aiService.meter(r, meterFor('live.rundown.topic', null));
-        return await applyTopic(topicId, work.ctx, out);
+        await aiService.meter(r, meterFor(workflow, userId));
+        return await apply(itemId, work.ctx, out);
     }
     const now = Date.now();
     await db.run(`INSERT INTO rundown_ai_jobs (kind, item_id, run_id, run_key, input, context, status, attempts, deadline_at, created_at, updated_at)
-        VALUES ('topic', ?, ?, ?, ?::jsonb, ?::jsonb, 'pending', ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb, 'pending', ?, ?, ?, ?)
         ON CONFLICT (kind, item_id) DO UPDATE SET run_id = excluded.run_id, run_key = excluded.run_key, input = excluded.input, context = excluded.context,
             status = 'pending', attempts = excluded.attempts, deadline_at = excluded.deadline_at, created_at = excluded.created_at, updated_at = excluded.updated_at
         WHERE rundown_ai_jobs.status IN ('done', 'failed')`,
-    [topicId, String(r.id), key, JSON.stringify(work.input), JSON.stringify(work.ctx), attempt, now + TOPIC_BATCH_DEADLINE_H * 3600_000, now, now]);
+    [kind, itemId, String(r.id), key, JSON.stringify(work.input), JSON.stringify(work.ctx), attempt, now + BATCH_DEADLINE_H * 3600_000, now, now]);
     return { called: true, pending: true };
 }
 
 /** The one fallback: the ordinary background run under its own key, not metered here (metered after its claim). */
-async function fallbackRun(input, idempotencyKey) {
+async function fallbackRun(workflow, input, idempotencyKey) {
     _calls.push(Date.now());
-    return await require('../ai/ai-service').run('live.rundown.topic', input, { pollMs: AI_WAIT_MS, idempotencyKey });
+    return await require('../ai/ai-service').run(workflow, input, { pollMs: AI_WAIT_MS, idempotencyKey });
 }
 
-/** Collect the open batch runs: apply each answer once, fall back once. → { topics, calls } (calls: fallbacks sent). */
+/** Collect the open batch runs: apply each answer once, fall back once. → { topics, episodes, calls } (calls: fallbacks sent). */
 async function collectBatches(maxCalls) {
-    const done = { topics: 0, calls: 0 };
+    const done = { topics: 0, episodes: 0, calls: 0 };
     const aiService = require('../ai/ai-service');
-    const meter = (r) => aiService.meter(r, meterFor('live.rundown.topic', null));
-    // A finished row whose topic is gone has nothing left to key: it goes.
-    await db.run(`DELETE FROM rundown_ai_jobs WHERE kind = 'topic' AND status IN ('done', 'failed')
-        AND NOT EXISTS (SELECT 1 FROM rundown_topics t WHERE t.id = rundown_ai_jobs.item_id)`);
+    // A finished row whose topic or stream is gone has nothing left to key: it goes.
+    await db.run(`DELETE FROM rundown_ai_jobs WHERE status IN ('done', 'failed')
+        AND ((kind = 'topic' AND NOT EXISTS (SELECT 1 FROM rundown_topics t WHERE t.id = rundown_ai_jobs.item_id))
+          OR (kind = 'episode' AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.id = rundown_ai_jobs.item_id)))`);
     const rows = await db.all("SELECT * FROM rundown_ai_jobs WHERE status IN ('pending', 'fallback', 'cancelled') ORDER BY created_at ASC LIMIT ?", [BATCH_COLLECT]);
     // A finished row keeps no input: the takes' words are not held past their answer.
     const claim = async (job, from, to) => !!await db.get(`UPDATE rundown_ai_jobs SET status = ?, updated_at = ?${['done', 'failed'].includes(to) ? ", input = '{}'::jsonb, context = '{}'::jsonb" : ''}
         WHERE kind = ? AND item_id = ? AND run_id = ? AND status = ? RETURNING item_id`, [to, Date.now(), job.kind, job.item_id, job.run_id, from]);
     for (const job of rows) {
-        const topicId = Number(job.item_id);
+        const spec = BATCH[job.kind];
+        if (!spec) continue;
+        const itemId = Number(job.item_id);
+        const meter = async (r) => aiService.meter(r, meterFor(spec.workflow, await spec.owner(itemId)));
         if (job.status === 'cancelled') {
             // Its takes were deleted: never applied, never sent again. AI is asked to cancel the batch run (one not yet
             // handed to a provider leaves its queue unpaid); one that answered anyway was charged, so it is metered.
@@ -611,7 +653,7 @@ async function collectBatches(maxCalls) {
             if (out) {
                 if (!await claim(job, 'pending', 'done')) continue;
                 await meter(r);
-                if (!(await applyTopic(topicId, jsonOf(job.context), out)).failed) done.topics++;
+                if (!(await spec.apply(itemId, jsonOf(job.context), out)).failed) done[spec.count]++;
                 continue;
             }
             const ended = r && !OPEN.has(r.status);
@@ -622,7 +664,7 @@ async function collectBatches(maxCalls) {
         if (!await takesKept(jsonOf(job.context))) { await claim(job, 'fallback', 'failed'); continue; }
         // The one fallback (a restart while it ran resumes it here with the same key: the same run, not a second).
         done.calls++;
-        const r = await fallbackRun(jsonOf(job.input), `${job.run_key}:fallback`);
+        const r = await fallbackRun(spec.workflow, jsonOf(job.input), `${job.run_key}:fallback`);
         const out = aiService.usable(r);
         if (!await claim(job, 'fallback', out ? 'done' : 'failed')) {
             // Cancelled while it ran (its takes were deleted): paid for, so metered; never applied.
@@ -631,7 +673,7 @@ async function collectBatches(maxCalls) {
         }
         // Metered after the claim: a restart before it replays the same run and meters it here, once.
         await meter(r);
-        if (!(await applyTopic(topicId, jsonOf(job.context), out)).failed) done.topics++;
+        if (!(await spec.apply(itemId, jsonOf(job.context), out)).failed) done[spec.count]++;
     }
     return done;
 }
@@ -662,6 +704,7 @@ async function tick() {
         const collected = await collectBatches(CALLS_PER_TICK);
         let calls = collected.calls;
         done.topics += collected.topics;
+        done.episodes += collected.episodes;
         for (const stream of await candidates()) {
             if (calls >= CALLS_PER_TICK || !budgetLeft() || !await aiOn()) break;
             const user = await db.get('SELECT id, username, display_name FROM users WHERE id = ?', [stream.user_id]);
@@ -675,7 +718,7 @@ async function tick() {
                 if (!Number(left && left.n)) {
                     if (!await aiOn()) break;
                     const e = await writeEpisode({ ...stream, read_to_sec: fresh ? fresh.read_to_sec : stream.read_to_sec }, user);
-                    if (e.called) { calls++; if (e.episode) done.episodes++; }
+                    if (e.called) { calls++; if (e.pending) done.queued++; else if (e.episode) done.episodes++; }
                 }
             }
         }
@@ -686,7 +729,7 @@ async function tick() {
         }
         done.calls = calls;
     } finally { _busy = false; }
-    if (done.segments || done.episodes || done.topics || done.queued) console.log(`[Rundown] ${done.segments} segment(s), ${done.episodes} episode(s), ${done.topics} topic page(s) from ${done.calls} AI call(s)${done.queued ? `, ${done.queued} topic page(s) queued in the batch class` : ''}`);
+    if (done.segments || done.episodes || done.topics || done.queued) console.log(`[Rundown] ${done.segments} segment(s), ${done.episodes} episode(s), ${done.topics} topic page(s) from ${done.calls} AI call(s)${done.queued ? `, ${done.queued} write-up(s) queued in the batch class` : ''}`);
     return done;
 }
 

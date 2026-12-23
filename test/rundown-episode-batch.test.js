@@ -1,0 +1,237 @@
+'use strict';
+// The Rundown's episode write-ups in OpenVibe.AI's batch class (RUNDOWN_EPISODE_BATCH=on, off by default), against a
+// stub Network and a stub AI service over HTTP. Off, the write-up is one ordinary run as before (episode, picture and
+// announcement at once). On, the tick queues it with options { latency: 'batch', deadline_hours: 3 } and keeps the run id
+// in rundown_ai_jobs (kind 'episode'); while it waits the stream is not picked again and nothing shows: no episode, no
+// picture, no chat line. A later pass (after a restart) applies the answer once: the episode, its picture and its one
+// announcement together, metered at the run's own cost to the streamer. An expired batch falls back once to the ordinary
+// run. An answer landing past the announcement window is written but not announced. Deleting a take cancels the kept
+// work and the desk asks again from what is left; deleting the episode cancels it for good.
+const assert = require('assert');
+const http = require('http');
+const crypto = require('crypto');
+const { serviceAuth } = require('openvibe-contracts');
+
+process.env.OV_OAUTH_CLIENT_ID = 'live';
+process.env.OV_OAUTH_CLIENT_SECRET = 'live-secret';
+delete process.env.AI_SERVICE;
+delete process.env.RUNDOWN_EPISODE_BATCH;
+delete process.env.RUNDOWN_TOPIC_BATCH;
+
+const keys = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const network = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+        const f = new URLSearchParams(raw);
+        const now = Math.floor(Date.now() / 1000);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ access_token: serviceAuth.signServiceToken({ iss: 'https://openvibe.network', sub: 'svc:live', actor_type: 'service', aud: [f.get('audience')], cap: ['ai.run.create', 'ai.run.read'], iat: now, exp: now + 300, jti: `tok_${now}${Math.random().toString(36).slice(2, 10)}` }, keys.privateKey), expires_in: 300 }));
+    });
+});
+
+// The AI stub: runs by id, one run per idempotency key, batch runs queue.
+const runs = new Map();
+const byKey = new Map();
+const posts = [];
+let created = 0;
+const answer = (body) => ({ title: `Episode of ${body.input.title}`, logline: 'A night of takes.', recap: `${body.input.segments.length} takes.\n\nThen more.`, chapters: [{ index: 0, title: 'Opening' }] });
+const ai = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+        const reply = (status, body) => { res.statusCode = status; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(body)); };
+        if (req.method === 'GET') {
+            const r = runs.get(decodeURIComponent(req.url.split('/').pop()));
+            return r ? reply(200, { run: r }) : reply(404, { code: 'run.not_found' });
+        }
+        const cancel = /^\/api\/v1\/runs\/([^/]+)\/cancel$/.exec(req.url);
+        if (cancel) {
+            posts.push({ url: req.url, body: null });
+            const r = runs.get(decodeURIComponent(cancel[1]));
+            if (!r) return reply(404, { code: 'run.not_found' });
+            if (!['queued', 'running'].includes(r.status)) return reply(409, { code: 'run.terminal' });
+            r.status = 'cancelled';
+            return reply(200, { run: r });
+        }
+        const body = JSON.parse(raw);
+        posts.push({ url: req.url, body });
+        if (body.idempotency_key && byKey.has(body.idempotency_key)) return reply(200, { run: runs.get(byKey.get(body.idempotency_key)) });
+        const batch = body.options && body.options.latency === 'batch';
+        created++;
+        const id = `run_${String(created).padStart(26, '0')}`;
+        const r = batch
+            ? { id, status: 'queued', synthetic: false, workflow: { key: body.workflow, version: 1 }, output: null }
+            : { id, status: 'succeeded', synthetic: false, workflow: { key: body.workflow, version: 1 }, output: answer(body), provenance: { model: 'm-ordinary' }, usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.002 } };
+        runs.set(id, r);
+        if (body.idempotency_key) byKey.set(body.idempotency_key, id);
+        return reply(batch ? 202 : 200, { run: r });
+    });
+});
+
+(async () => {
+    await new Promise((r) => network.listen(0, '127.0.0.1', r));
+    await new Promise((r) => ai.listen(0, '127.0.0.1', r));
+    process.env.OV_NETWORK_INTERNAL_URL = `http://127.0.0.1:${network.address().port}`;
+    process.env.OV_AI_INTERNAL_URL = `http://127.0.0.1:${ai.address().port}`;
+    const db = require('../server/db/database');
+    await db.initDb();
+    const llm = require('../server/ai/llm');   // installs the ai_usage recorder
+    llm.isEnabled = async () => true;
+    llm.bulkWithinBudget = async () => true;
+    const announced = [];
+    require('../server/chat/chat-delivery').message = async (line) => { announced.push(line); return true; };
+    const desk = require('../server/rundown/desk');
+    const del = require('../server/rundown/delete');
+
+    await db.createUser({ username: 'episodegoose', email: 'episodegoose@example.test', password_hash: 'x', display_name: 'episodegoose', stream_key: 'episodegoose'.padEnd(32, '0') });
+    const user = await db.get('SELECT id FROM users WHERE username = ?', ['episodegoose']);
+    await db.ensureChannel(user.id);
+    // An ended stream read to the end, with two takes: due for its episode.
+    const stream = async (title, endedAgoMin = 30) => {
+        const id = Number((await db.createStream({ user_id: user.id, title, category: 'irl', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run("UPDATE streams SET is_live = 0, started_at = datetime('now', ?), ended_at = datetime('now', ?), duration_seconds = 3600 WHERE id = ?", [`-${endedAgoMin + 60} minutes`, `-${endedAgoMin} minutes`, id]);
+        await db.addTimelineEvents([{ stream_id: id, user_id: user.id, vod_id: null, kind: 'speech', start_sec: 5, end_sec: 9, text: 'Hello chat.', label: null, confidence: 0.9 }]);
+        await db.run('INSERT INTO rundown_progress (stream_id, read_to_sec, done, updated_at) VALUES (?, 500, 0, ov_now())', [id]);
+        for (let i = 1; i <= 2; i++) {
+            await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+                VALUES (?, ?, NULL, ?, ?, ?, ?, NULL, 4, '[]', NULL, ov_now(), 'live')`, [id, user.id, i * 60, i * 60 + 30, `${title} take ${i}`, `They talked about ${title} (${i}).`]);
+        }
+        return id;
+    };
+    const userRow = async () => await db.get('SELECT id, username, display_name FROM users WHERE id = ?', [user.id]);
+    const streamRow = async (id) => ({ ...await db.get('SELECT * FROM streams WHERE id = ?', [id]), read_to_sec: 500 });
+    const episode = async (id) => await db.get('SELECT title, chapters_json FROM rundown_episodes WHERE stream_id = ?', [id]);
+    const picture = async (id) => await db.get('SELECT status FROM rundown_pictures WHERE stream_id = ?', [id]);
+    const progress = async (id) => Number((await db.get('SELECT done FROM rundown_progress WHERE stream_id = ?', [id])).done);
+    const job = async (id) => await db.get("SELECT * FROM rundown_ai_jobs WHERE kind = 'episode' AND item_id = ?", [id]);
+    const restart = () => desk._test.reset();   // nothing in memory carries a pending run: only the table does
+    const runPosts = () => posts.filter((x) => /^\/api\/v1\/runs\?/.test(x.url));
+    const linesFor = (id) => announced.filter((a) => a.metadata && a.metadata.rundown_episode === id);
+
+    try {
+        // ── 1. Off by default: one ordinary run, the episode, its picture and announcement at once ──
+        const off = await stream('Fridges');
+        assert.deepStrictEqual(await desk.writeEpisode(await streamRow(off), await userRow()), { called: true, episode: true });
+        assert.strictEqual(runPosts()[0].body.options, undefined, 'no batch class while the switch is off');
+        assert.strictEqual((await episode(off)).title, 'Episode of Fridges');
+        assert.ok(await picture(off), 'the picture is queued');
+        assert.strictEqual(linesFor(off).length, 1, 'announced');
+        assert.strictEqual(await job(off), undefined, 'no batch row while the switch is off');
+
+        process.env.RUNDOWN_EPISODE_BATCH = 'on';
+
+        // ── 2. On: the tick queues it, keeps the run id, and shows nothing yet ──
+        const queued = await stream('Autofill');
+        restart();
+        let r = await desk.tick();
+        assert.strictEqual(r.queued, 1, 'one write-up queued');
+        assert.strictEqual(r.episodes, 0);
+        const start = runPosts()[runPosts().length - 1];
+        assert.strictEqual(start.body.workflow, 'live.rundown.episode');
+        assert.deepStrictEqual(start.body.options, { latency: 'batch', deadline_hours: 3 }, 'the batch class with a 3 h deadline');
+        assert.ok(/[?&]wait=0\b/.test(start.url), 'the desk does not wait for a batch run');
+        assert.ok(new RegExp(`^rundown:episode:${queued}:[0-9a-f]{16}:1:batch$`).test(start.body.idempotency_key), start.body.idempotency_key);
+        let row = await job(queued);
+        assert.strictEqual(row.status, 'pending');
+        assert.strictEqual(row.run_id, runs.get(byKey.get(start.body.idempotency_key)).id);
+        assert.strictEqual(await episode(queued), undefined, 'no episode before the answer');
+        assert.strictEqual(await picture(queued), undefined, 'no picture before the answer');
+        assert.strictEqual(linesFor(queued).length, 0, 'no announcement before the answer');
+        assert.strictEqual(await progress(queued), 0, 'the stream is not finished yet');
+
+        // ── 3. A restart while it waits: the next tick neither asks again nor falls back ──
+        restart();
+        let before = runPosts().length;
+        r = await desk.tick();
+        assert.strictEqual(runPosts().length, before, 'a stream with an open batch is not written up again');
+        assert.strictEqual(r.queued, 0);
+
+        // ── 4. The answer lands: the episode, picture and one announcement together, metered once to the streamer ──
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { title: 'Autofill, again', logline: 'Cold takes.', recap: 'Two takes.\n\nThen more.', chapters: [{ index: 1, title: 'Second' }] }, provenance: { model: 'm-batch-ep' }, usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.001 } });
+        restart();
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 1, calls: 0 });
+        const ep = await episode(queued);
+        assert.strictEqual(ep.title, 'Autofill, again');
+        assert.strictEqual(JSON.parse(ep.chapters_json)[0].sec, 120, 'chapters point at the kept takes');
+        assert.ok(await picture(queued), 'the picture is queued from the answer');
+        assert.strictEqual(linesFor(queued).length, 1, 'announced when the answer lands');
+        assert.strictEqual(await progress(queued), 1, 'the stream is finished');
+        row = await job(queued);
+        assert.strictEqual(row.status, 'done');
+        assert.deepStrictEqual([row.input, row.context], [{}, {}], 'a finished row keeps no input or snapshot');
+        const usage = await db.all("SELECT cost_usd, owner_user_id FROM ai_usage WHERE kind = 'rundown_episode' AND model = 'm-batch-ep'");
+        assert.strictEqual(usage.length, 1, 'metered once');
+        assert.strictEqual(Number(usage[0].cost_usd), 0.001, 'at the price the run reports');
+        assert.strictEqual(Number(usage[0].owner_user_id), user.id, 'to the streamer');
+        await desk.collectBatches(4);
+        assert.strictEqual(linesFor(queued).length, 1, 'never announced twice');
+
+        // ── 5. The batch expires: one fallback, the ordinary run, the same input ──
+        const expired = await stream('Boxing');
+        restart();
+        await desk.tick();
+        row = await job(expired);
+        runs.get(row.run_id).status = 'expired';
+        restart();
+        before = runPosts().length;
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 1, calls: 1 });
+        assert.strictEqual(runPosts().length, before + 1, 'one fallback run');
+        const fb = runPosts()[runPosts().length - 1].body;
+        assert.strictEqual(fb.workflow, 'live.rundown.episode');
+        assert.strictEqual(fb.options, undefined, 'the fallback is the ordinary class');
+        assert.strictEqual(fb.idempotency_key, `${row.run_key}:fallback`);
+        assert.deepStrictEqual(fb.input, row.input, 'the fallback sends the same input the batch had');
+        assert.strictEqual((await episode(expired)).title, 'Episode of Boxing');
+        assert.strictEqual(linesFor(expired).length, 1);
+
+        // ── 6. An answer past the announcement window: written, not announced ──
+        const old = await stream('Old news', 7 * 60);
+        restart();
+        await desk.writeEpisode(await streamRow(old), await userRow());
+        row = await job(old);
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { title: 'Old news', logline: 'Late.', recap: 'Late.' }, provenance: { model: 'm-batch-ep' }, usage: { cost_usd: 0.001 } });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 1, calls: 0 });
+        assert.strictEqual((await episode(old)).title, 'Old news');
+        assert.strictEqual(linesFor(old).length, 0, 'stale news is not announced');
+
+        // ── 7. A take deleted while it waits: cancelled, never applied; the desk asks again from what is left ──
+        const dt = await stream('Deleted take');
+        restart();
+        await desk.writeEpisode(await streamRow(dt), await userRow());
+        row = await job(dt);
+        const takes = (await db.all('SELECT id FROM rundown_segments WHERE stream_id = ? ORDER BY start_sec', [dt])).map((x) => Number(x.id));
+        await del.deleteTake(takes[0], { id: user.id });
+        assert.strictEqual((await job(dt)).status, 'cancelled', 'the delete cancels the kept work');
+        assert.deepStrictEqual([(await job(dt)).input, (await job(dt)).context], [{}, {}], 'the deleted take\'s words are not kept');
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { title: 'From a deleted take', logline: 'x', recap: 'x' }, provenance: { model: 'm-batch-ep' }, usage: { cost_usd: 0.001 } });
+        restart();
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
+        assert.strictEqual(await episode(dt), undefined, 'the pre-deletion answer is never applied');
+        assert.strictEqual(linesFor(dt).length, 0);
+        assert.strictEqual((await job(dt)).status, 'failed');
+        await desk.tick();
+        row = await job(dt);
+        assert.strictEqual(row.status, 'pending', 'asked again');
+        assert.ok(/:2$/.test(row.run_key), 'under a new key');
+        assert.strictEqual(row.input.segments.length, 1, 'from the take that is left');
+
+        // ── 8. The episode deleted while it waits: cancelled for good, never applied, not asked again ──
+        await del.deleteEpisode(dt, { id: user.id });
+        assert.strictEqual((await job(dt)).status, 'cancelled');
+        runs.get(row.run_id).status = 'expired';
+        restart();
+        before = runPosts().length;
+        await desk.collectBatches(4);
+        await desk.tick();
+        assert.strictEqual(runPosts().length, before, 'no fallback and no new ask for a deleted write-up');
+        assert.strictEqual(await episode(dt), undefined);
+        assert.strictEqual((await job(dt)).status, 'failed');
+    } finally {
+        delete process.env.RUNDOWN_EPISODE_BATCH;
+        network.close();
+        ai.close();
+    }
+    console.log('rundown-episode-batch: off by default; queued with its run id kept; nothing shows and nothing is asked again while it waits; the answer brings the episode, picture and one announcement together, metered once; one fallback on expiry; late answers not announced; deletes cancel kept work: passed');
+    process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });

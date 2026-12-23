@@ -135,12 +135,12 @@ const ai = http.createServer((req, res) => {
         // ── 3. A restart while it waits: the next pass finds it, still queued, and does nothing ──
         restart();
         let before = posts.length;
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual(posts.length, before, 'no fallback while the batch is still inside its deadline');
 
         // ── 4. The batch answers: applied once, metered at the run's own (batch) cost ──
         Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { headline: 'Autofill, again', summary: 'Two takes on autofill.' }, provenance: { model: 'm-batch' }, usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.001 } });
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, episodes: 0, calls: 0 });
         let p = await page(queued);
         assert.strictEqual(p.headline, 'Autofill, again');
         assert.strictEqual(Number(p.summary_takes), 2);
@@ -152,7 +152,7 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(Number(usage[0].cost_usd), 0.001, 'at the price the run reports, never a guess');
         await db.run("UPDATE rundown_topics SET headline = 'Edited since' WHERE id = ?", [queued]);
         before = posts.length;
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual((await page(queued)).headline, 'Edited since', 'a collected answer is never applied twice');
         assert.strictEqual(posts.length, before);
 
@@ -163,7 +163,7 @@ const ai = http.createServer((req, res) => {
         runs.get(row.run_id).status = 'expired';
         restart();
         before = posts.length;
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, calls: 1 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, episodes: 0, calls: 1 });
         assert.strictEqual(posts.length, before + 1, 'one fallback run');
         const fb = posts[posts.length - 1].body;
         assert.strictEqual(fb.options, undefined, 'the fallback is the ordinary class');
@@ -194,7 +194,7 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual((await job(crashed)).status, 'fallback', 'the fallback was claimed, its answer not yet');
         restart();
         const runsBefore = created;
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, calls: 1 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, episodes: 0, calls: 1 });
         assert.strictEqual(posts[posts.length - 1].body.idempotency_key, `${row.run_key}:fallback`);
         assert.strictEqual(created, runsBefore, 'the interrupted fallback is the same run, not a second paid one');
         assert.strictEqual(await metered('m-ordinary') - meteredBefore, 1, 'the replayed run is metered once, not twice');
@@ -203,16 +203,16 @@ const ai = http.createServer((req, res) => {
         // ── 6. Unanswered past its deadline and the grace: the one fallback too ──
         const late = await topic('league-patch');
         await desk.refreshTopic(late);
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 }, 'inside the deadline it waits');
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 }, 'inside the deadline it waits');
         await db.run("UPDATE rundown_ai_jobs SET deadline_at = ? WHERE kind = 'topic' AND item_id = ?", [Date.now() - 31 * 60 * 1000, late]);
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, calls: 1 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, episodes: 0, calls: 1 });
         assert.strictEqual((await page(late)).headline, 'Page for league patch');
         assert.strictEqual((await job(late)).status, 'done');
         // No call left this tick: a due fallback waits for the next one.
         const capped = await topic('cap-waits');
         await desk.refreshTopic(capped);
         runs.get((await job(capped)).run_id).status = 'failed';
-        assert.deepStrictEqual(await desk.collectBatches(0), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(0), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual((await job(capped)).status, 'pending', 'still open for the next tick');
 
         // ── 7. A batch refused at the door: the ordinary run at once, no row ──
@@ -226,7 +226,7 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual(await job(refused), undefined);
         refuseBatch = false;
         restart();
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, calls: 1 }, 'the capped fallback goes on the next tick');
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, episodes: 0, calls: 1 }, 'the capped fallback goes on the next tick');
         assert.strictEqual((await job(capped)).status, 'done');
 
         // ── 8. Deleted is deleted: a take deleted while its batch waits cancels it; the late answer is never applied ──
@@ -243,7 +243,7 @@ const ai = http.createServer((req, res) => {
         Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { headline: 'Pre-deletion page', summary: 'Two takes, one since deleted.' }, provenance: { model: 'm-batch-deleted' }, usage: { tokens_in: 100, tokens_out: 20, cost_usd: 0.001 } });
         before = posts.length;
         let runsBefore2 = runPosts().length;
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual((await page(dt)).headline, null, 'the pre-deletion answer is never applied');
         assert.strictEqual((await page(dt)).summary, null);
         assert.strictEqual(runPosts().length, runsBefore2, 'nothing is sent to AI again');
@@ -266,7 +266,7 @@ const ai = http.createServer((req, res) => {
         assert.strictEqual((await desk.forgetVod(9001)).segments, 1);
         assert.strictEqual((await job(dv)).status, 'cancelled', 'forgetVod cancels the kept work too');
         runsBefore2 = runPosts().length;
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual(runPosts().length, runsBefore2, 'the fallback is never sent: the deleted speech stays deleted');
         assert.strictEqual(runs.get(row.run_id).status, 'cancelled', 'the batch run is cancelled at AI (unpaid while still queued)');
         assert.strictEqual((await job(dv)).status, 'failed');
@@ -281,7 +281,7 @@ const ai = http.createServer((req, res) => {
         const dfTake = (await takeIds(df))[0];
         onPost = async (body) => { if (body.idempotency_key === `${row.run_key}:fallback`) await del.deleteTake(dfTake, { id: user.id }); };
         let meteredBefore2 = await metered('m-ordinary');
-        try { assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 1 }); } finally { onPost = null; }
+        try { assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 1 }); } finally { onPost = null; }
         assert.strictEqual((await page(df)).headline, null, 'an answer written from a take deleted mid-call is not applied');
         assert.strictEqual(await metered('m-ordinary') - meteredBefore2, 1, 'the paid fallback is metered once');
         assert.strictEqual((await job(df)).status, 'cancelled');
@@ -297,7 +297,7 @@ const ai = http.createServer((req, res) => {
         row = await job(dc);
         await db.run('DELETE FROM rundown_segments WHERE id = ?', [(await takeIds(dc))[0]]);
         Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { headline: 'From a gone take', summary: 'Gone.' }, provenance: { model: 'm-batch' }, usage: { cost_usd: 0.001 } });
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual((await page(dc)).headline, null, 'never applied from a take that is gone');
         const dc2 = await topic('cascade-gone-fallback');
         await desk.refreshTopic(dc2);
@@ -305,7 +305,7 @@ const ai = http.createServer((req, res) => {
         runs.get(row.run_id).status = 'expired';
         await db.run('DELETE FROM rundown_segments WHERE id = ?', [(await takeIds(dc2))[0]]);
         runsBefore2 = runPosts().length;
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual(runPosts().length, runsBefore2, 'the fallback is not sent from a take that is gone');
         assert.strictEqual((await job(dc2)).status, 'failed');
 
@@ -326,10 +326,10 @@ const ai = http.createServer((req, res) => {
         row = await job(nf);
         runs.delete(row.run_id);
         notFoundCode = 'not_found';   // a 404 that is not AI's own word on the run (a proxy): not trusted, it waits
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, calls: 0 });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
         assert.strictEqual((await job(nf)).status, 'pending');
         notFoundCode = 'run.not_found';
-        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, calls: 1 }, 'inside its deadline, it falls back now');
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 1, episodes: 0, calls: 1 }, 'inside its deadline, it falls back now');
         assert.strictEqual((await page(nf)).headline, 'Page for gone at ai');
 
         // ── 10. A finished row goes with its topic ──

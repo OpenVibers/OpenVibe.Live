@@ -44,6 +44,16 @@ if it was charged anyway, and never applies it or sends it again. An answer writ
 any path) is dropped, and the page is written again from what is left. A finished row keeps no input, and goes with its
 topic.
 
+**Episodes in the batch class** (`RUNDOWN_EPISODE_BATCH=on`; off by default). An episode write-up waits the same way
+(a row of kind `episode`, keyed by the stream), with the same deadline, collection, one fallback and metering. While it
+waits the stream is not read again, and nothing shows: the episode, its picture and its chat announcement all come from
+the answer, so they appear when it lands, together. The announcement keeps its rule (once, within 6 hours of the
+stream's end); the 3 hour deadline and its 30 minute grace fit inside that. Deleting the episode, all of a streamer's
+Rundown or its VOD cancels it for good; deleting one take cancels it and the desk asks again from the takes that are
+left. An answer written from a take gone since, for a streamer who opted out since, or for a write-up deleted since is
+dropped. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
+open row as a topic.
+
 ## What is kept, and what never is
 
 Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "quote of the day" was League of Legends' announcer ("You have slain an enemy"), credited to a streamer. The desk's rules (`server/rundown/filters.js` and the prompts in OpenVibe.AI):
