@@ -304,15 +304,20 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
     let made = 0;
     let archiveMade = 0;
     const newSkip = [];
+    // Why each VOD gave no clip this run, by reason ({ weak: [vod ids], duplicate: [...] }): a thin moment and a repeat
+    // of a used one are different outcomes (the owner, 10-29: repeated clips and weak clips are two problems), so the
+    // run says which was which instead of calling both "unclippable".
+    const rejected = {};
+    const reject = (reason, vodId) => { (rejected[reason] = rejected[reason] || []).push(vodId); };
     for (const v of pool) {
         if (made >= limit) break;
         if (v.archival && archiveMade >= clipPolicy.ARCHIVE_PER_DAY) continue;   // one archive clip per UTC day
         try {
             const source = await _resolveVodSource(v.vod_id);
-            if (!source) { newSkip.push(v.vod_id); continue; } // media gone / unreadable
+            if (!source) { newSkip.push(v.vod_id); reject('no_source', v.vod_id); continue; } // media gone / unreadable
             // Clip flavor (a beat, not a frame) and never within 2 min of a moment a paste already used.
             const moment = await moments.findBestMoment(v, { flavor: 'clip', avoid: await registry.usedOffsets(v.vod_id, v.stream_id) });
-            if (!moment) { newSkip.push(v.vod_id); continue; }
+            if (!moment) { newSkip.push(v.vod_id); reject('no_moment', v.vod_id); continue; }
             // Pixel backstop: don't clip a black/empty frame.
             try {
                 const thumbs = require('../media-proxy/live-thumbs');
@@ -320,24 +325,28 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
                 if (await thumbs.extractFrameToFile(source, moment.offset, probe)) {
                     const dark = moments.frameTooDark ? await moments.frameTooDark(probe) : false;
                     try { require('node:fs').unlinkSync(probe); } catch { /* */ }
-                    if (dark) { console.log(`[AutoClip] backfill skip VOD ${v.vod_id} — dark/empty frame`); newSkip.push(v.vod_id); continue; }
+                    if (dark) { console.log(`[AutoClip] backfill skip VOD ${v.vod_id} — dark/empty frame`); newSkip.push(v.vod_id); reject('dark', v.vod_id); continue; }
                 }
             } catch { /* probe optional */ }
-            const clip = await clipVodMoment({ vod: v, offset: moment.offset, title: moment.title, desc: moment.desc, speech: moment.speech, segments: moment.rows, lines: moment.lines, evidence: moment.evidence, archival: v.archival, source });
+            const outcome = {};
+            const clip = await clipVodMoment({ vod: v, offset: moment.offset, title: moment.title, desc: moment.desc, speech: moment.speech, segments: moment.rows, lines: moment.lines, evidence: moment.evidence, archival: v.archival, source, outcome });
             if (clip) { made++; if (v.archival) archiveMade++; console.log(`[AutoClip] Backfilled VOD ${v.vod_id}${v.archival ? ' (archive)' : ''} ("${String(moment.title || '').slice(0, 60)}")`); }
             else if (v.archival && !clipPolicy.archiveAllowed(await _clipLog(), Date.now())) continue; // another cutter took today's archive slot: not this VOD's fault, don't skip it forever
-            else newSkip.push(v.vod_id); // cut failed (e.g. unseekable/short) — don't retry forever
-        } catch (e) { newSkip.push(v.vod_id); console.warn(`[AutoClip] backfill VOD ${v.vod_id} failed:`, e.message); }
+            else { newSkip.push(v.vod_id); reject(outcome.reason || 'cut_failed', v.vod_id); } // weak, a repeat, or the cut failed (e.g. unseekable/short) — don't retry forever
+        } catch (e) { newSkip.push(v.vod_id); reject('error', v.vod_id); console.warn(`[AutoClip] backfill VOD ${v.vod_id} failed:`, e.message); }
     }
     const mergedSkip = [...new Set([...(prev.skip || []), ...newSkip])].slice(-2000);
-    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: Date.now(), lastMade: made, skip: mergedSkip })); } catch { /* */ }
-    if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped (unclippable)`);
+    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: Date.now(), lastMade: made, lastRejected: rejected, skip: mergedSkip })); } catch { /* */ }
+    const why = Object.entries(rejected).map(([reason, ids]) => `${ids.length} ${reason.replace(/_/g, ' ')} (VOD ${ids.join(', ')})`).join(', ');
+    if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped${why ? `: ${why}` : ''}`);
     return made;
 }
 
 /**
  * Cut a clip around a moment the AI-moments pipeline already chose for a finished VOD.
- * @param {object} o { vod (row w/ user_id, stream_id, vod_id/id), offset, title, desc, speech, evidence, archival, source }
+ * @param {object} o { vod (row w/ user_id, stream_id, vod_id/id), offset, title, desc, speech, evidence, archival, source, outcome }
+ *   `outcome`, when given, is filled with why no clip was cut: { reason: 'weak' | 'duplicate' | 'explicit' | 'protected'
+ *   | 'unsupported' | 'archive_taken' | 'opted_out' | 'cut_failed', … } (the backfill run reports each reason on its own).
  *
  * The moment is scored before anything is cut (item 151, C08), by the same clip-score.js as the live cutter: `evidence`
  * (ai-moments-job's evidenceAt) is the chat bucket at the moment against the stream's average, the people in it, the
@@ -397,28 +406,31 @@ async function _verifyMoment({ vod, offset, title, desc, lines, evidence }) {
 
 async function clipVodMoment(o) {
     let archiveHeld = false;
+    const out = o && o.outcome && typeof o.outcome === 'object' ? o.outcome : {};
+    const no = (reason, extra) => { Object.assign(out, { reason }, extra); return null; };
+    out.reason = 'cut_failed';
     try {
         const { vod, offset, title, desc, speech, archival, evidence } = o || {};
         if (!vod || !(offset >= 0)) return null;
-        if (!await _derivationOn(vod.user_id)) return null;   // the channel turned AI Moments off
+        if (!await _derivationOn(vod.user_id)) return no('opted_out');   // the channel turned AI Moments off
         const rated = rateVodMoment(evidence);
         if (rated.verdict === 'skip') {
             console.log(`[AutoClip] VOD ${vod.vod_id || vod.id} @${Math.round(offset)}s not cut — score ${rated.score}: ${(rated.reasons || []).slice(-2).join('; ') || 'below the bar'}`);
-            return null;
+            return no('weak', { score: rated.score });
         }
         if (require('./explicit').isExplicit(desc, title)) {     // never a clip of sexual content (server/ai/explicit.js)
             console.log(`[AutoClip] skip VOD ${vod.vod_id || vod.id} — the AI describes the moment as sexual content`);
-            return null;
+            return no('explicit');
         }
         if (await _isDuplicateAutoClip(vod, offset, desc, title, speech)) {
             console.log(`[AutoClip] skip VOD ${vod.vod_id || vod.id} — duplicate/near-identical auto-clip already exists`);
-            return null;
+            return no('duplicate', { score: rated.score });
         }
         const vodId = vod.vod_id || vod.id;
         // Never more visible than the recording (C16); a protected recording is never cut. Media would otherwise make
         // the clip public whatever the recording is.
         const publication = require('./clip-publication');
-        if (!publication.mayCut(vodId)) { console.log(`[AutoClip] VOD ${vodId}: protected, not cut`); return null; }
+        if (!publication.mayCut(vodId)) { console.log(`[AutoClip] VOD ${vodId}: protected, not cut`); return no('protected'); }
         // Public only when the verifier backs the title and description (C09); an unbacked claim is not cut at all.
         let wanted = rated.verdict === 'public' ? 'public' : 'unlisted';
         let verified = null;
@@ -426,7 +438,7 @@ async function clipVodMoment(o) {
             verified = await _verifyMoment({ vod, offset, title, desc, lines: o.lines, evidence });
             if (verified.verdict === 'unsupported') {
                 console.log(`[AutoClip] VOD ${vodId} @${Math.round(offset)}s not cut — the title or description is not backed by the moment${verified.unsupported && verified.unsupported.length ? ` (${verified.unsupported.slice(0, 2).join('; ')})` : ''}`);
-                return null;
+                return no('unsupported');
             }
             if (verified.verdict !== 'supported') wanted = 'unlisted';
         }
@@ -444,7 +456,7 @@ async function clipVodMoment(o) {
         if (archival) {
             if (!clipPolicy.reserveArchive(await _clipLog(), Date.now())) {
                 console.log(`[AutoClip] VOD ${vodId}: today's archival clip is already taken`);
-                return null;
+                return no('archive_taken');
             }
             archiveHeld = true;
         }
@@ -455,6 +467,7 @@ async function clipVodMoment(o) {
             visibility,
         });
         if (clip) {
+            out.reason = null;
             archiveHeld = false;   // the clip exists: keep the day reserved even if the log write fails
             const sp = (evidence && evidence.spike) || {};
             await _logClip({ stream_id: vod.stream_id || null, vod_id: vodId, start_time: start, title: title || 'Standout Moment', clip_id: clip.id, dedup: !!clip.deduplicated || undefined, desc: desc || '', speech, archival: archival || undefined, sig: _sceneSig(desc || title),
