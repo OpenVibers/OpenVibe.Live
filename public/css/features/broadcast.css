@@ -2789,7 +2789,8 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
 }
 /* On its side (12-12, Maticus, GrassBot 2:54: "full screen video with chat/USERS visable"): the picture stays full
    screen; the chat is a see-through column down the right under the top bar, with Chat and Viewers tabs at its head;
-   the controls move to the left edge, Flip nearest it. Upright, nothing changes. */
+   the controls move to the left edge, Flip nearest it. Upright, nothing changes. The Chat and Viewers tabs are 44 px
+   touch targets (12-22: at 844x390 they were 40 px, the only studio control under 44). */
 .bcs-side-tabs { display: none; }
 @media (orientation: landscape) and (max-height: 520px) {
     body.bc-studio-on #bc-chat-sidebar {
@@ -2805,7 +2806,7 @@ body.bc-studio-on #bc-chat-messages .chat-conn-status { display: block !importan
     body.bc-studio-on #bc-chat-messages .chat-msg { max-width: 100%; }
     .bcs-side-tabs { display: flex; gap: 4px; padding: 0 10px 6px 18px; flex: none; }
     .bcs-side-tab {
-        display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px;
+        display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px; border-radius: 999px;
         border: 1px solid rgba(255,255,255,0.2); background: rgba(0,0,0,0.45); color: #fff; font: inherit; font-size: .82rem; font-weight: 700; cursor: pointer;
     }
     .bcs-side-tab[aria-selected="true"] { background: #fff; color: #111; border-color: transparent; }
@@ -2838,7 +2839,7 @@ body.bcs-columns.bc-studio-on #bc-chat-messages {
 body.bcs-columns.bc-studio-on #bc-chat-messages .chat-msg { max-width: 100%; }
 body.bcs-columns .bcs-side-tabs { display: flex; gap: 4px; padding: 0 10px 6px 18px; flex: none; }
 body.bcs-columns .bcs-side-tab {
-        display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 12px; border-radius: 999px;
+        display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px; border-radius: 999px;
         border: 1px solid rgba(255,255,255,0.2); background: rgba(0,0,0,0.45); color: #fff; font: inherit; font-size: .82rem; font-weight: 700; cursor: pointer;
     }
 body.bcs-columns .bcs-side-tab[aria-selected="true"] { background: #fff; color: #111; border-color: transparent; }

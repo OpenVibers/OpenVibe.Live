@@ -35,7 +35,7 @@ const side = css.slice(css.indexOf('\n.bcs-side-tabs { display: none; }'));
 const block = side.slice(0, side.indexOf('\n}\n') + 3);
 assert.match(block, /body\.bc-studio-on #bc-chat-sidebar \{\n\s+top: calc\(52px \+ env\(safe-area-inset-top, 0px\)\); bottom: 0; left: auto; right: 0;\n\s+width: min\(36vw, 320px\);/);
 assert.match(block, /\.bcs-side-tabs \{ display: flex;/);
-assert.match(block, /\.bcs-side-tab \{\n\s+display: inline-flex; align-items: center; gap: 6px; min-height: 40px;/);
+assert.match(block, /\.bcs-side-tab \{\n\s+display: inline-flex; align-items: center; gap: 6px; min-height: 44px;/);
 assert.match(block, /body\.bc-studio-on\.bcs-side-viewers #bc-chat-messages \{ display: none; \}/);
 assert.match(block, /\.bcs-rail \{ left: max\(8px, env\(safe-area-inset-left, 0px\)\); right: auto; direction: ltr; \}/);
 // It comes after the older sideways rules, so it wins over their right: 128px / 188px.
