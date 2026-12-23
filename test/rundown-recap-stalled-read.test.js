@@ -1,0 +1,127 @@
+'use strict';
+/**
+ * OPS-06: The Rundown's topic, episode and streamer pages and the after-show report answer while their one read hangs.
+ *
+ * Each of /rundown/t/<slug>, /rundown/e/<id>, /rundown/<name> and /recap/<id> waited with no limit on one read of Live's
+ * database (read.topic, read.episode, read.streamer, recap.getRecap), so a stalled pool held the page and its Markdown
+ * twin for as long as it hung. A read that threw was "not found". Here the reads hang, then fail, then answer late. Each
+ * page must come back fast as a 503 with its navigation, heading and links, kept nowhere. Its twin must be a 503 too. Two
+ * requests at once must share one read, and a late answer must not be kept as the next request's answer. A read that
+ * answers "nothing" is still not found.
+ *
+ *   node test/rundown-recap-stalled-read.test.js
+ */
+const assert = require('node:assert/strict');
+const crawl = require('./security-crawl');
+
+const hang = () => new Promise(() => {});
+
+async function run() {
+    const temp = crawl.tempEnv('rundown-recap-stalled-read');
+    try {
+        const server = await crawl.boot(temp, crawl.networkKeys(temp).env);
+        const read = require('../server/rundown/read');
+        const recap = require('../server/recap/recap');
+        const pages = require('../server/seo/pages');
+        const calls = { topic: 0, episode: 0, streamer: 0, recap: 0 };
+        let mode = 'hang';
+        const stub = (name, found) => async (...args) => {
+            calls[name] += 1;
+            if (mode === 'hang') return hang();
+            if (mode === 'fail') throw new Error('connection terminated');
+            if (mode === 'none') return null;
+            return found(...args);
+        };
+        read.topic = stub('topic', (slug) => ({ topic: { slug, title: 'Fridges', summary: 'Streamers on fridges.', streamers: 2 }, takes: [], related: [] }));
+        read.episode = stub('episode', (id) => ({ episode: { title: 'Night of fridges', logline: 'A long talk about fridges.' }, stream: { id: Number(id), user: { username: 'goosely', display_name: 'Goosely' } }, segments: [], more: [] }));
+        read.streamer = stub('streamer', (name) => ({ user: { username: name, display_name: 'Goosely' }, opted_out: false, topics: [{ title: 'Fridges' }] }));
+        recap.getRecap = stub('recap', (id) => ({ ai: false, streamer: { username: 'goosely', display_name: 'Goosely' }, stream: { id, title: 'Fridge stream', duration_seconds: 3600, ended_at: '2026-12-20 10:00:00' }, write: { headline: 'A cold night', summary: 'Fridges, all night.', grade: 'A' }, vod: null }));
+
+        const routes = [
+            ['/rundown/t/fridges', 'topic', 'this topic', 'The Rundown'],
+            ['/rundown/e/4242', 'episode', 'this episode', 'The Rundown'],
+            ['/rundown/goosely', 'streamer', "this streamer&#39;s page|this streamer's page", 'The Rundown'],
+            ['/recap/4242', 'recap', 'this report', 'After-show report'],
+        ];
+        const unavailable = async (path, what, heading, label) => {
+            const started = Date.now();
+            const r = await server.request('GET', path, { timeoutMs: 6000 });
+            const took = Date.now() - started;
+            assert.ok(!r.timedOut, `${label}: ${path} answered`);
+            assert.ok(took < 3500, `${label}: ${path} waited ${took} ms on its read`);
+            assert.equal(r.status, 503, `${label}: ${path} is "come back soon", not a page to index or a 404`);
+            assert.equal(r.headers['retry-after'], '30', `${label}: ${path} Retry-After`);
+            assert.equal(r.headers['cache-control'], 'no-store', `${label}: ${path} is kept nowhere`);
+            const snapshot = /<div id="seo-prerender"[^>]*>([\s\S]*?)<\/main><\/div>/.exec(r.text);
+            assert.ok(snapshot, `${label}: ${path} has its no-JS body`);
+            assert.match(snapshot[1], /<nav aria-label="OpenVibe\.Live"><a href="\/">OpenVibe\.Live<\/a>[\s\S]*<a href="\/documentation">/, `${label}: ${path} navigation`);
+            assert.match(snapshot[1], new RegExp(`<main><h[12]>${heading}</h[12]>`), `${label}: ${path} heading`);
+            assert.match(snapshot[1], new RegExp(`We could not load (?:${what}) just now\\. <a href="[^"]*${path}">Try again</a>`), `${label}: ${path} says what happened and links back`);
+            assert.match(snapshot[1], path.startsWith('/recap') ? /href="[^"]*\/moments"/ : /href="[^"]*\/docs\/rundown"/, `${label}: ${path} links onward`);
+            assert.match(r.text, /<meta name="robots" content="noindex,follow">/, `${label}: ${path} is not indexed`);
+            assert.match(r.text, new RegExp(`<link rel="canonical" href="[^"]*${path}">`), `${label}: ${path} canonical`);
+            for (const twin of [`${path}.md`, `${path}?format=markdown`]) {
+                const t = await server.request('GET', twin, { timeoutMs: 6000 });
+                assert.ok(!t.timedOut, `${label}: ${twin} answered`);
+                assert.equal(t.status, 503, `${label}: ${twin} is a 503, not a twin kept 300 s or "Not found"`);
+                assert.equal(t.headers['cache-control'], 'no-store', `${label}: ${twin} is kept nowhere`);
+                assert.equal(t.headers['retry-after'], '30', `${label}: ${twin} Retry-After`);
+                assert.match(t.text, /^# Could not load this page just now/, `${label}: ${twin} says so`);
+            }
+        };
+
+        // Hung reads: every page answers fast. Two requests at once (and the twins behind them) share one read.
+        pages._clearCache();
+        const [a, b] = await Promise.all([
+            server.request('GET', '/rundown/t/fridges', { timeoutMs: 6000 }),
+            server.request('GET', '/rundown/t/fridges', { timeoutMs: 6000 }),
+        ]);
+        assert.equal(a.status, 503);
+        assert.equal(b.status, 503);
+        assert.equal(calls.topic, 1, 'two requests at once made one read');
+        for (const [path, , what, heading] of routes) await unavailable(path, what, heading, 'hung');
+        for (const name of Object.keys(calls)) assert.equal(calls[name], 1, `the hung ${name} read is still the only one`);
+
+        // A read that fails is unavailable, not "not found".
+        mode = 'fail';
+        for (const k of Object.keys(calls)) calls[k] = 0;
+        // (The hung reads are still in flight and shared until they settle, so these ask for other pages.)
+        for (const [path, , what, heading] of routes) await unavailable(path.replace(/fridges|4242|goosely/, (x) => `${x}2`), what, heading, 'failed');
+        assert.ok(Object.values(calls).every((n) => n >= 1), 'the failing reads ran');
+
+        // The reads answer: the real page, which the next request reads again (an answer is not held past its request).
+        mode = 'found';
+        for (const k of Object.keys(calls)) calls[k] = 0;
+        const topic = await server.request('GET', '/rundown/t/fridges3', { timeoutMs: 6000 });
+        assert.equal(topic.status, 200);
+        assert.match(topic.text, /<title>Fridges — The Rundown \| OpenVibe\.Live<\/title>/);
+        const report = await server.request('GET', '/recap/4243', { timeoutMs: 6000 });
+        assert.equal(report.status, 200);
+        assert.match(report.text, /After-show report: Fridge stream/);
+        const episode = await server.request('GET', '/rundown/e/4243', { timeoutMs: 6000 });
+        assert.equal(episode.status, 200);
+        assert.match(episode.text, /<title>Night of fridges — Goosely \| The Rundown<\/title>/);
+        const streamer = await server.request('GET', '/rundown/goosely3', { timeoutMs: 6000 });
+        assert.equal(streamer.status, 200);
+        assert.match(streamer.text, /<title>Goosely — The Rundown \| OpenVibe\.Live<\/title>/);
+        pages._clearCache();
+        mode = 'none';
+        // Not found is still not found: the SPA fallback answers (an episode or report that is not there is a 404).
+        const gone = await server.request('GET', '/rundown/e/4243', { timeoutMs: 6000 });
+        assert.equal(gone.status, 404, 'an episode read that found nothing is a 404, the found answer was not kept');
+        const goneReport = await server.request('GET', '/recap/4243', { timeoutMs: 6000 });
+        assert.equal(goneReport.status, 404, 'a report that is not there is a 404');
+        const goneTopic = await server.request('GET', '/rundown/t/fridges3', { timeoutMs: 6000 });
+        assert.equal(goneTopic.status, 200, 'The Rundown routes its own topics in the app, as before');
+        assert.doesNotMatch(goneTopic.text, /We could not load/, 'a topic that is not there is not "could not load"');
+        const goneTwin = await server.request('GET', '/rundown/t/fridges3.md', { timeoutMs: 6000 });
+        assert.notEqual(goneTwin.status, 503, 'a missing topic is not "could not load" in its twin either');
+        assert.doesNotMatch(goneTwin.text, /Could not load/);
+        assert.ok(calls.episode >= 2 && calls.topic >= 2 && calls.recap >= 2, 'each request read again');
+        console.log('Rundown and recap pages with a stalled read: checks passed');
+    } finally {
+        temp.cleanup();
+    }
+}
+
+run().then(() => process.exit(0), (err) => { console.error(err); process.exit(1); });

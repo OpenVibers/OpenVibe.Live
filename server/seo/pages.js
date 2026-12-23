@@ -84,14 +84,16 @@ const DETAIL_WAIT_MS = Math.max(0, pageStatus.LOOKUP_DEADLINE_MS - 500);
 const DETAIL_FOUND_TTL_MS = 60_000;
 const DETAIL_MISSING_TTL_MS = 30_000;
 const _items = new Map();   // key → { at, ttl, state: 'found'|'missing'|null, row, pending }
-function _detail(key, load) {
+// `keepMs` 0 keeps no answer once it is in: only a read in flight is shared (pages whose rows can be hidden or made
+// private, where the page cache's own five minutes is all the staleness allowed).
+function _detail(key, load, keepMs = null) {
     let e = _items.get(key);
     if (e && !e.pending && e.state && Date.now() - e.at < e.ttl) return Promise.resolve({ state: e.state, row: e.row, fresh: false });
     if (!e || !e.pending) {
         const entry = { at: 0, ttl: 0, state: null, row: null, pending: null };
         entry.pending = Promise.resolve().then(load).then(
-            (row) => { if (row && typeof row === 'object') { entry.state = 'found'; entry.row = row; entry.ttl = DETAIL_FOUND_TTL_MS; } else { entry.state = 'missing'; entry.ttl = DETAIL_MISSING_TTL_MS; } },
-            (err) => { if (err && (err.status === 404 || err.status === 410)) { entry.state = 'missing'; entry.ttl = DETAIL_MISSING_TTL_MS; } },
+            (row) => { if (row && typeof row === 'object') { entry.state = 'found'; entry.row = row; entry.ttl = keepMs ?? DETAIL_FOUND_TTL_MS; } else { entry.state = 'missing'; entry.ttl = keepMs ?? DETAIL_MISSING_TTL_MS; } },
+            (err) => { if (err && (err.status === 404 || err.status === 410)) { entry.state = 'missing'; entry.ttl = keepMs ?? DETAIL_MISSING_TTL_MS; } },
         ).then(() => {
             entry.at = Date.now();
             entry.pending = null;
@@ -124,6 +126,27 @@ async function _pasteGet(slug) {
     if (r.fresh && r.state !== 'unknown') pageStatus.primePaste(slug, r.state === 'found');
     return _copy(r);
 }
+
+// The Rundown's topic, episode and streamer pages and the after-show report are each one read of Live's database
+// (OPS-06): it had no limit, so a stalled pool held the page, and its Markdown twin, for as long as it hung. Now one
+// read per page is in flight at a time and the page waits at most DETAIL_WAIT_MS for it. A read that hung or failed is
+// UNAVAILABLE, never "not found": the page answers 503 with its navigation and links (_unavailableMeta). null is a
+// read that answered there is nothing, which the SPA fallback answers as before.
+const UNAVAILABLE = Symbol('unavailable');
+async function _pageRead(key, load) {
+    const r = await _detail(key, load, 0);
+    return r.state === 'unknown' ? UNAVAILABLE : r.row;
+}
+/** A page whose one read did not answer: real navigation and links, kept nowhere, and a 503 so nothing indexes it. */
+function _unavailableMeta(selfPath, heading, what, links) {
+    return {
+        title: `${heading} | ${SITE_NAME}`, description: `We could not load ${what} just now. Try again in a minute.`,
+        canonicalPath: selfPath, ogType: 'website', robots: 'noindex,follow', jsonLd: [], unavailable: true, cacheTtlMs: 0,
+        snapshot: `<h1>${esc(heading)}</h1><p>We could not load ${esc(what)} just now. <a href="${esc(abs(selfPath))}">Try again</a> in a minute.</p>`
+            + `<p>${links.map(([href, label]) => `<a href="${esc(abs(href))}">${esc(label)}</a>`).join(' · ')}</p>`,
+    };
+}
+const RUNDOWN_LINKS = [['/rundown', 'The Rundown'], ['/rundown/topics', 'All topics'], ['/docs/rundown', 'How The Rundown works']];
 
 // Lists (a channel's VODs, a VOD's clips, the home rails) are extras on a page: each waits at
 // most LIST_WAIT_MS, and a page rendered without one is cached briefly so it fills in soon.
@@ -541,7 +564,7 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
     const combo = _rundownCanonical(p, query);
     if (combo) {
         const plain = await _rundownMeta(p, null, page, false);
-        if (!plain) return null;
+        if (!plain || plain.unavailable) return plain;
         return { ...plain, canonicalPath: combo, robots: 'noindex,follow', jsonLd: [], snapshot: null };
     }
     if (p === '/rundown') {
@@ -578,8 +601,8 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
             jsonLd: [seo.jsonLd.webPage({ type: 'CollectionPage', name: 'Topics', url: abs('/rundown/topics'), description: desc }), _breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }])] };
     }
     if ((m = p.match(/^\/rundown\/t\/([a-z0-9-]{1,80})$/))) {
-        let d = null;
-        try { d = await read.topic(m[1]); } catch { d = null; }
+        const d = await _pageRead(`rt:${m[1]}`, () => read.topic(m[1]));
+        if (d === UNAVAILABLE) return _unavailableMeta(`/rundown/t/${m[1]}`, 'The Rundown', 'this topic', RUNDOWN_LINKS);
         if (!d) return null;
         const t = d.topic;
         const desc = clean(t.summary || t.headline || `${t.streamers} streamer${t.streamers === 1 ? '' : 's'} on ${t.title}.`, 200);
@@ -587,8 +610,8 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
             jsonLd: [_breadcrumb([...crumbs, { name: 'Topics', url: '/rundown/topics' }, { name: t.title, url: `/rundown/t/${t.slug}` }])] };
     }
     if ((m = p.match(/^\/rundown\/e\/(\d{1,12})$/))) {
-        let d = null;
-        try { d = await read.episode(m[1]); } catch { d = null; }
+        const d = await _pageRead(`re:${m[1]}`, () => read.episode(m[1]));
+        if (d === UNAVAILABLE) return _unavailableMeta(`/rundown/e/${Number(m[1])}`, 'The Rundown', 'this episode', RUNDOWN_LINKS);
         if (!d) return null;
         const who = d.stream.user ? (d.stream.user.display_name || d.stream.user.username) : 'A streamer';
         const title = d.episode ? d.episode.title : `${who}'s stream`;
@@ -597,8 +620,8 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
             jsonLd: [_breadcrumb([...crumbs, { name: title, url: `/rundown/e/${d.stream.id}` }])] };
     }
     if ((m = p.match(/^\/rundown\/(?:s\/)?([A-Za-z0-9_.-]{1,64})$/))) {
-        let d = null;
-        try { d = await read.streamer(m[1]); } catch { d = null; }
+        const d = await _pageRead(`rs:${m[1].toLowerCase()}`, () => read.streamer(m[1]));
+        if (d === UNAVAILABLE) return _unavailableMeta(`/rundown/${encodeURIComponent(m[1])}`, 'The Rundown', "this streamer's page", RUNDOWN_LINKS);
         if (!d) return null;
         const who = d.user.display_name || d.user.username;
         const desc = clean(d.opted_out ? `${who} keeps themselves out of The Rundown.` : `What ${who} talks about on stream: ${d.topics.slice(0, 5).map((t) => t.title).join(', ') || 'episodes and takes'}.`, 200);
@@ -614,7 +637,8 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
 // (stats only, no model) is not AI writing and keeps its own indexable page; it has no Person
 // author either, since the streamer did not write that one.
 async function _recapMeta(streamId) {
-    let r; try { r = await require('../recap/recap').getRecap(streamId); } catch { r = null; }
+    const r = await _pageRead(`rc:${streamId}`, () => require('../recap/recap').getRecap(streamId));
+    if (r === UNAVAILABLE) return _unavailableMeta(`/recap/${streamId}`, 'After-show report', 'this report', [['/moments', 'AI Moments'], ['/content', 'Content']]);
     if (!r) return null;
     const ai = r.ai === true || Number(r.ai) === 1;
     const name = r.streamer.display_name || r.streamer.username;
@@ -1389,8 +1413,9 @@ async function glossaryTwin(req, res, next) {
 async function middleware(req, res, next) {
     const p = (req.path || '/').replace(/\/+$/, '') || '/';
     if (req.method !== 'GET' && !(req.method === 'HEAD' && p === '/glossary')) return next();
-    // A Markdown twin request (openvibe-shared/agent-layer answers it after this middleware).
-    if ((req.query && req.query.format === 'markdown') || req.accepts(['html', 'text/markdown']) === 'text/markdown') return next();
+    // A Markdown twin request (openvibe-shared/agent-layer answers it after this middleware). `<path>.md` is one too: The
+    // Rundown's /rundown/<name> pattern lets a dot in, and no username has one.
+    if (p.endsWith('.md') || (req.query && req.query.format === 'markdown') || req.accepts(['html', 'text/markdown']) === 'text/markdown') return next();
     // A recording or clip page a crawler fetched (Task 11, 12-16): /vod/<id>, /clip/<id> (and the old /vods, /clips
     // shapes) normally 301s to OpenVibe.Video before this runs; if one reaches the SEO renderer, it still counts one
     // public bot view, fire and forget. Person browsers send nothing.
@@ -1414,7 +1439,7 @@ async function middleware(req, res, next) {
     const noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
-    const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
+    const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity, unavailable = false }, maxAgeMs = ttl) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
         if (homeCopy) {
@@ -1429,7 +1454,8 @@ async function middleware(req, res, next) {
         if (now >= registryExpiresAt) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        if (unavailable) res.status(503).set('Retry-After', '30');
+        res.set('Cache-Control', noStore || p === '/' || unavailable ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
         res.set('Link', link);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', csp);
@@ -1452,9 +1478,9 @@ async function middleware(req, res, next) {
         const at = Date.now();
         const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
         const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt };
+        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, unavailable: meta.unavailable === true };
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
-            if (!noStore && ttl > 0) _cacheSet(key, entry);
+            if (!noStore && ttl > 0 && !entry.unavailable) _cacheSet(key, entry);
             return;
         }
         // Only glossary metadata carries a hard deadline. If it expired during

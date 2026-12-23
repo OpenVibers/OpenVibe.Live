@@ -11,6 +11,9 @@
 const pages = require('./seo/pages');
 
 const HANDED_OVER_RE = /^\/(?:vod|clip|p)\//;
+// A page whose one read hung or failed (pages._pageMeta's `unavailable`, OPS-06) has no twin yet: its twin is a 503 to
+// ask again soon, never a 200 "could not load" kept 300 s, and never the "Not found" that drops it from an index.
+const UNAVAILABLE = Symbol('twin unavailable');
 
 function createAgentPages(parseQuery = require('express')().get('query parser fn')) {
     async function renderPublicPage(path, { query } = {}) {
@@ -26,6 +29,7 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         const page = pages._pageParam(p, params);
         const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
         if (!meta) return null;
+        if (meta.unavailable) throw Object.assign(new Error('page read unavailable'), { [UNAVAILABLE]: true });
         const html = pages.render(meta, p);
         return html ? { html, title: meta.title, updated: null } : null;
     }
@@ -54,6 +58,11 @@ function mount(app) {
     require('openvibe-shared/agent-layer').mount(app, {
         descriptor: require('./agent-descriptor'),
         render: createAgentPages(parseQuery).renderPublicPage,
+    });
+    app.use((err, req, res, next) => {
+        if (!err || !err[UNAVAILABLE] || res.headersSent) return next(err);
+        res.status(503).set({ 'Retry-After': '30', 'Cache-Control': 'no-store', Vary: 'Accept', 'Content-Type': 'text/markdown; charset=utf-8' });
+        return res.end(req.method === 'HEAD' ? undefined : '# Could not load this page just now\n\nAsk again in half a minute.\n');
     });
 }
 
