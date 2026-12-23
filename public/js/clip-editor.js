@@ -179,10 +179,15 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
         </div>
         <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
                maxlength="200" style="width:100%;box-sizing:border-box;margin:10px 0 14px;font-size:1rem;padding:10px 12px">
-        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+        <div id="clip-trim-actions" style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
             <button id="clip-trim-delete" type="button" class="btn btn-outline" style="min-height:44px;margin-right:auto;color:var(--danger-text,var(--danger))"><i class="fa-solid fa-trash"></i> Delete</button>
             <button id="clip-trim-skip" class="btn btn-outline" style="min-height:44px">Skip</button>
             <button id="clip-trim-save" class="btn btn-primary" style="min-height:44px"><i class="fa-solid fa-check"></i> Save Clip</button>
+        </div>
+        <div id="clip-trim-ask" role="group" aria-labelledby="clip-trim-ask-text" style="display:none;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap">
+            <span id="clip-trim-ask-text" style="margin-right:auto;font-weight:600">Delete this clip? You can’t undo this.</span>
+            <button id="clip-trim-keep" type="button" class="btn btn-outline" style="min-height:44px">Keep it</button>
+            <button id="clip-trim-delete-yes" type="button" class="btn btn-outline" style="min-height:44px;color:var(--danger-text,var(--danger))"><i class="fa-solid fa-trash"></i> Delete it</button>
         </div>
     `;
     overlay.appendChild(modal);
@@ -199,6 +204,8 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
     const saveBtn = modal.querySelector('#clip-trim-save');
     const skipBtn = modal.querySelector('#clip-trim-skip');
     const deleteBtn = modal.querySelector('#clip-trim-delete');
+    const actionsRow = modal.querySelector('#clip-trim-actions'), askRow = modal.querySelector('#clip-trim-ask');
+    const keepBtn = modal.querySelector('#clip-trim-keep'), yesBtn = modal.querySelector('#clip-trim-delete-yes');
     // A default name (a Clip button's, or "Clip: <stream title>") stays out of the box: empty means the AI names it.
     const showTitle = (t) => { titleInput.value = t && !/^(clip from stream|untitled clip|clip: .*)$/i.test(t.trim()) ? t : ''; };
     showTitle(defaultTitle);
@@ -250,7 +257,7 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
         if (closed) return;
         if (work.gone || !mine()) return close();
         if (base !== work.rev && !rebasing && !work.busy) rebase();
-        saveBtn.disabled = deleteBtn.disabled = !!work.busy || rebasing;
+        saveBtn.disabled = deleteBtn.disabled = yesBtn.disabled = !!work.busy || rebasing;
     }
     async function rebase() {
         rebasing = true;
@@ -319,12 +326,24 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
         }
     };
 
-    // One press deletes, no question asked (the owner). "Clip deleted" only when the server says it deleted it: its 404
+    // Delete asks first, in the dialog itself (the owner, 12-23): the question takes the buttons' place, the safe answer
+    // holds the focus, and only "Delete it" sends anything. Escape is "Keep it", and Enter in the name saves nothing meanwhile.
+    let asking = false;
+    const ask = (on) => {
+        if (asking === on) return;
+        asking = on;
+        actionsRow.style.display = on ? 'none' : 'flex';
+        askRow.style.display = on ? 'flex' : 'none';
+        if (!closed) (on ? keepBtn : deleteBtn).focus();
+    };
+
+    // "Clip deleted" only when the server says it deleted it: its 404
     // is not that (it is also the answer for a clip this account may not see), so it is a refusal like any other. No
     // answer, or a 5xx (which can come after Media deleted it), is neither: the dialog stays and says it is not known.
     const doDelete = async () => {
-        if (work.busy || work.gone) return;
+        if (!asking || work.busy || work.gone) return;
         if (!mine()) return close();
+        ask(false);
         work.busy = 'delete';
         _clipWorkChanged(work);
         let outcome = 'confirmed', error = '';
@@ -346,8 +365,11 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
     };
 
     saveBtn.onclick = doSave;
-    deleteBtn.onclick = doDelete;
+    deleteBtn.onclick = () => ask(true);
+    keepBtn.onclick = () => ask(false);
+    yesBtn.onclick = doDelete;
+    askRow.onkeydown = (e) => { if (e.key === 'Escape') { e.stopPropagation(); ask(false); } };
     skipBtn.onclick = close;
-    titleInput.onkeydown = (e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') close(); };
+    titleInput.onkeydown = (e) => { if (e.key === 'Enter' && !asking) doSave(); if (e.key === 'Escape') close(); };
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
 }

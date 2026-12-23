@@ -1,8 +1,9 @@
 'use strict';
 /**
- * The dialog after making a clip has Delete (the owner: "add delete clip button with no warning"), in real Chromium at
+ * The dialog after making a clip has Delete, and it asks first (the owner, 12-23: "I want the warning"), in real Chromium at
  * 390 and 1280 px, in Paper and in Vibe, with the site's api() (public/js/app.js) and a scripted server:
- *   - one press sends one DELETE and closes the dialog; no confirm; a refusal says why and leaves the dialog usable;
+ *   - Delete sends nothing until "Delete it" is pressed, "Keep it" and Escape go back, and the browser's own confirm box is
+ *     never used; the answer sends one DELETE and closes the dialog; a refusal says why and leaves the dialog usable;
  *   - every answer is one of three: confirmed (2xx), refused (4xx: nothing changed) or unknown (no answer, 5xx): only a
  *     confirmed one is called done, and an unknown one is never called "not deleted" or "not saved". A 404 (also the
  *     answer for a clip this account may not see) is a refusal, not a success;
@@ -77,7 +78,12 @@ const server = http.createServer((req, res) => {
 const q = (id) => `document.getElementById(${JSON.stringify(id)})`;
 const OPEN = `!!${q('clip-trim-overlay')}`;
 const OPENED = `document.querySelectorAll('#clip-trim-overlay').length`;
-const DELETE = `${q('clip-trim-delete')}.click()`;
+const ASK = `${q('clip-trim-delete')}.click()`;
+/** Delete, then the answer to its question, as a person presses them. */
+const DELETE = `(${ASK}, ${q('clip-trim-delete-yes')}.click())`;
+/** Which of the two rows shows, what the question says, and what holds the focus. */
+const ROWS = `(() => { const on = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return b.width > 0 && b.height > 0; };
+    return { actions: on('clip-trim-actions'), ask: on('clip-trim-ask'), focus: document.activeElement && document.activeElement.id }; })()`;
 const SAVE = `${q('clip-trim-save')}.click()`;
 const SKIP = `${q('clip-trim-skip')}.click()`;
 const KEY = (key) => `${q('clip-trim-title')}.dispatchEvent(new KeyboardEvent('keydown', { key: '${key}' }))`;
@@ -138,6 +144,20 @@ const CONTRAST = `(() => {
                 const ink = await p.evaluate(CONTRAST);
                 assert.equal(ink.theme, theme, `${label}: the theme is applied`);
                 assert.ok(ink.ratio >= 4.5, `${label}: Delete reads at ${ink.ratio}:1 (${JSON.stringify(ink)})`);
+
+                // ── It asks first: nothing is sent, "Keep it" and Escape go back, Enter in the name does not save meanwhile ──
+                await p.evaluate(`${ASK}; ${KEY('Enter')}`);
+                assert.deepEqual(await p.evaluate(ROWS), { actions: false, ask: true, focus: 'clip-trim-keep' }, `${label}: the question takes the buttons' place, the safe answer first`);
+                const asks = await p.evaluate(`(() => { const r = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return { l: b.left, r: b.right, h: b.height }; };
+                    return { text: ${q('clip-trim-ask-text')}.textContent, keep: r('clip-trim-keep'), yes: r('clip-trim-delete-yes'), wide: document.documentElement.scrollWidth <= innerWidth }; })()`);
+                assert.match(asks.text, /^Delete this clip\? .*undo/, `${label}: it says it cannot be undone`);
+                assert.ok(Math.min(asks.keep.h, asks.yes.h) >= 44 && asks.keep.r + 8 <= asks.yes.l && asks.wide, `${label}: two full-size answers side by side: ${JSON.stringify(asks)}`);
+                await p.evaluate(`${q('clip-trim-keep')}.click()`);
+                assert.deepEqual(await p.evaluate(ROWS), { actions: true, ask: false, focus: 'clip-trim-delete' }, `${label}: "Keep it" goes back`);
+                await p.evaluate(`${ASK}; ${q('clip-trim-keep')}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+                assert.deepEqual(await p.evaluate(ROWS), { actions: true, ask: false, focus: 'clip-trim-delete' }, `${label}: Escape goes back too`);
+                await p.evaluate(`${q('clip-trim-delete-yes')}.click()`);
+                assert.deepEqual(pick(await st(), 'open, calls, toasts, asked'), { open: 1, calls: [], toasts: [], asked: 0 }, `${label}: nothing is sent before the answer`);
 
                 // ── Refused: it says why, and everything works again ──
                 await p.evaluate(`${DELETE}; ${DELETE}; ${KEY('Enter')}`);
@@ -284,7 +304,7 @@ const CONTRAST = `(() => {
                 await p.close();
             }
         }
-        console.log('clip-dialog-delete: one press, one DELETE, no question; success only when confirmed; one action per clip over its dialogs; the opener\'s account only; 4.5:1 in Paper and Vibe');
+        console.log('clip-dialog-delete: it asks first; one answer, one DELETE; success only when confirmed; one action per clip over its dialogs; the opener\'s account only; 4.5:1 in Paper and Vibe');
     } finally {
         await browser.close();
         server.close();
