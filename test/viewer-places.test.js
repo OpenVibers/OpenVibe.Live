@@ -148,4 +148,8 @@ assert.strictEqual(P.isOpen(), false);
 assert.ok(!/innerHTML/.test(panel), 'the panel builds nodes (destination names are the streamer\'s own text)');
 assert.match(panel, /document\.fullscreenElement \|\| document\.webkitFullscreenElement/, 'in fullscreen the panel goes inside the fullscreen player');
 
+// 12-22 (the owner, on two counters with the same mark): views are not a place people watch from. Their row has the eye, a restream's row its dot.
+assert.match(read('public/js/home-featured.js'), /rows: \[\{ name: 'Views on OpenVibe', icon: 'eye'/);
+assert.match(panel, /r\.icon \? el\('i', \{ 'data-ov-icon': r\.icon \}\) : el\('span', \{ class: 'ovp-sdot' \}\)/);
+
 console.log('✅ viewer places: one list for the channel player and the broadcaster, added up, OpenVibe first');

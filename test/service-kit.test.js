@@ -24,8 +24,27 @@ const at = source.indexOf('gracefulStop(');
 const call = source.slice(at, source.indexOf('\n});', at));
 assert.match(call, /name: 'Live'/);
 assert.match(call, /signals: false/);
-assert.match(call, /drainMs: 4000/);
-assert.match(call, /deadlineMs: 5000/);
+// A timing option may be a number literal or a module-level numeric constant (e.g. SHUTDOWN_DEADLINE_MS, which
+// shutdown() also uses for the analytics flush budget): what is checked is the value it resolves to, not its syntax.
+function optionMs(name) {
+    const m = new RegExp(`\\b${name}: ([0-9_]+|[A-Za-z_$][\\w$]*),`).exec(call);
+    assert.ok(m, `gracefulStop is given ${name}`);
+    if (/^[0-9_]+$/.test(m[1])) return { value: Number(m[1].replace(/_/g, '')), constant: null };
+    const def = new RegExp(`^const ${m[1]} = ([0-9_]+);`, 'm').exec(source);
+    assert.ok(def, `${name}: ${m[1]} is a top-level numeric const in server/index.js`);
+    assert.strictEqual(source.split(new RegExp(`\\b${m[1]} =`)).length - 1, 1, `${m[1]} is assigned once`);
+    return { value: Number(def[1].replace(/_/g, '')), constant: m[1] };
+}
+const drain = optionMs('drainMs');
+const deadline = optionMs('deadlineMs');
+assert.strictEqual(drain.value, 4000, 'the HTTP drain is 4 s');
+assert.strictEqual(deadline.value, 5000, 'the shutdown deadline is 5 s');
+assert.ok(drain.value < deadline.value, 'the drain ends before the deadline');
+if (deadline.constant) {
+    // The analytics flush budget is measured against the same deadline the kit enforces, not a second number.
+    assert.match(source, new RegExp(`shutdownDeadline = performance\\.now\\(\\) \\+ ${deadline.constant};`),
+        'shutdown() budgets analytics against the deadline the kit enforces');
+}
 assert.match(call, /deadlineExitCode: 1/);
 assert.match(call, /beforeDrain:/);
 assert.ok(at > source.indexOf('const server = http.createServer(app);'), 'the stopper is created after the server exists');
@@ -51,14 +70,21 @@ assert.match(source, /process\.on\('SIGINT', shutdown\)/);
     let exited = null;
     let exits = 0;
     const kit = gracefulStop({
-        name: 'Live', server, signals: false, drainMs: 4000, deadlineMs: 5000, deadlineExitCode: 1,
+        name: 'Live', server, signals: false, drainMs: drain.value, deadlineMs: deadline.value, deadlineExitCode: 1,
         stop: [mark('ready off'), () => { throw new Error('a failing stop step does not stop the stop'); }, mark('jobs')],
         beforeDrain: mark('sockets'),
         close: [mark('analytics'), mark('db')],
         exit: (c) => { exited = c; exits++; },
         log: quiet,
     });
-    const [code, again] = await Promise.all([kit.stop('SIGTERM'), kit.stop('SIGINT')]);
+    // The kit arms its deadline and drain timers with the resolved values (recorded, not waited for).
+    const armed = [];
+    const realSetTimeout = global.setTimeout;
+    global.setTimeout = (fn, ms, ...rest) => { armed.push(ms); return realSetTimeout(fn, ms, ...rest); };
+    let stops;
+    try { stops = Promise.all([kit.stop('SIGTERM'), kit.stop('SIGINT')]); } finally { global.setTimeout = realSetTimeout; }
+    const [code, again] = await stops;
+    assert.strictEqual(armed[0], 5000, 'the hard deadline is armed at 5 s when the stop begins');
     assert.deepStrictEqual(order, ['ready off', 'jobs', 'sockets', 'analytics (closed)', 'db (closed)'],
         'stop steps and beforeDrain run while listening; close steps after the drain');
     assert.strictEqual(code, 0);
@@ -66,5 +92,21 @@ assert.match(source, /process\.on\('SIGINT', shutdown\)/);
     assert.strictEqual(exited, 0);
     assert.strictEqual(exits, 1, 'exit is called once');
     assert.strictEqual(server.listening, false);
+
+    // The drain timer is armed at 4 s once the stop steps are done.
+    const server2 = http.createServer((_req, res) => res.end('ok'));
+    await new Promise((r) => server2.listen(0, '127.0.0.1', r));
+    const drainTimers = [];
+    const kit2 = gracefulStop({
+        name: 'Live', server: server2, signals: false, drainMs: drain.value, deadlineMs: deadline.value, deadlineExitCode: 1,
+        stop: [], close: [], exit: () => {}, log: quiet,
+        beforeDrain: () => {
+            const realSetTimeout2 = global.setTimeout;
+            global.setTimeout = (fn, ms, ...rest) => { drainTimers.push(ms); return realSetTimeout2(fn, ms, ...rest); };
+            setImmediate(() => { global.setTimeout = realSetTimeout2; });
+        },
+    });
+    assert.strictEqual(await kit2.stop('SIGTERM'), 0);
+    assert.deepStrictEqual(drainTimers, [4000], 'the HTTP drain is cut at 4 s');
     console.log('service-kit: ok');
 })().catch((err) => { console.error(err); process.exit(1); });

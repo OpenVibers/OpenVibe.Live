@@ -130,6 +130,25 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null) {
 }
 
 /**
+ * Seed what a new recording was created with, only when Live has heard nothing about this stream's recording yet. A
+ * stream records in parts (a reconnect rolls to a new one), and each part is created with the channel/slot default: a
+ * later part must not overwrite the audience the owner gave the first (a public episode turning private because part 2
+ * began private). Changes the owner makes go through noteVodChange, which does overwrite.
+ */
+async function seedVodVisibility(streamId, mediaVisibility, members = null) {
+    const id = Number(streamId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const audience = mediaAudience(mediaVisibility);
+    if (!audience) return null;
+    const list = audience === 'people'
+        ? (Array.isArray(members) ? members : []).map((m) => ({ id: String(m && m.id ? m.id : m) })).filter((m) => m.id)
+        : [];
+    const row = await db.get(`INSERT INTO rundown_visibility (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
+        ON CONFLICT (stream_id) DO NOTHING RETURNING vod_audience`, [id, audience, JSON.stringify(list)]);
+    return row ? row.vod_audience : null;
+}
+
+/**
  * A recording changed its visibility: the write-up of that stream follows at once. Called from Live's own pages
  * (server/media-proxy/vods.js) and from Media's event (server/media-proxy/outcomes.js).
  */
@@ -194,5 +213,5 @@ module.exports = {
     AUDIENCES, DEFAULT_AUDIENCE, LABELS,
     stricter, mediaAudience, mediaWord, label,
     ownAudience, vodAudience, vodMembers, memberSubjects, effective,
-    noteVodVisibility, noteVodChange, vodIdFor, recheck, forget,
+    noteVodVisibility, seedVodVisibility, noteVodChange, vodIdFor, recheck, forget,
 };
