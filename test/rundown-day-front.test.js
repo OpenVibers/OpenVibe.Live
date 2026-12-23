@@ -70,6 +70,11 @@ console.log('rundown day on the front page: OK');
         highlights: input.takes.map((t) => ({ take_id: t.take_id, line: t.take })),
     }) });
     assert.match(JSON.stringify(card), /WARMSECRET/);
+    // Thirty newer takes put the secret on /rundown?page=2: /rundown itself is never cached (no-store), its later pages
+    // are (server/seo/pages.js), so that is where a warm copy could outlive the delete.
+    const newer = new Date(now - 30000).toISOString().replace('T', ' ').slice(0, 19);
+    for (let i = 0; i < 30; i++) await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+        VALUES (?, ?, NULL, 10, 60, ?, 'Filler.', 'Filler', 4, '[]', NULL, ?, 'live')`, [sid, uid, `Filler take ${i}`, newer]);
 
     const app = express();
     app.use('/api/rundown', require('../server/rundown/routes'));
@@ -87,9 +92,13 @@ console.log('rundown day on the front page: OK');
             const dayRes = await get('/api/rundown/day/today?limit=100');
             assert.match(dayRes.body, /WARMSECRET/);
             unstored(dayRes.cache, 'the day');
+            const later = await get('/rundown?page=2');
+            assert.match(later.body, /WARMSECRET/, 'the take is on the second page before the delete');
+            unstored(later.cache, '/rundown?page=2');
         }
         await require('../server/rundown/delete').deleteTake(secret, { id: uid });
         assert.doesNotMatch((await get('/rundown')).body, /WARMSECRET/, 'the warm page forgets the deleted take at once');
+        assert.doesNotMatch((await get('/rundown?page=2')).body, /WARMSECRET/, 'and so does the warm, cached second page');
         assert.doesNotMatch((await get('/api/rundown/day/today?limit=100')).body, /WARMSECRET/, 'and so does the day, its Today card included');
     } finally { server.close(); }
     quiet('rundown day front: a deleted take leaves the warm page and the day at once: OK');
