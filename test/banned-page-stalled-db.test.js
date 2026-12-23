@@ -42,10 +42,10 @@ function continueCaller(app) {
     const layer = app._router.stack.find((l) => l.route && l.route.path === '/banned/continue' && l.route.methods.post);
     assert.ok(layer, 'POST /banned/continue is a route of the app');
     const handle = layer.route.stack[layer.route.stack.length - 1].handle;
-    const request = (method, p, { cookies = {}, timeoutMs = 4000 } = {}) => new Promise((resolve) => {
+    const request = (method, p, { cookies = {}, headers = {}, timeoutMs = 4000 } = {}) => new Promise((resolve) => {
         const out = { status: 200, headers: {}, cleared: [], text: '' };
         const timer = setTimeout(() => resolve({ ...out, timedOut: true }), timeoutMs);
-        const req = { method, path: p, url: p, originalUrl: p, ip: '127.0.0.1', headers: {}, cookies, query: {}, get: () => undefined, header: () => undefined };
+        const req = { method, path: p, url: p, originalUrl: p, ip: '127.0.0.1', headers, cookies, query: {}, get: () => undefined, header: () => undefined };
         const res = {
             headersSent: false,
             status(code) { out.status = code; return res; },
@@ -64,10 +64,13 @@ function continueCaller(app) {
 async function run() {
     const temp = crawl.tempEnv('banned-page-stalled-db');
     try {
-        const server = await crawl.boot(temp, crawl.networkKeys(temp).env);
+        const keys = crawl.networkKeys(temp);
+        const server = await crawl.boot(temp, keys.env);
         const continueApp = continueCaller(server.app);
         const db = require('../server/db/database');
         const realGetIpBan = db.getIpBan;
+        const real = { get: db.get, getUserById: db.getUserById, forgiveBan: db.forgiveBan };
+        const restore = () => { db.getIpBan = realGetIpBan; Object.assign(db, real); };
         const sticky = { ov_banned: '1', ov_banned_name: 'Someone' };
 
         for (const [label, read] of [
@@ -101,6 +104,58 @@ async function run() {
             assert.deepEqual(JSON.parse(cont.text), { ok: true, name: null, lifted: 0 });
             assert.ok(cont.cleared.length >= 1, 'no ban: Continue clears the stray cookie');
         }
+        db.getIpBan = realGetIpBan;
+
+        // A signed-in visitor (a banned account is signed in when the app sends it here): the user behind the token
+        // is read from the database as well. That read hung the page on a stalled pool and, when it failed, its
+        // rejection escaped the handler, so neither route ever answered and Continue sat at "Lifting the ban…".
+        const signedIn = `ov_token=${keys.sign({ sub: '4242', id: 4242, username: 'signedin' })}`;
+        const bearer = { authorization: `Bearer ${keys.sign({ sub: '4242', id: 4242, username: 'signedin' })}` };
+        for (const [label, read] of [
+            ['the user read hangs', hang],
+            ['the user read fails', async () => { throw new Error('connection refused'); }],
+        ]) {
+            db.get = read;
+            for (const ipRead of [realGetIpBan, read]) {
+                db.getIpBan = ipRead;
+                const page = await timed(server, 'GET', '/banned', { headers: { Cookie: `${signedIn}; ov_banned=1` } });
+                assertTryAgain(page, `GET /banned signed in (${label})`);
+                const cont = await timed(continueApp, 'POST', '/banned/continue', { cookies: sticky, headers: bearer });
+                assertTryAgain(cont, `POST /banned/continue signed in (${label})`);
+                assert.equal(JSON.parse(cont.text).ok, false, `POST /banned/continue signed in (${label}) is not ok`);
+                assert.deepEqual(cont.cleared, [], `POST /banned/continue signed in (${label}) keeps the ban cookie`);
+            }
+            restore();
+        }
+
+        // The ban is read, but lifting it, or reading whose ban it is, fails: Continue says so and keeps the ban
+        // cookies, so "Try again" lifts it. It used to clear them first, and the retry then answered "lifted" for a
+        // ban still on record (nothing left to say whose it was).
+        const bannedUser = { id: 77, username: 'banned77', display_name: 'Banned', is_banned: 1, role: 'user' };
+        const onIpBan = () => Promise.resolve({ id: 9, ip_address: '127.0.0.1', reason: 'x', user_id: 77, stream_id: null });
+        for (const [label, setup, status] of [
+            ['the lift fails', () => { db.getUserById = async () => ({ ...bannedUser }); db.forgiveBan = async () => { throw new Error('write failed'); }; }, 500],
+            ['the subject read fails', () => { db.getUserById = async () => { throw new Error('connection refused'); }; }, 503],
+            ['the subject read hangs', () => { db.getUserById = hang; }, 503],
+        ]) {
+            db.getIpBan = onIpBan;
+            setup();
+            const cont = await timed(continueApp, 'POST', '/banned/continue', { cookies: sticky });
+            assert.equal(cont.status, status, `POST /banned/continue (${label}): got ${cont.status} ${cont.text}`);
+            assert.equal(JSON.parse(cont.text).ok, false, `POST /banned/continue (${label}) is not ok`);
+            assert.deepEqual(cont.cleared, [], `POST /banned/continue (${label}) keeps the ban cookies`);
+            restore();
+        }
+
+        // And a lift that works still clears them and answers ok.
+        db.getIpBan = onIpBan;
+        db.getUserById = async () => ({ ...bannedUser });
+        db.forgiveBan = async () => [{ ip_address: '127.0.0.1' }];
+        const lifted = await timed(continueApp, 'POST', '/banned/continue', { cookies: sticky });
+        assert.equal(lifted.status, 200, `a lift that works answers ok (got ${lifted.status} ${lifted.text})`);
+        assert.equal(JSON.parse(lifted.text).ok, true);
+        assert.ok(lifted.cleared.includes('ov_banned'), 'a lift that works clears the ban cookie');
+        restore();
         console.log('ban page and Continue with a stalled or failing database: checks passed');
     } finally {
         temp.cleanup();
