@@ -49,8 +49,8 @@ run('modal-top-layer-native-chrome', 'the native Wallet over Donate gives focus 
     await q.close();
 
     step('(11) two native Wallets');
-    // ── (11) two native <dialog> Wallets (ov-window.js cannot load), mounted in either order: the one on top takes
-    // Escape, and Donate's, closed, gives focus back inside Donate (Buy Vibes), never to the competing Wallet
+    // ── (11) two asks for a native <dialog> Wallet (ov-window.js cannot load), in either order: only the newest opens
+    // (Shared 4.488), it takes Escape, and closed it leaves Donate with its clicks, never a second Wallet under it
     S.failWindow = true;
     for (const order of ['other first', 'Donate first']) {
         const label = `${w} native, ${order}`;
@@ -78,22 +78,16 @@ run('modal-top-layer-native-chrome', 'the native Wallet over Donate gives focus 
         })()`;
         S.holdWindow = false;
         S.parkedWindow.shift()();
-        await h.eventually(async () => assert.equal(await q.evaluate(`document.querySelectorAll('dialog.ov-wallet').length`), 1, `${label}: the first Wallet is up`), { timeout: 8000 });
         S.parkedWindow.shift()();
-        // Donate's Wallet arrived last: it is the only one (the older one closed as it came), and has the keyboard;
-        // the other arrived last: it is on top of Donate's, and has the keyboard
-        const up = order === 'other first' ? { open: 1, mine: true, focus: "Donate's Wallet" } : { open: 2, mine: true, focus: 'other Wallet' };
-        await h.eventually(async () => assert.deepEqual(await q.evaluate(NATIVE), up,
-            `${label}: the Wallets are up`), { timeout: 8000 });
+        const mine = order === 'other first';
+        await h.eventually(async () => assert.deepEqual(await q.evaluate(NATIVE), { open: 1, mine, focus: mine ? "Donate's Wallet" : 'other Wallet' },
+            `${label}: one Wallet, the newest asked for, with the keyboard`), { timeout: 8000 });
         await key(q, 'Escape', 'Escape', 27);
-        if (order === 'Donate first') {
-            // Escape closed the one on top, not Donate's under it, and the keyboard is back in Donate's
-            await h.eventually(async () => assert.deepEqual(await q.evaluate(NATIVE), { open: 1, mine: true, focus: "Donate's Wallet" },
-                `${label}: Escape closes the Wallet on top (the other), Donate's stays with the keyboard`), { timeout: 4000 });
-            await key(q, 'Escape', 'Escape', 27);
-        }
-        await h.eventually(async () => assert.deepEqual(await q.evaluate(NATIVE), { open: 0, mine: false, focus: 'donate-buy' },
-            `${label}: Donate's Wallet closed and focus is back on Buy Vibes, inside Donate`), { timeout: 4000 });
+        await h.eventually(async () => {
+            const s = await q.evaluate(NATIVE);
+            assert.deepEqual({ open: s.open, mine: s.mine }, { open: 0, mine: false }, `${label}: Escape closes it`);
+            if (mine) assert.equal(s.focus, 'donate-buy', `${label}: focus is back on Buy Vibes, inside Donate`);
+        }, { timeout: 4000 });
         await q.evaluate(`document.getElementById('donate-buy').addEventListener('click', () => { window.__clicked = 'donate-buy'; }, { capture: true, once: true })`);
         await q.evaluate(`window._openWalletFromDonate = () => null`);
         await clickOn(q, '#donate-buy');
