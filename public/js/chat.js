@@ -6392,11 +6392,10 @@ function updateTabViewerCount(streamId, count) {
     if (!streamId) return;
     const tab = document.querySelector(`.live-tab[data-stream-id="${streamId}"]`);
     if (!tab) return;
-    const badge = tab.querySelector('.live-tab-viewers');
-    if (badge) {
-        // Update just the number, keep the icon
-        badge.innerHTML = `<i class="fa-solid fa-user-group"></i> ${count}`;
-    }
+    // Chat counts OpenVibe's people only; the tab's number also has the restreams and the counted AI viewers
+    // (data-rest, app-channel.js), and its "· N AI" note stays.
+    const n = tab.querySelector('.live-tab-viewers .live-tab-n');
+    if (n) n.textContent = String(Math.max(0, Number(count) || 0) + (Number(tab.dataset.rest) || 0));
 }
 
 function viewProfile(username) {
