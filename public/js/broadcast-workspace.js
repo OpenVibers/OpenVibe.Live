@@ -1062,7 +1062,7 @@ function _wsRenderOpenreRecording(ms) {
     const vis = r.visibility && !limited ? ` <span class="muted">VOD visibility: ${esc(r.visibility)}.</span>` : '';
     const protocolNote = limited
         ? '<p class="muted">JSMPEG is live-only on OpenRe.Stream. Use RTMP or WebRTC to record clips or a replay.</p>'
-        : _wsState.openreJsmpegUrl ? '<p class="muted">JSMPEG is live-only; recording applies to RTMP and WebRTC.</p>' : '';
+        : _wsState.openreJsmpegUrl ? '<p class="muted">JSMPEG is live-only on OpenRe.Stream; recording there applies to RTMP and WebRTC.</p>' : '';
     return `
                         <div class="bc-ws-row" id="bc-ws-openre-recording">
                             <div class="form-group" style="flex:1">

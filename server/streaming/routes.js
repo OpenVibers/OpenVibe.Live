@@ -2594,7 +2594,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
 // phone studio sat in the other, and the RobotStreamer relay, started on both, delivered every line twice.
 const GO_LIVE_REPEAT_MS = 15_000;
 const _goLiveInFlight = new Map();   // managed stream id → Promise<{ status, body }>
-function goLiveEndpoint(stream, managedStream) {
+async function goLiveEndpoint(stream, managedStream) {
     if (stream.protocol === 'jsmpeg') return jsmpegRelay.createChannel(managedStream.stream_key);
     if (stream.protocol === 'webrtc') return { roomId: `stream-${stream.id}` };
     return {};
@@ -2651,7 +2651,7 @@ router.post('/', requireAuth, async (req, res) => {
         const recentAt = recent && recent.started_at ? Date.parse(String(recent.started_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(recent.started_at)) ? '' : 'Z')) : NaN;
         if (recent && recent.user_id === req.user.id && Date.now() - recentAt < GO_LIVE_REPEAT_MS) {
             const stream = await attachBroadcastDevice(await db.getStreamById(recent.id));
-            return res.status(200).json({ stream, endpoint: goLiveEndpoint(stream, managedStream), reused: true });
+            return res.status(200).json({ stream, endpoint: await goLiveEndpoint(stream, managedStream), reused: true });
         }
         const creating = createGoLive(req, managedStream, { title, description, category, protocol, tags, callMode, placeName, placeUrl });
         _goLiveInFlight.set(managedStream.id, creating);
@@ -2663,6 +2663,7 @@ router.post('/', requireAuth, async (req, res) => {
         }
     } catch (err) {
         console.error('[Streams] Create error:', err.message);
+        if (err.status === 503) return res.status(503).json({ error: err.message });
         res.status(500).json({ error: 'Failed to create stream' });
     }
 });
@@ -2678,6 +2679,9 @@ async function createGoLive(req, managedStream, { title, description, category, 
     const streamProtocol = protocol || cleanProtocol(managedStream.protocol) || cleanProtocol(channel.protocol) || 'webrtc';
     const awaitOpenrePublication = openreAuthority.authorityOf(managedStream) === 'openre';
     const streamCategory = category || cleanText(managedStream.category, { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(channel.category, { maxLength: MAX_CATEGORY_LENGTH }) || null;   // null → the AI classifies the stream from what it shows
+
+    // The relay's ports first: with none free there must be no live stream that nothing can be sent to.
+    if (streamProtocol === 'jsmpeg') await jsmpegRelay.createChannel(managedStream.stream_key);
 
     const result = await db.createStream({
         user_id: req.user.id,
@@ -2708,7 +2712,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
         await callsAuthority.createStreamChannel(streamId, callMode, req.user.id);
     }
 
-    const endpoint = goLiveEndpoint({ id: streamId, protocol: streamProtocol }, managedStream);
+    const endpoint = await goLiveEndpoint({ id: streamId, protocol: streamProtocol }, managedStream);
 
     await db.run(
         `INSERT INTO cameras (stream_id, camera_index, label, protocol) VALUES (?, 0, 'Main', ?)`,
@@ -2886,16 +2890,8 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
         }
 
         if (stream.protocol === 'jsmpeg') {
-            endpoint = jsmpegRelay.getChannelInfo(msKey) || jsmpegRelay.createChannel(msKey);
-
-            // Start server-side VOD recording for JSMPEG (taps the relay WebSocket, zero delay to live)
-            const recMode = await db.resolveStreamRecordingMode(stream);
-            if (stream.is_live && recMode !== 'none' && !recorder.isRecording(stream.id)) {
-                recorder.startRecording(stream.id, 'jsmpeg', {
-                    streamKey: msKey,
-                    videoPort: endpoint.videoPort,
-                }, { mode: recMode });
-            }
+            // The recording starts at the publisher's first media (recorder.startOnJsmpegMedia), not here.
+            endpoint = jsmpegRelay.getChannelInfo(msKey) || await jsmpegRelay.createChannel(msKey);
 
             const jsmpegOrigin = new URL(config.jsmpeg.publicUrl || `http://${hostname}`);
             const videoUrl = new URL(`${msKey}/640/480/`, jsmpegOrigin);
@@ -2936,6 +2932,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
         res.json({ endpoint, stream_key: msKey });
     } catch (err) {
         console.error('[Streaming]', err.message);
+        if (err.status === 503) return res.status(503).json({ error: err.message });
         res.status(500).json({ error: 'Failed to get endpoint' });
     }
 });
