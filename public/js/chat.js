@@ -5301,11 +5301,17 @@ function ctxGlobalBan(username, userId) {
         .catch(e => toast(e.message || 'Ban failed', 'error'));
 }
 
+// A guest's address lookup. A guest label (Guest-XXXXX) names a guest in this room only, so it goes with the room.
+function anonIpPath(anonName) {
+    const room = chatStreamId ? `?stream_id=${encodeURIComponent(chatStreamId)}` : '';
+    return `/mod/ip/anon/${encodeURIComponent(anonName)}${room}`;
+}
+
 function ctxGlobalBanAnon(anonName) {
     dismissContextMenu();
     if (!confirm(`⚠️ GLOBAL BAN: Ban ${anonName} from the entire site? This will IP-ban them and all associated accounts.`)) return;
     // Look up anon IP first, then ban-all on that IP
-    api(`/mod/ip/anon/${encodeURIComponent(anonName)}`)
+    api(anonIpPath(anonName))
         .then(data => {
             if (!data.current_ip) {
                 toast('Could not determine IP for this anonymous user.', 'error');
@@ -5537,7 +5543,7 @@ async function ctxAdminTools(username, userId, anonId) {
     try {
         let data;
         if (isAnon) {
-            data = await api(`/mod/ip/anon/${encodeURIComponent(anonId || username)}`);
+            data = await api(anonIpPath(anonId || username));
             renderAdminToolsAnon(content.querySelector('.admin-tools-body'), data, username);
         } else {
             data = await api(`/mod/ip/user/${encodeURIComponent(userId)}`);

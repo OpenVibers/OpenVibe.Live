@@ -490,7 +490,9 @@ router.post('/delete-user-messages', async (req, res) => {
             : anonId ? ['delete-anon-messages', { anon_id: anonId }] : ['delete-relay-messages', { username: String(relay_username) }];
         const scoped = { stream_id: scopedStreamId ? parseInt(scopedStreamId) : undefined, deleted_by: req.user.id };
         const r = await delivery.moderate(action, { ...subject, ...scoped });
-        const ids = (r && Array.isArray(r.ids)) ? r.ids : [];
+        // Chat answers the ids it deleted; no answer (down, refused, timed out) is not "0 deleted": the lines are still up.
+        if (!r || !Array.isArray(r.ids)) return res.status(503).json({ error: 'Chat did not confirm the deletion' });
+        const ids = r.ids;
 
         const target = user_id ? `user ${user_id}` : anonId ? `anon ${anonId}` : `relay ${relay_username}`;
         // The audit keeps the anon id; the moderator's answer names whom they picked (a label stays a label).
@@ -762,12 +764,21 @@ router.get('/ip/user/:userId', permissions.requireGlobalMod, async (req, res) =>
 // ── Get IP info for an anon ──────────────────────────────────
 router.get('/ip/anon/:anonId', permissions.requireGlobalMod, async (req, res) => {
     try {
-        const anonId = req.params.anonId;
+        let anonId = req.params.anonId;
+        // A guest label (Guest-XXXXX) names a guest in one room today: the guest in that room now (?stream_id=), as
+        // Ban from stream and Delete all messages find it. Without a room, or with no one behind it there, a 404.
+        let anonClient = null;
+        if (delivery.isGuestLabel(anonId)) {
+            const streamId = parseInt(req.query.stream_id);
+            anonClient = streamId ? delivery.findClientByAnonId(anonId, streamId) : null;
+            if (!anonClient) return res.status(404).json({ error: `${anonId} is not in this chat now` });
+            anonId = anonClient.anonId;
+        }
         const latest = await db.getLatestIpForAnon(anonId);
         const linked = await db.getLinkedAccountsByAnon(anonId);
 
         // Try to find their live IP from connected clients
-        const anonClient = delivery.findClientByAnonId(anonId);
+        if (!anonClient) anonClient = delivery.findClientByAnonId(anonId);
         const liveIp = anonClient?.ip || null;
         const currentIp = liveIp || latest?.ip_address || null;
 

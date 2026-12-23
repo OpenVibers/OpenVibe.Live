@@ -28,6 +28,14 @@ assert.strictEqual(isGuestLine({ username: 'Guest-7Q4KMX' }), false);
 const chatJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'chat.js'), 'utf8');
 assert.match(chatJs, /const isAnon = displayName\.startsWith\('anon'\) \|\| OpenVibeChat\.isGuestLine\(msg\);/, 'the chat line marks a label line data-anon');
 assert.match(fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'), 'utf8'), /const isAnon=OpenVibeChat\.isGuestLine\(m\);/, 'the kiosk too');
+// Ban from site and Admin Tools look a guest's address up with the room, so a label can be found (chat.js anonIpPath).
+const anonIpSrc = chatJs.match(/^function anonIpPath\(anonName\) \{[\s\S]*?^\}/m);
+assert.ok(anonIpSrc, 'chat.js has anonIpPath');
+const anonIpPath = (room, name) => vm.runInNewContext(`${anonIpSrc[0]}; anonIpPath(name)`, { chatStreamId: room, name });
+assert.strictEqual(anonIpPath(42, 'Guest-7Q4KM'), '/mod/ip/anon/Guest-7Q4KM?stream_id=42');
+assert.strictEqual(anonIpPath(null, 'anon9'), '/mod/ip/anon/anon9');
+assert.match(chatJs.match(/^function ctxGlobalBanAnon\(anonName\) \{[\s\S]*?^\}/m)[0], /api\(anonIpPath\(anonName\)\)/, 'Ban from site uses it');
+assert.match(chatJs, /data = await api\(anonIpPath\(anonId \|\| username\)\);/, 'Admin Tools uses it');
 
 (async () => {
     const db = require('../server/db/database');
@@ -79,13 +87,13 @@ assert.match(fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'),
     app.use('/api/mod', require('../server/admin/mod-routes'));
     const server = http.createServer(app).listen(0);
     const call = (p, user, body) => new Promise((resolve, reject) => {
-        const req = http.request({ port: server.address().port, path: p, method: 'POST', headers: { 'content-type': 'application/json', 'x-test-user': String(user) } }, (res) => {
+        const req = http.request({ port: server.address().port, path: p, method: body === undefined ? 'GET' : 'POST', headers: { 'content-type': 'application/json', 'x-test-user': String(user) } }, (res) => {
             let text = '';
             res.on('data', (c) => { text += c; });
             res.on('end', () => resolve({ status: res.statusCode, text, json: JSON.parse(text || 'null') }));
         });
         req.on('error', reject);
-        req.end(JSON.stringify(body));
+        req.end(body === undefined ? undefined : JSON.stringify(body));
     });
     const bansOf = (sid) => raw.prepare('SELECT stream_id, anon_id, ip_address, banned_by FROM bans WHERE stream_id = ? ORDER BY id').all(sid);
 
@@ -125,6 +133,32 @@ assert.match(fs.readFileSync(path.join(__dirname, '..', 'public', 'kiosk.html'),
         r = await call('/api/mod/delete-user-messages', gmod, { anon_id: 'anon12' });
         assert.strictEqual(r.status, 200);
         assert.deepStrictEqual(moderated.pop(), { action: 'delete-anon-messages', anon_id: 'anon12', stream_id: undefined, deleted_by: gmod });
+
+        // 5. Chat does not answer the delete (down, refused, timed out): not "Deleted 0", the lines are still up.
+        const moderate = delivery.moderate;
+        delivery.moderate = async () => null;
+        const auditsBefore = audited.length;
+        r = await call('/api/mod/delete-user-messages', host1, { stream_id: s1, anon_id: 'Guest-7Q4KM' });
+        assert.strictEqual(r.status, 503, r.text);
+        assert.strictEqual(r.json.error, 'Chat did not confirm the deletion');
+        assert.strictEqual(audited.length, auditsBefore, 'nothing is audited as deleted');
+        delivery.moderate = async () => ({ ok: true });
+        assert.strictEqual((await call('/api/mod/delete-user-messages', gmod, { anon_id: 'anon12' })).status, 503, 'an answer with no ids is no answer');
+        delivery.moderate = moderate;
+
+        // 6. Staff's address lookup (Ban from site, Admin Tools): a label in its room, like the ban and the delete.
+        r = await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`, gmod);
+        assert.strictEqual(r.status, 200, r.text);
+        assert.strictEqual(r.json.current_ip, '203.0.113.9', 'the guest behind the label, found in its room');
+        assert.strictEqual(r.json.anon_id, 'anon9');
+        r = await call('/api/mod/ip/anon/Guest-7Q4KM', gmod);
+        assert.strictEqual(r.status, 404, 'a label without a room names no one');
+        assert.strictEqual(r.json.error, 'Guest-7Q4KM is not in this chat now');
+        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s2}`, gmod)).status, 404, 'nor in another room');
+        assert.strictEqual((await call(`/api/mod/ip/anon/Guest-7Q4KM?stream_id=${s1}`, host1)).status, 403, 'still staff only');
+        r = await call('/api/mod/ip/anon/anon12', gmod);
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(r.json.current_ip, '203.0.113.12', 'an anon id works as before, in any room');
         console.log('guest-label-moderation: ok');
     } finally {
         server.close();
