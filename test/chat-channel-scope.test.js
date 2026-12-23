@@ -61,7 +61,7 @@ function load({ streaming = false, overrides = {} } = {}) {
         get: (t, k) => (k in t ? t[k] : () => undefined),
         set: (t, k, v) => { t[k] = v; return true; },
     });
-    const run = new Function('scope', `with (scope) { ${fn('initChat')}\n${fn('destroyChat')}\n return { initChat, destroyChat }; }`);
+    const run = new Function('scope', `with (scope) { ${fn('_chatIsScrollPart')}\n${fn('_chatRowCount')}\n${fn('initChat')}\n${fn('destroyChat')}\n return { initChat, destroyChat }; }`);
     return { ...run(scope), state, sent, FakeWS };
 }
 
@@ -114,6 +114,7 @@ function load({ streaming = false, overrides = {} } = {}) {
         const box = {
             innerHTML: '', children: [],
             get firstChild() { return this.children[0] || null; },
+            get childNodes() { return this.children; },
             appendChild(n) {
                 if (n._parent) { const i = n._parent.children.indexOf(n); if (i >= 0) n._parent.children.splice(i, 1); }
                 n._parent = box; box.children.push(n);
@@ -144,6 +145,77 @@ function load({ streaming = false, overrides = {} } = {}) {
     assert.strictEqual(state._chatRejoinGen, genAfterRejoin, 'same-stream early init leaves the catch-up generation alone');
     assert.strictEqual(sent.length, sentAfterRejoin, 'no second join for the same stream');
     assert.deepStrictEqual(calls, [[502, newBox]], 'catch-up not restarted or cancelled');
+}
+
+// A list wearing Shared ov-scroll (data-ov-scroll="overlay end": Global chat, the broadcast page's chat) also holds the
+// scroll's rail and its "Jump to the end" button. They are not rows: a transplant moves only the rows (the parts stay
+// with their own list), and a list holding only them is empty, so its history is fetched.
+{
+    const cls = (...names) => ({ contains: (c) => names.includes(c) });
+    const host = (children) => {
+        const box = {
+            innerHTML: '', children: [], classList: cls('ovs-host', 'ovs-overlay'),
+            get childNodes() { return this.children; },
+            querySelectorAll(sel) {
+                assert.strictEqual(sel, ':scope > .ovs-rail, :scope > .ovs-end');
+                return this.children.filter((n) => n.classList && (n.classList.contains('ovs-rail') || n.classList.contains('ovs-end')));
+            },
+            appendChild(n) {
+                if (n._parent) { const i = n._parent.children.indexOf(n); if (i >= 0) n._parent.children.splice(i, 1); }
+                n._parent = box; box.children.push(n);
+            },
+        };
+        for (const n of children) box.appendChild(n);
+        return box;
+    };
+    const parts = () => [{ kind: 'rail', classList: cls('ovs-rail') }, { kind: 'jump', classList: cls('ovs-end') }];
+    const rejoin = (oldBox, newBox) => {
+        const calls = [];
+        const { initChat, state, FakeWS } = load({ overrides: {
+            getChatRenderTargetId: () => 'new-chat',
+            document: { getElementById: (id) => (id === 'old-chat' ? oldBox : id === 'new-chat' ? newBox : null) },
+            getChatEl: () => ({ messages: newBox }),
+            _catchUpRejoinedStream: (sid, box) => { calls.push(['catch-up', sid, box]); return Promise.resolve(); },
+            hydrateActiveChatHistory: (sid, o) => { calls.push(['hydrate', sid, o]); return Promise.resolve(); },
+        } });
+        const ws = new FakeWS('wss://same-channel');
+        ws.readyState = FakeWS.OPEN;
+        Object.assign(state, { chatWs: ws, chatStreamId: 501, chatChannelUserId: 1, chatRenderTargetId: 'old-chat', _chatActive: true });
+        initChat(502, 1);
+        return calls;
+    };
+    // The studio's chat (an ov-scroll list) to the channel page: the rows move, its rail and Jump stay home.
+    const [rail, row, jump] = [parts()[0], { kind: 'row' }, parts()[1]];
+    const studio = host([rail, row, jump]);
+    const channel = host(parts());
+    const calls = rejoin(studio, channel);
+    assert.deepStrictEqual(channel.children.map((n) => n.kind), ['rail', 'jump', 'row'], 'only the rows are transplanted');
+    assert.deepStrictEqual(studio.children.map((n) => n.kind), ['rail', 'jump'], 'the old list keeps its own scroll parts');
+    assert.deepStrictEqual(calls.map((c) => c[0]), ['catch-up']);
+    // Nothing on screen but the scroll parts, on either side: the new surface fetches its history.
+    const empty = host(parts());
+    assert.deepStrictEqual(rejoin(host(parts()), empty).map((c) => [c[0], c[2] && c[2].clear]), [['hydrate', true]],
+        'a list holding only its scroll parts is empty: history is fetched');
+    assert.deepStrictEqual(empty.children.map((n) => n.kind), ['rail', 'jump'], 'and no other list\'s parts arrive');
+}
+// The same stream, already connected: a list with only its scroll parts in it still fetches its history.
+{
+    const cls = (...names) => ({ contains: (c) => names.includes(c) });
+    const list = {
+        children: [{ classList: cls('ovs-rail') }, { classList: cls('ovs-end') }], classList: cls('ovs-host'),
+        querySelectorAll() { return this.children; },
+    };
+    const calls = [];
+    const { initChat, state, FakeWS } = load({ overrides: {
+        getChatRenderTargetId: () => 'global-chat-messages',
+        getChatEl: () => ({ messages: list }),
+        hydrateActiveChatHistory: (sid, o) => { calls.push([sid, o]); return Promise.resolve(); },
+    } });
+    const ws = new FakeWS('wss://global');
+    ws.readyState = FakeWS.OPEN;
+    Object.assign(state, { chatWs: ws, chatStreamId: null, chatRenderTargetId: 'global-chat-messages', _chatActive: true });
+    initChat(null);
+    assert.deepStrictEqual(calls, [[null, { clear: true }]], 'an open socket with an empty (scroll parts only) list hydrates');
 }
 
 // The callers that reopen a chat pass its channel on: the broadcast page (its own channel), the re-auth reconnect and

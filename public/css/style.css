@@ -2936,6 +2936,8 @@ html[data-ov-motion=off] .ov-rail-track{scroll-behavior: auto}
 }
 .chat-new-msgs-indicator:hover { opacity: 0.85; }
 .chat-new-msgs-indicator i { font-size: 0.7rem; }
+/* While it shows, a list's Shared ov-scroll "Jump to the end" steps aside: one button back to the newest (chat.js). */
+.chat-new-below > .ovs-end { display: none; }
 
 /* ── Cross-feed messages (global/other streams in stream chat) ── */
 .chat-msg-crossfeed {

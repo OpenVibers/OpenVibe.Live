@@ -23,7 +23,8 @@ const start = src.indexOf('const _CHAT_EV_LIVE_RE');
 const end = src.indexOf('function _deployCss()');
 assert.ok(start > 0 && end > start, 'the event-card code is in chat.js');
 const parseSlice = src.slice(src.indexOf('function _parseMsgTime('), src.indexOf('function _parseMsgTime(') + 400);
-const slice = parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3) + src.slice(start, end);
+const rows = src.slice(src.indexOf('/* ── Chat rows beside the Shared scroll parts ── */'), src.indexOf('/* ── end of chat rows beside the Shared scroll parts ── */'));
+const slice = parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3) + rows + src.slice(start, end);
 const html = `<!doctype html><html><head><meta charset="utf-8"></head><body>
 <div id="chat"></div>
 <script>

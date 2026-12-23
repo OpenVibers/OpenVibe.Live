@@ -1485,16 +1485,48 @@ function _chatCacheEdit(id, message) {
     try { localStorage.setItem(_chatCacheKey(c.room), JSON.stringify(c.entry)); } catch { /* cache is optional */ }
 }
 
+/* ── Chat rows beside the Shared scroll parts ── */
+/* A list with data-ov-scroll="overlay end" (Global chat, the broadcast page's chat) also holds Shared ov-scroll's own
+   parts: its rail kept first and its "Jump to the end" button kept last. They are not chat rows: the last row, the
+   number of rows and the oldest row skip them, or a new row never groups with the one before it, an empty list counts
+   as two rows, and a trim takes the rail. */
+function _chatIsScrollPart(node) {
+    return !!(node && node.classList && (node.classList.contains('ovs-rail') || node.classList.contains('ovs-end')));
+}
+function _chatLastRow(container) {
+    let node = container ? container.lastElementChild : null;
+    while (node && _chatIsScrollPart(node)) node = node.previousElementSibling;
+    return node;
+}
+function _chatRowCount(container) {
+    if (!container) return 0;
+    const n = container.children.length;
+    return container.classList && container.classList.contains('ovs-host')
+        ? n - container.querySelectorAll(':scope > .ovs-rail, :scope > .ovs-end').length : n;
+}
+/** Remove the oldest `count` rows (not the scroll parts). */
+function _chatDropOldest(container, count) {
+    let node = container.firstChild;
+    for (let i = 0; i < count && node; i++) {
+        while (node && _chatIsScrollPart(node)) node = node.nextSibling;
+        if (!node) break;
+        const next = node.nextSibling;
+        container.removeChild(node);
+        node = next;
+    }
+}
+/* ── end of chat rows beside the Shared scroll parts ── */
+
 /**
  * Remove the oldest rows past `max`. Only a reader who has scrolled back needs the offset given back,
  * and that is measured once for the whole batch rather than per row.
  */
 function _chatTrim(container, max) {
-    const extra = container.children.length - max;
+    const extra = _chatRowCount(container) - max;
     if (extra <= 0) return;
     const keep = !_chatPinned;
     const before = keep ? container.scrollHeight : 0;
-    for (let i = 0; i < extra; i++) container.removeChild(container.firstChild);
+    _chatDropOldest(container, extra);
     if (keep) container.scrollTop = Math.max(0, container.scrollTop - (before - container.scrollHeight));
 }
 
@@ -1568,11 +1600,12 @@ function initChat(streamId, channelUserId = null) {
         // History continuity: transplant the already-rendered messages into the new
         // container instead of clearing + refetching (no skeleton, no jump).
         const nextMsgs = nextTargetId ? document.getElementById(nextTargetId) : null;
-        if (nextMsgs && prevMsgs && nextMsgs !== prevMsgs && prevMsgs.children.length) {
+        if (nextMsgs && prevMsgs && nextMsgs !== prevMsgs && _chatRowCount(prevMsgs)) {
             nextMsgs.innerHTML = '';
-            while (prevMsgs.firstChild) nextMsgs.appendChild(prevMsgs.firstChild);
+            // The rows move; a list's own Shared ov-scroll parts stay with it.
+            for (const node of Array.from(prevMsgs.childNodes)) if (!_chatIsScrollPart(node)) nextMsgs.appendChild(node);
             _catchUpRejoinedStream(streamId, nextMsgs).catch(() => { });
-        } else if (nextMsgs && !nextMsgs.children.length) {
+        } else if (nextMsgs && !_chatRowCount(nextMsgs)) {
             hydrateActiveChatHistory(streamId, { clear: true }).catch(() => { });
         } else if (nextMsgs) {
             // The same surface (or transplanted scrollback): catch up the new part without clearing it.
@@ -1597,7 +1630,7 @@ function initChat(streamId, channelUserId = null) {
         if (chatWs.readyState === WebSocket.OPEN || chatWs.readyState === WebSocket.CONNECTING) {
             const { messages } = getChatEl();
             const targetChanged = nextTargetId && nextTargetId !== chatRenderTargetId;
-            const needsHydrate = chatWs.readyState === WebSocket.OPEN && (!messages || !messages.children.length);
+            const needsHydrate = chatWs.readyState === WebSocket.OPEN && (!messages || !_chatRowCount(messages));
             if (targetChanged) _chatRejoinGen++;   // only a real surface change invalidates a catch-up
             chatRenderTargetId = nextTargetId;
             if (targetChanged || needsHydrate) {
@@ -2644,7 +2677,7 @@ function _friendlyHides(msg) {
 /** Append a folded row: consecutive folded rows share one "N hidden" line. */
 function _friendlyAppend(container, el) {
     el.classList.add('chat-friendly-hidden');
-    let group = container.lastElementChild;
+    let group = _chatLastRow(container);
     if (!group || !group.classList.contains('chat-friendly-group') || group.classList.contains('is-open')) {
         group = document.createElement('div');
         group.className = 'chat-friendly-group';
@@ -3825,7 +3858,7 @@ function renderStreamEventCard(ev, opts = {}) {
     const at = when instanceof Date && !isNaN(when) ? when.getTime() : Date.now();
     const showTime = !!chatSettings.showTimestamps || !!opts.isGlobal;
     const timeText = () => { const d = new Date(at); const o = chatSettings.timestampFormat === '24h' ? { hour: 'numeric', minute: '2-digit', hour12: false } : { hour: 'numeric', minute: '2-digit' }; try { return ovDateText(d, [], o); } catch { return d.toLocaleTimeString([], o); } };
-    const last = container.lastElementChild;
+    const last = _chatLastRow(container);
     let card = null;
     if (last && last.classList && last.classList.contains('chat-stream-ev')) {
         const lastAt = Number(last.dataset.lastAt || 0);
@@ -6132,11 +6165,18 @@ function _showChatNewMessagesIndicator() {
     }
     indicator.innerHTML = `<i class="fa-solid fa-arrow-down"></i> ${_chatUnreadCount} new message${_chatUnreadCount !== 1 ? 's' : ''}`;
     indicator.style.display = 'flex';
+    // One way back to the newest: while this says how many are below, Shared ov-scroll's "Jump to the end" in the same
+    // list steps aside (style.css .chat-new-below), and a keyboard on it moves here rather than falling to the page.
+    const jump = container.querySelector(':scope > .ovs-end');
+    const hadFocus = !!jump && document.activeElement === jump;
+    container.classList.add('chat-new-below');
+    if (hadFocus) { try { indicator.focus({ preventScroll: true }); } catch { /* */ } }
 }
 
 function _hideChatNewMessagesIndicator() {
     const { messages: container } = getChatEl();
     if (!container) return;
+    container.classList.remove('chat-new-below');
     const indicator = container.parentElement?.querySelector('.chat-new-msgs-indicator');
     if (indicator) indicator.style.display = 'none';
 }
@@ -6285,7 +6325,8 @@ function _handleGlobalFeedMessage(msg) {
         _onNewChatMessageWhileScrolledUp();
     }
     // Trim old messages
-    while (container.children.length > 500) container.removeChild(container.firstChild);
+    const extra = _chatRowCount(container) - 500;
+    if (extra > 0) _chatDropOldest(container, extra);
 }
 
 // Build a cross-feed (.chat-msg-crossfeed) element — shared by the live global feed
