@@ -58,7 +58,9 @@ function normalizeTurnsUrl(raw) {
     const authority = m[2];
     const query = m[3] || '';
     if (!isUsableTurnAuthority(authority) || !isUsableTurnQuery(query)) return '';
-    return 'turns:' + authority + query;
+    // Firefox refuses an upper-case transport (?transport=TCP) and with it the whole list, where Chromium
+    // takes it: the value goes out in lower case, the one form every browser takes.
+    return 'turns:' + authority + query.toLowerCase();
 }
 
 /** A TURN authority a browser accepts: host[:port]. Chromium refuses the whole list for a port that
@@ -91,7 +93,8 @@ function isUsableTurnAuthority(authority) {
 
 /** A TURN URL may carry one transport parameter. Chromium refuses any other key, a repeated
  * transport or an empty value ("is not a valid stun or turn URL"), and it reads the key and the
- * value with different care: the key is exact, the value is not. */
+ * value with different care: the key is exact, the value is not (Firefox's value is exact: see
+ * normalizeTurnsUrl). */
 function isUsableTurnQuery(query) {
     if (!query) return true;
     const m = /^([^=]+)=(.*)$/.exec(query.replace(/^\?/, ''));

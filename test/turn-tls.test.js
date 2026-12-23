@@ -36,6 +36,13 @@ process.env.TURN_TLS_URL = 'turns://turn.example.org:443';
 e = turn.turnEntries(config.turn.url, 'u7');
 assert.strictEqual(e[2].urls, 'turns:turn.example.org:443', 'the // form is normalized');
 
+// Firefox refuses ?transport=TCP (and with it the whole list, so a broadcaster's send transport, which has
+// no retry, fails); Chromium takes it. The server sends the lower-case form every browser takes.
+assert.strictEqual(turn.normalizeTurnsUrl('turns:turn.example.org:443?transport=TCP'), 'turns:turn.example.org:443?transport=tcp',
+    'an upper-case transport goes out in lower case');
+assert.strictEqual(turn.turnEntries(config.turn.url, 'u7', 'TURNS:turn.example.org:443?transport=Udp')[2].urls, 'turns:turn.example.org:443?transport=udp',
+    'the TLS entry in the list carries the lower-case transport');
+
 // A turn: URL is not a TLS URL: refused, so the list never carries the plain TURN twice.
 process.env.TURN_TLS_URL = 'turn:turn.example.org:3478';
 assert.strictEqual(turn.turnEntries(config.turn.url, 'u7').length, 2, 'TURN_TLS_URL must be a turns: URL');
