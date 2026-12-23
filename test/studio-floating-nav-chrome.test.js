@@ -6,6 +6,8 @@
  *
  *   - Go live page: the Go Live bar sits whole above the app bar, clear of the Dock's bubble, and its buttons take
  *     their own taps; nothing on the page stays under the bar, the app bar or the navbar at every scroll position.
+ *   - Private test (Test privately, _glTestPrivately with the card's camera on): opened while the bubble is up, no piece
+ *     of the app's navigation is over its controls; ended, the bubble is back under the navbar.
  *   - Live studio: an inert, authorized synthetic session (the owner's own live stream row, a canvas camera with no
  *     microphone, handed to the page's own resumeStreamView; nothing is sent, no stream starts) opens the studio while
  *     the bubble is still up. No piece of the app's navigation is drawn over a studio control, its "No microphone"
@@ -146,6 +148,34 @@ async function phone(browser, srv, keys, who, width, height, writes) {
             const sweep = JSON.parse(await ready.evaluate(SWEEP, 30000));
             assert.ok(sweep.checked > 10, `${w}: the sweep saw the page's controls (${sweep.checked})`);
             assert.deepStrictEqual(sweep.never, [], `${w}: every control on the Go live page can be scrolled clear of the bars`);
+
+            // ── The private test, opened under the Dock's bubble (its own rule in broadcast.css, body.bc-testing) ──
+            const tst = JSON.parse(await ready.evaluate(`(async () => {
+                const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 360;
+                const g = canvas.getContext('2d'); setInterval(() => { g.fillStyle = '#356'; g.fillRect(0, 0, 640, 360); }, 50);
+                _glPv.stream = canvas.captureStream(15);   // the card's camera, as the preview leaves it
+                _glTestPrivately();
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                ${BOX}
+                const targets = [...document.querySelectorAll('#bcs-test button, #bcs-test .bcs-pill, #bcs-test .bcs-live')]
+                    .filter(box).map((e) => [e.dataset.act || e.textContent.trim().slice(0, 30) || e.className, box(e), takes(e)]);
+                return JSON.stringify({ on: document.body.classList.contains('bc-testing'), bubble: !!document.querySelector('.ovnav-callout'), nav, targets }); })()`, 15000));
+            assert.ok(tst.on, `${w}: the private test is up`);
+            assert.ok(tst.bubble, `${w}: the Dock's bubble is still in the page while the private test opens`);
+            for (const want of ['End test', 'flip', 'mic', 'cam', 'more', 'Go live now']) {
+                assert.ok(tst.targets.some(([id]) => id === want), `${w}: ${want} is in the private test (${tst.targets.map(([id]) => id).join(', ')})`);
+            }
+            for (const [id, b, took] of tst.targets) {
+                for (const [what, n] of tst.nav) assert.ok(!overlap(b, n), `${w}: ${what} (${px(n)}) is drawn over the private test's ${id} (${px(b)})`);
+                assert.strictEqual(took, true, `${w}: the private test's ${id} takes its own tap (${took})`);
+            }
+            // Ended, the page is back with its navbar, and the bubble (still within its 6.5 s) under it, not over it.
+            await ready.evaluate("document.querySelector('#bcs-test .bcs-end').click()");
+            await afterPaint(ready, ['.ovnav-callout']);
+            const back = JSON.parse(await ready.evaluate(`JSON.stringify((() => { ${BOX}
+                return { on: document.body.classList.contains('bc-testing'), bubble: box(document.querySelector('.ovnav-callout')), navbar: box(document.querySelector('.openvibe-navbar')) }; })())`));
+            assert.ok(!back.on, `${w}: the private test ended`);
+            assert.ok(back.navbar && back.bubble && back.bubble.t >= back.navbar.b, `${w}: the bubble is back under the navbar (${back.bubble && px(back.bubble)})`);
             await ready.close();
 
             // ── The live studio, opened under the Dock's bubble ──
