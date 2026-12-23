@@ -29,13 +29,15 @@ run('modal-top-layer-toast-chrome', 'toasts never take the taps meant for a dial
             }).map((b) => (b.textContent || b.id).trim().slice(0, 24));
         return { missed, shown: t.matches(':popover-open') && t.children.length === 2 && box.top >= 0 && box.bottom <= innerHeight,
             overCard: box.left < card.right && box.right > card.left && box.top < card.bottom && box.bottom > card.top,
-            through: t.classList.contains('ov-toast-through'), top: Math.round(box.top) };
+            through: t.classList.contains('ov-toast-through'), top: Math.round(box.top), boxH: Math.round(box.height),
+            cardTop: Math.round(card.top), cardH: Math.round(card.height) };
     })()`);
 
     step('a tall dialog with no room for the toasts');
     let q = await fresh();
     await size(q, phone ? 664 : 720);
     let r = await look(q);
+    const tall = r;   // where the toasts sit unmoved, and their box's and the card's heights at this width
     assert.deepEqual(r.missed, [], `${w}: every button of the dialog is what the pointer meets, toasts or not: ${JSON.stringify(r)}`);
     assert.ok(r.shown, `${w}: the toasts are still in sight above the dialog: ${JSON.stringify(r)}`);
     if (phone) assert.ok(r.overCard && r.through, `${w}: with no room they stay over the card and let the taps through: ${JSON.stringify(r)}`);
@@ -45,10 +47,16 @@ run('modal-top-layer-toast-chrome', 'toasts never take the taps meant for a dial
     assert.equal(await q.evaluate(`document.getElementById('modal-overlay').classList.contains('show')`), false, `${w}: the × closes the dialog under a toast`);
 
     if (phone) {
+        // 12-23 review: a fixed 844 px window put the card's top 7 px inside the toasts here and under them on hosted CI,
+        // whose fonts make the toasts shorter, so there the toasts never met the card and stayed put (as they should).
+        // The window's height comes from what was measured above: the card (centred) starts halfway between the least
+        // room the toasts need above it and the bottom of their unmoved box, so they meet the card and have room above.
+        const cardTop = tall.boxH + Math.round((16 + tall.top) / 2);
         step('room above the dialog');
         q = await fresh();
-        await size(q, 844);
+        await size(q, tall.cardH + 2 * cardTop);
         r = await look(q);
+        assert.ok(r.cardTop >= tall.boxH + 16 && r.cardTop < tall.top + tall.boxH, `${w}: the card starts where the unmoved toasts would cover it, with room for them above: ${JSON.stringify({ tall, r })}`);
         assert.deepEqual(r.missed, [], `${w}: every button of the dialog is what the pointer meets: ${JSON.stringify(r)}`);
         assert.ok(r.shown && !r.overCard && !r.through && r.top === 8, `${w}: with room above the card the toasts move there and keep their clicks: ${JSON.stringify(r)}`);
     }
