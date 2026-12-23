@@ -194,6 +194,33 @@ const session = (streamId, destId) => ({
         assert.equal(manager._ingestRefreshedAt.has('901:5'), false, `Stop while reading the ${step}: the next Start refreshes the ingest`);
         assert.equal(manager.sessions.size, 0);
     }
+
+    // Start, Stop and Start again while the platform is still answering the first Start's ingest refresh: the refresh
+    // is this go-live's (it is marked done for 30 minutes), so the new Start pushes the key it brings back, never the
+    // stored one it replaces. Before, the new Start skipped the refresh and pushed the stale stored key.
+    for (const outcome of ['answers', 'fails']) {
+        manager._ingestRefreshedAt = new Map(); ingest = null;
+        let fail = null;
+        require('../server/integrations/platform-oauth').resolveIngestForConnection = () => new Promise((resolve, reject) => { ingest = resolve; fail = reject; });
+        const firstStart = fetch(`${base}/destinations/5/start`, { method: 'POST' }).then((r) => r.json());
+        for (let i = 0; i < 5 && !ingest; i++) await settle();
+        const firstIngest = ingest, firstFail = fail; ingest = null;
+        assert.ok(firstIngest, 'the first Start is asking the platform for the ingest');
+        await (await fetch(`${base}/destinations/5/stop`, { method: 'POST' })).json();
+        const againStart = fetch(`${base}/destinations/5/start`, { method: 'POST' }).then((r) => r.json());
+        await settle(); await settle();
+        assert.equal(ingest, null, 'the platform is asked once per go-live');
+        if (outcome === 'answers') firstIngest({ server_url: 'rtmp://ingest.example/app', stream_key: 'fresh' });
+        else firstFail(new Error('HTTP 503'));
+        const [one, two] = await Promise.all([firstStart, againStart]);
+        assert.equal(one.attempt, null, 'the stopped Start made no attempt');
+        assert.ok(two.attempt > 0, 'the Start after the Stop starts');
+        assert.equal(manager.sessions.size, 1);
+        assert.equal(manager.sessions.get('901:5').destination.stream_key, outcome === 'answers' ? 'fresh' : 'k5',
+            outcome === 'answers' ? 'the new Start pushes the key the refresh brought back' : 'a failed refresh falls back to the stored key');
+        assert.equal(manager._ingestRefreshing.size, 0, 'nothing left in flight');
+        manager.stopAllForStream(901);
+    }
     http.close();
 
     // ── Page ──

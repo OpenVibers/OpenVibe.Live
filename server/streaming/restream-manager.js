@@ -2296,7 +2296,14 @@ class RestreamManager extends EventEmitter {
         this._ingestRefreshedAt = this._ingestRefreshedAt || new Map();
         const rkey = `${streamId || 0}:${destination.id}`;
         const REFRESH_TTL = 30 * 60 * 1000;
-        if (Date.now() - (this._ingestRefreshedAt.get(rkey) || 0) < REFRESH_TTL) return destination;
+        this._ingestRefreshing = this._ingestRefreshing || new Map();
+        if (Date.now() - (this._ingestRefreshedAt.get(rkey) || 0) < REFRESH_TTL) {
+            // This go-live's refresh may still be out: a Start stopped while the platform was answering leaves it
+            // running, and a new Start then must push the key it brings back, not the stored one it is replacing.
+            const inflight = this._ingestRefreshing.get(rkey);
+            const fresh = inflight ? await inflight.catch(() => null) : null;
+            return fresh ? { ...destination, ...fresh } : destination;
+        }
         const marked = Date.now();
         this._ingestRefreshedAt.set(rkey, marked); // mark now so restarts don't re-run it
         // Opportunistic cleanup of old entries.
@@ -2314,13 +2321,21 @@ class RestreamManager extends EventEmitter {
                 return destination;
             }
             const title = (stream && stream.title) || destination.name || 'OpenVibe.Live';
-            const ingest = await platformOAuth.resolveIngestForConnection(conn, { title });
-            if (ingest && ingest.stream_key) {
+            const refresh = (async () => {
+                const ingest = await platformOAuth.resolveIngestForConnection(conn, { title });
+                if (!ingest || !ingest.stream_key) return null;
                 await db.updateRestreamDestination(destination.id, {
                     server_url: ingest.server_url, stream_key: ingest.stream_key, connection_id: conn.id,
                 });
                 console.log(`[Restream] Refreshed ${destination.platform} ingest from linked account for dest ${destination.id}`);
-                return { ...destination, server_url: ingest.server_url, stream_key: ingest.stream_key };
+                return { server_url: ingest.server_url, stream_key: ingest.stream_key };
+            })();
+            this._ingestRefreshing.set(rkey, refresh);
+            try {
+                const fresh = await refresh;
+                if (fresh) return { ...destination, ...fresh };
+            } finally {
+                if (this._ingestRefreshing.get(rkey) === refresh) this._ingestRefreshing.delete(rkey);
             }
         } catch (e) {
             console.warn(`[Restream] Could not refresh ${destination.platform} ingest from connection:`, e.message);
