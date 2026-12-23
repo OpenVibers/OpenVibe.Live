@@ -16,8 +16,8 @@
  *                                  reaches the PowerChat overlay: Stripe, PayPal and NOWPayments ones and Vibes-paid ones
  *                                  too (the subscribe route's own alert for one has the same id). The PowerChat id is
  *                                  always the Billing transaction's (billing:<transaction id>), so a redelivered or
- *                                  repeated alert is deduped by PowerChat. The overlay feed's alert never waits for
- *                                  PowerChat, which may be slow or rate-limited.
+ *                                  repeated alert is deduped by PowerChat. Nothing waits for PowerChat, which may be slow
+ *                                  or rate-limited: not the overlay feed's alert, not the answer to the delivery.
  *   settled site-routed tip        a PowerChat tip paid to the site account for a creator: the channel's celebration
  *                                  (chat line, sound, goal, tip history), as integrations/powerchat-webhook.js does
  *   entitlement renewal_insufficient_credit / renewal_failed / expired / grace_ended / stripe_not_renewed
@@ -88,32 +88,31 @@ async function plan(ev) {
                 if (!meta.renewal && p.provider) {
                     notify(subscriber, 'Subscribed! ⭐', `Your subscription to ${nameOf(streamer)} is active${until ? ` until ${until}` : ''}.`, `/u/${encodeURIComponent(subjectId(p.to_subject))}`);
                 }
-                // The two run side by side: PowerChat's retries (429 Retry-After waits) or an answer that never
-                // comes must not hold the overlay feed's alert.
-                const jobs = [];
+                // Not awaited: PowerChat's retries (429 Retry-After waits) or an answer that never comes must hold
+                // neither the overlay feed's alert nor the answer to this delivery (Events sends one delivery at a time
+                // per subscription and gives up after 10 s, so a held answer holds every Billing notice behind it).
+                // The receipt has committed, and forwardSubscription records its own failures.
                 if (toPowerchat) {
                     const pc = require('../integrations/powerchat-platform');
                     const tier = Number(meta.tier) >= 1 ? String(Math.round(Number(meta.tier))) : undefined;
-                    jobs.push(pc.forwardSubscription(streamer.id, {
+                    Promise.resolve().then(() => pc.forwardSubscription(streamer.id, {
                         subscriberName: nameOf(subscriber), externalId: pc.billingExternalId(p.transaction_id), isResub: !!meta.renewal,
                         ...(tier ? { tier } : {}),
-                    }));
+                    })).catch((e) => console.warn('[BillingEvents] PowerChat sub alert:', e.message));
                 }
                 // The overlay alert feed: "X subscribed", keyed by the Billing transaction. A Vibes-paid
                 // subscription is announced where it is bought (monetization/billing-actions.js), so only
                 // a provider subscription is announced here; a renewal is not a new subscription.
                 if (!meta.renewal && p.provider) {
-                    jobs.push(require('../overlay/overlay-alerts').emit({
+                    await require('../overlay/overlay-alerts').emit({
                         streamerId: streamer.id,
                         kind: 'sub',
                         who: { name: nameOf(subscriber), avatar: subscriber.avatar_url || null },
                         amount: null,
                         text: null,
                         naturalKey: `sub:${p.transaction_id}`,
-                    }));
+                    });
                 }
-                const failed = (await Promise.allSettled(jobs)).find((r) => r.status === 'rejected');
-                if (failed) throw failed.reason;
             };
         }
         if (p.type === 'donation' && p.provider === 'powerchat' && meta.route === 'site') {

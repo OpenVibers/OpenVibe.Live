@@ -364,16 +364,16 @@ async function subscribe(req, { streamer, provider, autoRenewRaw }) {
         const sub = out.subscription || {};
         if (!replayed) {
             // Sub alert on the streamer's PowerChat overlay, keyed by the Billing transaction (the same id
-            // Billing's settled event uses in billing-events.js, so a repeat of this alert is deduped).
-            try {
-                const pc = require('../integrations/powerchat-platform');
-                const txMeta = (out.transaction && out.transaction.metadata) || {};
-                await pc.forwardSubscription(streamer.id, {
-                    subscriberName: req.user.display_name || req.user.username || 'Someone',
-                    externalId: pc.billingExternalId(out.transaction ? out.transaction.id : sub.id), tier: String(txMeta.tier || sub.tier || 1),
-                    isResub: !!txMeta.renewal,
-                });
-            } catch { /* non-critical */ }
+            // Billing's settled event uses in billing-events.js, so a repeat of this alert is deduped). Not awaited:
+            // PowerChat's retries (429 Retry-After waits) or an answer that never comes must hold neither the overlay
+            // feed's alert nor the buyer's answer, whose Vibes are spent by now.
+            const pc = require('../integrations/powerchat-platform');
+            const txMeta = (out.transaction && out.transaction.metadata) || {};
+            Promise.resolve().then(() => pc.forwardSubscription(streamer.id, {
+                subscriberName: req.user.display_name || req.user.username || 'Someone',
+                externalId: pc.billingExternalId(out.transaction ? out.transaction.id : sub.id), tier: String(txMeta.tier || sub.tier || 1),
+                isResub: !!txMeta.renewal,
+            })).catch(() => { /* non-critical */ });
             // The overlay alert feed: "X subscribed", keyed by the same Billing transaction.
             try {
                 await require('../overlay/overlay-alerts').emit({
