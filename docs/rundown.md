@@ -119,7 +119,12 @@ the feed; until it exists (or when it is refused) the stream's own thumbnail is 
   stays counted at its ceiling; a later reported cost replaces that once. The month counts all three, so a picture
   whose storing failed, or a row later remade or deleted, still counts, and a replay is never counted twice. A cap that
   is reached leaves the row pending (or a picture waiting for its art) until the next month without using a try; the
-  row's own work in flight is still asked again, under its key and ceiling.
+  row's own work in flight is still asked again, under its key and ceiling. What the previous release adds to a done
+  row's cost during a deploy (it books no charge) counts too: the row's cost over its stream's measured charges.
+- **Words taken back are not sent.** Right before each ask (under the ledger's lock, and again before the network
+  route after a named ask failed) the job checks that the episode is still live (not deleted, taken down by staff or
+  kept out by its streamer) and the row still its claim's; if not, nothing is sent and the row fails as gone (at once,
+  or on its next turn).
 - **AI and Media.** The image is asked for through OpenVibe.AI's Exchange-compatible `POST /v1/images/generations`
   (model, size, `Idempotency-Key`), which routes the model the owner chose. When that route is not configured on the
   network yet, the job falls back once to the ordinary `ai.image` workflow; a later `AI_IMAGE_MODEL` turns it on

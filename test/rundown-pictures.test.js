@@ -620,6 +620,62 @@ setRun();
     art.framesOf = realFramesOf;
 }
 
+// ── AI-ROUTE-02 review of 7d88ad7f: the previous release beside this one, and words taken back while they wait ─
+{
+    setFrames({ state: 'none', why: 'no recording' });
+    await settings({ model: 'auto', monthly_cap_usd: 5 });
+    const fresh = async (word) => { const id = await stream(`Late ${word}`); await pictures.ensure({ id, user_id: goose }, { id: goose }, await writeEpisode(id, word), []); return id; };
+    const near = (p, q) => Math.abs(Number(p) - Number(q)) < 1e-9;
+    // N-1 (docs/deploy.md: a previous-release process may still work on the migrated database): this release asked once
+    // and the run failed (a charge of 0 for the stream), then the previous release made the picture and added its cost
+    // to the row, as it always did, with no charge. That cost is the month's too.
+    const n1 = await fresh('nminusone');
+    setRun(async () => ({ id: 'run_n1', status: 'failed', error: { code: 'provider.http', detail: 'the provider broke' } }));
+    assert.strictEqual((await pictures.tick({ force: true, streamId: n1 })).status, 'retry');
+    assert.strictEqual((await db.all('SELECT 1 FROM rundown_picture_charges WHERE stream_id = ?', [n1])).length, 1, 'this release booked it');
+    const beforeOld = (await pictures.spend()).usd;
+    await db.run("UPDATE rundown_pictures SET status = 'done', cost_usd = COALESCE(cost_usd, 0) + 0.04, media_url = 'https://openvibe.media/f/old.jpg', done_at = ov_now() WHERE stream_id = ?", [n1]);
+    assert.ok(near((await pictures.spend()).usd, beforeOld + 0.04), 'the previous release\'s picture counts against the cap: ' + JSON.stringify(await pictures.spend()));
+    // and a picture this release paid and counted is not counted twice by that fallback.
+    const n2 = await fresh('ledgered');
+    setRun(async () => ({ id: 'run_n2', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0.1 } }));
+    const beforeNew = (await pictures.spend()).usd;
+    assert.strictEqual((await pictures.tick({ force: true, streamId: n2 })).status, 'done');
+    setRun(async () => ({ id: 'run_n2b', status: 'succeeded', output: { images: [{ b64: fixtures.PNG_1X1 }] }, usage: { cost_usd: 0.2 } }));
+    await pictures.remake(n2);
+    assert.strictEqual((await pictures.tick({ force: true, streamId: n2 })).status, 'done');
+    assert.ok(near((await pictures.spend()).usd, beforeNew + 0.3), 'counted once: ' + JSON.stringify(await pictures.spend()));
+
+    // The streamer keeps themselves out of the Rundown while Media cuts the frames: the words are not sent.
+    const out1 = await fresh('optout');
+    setFrames(async () => {
+        await read.setOptOut(goose, true);
+        return { state: 'none', why: 'no recording' };
+    });
+    setRun(async () => { throw new Error('words taken back must not be sent'); });
+    resetCalls();
+    let o = await pictures.tick({ force: true, streamId: out1 });
+    assert.strictEqual(runCalls.length, 0, 'nothing asked after the opt-out: ' + JSON.stringify(o));
+    assert.strictEqual((await db.all('SELECT 1 FROM rundown_picture_charges WHERE stream_id = ?', [out1])).length, 0, 'and nothing booked');
+    await read.setOptOut(goose, false);
+    setFrames({ state: 'none', why: 'no recording' });
+    // Staff take the episode down while the pinned model is asked: the fallback route never gets its words.
+    await settings({ model: 'openai/gpt-image-1-mini' });
+    const down = await fresh('takedown');
+    setImage(async () => {
+        await read.hide('episode', down);
+        return { ok: false, status: 404, code: 'ai.model_not_found', detail: 'no such model' };
+    });
+    setRun(async () => { throw new Error('a hidden episode must not be sent to the route'); });
+    resetCalls();
+    o = await pictures.tick({ force: true, streamId: down });
+    assert.deepStrictEqual([imageCalls.length, runCalls.length], [1, 0], 'the route is not asked for a hidden episode: ' + JSON.stringify(o));
+    await db.run("UPDATE rundown_episodes SET status = 'live' WHERE stream_id = ?", [down]);
+    setRun();
+    setImage(async () => ({ ok: true, b64: fixtures.PNG_1X1, model: 'gpt-image-1-mini', cost_usd: 0.04, run_id: 'run_pic_1' }));
+    art.framesOf = realFramesOf;
+}
+
 // ── Frames and art together, frames alone, and the art later ─
 {
     const meta = async (buf) => { const m = await sharp(buf).metadata(); return [m.width, m.height, m.format]; };

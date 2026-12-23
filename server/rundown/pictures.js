@@ -127,8 +127,10 @@ async function settings() {
 
 /**
  * What the month has spent so far, in USD (rundown_picture_charges): what AI measured, plus every ask still open and
- * every one that ended or was given up on without a reported cost, each at its ceiling (AI-ROUTE-02, C2/C3). A done
- * row with a cost and no charge at all (one an older release finished during a deploy) still counts by its own cost.
+ * every one that ended or was given up on without a reported cost, each at its ceiling (AI-ROUTE-02, C2/C3). What the
+ * previous release added to a done row's cost during a deploy (docs/deploy.md, N-1: it books no charge) still counts:
+ * this release adds to a row's cost exactly what it measures (settle()), and 0080 booked every cost before it, so the
+ * row's cost over its stream's measured charges is what nothing booked. Any charge on the stream does not hide it.
  */
 async function spend(month = new Date().toISOString().slice(0, 7)) {
     const from = `${month}-01 00:00:00`;
@@ -136,8 +138,9 @@ async function spend(month = new Date().toISOString().slice(0, 7)) {
             COALESCE((SELECT SUM(cost_usd) FROM rundown_picture_charges WHERE charged_at >= ? AND basis = 'measured'), 0) AS measured,
             COALESCE((SELECT SUM(cost_usd) FROM rundown_picture_charges WHERE charged_at >= ? AND basis = 'open'), 0) AS open,
             COALESCE((SELECT SUM(cost_usd) FROM rundown_picture_charges WHERE charged_at >= ? AND basis = 'unmeasured'), 0) AS unmeasured,
-            COALESCE((SELECT SUM(p.cost_usd) FROM rundown_pictures p WHERE p.status = 'done' AND p.done_at >= ?
-                AND NOT EXISTS (SELECT 1 FROM rundown_picture_charges c WHERE c.stream_id = p.stream_id)), 0) AS unledgered,
+            COALESCE((SELECT SUM(x.extra) FROM (SELECT COALESCE(p.cost_usd, 0) - COALESCE((SELECT SUM(c.cost_usd) FROM rundown_picture_charges c
+                    WHERE c.stream_id = p.stream_id AND c.basis = 'measured'), 0) AS extra
+                FROM rundown_pictures p WHERE p.status = 'done' AND p.done_at >= ?) x WHERE x.extra > 0.000001), 0) AS unledgered,
             (SELECT COUNT(*) FROM rundown_pictures WHERE status = 'done' AND done_at >= ?) AS n`, [from, from, from, from, from]);
     const n = (k) => Number(row && row[k]) || 0;
     return {
@@ -167,13 +170,15 @@ async function closeAbandoned() {
  * work (open, or paid and not yet stored) is asked again under its key with the ceiling it was first sent with, never
  * booked twice and never held back by the cap; new work under a cap waits while another ask is open, waits for the
  * next month when the ledger has reached the cap, and is otherwise booked 'open' at what is left before it goes out.
- * Answers { key, since, ceiling } | { wait, note } | { fenced: true }.
+ * `mayAsk` (optional) is asked under the lock, right before: the episode's words are still the Rundown's to send.
+ * Answers { key, since, ceiling } | { wait, note } | { fenced: true } | { gone: true }.
  */
-async function book(row, write, { cap, promptHash, model, size }) {
+async function book(row, write, { cap, promptHash, model, size, mayAsk = null }) {
     try {
         return await db.tx(async () => {
             await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', [BUDGET_LOCK]);
             await closeAbandoned();
+            if (mayAsk && !await mayAsk()) return { gone: true };
             const own = row.idem_key ? String(row.idem_key) : null;
             const prior = own ? await db.get('SELECT basis, ceiling_usd FROM rundown_picture_charges WHERE idem_key = ?', [baseKey(own)]) : null;
             let key = own;
@@ -351,7 +356,7 @@ function failure({ status = 0, code = '', detail = '', retry_after_seconds = nul
  * Ask for a picture. The fallback is the AI's own ai.image workflow. `key` names one piece of work: K is the pinned
  * model's ask, K-default the network route's, so a route ask still running is asked again on its own.
  */
-async function make(prompt, settingsNow, capLeft, key) {
+async function make(prompt, settingsNow, capLeft, key, mayAsk = null) {
     const ai = require('../ai/ai-service');
     // Live's own size only when its admin changed it: otherwise the job's size on Exchange applies.
     const size = settingsNow.size && settingsNow.size !== DEFAULTS.size ? settingsNow.size : undefined;
@@ -371,6 +376,8 @@ async function make(prompt, settingsNow, capLeft, key) {
             && /model|provider|route|choice|unavailable|not found/i.test(`${first.code} ${first.reason}`);
         // Never a second paid ask in one turn: a named ask that reported a cost ends the turn here.
         if (!transient || first.cost_usd > 0 || first.ran) return first;
+        // The named ask took its time: words deleted, hidden or kept out meanwhile never go to a second route.
+        if (mayAsk && !await mayAsk()) return first;
     }
     // What is left of the month's cap goes along here too (it was only on the named ask).
     const r = await ai.run('ai.image', { prompt, ...(size ? { size } : {}), n: 1, ...(capLeft != null ? { max_cost_usd: capLeft } : {}) },
@@ -443,6 +450,11 @@ async function process(row, { upgrade = false } = {}) {
     const token = row.claim_token == null ? null : String(row.claim_token);
     const write = async (sql, params) => Number(((await db.run(`${sql} AND claim_token IS NOT DISTINCT FROM ?`, [...params, token])) || {}).changes) > 0;
     const fenced = { stream_id: row.stream_id, status: 'fenced' };
+    // Right before each send (AI-ROUTE-02 review): the episode is still live (not deleted, taken down by staff or kept
+    // out by its streamer) and the row still this claim's. The check at the start does not cover the frames job or a
+    // named ask that took minutes.
+    const mayAsk = async () => !!await db.get(`SELECT 1 FROM rundown_pictures p JOIN rundown_episodes e ON e.stream_id = p.stream_id AND e.status = 'live'
+        WHERE p.stream_id = ? AND p.claim_token IS NOT DISTINCT FROM ?`, [row.stream_id, token]);
     const st = await settings();
     if (!st.enabled) return { stream_id: row.stream_id, status: 'off' };
     const ep = await db.get('SELECT stream_id, user_id, title, logline, recap, vod_id, minutes FROM rundown_episodes WHERE stream_id = ? AND status = \'live\'', [row.stream_id]);
@@ -489,14 +501,18 @@ async function process(row, { upgrade = false } = {}) {
         const prompt = promptFor(source, st.style);
         const promptHash = crypto.createHash('sha256').update(prompt).digest('hex').slice(0, 32);
         // Booked before it is sent (C3): the row's own work under its key and ceiling, or new work within the cap.
-        const ask = await book(row, write, { cap, promptHash, model: st.model, size: st.size });
+        const ask = await book(row, write, { cap, promptHash, model: st.model, size: st.size, mayAsk });
         if (ask.fenced) return fenced;
+        if (ask.gone) {
+            if (!await write("UPDATE rundown_pictures SET status = 'failed', error = 'the episode is gone', updated_at = ov_now() WHERE stream_id = ?", [row.stream_id])) return fenced;
+            return { stream_id: row.stream_id, status: 'gone' };
+        }
         if (ask.wait) { artNote = ask.note; wait = ask.wait; }
         else {
             const { key, since } = ask;
             asked = true;
             // An exception once the ask may have gone out is not an answer: the work is in flight under its key (C1).
-            result = await make(prompt, st, ask.ceiling, key).catch((e) => failure({ code: 'ai.image_failed', detail: e && e.message, key, in_flight: true }));
+            result = await make(prompt, st, ask.ceiling, key, mayAsk).catch((e) => failure({ code: 'ai.image_failed', detail: e && e.message, key, in_flight: true }));
             if (result && result.ok) {
                 // Made: counted now, once, at what AI measured (or its ceiling when it reported nothing), whatever happens next.
                 await settle(row.stream_id, result);
