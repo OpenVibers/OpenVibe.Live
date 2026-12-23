@@ -101,11 +101,9 @@ const get = (port, reqPath, headers = {}) => new Promise((resolve) => {
 // Made-up stream keys for the fixture slots (not secrets).
 const fixtureKey = (name) => ['fixture', 'jsmpeg', name].join('-');
 const openChannel = async (relay, key) => {
-    relay.nextVideoPort = relay.nextAudioPort = 0;
-    relay.createChannel(key);
-    const { videoServer, audioServer } = relay.channels.get(key);
-    await Promise.all([videoServer, audioServer].map((s) => s.listening ? null : once(s, 'listening')));
-    return { video: videoServer.address().port, audio: audioServer.address().port };
+    relay.basePort = 0;
+    const { videoPort, audioPort } = await relay.createChannel(key);
+    return { video: videoPort, audio: audioPort };
 };
 
 (async () => {

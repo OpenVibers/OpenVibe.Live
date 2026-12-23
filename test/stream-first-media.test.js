@@ -19,7 +19,7 @@ const { JSMPEGRelay } = require('../server/streaming/jsmpeg-relay');
 const { fixture: jsmpegSample, TS_SIZE } = require('./helpers/jsmpeg-first-media-fixtures');
 const { summarizeHistory } = require('../server/home/recent-facts');
 const http = require('http');
-const { EventEmitter, once } = require('events');
+const { EventEmitter } = require('events');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const waitFor = async (fn, ms = 1000) => { const until = Date.now() + ms; for (;;) { const v = await fn(); if (v) return v; if (Date.now() > until) return null; await sleep(10); } };
 // Send real transport chunks to the HTTP relay; optionally disconnect before the declared request ends.
@@ -36,14 +36,11 @@ const post = (port, key, data, { abort = false } = {}) => new Promise((resolve) 
         else req.end();
     }, 10);
 });
-// This fixture exercises real HTTP ingest, not the production port numbering. Bind each listener at port 0
-// so the kernel assigns and holds the port in one operation (no find-free/rebind race across test processes).
+// This fixture exercises real HTTP ingest, not the production port numbering. Base port 0 lets the kernel assign
+// and hold each port in one operation (no find-free/rebind race across test processes).
 const openRelayChannel = async (relay, key) => {
-    relay.nextVideoPort = relay.nextAudioPort = 0;
-    relay.createChannel(key);
-    const { videoServer, audioServer } = relay.channels.get(key);
-    await Promise.all([videoServer, audioServer].map(s => s.listening ? null : once(s, 'listening')));
-    return { videoPort: videoServer.address().port, audioPort: audioServer.address().port };
+    relay.basePort = 0;
+    return relay.createChannel(key);
 };
 
 (async () => {

@@ -145,7 +145,7 @@ Completion arrives as `media.vod.ready` / `media.clip.ready` events over OpenVib
 
 ### JSMPEG
 
-- `JSMPEG_VIDEO_PORT`, `JSMPEG_AUDIO_PORT`, `JSMPEG_PUBLIC_URL` (TLS relay ports 9710-9789 via nginx stream in production).
+- `JSMPEG_VIDEO_PORT`, `JSMPEG_AUDIO_PORT`, `JSMPEG_PUBLIC_URL` (TLS relay ports 9710-9789 via nginx stream in production; the relay opens the same ports on `LISTEN_HOST`, 127.0.0.1 in production, and takes the next free pair when one is held).
 
 ### Optional production settings
 

@@ -19,6 +19,9 @@ const MAX_READER_BUFFER = 8 * 1024 * 1024;
 const MAX_READERS = 4;   // per port: a recording and its next part overlap for a moment, nothing needs more
 // A port counts as live for a new recording while its publisher sent within this long.
 const SOURCE_LIVE_MS = 5000;
+// In production nginx ends TLS on the public address for exactly these ports (9710-9789) and passes them to 127.0.0.1.
+const BASE_PORT = 9710;
+const PORT_PAIRS = 40;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 /** A reader on this machine that came straight here: nginx (and any proxy) in front of the relay adds a forwarded header. */
@@ -56,31 +59,79 @@ async function refusedByOpenre(streamKey) {
     }
 }
 
+/** Resolves once the server accepts connections on host:port; rejects with the reason it cannot. */
+function listen(server, port, host) {
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => {
+            server.removeListener('error', reject);
+            server.on('error', (err) => console.warn(`[JSMPEG] Port ${port}: ${err.message}`));
+            resolve();
+        });
+    });
+}
+
 class JSMPEGRelay {
-    /** basePort: the first port pair (9710/9711 in production; a test gives it a free one). */
-    constructor({ basePort = 9710 } = {}) {
+    /**
+     * basePort: the first port pair (9710/9711 in production; 0 lets the system pick, for tests); host: where the ports are
+     * opened, config.listenHost unless given. In production that is 127.0.0.1: nginx holds the same ports on the public
+     * address, so asking for them on every address was refused (EADDRINUSE) and no JSMPEG stream could start.
+     */
+    constructor({ basePort = BASE_PORT, pairs = PORT_PAIRS, host = null } = {}) {
         /** @type {Map<string, { videoWss: WebSocket.Server, audioWss: WebSocket.Server, videoServer: http.Server, audioServer: http.Server }>} */
         this.channels = new Map();
-        this.nextVideoPort = basePort;
-        this.nextAudioPort = basePort + 1;
+        this.basePort = basePort;
+        this.pairs = pairs;
+        this.host = host;
+        this.nextPair = 0;   // goes round, so an ended stream's viewers do not land on the next stream at once
+        this._opening = new Map();   // streamKey → Promise of its channel
     }
 
     /**
-     * Create a new JSMPEG channel for a stream
+     * Open the relay of a stream key on a free port pair, or answer the pair it already has. Resolves once both ports
+     * accept connections; a pair somebody else holds is passed over; rejects (status 503) when none is free.
      * @param {string} streamKey - Unique stream key
-     * @returns {{ videoPort: number, audioPort: number }}
+     * @returns {Promise<{ videoPort: number, audioPort: number }>}
      */
     createChannel(streamKey) {
-        if (this.channels.has(streamKey)) {
-            const ch = this.channels.get(streamKey);
+        const ch = this.channels.get(streamKey);
+        if (ch) return Promise.resolve({ videoPort: ch.videoPort, audioPort: ch.audioPort });
+        let opening = this._opening.get(streamKey);
+        if (!opening) {
+            opening = this._open(streamKey).finally(() => this._opening.delete(streamKey));
+            this._opening.set(streamKey, opening);
+        }
+        return opening;
+    }
+
+    async _open(streamKey) {
+        const taken = new Set([...this.channels.values()].map((c) => c.videoPort));
+        for (let i = 0; i < this.pairs; i++) {
+            const videoPort = this.basePort && this.basePort + 2 * this.nextPair;
+            this.nextPair = (this.nextPair + 1) % this.pairs;
+            if (taken.has(videoPort)) continue;
+            const ch = this._channel(streamKey, videoPort, videoPort && videoPort + 1);
+            try {
+                await listen(ch.videoServer, ch.videoPort, this.host || require('../config').listenHost);
+                await listen(ch.audioServer, ch.audioPort, this.host || require('../config').listenHost);
+            } catch (err) {
+                ch.videoServer.close(() => {});
+                ch.audioServer.close(() => {});
+                if (err.code !== 'EADDRINUSE') throw err;
+                console.warn(`[JSMPEG] Port ${err.port} is taken, trying the next pair`);
+                continue;
+            }
+            ch.videoPort = ch.videoServer.address().port;
+            ch.audioPort = ch.audioServer.address().port;
+            this.channels.set(streamKey, ch);
+            console.log(`[JSMPEG] Relay for ${require('../utils/redact').maskKey(streamKey)} on ports ${ch.videoPort} (picture) and ${ch.audioPort} (sound)`);
             return { videoPort: ch.videoPort, audioPort: ch.audioPort };
         }
+        throw Object.assign(new Error('Every JSMPEG port is in use. Try again in a few minutes, or stream with WebRTC or RTMP.'), { status: 503 });
+    }
 
-        const videoPort = this.nextVideoPort;
-        const audioPort = this.nextAudioPort;
-        this.nextVideoPort += 2;
-        this.nextAudioPort += 2;
-
+    /** One channel's servers and state; nothing listens yet. */
+    _channel(streamKey, videoPort, audioPort) {
         // Shared data tap set — restream manager registers callbacks here
         const dataTaps = new Set();
         // Recording readers (Media's ffmpeg) per port, and when each port's publisher last sent anything.
@@ -156,10 +207,6 @@ class JSMPEGRelay {
             });
         });
 
-        videoServer.listen(videoPort, () => {
-            console.log(`[JSMPEG] Video relay for ${masked()} on port ${videoPort}`);
-        });
-
         // ── Audio relay ──────────────────────────────────────
         const audioWss = new WebSocket.Server({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
         const audioServer = makeServer('audio', audioWss);
@@ -170,17 +217,11 @@ class JSMPEGRelay {
             });
         });
 
-        audioServer.listen(audioPort, () => {
-            console.log(`[JSMPEG] Audio relay for ${masked()} on port ${audioPort}`);
-        });
-
-        this.channels.set(streamKey, {
+        return {
             videoWss, audioWss, videoServer, audioServer,
             videoPort, audioPort,
             dataTaps, readers, lastData,
-        });
-
-        return { videoPort, audioPort };
+        };
     }
 
     /**
