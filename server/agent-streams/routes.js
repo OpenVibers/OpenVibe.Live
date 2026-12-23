@@ -832,10 +832,11 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
         const media = require('../media-client');
         // Media makes a clip public when it is sent no visibility: never more visible than the stream or its recording.
         const publication = require('../ai/clip-publication');
-        const visibility = publication.visibilityFor({
-            vodVisibility: await publication.vodVisibility({ id: row.vod_id }),
-            wanted: row.visibility === 'public' ? 'public' : 'private',
-        });
+        const vodVisibility = await publication.vodVisibility({ id: row.vod_id });
+        // Asked after Media answered, right before the send: the stream may have been made private meanwhile, and a
+        // public stream's clip takes the owner's clip default as every other clip of the stream does.
+        const wanted = await require('../db/database').resolveStreamClipVisibility({ user_id: row.user_id, managed_stream_id: row.managed_stream_id });
+        const visibility = publication.visibilityFor({ vodVisibility, wanted });
         const made = await media.createClip({
             vod_id: row.vod_id,
             start_s: window.start_s,

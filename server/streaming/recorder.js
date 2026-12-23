@@ -430,12 +430,17 @@ class StreamRecorder {
             },
         });
         rec.vodId = id;
-        // Asked again once Media answered: an agent stream made private while its VOD was being made records private
-        // (plan 319). A failed narrowing here is retried by the agent sweep.
-        if (visibility !== 'private' && !requestTimeline && stream.managed_stream_id
+        // Asked again once Media answered (the timeline branch too): an agent stream made private while its VOD was
+        // being made records private (plan 319). A narrowing Media refused is written down for the agent sweep, which
+        // tries it again even after the stream ended or the process restarted.
+        if (visibility !== 'private' && stream.managed_stream_id
             && await db.resolveStreamVodVisibility(stream) === 'private') {
             visibility = 'private';
-            await media.updateVod(id, { visibility }).catch((err) => console.warn(`[VOD] stream ${streamId}: vod ${id} not made private yet:`, err.message));
+            await media.updateVod(id, { visibility }).catch(async (err) => {
+                console.warn(`[VOD] stream ${streamId}: vod ${id} not made private yet:`, err.message);
+                await require('../agent-streams/recording-privacy').queue(stream.managed_stream_id, id)
+                    .catch((e) => console.warn(`[VOD] stream ${streamId}: vod ${id} narrowing not written down:`, e.message));
+            });
         }
         // Remember what the recording was created with: a missing mirror row must not let a private-at-creation
         // recording look public to later readers (the AI viewer memory fold, Rundown episode audiences). Seed only:
