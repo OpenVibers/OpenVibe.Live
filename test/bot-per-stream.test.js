@@ -121,6 +121,55 @@ console.warn = () => {};
             assert.strictEqual(no.status, 404);
         });
 
+        await check('a relayed !word plays the robot its stream shows right after a save, warm cache or not (all six changes)', async () => {
+            // OpenVibe.Bot's stage, stubbed: which robot each relayed word reached.
+            const heard = [];
+            const bot = http.createServer((req, res) => {
+                let b = '';
+                req.on('data', (c) => { b += c; });
+                req.on('end', () => {
+                    res.setHeader('Content-Type', 'application/json');
+                    if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 't', token_type: 'Bearer', expires_in: 300 }));
+                    heard.push(req.url);
+                    res.end(JSON.stringify({ handled: true }));
+                });
+            }).listen(0, '127.0.0.1');
+            if (!bot.listening) await new Promise((r) => bot.once('listening', r));
+            const botUrl = `http://127.0.0.1:${bot.address().port}`;
+            Object.assign(process.env, { OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_NETWORK_INTERNAL_URL: botUrl, LIVE_BOT_INTERNAL_URL: botUrl });
+            const relay = require('../server/integrations/chat-relay-service');
+            let n = 0;
+            // The robot the stream's next relayed word reaches, or null (none heard it). A new name each time: one a second per name.
+            const word = async (streamId) => {
+                const before = heard.length;
+                await relay._relayStageWord({ platform: 'kick', streamId }, `fan${++n}`, '!red');
+                return heard.length === before ? null : decodeURIComponent(heard.at(-1).split('/')[4]);
+            };
+            const BOARD = 'rob_board0002', BOARD2 = 'rob_board0003';
+            try {
+                // Warm: every stream's robot is cached by its first word.
+                assert.strictEqual(await word(live.A), LOOI);
+                assert.strictEqual(await word(live.B), SHRIMP);
+                assert.strictEqual(await word(live.C), null);
+                // The slot's six changes among the channel's, none and its own, each right after a warm word.
+                for (const [to, want] of [['none', null], [BOARD, BOARD], ['channel', LOOI], [BOARD2, BOARD2], ['none', null], ['channel', LOOI], [BOARD, BOARD], [BOARD2, BOARD2], ['channel', LOOI]]) {
+                    assert.strictEqual((await setBot(A, to)).status, 200);
+                    assert.strictEqual(await word(live.A), want, `slot A → ${to}`);
+                    assert.strictEqual(await word(live.B), SHRIMP, `sibling B after A → ${to}`);
+                    assert.strictEqual(await word(live.C), null, `sibling C after A → ${to}`);
+                }
+                // The channel's robot changes: the stream that follows it plays the new one (or none); the others keep theirs.
+                for (const [to, want] of [[BOARD, BOARD], [null, null], [LOOI, LOOI]]) {
+                    assert.strictEqual((await call('PUT', '/api/streams/channel/rover/bot', { user: 1, body: { robot_id: to } })).status, 200);
+                    assert.strictEqual(await word(live.A), want, `channel → ${to}`);
+                    assert.strictEqual(await word(live.B), SHRIMP, `own robot after channel → ${to}`);
+                    assert.strictEqual(await word(live.C), null, `none after channel → ${to}`);
+                }
+            } finally {
+                bot.close();
+            }
+        });
+
         const { chatRobotFor, shownRobots } = require('../server/bot/slot-robots');
         await check('chat and the deck drive the robot the live streams show', async () => {
             assert.deepStrictEqual((await shownRobots(chan)).sort(), [LOOI, SHRIMP].sort());
