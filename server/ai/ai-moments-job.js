@@ -84,25 +84,30 @@ function _publicTitle(title, vod, offset, desc) {
     const t = _cleanTitle(title);
     return t || _fallbackTitle(vod, offset, desc);
 }
-// A moment's public title must say what its frame shows (AI-MEDIA-03): the model's title is kept only when every word
-// of it that names something is in the observed description; otherwise the title is made from that description. The
-// model once titled a mug on a desk "Bicycle Race Finish" (it described a scene it never saw).
+// A moment's public title must say what its frame shows or what was said there (AI-MEDIA-03): the model's title is kept
+// only when every word of it that names something is in the observed description or in the speech around the moment;
+// otherwise the title is made from that description. The model once titled a mug on a desk "Bicycle Race Finish" (it
+// described a scene it never saw); and on a talk stream the frame is the same face all evening, so the words are the title.
 const TITLE_FILLER = new Set(('a an the of on in at to with and or but for by from into onto over under up down out off '
     + 'is are was were be been his her their its this that these those it as just very so all some one two '
     + 'moment moments scene stream streamer live clip highlight epic wild crazy insane peak big huge great best vibe vibes '
-    + 'time shot view look looks').split(' '));
+    + 'time shot view look looks '
+    // telling, not naming: who speaks, and that something was told, asked or went some way
+    + 'he she they him them who what when where why how not now then after before again finally about more '
+    + 'talks talking tells telling says saying said explains explaining asks asking answers reacts reaction story rant '
+    + 'goes going gets getting got went wrong right').split(' '));
 function _stem(w) { const s = w.replace(/'s$/, '').replace(/(?:ing|ed|es|s)$/, ''); return s.length >= 3 ? s : w; }
-function _titleGrounded(title, desc) {
+function _titleGrounded(title, desc, speech = '') {
     const words = (s) => (String(s || '').toLowerCase().match(/[a-z0-9']+/g) || []).map((w) => w.replace(/'/g, ''));
-    const seen = words(desc).map(_stem);
+    const seen = words(`${desc || ''} ${speech || ''}`).map(_stem);
     if (!seen.length) return false;
     const named = words(title).filter((w) => w.length >= 3 && !TITLE_FILLER.has(w)).map(_stem);
     if (!named.length) return false;
     return named.every((w) => seen.some((d) => d === w || (Math.min(d.length, w.length) >= 4 && (d.startsWith(w) || w.startsWith(d)))));
 }
-function _groundedTitle(title, vod, offset, desc) {
+function _groundedTitle(title, vod, offset, desc, speech = '') {
     const t = _cleanTitle(title);
-    return t && _titleGrounded(t, desc) ? t : _fallbackTitle(vod, offset, desc);
+    return t && _titleGrounded(t, desc, speech) ? t : _fallbackTitle(vod, offset, desc);
 }
 function _fallbackTitle(vod, offset, desc) {
     const fromCaption = desc ? _captionTitle(desc) : null;
@@ -373,7 +378,7 @@ async function _findBestMoment(vod, { flavor = 'paste', avoid = [] } = {}) {
                 if (!near) { console.log(`[AI-Moments] VOD ${vod.vod_id}: no frame was captured near the pick at ${_mmss(t)} — trying the objective signals instead`); if (explicit.isExplicit(j.desc, j.title)) return null; throw new Error('no frame'); }
                 // The title too: the model's words for a scene it did not see never headline the frame.
                 const seen = _note(near);
-                const result = { offset: t, title: _groundedTitle(j.title, vod, t, seen), desc: _cleanText(seen, 400), speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
+                const result = { offset: t, title: _groundedTitle(j.title, vod, t, seen, _speechNear(ctx.said || ctx.transcript, t)), desc: _cleanText(seen, 400), speech: _speechNear(ctx.said || ctx.transcript, t), rows: _rowsNear(ctx.said || ctx.transcript, t), lines: _linesNear(ctx, t, 60, near), tags: _memTags(near), evidence: _evidenceAt(ctx, t, 'ai') };
                 if (explicit.isExplicit(j.desc, j.title, near && near.description, result.desc)) { console.log(`[AI-Moments] VOD ${vod.vod_id}: the pick at ${_mmss(t)} shows sexual content — no moment from it`); return null; }
                 return _isEmptyScene(result.desc) ? null : result;
             }
@@ -413,10 +418,10 @@ function _isEmptyScene(text) {
  * The moment after the vision pass of its extracted frame: a real description of the frame replaces the note's, with
  * its tags, and the title is grounded again in it (a title kept from the note may not say what this frame shows).
  */
-function _seenInFrame({ desc, tags, title }, vis, vod, offset) {
+function _seenInFrame({ desc, tags, title }, vis, vod, offset, speech = '') {
     if (!vis || !vis.description || vis.description.length <= 25) return { desc, tags, title };
     const seen = _cleanText(vis.description, 500);
-    return { desc: seen, tags: Array.isArray(vis.tags) && vis.tags.length ? vis.tags.slice(0, 8) : tags, title: _groundedTitle(title, vod, offset, seen) };
+    return { desc: seen, tags: Array.isArray(vis.tags) && vis.tags.length ? vis.tags.slice(0, 8) : tags, title: _groundedTitle(title, vod, offset, seen, speech) };
 }
 function _memTags(m) {
     if (!m) return [];
@@ -633,7 +638,7 @@ async function tick(opts = {}) {
                             try {
                                 const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame');
                                 if (vis && explicit.isExplicit(vis.description, (vis.tags || []).join(' '))) sexual = true;
-                                ({ desc, tags, title } = _seenInFrame({ desc, tags, title }, vis, v, offset));
+                                ({ desc, tags, title } = _seenInFrame({ desc, tags, title }, vis, v, offset, moment.speech));
                             } catch { /* keep the moment desc */ }
                         }
                     }

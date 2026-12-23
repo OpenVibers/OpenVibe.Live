@@ -82,6 +82,15 @@ assert.deepStrictEqual(linesNear({ frames: [f(100, '{"description": null}'), f(1
     assert.strictEqual(groundedTitle('Mug Before The Bicycle Race', v, 105, mug), fallbackTitle(v, 105, mug), 'every named thing must be in the frame');
     assert.strictEqual(groundedTitle('Epic Moment', v, 105, mug), fallbackTitle(v, 105, mug), 'a title that names nothing is not backed');
     assert.strictEqual(groundedTitle('Mug On The Desk', v, 105, ''), fallbackTitle(v, 105, ''), 'nothing seen backs nothing');
+    // On a talk stream the frame is the same face all evening: what was said there backs a title as much as the picture does.
+    const face = 'A man with headphones sits at a desk in front of a microphone, talking to the camera.', said = 'so my landlord calls and the rent is going up again, four hundred more';
+    for (const t of ['He Explains Why Rent Went Up', 'Landlord Story Goes Wrong']) {
+        assert.strictEqual(groundedTitle(t, v, 105, face, said), t, `said at that moment: "${t}" is kept`);
+        assert.strictEqual(groundedTitle(t, v, 105, face, 'thanks for the follow'), fallbackTitle(v, 105, face), `not said there: "${t}" is not`);
+    }
+    assert.strictEqual(groundedTitle('Landlord Wins The Bicycle Race', v, 105, face, said), fallbackTitle(v, 105, face), 'one backed word does not carry the rest');
+    assert.strictEqual(groundedTitle('He Finally Explains Why', v, 105, face, said), fallbackTitle(v, 105, face), 'a title that names nothing is not backed');
+    assert.strictEqual(seenInFrame({ desc: face, tags: [], title: 'Landlord Story Goes Wrong' }, { description: face }, v, 105, said).title, 'Landlord Story Goes Wrong', 'and it stays after the frame was looked at');
     // The vision pass of the extracted frame: its description replaces the note's, and the title is grounded again.
     const race = 'A cyclist crosses the finish line of a bicycle race on a sunny road';
     const after = seenInFrame({ desc: mug, tags: ['mug'], title: 'Mug On The Desk' }, { description: race, tags: ['bike'] }, v, 105);
