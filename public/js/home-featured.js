@@ -865,7 +865,7 @@
     }
     function watchExtra() {
         const n = streamViews(st.counted || {});
-        return n == null ? null : { title: 'Since it started', rows: [{ name: 'Views on OpenVibe', state: 'idle', text: n.toLocaleString() }] };
+        return n == null ? null : { title: 'Since it started', rows: [{ name: 'Views on OpenVibe', icon: 'eye', state: 'idle', text: n.toLocaleString() }] };
     }
     function updateCounts(s) {
         st.counted = s;
