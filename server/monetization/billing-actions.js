@@ -405,7 +405,9 @@ function totalChanged(baseCents, totalCents) {
  * One subscribe at a time per buyer and channel. Two presses that each carry a key of their own (a double-click with no
  * Idempotency-Key, two tabs, an API caller) would both read "not subscribed" before either debit, and Billing, seeing two
  * keys, would charge twice and extend the paid period twice. The second waits for the first, then reads the membership
- * the first bought and is refused as already subscribed. Live is one process (openvibe-live.service), so a map is enough.
+ * the first bought and is refused as already subscribed. The owner's replay of such a write (resolveAction) waits in the same
+ * queue: it reads the membership and debits just as a press does. Live is one process (openvibe-live.service), so a map is
+ * enough.
  */
 const _subscribing = new Map();     // "<live user>:<live streamer>" -> the tail of that pair's queue
 let _onSubscribeQueued = null;      // test hook: called when a subscribe waits for another of the same pair
@@ -758,7 +760,13 @@ async function reconcileSubscription(row, { pair, why }) {
 
 /** Owner: re-send an action whose outcome is unknown (same key, same body) to learn it. */
 async function resolveAction(id) {
-    const row = await db.getDb().prepare('SELECT * FROM billing_actions WHERE id = ?').get(id);
+    const row = await db.getDb().prepare('SELECT action, live_user_id, live_ref FROM billing_actions WHERE id = ?').get(id);
+    const streamer = row && row.action === 'subscribe' ? (/^streamer:(\d+)$/.exec(String(row.live_ref || '')) || [])[1] : null;
+    return streamer ? await onePerPair(`${row.live_user_id}:${streamer}`, () => resolveNow(id)) : await resolveNow(id);
+}
+
+async function resolveNow(id) {
+    const row = await db.getDb().prepare('SELECT * FROM billing_actions WHERE id = ?').get(id);   // as it is once its turn has come
     if (!row) return { status: 404, body: { error: 'No such action' } };
     if (row.status === 'done') return { status: 200, body: { action: row.action, status: 'done', billing_ref: row.billing_ref } };
     const body = JSON.parse(row.request_json);

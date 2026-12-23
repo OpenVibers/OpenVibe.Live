@@ -103,11 +103,12 @@ async function _initSubscribe() {
     }
     // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them, at Billing's rate.
     const bal = closed && currentUser ? await api('/funds/balance').catch(() => null) : null;
-    if (closed && !(confirmedCents && bal && Number(bal.balance) >= Math.round(Math.round(price * 100) * (Number(cfg.vibesPerUsd) || 100) / 100))) {
+    const rate = Number(cfg.vibesPerUsd) || 0, inVibes = Math.round(confirmedCents * (rate || 100) / 100);
+    if (closed && !(confirmedCents && bal && Number(bal.balance) >= inVibes)) {
         box.replaceChildren(_paymentsClosedNote(closed));   // OpenVibe.VIP's tiers are joined with the same money: not offered either
         return;
     }
-    html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes</button>`;
+    html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes: ${_usd(price)} a month${rate ? ` (${inVibes.toLocaleString('en-US')} Vibes)` : ''}</button>`;   // the button names what it takes: closed, no other line does
     // Non-card methods can't be re-charged by the processor, so renewal draws from the
     // Vibes balance — this toggle covers the Vibes and PowerChat buttons.
     html += `<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.85rem;cursor:pointer">

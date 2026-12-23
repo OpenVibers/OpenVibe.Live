@@ -70,7 +70,7 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 document.getElementById('modal-content').innerHTML = openvibeSubscribeModal('mia');
                 await _initSubscribe();
                 const box = document.getElementById('subscribe-options');
-                return { subscribed: /subscribed/.test(box.textContent), vip: box.querySelectorAll('.vip-tiers').length, pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
+                return { subscribed: /subscribed/.test(box.textContent), vip: box.querySelectorAll('.vip-tiers').length, says: [...box.querySelectorAll('button')].map((b) => b.textContent.trim()), pays: [...box.querySelectorAll('button')].map((b) => (b.getAttribute('onclick').match(/,'(\\w+)'\\)/) || [])[1]),
                     title: (box.querySelector('.payments-closed h4') || {}).textContent || '', off: box.querySelectorAll('.payments-closed-off li').length,
                     price: !document.getElementById('sub-price-line').hidden, wide: document.documentElement.scrollWidth };
             })()`);
@@ -97,6 +97,7 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
                 assert.ok(none.wide <= width, at + 'fits');
                 const own = await subscribe({ config, channel: CHANNEL, balance: 500 });
                 assert.deepStrictEqual([own.pays, own.title, own.vip], [['bucks'], title, 0], at + 'Vibes a person has still subscribe: ' + JSON.stringify(own));
+                assert.deepStrictEqual(own.says, ['Subscribe with Vibes: $5 a month (500 Vibes)'], at + 'and the button says what it takes');
             }
             // Closed and the price not confirmed: enough Vibes or not, there is no price to subscribe at, so only the words.
             const noPrice = await subscribe({ config: { ...SELLS, payments: CLOSED }, channel: { ...CHANNEL, priceConfirmed: false, priceCents: null }, balance: 5000 });
@@ -107,6 +108,7 @@ const CHANNEL = { subject_id: 's', subscribed: false, subscriberCount: 0, priceU
             // $4.99 at 137 Vibes a dollar costs 684: 683 is not enough.
             const rate = { config: { ...SELLS, vibesPerUsd: 137, payments: CLOSED }, channel: { ...CHANNEL, priceUsd: 4.99, priceCents: 499 } };
             assert.deepStrictEqual([(await subscribe({ ...rate, balance: 683 })).pays, (await subscribe({ ...rate, balance: 684 })).pays], [[], ['bucks']], at + 'Billing’s rate');
+            assert.deepStrictEqual((await subscribe({ ...rate, balance: 684 })).says, ['Subscribe with Vibes: $4.99 a month (684 Vibes)'], at + 'at that rate');
 
             // Donate: no Buy button and no wallet when closed or unknown; the form and a creator's own PowerChat stay.
             const buys = await donate({ config: { ...SELLS, payments: { open: true } }, balance: 0, direct: false });

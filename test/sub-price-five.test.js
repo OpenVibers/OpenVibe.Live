@@ -41,7 +41,7 @@ console.error = () => {};
 
 const SID = {
     ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H8J9K0MNB2', carl: 'usr_01JAB2C3D4E5F6G7H8J9K0MNC3',
-    dan: 'usr_01JAB2C3D4E5F6G7H8J9K0MND4', erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNE5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0MNF6',
+    dan: 'usr_01JAB2C3D4E5F6G7H8J9K0MND4', erin: 'usr_01JAB2C3D4E5F6G7H8J9K0MNE5', fay: 'usr_01JAB2C3D4E5F6G7H8J9K0MNF6', dora: 'usr_01JAB2C3D4E5F6G7H8J9K0MNG7',
 };
 
 // ── The Subscribe dialog: the real functions from public/js/vibes.js, in linkedom ─────────────
@@ -240,9 +240,9 @@ async function serverChecks() {
     await addUser(4, 'carl', 'streamer');
     await addUser(5, 'dan', 'user');
     await addUser(6, 'erin', 'user');
-    await addUser(7, 'fay', 'user');
+    await addUser(7, 'fay', 'user'); await addUser(8, 'dora', 'streamer');
     const link = async (uid, sid) => await raw.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (?, 'network', ?, ?)").run(uid, String(100 + uid), sid);
-    await link(2, SID.ann); await link(3, SID.bob); await link(4, SID.carl); await link(5, SID.dan); await link(6, SID.erin); await link(7, SID.fay);
+    await link(2, SID.ann); await link(3, SID.bob); await link(4, SID.carl); await link(5, SID.dan); await link(6, SID.erin); await link(7, SID.fay); await link(8, SID.dora);
     await db.ensureChannel(3); await db.ensureChannel(4);
     await db.setSetting('sub_site_route_fee_pct', '10');     // Live's own setting; Billing's fee is set apart below
 
@@ -486,6 +486,37 @@ async function serverChecks() {
             assert.equal(fayBefore - billing.credit[SID.fay], 1200, 'one $12 debit for two presses');
             assert.equal(charges(n).filter((c) => c.path === '/subscriptions').length, 1, 'one debit sent to Billing');
             assert.deepEqual(answers, [200, 409], 'the second press is refused as already subscribed');
+        }
+
+        // (The sixth review.) The owner resolves an unknown subscribe while the buyer presses again with a fresh key: the replay
+        // reads "no membership" and debits, so the press waits for it, and the other way round.
+        for (const first of ['replay', 'press']) {
+            const streamer = first === 'replay' ? { name: 'bob', id: 3 } : { name: 'dora', id: 8 };
+            const key = `live:subscribe:race-${first}`, fay = billing.credit[SID.fay] = 5000;
+            const to = first === 'replay' ? SID.bob : SID.dora;
+            await raw.prepare(`INSERT INTO billing_actions (action, idempotency_key, live_user_id, live_ref, method, path, request_json, status)
+                VALUES ('subscribe', ?, 7, ?, 'POST', '/subscriptions', ?, 'unknown')`).run(key, `streamer:${streamer.id}`, JSON.stringify({ subscriber: ref(SID.fay), streamer: ref(to), source: 'credit', price_cents: 1200, auto_renew: true, on_behalf_of: ref(SID.fay) }));
+            const rowId = (await raw.prepare('SELECT id FROM billing_actions WHERE idempotency_key = ?').get(key)).id;
+            let atDebit, open, queued;
+            const debitReached = new Promise((go) => { atDebit = go; }), gate = new Promise((go) => { open = go; }), waiting = new Promise((go) => { queued = go; });
+            billing.state.onCall = async (c) => { if (c.method === 'POST' && c.path === '/subscriptions') { atDebit(); await gate; } };
+            billingActions._onSubscribeQueued(() => queued());
+            n = billing.calls.length;
+            const replay = () => billingActions.resolveAction(rowId);
+            const press = () => call('POST', '/api/payments/subscribe', 7, { streamer: streamer.name, provider: 'bucks', price_cents: 1200, total_cents: 1200 });
+            const one = first === 'replay' ? replay() : press();
+            await Promise.race([debitReached, one.then((x) => { throw new Error(`the ${first} answered before a debit: ${x.status} ${JSON.stringify(x.body || x.json)}`); })]);
+            const two = first === 'replay' ? press() : replay();
+            await Promise.race([waiting, two.then((x) => { throw new Error(`the second did not wait: ${x.status} ${JSON.stringify(x.body || x.json)}`); })]);
+            billing.state.onCall = null;
+            open();
+            const [a, b] = [await one, await two];
+            billingActions._onSubscribeQueued(null);
+            assert.equal(a.status, 200, JSON.stringify(a.body || a.json));
+            if (first === 'replay') assert.equal(b.status, 409, b.text);
+            else assert.deepEqual([b.status, b.body.reconciled, b.body.debited], [200, true, false], JSON.stringify(b.body));
+            assert.equal(fay - billing.credit[SID.fay], 1200, `${first} first: one $12 debit`);
+            assert.equal(charges(n).filter((c) => c.path === '/subscriptions').length, 1, `${first} first: one debit sent to Billing`);
         }
 
         // 3. An archived tier 1 is not for sale: not offered as a price, and refused before any charge.
