@@ -1374,6 +1374,18 @@ const waitFor = async (pred, what, ms = 3000) => {
                     const late = (await olderRefused).body;
                     assert.deepStrictEqual([late.ok, late.reason, late.message], [false, 'bot.not_your_turn', 'It is not your turn at the robot yet.'], `${order}: ${JSON.stringify(late)}`);
                     assert.deepStrictEqual((await newerAcked).body, { ok: true, result: 'ack' }, order);
+                    // Review of e972aa68: a newer camera word from an account Bot refuses never reached the head, so the
+                    // older viewer's acked look is its success, in either order (it used to answer look.superseded).
+                    came = next();
+                    const operator = hw({ from_subject: fresh(), command: 'button:lookleft' });
+                    await came;
+                    came = next();
+                    const stranger = hw({ from_subject: fresh(), command: 'button:lookright' });
+                    await came;
+                    const notOperator = { status: 403, body: { code: 'bot.not_an_operator', detail: 'not an operator of this robot' } };
+                    if (order === 'newer answered first') { held[5].resolve(notOperator); held[4].resolve(ack); } else { held[4].resolve(ack); held[5].resolve(notOperator); }
+                    assert.deepStrictEqual((await operator).body, { ok: true, result: 'ack' }, `${order}: a refused newer word supersedes nothing`);
+                    assert.strictEqual((await stranger).body.reason, 'bot.not_an_operator', order);
                 }
                 // !drive / !join / !line / !turn get in the robot's line and !leave gets out (11-23): Bot's queue route as
                 // the viewer, its answer in chat words; on a robot that takes no turns the word is pressed as a button.

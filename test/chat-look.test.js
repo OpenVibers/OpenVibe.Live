@@ -189,6 +189,50 @@ const moves = (bot) => bot.sent.map((c) => [c.kind, c.value.name, c.value.value,
         }
     }
 
+    // Review of e972aa68: a camera word Bot refuses (another account that may not move this robot, a cooldown, sole
+    // control …) never reached the head, so it supersedes nothing. It used to: the newest look was claimed when a word
+    // began, so a refused !lookup typed during an operator's centre cancelled the centre's tilt 0 (the head stayed
+    // tilted), and a refused word in flight turned an operator's acked look into look.superseded.
+    {
+        const bot = fakeBot(['pan', 'tilt'], (name, n) => (name === 'tilt' && n === 3 ? 'bot.cooldown' : n === 4 ? 'bot.not_an_operator' : null));
+        let refused = null;
+        const out = await look(bot, 'rob_12', 'usr_1', 'center', {
+            wait: async () => { await look(bot, 'rob_12', 'usr_2', 'up').catch((e) => { refused = e; }); },
+        });
+        assert.ok(refused && refused.code === 'bot.not_an_operator', 'the other account is refused by Bot');
+        assert.deepStrictEqual(out, { result: 'ack' }, 'the operator\'s centre is not superseded by a refused word');
+        assert.deepStrictEqual(moves(bot).map((m) => [m[1], m[2]]), [['head', 0], ['pan', 0], ['tilt', 0], ['head', 1], ['tilt', 0]],
+            'the centre\'s tilt 0 is still sent after the refused word');
+    }
+    for (const order of ['newer answered first', 'older answered first']) {
+        // The newer word refused by Bot: the older look's ack is its success, in both orders.
+        const bot = heldBot();
+        let seen = bot.next();
+        const older = settle(look(bot, `rob_13_${order}`, 'usr_1', 'left'));
+        await seen;
+        seen = bot.next();
+        const newer = settle(look(bot, `rob_13_${order}`, 'usr_2', 'right'));
+        await seen;
+        const refuseNewer = () => bot.held[1].reject(new BotRefusal('bot.not_an_operator', 'not an operator'));
+        if (order === 'newer answered first') { refuseNewer(); bot.held[0].resolve({ result: 'ack' }); } else { bot.held[0].resolve({ result: 'ack' }); refuseNewer(); }
+        assert.deepStrictEqual(await older, { out: { result: 'ack' } }, `${order}: a refused newer word does not supersede`);
+        const n = await newer;
+        assert.ok(n.err instanceof BotRefusal && n.err.code === 'bot.not_an_operator', order);
+        // A newer word whose answer is lost (Bot timed out: it may have reached the head) still supersedes.
+        const b = heldBot();
+        let s = b.next();
+        const o = settle(look(b, `rob_14_${order}`, 'usr_1', 'left'));
+        await s;
+        s = b.next();
+        const lost = settle(look(b, `rob_14_${order}`, 'usr_2', 'right'));
+        await s;
+        const loseNewer = () => b.held[1].reject(new Error('timeout'));
+        if (order === 'newer answered first') { loseNewer(); b.held[0].resolve({ result: 'ack' }); } else { b.held[0].resolve({ result: 'ack' }); loseNewer(); }
+        const got = await o;
+        assert.ok(got.err instanceof chatLook.LookSuperseded, `${order}: an uncertain newer word supersedes, got ${JSON.stringify(got)}`);
+        assert.ok((await lost).err, order);
+    }
+
     // Review of 0b327ad8, refusal versus unsupported: the same bot.command_not_allowed is "the robot cannot" only in Bot's
     // words for that; the owner's allowlist, or a refusal with no words, is the person's refusal.
     {

@@ -30,11 +30,13 @@
  *   centre's pan going while its tilt is refused is a refused centre, never a quiet success.
  * - Centre's tilt may meet Bot's cooldown between head commands: it goes once more after the wait Bot names, inside
  *   the same request (at most MAX_WAIT_MS; a longer wait is the cooldown refusal). Before each later command the look
- *   checks it is still the robot's newest look: a newer camera word on the same robot (from anyone) ends it with
- *   LookSuperseded, so an old centre never lands on top of a newer look.
+ *   checks it is still the robot's newest look: a newer camera word on the same robot (from anyone) that may have
+ *   moved the head ends it with LookSuperseded, so an old centre never lands on top of a newer look. A newer word Bot
+ *   refused never reached the head and supersedes nothing (review of e972aa68: a viewer who may not look could
+ *   otherwise cancel an operator's centre); one still waiting for Bot's first answer is waited for.
  * - Final settlement (review of 0b327ad8): an ack is the look's success only while it is still the robot's newest
- *   look. Bot's ack that comes back after a newer camera word began, whether before or after the newer one's own
- *   answer, settles as LookSuperseded: the head is the newer word's, so the older one is not said as done. A refusal,
+ *   look. Bot's ack that comes back after a newer camera word reached the head, whether before or after the newer
+ *   one's own answer, settles as LookSuperseded: the head is the newer word's, so the older one is not said as done. A refusal,
  *   `nack` or `expired` is Bot's own answer and stays the look's answer however late it comes.
  * - Refusal versus unsupported (review of 0b327ad8): Bot answers bot.command_not_allowed both for a robot that cannot
  *   take the command at all and for a person the owner's allowlist refuses. unsupported(err) is true only for Bot's
@@ -69,8 +71,11 @@ const TRIES = {
 // The longest wait for Bot's cooldown between the commands of one look; a longer one is the cooldown refusal.
 const MAX_WAIT_MS = 2000;
 
-// The newest look on each robot: a later command of an older look is not sent.
-const newest = new Map();   // robot id → look number
+// Which looks may have moved each robot's head (review of e972aa68): a look counts from the first of its commands that
+// Bot did not refuse (an answer of any kind, or none: a lost answer may have reached the head). A word Bot refused
+// never reached the head, so it supersedes nothing: another account that may not look, a cooldown, sole control.
+const reached = new Map();   // robot id → the newest look number that may have moved the head
+const undecided = new Map(); // robot id → Map(look number → a promise that settles once that look reached or ended)
 let looks = 0;
 
 class LookSuperseded extends Error {
@@ -109,35 +114,61 @@ async function look(bot, robotId, subject, where, { id = () => `chat-${require('
     const tries = TRIES[where];
     if (!tries) throw new Error(`no such look: ${where}`);
     const mine = ++looks;
-    newest.delete(robotId);
-    newest.set(robotId, mine);
-    if (newest.size > 2000) newest.delete(newest.keys().next().value);
-    const current = () => { if (newest.get(robotId) !== mine) throw new LookSuperseded(); };
-    const send = (name, value) => bot.command(robotId, subject, { id: id(), kind: 'actuator', value: { name, value } });
-    let refusal = null;
-    for (const commands of tries) {
-        let out;
-        try { out = await send(...commands[0]); } catch (err) {
-            if (err instanceof bot.BotRefusal && err.code === 'bot.unknown_actuator') { refusal = refusal || err; continue; }
-            throw err;
+    let decide;
+    const decided = new Promise((resolve) => { decide = resolve; });
+    if (!undecided.has(robotId)) undecided.set(robotId, new Map());
+    undecided.get(robotId).set(mine, decided);
+    const reach = () => {
+        if ((reached.get(robotId) || 0) < mine) {
+            reached.delete(robotId);
+            reached.set(robotId, mine);
+            if (reached.size > 2000) reached.delete(reached.keys().next().value);
         }
-        if (!confirmed(out)) return out;
-        for (const [name, value] of commands.slice(1)) {
-            current();
-            try { out = await send(name, value); } catch (err) {
-                const ms = err instanceof bot.BotRefusal && err.code === 'bot.cooldown' ? waitOf(err) : null;
-                if (ms == null) throw err;
-                await wait(ms);
-                current();
-                out = await send(name, value);
+        decide();
+    };
+    // Still the robot's newest look: no newer one may have moved the head. A newer one still waiting for Bot's first
+    // answer is waited for (one command, bounded by Bot's own deadline), so neither order of answers decides wrong.
+    const current = async () => {
+        for (;;) {
+            if ((reached.get(robotId) || 0) > mine) throw new LookSuperseded();
+            const open = [...(undecided.get(robotId) || new Map())].filter(([n]) => n > mine).map(([, p]) => p);
+            if (!open.length) return;
+            await Promise.all(open);
+        }
+    };
+    const send = (name, value) => bot.command(robotId, subject, { id: id(), kind: 'actuator', value: { name, value } })
+        .then((out) => { reach(); return out; }, (err) => { if (!(err instanceof bot.BotRefusal)) reach(); throw err; });
+    const steps = async () => {
+        let refusal = null;
+        for (const commands of tries) {
+            let out;
+            try { out = await send(...commands[0]); } catch (err) {
+                if (err instanceof bot.BotRefusal && err.code === 'bot.unknown_actuator') { refusal = refusal || err; continue; }
+                throw err;
             }
             if (!confirmed(out)) return out;
+            for (const [name, value] of commands.slice(1)) {
+                await current();
+                try { out = await send(name, value); } catch (err) {
+                    const ms = err instanceof bot.BotRefusal && err.code === 'bot.cooldown' ? waitOf(err) : null;
+                    if (ms == null) throw err;
+                    await wait(ms);
+                    await current();
+                    out = await send(name, value);
+                }
+                if (!confirmed(out)) return out;
+            }
+            // Settled: Bot acked every command, but a newer camera word that may have moved the head owns it now.
+            await current();
+            return out;
         }
-        // Settled: Bot acked every command, but a newer camera word that began meanwhile owns the head now.
-        current();
-        return out;
+        throw refusal;
+    };
+    try { return await steps(); } finally {
+        decide();
+        const open = undecided.get(robotId);
+        if (open) { open.delete(mine); if (!open.size) undecided.delete(robotId); }
     }
-    throw refusal;
 }
 
 module.exports = { wordOf, look, unsupported, LookSuperseded, WORDS, TRIES, MAX_WAIT_MS };
