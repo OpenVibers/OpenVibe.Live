@@ -15,15 +15,26 @@
  */
 const db = require('../db/database');
 
-// What Billing says a person holds (cached a minute a person; unreadable is neither, the rank's places still hold):
+// What Billing says a person holds (cached a minute a person; unreadable is neither, the rank's places still hold, and
+// that is kept only a few seconds, so places someone paid for count again as soon as Billing answers):
 // a membership's places (the owner's 12-07 §10: Plus restreams to 5, Pro to every destination), and the places a
 // 'restream_places' plan bought (12-07 §9; Billing's restream places plan, scope = the places it brings).
+// The person is the subject a purchase charges (billing-client subjectFor: their network link, else Network's map).
 const MEMBER_PLACES = { plus: 5, pro: 10 };
 const memberCache = new Map();
-async function billingPlacesOf(userId, { billing = require('../monetization/billing-client').api, subjectOf = require('../auth/identity-sync').subjectOf, nowMs = Date.now() } = {}) {
+const HELD_MS = 60_000;
+const UNREADABLE_MS = 5_000;
+const chargedSubject = async (userId) => {
+    try { return await require('../monetization/billing-client').subjectFor(userId); } catch (e) {
+        if (e && e.kind === 'no_subject') return null;
+        throw e;
+    }
+};
+async function billingPlacesOf(userId, { billing = require('../monetization/billing-client').api, subjectOf = chargedSubject, nowMs = Date.now() } = {}) {
     const hit = memberCache.get(userId);
-    if (hit && nowMs - hit.at < 60_000) return hit.value;
+    if (hit && nowMs - hit.at < hit.ttl) return hit.value;
     const value = { plan: null, bought: 0, bought_until: null };
+    let ttl = HELD_MS;
     try {
         const subject = await subjectOf(userId);
         if (subject) {
@@ -35,8 +46,8 @@ async function billingPlacesOf(userId, { billing = require('../monetization/bill
                 if (e.kind === 'restream_places' && n > value.bought) { value.bought = n; value.bought_until = e.expires_at || e.ends_at || null; }
             }
         }
-    } catch { value.plan = null; value.bought = 0; value.bought_until = null; }
-    memberCache.set(userId, { value, at: nowMs });
+    } catch { value.plan = null; value.bought = 0; value.bought_until = null; ttl = UNREADABLE_MS; }
+    memberCache.set(userId, { value, at: nowMs, ttl });
     return value;
 }
 const membershipOf = async (userId, opts) => (await billingPlacesOf(userId, opts)).plan;

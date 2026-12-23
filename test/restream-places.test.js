@@ -180,6 +180,58 @@ let server;
     client.request = async () => { throw new client.BillingCallError('refused', { status: 409, code: 'billing.insufficient_funds', detail: 'insufficient' }); };
     r = await call('POST', '/api/restream/places/buy', users[1], { offer: OFFER }, { 'idempotency-key': 'places-test-key-2' });
     assert.deepStrictEqual([r.status, r.json.error], [402, 'Not enough Vibes for more places. Nothing was charged.']);
+
+    // Billing charged, then Live could not build its summary: the purchase still answers that it went through, never
+    // "nothing was charged" (a retry would only replay it).
+    client.request = async (method, path, o) => { sent.push({ method, path, ...o }); return { plan: { places: 10, active: true, auto_renew: true } }; };
+    const realAllowance = places.allowanceOf;
+    places.allowanceOf = async () => { places.allowanceOf = realAllowance; throw new Error('database went away'); };
+    r = await call('POST', '/api/restream/places/buy', users[1], { offer: OFFER }, { 'idempotency-key': 'places-test-key-3' });
+    places.allowanceOf = realAllowance;
+    assert.strictEqual(r.status, 200, `charged, so it went through: ${JSON.stringify(r.json)}`);
+    assert.deepStrictEqual([r.json.ok, r.json.plan.places], [true, 10]);
+    assert.doesNotMatch(r.json.text, /nothing was charged/i);
+    // A failure Live cannot place (its journal, after Billing answered) never claims nothing was charged either.
+    const actions = require('../server/monetization/billing-actions');
+    const realPerform = actions.perform;
+    actions.perform = async () => { throw new Error('journal update failed'); };
+    r = await call('POST', '/api/restream/places/buy', users[1], { offer: OFFER }, { 'idempotency-key': 'places-test-key-4' });
+    actions.perform = realPerform;
+    assert.strictEqual(r.status, 500);
+    assert.doesNotMatch(r.json.error, /nothing was charged/i, 'an unknown failure may have come after the charge');
+
+    // Billing unreadable for a moment: no bought places then (the limit fails closed), but not for a whole minute after.
+    places._memberCache.clear();
+    const t0 = Date.now();
+    client.api.entitlements = async () => { throw new client.BillingCallError('unavailable', { status: 503 }); };
+    assert.strictEqual((await places.allowanceOf(users[1], t0)).limit, 2, 'unreadable: the rank\'s places');
+    client.api.entitlements = async () => ({ entitlements: held });
+    assert.strictEqual((await places.allowanceOf(users[1], t0 + 10_000)).limit, 10, 'Billing back: the bought places count again within seconds');
+
+    // The places count for the subject Billing charged: a person Live has no single network link for is resolved
+    // through Network for the purchase, and so for the limit.
+    const SUBJ2 = 'usr_01JAB2C3D4E5F6G7H8J9K0NETW';
+    const principal = require('../server/net/network-principal');
+    const realHeaders = principal.serviceHeaders, realFetch = global.fetch;
+    principal.serviceHeaders = async () => ({});
+    global.fetch = async (url, init) => {
+        if (String(url).endsWith('/internal/identity/resolve-batch')) {
+            const ids = JSON.parse(init.body).ids;
+            return { ok: true, json: async () => ({ results: Object.fromEntries(ids.map((id) => [id, { subject: { type: 'user', id: SUBJ2 } }])) }) };
+        }
+        return await realFetch(url, init);
+    };
+    identity.subjectOf = async () => null;
+    client._reset(); places._memberCache.clear();
+    client.api.entitlements = async (s) => ({ entitlements: s === SUBJ2 ? [{ kind: 'restream_places', scope: '10', active: true, expires_at: '2027-01-21T00:00:00.000Z' }] : [] });
+    client.api.restreamPlaces = async () => quote;
+    sent.length = 0;
+    r = await call('POST', '/api/restream/places/buy', users[1], { offer: OFFER }, { 'idempotency-key': 'places-test-key-5' });
+    assert.strictEqual(sent[0].body.subject.id, SUBJ2, 'Billing charged the subject Network named');
+    assert.strictEqual(r.json.limit, 10, 'and that subject\'s places count');
+    assert.strictEqual((await places.allowanceOf(users[1])).bought_places, 10);
+    principal.serviceHeaders = realHeaders; global.fetch = realFetch;
+
     Object.assign(client, { request: real.request });
     client.api.restreamPlaces = real.quote; client.api.rates = real.rates;
     client.api.entitlements = realEnt; identity.subjectOf = realSubj; places._memberCache.clear(); client._reset();

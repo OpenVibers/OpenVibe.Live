@@ -224,12 +224,22 @@ router.get('/places', requireAuth, async (req, res) => {
 // price answers 409 and charges nothing. The places count in the limit once Billing grants them.
 const placesError = (res, err) => {
     if (billingActions.sendError(res, err, { insufficientStatus: 402, insufficient: 'Not enough Vibes for more places. Nothing was charged.' })) return;
+    // Not Billing's answer: it may have come after Billing acted (Live's journal), so it never says nothing was charged.
     console.error('[Restream] places purchase error:', err.message);
-    res.status(500).json({ error: 'Your places could not be changed. Nothing was charged.' });
+    res.status(500).json({ error: 'Your places could not be changed right now. Check your places and your Vibes before trying again.' });
 };
+// Billing has acted: the answer is ok whatever Live's summary does (a retry would only replay the purchase).
 const placesAnswer = async (req, res, out) => {
-    const allowance = await restreamPlaces.allowanceOf(req.user.id, Date.now(), { take: false });
-    res.json({ ok: true, plan: out.plan || null, ...allowance, more: await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers }), text: restreamPlaces.say(allowance) });
+    const plan = (out && out.plan) || null;
+    let summary;
+    try {
+        const allowance = await restreamPlaces.allowanceOf(req.user.id, Date.now(), { take: false });
+        summary = { ...allowance, more: await restreamPlaces.offerFor(req.user.id, allowance, { trace: req.headers }), text: restreamPlaces.say(allowance) };
+    } catch (err) {
+        console.error('[Restream] places summary error:', err.message);
+        summary = { text: 'Done. Reload the page to see your places.' };
+    }
+    res.json({ ok: true, plan, ...summary });
 };
 router.post('/places/buy', requireAuth, money.guardWrite, async (req, res) => {
     const offer = restreamPlaces.offerFromBody(req.body && req.body.offer);
