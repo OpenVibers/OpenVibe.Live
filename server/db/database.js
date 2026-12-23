@@ -180,6 +180,30 @@ async function getUserByUsername(username) {
     return await get('SELECT * FROM users WHERE lower(username) = lower(?)', [username]);
 }
 
+/**
+ * The name each of these people set for themselves, in one read: Map(lowercase username -> display name, else the
+ * username as stored). 12-20 (the owner, home AI Moments showing "alex" on one card and "Alex" on the next: "doesn't always
+ * use my set display name … throughout"): anything that has only a username asks here before it shows a person.
+ */
+async function getDisplayNames(usernames) {
+    const names = [...new Set((usernames || []).map((u) => String(u || '').trim().toLowerCase()).filter(Boolean))].slice(0, 500);
+    const out = new Map();
+    if (!names.length) return out;
+    const rows = await all(`SELECT username, display_name FROM users WHERE lower(username) IN (${names.map(() => '?').join(',')})`, names).catch(() => []);
+    for (const r of rows) out.set(String(r.username).toLowerCase(), String(r.display_name || '').trim() || r.username);
+    return out;
+}
+
+/** People by account id, in one read: Map(id -> { username, display_name }) (display_name falls back to the username). */
+async function getPeopleByIds(ids) {
+    const list = [...new Set((ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 500);
+    const out = new Map();
+    if (!list.length) return out;
+    const rows = await all(`SELECT id, username, display_name FROM users WHERE id IN (${list.map(() => '?').join(',')})`, list);
+    for (const r of rows) out.set(Number(r.id), { username: r.username, display_name: String(r.display_name || '').trim() || r.username });
+    return out;
+}
+
 async function getUserByStreamKey(key) {
     return await get('SELECT * FROM users WHERE stream_key = ?', [key]);
 }
@@ -4616,6 +4640,8 @@ async function addToDonationGoal(id, amount) {
 
 module.exports = {
     aiTextFromJson: _aiTextFromJson,
+    getDisplayNames,
+    getPeopleByIds,
     // Startup repair that initDb() defers by a few seconds; exported so tests can run it directly.
     adoptOrphanedTimelineRows,
     publicStream,

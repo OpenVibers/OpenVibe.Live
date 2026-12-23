@@ -741,10 +741,7 @@ app.get('/.well-known/openvibe-menu.json', require('./menu-card').handler);
 // cache (which now names the twin) and only a twin request reaches this renderer; before the static files and the
 // SPA fallback, so an unknown .md is a 404 rather than a page. A doc's twin is its own Markdown file (AGT-5).
 app.get(['/docs.md', '/docs/:name.md'], require('./docs/routes').sendTwin);
-require('openvibe-shared/agent-layer').mount(app, {
-    descriptor: require('./agent-descriptor'),
-    render: require('./agent-pages').createAgentPages().renderPublicPage,
-});
+require('./agent-pages').mount(app);
 // Standalone HTML pages (popout chat, kiosk, legal, OBS overlays…) go through the same asset rewrite
 // as the SPA shell, so their script and stylesheet URLs can never drift out of date again.
 app.use((req, res, next) => {
