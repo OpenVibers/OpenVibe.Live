@@ -250,5 +250,20 @@ const L = (bot, text, extra = {}) => ({ bot, text, target: 'room', ...extra });
         assert.strictEqual(calls.length, before, 'stop during flight: nothing further posts');
     }
 
+    // Main's constructor (Live#1762) survives the burst merge: missing deps or a non-function
+    // clock/timer/rand fall back to the production defaults instead of throwing.
+    {
+        const bare = new Scheduler({ streamId: 9, settings: {} });
+        try {
+            assert.strictEqual(bare.enqueue([L('ana', 'the harbor bell rings twice tonight')]).length, 1, 'no deps: a line queues');
+            assert.strictEqual(bare.enqueue([L('bo', 'the harbor bell rings twice tonight')]).length, 0, 'no deps: a repeat is dropped without a dropped() hook');
+        } finally { bare.stop(); }
+        const odd = new Scheduler({ streamId: 9, settings: {} }, { post: () => {}, now: 5, setTimeout: 'x', clearTimeout: null, rand: 1 });
+        try {
+            assert.strictEqual(odd.now, Date.now, 'a non-function now falls back to Date.now');
+            assert.strictEqual(odd.enqueue([L('ana', 'a quiet line for the odd deps')]).length, 1, 'non-function deps: a line queues');
+        } finally { odd.stop(); }
+    }
+
     console.log('ai-viewers burst: plan offsets, short-first burst inside the window, cooldown, ambient pacing unchanged');
 })().catch((err) => { console.error(err); process.exit(1); });

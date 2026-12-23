@@ -64,7 +64,16 @@ function planBurstOffsets(lines, rand = Math.random) {
 class Scheduler {
     constructor(worker, deps) {
         this.worker = worker;           // { streamId, settings, ... }
-        this.deps = deps;               // { post(line), now(), dropped?(line, reason), novelty? }
+        this.deps = deps || {};         // { post(line), now(), setTimeout(), clearTimeout(), rand(), slowModeMs?(), dropped?(line, reason), novelty? }
+        // Deterministic clock/timers/random for replay tests (defaults are production behavior).
+        this.now = typeof this.deps.now === 'function' ? this.deps.now : Date.now;
+        this.setTimeoutFn = typeof this.deps.setTimeout === 'function' ? this.deps.setTimeout : setTimeout;
+        this.clearTimeoutFn = typeof this.deps.clearTimeout === 'function' ? this.deps.clearTimeout : clearTimeout;
+        this.rand = typeof this.deps.rand === 'function' ? this.deps.rand : Math.random;
+        // Novelty (plan-ai-viewers-1219 point 2): repeated phrases, another bot's opener/emoji,
+        // agree replies and fatigued topics never enter the queue. Accepted lines are noted here so
+        // a burst spams neither itself nor the last 40 posted lines.
+        this.novelty = this.deps.novelty || require('./novelty').createNovelty();
         this.queue = [];                // [{ bot, text, target, replyTo, threadId, postAt, prio, reason }]
         this.recent = [];               // [{ at, target, bot }] last 40 posted
         this.lastPostAt = 0;
@@ -73,15 +82,6 @@ class Scheduler {
         this.stopped = false;
         this.burstSeq = 0;
         this.cooldownUntil = 0;
-        // Injectable clock/timers/random: production defaults, tests drive a fake clock.
-        this.nowFn = (deps && deps.now) || Date.now;
-        this.setTimeoutFn = (deps && deps.setTimeout) || setTimeout;
-        this.clearTimeoutFn = (deps && deps.clearTimeout) || clearTimeout;
-        this.rand = (deps && deps.rand) || Math.random;
-        // Novelty (plan-ai-viewers-1219 point 2): repeated phrases, another bot's opener/emoji,
-        // agree replies and fatigued topics never enter the queue. Accepted lines are noted
-        // pending here and confirmed only when actually posted (see _drain settle).
-        this.novelty = (deps && deps.novelty) || require('./novelty').createNovelty({ now: () => this.nowFn() });
         this._sending = false;   // an async post is in flight: spacing/cooldown advance at settle, not at send start
     }
 
@@ -90,7 +90,7 @@ class Scheduler {
     /** Queue planned lines (from a director pass). Burst lines are one moment's reaction.
      *  Returns the queued items accepted (novelty-rejected and trim-evicted lines excluded). */
     enqueue(lines, { basePrio = 1, burst = false } = {}) {
-        const now = this.nowFn();
+        const now = this.now();
         const burstId = burst ? ++this.burstSeq : 0;
         const planned = burst
             ? planBurstOffsets(lines, this.rand).map(({ line, offset }) => ({ line, offset }))
@@ -99,7 +99,8 @@ class Scheduler {
         for (const { line: l, offset } of planned) {
             // Only a verified direct answer to the streamer (replyToId grounded in a real
             // streamer message) is exempt from the novelty check; the target label alone
-            // proves nothing. Exempt lines are still noted pending, so no bot echoes it back.
+            // proves nothing, so ungrounded streamer-labelled lines check like any other.
+            // Exempt lines are still noted pending, so no bot echoes the answer back.
             const verifiedStreamer = l.target === 'streamer' && l.replyToId != null && l.replyToId !== '';
             if (!verifiedStreamer) {
                 const verdict = this.novelty.check(l.text, { bot: l.bot, target: l.target });
@@ -148,10 +149,10 @@ class Scheduler {
         if (!last.length) return 0;
         return last.filter(r => r.target === 'bot').length / last.length;
     }
-    linesLastMinute() { const cut = this.nowFn() - 60000; return this.recent.filter(r => r.at > cut).length; }
+    linesLastMinute() { const cut = this.now() - 60000; return this.recent.filter(r => r.at > cut).length; }
 
     _slowModeMs() {
-        if (this.deps && typeof this.deps.slowModeMs === 'function') {
+        if (typeof this.deps.slowModeMs === 'function') {
             try { return this.deps.slowModeMs() || 0; } catch { return 0; }
         }
         try { const cs = require('../../chat/chat-delivery'); return cs.slowModeByStream ? (cs.slowModeByStream.get(this.worker.streamId) || 0) : 0; } catch { return 0; }
@@ -167,7 +168,7 @@ class Scheduler {
         if (!burstId || this.queue.some(q => q.burstId === burstId)) return;
         const s = this.settings();
         const cd = Math.max(0, s.burst_cooldown_sec == null ? 20 : s.burst_cooldown_sec) * 1000;
-        this.cooldownUntil = Math.max(this.cooldownUntil, (this.lastPostAt || this.nowFn()) + cd);
+        this.cooldownUntil = Math.max(this.cooldownUntil, (this.lastPostAt || this.now()) + cd);
     }
 
     /** Lines whose moment has passed expire instead of trickling out minutes later under a rate cap. */
@@ -186,7 +187,7 @@ class Scheduler {
 
     _arm(delay = null) {
         if (this.stopped || this.timer || !this.queue.length) return;
-        const now = this.nowFn();
+        const now = this.now();
         const next = Math.min(...this.queue.map(q => q.postAt));
         const wait = delay != null ? delay : Math.max(250, next - now);
         this.timer = this.setTimeoutFn(() => { this.timer = null; this._drain(); }, wait);
@@ -199,7 +200,7 @@ class Scheduler {
         if (this.stopped || !this.queue.length) return;
         if (this._sending) return this._arm(250);
         const s = this.settings();
-        const now = this.nowFn();
+        const now = this.now();
         this._expire(now);
         if (!this.queue.length) return;
         const perMin = Math.max(0.5, s.lines_per_min || 3);
@@ -274,7 +275,7 @@ class Scheduler {
             if (ok) this.novelty.confirmPosted(pick.noveltyId);
             else this.novelty.abandonPending(pick.noveltyId);
             if (this.stopped) return;
-            this.lastPostAt = this.nowFn();
+            this.lastPostAt = this.now();
             // The burst is over when its last line has gone out: cool down before ambient talk.
             if (pick.burstId && !this.queue.some(q => q.burstId === pick.burstId)) {
                 this.cooldownUntil = this.lastPostAt + Math.max(0, s.burst_cooldown_sec == null ? 20 : s.burst_cooldown_sec) * 1000;
