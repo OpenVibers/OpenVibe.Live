@@ -60,7 +60,7 @@ async function check(name, fn) {
     const VODS = {
         500: { id: 500, user_id: 3, stream_id: streamOne, title: 'The big one', visibility: 'public', is_public: 1, status: 'ready' },
         501: { id: 501, user_id: 3, stream_id: streamTwo, title: 'Part 1', visibility: 'public', is_public: 1, status: 'ready' },
-        502: { id: 502, user_id: 3, stream_id: streamTwo, title: 'Part 2', visibility: 'public', is_public: 1, status: 'ready' },
+        502: { id: 502, user_id: 3, stream_id: streamTwo, title: 'Part 2', visibility: 'public', is_public: 1, status: 'ready', later_part: true },
         503: { id: 503, user_id: 3, stream_id: null, title: 'Plain', visibility: 'public', is_public: 1, status: 'ready' },
     };
     const CLIPS = {
@@ -73,7 +73,10 @@ async function check(name, fn) {
     media.deleteVod = async (id) => { delete VODS[Number(id)]; };
     const deletedClips = [];
     media.deleteClip = async (id) => { deletedClips.push(Number(id)); delete CLIPS[Number(id)]; };
-    media.listVods = async (q) => ({ vods: Object.values(VODS).filter((v) => q.stream_id && v.stream_id === Number(q.stream_id)) });
+    // As Media lists them: a recording's later parts, and one still being made, only when asked for.
+    const on = (x) => ['1', 'true'].includes(String(x || ''));
+    media.listVods = async (q) => ({ vods: Object.values(VODS).filter((v) => q.stream_id && v.stream_id === Number(q.stream_id)
+        && (!v.later_part || on(q.include_parts)) && (v.status !== 'recording' || on(q.include_recording))) });
     media.listClips = async (q) => ({ clips: Object.values(CLIPS).filter((c) => (q.vod_id && c.vod_id === Number(q.vod_id)) || (q.stream_id && c.stream_id === Number(q.stream_id))) });
     require('../server/comments-client').hideThreadOf = () => Promise.resolve();
     // Community: alice's pastes from streamOne, one from another stream and one of bob's (an older Community ignoring the
@@ -145,9 +148,14 @@ async function check(name, fn) {
             assert.deepStrictEqual((await call('GET', '/api/vods/501/related', 3)).json.clips, { yours: 1, others: 0 });
             const { listVods } = media;
             media.listVods = async () => { throw new media.MediaApiError('Media is away', 503, {}); };
-            const unsure = (await call('GET', '/api/vods/501/related', 3)).json;
+            const unsure = [(await call('GET', '/api/vods/501/related', 3)).json];
+            media.listVods = async () => ({ vods: [] });
+            unsure.push((await call('GET', '/api/vods/501/related', 3)).json);
             media.listVods = listVods;
-            assert.deepStrictEqual([unsure.clips, unsure.moments], [{ yours: 1, others: 0 }, 0], 'nobody can say whether it is the only part: what is the stream\'s stays');
+            VODS[502].status = 'recording';   // part 2 is still being made
+            unsure.push((await call('GET', '/api/vods/501/related', 3)).json);
+            VODS[502].status = 'ready';
+            for (const r of unsure) assert.deepStrictEqual([r.clips, r.moments], [{ yours: 1, others: 0 }, 0], 'not surely the only part: what is the stream\'s stays');
             const r = await call('DELETE', '/api/vods/501', 3, { with: ['clips', 'moments', 'pastes'] });
             assert.deepStrictEqual([r.json.removed, deletedClips.splice(0)], [{ clips: 1 }, [910]], r.text);
             assert.ok(CLIPS[911] && CLIPS[912] && CLIPS[913] && CLIPS[914]);

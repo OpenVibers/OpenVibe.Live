@@ -895,11 +895,13 @@ async function relatedOf(vod, viewerId = null) {
         ? await streamPastesOf(vod.stream_id, ownerId) : [];
     return { mine, others: clips.length - mine.length, moments, ai, pastes, ownerId };
 }
+/** Whether Media says this is the stream's one recording: later parts and one still being made are asked for too, and an
+ *  answer that does not name this recording proves nothing. */
 async function onlyRecording(vod) {
     try {
-        const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, limit: 5 }, { timeoutMs: 8000 });
-        const parts = Array.isArray(r) ? r : ((r && (r.vods || r.items)) || []);
-        return !parts.some((p) => p && Number(p.id) !== Number(vod.id));
+        const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, include_parts: 1, include_recording: 1, limit: 5 }, { timeoutMs: 8000 });
+        const parts = (Array.isArray(r) ? r : ((r && (r.vods || r.items)) || [])).filter(Boolean);
+        return parts.length > 0 && parts.every((p) => Number(p.id) === Number(vod.id));
     } catch { return false; }
 }
 
