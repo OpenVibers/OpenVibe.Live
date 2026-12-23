@@ -100,6 +100,43 @@ console.log('rundown day on the front page: OK');
         assert.doesNotMatch((await get('/rundown')).body, /WARMSECRET/, 'the warm page forgets the deleted take at once');
         assert.doesNotMatch((await get('/rundown?page=2')).body, /WARMSECRET/, 'and so does the warm, cached second page');
         assert.doesNotMatch((await get('/api/rundown/day/today?limit=100')).body, /WARMSECRET/, 'and so does the day, its Today card included');
+        // ── warm-withdrawal-visibility (review of 2ea7ca79, point 4): a takedown that is not a delete leaves the cached
+        // second page at once too, not after the cache's five minutes.
+        const hidden = await add('HIDESECRET moderated take');
+        require('../server/seo/pages').invalidateRundown();   // the page cached after the delete predates this take
+        for (let i = 0; i < 2; i++) assert.match((await get('/rundown?page=2')).body, /HIDESECRET/, 'the take is on the warm second page');
+        await require('../server/rundown/read').hide('segment', hidden);
+        assert.doesNotMatch((await get('/rundown?page=2')).body, /HIDESECRET/, 'a staff takedown leaves the warm, cached page at once');
+        // Every other withdrawal empties the Rundown page cache the same way: an opt-out, a recording made private, an
+        // episode's audience narrowed from My Rundown or from the Share sheet.
+        const pages = require('../server/seo/pages');
+        const realInvalidate = pages.invalidateRundown;
+        let emptied = 0;
+        pages.invalidateRundown = () => { emptied++; return realInvalidate(); };
+        try {
+            await require('../server/rundown/read').setOptOut(uid, true);
+            assert.strictEqual(emptied, 1, 'an opt-out empties the page cache');
+            await require('../server/rundown/read').setOptOut(uid, false);
+            emptied = 0;
+            await require('../server/rundown/visibility').noteVodChange(null, sid, 'private', []);
+            assert.strictEqual(emptied, 1, 'a recording made private empties it');
+            const sharing = require('../server/rundown/sharing');
+            const { EventEmitter } = require('events');
+            const res = (status) => Object.assign(new EventEmitter(), { statusCode: status });
+            const ok = res(200), refused = res(403), read = res(200);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', path: `/api/v1/rundown-episode/${sid}/share` }, ok), true);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', path: `/api/v1/rundown-episode/${sid}/share` }, refused), true);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'GET', path: `/api/v1/rundown-episode/${sid}/share` }, read), false);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', path: '/api/v1/agent-stream/x/share' }, res(200)), false);
+            emptied = 0;
+            refused.emit('finish');
+            assert.strictEqual(emptied, 0, 'a refused Share sheet write changes nothing');
+            ok.emit('finish');
+            assert.strictEqual(emptied, 1, 'a Share sheet change to an episode empties it');
+            assert.ok(fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8').includes("require('./rundown/sharing').watchShareWrite(req, res);"), 'the Share sheet router is watched');
+            const settings = fs.readFileSync(path.join(__dirname, '../server/rundown/sharing.js'), 'utf8');
+            assert.match(settings.slice(settings.indexOf('async function applyAudience'), settings.indexOf('async function audienceOf')), /invalidatePages\(\)/, 'and so is My Rundown\'s apply-to-all');
+        } finally { pages.invalidateRundown = realInvalidate; }
     } finally { server.close(); }
     quiet('rundown day front: a deleted take leaves the warm page and the day at once: OK');
     process.exit(0);

@@ -254,6 +254,66 @@ const db = require('../server/db/database');
     assert.deepStrictEqual(await today.get(D2), c2);
     assert.deepStrictEqual(await today.get(D7), clean);
 
+    // ── staff-hidden take (review of 2ea7ca79, point 2): a moderator takedown withholds the Today card at once ──
+    const H1 = '2026-11-23';
+    const hStream = await stream(ann, 'Takedown');
+    await take(hStream, ann, `${H1} 09:00:00`, 'Takedown stays');
+    const hGone = await take(hStream, ann, `${H1} 10:00:00`, 'HIDESECRET take');
+    await cardFor(H1, Date.parse(`${H1}T12:00:00Z`));
+    assert.match(JSON.stringify(await today.get(H1)), /HIDESECRET/);
+    await require('../server/rundown/read').hide('segment', hGone);
+    assert.strictEqual(await today.get(H1), null, 'a card written from a staff-hidden take is not served');
+    assert.strictEqual((await day.highlightCredits(H1, [hGone]))[0].username, null, 'the hidden take credits nobody');
+
+    // ── hidden episode (point 4): its takes leave the day, and a summary written from them is not served ──
+    const H2 = '2026-11-24';
+    const epStream = await stream(ann, 'Hidden episode');
+    const epTakes = [];
+    for (const [i, text] of ['EPSECRET one', 'EPSECRET two', 'EPSECRET three'].entries()) epTakes.push(await take(epStream, ann, `${H2} 0${i + 1}:00:00`, text));
+    await db.run(`INSERT INTO rundown_episodes (stream_id, user_id, title, logline, recap, chapters_json, vod_id, minutes, aired_at)
+        VALUES (?, ?, 'Hidden episode', 'l', 'r', '[]', NULL, 60, ov_now())`, [epStream, ann]);
+    await cardFor(H2, Date.parse(`${H2}T12:00:00Z`));
+    await realSet(day.summaryKey(H2), JSON.stringify({ status: 'ready', generated_at: Date.now(), sentences: [{ text: 'EPSECRET cited.', take_ids: [epTakes[0]] }], source_ids: epTakes }));
+    assert.strictEqual((await day.dayData(H2, { limit: 100 })).total, 3);
+    assert.strictEqual((await day.sources(epTakes)).public, true);
+    await require('../server/rundown/read').hide('episode', epStream);
+    const hiddenDay = await day.dayData(H2, { limit: 100 });
+    assert.deepStrictEqual([hiddenDay.all.length, hiddenDay.total], [0, 0], 'a hidden episode\'s takes are not on the day page');
+    assert.deepStrictEqual(await day.sources(epTakes), { exist: true, public: false }, 'nor public for a stored summary');
+    const ownerDay = await day.dayData(H2, { limit: 100, viewer: { userId: ann } });
+    assert.strictEqual(ownerDay.total, 0, 'a takedown holds for its streamer too, as a hidden take does');
+    assert.strictEqual(await today.get(H2), null, 'the card is withheld');
+    assert.doesNotMatch(JSON.stringify(await day.getDay(H2, {})), /EPSECRET/, 'and the day, its summary included, says nothing of it');
+
+    // ── citations past the 30 fed (point 3): a sentence may cite only a take the summary lists as read ──
+    const C1 = '2026-11-25';
+    const cStream = await stream(ann, 'Busy day');
+    const cTakes = [];
+    for (let i = 0; i < 32; i++) cTakes.push(await take(cStream, ann, `${C1} ${String(Math.floor(i / 4) + 10).padStart(2, '0')}:${String((i % 4) * 10).padStart(2, '0')}:00`, `Busy take ${i}`));
+    llm.isEnabled = async () => true;
+    llm.bulkWithinBudget = async () => true;
+    await db.setSetting('ai_rundown_day_summary_enabled', 'true');
+    try {
+        ais.structured = async (_w, input) => {
+            assert.strictEqual(input.takes.length, 30, 'the model reads 30 takes');
+            return { summary: `Ann was busy. [takes: ${cTakes[0]}] Ann also said UNFEDSECRET. [takes: ${cTakes[31]}]` };
+        };
+        const busy = await day.summary(C1, (await day.dayData(C1, { limit: 100 })).all);
+        assert.strictEqual(busy.status, 'ready');
+        assert.ok(!busy.source_ids.includes(cTakes[31]), 'the 32nd take was not fed');
+        assert.deepStrictEqual(busy.sentences.map((x) => x.take_ids), [[cTakes[0]]], 'a sentence citing a take the model never read is dropped');
+        for (const x of busy.sentences) for (const id of x.take_ids) assert.ok(busy.source_ids.includes(id), 'every cited take is listed as read');
+        // A summary stored before that rule, citing a take it does not list, goes when that take is deleted.
+        const legacy = { status: 'ready', generated_at: Date.now(), sentences: [{ text: 'UNFEDSECRET cited.', take_ids: [cTakes[31]] }], source_ids: cTakes.slice(0, 30) };
+        await realSet(day.summaryKey(C1), JSON.stringify(legacy));
+        ais.structured = async () => ({ summary: '' });
+        assert.deepStrictEqual(await day.summary(C1, (await day.dayData(C1, { limit: 100 })).all), legacy, 'served while every take it rests on is public');
+        await del.deleteTake(cTakes[31], { id: ann });
+        assert.doesNotMatch(String(await db.getSetting(day.summaryKey(C1))), /UNFEDSECRET/, 'deleting a cited take drops the summary that cited it');
+        await realSet(day.summaryKey(C1), JSON.stringify(legacy));
+        assert.doesNotMatch(JSON.stringify(await day.summary(C1, (await day.dayData(C1, { limit: 100 })).all)), /UNFEDSECRET/, 'and a copy of it is never served');
+    } finally { Object.assign(llm, realLlm); ais.structured = realStructured; await db.setSetting('ai_rundown_day_summary_enabled', 'false'); }
+
     // Nothing to forget changes nothing.
     assert.strictEqual(await today.forgetTakes([]), 0);
     assert.strictEqual(await today.forgetTakes([{ id: 1, said_at: 'not a day' }]), 0);

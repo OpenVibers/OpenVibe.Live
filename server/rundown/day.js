@@ -34,6 +34,9 @@ const AUDIENCE_JOINS = `LEFT JOIN shares sh ON sh.service='live' AND sh.kind='ru
     LEFT JOIN rundown_visibility vis ON vis.stream_id=st.id`;
 const PUBLIC_AUDIENCE = "COALESCE(sh.audience,'public')='public' AND COALESCE(vis.vod_audience,'public')='public'";
 const LIVE_ON_DATE = "s.status='live' AND DATE(s.said_at)=?";
+// A take of an episode staff hid (or its streamer opted out of) is not on the day either: the episode's page is gone,
+// and so are its takes, for everyone (read.js hide, setOptOut). A take with no episode row yet is the desk's, and stays.
+const EPISODE_LIVE = "NOT EXISTS (SELECT 1 FROM rundown_episodes he WHERE he.stream_id = s.stream_id AND he.status <> 'live')";
 
 /** One row per take that still exists; username is null when it is no longer public on that day (the card is withheld). */
 async function highlightCredits(date, ids) {
@@ -58,7 +61,7 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
         LEFT JOIN rundown_topics t ON t.id = s.topic_id
         LEFT JOIN rundown_episodes e ON e.stream_id = st.id AND e.status = 'live'
         ${AUDIENCE_JOINS}
-        WHERE ${LIVE_ON_DATE} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))
+        WHERE ${LIVE_ON_DATE} AND ${EPISODE_LIVE} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))
         ORDER BY s.said_at ASC, s.id ASC LIMIT ? OFFSET ?`, [date, v.userId || -1, Math.min(100, limit), Math.max(0, offset)]);
     const history = require('../streaming/stream-history');
     const offsets = await history.vodOffsets(query.map((r) => r.vod_id));
@@ -70,7 +73,7 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
         vod: r.vod_id == null ? null : { id: Number(r.vod_id), sec, url: require('../web/video-url').videoUrl('vod', r.vod_id, sec, watch.get(Number(r.vod_id))) || `/vod/${Number(r.vod_id)}?t=${sec}` } }; });
     const countRow = await db.get(`SELECT COUNT(*) AS n FROM rundown_segments s JOIN streams st ON st.id=s.stream_id
         ${AUDIENCE_JOINS}
-        WHERE ${LIVE_ON_DATE} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))`, [date, v.userId || -1]);
+        WHERE ${LIVE_ON_DATE} AND ${EPISODE_LIVE} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))`, [date, v.userId || -1]);
     return { all, total: Number(countRow.n || 0) };
 }
 
@@ -80,7 +83,7 @@ const summaryKey = (date) => `rundown_day_summary:${date}`;
 /**
  * The takes a stored day summary (this file's cited summary, today.js's Today card) was written from, checked now:
  * { exist, public }. exist: every one of them is still a row (a deleted take is gone; a hidden or private one is
- * not). public: every one is still live and public, dayData's own rule for a reader with no account. A summary is
+ * not). public: every one is still live, in no hidden episode, and public: dayData's own rule for a reader with no account. A summary is
  * stored and served only while its takes are public, and dropped once one of them is gone, so a deleted or
  * withdrawn take takes its derived words with it whatever order the writer and the delete ran in. A summary that
  * does not list its takes (one from before they did) cannot be checked: it is neither.
@@ -89,7 +92,7 @@ async function sources(ids) {
     const want = [...new Set((Array.isArray(ids) ? ids : []).map(Number))];
     if (!want.length || want.some((id) => !Number.isSafeInteger(id) || id <= 0)) return { exist: false, public: false };
     const row = await db.get(`SELECT COUNT(DISTINCT s.id) AS n,
-            COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'live' AND st.id IS NOT NULL AND u.id IS NOT NULL
+            COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'live' AND st.id IS NOT NULL AND u.id IS NOT NULL AND ${EPISODE_LIVE}
                 AND COALESCE(sh.audience, 'public') = 'public' AND COALESCE(vis.vod_audience, 'public') = 'public') AS pub
         FROM rundown_segments s LEFT JOIN streams st ON st.id = s.stream_id LEFT JOIN users u ON u.id = s.user_id
         LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(s.stream_id AS text)
@@ -98,6 +101,16 @@ async function sources(ids) {
     return { exist: Number(row && row.n) === want.length, public: Number(row && row.pub) === want.length };
 }
 const sourcesPublic = async (ids) => (await sources(ids)).public;
+
+/**
+ * Every take a stored cited summary rests on: the takes it was written from and every take a sentence cites. A summary
+ * from before citations were held to the takes fed could cite one it never listed; it goes when that take goes too.
+ */
+function summaryTakeIds(value) {
+    if (!value || !Array.isArray(value.source_ids)) return null;
+    const cited = (Array.isArray(value.sentences) ? value.sentences : []).flatMap((x) => (x && Array.isArray(x.take_ids) ? x.take_ids : []));
+    return [...new Set([...value.source_ids, ...cited].map(Number))];
+}
 
 /** A stored summary's raw value, and its removal only if it is still that value (a newer one written meanwhile stays). */
 async function storedRaw(key) {
@@ -130,8 +143,8 @@ async function summary(date, takes) {
     let cached = null;
     try { cached = parseJson(await db.getSetting(key), null); } catch { /* cache is best effort */ }
     // Served only while every take it was written from is still public (sources above).
-    if (cached && (ended || Date.now() - Number(cached.generated_at) < 3600000) && Array.isArray(cached.source_ids)
-        && await sourcesPublic(cached.source_ids)) return cached;
+    if (cached && (ended || Date.now() - Number(cached.generated_at) < 3600000) && summaryTakeIds(cached)
+        && await sourcesPublic(summaryTakeIds(cached))) return cached;
     const enabled = await db.getSetting('ai_rundown_day_summary_enabled');
     if (!['true', '1'].includes(String(enabled))) return { status: 'disabled', sentences: [] };
     const llm = require('../ai/llm');
@@ -146,7 +159,9 @@ async function summary(date, takes) {
     let out;
     try { out = await require('../ai/ai-service').structured('live.rundown.topic', input, { meter: { kind: 'rundown_day', role: 'chat', source: 'rundown' } }); }
     catch { return { status: 'unavailable', sentences: [] }; }
-    const ids = new Set(takes.map((t) => t.id));
+    // A sentence may cite only a take the model read: those are the ones source_ids lists, so a delete of any take a
+    // sentence rests on finds the summary (a take past the 30 fed was never in its words).
+    const ids = new Set(fed.map((t) => t.id));
     const sentences = splitSentences(out && out.summary).map((text) => {
         const m = text.match(/\[takes?:\s*([\d, ]+)\]/i);
         if (!m) return null;
@@ -178,4 +193,4 @@ async function getDay(date, opts = {}) {
     return { date, summary: summaryData, timeline: { items: all, total, offset, limit, next_offset: offset + all.length < total ? offset + all.length : null } };
 }
 
-module.exports = { getDay, dayData, highlightCredits, summary, summaryKey, sources, sourcesPublic, storedRaw, dropIfUnchanged, storeBound, validDate, splitSentences, watchIdMap };
+module.exports = { getDay, dayData, highlightCredits, summary, summaryKey, summaryTakeIds, sources, sourcesPublic, storedRaw, dropIfUnchanged, storeBound, validDate, splitSentences, watchIdMap };

@@ -103,7 +103,18 @@ async function applyAudience(ownerSubject, streamIds, audience) {
         await shares.update({ subject: { type: 'user', id: ownerSubject } }, { service: SERVICE, kind: KIND, id: String(streamId) }, { audience, members: [] });
         changed++;
     }
+    if (changed) require('./today').invalidatePages();
     return changed;
+}
+
+/**
+ * The Share sheet changed an episode (a write to /api/v1/rundown-episode/<id>/…, server/index.js): once it succeeded, no
+ * cached Rundown page keeps what its narrower audience withdrew.
+ */
+function watchShareWrite(req, res) {
+    if (!req || !res || ['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !/^\/api\/v1\/rundown-episode\//.test(String(req.path || ''))) return false;
+    res.on('finish', () => { if (res.statusCode < 400) require('./today').invalidatePages(); });
+    return true;
 }
 
 /** The episode's own setting, read straight from the share row (the pages read it for every item). */
@@ -161,4 +172,4 @@ async function flushDeliveries() {
     return await shares.flush();
 }
 
-module.exports = { SERVICE, KIND, available, register, applyAudience, audienceOf, memberSubjects, maySee, describe, router, flushDeliveries, _setNetwork, _reset() { store = undefined; loaded = false; networkOverride = null; } };
+module.exports = { SERVICE, KIND, available, register, applyAudience, watchShareWrite, audienceOf, memberSubjects, maySee, describe, router, flushDeliveries, _setNetwork, _reset() { store = undefined; loaded = false; networkOverride = null; } };

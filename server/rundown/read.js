@@ -456,6 +456,7 @@ async function hide(type, id) {
     else if (type === 'episode') await db.run("UPDATE rundown_episodes SET status = 'hidden' WHERE stream_id = ?", [parseInt(id, 10)]);
     else if (type === 'topic') await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE slug = ?", [String(id)]);
     else throw Object.assign(new Error('Unknown item'), { status: 400 });
+    require('./today').invalidatePages();   // a takedown leaves the cached pages at once, as a delete does
     return { hidden: true };
 }
 
@@ -471,6 +472,7 @@ async function setOptOut(userId, out) {
         await db.run("UPDATE rundown_segments SET status = 'live' WHERE user_id = ? AND status = 'out'", [userId]);
         await db.run("UPDATE rundown_episodes SET status = 'live' WHERE user_id = ? AND status = 'out'", [userId]);
     }
+    require('./today').invalidatePages();
     return { opted_out: !!out };
 }
 

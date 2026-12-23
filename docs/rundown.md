@@ -57,7 +57,7 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 - **Kind, not cruel.** The prompts forbid mocking anyone's race, religion, sexuality, gender or disability, sexual content about anyone, threats and self-harm jokes. Describing people is fine (2026-10-31). Swearing is fine.
 - **Names and pronouns.** Names are written exactly as given, and people are called by their name or "they".
 - **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`). Coming back restores it, never anything staff took down.
-- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic).
+- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic). A hidden episode's takes leave the day page and its summaries with it, for everyone.
 
 ## Pictures
 
@@ -165,7 +165,8 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
   mark stays until the Today job's next check (every 5 minutes) finishes it; a deleted VOD whose write-up could not be
   dropped is retried the same way. Today's card is written again at the next check from what is left; a past day keeps
   no card (`server/rundown/today.js` `markWithdrawn`, `forgetTakes`, `retryPending`).
-- **No stale copies.** A delete empties the cached Rundown pages at once, and no other cache may keep a copy without
+- **No stale copies.** A delete empties the cached Rundown pages at once, and so does every other withdrawal (staff
+  hiding, an opt-out, a recording made private, an episode's audience changed from My Rundown or the Share sheet). No other cache may keep a copy without
   asking again: the other Rundown pages say `Cache-Control: public, no-cache`, and `/rundown` itself and
   `GET /api/rundown/day/:date` say `no-store`.
 - **The receipt:** "Deleted 1 episode and 12 takes", and "…, and cleared the summary of 1 day" when a summary went.
@@ -214,7 +215,7 @@ The older `summary` (sentences with citations) is owner-switch controlled by the
 `ai_rundown_day_summary_enabled` (default off), is written from the day's public takes only (it is cached once for
 everyone), is cached per UTC day while every take it read is still public, refreshes at most hourly while that day is
 live and remains fixed after it ends. Days with fewer than three visible takes return `summary.status:
-"too_few_takes"`. Each generated sentence carries `take_ids`; sentences without valid take citations or which fail
+"too_few_takes"`. Each generated sentence carries `take_ids`, each one of the (at most 30) takes the model read and `source_ids` lists; sentences without valid take citations or which fail
 the existing explicit-content check are omitted; each sentence also includes `channel_ids` for channel links. When
 `today` is ready the page draws that card in place of the sentences; the sentences remain as the fallback.
 

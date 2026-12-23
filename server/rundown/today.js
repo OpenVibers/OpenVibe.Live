@@ -241,7 +241,10 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
 const daysOf = (takes) => [...new Set((Array.isArray(takes) ? takes : []).filter((t) => t && t.said_at)
     .map((t) => String(t.said_at).slice(0, 10)))].filter(day.validDate);
 
-/** No cached Rundown page keeps a deleted take's words (server/seo/pages.js). */
+/**
+ * No cached Rundown page keeps a deleted or withdrawn take's words (server/seo/pages.js): called by a delete and by every
+ * withdrawal that is not one (staff hiding, an opt-out, an episode's or its recording's audience narrowed).
+ */
 function invalidatePages() {
     try { require('../seo/pages').invalidateRundown(); } catch (err) { console.warn('[Rundown] could not empty the page cache:', err.message); }
 }
@@ -260,13 +263,13 @@ async function markWithdrawn(takes) {
  * still there is a clean one and stays. A summary that does not list its takes cannot say what it read: it goes.
  * The drop is conditional on the value read, so a clean card a writer stored meanwhile is looked at again, not lost.
  */
-async function dropStale(key, field) {
+async function dropStale(key, idsOf) {
     for (let i = 0; i < 3; i++) {
         const raw = await day.storedRaw(key);
         if (raw == null) return { dropped: false, settled: true };
         let value = null;
         try { value = JSON.parse(raw); } catch { value = null; }
-        const ids = value && Array.isArray(value[field]) ? value[field] : null;
+        const ids = idsOf(value);
         if (ids && (await day.sources(ids)).exist) return { dropped: false, settled: true };
         if (await day.dropIfUnchanged(key, raw)) return { dropped: true, settled: true };
     }
@@ -276,8 +279,8 @@ async function dropStale(key, field) {
 /** One day's clean-up: its Today card and its cited summary. The day's mark goes only if nothing changed meanwhile. */
 async function settleDay(date) {
     const mark = await db.getState(PENDING + date);
-    const card = await dropStale(KEY(date), 'take_ids');
-    const sum = await dropStale(day.summaryKey(date), 'source_ids');
+    const card = await dropStale(KEY(date), (v) => (v && Array.isArray(v.take_ids) ? v.take_ids : null));
+    const sum = await dropStale(day.summaryKey(date), day.summaryTakeIds);
     if (card.settled && sum.settled && mark != null) await db.run('DELETE FROM app_state WHERE key = ? AND value = ?', [PENDING + date, mark]);
     return card.dropped || sum.dropped;
 }
@@ -356,6 +359,6 @@ function ssrHtml(card) {
 }
 
 module.exports = {
-    refresh, get, tick, start, stop, ssrHtml, markWithdrawn, forgetTakes, retryPending, isDue, sampleTakes, cardInput, cardText, fallbackCard, takesFor, utcDay,
+    refresh, get, tick, start, stop, ssrHtml, markWithdrawn, forgetTakes, retryPending, invalidatePages, isDue, sampleTakes, cardInput, cardText, fallbackCard, takesFor, utcDay,
     REFRESH_MS, CHECK_MS, MIN_TAKES, MAX_TAKES, CARD_VERSION, KEY, PENDING, PENDING_VOD,
 };

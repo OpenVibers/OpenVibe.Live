@@ -938,6 +938,7 @@ function shareRouterFor(req, res, next) {
         }) || null;
     }
     if (!_shareRouter) return next();
+    require('./rundown/sharing').watchShareWrite(req, res);
     return _shareRouter(req, res, next);
 }
 app.use(shareRouterFor);

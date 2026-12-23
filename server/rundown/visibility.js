@@ -160,7 +160,9 @@ async function noteVodChange(vodId, streamId, mediaVisibility, members = null) {
     }
     if (!Number.isSafeInteger(sid) || sid <= 0) return null;
     forget(sid);
-    return await noteVodVisibility(sid, mediaVisibility, members);
+    const audience = await noteVodVisibility(sid, mediaVisibility, members);
+    require('./today').invalidatePages();   // a recording made private takes its takes off the cached pages at once
+    return audience;
 }
 
 /** The recording of a stream, when there is one. */
