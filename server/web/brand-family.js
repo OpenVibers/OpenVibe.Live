@@ -75,8 +75,15 @@ function register(app) {
     const handler = serve.handler();
     const missing = (res) => res.status(404).type('text/plain').send('Not found');
     app.use('/shared', (req, res, next) => (SHARED_ROUTE.test(req.path) ? handler(req, res, () => missing(res)) : next()));
-    app.get(Object.keys(LEGACY), (req, res) => {
-        req.url = LEGACY[req.path];
+    // The exact old address only: an Express route would also take /ASSETS/LOGO.SVG and /assets/logo.svg/ (routes
+    // ignore case and a trailing slash), find no entry, and leave req.url undefined, which throws in the response's
+    // finish listeners and stops the process.
+    const legacy = new Map(Object.entries(LEGACY));
+    app.use((req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+        const target = legacy.get(req.path);
+        if (!target) return next();
+        req.url = target;
         handler(req, res, () => missing(res));
     });
 }

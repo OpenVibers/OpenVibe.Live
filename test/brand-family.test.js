@@ -90,6 +90,17 @@ async function run() {
             assert.equal(JSON.parse((await get('/manifest.webmanifest')).text).scope, '/', 'old installs keep their manifest');
         });
 
+        // Express routes ignore case and a trailing slash: these used to reach the old-address handler with no entry,
+        // leave req.url undefined, throw in the response's finish listener and stop the whole server (exit 1).
+        await check('an old address in other letters or with a slash is a 404, and the server keeps answering', async () => {
+            for (const p of ['/assets/logo.svg/', '/ASSETS/LOGO.SVG', '/Manifest.webmanifest', '/assets/logo-192.png/']) {
+                const r = await get(p);
+                assert.equal(r.status, 404, p);
+                assert.notEqual(r.headers['content-type'], 'image/png', p);
+            }
+            assert.equal((await get('/assets/logo-192.png')).status, 200, 'the exact old address still answers');
+        });
+
         await check('no local copy is left in public/', () => {
             assert.deepEqual(brand.localCopies(), []);
             const raw = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
