@@ -73,7 +73,7 @@ function lift(name) {
     return workspace.slice(m.index, end);
 }
 const lifted = ['_GL_SOURCES', '_WS_BROWSER_MODES', '_glSourceOf', '_glSourceHTML', '_glAppPickHTML', '_glMethodIcon', '_wsMethodLabel',
-    '_wsRenderSidebar', '_glPreviewHTML', '_glPreviewSync', '_glPreviewFit', '_GL_TYPING_FIELD', '_glKeyboardSync', '_glPreviewFitWatch'].map(lift).join('\n');
+    '_wsRenderSidebar', '_glPreviewHTML', '_glPreviewSync', '_glPreviewFit', '_glPreviewSize', '_glPreviewLift', '_GL_TYPING_FIELD', '_glKeyboardSync', '_glPreviewFitWatch'].map(lift).join('\n');
 
 // The studio's card around those parts, as _wsRenderPanel draws it (the device rows, the Go Live bar, the folds).
 const studio = `

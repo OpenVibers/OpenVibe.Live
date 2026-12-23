@@ -2262,12 +2262,18 @@ function _glPreviewSync() {
     if (want !== _glPv.key && want !== _glPv.failed) _glPreviewStart(want);
 }
 
+/** Place the preview again: its size (a phone held sideways), then its controls clear of what is fixed over its foot. */
+function _glPreviewFit() {
+    _glPreviewSize();
+    _glPreviewLift();
+}
+
 /** A phone held sideways (broadcast.css, "A phone held sideways"): the preview is sticky in the left column. Its size comes
  *  from the real bars on the screen (12-21 review: a fixed guess let the Go Live bar cover it under a Stream health card
  *  or a slot row that wrapped, and at 1180 px a scrolled page put it behind the navbar): it sticks under the navbar (or the
  *  top of the box that scrolls it, whichever is lower) and ends above the Go Live bar wherever it sits now. Under a tall
  *  health card it is short at the top of the page and grows to its full height as the page scrolls it up to the navbar. */
-function _glPreviewFit() {
+function _glPreviewSize() {
     const pv = document.getElementById('gl-preview');
     if (!pv || !pv.style || typeof getComputedStyle !== 'function') return;
     const off = () => { pv.style.removeProperty('--gl-pv-h'); pv.style.removeProperty('--gl-pv-top'); pv.removeAttribute('data-no-room'); };
@@ -2301,6 +2307,61 @@ function _glPreviewFit() {
     pv.style.setProperty('--gl-pv-h', `${h}px`);
     // a sliver is no picture: hidden until the page scrolls it room
     pv.toggleAttribute('data-no-room', h < 48);
+}
+
+/** The preview's own controls (Flip, Lens, Mic, More) and its device chips stay where a thumb can reach them (plan 70,
+ *  12-23). On a phone held upright the Go Live bar is fixed at the bottom, and on the first screen it covered the
+ *  preview's lower edge, the controls with it (at 390x844 Flip sat 726-765 under the bar's 693-762). Now each group rides
+ *  up to the lowest edge nothing covers over its own columns: the top of whatever is fixed at the bottom there (the Go
+ *  Live bar, the app bar, the Go live dock, the Dock's bubble) or the screen's own edge (above a keyboard), never closer
+ *  than 64 px to the preview's top (its eye and "Camera on" stay clear); with no room for that they wait at its foot.
+ *  With nothing over the preview they sit at its foot as before. The lift is each group's own --gl-pv-lift (broadcast.css adds it to their bottom). */
+function _glPreviewLift() {
+    const pv = document.getElementById('gl-preview');
+    if (!pv || typeof getComputedStyle !== 'function' || typeof pv.querySelectorAll !== 'function') return;
+    const parts = [...pv.querySelectorAll('.gl-pv-controls, .gl-pv-chips')];
+    const set = (el, px) => {
+        if (!el.style || (parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0) === px) return;
+        if (px > 0) el.style.setProperty('--gl-pv-lift', `${px}px`);
+        else el.style.removeProperty('--gl-pv-lift');
+    };
+    if (!pv.isConnected || !pv.getClientRects().length) return parts.forEach((el) => set(el, 0));
+    const r = pv.getBoundingClientRect();
+    // what is fixed at the bottom of the screen now, in its lower half (a bubble moved to a top corner is not under them)
+    const covers = [];
+    for (const el of [document.getElementById('gl-go-bar'), document.querySelector('.ovnav-appbar'), document.getElementById('bcs-golive'), document.querySelector('.ovdk-pill')]) {
+        if (!el || !el.getClientRects().length) continue;
+        const css = getComputedStyle(el);
+        if (css.position !== 'fixed' || css.visibility === 'hidden') continue;
+        const b = el.getBoundingClientRect();
+        if (b.width && b.height && b.top + b.height / 2 > window.innerHeight / 2) covers.push(b);
+    }
+    const vv = window.visualViewport;
+    const screen = vv && vv.height > 0 ? vv.offsetTop + vv.height : window.innerHeight;
+    // the controls first (the actions), then the chips (readouts): a chip that would land on a control waits, hidden,
+    // until the page gives both room (a narrow card stacks the chips over the controls)
+    const placed = [];
+    for (const el of parts.sort((a, b) => Number(b.classList.contains('gl-pv-controls')) - Number(a.classList.contains('gl-pv-controls')))) {
+        if (el.classList.contains('gl-pv-chips')) el.removeAttribute('data-crowded');
+        if (!el.getClientRects().length) { set(el, 0); continue; }
+        const b = el.getBoundingClientRect();
+        const lifted = parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0;
+        let edge = screen;
+        for (const c of covers) if (c.right > b.left && c.left < b.right) edge = Math.min(edge, c.top);
+        // the most it may rise (its own height above the preview's foot, 64 px clear of the top), and what it needs; a
+        // group that cannot clear the edge stays at the foot, wholly under it: half a button over Go Live is a press on Go Live
+        const most = Math.max(0, Math.floor(r.height - 64 - (r.bottom - b.top - lifted)));
+        const need = Math.max(0, Math.ceil(r.bottom - edge));
+        const lift = need <= most ? need : 0;
+        const at = { left: b.left, right: b.right, top: b.top + lifted - lift, bottom: b.bottom + lifted - lift };
+        if (placed.some((o) => o.right > at.left && o.left < at.right && o.bottom > at.top && o.top < at.bottom)) {
+            el.setAttribute('data-crowded', '');
+            set(el, 0);
+            continue;
+        }
+        placed.push(at);
+        set(el, lift);
+    }
 }
 
 /** A field that types: the keyboard comes up for it (a list, a box to tick or a button opens none). */
@@ -2344,6 +2405,10 @@ function _glPreviewFitWatch() {
             document.addEventListener('scroll', fit, { capture: true, passive: true });
             document.addEventListener('focusin', (e) => _glKeyboardSync(e.target), true);
             document.addEventListener('focusout', (e) => _glKeyboardSync(e.relatedTarget || null), true);
+            // the preview's pop-in and a bar or a dock sliding in move them with no resize and no scroll
+            const moved = (e) => { if (e.target && typeof e.target.matches === 'function' && e.target.matches('#gl-preview, #gl-go-bar, .ovnav-appbar, #bcs-golive, .ovdk-pill')) _glPreviewLift(); };
+            document.addEventListener('animationend', moved, true);
+            document.addEventListener('transitionend', moved, true);
         }
         if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
         if (typeof MutationObserver === 'function' && document.documentElement) {
