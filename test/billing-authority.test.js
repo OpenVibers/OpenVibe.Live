@@ -222,11 +222,13 @@ async function check(name, fn) {
         assert.deepStrictEqual(c.map((x) => [x.method, x.path.replace(/\?.*/, ''), x.cap]), [
             ['GET', `/entitlements/${SID.ann}`, 'billing.entitlement.check'],
             ['GET', `/tiers/${SID.bob}`, 'billing.intent.create'],
+            ['GET', '/rates', null],
             ['POST', '/subscriptions', 'billing.subscription.manage'],
         ]);
-        assert.strictEqual(c[2].body.source, 'credit'); assert.deepStrictEqual(c[2].body.streamer, { type: 'user', id: SID.bob });
-        assert.strictEqual(c[2].body.price_cents, 500, 'the confirmed tier-1 price is the debit'); assert.ok(!('tier' in c[2].body), 'no tier for Billing to price again');
-        assert.match(c[2].key, /^live:subscribe:/);
+        assert.strictEqual(c[3].body.source, 'credit'); assert.deepStrictEqual(c[3].body.streamer, { type: 'user', id: SID.bob });
+        assert.strictEqual(c[3].body.price_cents, 500, 'the confirmed tier-1 price is the debit'); assert.ok(!('tier' in c[3].body), 'no tier for Billing to price again');
+        assert.strictEqual(c[3].body.cost_bits, 500, 'the Vibes Billing\'s rate makes of it, confirmed at the press, go with the write');
+        assert.match(c[3].key, /^live:subscribe:/);
         assert.ok(r.json.subscription.current_period_end);
         const again = await call('POST', '/api/payments/subscribe', 2, { streamer: 'bob', provider: 'bucks' });
         assert.strictEqual(again.status, 409); assert.strictEqual(again.json.error, 'Already subscribed');

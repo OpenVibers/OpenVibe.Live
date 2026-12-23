@@ -461,12 +461,12 @@ async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents
         // The button said the price itself: Vibes add no fee.
         if (quotedTotalCents != null && Number(quotedTotalCents) !== price.cents) return totalChanged(price.cents, price.cents);
         // And it said how many Vibes that is: exactly those leave the balance, or none (the page may have worked them out
-        // at the usual rate while Billing was not answering).
-        if (quotedUnits != null) {
-            const units = await unitsFor(price.cents);
-            if (units == null) return { status: 503, body: { error: 'What this costs in Vibes could not be confirmed right now. Nothing was charged; try again in a moment.', price_unconfirmed: true } };
-            if (units !== Number(quotedUnits)) return { status: 409, body: { error: 'This subscription takes another number of Vibes now. Nothing was charged; check it and subscribe again.', price_changed: true, price_cents: price.cents, price_units: units } };
-        }
+        // at the usual rate while Billing was not answering). Billing debits a price in cents at its rate of the moment it
+        // debits, so the Vibes this press approves are confirmed now, even when the caller named none, and journalled with
+        // the write (cost_bits): an owner's replay of it is refused once the rate takes another number (refuseSubscriptionReplay).
+        const units = await unitsFor(price.cents);
+        if (units == null) return { status: 503, body: { error: 'What this costs in Vibes could not be confirmed right now. Nothing was charged; try again in a moment.', price_unconfirmed: true } };
+        if (quotedUnits != null && units !== Number(quotedUnits)) return { status: 409, body: { error: 'This subscription takes another number of Vibes now. Nothing was charged; check it and subscribe again.', price_changed: true, price_cents: price.cents, price_units: units } };
         // The debit is the confirmed price itself: Billing charges a body's price_cents as it stands (a body naming a
         // tier is priced again by Billing at the moment it debits, which a price change between the two reads, or an
         // owner's replay of this action much later, would turn into a charge nobody was shown). Without a tier Billing
@@ -474,7 +474,7 @@ async function subscribeNow(req, { streamer, provider, autoRenewRaw, quotedCents
         const lastTier = ent && ent.tier != null ? Number(ent.tier) : 1;
         if (lastTier !== 1) return { status: 409, body: { error: `Your membership of this channel is tier ${lastTier}; Live sells tier 1 only. Nothing was charged.`, tier_mismatch: true } };
         const autoRenew = autoRenewRaw === undefined ? true : !!autoRenewRaw;
-        const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', price_cents: price.cents, auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
+        const body = { subscriber: ref(subscriber), streamer: ref(to), source: 'credit', price_cents: price.cents, cost_bits: units, auto_renew: autoRenew, on_behalf_of: ref(subscriber) };
         const { out, replayed } = await perform({ action: 'subscribe', path: '/subscriptions', body, key: actionKey('subscribe', req), liveUserId: req.user.id, liveRef: `streamer:${streamer.id}`, trace: req.headers });
         const sub = out.subscription || {};
         // A stored answer for this key is only a purchase if it debited. The owner may have closed the key without a
@@ -727,7 +727,8 @@ async function adminStatus() {
  * no tier (Billing would price a named tier again), so if it never reached Billing, the debit it makes now takes the
  * pair's tier as it is now and is not checked against the tier's status: Live checks both again first, as subscribe()
  * did when the buyer pressed the button. Tier 1 archived since, sold at another price since, or the pair's membership
- * at another tier: not replayed, and its outcome is read in Billing.
+ * at another tier: not replayed, and its outcome is read in Billing. Billing turns the price into Vibes at its rate of the
+ * moment it debits, so a write is replayed only while that rate takes exactly the Vibes the buyer approved (its cost_bits).
  *
  * Nor is it replayed when the member holds this membership already, or it was paid or changed after the action was
  * made: subscribe() refused an active member, and a buyer's retry that went through carried a fresh key, so this key
@@ -762,6 +763,19 @@ async function refuseSubscriptionReplay(body, key, row = {}) {
             : price.refusal.body.price_changed ? `tier 1 of this channel costs ${usd(price.refusal.body.price_cents)} now, not the ${usd(cents)} it was sent at`
                 : 'Billing’s price for it could not be confirmed';
         return { status: price.refusal.status, body: { ...price.refusal.body, error: `Not replayed: ${why}. ${lookUp}`, replay_refused: true, idempotency_key: key } };
+    }
+    // The Vibes the buyer approved (cost_bits): Billing would debit the price at its rate now, which may take more of the
+    // balance than the buyer was shown. A write without them, or a rate that takes another number now, is not replayed.
+    const approved = body.cost_bits;
+    if (!(Number.isSafeInteger(approved) && approved > 0)) {
+        return { status: 409, body: { error: `Not replayed: this subscription was sent without the Vibes the buyer approved, so replaying it could take another number of Vibes. ${lookUp}`, replay_refused: true, unpriced: true, idempotency_key: key } };
+    }
+    const units = await unitsFor(cents);
+    if (units == null) {
+        return { status: 503, body: { error: `Not replayed: what ${usd(cents)} takes in Vibes now could not be confirmed. ${lookUp}`, replay_refused: true, price_unconfirmed: true, idempotency_key: key } };
+    }
+    if (units !== approved) {
+        return { status: 409, body: { error: `Not replayed: ${usd(cents)} takes ${units} Vibes now, not the ${approved} the buyer approved. ${lookUp}`, replay_refused: true, price_changed: true, price_cents: cents, price_units: units, approved_units: approved, idempotency_key: key } };
     }
     return null;
 }

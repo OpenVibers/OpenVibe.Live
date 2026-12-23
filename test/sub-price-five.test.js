@@ -363,7 +363,7 @@ async function serverChecks() {
         let res = await billingActions.resolveAction(unpriced);
         assert.equal(res.status, 409, JSON.stringify(res.body)); assert.equal(res.body.unpriced, true);
         assert.deepEqual(charges(n), [], 'nothing replayed at whatever Billing charges now');
-        const priced = await journal('live:subscribe:priced-1', { subscriber: ref(SID.ann), streamer: ref(SID.carl), source: 'credit', price_cents: 500, auto_renew: true, on_behalf_of: ref(SID.ann) });
+        const priced = await journal('live:subscribe:priced-1', { subscriber: ref(SID.ann), streamer: ref(SID.carl), source: 'credit', price_cents: 500, cost_bits: 500, auto_renew: true, on_behalf_of: ref(SID.ann) });
         // carl's tier 1 costs $12 since the write: the replay would debit a price that is no longer sold. Not replayed.
         n = billing.calls.length;
         res = await billingActions.resolveAction(priced);
@@ -385,7 +385,7 @@ async function serverChecks() {
         // 1. (The fourth review.) Dan's $5 purchase of bob never reached Billing (its outcome unknown, its key unused);
         // his retry from the dialog went through with a fresh key. The owner's replay of the original key would debit
         // another $5 and push the paid-through date a month on: it is reconciled instead, with no debit.
-        const danOriginal = { subscriber: ref(SID.dan), streamer: ref(SID.bob), source: 'credit', price_cents: 500, auto_renew: true, on_behalf_of: ref(SID.dan) };
+        const danOriginal = { subscriber: ref(SID.dan), streamer: ref(SID.bob), source: 'credit', price_cents: 500, cost_bits: 500, auto_renew: true, on_behalf_of: ref(SID.dan) };
         const danFirst = await journal('live:subscribe:dan-first', danOriginal, 5, 3);
         const danSecond = await journal('live:subscribe:dan-second', danOriginal, 5, 3);
         // (The fifth review, 2.) The same purchase as dan's dialog sent it, with its Idempotency-Key: its answer was lost.
@@ -465,7 +465,7 @@ async function serverChecks() {
         assert.deepEqual(charges(n), []);
         // 3. Nor by the owner's replay of a write from before erin's tier-2 membership: it would extend tier 2 at $12.
         await raw.prepare(`INSERT INTO billing_actions (action, idempotency_key, live_user_id, live_ref, method, path, request_json, status)
-            VALUES ('subscribe', 'live:subscribe:erin-1', 6, 'streamer:3', 'POST', '/subscriptions', ?, 'unknown')`).run(JSON.stringify({ subscriber: ref(SID.erin), streamer: ref(SID.bob), source: 'credit', price_cents: 1200, auto_renew: true, on_behalf_of: ref(SID.erin) }));
+            VALUES ('subscribe', 'live:subscribe:erin-1', 6, 'streamer:3', 'POST', '/subscriptions', ?, 'unknown')`).run(JSON.stringify({ subscriber: ref(SID.erin), streamer: ref(SID.bob), source: 'credit', price_cents: 1200, cost_bits: 1200, auto_renew: true, on_behalf_of: ref(SID.erin) }));
         const erinRow = (await raw.prepare("SELECT id FROM billing_actions WHERE idempotency_key = 'live:subscribe:erin-1'").get()).id;
         res = await billingActions.resolveAction(erinRow);
         assert.equal(res.status, 409, JSON.stringify(res.body)); assert.equal(res.body.tier_mismatch, true); assert.equal(res.body.replay_refused, true);
@@ -513,7 +513,7 @@ async function serverChecks() {
             const key = `live:subscribe:race-${first}`, fay = billing.credit[SID.fay] = 5000;
             const to = first === 'replay' ? SID.bob : SID.dora;
             await raw.prepare(`INSERT INTO billing_actions (action, idempotency_key, live_user_id, live_ref, method, path, request_json, status)
-                VALUES ('subscribe', ?, 7, ?, 'POST', '/subscriptions', ?, 'unknown')`).run(key, `streamer:${streamer.id}`, JSON.stringify({ subscriber: ref(SID.fay), streamer: ref(to), source: 'credit', price_cents: 1200, auto_renew: true, on_behalf_of: ref(SID.fay) }));
+                VALUES ('subscribe', ?, 7, ?, 'POST', '/subscriptions', ?, 'unknown')`).run(key, `streamer:${streamer.id}`, JSON.stringify({ subscriber: ref(SID.fay), streamer: ref(to), source: 'credit', price_cents: 1200, cost_bits: 1200, auto_renew: true, on_behalf_of: ref(SID.fay) }));
             const rowId = (await raw.prepare('SELECT id FROM billing_actions WHERE idempotency_key = ?').get(key)).id;
             let atDebit, open, queued;
             const debitReached = new Promise((go) => { atDebit = go; }), gate = new Promise((go) => { open = go; }), waiting = new Promise((go) => { queued = go; });
@@ -570,6 +570,61 @@ async function serverChecks() {
             const unsaved = await raw.prepare("SELECT id, status FROM billing_actions WHERE idempotency_key = 'live:subscribe:unsaved-1'").get();
             assert.equal(unsaved.status, 'unknown');
             await raw.prepare('DELETE FROM billing_actions WHERE id = ?').run(unsaved.id);
+        }
+
+        // (The ninth review, 2.) A $5 press that approved 500 Vibes, whose write never reached Billing (its outcome unknown).
+        // Billing debits a price at its rate of the moment it debits: once that rate is 137 a dollar the owner's replay would
+        // take 685 from a balance that was shown 500. The approved Vibes are journalled with the write, and checked again
+        // right before the replay sends it.
+        {
+            billing.credit[SID.erin] = 5000; billing.state.tierOne = 500;
+            const { request } = billingClient;
+            billingClient.request = async (method, path, o) => {
+                if (method === 'POST' && path === '/subscriptions') throw new billingClient.BillingCallError('unknown', { detail: 'POST /subscriptions: timed out' });
+                return await request(method, path, o);
+            };
+            try {
+                r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'dora', provider: 'bucks', price_cents: 500, total_cents: 500, price_units: 500 });
+            } finally { billingClient.request = request; }
+            assert.equal(r.status, 504, r.text);
+            const lost = await raw.prepare("SELECT id, status, request_json FROM billing_actions WHERE live_user_id = 6 AND action = 'subscribe' ORDER BY id DESC LIMIT 1").get();
+            assert.equal(lost.status, 'unknown');
+            assert.equal(JSON.parse(lost.request_json).cost_bits, 500, 'the Vibes the press approved are journalled with the write');
+            n = billing.calls.length;
+            billing.state.bitsPerUsd = 137;
+            try { res = await billingActions.resolveAction(lost.id); } finally { billing.state.bitsPerUsd = null; }
+            assert.equal(res.status, 409, JSON.stringify(res.body));
+            assert.deepEqual([res.body.replay_refused, res.body.price_changed, res.body.price_units, res.body.approved_units], [true, true, 685, 500]);
+            assert.deepEqual(charges(n), [], 'no 685-Vibe debit for a press that approved 500');
+            assert.equal(billing.credit[SID.erin], 5000);
+            // A rate Billing does not say is no rate: not replayed.
+            billing.state.ratesFail = true;
+            try { res = await billingActions.resolveAction(lost.id); } finally { billing.state.ratesFail = false; }
+            assert.deepEqual([res.status, res.body.replay_refused, res.body.price_unconfirmed], [503, true, true], JSON.stringify(res.body));
+            assert.deepEqual(charges(n), []);
+            // A priced write that names no approved Vibes (as this change's earlier heads wrote them): not replayed either.
+            const unapproved = await journal('live:subscribe:unapproved-1', { subscriber: ref(SID.erin), streamer: ref(SID.dora), source: 'credit', price_cents: 500, auto_renew: true, on_behalf_of: ref(SID.erin) }, 6, 8);
+            res = await billingActions.resolveAction(unapproved);
+            assert.deepEqual([res.status, res.body.replay_refused, res.body.unpriced], [409, true, true], JSON.stringify(res.body));
+            assert.deepEqual(charges(n), []);
+            await raw.prepare('DELETE FROM billing_actions WHERE id = ?').run(unapproved);
+            // At the rate it was approved at, the replay takes exactly those 500.
+            res = await billingActions.resolveAction(lost.id);
+            assert.equal(res.status, 200, JSON.stringify(res.body));
+            assert.equal(5000 - billing.credit[SID.erin], 500);
+            // A press that names no Vibes is held to the rate of the press too: the stub debits at Billing's rate.
+            billing.subs.splice(billing.subs.indexOf(subOf(SID.erin, SID.dora)), 1);
+            billing.state.bitsPerUsd = 137;
+            try { r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'dora', provider: 'bucks', price_cents: 500 }); } finally { billing.state.bitsPerUsd = null; }
+            assert.equal(r.status, 200, r.text);
+            const paid = await raw.prepare("SELECT request_json FROM billing_actions WHERE live_user_id = 6 AND action = 'subscribe' ORDER BY id DESC LIMIT 1").get();
+            assert.equal(JSON.parse(paid.request_json).cost_bits, 685, 'what it was debited at is what it approved');
+            assert.equal(4500 - billing.credit[SID.erin], 685);
+            billing.state.tierOne = 1200; billing.state.ratesFail = true;
+            n = billing.calls.length;
+            try { r = await call('POST', '/api/payments/subscribe', 6, { streamer: 'bob', provider: 'bucks', price_cents: 1200 }); } finally { billing.state.ratesFail = false; }
+            assert.deepEqual([r.status, r.json.price_unconfirmed], [503, true], r.text);
+            assert.deepEqual(charges(n), [], 'no debit at a rate nobody could confirm');
         }
 
         // 3. An archived tier 1 is not for sale: not offered as a price, and refused before any charge.

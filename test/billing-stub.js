@@ -189,8 +189,8 @@ async function startBilling({ network }) {
             let price;
             if (b.tier == null && b.price_cents != null) price = Number(b.price_cents);
             else { const p = priceFor(tier); if (p.refusal) return problem(res, ...p.refusal); price = p.cents; }
-            const cost = price;                                   // 100 bits a dollar
-            const share = Math.floor((price * 70) / 100);
+            const cost = Math.max(0, Math.round((price * (state.bitsPerUsd || 100)) / 100));   // rates.js bitsForValueCents, at the rate of the debit
+            const share = Math.max(0, Math.round((Math.floor((price * 70) / 100) * (state.bitsPerUsd || 100)) / 100));
             if (bal(credit, sub) < cost) return problem(res, 409, 'billing.insufficient_funds', `insufficient credit: ${bal(credit, sub)} < ${cost} vibes-bits`, { details: { available: bal(credit, sub), required: cost } });
             credit[sub] -= cost; payable[str] = bal(payable, str) + share;
             // ops/subscriptions.js: the period starts at the end of a still-running one (an early renewal), else now.
