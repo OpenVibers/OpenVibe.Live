@@ -798,6 +798,7 @@ async function deleteVod(vodId) {
         const r = await api(`/vods/${vodId}`, { method: 'DELETE', body: { with: choice.with } });
         toast(window.VodDelete ? window.VodDelete.said(r) : 'Video deleted', 'success');
         loadDashVods();
+        if (window.VodDelete && window.VodDelete.after) window.VodDelete.after(r);   // a stored copy still going (plan 16)
     } catch (e) { toast(e.message, 'error'); }
 }
 

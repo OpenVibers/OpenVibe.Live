@@ -1373,6 +1373,7 @@ async function bcDeleteRecording(btn) {
         const item = btn.closest('.bc-last-item');
         if (item) item.remove();
         toast(window.VodDelete ? window.VodDelete.said(r).replace(/^Video/, 'Recording') : 'Recording deleted', 'success');
+        if (window.VodDelete && window.VodDelete.after) window.VodDelete.after(r, { noun: 'Recording' });   // a stored copy still going (plan 16)
     } catch (e) { btn.disabled = false; toast(e.message || 'Could not delete the recording', 'error'); }
 }
 window.bcDeleteRecording = bcDeleteRecording;

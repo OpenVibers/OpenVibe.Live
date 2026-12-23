@@ -915,6 +915,27 @@ router.get('/:id/related', requireAuth, async (req, res) => {
     });
 });
 
+// What Media did with the video's stored copies (OpenVibe.Media #799, plan 16): { state, copies: [{ where, file?, primary,
+// result, retry_in_s?, reason? }] }, passed on checked so the delete sheet can say which copies went and which Media is
+// still retrying. A Media without it answers a bare message: deletion is null, and the sheet says only what Live did.
+const DELETION_STATES = new Set(['deleted', 'retrying', 'in_progress', 'incomplete', 'held', 'nothing_stored']);
+const COPY_RESULTS = new Set(['deleted', 'not_there', 'retrying', 'failed']);
+function deletionOf(out) {
+    const d = out && typeof out === 'object' ? out.deletion : null;
+    if (!d || !DELETION_STATES.has(d.state)) return null;
+    const copies = (Array.isArray(d.copies) ? d.copies : []).slice(0, 12)
+        .filter((c) => c && /^[a-z0-9]{1,12}$/.test(String(c.where)) && COPY_RESULTS.has(c.result))
+        .map((c) => {
+            const copy = { where: String(c.where), primary: c.primary === true, result: c.result };
+            if (c.file === 'master') copy.file = 'master';
+            const wait = Number(c.retry_in_s);
+            if (c.result === 'retrying' && Number.isFinite(wait) && wait > 0) copy.retry_in_s = Math.min(86400, Math.ceil(wait));
+            if (c.result === 'failed' && c.reason === 'not_configured') copy.reason = 'not_configured';
+            return copy;
+        });
+    return { state: d.state, copies };
+}
+
 router.delete('/:id', requireAuth, async (req, res) => {
     const vod = await ownVodOrModerator(req, res);
     if (!vod) return;
@@ -922,7 +943,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
     const wanted = new Set(Array.isArray(req.body && req.body.with) ? req.body.with.map(String) : []);
     const related = wanted.has('clips') || wanted.has('moments') || wanted.has('pastes') ? await relatedOf(vod, req.user.id).catch(() => null) : null;
     try {
-        await media.deleteVod(req.params.id);
+        const deletion = deletionOf(await media.deleteVod(req.params.id));
         await purge.afterDelete('vod', req.params.id);
         // The stream remembers its replay was deleted (migration 0044): once Media has no part left for it, the home's
         // Recently Online says "Replay deleted by the streamer", not "Not recorded" (11-20, RePlayer009's VOD 6632).
@@ -951,7 +972,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
         if (related && wanted.has('moments') && related.moments && vod.stream_id) {
             try { await db.run('DELETE FROM stream_memories WHERE stream_id = ?', [vod.stream_id]); removed.moments = related.moments; } catch (err) { console.warn('[VOD] could not drop the stream\'s AI moments:', err.message); }
         }
-        res.json({ message: 'VOD deleted', removed });
+        res.json({ message: 'VOD deleted', removed, deletion });
     } catch (err) {
         mediaErr(res, err, 'Failed to delete VOD');
     }

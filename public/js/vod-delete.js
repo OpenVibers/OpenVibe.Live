@@ -5,6 +5,9 @@
 
      VodDelete.ask(vodId, { title })  → Promise<{ with: ['clips', 'moments', 'pastes'] } | null>   null: kept
      VodDelete.said(answer)           → the toast's words for DELETE /api/vods/:id's answer
+     VodDelete.copies(deletion)       → [{ label, said, tone }]: one line per stored copy Media reported (plan 16)
+     VodDelete.after(answer, { noun }) → Promise: when Media is still deleting a stored copy (retrying, in progress,
+                                        not done), the sheet opens again and lists each copy: gone, or still going and why
 
    The sheet says what always goes with the video (comments, AI notes, transcript and chapters, the Rundown's notes) and
    offers what may go too, counted by GET /api/vods/:id/related: the clips the streamer and the AI made from it, and the
@@ -112,8 +115,72 @@
         if (rm.clips) bits.push(plural(rm.clips, 'clip', 'clips'));
         if (rm.moments) bits.push(plural(rm.moments, 'AI moment', 'AI moments'));
         if (rm.pastes) bits.push(plural(rm.pastes, 'paste', 'pastes'));
-        return bits.length ? `Video deleted, with ${bits.join(' and ')}` : 'Video deleted';
+        const base = bits.length ? `Video deleted, with ${bits.join(' and ')}` : 'Video deleted';
+        const d = answer && answer.deletion;
+        return d && d.state === 'deleted' && Array.isArray(d.copies) && d.copies.length ? `${base}. Every stored copy is gone.` : base;
     }
 
-    window.VodDelete = { ask, said };
+    // Media's account of the stored copies (DELETE /api/vods/:id `deletion`, from OpenVibe.Media): which went, which it is
+    // still trying again, and which stayed. Plain words; the provider's name only in brackets.
+    function copies(deletion) {
+        const list = deletion && Array.isArray(deletion.copies) ? deletion.copies : [];
+        return list.map((c) => {
+            const where = String(c.where || '');
+            let label = c.file === 'master' ? 'Original file on our server' : where === 'local' ? 'Copy on our server' : `Cloud copy (${where.toUpperCase()})`;
+            if (c.primary) label += ', the one that played';
+            const secs = Number(c.retry_in_s) || 0;
+            const wait = secs >= 120 ? `${Math.round(secs / 60)} min` : `${secs} s`;
+            if (c.result === 'deleted') return { label, said: 'Deleted', tone: 'done' };
+            if (c.result === 'not_there') return { label, said: 'Was not there', tone: 'done' };
+            if (c.result === 'retrying') return { label, said: secs ? `Still deleting: next try in ${wait}` : 'Still deleting: trying again', tone: 'wait' };
+            if (c.reason === 'not_configured') return { label, said: 'Not deleted: this server cannot reach it', tone: 'stuck' };
+            return { label, said: 'Not deleted yet: the daily clean-up removes it', tone: 'stuck' };
+        });
+    }
+    const LEADS = {
+        retrying: 'Some stored copies are still being deleted. We keep trying on our own.',
+        in_progress: 'Its stored copies are still being deleted.',
+        incomplete: 'A stored copy was not deleted.',
+        held: 'Its stored files are kept under a hold.',
+    };
+
+    function after(answer, opts = {}) {
+        const d = answer && answer.deletion;
+        if (!d || !LEADS[d.state]) return Promise.resolve();
+        return new Promise((resolve) => {
+            const dlg = el('dialog', 'vod-del vod-del-after');
+            dlg.setAttribute('aria-labelledby', 'vod-del-after-h');
+            const form = el('form', 'vod-del-form');
+            const h = el('h2', 'vod-del-h', `${opts.noun || 'Video'} deleted`);
+            h.id = 'vod-del-after-h';
+            const lead = el('p', 'vod-del-lead', `It is gone from your channel. ${LEADS[d.state]}`);
+            form.append(h, lead);
+            const lines = copies(d);
+            if (lines.length) {
+                const ul = el('ul', 'vod-del-copies');
+                for (const c of lines) {
+                    const li = el('li', `vod-del-copy-row is-${c.tone}`);
+                    li.append(el('b', '', c.label), el('span', '', c.said));
+                    ul.append(li);
+                }
+                form.append(ul);
+            }
+            const actions = el('div', 'vod-del-actions');
+            const ok = el('button', 'btn btn-primary', 'OK');
+            ok.type = 'submit';
+            actions.append(ok);
+            form.append(actions);
+            dlg.append(form);
+            document.body.append(dlg);
+            let done = false;
+            const finish = () => { if (done) return; done = true; try { dlg.close(); } catch { /* */ } dlg.remove(); resolve(); };
+            form.addEventListener('submit', (e) => { e.preventDefault(); finish(); });
+            dlg.addEventListener('cancel', (e) => { e.preventDefault(); finish(); });
+            dlg.addEventListener('click', (e) => { if (e.target === dlg) finish(); });
+            try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); }
+            ok.focus();
+        });
+    }
+
+    window.VodDelete = { ask, said, copies, after };
 })();
