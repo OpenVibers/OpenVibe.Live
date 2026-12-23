@@ -2051,15 +2051,8 @@ function _renderHomePulse(p) {
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
             // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
-            // 12-22 (the owner: "avatars dont load properly"): a picture on its way showed an empty ring for as long as it
-            // took. The face keeps the person's colour until the picture is really there, gets their initial when it takes
-            // over a second, and a picture stuck for six is asked for once more (a new request, past the stuck one).
-            // The two clocks start when the picture is asked for (the review, 12-22): a lazy picture off screen is not
-            // requested until it nears the view, so counting from the render made its first request the retry, and a stuck
-            // one was then never asked again. A lazy picture is requested before it is in view, so in view = asked for.
-            // Loaded means the load event or a complete image, not a width (the review, 12-22): the width is known as soon
-            // as the picture's header arrives, so a picture whose body stalled after it read as loaded and was never asked
-            // again.
+            // 12-22: the face keeps its colour until the picture is really there, shows the initial after a second, and asks
+            // once more after six; clocks run from the request (home-pulse-face-fallback-chrome.test.js says why).
             const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
             let late = 0, stuck = 0, started = false, seen = null, loaded = false;
             const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
@@ -2072,7 +2065,6 @@ function _renderHomePulse(p) {
             };
             _faceTint(face, person);
             img.onload = shown;
-            // A copy at this size that will not come is asked for whole, once (_wholeOnce): a new request, so its clocks start again.
             img.onerror = () => {
                 settle();
                 if (_wholeOnce(img, avatar)) { started = false; asked(); return; }
