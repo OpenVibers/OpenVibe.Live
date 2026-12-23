@@ -56,7 +56,7 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } = {}) {
+async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePath = path } = {}) {
     const key = _swrKey(cachePath);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
@@ -65,6 +65,7 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } 
     if (fresh) { try { onData(cached.d, true); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
     try {
         const live = await api(path);
+        if (isCurrent && !isCurrent()) return;
         const same = cached && JSON.stringify(cached.d) === JSON.stringify(live);
         try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: live })); _swrTrim(); } catch { /* quota or private mode */ }
         if (!fresh || !same) onData(live, false);
@@ -577,7 +578,7 @@ function _renderHeroStats(stats) {
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -1961,8 +1962,20 @@ function loadHomeFeedGlimpse() {
 }
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
+let _homePulseRequest = 0;
 async function loadHomePulse() {
-    try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
+    // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
+    // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
+    // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
+    const request = ++_homePulseRequest;
+    const latest = () => request === _homePulseRequest;
+    const row = document.getElementById('home-moments-row');
+    homeMomentsWithhold(row);
+    try {
+        await apiSWR('/home/pulse', (pulse, cached) => {
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
+    } catch { /* keep the cached activity; the picks stay without a name */ }
 }
 function _renderHomePulse(p) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
@@ -2192,13 +2205,7 @@ function _renderHomePulse(p) {
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
         const ms = (p.moments || []).filter(m => m.thumbnail);
-        // The pulse is drawn twice (kept copy, then fresh): the same picks keep the row, and the cards it has loaded since.
-        const picks = ms.map((m) => m.href).join('|');
-        if (momentsRow.dataset.picks !== picks || !momentsRow.childElementCount) {
-            momentsRow.dataset.picks = picks;
-            momentsRow.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
-            homeMomentsStart(momentsRow, ms);
-        }
+        homeMomentsPicks(momentsRow, ms);
         momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
         if (window.OVRail) OVRail.attach(momentsRow, { label: 'AI Moments' });
@@ -2249,14 +2256,48 @@ function homeMomentCard({ title, image, href, who, label }) {
     t.className = 'moment-title';
     t.textContent = title || 'AI Moment';
     o.appendChild(t);
-    if (who) {
-        const u = document.createElement('div');
+    a.appendChild(o);
+    homeMomentWho(a, who);
+    return a;
+}
+/** A card's credit line: set, renamed, or gone when nobody is known any more. */
+function homeMomentWho(card, who) {
+    const o = card.querySelector('.moment-overlay');
+    if (!o) return;
+    let u = o.querySelector('.moment-user');
+    if (!who) { if (u) u.remove(); return; }
+    if (!u) {
+        u = document.createElement('div');
         u.className = 'moment-user';
-        u.textContent = who;
         o.appendChild(u);
     }
-    a.appendChild(o);
-    return a;
+    if (u.textContent !== who) u.textContent = who;
+}
+/**
+ * The AI's picks at the head of the row. The pulse is drawn twice (kept copy, then fresh) and again on every warm visit:
+ * the same picks keep the row, the feed cards it has loaded since and the focus, but each pick's credit follows the
+ * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line).
+ */
+function homeMomentsPicks(row, ms) {
+    const picks = ms.map((m) => m.href).join('|');
+    if (row.dataset.picks !== picks || !row.childElementCount) {
+        row.dataset.picks = picks;
+        row.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
+        homeMomentsStart(row, ms);
+        return;
+    }
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    ms.forEach((m, i) => {
+        const card = cards[i];
+        if (card && card.getAttribute('href') === m.href) homeMomentWho(card, m.display_name || m.username || '');
+    });
+}
+/** The AI picks keep their cards, nodes and focus, but lose their credit line until a fresh answer names them again. */
+function homeMomentsWithhold(row) {
+    if (!row || !row.dataset.picks) return;
+    const hrefs = row.dataset.picks.split('|');
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    hrefs.forEach((href, i) => { if (cards[i] && cards[i].getAttribute('href') === href) homeMomentWho(cards[i], ''); });
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {
@@ -2836,7 +2877,7 @@ function _livePill(s) {
     const n = _liveWatching(s);
     const ai = _liveAi(s);
     const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
-    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
+    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><i class="fa-solid fa-user-group" aria-hidden="true"></i><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
 }
 
 /**
