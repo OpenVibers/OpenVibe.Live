@@ -248,14 +248,15 @@
     function watchGate() {
         st.gateObs?.disconnect();
         const card = st.el && st.el.querySelector('.hf');
-        if (!card || !card.hasAttribute('data-ov-labels') || typeof MutationObserver === 'undefined') return;
+        // data-ov-labels-all: the streamer's own card is unmarked for them, and marked again if they sign out or switch.
+        if (!card || !card.hasAttribute('data-ov-labels-all') || typeof MutationObserver === 'undefined') return;
         let was = gated();
         st.gateObs = new MutationObserver(() => {
             const now = gated();
             if (was !== now && st.current) startPlayer(st.current);
             was = now;
         });
-        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
+        st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels', 'data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
     }
     const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
     // 12-21 review: hls.js goes first and the browser's own HLS is the fallback, so a device that has both (Safari, iOS

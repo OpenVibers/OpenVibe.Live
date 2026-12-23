@@ -33,9 +33,9 @@ const ctx = { esc: (s) => String(s), currentUser: null, localStorage: { getItem:
 vm.createContext(ctx);
 vm.runInContext(app.slice(app.indexOf('// A device that confirmed 18+ before'), end) + '\nthis.ovLabelsAttr = ovLabelsAttr;', ctx);
 void start;
-assert.strictEqual(ctx.ovLabelsAttr({ username: 'sam', content_labels: { labels: ['18+'] } }), ' data-ov-labels="18+"');
-assert.strictEqual(ctx.ovLabelsAttr({ username: 'sam', is_nsfw: 1 }), ' data-ov-labels="18+"', 'Mature is 18+');
-assert.strictEqual(ctx.ovLabelsAttr({ username: 'sam', is_nsfw: true, content_labels: '{"labels":["nudity","18+"]}' }), ' data-ov-labels="nudity,18+"', 'never twice');
+assert.strictEqual(ctx.ovLabelsAttr({ username: 'sam', content_labels: { labels: ['18+'] } }), ' data-ov-labels="18+" data-ov-labels-all="18+" data-ov-labels-owner="@sam"');
+assert.strictEqual(ctx.ovLabelsAttr({ username: 'sam', is_nsfw: 1 }), ' data-ov-labels="18+" data-ov-labels-all="18+" data-ov-labels-owner="@sam"', 'Mature is 18+');
+assert.strictEqual(ctx.ovLabelsAttr({ username: 'sam', is_nsfw: true, content_labels: '{"labels":["nudity","18+"]}' }), ' data-ov-labels="nudity,18+" data-ov-labels-all="nudity,18+" data-ov-labels-owner="@sam"', 'never twice');
 assert.strictEqual(ctx.ovLabelsAttr({ username: 'sam' }), '');
 
 // The first paint: blurred on a device that has not confirmed, until ov-gate owns it.

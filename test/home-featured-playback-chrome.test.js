@@ -39,7 +39,7 @@ function fixture() {
     sessionStorage.setItem('ov_label_prefs', JSON.stringify({
         at: Date.now(), subject: 'viewer', prefs: { language: 'show', spoilers: 'blur', graphic: 'hide' },
     }));
-    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' : '';
+    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '" data-ov-labels-all="' + s.label + '"' : '';
     window.api = async url => {
         if (url.includes('/chat')) return { available: true, messages: [] };
         if (url.includes('?not=') && window.nextRequest) return window.nextRequest;
