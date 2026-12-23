@@ -9,7 +9,6 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const http = require('http');
-const { once } = require('node:events');
 
 delete process.env.OPENRE_URL;
 delete process.env.OPENRE_EVENTS_SECRET;
@@ -388,30 +387,10 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
         r.on('error', reject);
         r.end(Buffer.from('mpeg'));
     });
-    // For just the six fixture servers, bind the real relay handlers to OS-assigned loopback
-    // ports. Picking a port from the PID (or probing and releasing it) races other test processes.
-    const keys = ['jsmpegopenre706', 'jsmpeglive707', 'personalkey601'];
-    const createServer = http.createServer;
-    try {
-        http.createServer = (...args) => {
-            const s = createServer(...args);
-            const listen = s.listen;
-            s.listen = (_port, callback) => listen.call(s, 0, '127.0.0.1', callback);
-            return s;
-        };
-        for (const key of keys) relay.createChannel(key);
-    } finally {
-        http.createServer = createServer;
-    }
-    const portOf = async (s) => {
-        if (!s.listening) await once(s, 'listening');
-        return s.address().port;
-    };
-    const [openreCh, liveCh, personalCh] = await Promise.all(keys.map(async (key) => {
-        const { videoServer, audioServer } = relay.channels.get(key);
-        const [videoPort, audioPort] = await Promise.all([portOf(videoServer), portOf(audioServer)]);
-        return { videoPort, audioPort };
-    }));
+    relay.basePort = 0;   // ports the system assigns: other test processes run beside this one
+    const openreCh = await relay.createChannel('jsmpegopenre706');
+    const liveCh = await relay.createChannel('jsmpeglive707');
+    const personalCh = await relay.createChannel('personalkey601');
     assert.strictEqual(await post(openreCh.videoPort, 'jsmpegopenre706'), 404, 'JSMPEG video: an OpenRestream slot key is refused');
     assert.strictEqual(await post(openreCh.audioPort, 'jsmpegopenre706'), 404, 'JSMPEG audio: an OpenRestream slot key is refused');
     assert.strictEqual(await post(personalCh.videoPort, 'personalkey601'), 404, "JSMPEG: the owner's personal key is refused while a slot is on OpenRestream");

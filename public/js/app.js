@@ -32,16 +32,20 @@
 // Billing counts Vibes in units. At par (from 2026-12-11) its scale is 2 and 100 units read 1.00 Vibes, the dollar they
 // are worth; before, whole units. The scale is asked once a page (/api/payments/vibes-scale, cached five minutes);
 // until it answers, whole units. text() for reading, units() for what a person typed, input() for a field's value.
+// A scale learn()t from a balance (Billing's own answer, asked after the boot question) is the current one: the boot
+// answer, arriving after it, changes nothing (12-22 review of #1674: the balance's 2, then a late boot 0, made a typed 5
+// worth 5 units instead of 500), in either order.
 window.ovVibes = (function () {
     let scale = 0;
+    let learned = false;
     let asked = null;
     const ask = () => asked || (asked = fetch('/api/payments/vibes-scale').then((r) => (r.ok ? r.json() : null))
-        .then((d) => { if (d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
+        .then((d) => { if (!learned && d && (d.scale === 0 || d.scale === 2)) scale = d.scale; return scale; }).catch(() => scale));
     return {
         ready: ask,
         get scale() { return scale; },
         get step() { return scale === 2 ? '0.01' : '1'; },
-        learn(v) { if (v === 0 || v === 2) scale = v; },
+        learn(v) { if (v === 0 || v === 2) { scale = v; learned = true; } },
         text(units) {
             const n = Math.round(Number(units) || 0);
             if (scale !== 2) return n.toLocaleString();
@@ -490,6 +494,7 @@ function toast(msg, type = 'info') {
     span.textContent = ` ${text}`;
     el.appendChild(span);
     c.appendChild(el);
+    if (typeof _ovRaiseToasts === 'function') _ovRaiseToasts();
 
     let removed = false;
     const dismiss = () => {
@@ -669,6 +674,260 @@ async function loadOpenVibeAppMeta(force = false) {
 }
 
 /* ── Modal ────────────────────────────────────────────────────── */
+/**
+ * An open dialog lives in the browser's top layer (the Popover API), above every z-index, iframe and overlay a page,
+ * an embed or a browser extension can add, so nothing can sit over its buttons (12-20, the owner on the channel page's
+ * Sign Up dialog: "I can click only at a certain edge of the button. Fix for any and all buttons"). The element keeps
+ * its own look (style.css neutralises the browser's popover defaults); a browser without popovers keeps the z-index layer.
+ */
+function ovTopLayer(el, open) {
+    if (!el || typeof el.showPopover !== 'function') return;
+    if (!el.hasAttribute('popover')) el.setAttribute('popover', 'manual');
+    try {
+        const isOpen = el.matches(':popover-open');
+        if (open && !isOpen) el.showPopover();
+        else if (!open && isOpen) el.hidePopover();
+    } catch { /* not in the document yet */ }
+    _ovRaiseToasts();
+}
+
+/**
+ * Each open and each close of the dialog is a new instance. A reply that waited on the network takes a token when it
+ * asks and checks it before it touches the dialog or opens anything from it (12-21 review of #1674: a late balance reply
+ * opened the Wallet after Donate had closed or been replaced, and overwrote a reopened Donate's newer balance).
+ */
+let _ovDialogSeq = 0;
+/** The dialog open now, as a token (null when none is open). */
+function ovDialogToken() {
+    const o = document.getElementById('modal-overlay'), c = document.getElementById('modal-content');
+    if (!o || !o.classList.contains('show')) return null;
+    return { seq: _ovDialogSeq, first: c ? c.firstElementChild : null };
+}
+/** Is the dialog that gave this token still the one open (not closed, reopened or replaced)? */
+function ovDialogIsCurrent(t) {
+    const o = document.getElementById('modal-overlay'), c = document.getElementById('modal-content');
+    if (!t || !o || !c || !o.classList.contains('show') || t.seq !== _ovDialogSeq) return false;
+    return t.first ? t.first.parentNode === c : !c.firstElementChild;
+}
+
+/** Is a dialog in the top layer now? */
+function _ovTopOpen() {
+    try { return !!document.querySelector('#modal-overlay:popover-open, [data-ov-top]:popover-open:not(#toast-container)'); } catch { return false; }
+}
+
+/** Toasts (a payment's error, a saved note) stay above an open dialog: their box joins the top layer after it. */
+function _ovRaiseToasts() {
+    const t = document.getElementById('toast-container');
+    if (!t || typeof t.showPopover !== 'function') return;
+    try {
+        if (!_ovTopOpen()) { if (t.matches(':popover-open')) t.hidePopover(); t.classList.remove('ov-toast-through'); return; }
+        if (!t.hasAttribute('popover')) { t.setAttribute('popover', 'manual'); t.setAttribute('data-ov-top', ''); }
+        if (t.matches(':popover-open')) t.hidePopover();
+        t.style.top = ''; t.style.bottom = '';
+        t.showPopover();   // shown again = on top of what opened since
+        // Over a layer opened from the dialog (the Buy Vibes wallet) a toast never covers that layer's controls (12-20
+        // review: the zero-balance toast sat over the wallet's Close): it moves into the free space above or below the
+        // layer, lets clicks through, and when there is no room it waits under the layer, as before this change.
+        const layers = [...document.querySelectorAll('[data-ov-top]:popover-open:not(#toast-container)')];
+        t.classList.toggle('ov-toast-through', layers.length > 0);
+        if (layers.length && t.children.length) {
+            const r = layers[layers.length - 1].getBoundingClientRect();
+            const h = t.getBoundingClientRect().height;
+            if (r.top >= h + 16) t.style.top = '8px';
+            else if (innerHeight - r.bottom >= h + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
+            else t.hidePopover();
+        }
+    } catch { /* no top layer */ }
+}
+
+// 12-20 review of #1674: every way a dialog opens takes it into the top layer (Subscribe, Redeem, API Token and Chat tools
+// add .show to #modal-overlay themselves). 12-21 review: above it go only the dialog's own surfaces, the ones its code
+// opens through ovOverDialog (the Donate dialog's Wallet); a layer that appears by itself while a dialog is up (an embed's,
+// an extension's, a banner, a robot's window) stays below it, so nothing can rise over Sign Up's button and take its
+// clicks. The reward icon picker puts itself in the top layer and needs nothing here. 12-21 review on cfd201fb: a surface
+// is the one its opener's own call made (never one of the same shape that another caller had pending), and it lives and
+// dies with the dialog instance that asked for it: one that arrives after that dialog closed, was replaced or reopened, or
+// that is still up when that happens, is closed (dismiss) and never keeps or takes focus from the dialog open now.
+(function ovTopLayerWatch() {
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
+    const kids = new Map();   // body children a claim added → { back: where focus returns in the dialog, token: its dialog, claim }
+    let claims = [];          // ovOverDialog calls whose surface has not arrived yet (kept after their dialog ends, to close it)
+    const dialog = () => document.getElementById('modal-overlay');
+    const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const isLayer = (n) => {
+        if (!n || n.nodeType !== 1 || n.parentNode !== document.body || n.id === 'toast-container' || n.id === 'modal-overlay') return false;
+        if (/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(n.tagName) || typeof n.showPopover !== 'function') return false;
+        const cs = getComputedStyle(n);
+        return cs.position === 'fixed' && parseInt(cs.zIndex, 10) >= 1000 && cs.display !== 'none' && cs.visibility !== 'hidden';
+    };
+    // A claimed surface is lifted once it is a fixed layer: when added, when its class or style changes, when a
+    // stylesheet loads (the first Wallet arrives before its CSS), and on short timers.
+    const consider = (n) => {
+        if (!kids.has(n) || !n.isConnected || !_ovTopOpen() || (n.hasAttribute('popover') && !n.hasAttribute('data-ov-top'))) return;
+        // only over the dialog instance that opened it: never over a Donate reopened since, or the Sign Up that replaced it
+        if (!n.matches(':popover-open') && !ovDialogIsCurrent(kids.get(n).token)) return;
+        if (!isLayer(n)) return;
+        if (!n.hasAttribute('popover')) { n.setAttribute('popover', 'manual'); n.setAttribute('data-ov-top', ''); }
+        try { if (!n.matches(':popover-open')) { n.showPopover(); _ovRaiseToasts(); } } catch { /* */ }
+        // lifted (a cold Wallet only once its stylesheet is in), it takes the keyboard from whatever took it meanwhile:
+        // another Wallet mounted after it, under the dialog (12-21 review on f2cd69d8)
+        const a = document.activeElement;
+        if (upNow() === n && !n.contains(a) && (behind(a) || inside(a))) intoSurface(n);
+        // the layer may still be sliding in: place the toasts again once it has settled
+        setTimeout(_ovRaiseToasts, 250); setTimeout(_ovRaiseToasts, 800);
+    };
+    const recheck = () => kids.forEach((_, n) => consider(n));
+    // Focus that lands behind the open dialog (on the page under its scrim) while one of its surfaces is up or closing
+    // goes back into the dialog: the Wallet's Close and Escape give it to the button that opened the Wallet, and at zero
+    // balance that was the page's Donate button, behind the dialog (12-21 review).
+    const inside = (el) => { const d = dialog(); return !!(d && el && d.contains(el)); };
+    const topLayered = (el) => { try { return !!el.closest(':popover-open, dialog[open]'); } catch { return false; } };
+    const behind = (el) => !el || el === document.body || el === document.documentElement
+        || (!inside(el) && !el.closest('#toast-container') && ![...kids.keys()].some((k) => k.isConnected && k.contains(el)) && !topLayered(el));
+    const firstIn = () => {
+        const d = dialog(); if (!d) return null;
+        const card = d.querySelector('.modal') || d;
+        const f = card.querySelector(FOCUSABLE);
+        if (f) return f;
+        if (!card.hasAttribute('tabindex')) card.setAttribute('tabindex', '-1');
+        return card;
+    };
+    const backInto = (back) => {
+        const to = back && back.isConnected && inside(back) ? back : firstIn();
+        if (to && document.activeElement !== to) { try { to.focus({ preventScroll: true }); } catch { /* */ } }
+    };
+    const lastBack = () => { let b = null; kids.forEach((v) => { if (v.back && ovDialogIsCurrent(v.token)) b = v.back; }); return b; };
+    // 12-21 review on f2cd69d8: the dialog's surface that is up now (the newest one of the dialog open now that is in the
+    // top layer, not closing). Another Wallet can still be on the page under the dialog (the #vibes link's, mounted before
+    // or after Donate's): while Donate's is up, the keyboard is Donate's Wallet's, whichever of the two arrived last.
+    const upNow = () => {
+        let up = null;
+        kids.forEach((v, n) => {
+            if (!n.isConnected || n.classList.contains('ovw-scrim') || n.classList.contains('is-out') || !ovDialogIsCurrent(v.token)) return;
+            try { if (n.matches(':popover-open, dialog[open]')) up = n; } catch { /* */ }
+        });
+        return up;
+    };
+    const intoSurface = (up) => {
+        const v = kids.get(up);
+        const to = v && v.last && v.last.isConnected && up.contains(v.last) ? v.last : (up.querySelector(FOCUSABLE) || up);
+        if (to && document.activeElement !== to) { try { to.focus({ preventScroll: true }); } catch { /* */ } }
+    };
+    // The dialog a claim was made for is gone (closed, replaced, reopened): its surfaces leave the top layer at once and
+    // its opener closes them; focus left in one of them (or behind the dialog) goes into the dialog open now.
+    const dismiss = (stale, nodes) => {
+        nodes.forEach((n) => { try { if (n.matches(':popover-open')) n.hidePopover(); } catch { /* */ } });
+        stale.forEach((c) => { try { if (typeof c.dismiss === 'function') c.dismiss(); } catch { /* */ } });
+        _ovRaiseToasts();
+        const a = document.activeElement;
+        if (_ovTopOpen() && (behind(a) || nodes.some((n) => n.contains(a)))) backInto(null);
+    };
+    /**
+     * Open a surface for the open dialog (the Donate dialog's Wallet): what open() adds to the page and isSurface(node)
+     * says is that surface (the window and its scrim that this very call made: 12-21 reviews, neither a layer that turned
+     * up while a cold Wallet loaded nor a Wallet another caller had pending) joins the top layer above the dialog, and
+     * focus comes back to `from` (an element in the dialog; else what has focus in it, else its first control) when that
+     * surface closes. Focus moves there first, so the surface's own return lands in the dialog too. The claim belongs to
+     * this dialog instance: a surface that arrives after it closed, was reopened or replaced, or is still up when that
+     * happens, is taken out of the top layer and closed with dismiss(). With no dialog in the top layer, or no isSurface,
+     * it just calls open().
+     */
+    function ovOverDialog(open, from, isSurface, dismissSurface) {
+        if (!_ovTopOpen() || typeof isSurface !== 'function') return open();
+        const a = document.activeElement;
+        const back = from && inside(from) ? from : (a && a !== document.body && inside(a) ? a : firstIn());
+        if (back && document.activeElement !== back) { try { back.focus({ preventScroll: true }); } catch { /* */ } }
+        const claim = { back, open: true, isSurface, dismiss: dismissSurface, token: ovDialogToken() };
+        const end = () => { claim.open = false; claims = claims.filter((c) => c !== claim); };
+        claims.push(claim);
+        // it ends when the call settles (a Wallet that never comes: sign-in gone, offline) or its surface arrives; no timer,
+        // so a slow Wallet still opens above its Donate (isSurface only ever says yes to this call's own window)
+        let r;
+        try { r = open(); } catch (e) { end(); throw e; }
+        Promise.resolve(r).then(end, end);
+        return r;
+    }
+    window.ovOverDialog = ovOverDialog;
+    const start = () => {
+        const modal = dialog();
+        if (modal) new MutationObserver(() => {
+            const open = modal.classList.contains('show');
+            if (!open) _ovDialogSeq++;   // its surfaces are closed by the sweep below, its pending claims when they arrive
+            ovTopLayer(modal, open);
+        }).observe(modal, { attributes: true, attributeFilter: ['class'] });
+        new MutationObserver((records) => {
+            const got = new Set(), stale = new Set(), staleNodes = [];
+            for (const r of records) {
+                if (r.type === 'childList') {
+                    // a surface over the dialog closed: toasts take clicks again, and focus is in the dialog, not behind it
+                    const gone = [...r.removedNodes].filter((n) => kids.has(n));
+                    if (gone.length) {
+                        const back = kids.get(gone[gone.length - 1]).back;
+                        gone.forEach((n) => kids.delete(n));
+                        _ovRaiseToasts();
+                        if (_ovTopOpen() && behind(document.activeElement)) backInto(back);
+                    }
+                    claims = claims.filter((c) => c.open);
+                    if (!claims.length) continue;
+                    for (const n of r.addedNodes) {
+                        if (n.nodeType !== 1 || n.parentNode !== document.body || n.id === 'toast-container') continue;
+                        // the newest claim whose opener says this node is its surface; anything else stays where it is
+                        let claim = null;
+                        for (let i = claims.length - 1; i >= 0 && !claim; i--) {
+                            try { if (claims[i].isSurface(n)) claim = claims[i]; } catch { /* */ }
+                        }
+                        if (!claim) continue;
+                        got.add(claim);
+                        // its dialog is gone: never lifted over (or focused away from) the one open now, and closed
+                        if (!_ovTopOpen() || !ovDialogIsCurrent(claim.token)) { stale.add(claim); staleNodes.push(n); continue; }
+                        // where focus is in it now (the window puts it on its first control as it mounts): where it returns
+                        const a = document.activeElement;
+                        kids.set(n, { back: claim.back, token: claim.token, claim, last: a && n.contains(a) ? a : null });
+                        consider(n);
+                        for (const ms of [60, 250, 800, 2000, 5000]) setTimeout(() => consider(n), ms);
+                    }
+                } else if (kids.has(r.target)) consider(r.target);
+            }
+            // one opener, one surface: the claim ends with the batch that brought it (the shared window adds its scrim and
+            // its card together), so a second window of the same kind that turns up later is not taken for it
+            got.forEach((c) => { c.open = false; });
+            if (got.size) claims = claims.filter((c) => c.open);
+            // a surface still up whose dialog closed, was replaced or was reopened goes with it (each claim closed once)
+            kids.forEach((v, n) => { if (!ovDialogIsCurrent(v.token)) { kids.delete(n); stale.add(v.claim); staleNodes.push(n); } });
+            if (stale.size) dismiss(stale, staleNodes);
+        }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        document.addEventListener('focusin', (e) => {
+            if (!kids.size || !_ovTopOpen()) return;
+            const up = upNow();
+            if (up) {
+                if (up.contains(e.target)) { kids.get(up).last = e.target; return; }
+                // focus that lands under the surface that is up (a Wallet mounted after it, the dialog, the page) goes back
+                // into that surface, where it was
+                if (behind(e.target) || inside(e.target)) intoSurface(up);
+                return;
+            }
+            if (behind(e.target)) backInto(lastBack());
+        }, true);
+        // Escape closes the surface that is up, not the window the shared window's stack has last (12-21 review on
+        // f2cd69d8: with another Wallet mounted after Donate's, Escape closed that hidden one and left Donate's up).
+        // Before every other listener (window, capture), as the surface's own Close does it.
+        window.addEventListener('keydown', (e) => {
+            if (e.key !== 'Escape' || e.defaultPrevented || !kids.size || !_ovTopOpen()) return;
+            const up = upNow();
+            const v = up && kids.get(up);
+            if (!v || !v.claim || typeof v.claim.dismiss !== 'function') return;
+            // a modal <dialog> (ov-wallet.js's own, where the window cannot load) is not the window stack's: the browser
+            // gives Escape to the topmost modal dialog, the one that is visible and holds the keyboard. Taking it here
+            // closed Donate's Wallet while another opened after it was the one on top (12-22 review on 8327841d)
+            if (up.tagName === 'DIALOG') return;
+            e.preventDefault(); e.stopPropagation();
+            try { v.claim.dismiss(); } catch { /* */ }
+        }, true);
+        // a stylesheet that arrives later (the wallet's own CSS) can turn a claimed surface into a layer
+        document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'LINK' && kids.size) recheck(); }, true);
+    };
+    if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
+})();
 const MONEY_MODALS = new Set(['donate', 'cashout', 'add-reward']);
 function showModal(id) {
     // Vibes, tips and channel rewards live in features.json → money, which most pages never load: fetch it first.
@@ -701,9 +960,11 @@ function showModal(id) {
         'create-managed-stream': createManagedStreamModal,
     };
     content.innerHTML = typeof templates[id] === 'function' ? templates[id]() : (templates[id] || `<p>Unknown modal: ${id}</p>`);
+    _ovDialogSeq++;   // a new dialog instance: replies the one before asked for are not this one's
     // An icon field (the reward editor's) becomes openvibe-shared's icon picker where the page loaded it.
     if (window.OVIconPicker) window.OVIconPicker.enhance(content);
     overlay.classList.add('show');
+    ovTopLayer(overlay, true);
     if (id === 'donate' && typeof _loadDonateGoals === 'function') _loadDonateGoals();
     // Balance-first donate flow + the streamer's direct-PowerChat option.
     if (id === 'donate' && typeof _initDonateModal === 'function') _initDonateModal();
@@ -714,7 +975,8 @@ function showModal(id) {
 // because it loaded later — so the site's modals were closing through the dashboard's version.
 function closeModal() {
     const overlay = document.getElementById('modal-overlay');
-    if (overlay) overlay.classList.remove('show');
+    _ovDialogSeq++;
+    if (overlay) { overlay.classList.remove('show'); ovTopLayer(overlay, false); }
     // The clone-preset modal toggles style.display rather than the .show class.
     const cloneModal = document.getElementById('clone-preset-config-modal');
     if (cloneModal) cloneModal.style.display = 'none';

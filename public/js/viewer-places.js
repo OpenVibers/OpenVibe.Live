@@ -74,9 +74,9 @@
                 if (action) action.addEventListener('click', extra.action.onClick);
                 box.replaceChildren(el('div', { class: 'ovp-sub', text: extra.title || '' }),
                     el('ul', { class: 'ovp-list' }, ...extra.rows.map((r) => el('li', { class: `ovp-row ovp-state is-${r.state || 'idle'}` },
-                        el('span', { class: 'ovp-ico' }, el('span', { class: 'ovp-sdot', 'aria-hidden': 'true' })),
+                        el('span', { class: 'ovp-ico', 'aria-hidden': 'true' }, r.icon ? el('i', { 'data-ov-icon': r.icon }) : el('span', { class: 'ovp-sdot' })),
                         el('span', { class: 'ovp-name', text: r.name }), el('span', { class: 'ovp-n', text: r.text || '' })))),
-                    action);
+                    ...(action ? [action] : []));
             }
         }
         place();
@@ -118,7 +118,7 @@
         close();
         const panel = el('div', { class: 'ovp', role: 'dialog', 'aria-label': 'Where people are watching' },
             el('div', { class: 'ovp-head' }, el('span', { text: 'Watching now' }),
-                el('span', { class: 'ovp-total' }, el('i', { class: 'fa-solid fa-eye', 'aria-hidden': 'true' }), el('b', { class: 'ovp-total-n', text: '0' }))),
+                el('span', { class: 'ovp-total' }, el('i', { class: 'fa-solid fa-user-group', 'aria-hidden': 'true' }), el('b', { class: 'ovp-total-n', text: '0' }))),
             el('ul', { class: 'ovp-list' }),
             el('div', { class: 'ovp-extra', hidden: true }));
         // In fullscreen only the fullscreen element shows: the panel goes inside it.
