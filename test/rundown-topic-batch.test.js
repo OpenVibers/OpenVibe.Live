@@ -956,7 +956,7 @@ const ai = http.createServer((req, res) => {
         }
 
         // ── 8u. Coverage an earlier release saved before it knew the rewrite failed is never trusted: a page written
-        // from a take that rewrite skipped goes down when that take turns private (migration 0076) ──
+        // from a take that rewrite skipped goes down when that take turns private (migration 0077) ──
         {
             const legacyCover = await topic('legacy-coverage');
             const [olderTake, newerTake] = await takeIds(legacyCover);
@@ -968,7 +968,7 @@ const ai = http.createServer((req, res) => {
             await db.run("UPDATE rundown_topics SET headline = 'Older', summary = 'Legacy words from the older take.', summary_takes = 1 WHERE id = ?", [legacyCover]);
             await db.run('DELETE FROM rundown_topic_summary_takes WHERE topic_id = ?', [legacyCover]);
             await db.run('INSERT INTO rundown_topic_summary_takes (topic_id, take_id, included) VALUES (?, ?, false), (?, ?, true)', [legacyCover, olderTake, legacyCover, newerTake]);
-            const migration = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0076_rundown_topic_coverage_unknown.sql'), 'utf8');
+            const migration = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0077_rundown_topic_coverage_unknown.sql'), 'utf8');
             assert.match(migration, /^-- phase: migrate\n/, 'a migrate-phase migration');
             await db.run(migration.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
             await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(otherStream)]);

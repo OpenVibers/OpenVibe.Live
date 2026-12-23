@@ -55,7 +55,7 @@ every announcement, since a recording made private a moment ago may have its eve
 Media unreachable: not announced). A page's text and its record of the takes it was written from change together, in one transaction; a rewrite
 that brings no page only marks its takes handled, so a page with no record stays shown only while every take on its
 topic is public. Records saved before 12-23 (when a failed rewrite could leave the old page under the record of the takes
-it had just sent) are all marked handled and unknown by migration 0076, so those pages follow the same rule until the
+it had just sent) are all marked handled and unknown by migration 0077, so those pages follow the same rule until the
 desk writes them again. A search matches a topic against its page's words only while that page is shown, and against
 its name alone otherwise: the text is chosen before the match, so a negated word ("-word") cannot leave a topic out by
 words nobody may read either. A hide, an opt-out, a

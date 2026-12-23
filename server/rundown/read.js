@@ -269,6 +269,57 @@ async function trending(limit = 12, days = 7) {
         takes: Number(r.week_takes), streamers: Number(r.week_streamers), people: (r.users || []).slice(0, 4).map((id) => ppl.get(Number(id))).filter(Boolean) }));
 }
 
+// The public listing's historical defaults are not permission to send a topic to AI. Only takes still KEPT: one of an
+// episode staff hid is still 'live' and still Everyone, but never sent.
+const SLOGAN_SOURCE_LIMIT = 12;
+async function sloganTakeTitles() {
+    const since = daysAgo(7);
+    const read = () => db.all(`WITH recent_topics AS (
+            SELECT s.topic_id, COUNT(DISTINCT s.user_id) AS recent_streamers, COUNT(*) AS recent_takes, MAX(s.said_at) AS latest
+            FROM rundown_segments s JOIN rundown_topics t ON t.id = s.topic_id AND t.status = 'live'
+            WHERE s.status = 'live' AND s.said_at >= @since
+            GROUP BY s.topic_id
+        )
+        SELECT r.topic_id,
+            (array_agg(s.title ORDER BY s.said_at DESC, s.id DESC))[1] AS title,
+            jsonb_agg(DISTINCT jsonb_build_array(CAST(s.stream_id AS text), CAST(s.vod_id AS text))) AS sources
+        FROM recent_topics r JOIN rundown_segments s ON s.topic_id = r.topic_id
+        LEFT JOIN streams st ON st.id = s.stream_id AND st.user_id = s.user_id
+        LEFT JOIN rundown_deleted d ON d.stream_id = s.stream_id
+        LEFT JOIN arena_opt_outs ao ON ao.user_id = s.user_id
+        ${AUDIENCE_JOINS('s')}
+        GROUP BY r.topic_id, r.recent_streamers, r.recent_takes, r.latest
+        HAVING COUNT(DISTINCT (s.stream_id, s.vod_id)) <= @limit AND bool_and(s.status = 'live' AND st.id IS NOT NULL AND d.stream_id IS NULL AND ao.user_id IS NULL
+            AND s.vod_id IS NOT NULL AND sh.audience IS NOT DISTINCT FROM 'public'
+            AND v.vod_audience IS NOT DISTINCT FROM 'public' AND ${KEPT('s')})
+        ORDER BY r.recent_streamers DESC, r.recent_takes DESC, r.latest DESC, r.topic_id LIMIT @limit`, { since, limit: SLOGAN_SOURCE_LIMIT });
+
+    const candidates = await read();
+    const media = require('../media-client');
+    const checks = new Map();
+    const keys = (row) => row.sources.map(([stream, vod]) => `${stream}:${vod}`);
+    const eligible = [];
+    for (const row of candidates) {
+        const missing = keys(row).filter((key) => !checks.has(key));
+        if (checks.size + missing.length > SLOGAN_SOURCE_LIMIT) continue;
+        for (const key of missing) {
+            const [streamId, vodId] = key.split(':').map(Number);
+            checks.set(key, Promise.resolve().then(() => media.rundownSourceAuthority(streamId, vodId))
+                .then((p) => !!p && typeof p === 'object' && !Array.isArray(p) && Object.keys(p).length === 2
+                    && p.exists === true && p.visibility === 'public', () => false));
+        }
+        eligible.push(row);
+    }
+    if (!eligible.length) return [];
+    const proven = new Set((await Promise.all([...checks].map(async ([key, check]) => await check ? key : null))).filter(Boolean));
+    // Local sharing, moderation and membership may have changed while Media answered.
+    // Use the take's own title, never the shared topic name that another source can seed.
+    const checkedTopics = new Set(eligible.map((r) => String(r.topic_id)));
+    const { publicOk } = require('../ai/hero-copy');
+    return [...new Set((await read()).filter((r) => checkedTopics.has(String(r.topic_id)) && keys(r).every((key) => proven.has(key)))
+        .map((r) => String(r.title || '').replace(/\s+/g, ' ').trim().slice(0, 65)).filter((title) => title && publicOk(title)))].slice(0, 4);
+}
+
 /** Who's been talking: only what everyone may see is counted. */
 async function voices(days = 7) {
     const rows = await db.all(`SELECT s.user_id, COUNT(*) AS segments, COUNT(DISTINCT s.topic_id) AS topics, MAX(s.said_at) AS last_seen
@@ -575,5 +626,5 @@ async function setOptOut(userId, out) {
 
 // The bar's own module (server/rundown/browse.js) reads with the same rules as the pages: the same visibility
 // helpers, the same columns and the same people.
-module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, voices, onAir, audiencesFor, who, REACTIONS, KINDS, person,
+module.exports = { home, lead, streamsFeed, topics, topic, episode, streamer, react, hide, optedOut, setOptOut, trending, sloganTakeTitles, voices, onAir, audiencesFor, who, REACTIONS, KINDS, person,
     forgetRenderedPages, KEPT, VISIBLE, AUDIENCE_JOINS, TAKE_SHOWN, PAGE_SHOWN, PAGE_COLS, SEGMENT_COLS, EPISODE_COLS, people, segmentsOut, episodesOut };
