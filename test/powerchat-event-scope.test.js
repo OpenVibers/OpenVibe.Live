@@ -208,12 +208,34 @@ const pc = require('../server/integrations/powerchat-platform');
         st = await status();
         assert.deepStrictEqual(st.missing_scopes, []);
         assert.ok(!st.diagnosis.some((d) => d.code === 'scopes_ok'), 'a saved list is not "verified live"');
-        // The live check refused: unknown, whatever the saved column says.
-        me.status = 403; me.body = { error: { message: 'nope', code: 'FORBIDDEN' } };
+        // A list from the token response alone never claims PowerChat reported it.
+        me.body = { data: { id: '42', username: 'goosely' } };
         conn.scope = 'chat:write';
         st = await status();
+        assert.ok(/^This connection was saved with a grant missing/.test(st.diagnosis.find((d) => d.code === 'missing_scopes').message),
+            'a saved list is not "PowerChat reports"');
+        // failed-check: the live check fails (down, refused, token rejected). The relay still gates every
+        // send on the saved list, so the scopes it lacks stay missing and the reconnect prompt stays.
+        for (const code of [503, 403, 401]) {
+            me.status = code; me.body = { error: { message: 'nope' } };
+            conn.scope = 'chat:write';
+            st = await status();
+            assert.strictEqual(st.grant_source, 'saved', `${code}: the saved list is still the grant the relay uses`);
+            assert.ok(st.missing_scopes.includes('viewcount:write'), `${code}: a failed check never hides a saved gap: ` + JSON.stringify(st.missing_scopes));
+            assert.ok(st.diagnosis.some((d) => d.code === 'me_failed'));
+            assert.ok(!st.diagnosis.some((d) => d.code === 'scopes_ok' || d.code === 'grant_unknown'));
+            card = await renderCard(st);
+            assert.ok(/powerchatConnect\(\)/.test(card.actions), `${code}: the card keeps its reconnect button`);
+        }
+        // ...and that gap is real: the relay refuses the scope the saved list lacks.
+        const posted = sent.length;
+        await pc.sendViewCount(9, 5).catch(() => {});
+        assert.strictEqual(sent.length, posted, 'no viewer count is sent under a saved grant without viewcount:write');
+        // A failed check with nothing saved: unknown, nothing missing, nothing granted.
+        me.status = 503; conn.scope = '';
+        st = await status();
         assert.strictEqual(st.grant_source, 'unknown');
-        assert.deepStrictEqual(st.missing_scopes, [], 'a refused check reports nothing missing from stale data');
+        assert.deepStrictEqual(st.missing_scopes, []);
         assert.ok(!st.diagnosis.some((d) => d.code === 'scopes_ok'));
         assert.ok(st.diagnosis.some((d) => d.code === 'me_failed'));
         // A real full grant, confirmed live: the only "all granted".

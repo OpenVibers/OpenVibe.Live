@@ -129,11 +129,13 @@ router.get('/status', requireAuth, async (req, res) => {
         const scopes = live && live.scopes ? live.scopes : saved;
         // Where the grant's scope list comes from. 'live': PowerChat's /me just named it, and an
         // empty list there is a CONFIRMED empty grant (everything wanted is missing). 'saved': the
-        // token response at connect time. 'unknown': no list at all (nothing saved, or the live
-        // check was asked for and refused): nothing is reported missing, and nothing as granted.
+        // token response at connect time, also when the live check failed: the relay gates every
+        // send on that saved list (powerchat-platform _connFor), so a scope it lacks is off until a
+        // reconnect whatever /me answered. 'unknown': no list at all (nothing saved, and no list
+        // from /me): nothing is reported missing, and nothing as granted.
         const grant_source = !connected ? null
             : (live && live.scopes) ? 'live'
-                : (!live_error && saved.length) ? 'saved' : 'unknown';
+                : saved.length ? 'saved' : 'unknown';
         if (grant_source === 'unknown' && !live_error) {
             diagnosis.push({ level: 'info', code: 'grant_unknown', message: 'PowerChat didn\'t say which permissions this connection carries, so none can be checked yet. Reconnect if a feature stays off.' });
         }
@@ -144,7 +146,7 @@ router.get('/status', requireAuth, async (req, res) => {
         if (missing_scopes.length) {
             diagnosis.push({
                 level: 'warn', code: 'missing_scopes',
-                message: `${live ? 'PowerChat reports' : 'This connection was saved with'} a grant missing: ${missing_scopes.join(', ')}. ` +
+                message: `${grant_source === 'live' ? 'PowerChat reports' : 'This connection was saved with'} a grant missing: ${missing_scopes.join(', ')}. ` +
                     'Those features fail with 403 until you reconnect (one click, same account) so the grant is re-minted with them.',
                 scopes: missing_scopes,
             });
