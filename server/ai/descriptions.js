@@ -25,6 +25,7 @@ const MIN_CUE_SEC = 2;
 const MAX_CUE_SEC = 8;
 const GAP_PAD_SEC = 0.35;      // air either side of speech, so a cue never starts on the last syllable
 const MAX_SHIFT_SEC = 20;      // a note waits for the next real silence, but not across the whole video
+const MIN_SPEECH_SEC = 0.2;    // the shortest a spoken line is taken to be (speechSpans)
 
 /** JSON-wrapped model text and stray markup become one plain line of cue text. */
 function plainText(value) {
@@ -48,7 +49,7 @@ function speechSpans(rows) {
     const out = [];
     for (const r of (Array.isArray(rows) ? rows : [])) {
         const start = Math.max(0, Number(r.start) || 0);
-        const end = Math.max(start + 0.2, Number(r.end == null ? r.end_sec : r.end) || start + 2);
+        const end = Math.max(start + MIN_SPEECH_SEC, Number(r.end == null ? r.end_sec : r.end) || start + 2);
         const last = out[out.length - 1];
         if (last && start <= last.end + 0.5) last.end = Math.max(last.end, end);
         else out.push({ start, end });
@@ -218,8 +219,11 @@ async function vodSpeech(vod, { mapping } = {}) {
     const spans = [];
     for (const r of linked.filter((row) => row && row.kind === 'speech').concat(streamRows)) {
         const start = timeOf(r.start_sec), end = timeOf(r.end_sec);
-        if (start == null || end == null || start < 0 || !(end > start)) return null;
-        spans.push({ start, end });
+        if (start == null || end == null || start < 0 || end < start) return null;
+        // A line that ends where it starts was still said (Parakeet's one-token sentence of zero duration, a whisper
+        // line rounded to one instant): it is speech of the shortest length speechSpans gives a line, never "unknown"
+        // (one such line made a whole VOD unknown for good) and never dropped as an empty interval.
+        spans.push({ start, end: Math.max(end, start + MIN_SPEECH_SEC) });
     }
     if (!spans.length) return [];
     const vodTime = require('../media-proxy/vod-time');

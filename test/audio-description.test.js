@@ -35,6 +35,8 @@ const VODS = {
             { vod_id: 109, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
     110: { id: 110, app_id: 'live', user_id: 3, stream_id: 508, title: 'Still recording', visibility: 'public', is_public: 1, status: 'recording', is_recording: 1, duration_seconds: 30 },
     111: { id: 111, app_id: 'live', user_id: 3, stream_id: 509, title: 'Tail pending', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
+    // A spoken line that ends where it starts (a one-token sentence the transcriber gave no duration).
+    112: { id: 112, app_id: 'live', user_id: 3, stream_id: 510, title: 'One instant', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
 };
 const CLIPS = {
     200: { id: 200, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Public clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
@@ -65,7 +67,8 @@ function cuesOf(vtt) {
         .run(4, 'bob', 'bob', 'b'.repeat(32));
     const alice = 3;
     for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream'], [502, 'Two views'], [503, 'Re-pointed'],
-        [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending']]) {
+        [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending'],
+        [510, 'One instant']]) {
         await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'irl', 'rtmp', 1, ov_now())`)
             .run(id, alice, title);
     }
@@ -115,6 +118,10 @@ function cuesOf(vtt) {
         { stream_id: 508, user_id: alice, kind: 'sound', start_sec: 9, end_sec: 9.5, label: 'Laughter', confidence: 0.9 },
         { stream_id: 509, user_id: alice, kind: 'speech', start_sec: 0, end_sec: 9.8, text: 'Hold on, one second.' },
         { stream_id: 509, user_id: alice, kind: 'sound', start_sec: 9, end_sec: 9.5, label: 'Laughter', confidence: 0.9 },
+        // VOD 112: a laugh during the first line, then "Yes." said at 5.5 s with no duration (Parakeet's t0 = t1).
+        { stream_id: 510, user_id: alice, kind: 'speech', start_sec: 0, end_sec: 4, text: 'So that is the plan.' },
+        { stream_id: 510, user_id: alice, kind: 'speech', start_sec: 5.5, end_sec: 5.5, text: 'Yes.' },
+        { stream_id: 510, user_id: alice, kind: 'sound', start_sec: 2, end_sec: 3, label: 'Laughter', confidence: 0.9 },
     ]);
 
     // ── The cue builder on its own: gaps, no overlap, dedupe, and the explicit fail-closed rule ──
@@ -294,6 +301,18 @@ function cuesOf(vtt) {
     } finally { audio.purgeSpool(509); }
     const drained = await fitOf(111);
     assert.deepStrictEqual([drained.fit, drained.cues], ['speech', [{ start: 10.15, end: 11.65, text: '[laughter]' }]], 'transcribed to the end: fitted');
+
+    // fit-zero-length-line: a line whose end equals its start is speech, not unknown timing. Such a line comes from
+    // the real transcriber (a one-token Parakeet sentence with t0 = t1), and one of them used to make the whole VOD
+    // answer "unknown" for good. It is the shortest line speechSpans knows (0.2 s), an obstacle like any other: the
+    // laugh at 2 s does not fit between 4.35 s and 5.15 s, so it waits until 6.05 s, never over "Yes." at 5.5 s.
+    const { parseParakeet } = require('../server/ai/transcribe');
+    assert.deepStrictEqual(parseParakeet('  [ 0] id=    1 frame=  0 dur_idx= 0 dur_val= 0 p=0.9 plog=-1 t0= 550 t1= 550 word_start=true "\u2581Yes."'),
+        [{ start: 5.5, end: 5.5, text: 'Yes.' }], 'the transcriber writes such lines');
+    assert.deepStrictEqual(await vodSpeech(VODS[112]), [{ start: 0, end: 4 }, { start: 5.5, end: 5.7 }], 'an instant line is 0.2 s of speech');
+    const instant = await fitOf(112);
+    assert.deepStrictEqual([instant.fit, instant.cues], ['speech', [{ start: 6.05, end: 7.55, text: '[laughter]' }]], 'fitted around the instant line');
+    assert.ok(!/no-store/.test(String(instant.headers['cache-control'] || '')), 'a fitted answer, not an unknown one');
 
     server.close();
     console.log('audio description: all checks passed');
