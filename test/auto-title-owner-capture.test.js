@@ -25,7 +25,7 @@ assert.strictEqual(cap.verdict({ ownerId: 1, account: { id: 1 }, widths: [{ widt
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('auto-title-owner-capture: skipped (no Chrome)'); process.exit(0); }
 const root = path.join(__dirname, '..');
 const TOKENS = { 'owner-secret-token-1': 1, 'qa-secret-token-99': 99 };
-const srv = { v2: true, writeOnLoad: true, writeOnSheet: false, hits: [] };
+const srv = { v2: true, settingsStatus: 200, writeOnLoad: true, writeOnSheet: false, hits: [] };
 
 const page = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/shared/kit.css"><link rel="stylesheet" href="/css/features/broadcast.css">
@@ -34,6 +34,7 @@ const page = () => `<!doctype html><html lang="en"><head><meta charset="utf-8"><
 <body><div id="bc-stream-manager"><h1>Go Live</h1><p id="bc-page-subtitle"></p><nav class="bc-ws-sidebar gl-slots"><div class="bc-ws-list" id="bc-ws-list"></div></nav>
 <div class="bc-workspace"><div class="bc-ws-main"><div class="bc-ws-empty" id="bc-ws-empty"></div><div class="bc-ws-panel" id="bc-ws-panel" style="display:none"></div></div></div></div>
 <script>
+let currentUser = null;   // as in public/js/app.js: a script-level binding, never window.currentUser
 window.esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 window.channelPath = (u, s) => '/@' + u + (s ? '/' + s : '');
 window.toast = () => {};
@@ -54,7 +55,7 @@ window._wsLoadRestreamDests = async () => {}; window._wsLoadHistory = async () =
 window._glBotSumText = () => 'Same as your channel'; window._glSourceHTML = window._glSourceHTML || (() => ''); window._wsStartLiveStatsTimer = () => {}; window._wsRenderSidebar = () => {};
 ${srv.writeOnLoad ? "fetch('/api/analytics/pageview', { method: 'POST', body: '{}' }).catch(() => {});" : ''}
 ${srv.writeOnSheet ? "document.addEventListener('click', (e) => { if (e.target.closest('#gl-auto-how')) api('/streams/managed/7/auto-title', { method: 'PUT', body: { enabled: true } }).catch(() => {}); }, true);" : ''}
-api('/auth/me').then((d) => { window.currentUser = d.user; return initBroadcastWorkspace(); });
+api('/auth/me').then((d) => { currentUser = d.user; return initBroadcastWorkspace(); });
 </script></body></html>`;
 
 const server = http.createServer((req, res) => {
@@ -76,6 +77,7 @@ const server = http.createServer((req, res) => {
     if (u.pathname === '/api/streams/managed') return json({ managed_streams: [ms] });
     if (u.pathname === '/api/streams/managed/7/profile') return json({ managed_stream: ms, broadcast_settings: {}, stream_key: ms.stream_key });
     if (u.pathname === '/api/streams/managed/7/auto-title') {
+        if (srv.settingsStatus !== 200) return json({ error: 'Stream title settings are unavailable right now' }, {}, srv.settingsStatus);
         return srv.v2
             ? json({ enabled: false, mode: 'auto', seed_title: '', keyword: '', instructions: '', next_check_at: null, last_signal: null, history: [] }, { 'X-OpenVibe-Auto-Title': '2' })
             : json({ enabled: false, instructions: '', every_minutes: 10, history: [] });
@@ -131,6 +133,16 @@ const writesReached = () => srv.hits.filter((x) => x.method !== 'GET' && x.metho
         assert.strictEqual(rep4.verdict, 'fail');
         assert.ok(rep4.reasons.every((x) => /legacy Auto title controls/.test(x) || /missing controls/.test(x) === false), JSON.stringify(rep4.reasons));
         assert.ok(rep4.reasons.some((x) => /legacy Auto title controls/.test(x)));
+
+        // 4b. A settings read that answers 503 is named as such, not as an account outside the v2 pilot.
+        srv.v2 = true; srv.settingsStatus = 503;
+        const rep4b = await cap.capture({ base, ownerId: 1, slot: null, out: path.join(tmp, 'down'), withSuggestions: false }, 'owner-secret-token-1');
+        srv.settingsStatus = 200;
+        assert.strictEqual(rep4b.verdict, 'fail');
+        assert.deepStrictEqual(rep4b.widths.map((w) => w.settingsStatus), [503, 503]);
+        assert.ok(rep4b.reasons.some((x) => x.includes('settings read failed (503)')), JSON.stringify(rep4b.reasons));
+        assert.ok(!rep4b.reasons.some((x) => /legacy Auto title controls are mounted/.test(x)), JSON.stringify(rep4b.reasons));
+        assert.deepStrictEqual(rep1.widths.map((w) => w.settingsStatus), [200, 200]);
 
         // 5. A sheet that tries to save when it opens fails, and the write never leaves the browser.
         srv.v2 = true; srv.writeOnSheet = true; srv.hits = [];

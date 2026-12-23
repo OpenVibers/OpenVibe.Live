@@ -50,7 +50,12 @@ function where(url, base) {
 /** What one width found → the problems that fail it (an empty list passes). */
 function problems(w) {
     const out = [];
-    if (!w.v2) out.push('the legacy Auto title controls are mounted, not the v2 sheet');
+    if (!w.v2) {
+        // The page falls back to the legacy controls when its settings read fails too: say which it was.
+        const ok = Number.isInteger(w.settingsStatus) && w.settingsStatus >= 200 && w.settingsStatus < 300;
+        out.push(ok ? 'the legacy Auto title controls are mounted, not the v2 sheet'
+            : `the Auto title settings read failed (${w.settingsStatus || 'no answer'}), so the page fell back to the legacy controls`);
+    }
     if (!w.opened) out.push('the Auto title sheet did not open');
     if (w.sheetWrites.length) out.push(`the sheet tried to write: ${w.sheetWrites.join(', ')}`);
     if (w.overflowX > 0) out.push(`sideways scroll of ${w.overflowX} px`);
@@ -91,9 +96,10 @@ async function captureWidth(browser, o, token, width) {
         });
         page.on('Network.responseReceived', (p) => {
             const at = where(p.response.url, o.base);
-            if (!/^\/api\/streams\/managed\/\d+\/auto-title$/.test(at)) return;
+            const hit = /^\/api\/streams\/managed\/(\d+)\/auto-title$/.exec(at);
+            if (!hit) return;
             const hdr = Object.fromEntries(Object.entries(p.response.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
-            marks.push({ status: p.response.status, v2: hdr['x-openvibe-auto-title'] === '2' });
+            marks.push({ slot: Number(hit[1]), status: p.response.status, v2: hdr['x-openvibe-auto-title'] === '2' });
         });
         await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
         const seed = { origin: o.base, token, slot: o.slot };
@@ -103,13 +109,14 @@ async function captureWidth(browser, o, token, width) {
         })();` });
         await page.goto(`${o.base}/broadcast`, { maxMs: 20000 });
         await h.eventually(async () => {
-            if (!await page.evaluate('!!(window.currentUser && document.getElementById("gl-auto-how") && typeof _glAuto !== "undefined" && _glAuto && _glAuto.msId)')) throw new Error('Studio did not load signed in');
+            if (!await page.evaluate('!!(typeof currentUser !== "undefined" && currentUser && document.getElementById("gl-auto-how") && typeof _glAuto !== "undefined" && _glAuto && _glAuto.msId)')) throw new Error('Studio did not load signed in');
         }, { timeout: 20000, every: 200 });
         if (o.slot && await page.evaluate(`_wsState.selectedMs && _wsState.selectedMs.id`) !== o.slot) {
             await page.evaluate(`_wsSelectStream(${o.slot})`);
             await h.eventually(async () => { if (await page.evaluate(`_glAuto && _glAuto.msId`) !== o.slot) throw new Error(`slot ${o.slot} did not open`); }, { timeout: 15000, every: 200 });
         }
         const seen = await page.evaluate(`({ id: Number(currentUser.id), slot: Number(_wsState.selectedMs.id), slotOwner: Number(_wsState.selectedMs.user_id), v2: _glAuto.v2 === true, enabled: !!_glAuto.enabled, mode: _glAuto.mode || null })`);
+        const read = marks.filter((x) => x.slot === seen.slot).pop() || null;
         phase = 'sheet';
         await page.evaluate('document.getElementById("gl-auto-how").click()');
         const sel = seen.v2 ? 'dialog#gl-auto-sheet[open]' : '#gl-ideas:not([hidden])';
@@ -146,7 +153,8 @@ async function captureWidth(browser, o, token, width) {
         fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
         const lines = m.text.split('\n').map((s) => s.trim()).filter(Boolean);
         return {
-            width, account: seen.id, slot: seen.slot, slotOwner: seen.slotOwner, v2: seen.v2, serverMarked: marks.some((x) => x.v2),
+            width, account: seen.id, slot: seen.slot, slotOwner: seen.slotOwner, v2: seen.v2, serverMarked: !!(read && read.v2),
+            settingsStatus: read ? read.status : null,
             enabled: seen.enabled, mode: seen.v2 ? seen.mode : null, opened,
             suggestions: o.withSuggestions ? m.suggestions : null, suggestionsNote: o.withSuggestions ? m.empty : 'not requested (pass --with-suggestions)',
             overflowX: m.overflowX, offscreen: m.offscreen, smallTargets: m.smallTargets, missing: m.missing,
