@@ -129,6 +129,9 @@ async function _pasteGet(slug) {
 // most LIST_WAIT_MS, and a page rendered without one is cached briefly so it fills in soon.
 const LIST_WAIT_MS = 1500;
 const SHORT_CACHE_MS = 30_000;
+// How long the home page waits for the hero build that draws its stat board, counted from the request's arrival
+// (an object so a test can shorten it).
+const HOME_BOARD_WAIT = { ms: 250 };
 const _TIMED_OUT = Symbol('timed out');
 function _within(promise, ms) {
     let timer;
@@ -1488,13 +1491,18 @@ async function middleware(req, res, next) {
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
-    // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready.
-    const homeBoard = homeCopy ? _within(require('../home/routes').heroPayload(), 250) : null;
+    // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready. The wait
+    // ends HOME_BOARD_WAIT.ms after the request arrived, but a build that lands later, while the page is still being
+    // rendered, still draws the board: the deadline used to throw it away and draw the page's stats.
+    let homeBuilt = null;
+    const homeBuild = homeCopy ? Promise.resolve().then(() => require('../home/routes').heroPayload()).then((built) => { homeBuilt = built; return built; }, () => null) : null;
+    const homeBoard = homeCopy ? _within(homeBuild, HOME_BOARD_WAIT.ms) : null;
     const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
         if (homeCopy) {
-            const [batch, board] = await Promise.all([homeCopy, homeBoard]);
+            const [batch, waited] = await Promise.all([homeCopy, homeBoard]);
+            const board = homeBuilt || waited;
             const built = board?.payload?.stats || homeStats;
             const stats = built ? { ...built, ...await homeCounts } : null;
             html = _homeHero(html, batch, stats);
@@ -1549,4 +1557,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

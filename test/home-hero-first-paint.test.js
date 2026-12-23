@@ -235,8 +235,41 @@ async function run() {
                 assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [messages, current, previous]);
             }
         }
+        // A page that is rendered afresh (signed in, or the page cache ran out) can take longer than the board's wait. A
+        // hero build that lands after the wait but before the page is sent draws the board; it used to be thrown away, so
+        // the page's own stats drew a board without the viewers line or the 24-hour pills, and the browser's board then
+        // grew under the reader. The wait is 0 here, and the build lands inside the page's live-streams read, a 1 ms timer
+        // set after the wait's own: always after the deadline, always before the page is sent.
+        {
+            const pages = require('../server/seo/pages');
+            const homeRoutes = require('../server/home/routes');
+            const realHero = homeRoutes.heroPayload, realLive = db.getLiveStreams, wait = pages._homeBoardWait.ms;
+            let land;
+            const late = new Promise((resolve) => { land = resolve; });
+            homeRoutes.heroPayload = () => late;
+            db.getLiveStreams = async (...args) => {
+                await new Promise((resolve) => setTimeout(resolve, 1));
+                land({ at: Date.now(), timing: {}, payload: { stats: { anons: 4242, viewersNow: 5, viewerTrend: [{ viewers: 2 }, { viewers: 5 }], concurrency: { viewersAvg24h: 3 } } } });
+                return realLive.apply(db, args);
+            };
+            pages._homeBoardWait.ms = 0;
+            try {
+                for (const headers of [undefined, member]) {
+                    pages._clearCache();
+                    const html = await getHome(headers);
+                    assert.deepEqual(stat(html, 'anons'), ['', '4,242'], 'a build that lands while the page renders draws the board');
+                    assert.match(html, /class="hero-stat hero-stat--spark"/);
+                    assert.match(html, />avg 3<\/span>/);
+                }
+            } finally {
+                homeRoutes.heroPayload = realHero;
+                db.getLiveStreams = realLive;
+                pages._homeBoardWait.ms = wait;
+                pages._clearCache();
+            }
+        }
         if (browser) await compareBoards(browser, server.base);
-        console.log(`home-hero-first-paint: dated copy, fresh clock, withdrawals and independently verified Chat windows in HTML, hero and pulse${browser ? '; the server-drawn stat board is the browser board at 390 and 1280 px' : ''}`);
+        console.log(`home-hero-first-paint: dated copy, fresh clock, withdrawals and independently verified Chat windows in HTML, hero and pulse${browser ?'; the server-drawn stat board is the browser board at 390 and 1280 px' : ''}`);
     } finally {
         await browser?.close().catch(() => {});
         temp.cleanup();
