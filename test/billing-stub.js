@@ -265,10 +265,11 @@ async function startBilling({ network }) {
             const json = res.end.bind(res);
             res.end = (chunk) => {
                 if (res.statusCode >= 200 && res.statusCode < 300) idem.set(call.key, { hash, status: res.statusCode, body: JSON.parse(chunk) });
-                // state.receipt: the write happened, its answer does not arrive whole (once): 'cut' off on the way, or 'garbled'
+                // state.receipt: the write happened, its answer does not arrive whole (once): 'cut' off on the way, 'garbled', or with nothing in it
                 const broken = state.receipt; state.receipt = null;
                 if (broken === 'cut') { res.write(String(chunk).slice(0, 12)); return setTimeout(() => res.destroy(), 20); }
-                return json(broken === 'garbled' ? String(chunk).slice(0, -4) : chunk);
+                const HOLLOW = { garbled: String(chunk).slice(0, -4), empty: '', object: '{}', list: '[]', nameless: '{"transaction":{}}' };
+                return json(broken in HOLLOW ? HOLLOW[broken] : chunk);
             };
         }
         return route(req.method, path, u.searchParams, body, res);

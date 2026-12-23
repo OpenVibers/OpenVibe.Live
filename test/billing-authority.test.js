@@ -557,7 +557,7 @@ async function check(name, fn) {
     });
 
     await check('Billing took it but its receipt did not arrive whole: never "done" without one; the same key brings it', async () => {
-        for (const how of ['cut', 'garbled']) {
+        for (const how of ['cut', 'garbled', 'empty', 'object', 'list', 'nameless']) {
             const before = billing.payable[SID.bob];
             billing.state.receipt = how;
             const r = await call('POST', '/api/funds/donate', 2, { streamer_id: 3, amount: 6 });
@@ -572,6 +572,17 @@ async function check(name, fn) {
             assert.ok((await last()).billing_ref, `${how}: the transaction is on record now, so a refund finds it`);
             assert.strictEqual(billing.payable[SID.bob], taken, `${how}: taken once`);
         }
+        // A media request paid that way: it stays open to be settled, and then its refund finds the charge.
+        const actions = require('../server/monetization/billing-actions');
+        const had = billing.credit[SID.ann];
+        billing.state.receipt = 'object';
+        await assert.rejects(actions.chargeMedia({ userId: 2, streamerId: 3, streamId: null, cost: 4, label: 'a song', requestId: 987654 }), (e) => e.kind === 'unknown');
+        assert.strictEqual(billing.credit[SID.ann], had - 4, 'Billing took it');
+        const charge = await raw.prepare("SELECT * FROM billing_actions WHERE action = 'media_charge' ORDER BY id DESC LIMIT 1").get();
+        assert.strictEqual(charge.status, 'unknown', 'never "done" without the transaction');
+        assert.strictEqual((await call('POST', `/api/admin/money/actions/${charge.id}/resolve`, 1)).json.status, 'done');
+        assert.strictEqual(await actions.refundMedia({ id: 987654, user_id: 2, cost: 4, title: 'a song' }), 4);
+        assert.strictEqual(billing.credit[SID.ann], had, 'the viewer has it back');
     });
 
     await check('Billing down: money actions fail clearly and balances read "unavailable" (no fallback)', async () => {

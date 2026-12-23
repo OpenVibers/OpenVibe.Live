@@ -45,6 +45,9 @@ function refOf(out) {
     const x = out.transaction || out.cashout || out.intent || out.subscription;
     return x && x.id ? String(x.id) : null;
 }
+// What each of these makes at Billing, by the path it is sent to. An answer without that id cannot be refunded, cancelled or
+// found again, so it is no receipt: `{}`, `[]` and an empty body leave the action "unknown", and the same key brings the real one.
+const MAKES = { '/transfers': 'transaction', '/recycle': 'transaction', '/cashouts': 'cashout', '/intents': 'intent', '/subscriptions': 'subscription' };
 
 /**
  * Journal + call. Returns { out, replayed }. A key already done returns its stored answer without
@@ -71,6 +74,8 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
     try {
         const out = await billing.request(method, path, { body, idempotencyKey: key, trace, assertion });
         answered = true;
+        const made = method === 'POST' ? MAKES[path] : null;
+        if (made && !(out && out[made] && out[made].id)) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unread', detail: `${path}: the answer names no ${made}` });
         await d.prepare(`UPDATE billing_actions SET status = 'done', http_status = 200, billing_ref = ?, response_json = ?, error = NULL, updated_at = ov_now() WHERE id = ?`)
             .run(refOf(out), JSON.stringify(out), id);
         return { out, replayed: !!out._replayed, actionId: id };
@@ -82,7 +87,7 @@ async function perform({ action, method = 'POST', path, body, key, liveUserId = 
         await d.prepare('UPDATE billing_actions SET status = ?, http_status = ?, error = ?, updated_at = ov_now() WHERE id = ?')
             .run(status, err.status || null, `${err.code || err.kind || 'error'}: ${String(err.detail || err.message).slice(0, 300)}`, id);
         if (status === 'unknown') console.warn(`[Billing] ${action} ${key}: outcome unknown (${err.detail || err.message}); resolve from /api/admin/money`);
-        if (answered) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unsaved', detail: 'the payment was taken but could not be written down here' });
+        if (answered && !(err instanceof BillingCallError)) throw new BillingCallError('unknown', { status: 502, code: 'billing.receipt_unsaved', detail: 'the payment was taken but could not be written down here' });
         throw err;
     }
 }
