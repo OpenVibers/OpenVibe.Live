@@ -694,6 +694,10 @@ effectsRouter.post('/hardware', async (req, res) => {
 // (channels.bot_robot_id) plays it as well: Bot's POST /robots/:id/speech for the channel's owner, where Bot checks the
 // robot is theirs (or they are a Mod of it) and has a speaker. A channel with no robot answers `no_robot`, which Chat
 // remembers for a while. `{ skip: true }`: a Mod skipped or cleared the channel's TTS, and the robot stops its clip too.
+// The robot is the one over the stream the line was said on (plan card 84), the same choice as /hardware: with
+// LIVE_CHAT_STREAM_ROBOT=1 (off by default) a `stream_id` from Chat plays the clip, or stops it, only on the robot that
+// live stream's slot shows, and only when Bot lists it as the owner's; anything else is no_robot. Off, or with no stream
+// named, the channel's robot as before (server/bot/slot-robots.js streamRobotFor).
 const ROBOT_SPEECH_MAX = 1000 * 1024;
 effectsRouter.post('/robot-speech', async (req, res) => {
     const b = req.body || {};
@@ -703,7 +707,7 @@ effectsRouter.post('/robot-speech', async (req, res) => {
     const owner = await db.getUserById(int(b.streamer_user_id));
     if (!owner) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(owner.id);
-    const speakRobot = channel ? await require('../bot/slot-robots').chatRobotFor(channel) : null;
+    const speakRobot = channel ? await require('../bot/slot-robots').streamRobotFor(channel, b.stream_id) : null;
     if (!speakRobot) return res.json({ ok: false, reason: 'no_robot' });
     const subject = await require('../auth/identity-sync').subjectOf(owner.id);
     if (!subject) return res.json({ ok: false, reason: 'no_subject' });
