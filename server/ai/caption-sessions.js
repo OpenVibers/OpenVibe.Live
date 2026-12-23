@@ -19,11 +19,14 @@
  * decodes in English as before. A cue's `lang` is the language the runner says it actually decoded
  * in (transcribe.js reports it: a Spanish channel with no Spanish model left decodes in English and
  * says `en`), never the one asked for; a runner that does not say leaves `lang` off (unknown).
- * The lookup is bounded (LOOKUP_TIMEOUT_MS, then English) and awaited before anything is written: a
+ * The lookup is bounded (LOOKUP_TIMEOUT_MS, then English for the windows it is late for; its answer, when
+ * it comes, is the language of every later window) and awaited before anything is written: a
  * window's audio reaches its scratch WAV only once the lookup is back and the session is still wanted.
  * Captions off (a discard), a new broadcaster or a restart cancel the wait at once, so that window is
- * dropped with nothing on disk and nothing decoded. A plain end (the socket closed) drains what is
- * valid: the flushed partial window and any full window still queued or waiting on the lookup.
+ * dropped with nothing on disk and nothing decoded. A plain end drains what is valid: the flushed partial
+ * window and any full window still queued or waiting on the lookup. The broadcast socket ends its session
+ * with a discard when the socket closes or the stream ends (broadcast-server.js): no viewer can be sent
+ * a cue from a feed that is gone, so nothing of it is decoded.
  */
 'use strict';
 
@@ -83,7 +86,7 @@ function createCaptionSessions(opts) {
         if (!s || s.ended) {
             if (s) s.cancel();   // a restart: the ended session's pending lookup is abandoned now
             s = {
-                id: ++sessionCounter, ended: false, owner: null, lang: null,
+                id: ++sessionCounter, ended: false, owner: null, lang: null, lookup: null, lookupLate: false,
                 buf: [], samples: 0, baseMs: null, lastSeq: -1, queue: [], running: false, onCue: null,
                 stats: { segments: 0, windowsDone: 0, cues: 0, failures: 0, dropped: 0 },
             };
@@ -93,19 +96,24 @@ function createCaptionSessions(opts) {
         return s;
     }
 
-    /** The session's language, asked once (a slow or failing lookup costs one window, never each one)
-     *  and bounded: no answer within lookupMs decodes in English. */
+    /** The session's language, asked once and bounded: a window that waits lookupMs without an answer
+     *  decodes in English, later windows decode in English without waiting while the lookup is still
+     *  out, and once it answers every later window decodes in that language. A slow lookup costs the
+     *  windows it was late for, never the rest of the stream; a failed one is English. */
     function sessionLanguage(s) {
-        if (!s.lang) {
-            s.lang = s.owner == null ? Promise.resolve('en') : new Promise((resolve) => {
-                const stop = after(lookupMs, () => resolve('en'));
-                Promise.resolve()
-                    .then(() => languageFor(s.owner))
-                    .then((l) => verifiedLang(l) || 'en', () => 'en')
-                    .then((l) => { stop(); resolve(l); });
-            });
+        if (s.lang) return Promise.resolve(s.lang);
+        if (s.owner == null) { s.lang = 'en'; return Promise.resolve('en'); }
+        if (!s.lookup) {
+            s.lookup = Promise.resolve()
+                .then(() => languageFor(s.owner))
+                .then((l) => verifiedLang(l) || 'en', () => 'en');
+            s.lookup.then((l) => { s.lang = l; });
         }
-        return s.lang;
+        if (s.lookupLate) return Promise.resolve('en');
+        return new Promise((resolve) => {
+            const stop = after(lookupMs, () => { s.lookupLate = true; resolve('en'); });
+            s.lookup.then((l) => { stop(); resolve(l); });
+        });
     }
 
     async function runQueue(key, s) {

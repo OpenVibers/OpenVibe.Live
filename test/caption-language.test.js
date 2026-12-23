@@ -10,7 +10,9 @@
  * Review of b9315873: a held lookup is bounded (English after the timeout, fired by hand here) and turning
  * captions off cancels it at once with no scratch WAV left on disk (none is written before the lookup is
  * back); an orderly end right after a full window (nothing partial to flush) still decodes that window,
- * and an end with a partial window decodes both. No clock: waits are event-loop turns. */
+ * and an end with a partial window decodes both. No clock: waits are event-loop turns.
+ * Review of f495b58b: a lookup that answers after its bound costs only the windows it was late for (they
+ * decode in English without each waiting again); its answer is the language of every later window. */
 'use strict';
 const assert = require('assert');
 const fs = require('fs');
@@ -173,10 +175,18 @@ const windowOf = (sessions, key, from, owner, onCue) => { for (let i = 0; i < 7;
         timers[0].fn();
         await settle();
         assert.deepEqual([decodes, cues.map((c) => c.lang)], [[['en', true]], ['en']], 'the timeout decodes in English');
-        lookups[0]('es');
-        windowOf(sessions, 'slow', 8, 5, (c) => cues.push(c));
+        windowOf(sessions, 'slow', 8, 5, (c) => cues.push(c));   // the lookup is still out, past its bound
         await settle();
-        assert.deepEqual([lookups.length, decodes.map((d) => d[0])], [1, ['en', 'en']], 'the late answer is ignored and never asked again');
+        assert.deepEqual([timers.length, decodes.map((d) => d[0])], [1, ['en', 'en']], 'a later window does not wait on the late lookup again: English at once');
+        lookups[0]('es');
+        await settle();
+        windowOf(sessions, 'slow', 15, 5, (c) => cues.push(c));
+        await settle();
+        windowOf(sessions, 'slow', 22, 5, (c) => cues.push(c));
+        await settle();
+        // Review of f495b58b: the late answer used to be dropped, so a lookup that took 3.5 s left the whole stream in English.
+        assert.deepEqual([lookups.length, decodes.map((d) => d[0])], [1, ['en', 'en', 'es', 'es']], 'the late answer is the language of every later window, never asked again');
+        assert.deepEqual(cues.map((c) => c.lang), ['en', 'en', 'es', 'es'], 'and the cues say so');
     }
     {   // A lookup that answers in time disarms the bound.
         const { sessions, lookups, timers } = fenced();

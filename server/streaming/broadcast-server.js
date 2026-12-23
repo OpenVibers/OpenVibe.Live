@@ -895,8 +895,11 @@ class BroadcastServer extends EventEmitter {
                 require('./stream-history').broadcasterLeft(client.streamId);
                 // Only the CURRENT broadcaster's close retires the caption session: a
                 // replaced socket's late close must not end the new feed's session.
+                // A discard: a cue from this socket's feed reaches nobody once it is gone
+                // (the forward below re-checks room.broadcaster === ws), so its queued and
+                // partial windows are dropped instead of decoded on the live lane for no one.
                 if (wasCurrentBroadcaster) {
-                    captionSessions.end(String(client.streamId));
+                    captionSessions.end(String(client.streamId), { discard: true });
                     captionCueRate.forget(String(client.streamId));
                 }
 
@@ -2022,6 +2025,12 @@ class BroadcastServer extends EventEmitter {
             clearTimeout(room._disconnectTimer);
             room._disconnectTimer = null;
         }
+
+        // The stream's caption work dies with it: the broadcaster's client is removed before its close below, so
+        // handleDisconnect never ends the caption session, which would otherwise stay mapped (its buffered audio
+        // kept) and decode its queued windows for a stream that has ended.
+        captionSessions.end(String(streamId), { discard: true });
+        captionCueRate.forget(String(streamId));
 
         // Close broadcaster WS
         if (room.broadcaster) {
