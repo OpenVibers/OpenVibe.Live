@@ -34,6 +34,29 @@ async function run() {
         };
 
         const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"([^>]*)>([^<]*)</span>`))?.slice(1);
+        const media = require('../server/media-client');
+        const owner = (await db.run("INSERT INTO users (username, display_name, password_hash) VALUES ('moment-owner', 'Public credit', 'x') RETURNING id")).lastInsertRowid;
+        await db.setState('home_hero_moments', JSON.stringify({ moments: [
+            { vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg', userId: owner },
+        ] }));
+        let audience = 'public';
+        const stream = (await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid;
+        await db.run("INSERT INTO stream_history (stream_id, vod_id, kind, at_sec, end_sec) VALUES (?, 22, 'part', 0, 10)", [stream]);
+        media.getVod = async () => { throw new Error('unexpected detail read'); };
+        media.rundownSourceAuthority = async (streamId, vodId) =>
+            streamId === Number(stream) && vodId === 22 ? { exists: true, visibility: audience } : null;
+        const getMoment = async (path) => {
+            const response = await server.request('GET', path, { timeoutMs: 15000 });
+            assert.equal(response.status, 200);
+            return JSON.parse(response.text).moments[0];
+        };
+        for (const path of ['/api/home/hero', '/api/home/pulse']) {
+            audience = 'public';
+            assert.equal((await getMoment(path)).display_name, 'Public credit');
+            audience = 'people';
+            assert.equal((await getMoment(path)).display_name, null, path + ' rechecks a warm credit');
+        }
+
         await reads.siteStats();
         await getHome(); // Fill the HTML cache and confirm the home counts.
         await getHero(); // Fill the hero cache with the intentionally stale DB snapshot.
