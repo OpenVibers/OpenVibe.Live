@@ -19,6 +19,9 @@
  *     right after <body> when there is none;
  *   - late-result-never-replaces-newer-copy: a stalled render that finishes after a newer render was cached does
  *     not put its older page back in the cache.
+ * Review of 84523ba2:
+ *   - withdrawn-page-never-comes-back: once a page answers "not found" (deleted, private, banned), in time or from a
+ *     render that finished late, its old copy is dropped and never sent when a later render stalls or fails.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -217,6 +220,45 @@ const settle = () => new Promise((r) => setImmediate(r));
     r = await get(port, '/recap/10');
     assert.ok(!r.timedOut && r.body.includes('newest desk') && !r.body.includes('older desk'),
         'late-result-never-replaces-newer-copy: the newest page stays in the cache');
+
+    // ::withdrawn-page-never-comes-back: a page that answered "not found" (deleted, made private, banned) has no copy
+    // any more. Its old copy is not sent when the upstream later stalls or the render fails, whether the "not found"
+    // came in time or from a render that finished after its request had been sent the copy.
+    upstream = async () => report('Alice builds a withdrawn desk');
+    r = await get(port, '/recap/11');
+    assert.ok(r.body.includes('withdrawn desk'), 'withdrawn: warm');
+    shift += 6 * MIN;
+    upstream = async () => null;
+    r = await get(port, '/recap/11');
+    assert.ok(r.body.includes('EMPTY APP PAGE'), 'withdrawn: the page says not found');
+    let releaseW;
+    upstream = () => new Promise((resolve) => { releaseW = resolve; });
+    r = await get(port, '/recap/11', {}, AFTER + 700);
+    assert.ok(r.timedOut || !r.body.includes('withdrawn desk'), 'withdrawn-page-never-comes-back: a stall after "not found" does not send the old copy');
+    releaseW(null);
+    await settle();
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    upstream = async () => report('Alice builds a withdrawn desk');
+    r = await get(port, '/recap/11');
+    assets.renderRoute = realRoute;
+    assert.ok(!r.body.includes('data-ov-stale'), 'withdrawn-page-never-comes-back: a failed render after "not found" does not send the old copy');
+    // The "not found" arrives late: the first stalled request got the copy (nothing said otherwise yet), its render
+    // then answers "not found", and the next stalled request gets no copy.
+    upstream = async () => report('Alice builds a late-withdrawn desk');
+    r = await get(port, '/recap/12');
+    assert.ok(r.body.includes('late-withdrawn desk'), 'late withdrawn: warm');
+    shift += 6 * MIN;
+    let releaseL;
+    upstream = () => new Promise((resolve) => { releaseL = resolve; });
+    r = await get(port, '/recap/12');
+    assert.ok(r.body.includes('late-withdrawn desk') && r.body.includes('data-ov-stale'), 'late withdrawn: the first stall gets the copy');
+    releaseL(null);
+    await settle();
+    upstream = () => new Promise((resolve) => { releaseL = resolve; });
+    r = await get(port, '/recap/12', {}, AFTER + 700);
+    assert.ok(r.timedOut || !r.body.includes('late-withdrawn desk'), 'withdrawn-page-never-comes-back: a late "not found" drops the copy');
+    releaseL(null);
+    await settle();
 
     server.close();
     Date.now = realNow;

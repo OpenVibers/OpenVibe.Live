@@ -1329,12 +1329,17 @@ function _cacheSet(key, entry) {
     if (_cache.size >= CACHE_MAX) { const first = _cache.keys().next().value; _cache.delete(first); }
     _cache.set(key, entry);
 }
+/** A render that started at `startedAt` found nothing to show: the copy it would have replaced is dropped with it. */
+function _cacheDrop(key, startedAt) {
+    const held = _cache.get(key);
+    if (held && !(held.startedAt > startedAt)) _cache.delete(key);
+}
 
 // ── The last good copy (plan card 79 OPS-06; off unless LIVE_SEO_STALE=1, config.seoStale) ──
 // An expired entry stays in _cache until it is replaced or pushed out. When a fresh render throws or has not answered
 // after afterMs, a signed-out visitor gets that copy (at most maxAgeMs old), marked stale and not cached, rather than
-// the empty app page or an endless wait. A page that answered "not found" or "private" is never replaced by a copy,
-// and a copy that says a stream is live is never sent (it may have ended).
+// the empty app page or an endless wait. A page that answered "not found" or "private" is never replaced by a copy
+// (that answer drops it, _cacheDrop), and a copy that says a stream is live is never sent (it may have ended).
 // setTimeout fires at once for a delay past 2^31-1 ms, so a larger afterMs is as invalid as NaN.
 const _MAX_TIMER_MS = 2 ** 31 - 1;
 const _okMs = (n, min, max) => typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max;
@@ -1501,7 +1506,8 @@ async function middleware(req, res, next) {
         const rendering = (async () => {
             const startedAt = Date.now();
             const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
-            if (!meta) return { meta: null };
+            // Deleted, private or banned now: its copy is never sent again (a later stall or failure would).
+            if (!meta) { _cacheDrop(key, startedAt); return { meta: null }; }
             const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
             if (!html) return { meta, entry: null };
             const at = Date.now();
