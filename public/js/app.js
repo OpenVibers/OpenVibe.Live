@@ -1735,7 +1735,7 @@ function routeFromURL() {
         window.location.replace('/dmca');
         return;
     } else if (segments[0] === 'tos' || segments[0] === 'terms') {
-        window.location.replace('/tos');
+        window.location.replace('/terms');
         return;
     } else if (segments[0] === 'privacy') {
         window.location.replace('/privacy');
