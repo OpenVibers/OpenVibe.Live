@@ -49,7 +49,9 @@ function noteIn(w, now) { w.lastInAt = now; }
 /** A packet was handed to RobotStreamer's peer; `level` is levelOf() (null: unknown). */
 function noteOut(w, now, level) {
     w.lastOutAt = now;
-    if (level == null) return;
+    // A packet without a level (the source switched to one that sends no audio-level extension, such as OBS after a
+    // browser): the level is unknown again, so the silence count from the earlier packets must not go on.
+    if (level == null) { w.firstLevelAt = 0; w.lastSoundAt = 0; return; }
     if (!w.firstLevelAt) w.firstLevelAt = now;
     if (level <= SOUND_DBOV) w.lastSoundAt = now;
 }

@@ -114,6 +114,21 @@ function statusAt(now) {
     assert.strictEqual(st.audio.level_known, false);
     out('OK 3: without levels the watch says flowing, level unknown');
 
+    // 3b. Levels stop mid-run (a reconnect to a source that sends no audio-level extension, while the negotiated
+    // extension id stays): the sound that follows is unknown, not silence, however long it goes on.
+    w = liveSession(true);
+    for (t = T0; t < T0 + 3000; t += 20) sendAudio(w, track, packet(30), LEVEL_ID, 100, t);
+    for (; t < T0 + 43000; t += 20) sendAudio(w, track, packet(null), LEVEL_ID, 100, t);
+    st = statusAt(t);
+    assert.strictEqual(st.audio.state, 'flowing', `sound without levels is not silence: ${JSON.stringify(st.audio)}`);
+    assert.strictEqual(st.audio.level_known, false);
+    // and when levels come back, the half minute of silence counts from then
+    for (const end = t + 29000; t < end; t += 20) sendAudio(w, track, packet(127), LEVEL_ID, 100, t);
+    assert.strictEqual(statusAt(t).audio.state, 'flowing');
+    for (const end = t + 2000; t < end; t += 20) sendAudio(w, track, packet(127), LEVEL_ID, 100, t);
+    assert.strictEqual(statusAt(t).audio.state, 'silent');
+    out('OK 3b: levels that stop mid-run make the level unknown, not silent');
+
     // 4. The source stops sending audio while the video goes on: stalled, with how long.
     w = liveSession(true);
     for (t = T0; t < T0 + 2000; t += 20) sendAudio(w, track, packet(40), LEVEL_ID, 100, t);
