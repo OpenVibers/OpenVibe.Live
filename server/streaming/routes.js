@@ -1428,6 +1428,46 @@ router.get('/following', requireAuth, async (req, res) => {
     }
 });
 
+// ── Is Each Announced Stream Still On (chat's "went live" lines) ─────
+// 12-23 (the owner, a channel's chat): "went live" lines kept a red Watch for streams over for hours. → { streams:
+// { id: { live: true } | { live: false, vod_id, settled } } }. vod_id is a public, finished recording with a length
+// (Media asked now, never a cached public answer); settled means nothing more will change (the reconnect grace is
+// over and Media answered), so the page stops asking. A stream that does not exist is left out; a failed read is
+// a 500, never "over".
+const STATE_IDS_MAX = 24;
+const RESUME_GRACE_MS = 30 * 60 * 1000;
+const NO_RECORDING_FINAL_MS = 3 * 60 * 60 * 1000;
+router.get('/states', async (req, res) => {
+    const ids = [...new Set(String(req.query.ids || '').split(',').map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].slice(0, STATE_IDS_MAX);
+    if (!ids.length) return res.status(400).json({ error: 'No stream ids' });
+    try {
+        const rows = await db.getBroadcastLiveStates(ids);
+        const ended = rows.filter((r) => !r.live).map((r) => r.id);
+        let parts = new Map();
+        if (ended.length) {
+            try { parts = await require('../media-proxy/lookups').publicPartsForStreams(ended, { budgetMs: 1500, requireFresh: true }); } catch (err) {
+                console.warn('[Streams] states recordings failed:', err.message);
+            }
+        }
+        const streams = {};
+        for (const r of rows) {
+            if (r.live) { streams[r.id] = { live: true }; continue; }
+            const got = parts.get(r.id);
+            const vod = got ? got.find((v) => replayPartSeconds(v) > 0) : null;
+            const endedMs = r.ended_at instanceof Date ? r.ended_at.getTime() : Date.parse(String(r.ended_at || '').replace(' ', 'T').replace(/(T\d\d:\d\d:\d\d(?:\.\d+)?)$/, '$1Z'));
+            const since = Number.isFinite(endedMs) ? Date.now() - endedMs : Infinity;
+            // A long broadcast's recording can take a while to finish, so "no recording" waits longer to be final.
+            const settled = !!got && !parts.incomplete?.has(r.id) && since > (vod ? RESUME_GRACE_MS : NO_RECORDING_FINAL_MS);
+            streams[r.id] = { live: false, vod_id: vod ? Number(vod.id) : null, settled };
+        }
+        res.set('Cache-Control', 'public, max-age=15');
+        res.json({ streams });
+    } catch (err) {
+        console.error('[Streams] States error:', err.message);
+        res.status(500).json({ error: 'Failed to read stream states' });
+    }
+});
+
 router.get('/tags', async (req, res) => {
     try {
         // The tag set changes slowly and is the same for everyone (like the stream list, with a longer window).

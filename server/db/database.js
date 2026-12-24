@@ -393,6 +393,23 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
     return rows.map(r => r.id);
 }
 
+/**
+ * Whether each go-live announcement's broadcast is still on (12-23, the chat's "went live" lines): the stream itself,
+ * or a later part of the same broadcast (a reconnect resumes it in a new row). A row from before broadcast_id is its
+ * own broadcast. → [{ id, live, ended_at }], streams that do not exist left out.
+ */
+async function getBroadcastLiveStates(streamIds) {
+    if (!streamIds.length) return [];
+    const marks = streamIds.map(() => '?').join(', ');
+    const rows = await all(`
+        SELECT s.id, s.ended_at,
+               EXISTS (SELECT 1 FROM streams p WHERE p.user_id = s.user_id AND p.id >= s.id
+                         AND p.is_live = 1 AND p.ended_at IS NULL
+                         AND COALESCE(p.broadcast_id, p.id) = COALESCE(s.broadcast_id, s.id)) AS live
+        FROM streams s WHERE s.id IN (${marks})`, streamIds);
+    return rows.map((r) => ({ id: Number(r.id), live: r.live === true || Number(r.live) === 1, ended_at: r.ended_at || null }));
+}
+
 /** The most viewers a stream ever had on one restream platform (12-16, the owner: viewers by destination),
  *  kept from every numeric platform count a live read saw. A null count keeps no row: nothing was ever seen. */
 async function recordDestinationPeak(streamId, platform, viewers) {
@@ -4798,7 +4815,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
