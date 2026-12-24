@@ -100,7 +100,7 @@ async function apply(event) {
                     managed_stream_id: slot.id,
                     title: slot.title || `${user.display_name || user.username}'s Stream`,
                     description: slot.description || '',
-                    category: slot.category || null,
+                    category: require('../streaming/category').pickedCategory(slot),   // null (nothing picked) → the AI's read shows
                     protocol: rowProtocol,
                     is_nsfw: slot.is_nsfw ? 1 : 0,
                 })).lastInsertRowid);

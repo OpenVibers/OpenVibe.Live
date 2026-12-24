@@ -29,12 +29,16 @@ const _inflight = new Map(); // streamId → Promise
  * overview rollup). Used by the AI viewers so a "look at the screen" is never a private,
  * throwaway vision call — the result is cached for every consumer.
  */
-async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual' } = {}) {
+// guard(step): the requester's own check right before each send ('see': the vision call, the store and the overview
+// rollup it feeds; 'hear': the speech folded in). The AI viewers pass "Nothing leaves this computer"
+// and their sense settings read now (viewers/local-only.js senseNow); a guard that refuses or throws stops that send.
+async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', guard = null } = {}) {
+    if (stream && stream.unlisted) return;   // nobody pays for looking at an unlisted stream (migration 0078)
     if (!stream || !stream.id) return Promise.resolve(false);
     if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
     const existing = _inflight.get(stream.id);
     if (existing) return existing;
-    const p = _analyzeOne(stream, { allowFfmpeg, reason }).then(Boolean).catch(() => false).finally(() => _inflight.delete(stream.id));
+    const p = _analyzeOne(stream, { allowFfmpeg, reason, guard }).then(Boolean).catch(() => false).finally(() => _inflight.delete(stream.id));
     _inflight.set(stream.id, p);
     _last.set(stream.id, Date.now());
     return p;
@@ -161,11 +165,13 @@ function _sameSceneConsent(a, b) {
         && norm(a.ai_derivation_generation) === norm(b.ai_derivation_generation);
 }
 
-async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } = {}) {
+async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', guard = null } = {}) {
+    const may = async (step) => { if (!guard) return true; try { return !!await guard(step); } catch { return false; } };
     // A queued task is not proof the broadcast is still active when capture starts, nor that a
     // provisional row was not replaced by a new broadcast/start while it waited in the queue.
     const current = await db.getCurrentSceneStream(stream.id);
-    if (!current || String(current.user_id) !== String(stream.user_id)) return false;
+    // An unlisted slot (migration 0078) gets no AI look: read at the part, not from the caller's snapshot.
+    if (!current || current.unlisted || String(current.user_id) !== String(stream.user_id)) return false;
     if (_hasOwn(stream, 'broadcast_id')) {
         const expectedBroadcast = stream.broadcast_id == null ? String(stream.id) : String(stream.broadcast_id);
         if (String(current.broadcast_id) !== expectedBroadcast) return false;
@@ -176,7 +182,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     if (allowFfmpeg) { try { if (vision && vision.captureFrame) image = await vision.captureFrame(stream); } catch { /* */ } }
     const frameObservedAt = image ? Date.now() : null;
     const origin = frameObservedAt != null ? await db.getCurrentSceneStream(stream.id) : current;
-    if (!origin || !_sameScenePart(origin, current) || !_sameSceneConsent(origin, current)) return false;
+    if (!origin || origin.unlisted || !_sameScenePart(origin, current) || !_sameSceneConsent(origin, current)) return false;
     if (!image) {
         // Fall back to the freshest thumbnail file on disk. These bytes have no verified
         // observation clock and must never trigger an auto-title decision.
@@ -188,7 +194,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     }
     if (!image) return false;
 
-    const r = await ai.analyzeStreamFrame(image, { includeSceneTags: true });
+    if (!await may('see')) return false;
+    // Checked again inside the run, right before the request leaves (after the frame's conversion).
+    const r = await ai.analyzeStreamFrame(image, guard ? { includeSceneTags: true, guard: () => may('see') } : { includeSceneTags: true });
     if (!r || !r.description) return false;
 
     const startedMs = sceneMoments.parseCreatedAt(current.started_at);
@@ -202,7 +210,8 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     // time) as contextual data for the AI system.
     let heard = '';
     let heardSegments = null;
-    try {
+    // The speech is taken only for a look that still stands ('see') with hearing still on ('hear').
+    if (await may('see') && await may('hear')) try {
         // When the continuous timeline is running it already transcribes ALL of the audio,
         // so grabbing another 12s chunk here would duplicate the work and — worse — open a
         // second PlainRTP consumer on the same producer, which is what made this path start
@@ -246,13 +255,15 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
     if (!hasSpeech) heardSegments = null;             // don't keep inaudible-only segments either
     const memDesc = hasSpeech ? `${r.description} — heard: "${heardClean.slice(0, 500)}"` : r.description;
 
+    // Withdrawn while the vision call or the hearing ran: nothing of it is stored, rolled up or posted.
+    if (!await may('see')) return false;
     // Inference/audio work may finish after a stop, replacement broadcast or consent transition
     // (including opt-out followed by opt-in). The insert atomically fences the same active part
     // and consent generation again, covering a change between this check and the write; the
     // frame is staged privately, and the row names it only once it is published after that commit,
     // under a current-part check. An insert whose reply is lost thus never names missing bytes.
     const final = await db.getCurrentSceneStream(stream.id);
-    if (!final || !_sameScenePart(final, current) || !_sameSceneConsent(final, current)) return false;
+    if (!final || final.unlisted || !_sameScenePart(final, current) || !_sameSceneConsent(final, current)) return false;
     const frame = await _prepareMomentFrame(image, stream.id, offset);
     let stored = null;
     try {
@@ -298,7 +309,8 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic' } =
             const grew = (memories.length - last.count) >= SUMMARY_MIN_NEW;
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
             if (memories.length > 1 && (!last.at || grew || stale)) {
-                const summary = await ai.summarizeStreamMemories(memories, stream.id);
+                if (!await may('see')) return true;   // the memory is stored; only the rollup rests
+                const summary = await ai.summarizeStreamMemories(memories, stream.id, guard ? { guard: () => may('see') } : {});
                 if (summary && summary.overview) {
                     await db.updateStreamAiOverview(stream.id, summary.overview);
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);
@@ -322,7 +334,7 @@ const _captures = require('../utils/limit')('stream-memory-capture', 2);
 async function tick() {
     if (!await ai.streamMemoryEnabled()) return;
     let streams = [];
-    try { streams = await db.getLiveStreams() || []; } catch { return; }
+    try { streams = await db.getListedStreams() || []; } catch { return; }
     const intervalMs = await ai.captureIntervalSec() * 1000;
     const now = Date.now();
     for (const stream of streams) {

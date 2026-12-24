@@ -251,5 +251,22 @@ const db = require('../server/db/database');
         startedAt: '2026-12-20 10:00:00', consentGeneration: activePart.ai_derivation_generation });
     assert.strictEqual(Number(staleCached.changes), 0, 'a stale guarded cached capture inserts zero rows');
 
+    // An unlisted slot (migration 0078) gets no AI look: the current part says so, and a capture that finishes after the
+    // switch was turned on commits nothing (the slot's lock holds the switch until the insert commits).
+    assert.strictEqual((await db.getCurrentSceneStream(914)).unlisted, false, 'a listed slot is not unlisted');
+    await db.run('UPDATE managed_streams SET unlisted = true WHERE id = 9130');
+    const unlistedPart = await db.getCurrentSceneStream(914);
+    assert.strictEqual(unlistedPart.unlisted, true, 'the current part carries the slot\'s unlisted switch');
+    const unlistedLive = await db.addStreamMemory({ stream_id: 914, user_id: 1, offset_seconds: 23, description: 'unlisted live capture',
+        tags: [], source: 'live', sceneTags: [], captured_at: iso(NOW + 3000), broadcastId: unlistedPart.broadcast_id,
+        startedAt: unlistedPart.started_at, consentGeneration: unlistedPart.ai_derivation_generation, managedStreamId: 9130 });
+    assert.strictEqual(Number(unlistedLive.changes), 0, 'a live capture of an unlisted slot inserts zero rows');
+    assert.strictEqual(await db.lockCurrentSceneStream(914), null, 'an unlisted slot is never a current scene part');
+    await db.run('UPDATE managed_streams SET unlisted = false WHERE id = 9130');
+    const relisted = await db.addStreamMemory({ stream_id: 914, user_id: 1, offset_seconds: 24, description: 'listed again capture',
+        tags: [], source: 'live', sceneTags: [], captured_at: iso(NOW + 4000), broadcastId: unlistedPart.broadcast_id,
+        startedAt: unlistedPart.started_at, consentGeneration: unlistedPart.ai_derivation_generation, managedStreamId: 9130 });
+    assert.strictEqual(Number(relisted.changes), 1, 'listed again, the same capture commits');
+
     console.log('OK scene-moments DB provenance');
 })().catch((e) => { console.error(e); process.exit(1); });

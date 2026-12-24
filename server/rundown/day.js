@@ -32,7 +32,8 @@ async function watchIds(streamIds) {
 
 const AUDIENCE_JOINS = `LEFT JOIN shares sh ON sh.service='live' AND sh.kind='rundown-episode' AND sh.resource_id=CAST(st.id AS text)
     LEFT JOIN rundown_visibility vis ON vis.stream_id=st.id`;
-const PUBLIC_AUDIENCE = "COALESCE(sh.audience,'public')='public' AND COALESCE(vis.vod_audience,'public')='public'";
+// No share row yet (its registration failed): the streamer's default audience, as every Rundown page reads it.
+const PUBLIC_AUDIENCE = `COALESCE(sh.audience,${require('./visibility').DEFAULT_SQL('st.user_id')},'public')='public' AND COALESCE(vis.vod_audience,'public')='public'`;
 const LIVE_ON_DATE = "s.status='live' AND DATE(s.said_at)=?";
 
 /** One row per take that still exists; username is null when it is no longer public on that day (the card is withheld). */

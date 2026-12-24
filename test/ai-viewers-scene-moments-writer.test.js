@@ -505,6 +505,33 @@ function deferred() {
             }
         }
 
+        // Unlisted slots (migration 0078): no AI looks at them. A caller's snapshot without the switch (a queued task,
+        // an AI viewer's worker) is not trusted: the part read before the grab refuses, and a slot made unlisted while
+        // the vision call ran stores nothing.
+        await db.run("INSERT INTO managed_streams (id, user_id, slug, stream_key) OVERRIDING SYSTEM VALUE VALUES (44410, 4410, 'scene-writer-unlisted', 'scene-writer-unlisted-key')");
+        await db.run("INSERT INTO streams (id,user_id,managed_stream_id,is_live,started_at) OVERRIDING SYSTEM VALUE VALUES (4441,4410,44410,1,?)", [iso(now - 60000)]);
+        await db.run('UPDATE managed_streams SET unlisted = true WHERE id = 44410');
+        now += 10000;
+        output = { description: 'Unlisted frame', tags: [], scene_tags_status: 'valid', scene_tags: [] };
+        const unlistedBefore = { captures, runs };
+        assert.equal(await job.captureMemoryNow(stream(4441)), false, 'an unlisted slot is not looked at');
+        assert.deepEqual({ captures, runs }, unlistedBefore, 'no frame grab and no vision call for an unlisted slot');
+        assert.equal(await memoryCount(4441), 0);
+        await db.run('UPDATE managed_streams SET unlisted = false WHERE id = 44410');
+        inferenceGate = { started: deferred(), release: deferred() };
+        pending = job.captureMemoryNow(stream(4441));
+        await inferenceGate.started.promise;
+        await db.run('UPDATE managed_streams SET unlisted = true WHERE id = 44410');
+        inferenceGate.release.resolve();
+        assert.equal(await pending, false, 'made unlisted during the vision call: the capture is refused');
+        inferenceGate = null;
+        assert.equal(await memoryCount(4441), 0, 'nothing of it is stored');
+        assert.deepEqual(folders(4441), [], 'and no frame of it is kept');
+        await db.run('UPDATE managed_streams SET unlisted = false WHERE id = 44410');
+        now += 10000;
+        assert.equal(await job.captureMemoryNow(stream(4441)), true, 'listed again, the slot is looked at');
+        assert.equal(await memoryCount(4441), 1);
+
         console.log('OK actual scene adapter/writer: tags, cached observation, queued/stopped/rebound, consent generation and atomic replacement/end fences');
     } finally {
         Date.now = actualNow;

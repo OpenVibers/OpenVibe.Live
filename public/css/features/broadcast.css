@@ -3447,6 +3447,13 @@ html[data-ov-motion=off] .bcs-gl-burst{display: none}
 .gl-slot-live-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: gl-live-dot 1.6s ease-in-out infinite; }
 @keyframes gl-live-dot { 0%, 100% { opacity: 1; scale: 1; } 50% { opacity: .45; scale: .7; } }
 html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
+/* An unlisted slot (migration 0078): a small quiet chip beside Live, and its link with a copy button under the switch. */
+.gl-unlisted-chip { flex: none; padding: 2px 7px; border-radius: 999px; font-size: .72rem; font-weight: 700; color: var(--text-secondary); background: var(--bg-hover); border: 1px solid var(--border); }
+.gl-unlisted-chip[hidden] { display: none; }
+.gl-unlisted-link { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; min-width: 0; }
+.gl-unlisted-link[hidden] { display: none; }
+.gl-unlisted-link code { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; font-size: .8rem; color: var(--text-primary); }
+.gl-unlisted-link .btn { min-height: 44px; }
 .gl-slot.is-live { color: var(--text-primary); border-color: color-mix(in srgb, var(--live-red, #e11d48) 70%, var(--border)); background: color-mix(in srgb, var(--live-red, #e11d48) 10%, var(--bg-card)); }
 .gl-slot.is-live i { color: var(--live-red, #e11d48); }
 .gl-slot.is-live.is-on { border-color: var(--live-red, #e11d48); background: color-mix(in srgb, var(--live-red, #e11d48) 18%, var(--bg-card)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--live-red, #e11d48) 22%, transparent); }
@@ -3522,6 +3529,25 @@ html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
 .gl-wait-dot { flex: none; width: 10px; height: 10px; margin-top: 6px; border-radius: 50%; background: var(--accent);
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent); animation: gl-breathe 2.4s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes gl-breathe { 50% { opacity: 0.4; } }
+/* The AI card for someone who has never streamed (broadcast-workspace.js _glAiIntroLoad): before Go live, in the flow,
+   never over it. One column on a phone, two once there is room (a phone sideways, a laptop). Theme tokens only. */
+.gl-ai-intro { margin: 12px 0; padding: 14px; border-radius: 14px; min-width: 0;
+    background: color-mix(in srgb, var(--accent) 8%, var(--bg-card)); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.gl-ai-intro[hidden] { display: none; }
+.gl-ai-intro-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 10px; color: var(--accent); }
+.gl-ai-intro-head h3 { margin: 0; font-size: 1.05rem; color: var(--text-primary); }
+.gl-ai-intro-head p { margin: 2px 0 0; font-size: .85rem; color: var(--text-secondary); }
+.gl-ai-intro-rows { display: grid; grid-template-columns: minmax(0, 1fr); border-radius: 12px; overflow: hidden; border: 1px solid var(--border); background: var(--bg-card); }
+.gl-ai-intro-rows .ovk-set-row { min-height: 52px; }
+.gl-ai-intro-rows .ovk-set-row:first-child { border-top: 0; }
+@media (min-width: 640px) {
+    .gl-ai-intro-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gl-ai-intro-rows .ovk-set-row:nth-child(2) { border-top: 0; }
+    .gl-ai-intro-rows .ovk-set-row:nth-child(odd) { border-right: 1px solid var(--border); }
+}
+.gl-ai-intro-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 10px;
+    font-size: .85rem; color: var(--text-secondary); }
+.gl-ai-intro-ok { min-height: 44px; min-width: 96px; }
 .gl-card .bc-ws-endpoint-section, .gl-fold .bc-ws-endpoint-section { margin: 0; padding: 0; border: 0; border-radius: 0; background: none; }
 
 /* The folds: one row each, what it holds on the right, opened in place. */
@@ -3700,6 +3726,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-auto-panel textarea { width: 100%; box-sizing: border-box; min-height: 72px; resize: vertical; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); padding: 8px 10px; font: inherit; }
 .gl-auto-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .gl-auto-k { margin: 2px 0 0; font-size: .78rem; font-weight: 700; color: var(--text-secondary); }
+.gl-auto-row > .gl-auto-k { margin: 0; }
+.gl-auto-row select { min-height: 44px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-primary); font: inherit; }
+.gl-auto-row .ovk-btn { min-height: 44px; }
+.gl-auto-history li { overflow-wrap: anywhere; }
 .gl-auto-history { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: .82rem; }
 .gl-auto-history small { color: var(--text-muted); }
 /* Auto title v2 (D20, task Z): the live summary in the card, the start sheet, and its suggestion chips. Shared

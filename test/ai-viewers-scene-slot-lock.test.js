@@ -133,5 +133,27 @@ async function contenderWaited(sql, work) {
         } finally { held.release(); }
         assert.equal(Number((await held.result).changes), 1);
     }
+    // The mirror reads its slot through the publication lock: that row still says how old the slot is, so an old
+    // slot's untouched 'irl' default is no pick (streaming/category.js) and a real pick is copied.
+    for (const [category, born, expected] of [['irl', '2026-06-01 00:00:00', null], ['music', '2026-06-01 00:00:00', 'music']]) {
+        const suffix = String(++sequence);
+        const mirrored = await db.get("INSERT INTO managed_streams (user_id, slug, stream_key, ingest_authority, category) VALUES (?, ?, ?, 'openre', ?) RETURNING id",
+            [user, 'slot-' + suffix, 'inert-fixture-' + suffix, category]);
+        await db.run('UPDATE managed_streams SET created_at = ? WHERE id = ?', [born, mirrored.id]);
+        assert.equal((await db.lockManagedStreamPublication(mirrored.id)).created_at, born, 'the locked slot row carries its age');
+        const session = 'ses_' + suffix.padStart(26, '0');
+        await db.tx(async () => {
+            const out = await mirror.apply({
+                event_type: 'openre.session.started', source: 'openre', subject: { id: session, revision: 1 },
+                payload: { session_id: session, mirror_to_live: true, protocol: 'rtmp', external_refs: [
+                    { service: 'live', type: 'managed_stream', id: String(mirrored.id) },
+                ] },
+            });
+            assert.notEqual(out.outcome, 'not_mirrored');
+        });
+        const started = await db.get('SELECT category FROM streams WHERE managed_stream_id = ? ORDER BY id DESC LIMIT 1', [mirrored.id]);
+        assert.ok(started, 'the mirrored session has a stream');
+        assert.equal(started.category, expected, category + ' on an old slot: the mirrored stream copies only a pick');
+    }
     console.log('scene slot fence: native creation, first media, mirror publication and both lifecycle orders');
 })().catch(e => { console.error(e); process.exit(1); });
