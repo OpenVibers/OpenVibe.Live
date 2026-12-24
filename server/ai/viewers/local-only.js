@@ -1,0 +1,97 @@
+/**
+ * AI viewers: what still goes to a server when the streamer's own computer answers, and the switch
+ * "Nothing leaves this computer" (settings_json.local_only, off by default; change list 10).
+ *
+ * STEPS is every step of an AI viewer job that reaches a server. Each gate reads it right before its send:
+ *   think      viewers/ai-run.js viewerRun (director plan, fast reply, memory fold, clone brief), budget.budgetStatus
+ *   hear       context.heardBlock (the live transcript and sounds put in the context)
+ *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision)
+ *   voice      poster.post (Chat speaks the line)
+ *   powerchat  poster.forwardToPowerChat
+ * and the dashboard's words are made from the same table (describe), so the panel cannot name a step the gates
+ * do not know. test/ai-viewers-local-only.test.js fails when a new outbound call in the AI viewers is not one of them.
+ *
+ * With the switch on, a step runs only when it can run on the person's own computer: thinking, when their AI source is
+ * a model on their computer (provider node, reached through OpenVibe.AI and their OpenVibe Link). Every other step
+ * rests. A config that cannot be read counts as the switch on: an error never lets a step out.
+ */
+'use strict';
+const db = require('../../db/database');
+
+const STEPS = Object.freeze([
+    { key: 'think', name: 'Chat lines and memories', sends: 'the chat context (recent chat, your title, what the viewers remember) goes through OpenVibe.AI and your OpenVibe Link to reach your computer', local: (source) => source === 'computer', inUse: () => true },
+    { key: 'hear', name: 'Hearing the stream', sends: 'speech to text: the site writes out what is said on stream', local: () => false, inUse: (s) => s.hear_enabled !== false },
+    { key: 'see', name: 'Looking at the screen', sends: "pictures: the site's vision describes frames of your stream", local: () => false, inUse: (s) => s.vision_policy !== 'off' },
+    { key: 'voice', name: 'Reading lines aloud', sends: 'the voice: OpenVibe.Chat speaks the lines', local: () => false, inUse: (s) => s.tts_enabled !== false },
+    { key: 'powerchat', name: 'Lines on your PowerChat overlay', sends: 'PowerChat gets the lines for your overlay', local: () => false, inUse: (s) => s.powerchat_forward !== false },
+]);
+const BY_KEY = new Map(STEPS.map((s) => [s.key, s]));
+
+function _row(cfg) {
+    try { return (JSON.parse((cfg && cfg.settings_json) || '{}') || {}); } catch { return null; }
+}
+
+/** shared (the site's AI) | key (their own provider key) | computer (a model on their own computer). */
+function sourceOf(cfg) {
+    if (!cfg || cfg.use_shared_key) return 'shared';
+    const row = _row(cfg);
+    return row && row.byo && row.byo.provider === 'node' ? 'computer' : 'key';
+}
+
+/** The switch, from the channel's own row only (an unreadable row counts as on). */
+function switchOn(cfg) {
+    if (!cfg) return true;
+    const row = _row(cfg);
+    return row === null ? true : row.local_only === true;
+}
+
+/** May this step reach a server for this config? An unknown step never may while the switch is on. */
+function allows(key, cfg) {
+    if (!switchOn(cfg)) return true;
+    const step = BY_KEY.get(key);
+    return !!(step && step.local(sourceOf(cfg)));
+}
+
+async function _read(userId) {
+    try { return await db.getChannelAiConfig(userId); } catch { return null; }
+}
+
+/** The same, on the channel's config read now (right before a send); a failed read refuses. */
+async function allowsNow(userId, key) {
+    if (userId == null) return true;
+    return allows(key, await _read(userId));
+}
+
+/** A model run: with the switch on, only on the person's own credential while their AI source is their computer. */
+async function allowsRunNow(userId, ownCredential) {
+    if (userId == null) return true;
+    const cfg = await _read(userId);
+    if (!switchOn(cfg)) return true;
+    return !!ownCredential && allows('think', cfg);
+}
+
+function _list(parts) {
+    if (parts.length <= 1) return parts.join('');
+    return `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+}
+
+/**
+ * The panel's words. still_sent: what goes to a server when the local model answers (with the switch on, only what
+ * is allowed); resting: the features that rest because of the switch.
+ */
+function describe(cfg, settings = {}) {
+    const on = switchOn(cfg);
+    const source = sourceOf(cfg);
+    const used = STEPS.filter((s) => s.inUse(settings || {}));
+    const stillSent = used.filter((s) => !on || s.local('computer')).map((s) => s.sends);
+    const resting = on ? used.filter((s) => !s.local(source)).map((s) => s.name) : [];
+    const sentence = stillSent.length
+        ? `When your computer answers, this still goes to a server: ${stillSent.join('; ')}.`
+        : 'When your computer answers, nothing else goes to a server.';
+    const restingSentence = !on ? '' : source !== 'computer'
+        ? 'Your AI viewers rest: their AI source is not your computer.'
+        : resting.length ? `Resting so nothing leaves: ${_list(resting)}.` : '';
+    return { on, source, still_sent: stillSent, resting, sentence, resting_sentence: restingSentence };
+}
+
+module.exports = { STEPS, sourceOf, switchOn, allows, allowsNow, allowsRunNow, describe };

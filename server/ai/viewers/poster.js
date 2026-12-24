@@ -5,6 +5,7 @@
  */
 'use strict';
 const db = require('../../db/database');
+const localOnly = require('./local-only');
 
 function botColor(bot) {
     try { return (JSON.parse(bot.persona_json || '{}').color) || bot.avatar_color || '#8a8aff'; } catch { return bot.avatar_color || '#8a8aff'; }
@@ -43,7 +44,8 @@ async function post(worker, bot, message, { threadId = null, replyToId = null } 
     const streamId = worker.streamId;
     const persona = botPersona(bot);
     const color = botColor(bot);
-    const ttsOn = worker.settings.tts_enabled !== false && persona.tts !== false;
+    // Chat's voice and PowerChat are servers: with "Nothing leaves this computer" on, neither gets the line (local-only.js).
+    const ttsOn = worker.settings.tts_enabled !== false && persona.tts !== false && await localOnly.allowsNow(worker.userId, 'voice');
     const delivery = require('../../chat/chat-delivery');
     // Chat persists, broadcasts, mirrors to global and reads it aloud in one call; the real id
     // arrives later. Live keeps no chat table, so there is no local id to return.
@@ -62,6 +64,7 @@ async function forwardToPowerChat(worker, bot, message, id) {
     const streamId = worker.streamId;
     if (worker.settings.powerchat_forward !== false) {
         try {
+            if (!await localOnly.allowsNow(worker.userId, 'powerchat')) return;
             const pc = require('../../integrations/powerchat-platform');
             if (worker.userId && await pc.channelRelayEnabled(worker.userId, streamId)) {
                 await pc.forwardChat(worker.userId, {

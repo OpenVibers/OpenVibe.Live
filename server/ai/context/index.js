@@ -25,6 +25,7 @@ const db = require('../../db/database');
 const chatReads = require('../../chat/chat-reads');
 const insightClient = require('../../chat/insight-client');
 const soundCaptions = require('../sound-captions');
+const localOnly = require('../viewers/local-only');
 
 function clip(str, n) { return (str == null ? '' : String(str)).replace(/\s+/g, ' ').trim().slice(0, n); }
 function clipWords(str, n) { const t = clip(str, n * 8); return t.length > n ? t.slice(0, n).replace(/\s+\S*$/, '') + '…' : t; }
@@ -201,8 +202,11 @@ function streamOffsetSec(stream) {
     return started ? Math.max(0, Math.round((Date.now() - started) / 1000)) : 0;
 }
 
+// The site's speech to text and vision are not the streamer's computer: with "Nothing leaves this computer" on, their
+// words and pictures stay out of the context (viewers/local-only.js), checked on the config read now.
 async function heardBlock(stream, settings) {
     if (!settings.hear_enabled || !stream) return { text: '', ageMs: null, count: 0, sounds: [] };
+    if (!await localOnly.allowsNow(stream.user_id, 'hear')) return { text: '', ageMs: null, count: 0, sounds: [], resting: true };
     const off = streamOffsetSec(stream);
     const from = Math.max(0, off - (settings.hear_window_sec || 90));
     let rows = [];
@@ -224,6 +228,7 @@ async function heardBlock(stream, settings) {
 
 async function seenBlock(stream) {
     if (!stream) return { text: '', ageMs: null, memoryId: null, tags: [] };
+    if (!await localOnly.allowsNow(stream.user_id, 'see')) return { text: '', ageMs: null, memoryId: null, tags: [], resting: true };
     let m = null;
     try { m = await db.getLatestStreamMemory(stream.id); } catch { m = null; }
     if (!m) return { text: '', ageMs: null, memoryId: null, tags: [] };
@@ -324,7 +329,7 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     const parts = [];
     parts.push(`Now: ${mmss(streamOffsetSec(stream))} into the stream${vc != null ? `, ${vc} viewers` : ''}${stream && stream.title ? `, title "${clip(stream.title, 100)}"` : ''}.`);
     if (heard.text) parts.push(`Heard on stream (last ${settings.hear_window_sec || 90}s, latest speech ${ago(heard.ageMs)}):\n${heard.text}`);
-    else if (settings.hear_enabled) parts.push('Heard on stream: (no speech in the last window)');
+    else if (settings.hear_enabled && !heard.resting) parts.push('Heard on stream: (no speech in the last window)');
     if (heard.sounds.length) parts.push(`Sounds detected: ${heard.sounds.join(', ')}`);
     if (seen.text) parts.push(`On screen (${ago(seen.ageMs)}): ${seen.text}${seen.tags.length ? ` [${seen.tags.join(', ')}]` : ''}`);
     if (mood) parts.push(`Site-wide chat mood: ${mood}`);
@@ -351,10 +356,11 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
 async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = {}) {
     if (!stream) return false;
     const seen = await seenBlock(stream);
-    if (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000) return false;
+    if (seen.resting || (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000)) return false;
     try {
         const job = require('../stream-memory-job');
         if (typeof job.captureMemoryNow !== 'function') return false;
+        if (!await localOnly.allowsNow(stream.user_id, 'see')) return false;
         await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers' });
         return true;
     } catch { return false; }
