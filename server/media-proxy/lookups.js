@@ -448,18 +448,23 @@ async function publicPastesForAi(user, limit = 30, { unchecked, pages = 8 } = {}
     // Community answers one page and its total: the rest are asked for too (2026-12-24 review: the only summarized paste was
     // the 26th, the job saw 25, and a page it had not read counted as "nothing public"). Any page left unread, whatever
     // the cap or an empty page says, sets unchecked.partial so the caller keeps what it saved.
+    // A total that changes between pages means the list moved under the reads: a paste deleted on page one slides the next
+    // one onto it, the offset skips it, and the paste read before the delete still counts (review of 2bf40656, point 2).
+    // That read is not complete either, whatever the counts say.
     const seen = new Map();
-    let total = 0;
+    let total = 0, firstTotal = null, moved = false;
     try {
         for (let page = 0, offset = 0; page < Math.max(1, pages); page++) {
             const got = await _listUserPastes(user, { limit, offset });
             total = got.total;
+            if (firstTotal === null) firstTotal = total;
+            else if (total !== firstTotal) moved = true;
             for (const p of got.pastes) if (p && !seen.has(p.id)) seen.set(p.id, p);
             offset += got.pastes.length;
             if (!got.pastes.length || seen.size >= total) break;
         }
     } catch { return null; }
-    if (seen.size < total && unchecked) unchecked.partial = true;
+    if ((moved || seen.size < total) && unchecked) unchecked.partial = true;
     const pastes = [...seen.values()];
     return pastes.filter((p) => p && p.visibility === 'public').map((p) => {
         let m = p.metadata;
