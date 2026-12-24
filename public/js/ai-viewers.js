@@ -177,7 +177,7 @@
         } catch (e) { toast(e.message || 'Save failed', 'error'); }
     }
     window.aivSetEnabled = async function aivSetEnabled(on) {
-        try { const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } }); _cfg = { ..._cfg, ...data }; renderStatus(data.status, data.budget); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success'); }
+        try { const data = await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } }); _cfg = { ..._cfg, ...data }; renderStatus(data.status, data.budget); document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = !!on; }); toast(on ? 'AI viewers enabled — they join your next live stream (or now, if you are live).' : 'AI viewers disabled', 'success'); }
         catch (e) { toast(e.message || 'Failed', 'error'); }
     };
 
@@ -370,7 +370,7 @@
             const row = (title, line, key, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span><input type="checkbox" class="ovk-switch" role="switch" ${on ? 'checked' : ''} onchange="aivSet('${key}', this.checked)"></label>`;
             container.innerHTML = `
                 <div class="aiv-slot-head"><span class="aiv-status ${pill[0]}">${esc(pill[1])}</span></div>
-                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>AI viewers on your channel</b><small>Bots that watch and chat like viewers</small></span><input type="checkbox" class="ovk-switch" role="switch" ${c.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"></label>
+                <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>AI viewers on your channel</b><small>Bots that watch and chat like viewers</small></span><input type="checkbox" class="ovk-switch" role="switch" data-aiv-enabled ${c.enabled ? 'checked' : ''} onchange="aivSetEnabled(this.checked)"></label>
                 <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>On this slot</b><small>Off keeps them out of this slot's streams</small></span><input type="checkbox" class="ovk-switch" role="switch" ${slotOn ? 'checked' : ''} onchange="aivSetSlot('${managedStreamId}', this.checked)"></label>
                 <label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>Count AI viewers in my viewer number</b><small>AI viewers stay visible beside the count when off</small></span><input type="checkbox" class="ovk-switch" role="switch" ${s.count_ai_viewers !== false ? 'checked' : ''} onchange="aivSet('count_ai_viewers', this.checked)"></label>
                 <div class="ovk-set-row gl-set-stack"><span class="ovk-set-text"><b>Activity</b><small>How often they talk</small></span>${seg('Activity', 'activity', [['quiet', 'Quiet'], ['normal', 'Normal'], ['lively', 'Lively'], ['chaos', 'Chaos'], ['custom', 'Custom']], s.activity || 'normal')}</div>

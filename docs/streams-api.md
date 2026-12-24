@@ -38,6 +38,8 @@ In JavaScript, [`openvibe-sdk/live`](https://github.com/OpenVibers/OpenVibe.SDK)
 | `POST /managed/:id/regenerate-key` | A new stream key for the slot. The old one stops working at once. |
 | `GET /managed/:id/history` | The slot's past streams, newest first: `{ sessions: [{ id, title, started_at, duration_seconds, peak_viewers, vod_id, … }] }` |
 | `POST /managed/:id/title-ideas` | Three title ideas for the next stream, written from the slot's last streams: `{ weekday?: "Sunday", hour?: 21, title?: "what is typed now" }` → `{ titles: ["…", "…", "…"] }`. A few calls a minute at most (429 says to wait). It uses your own AI allowance, and nothing is stored. |
+| `GET /ai-intro` | Whether Go live shows the AI card: `{ show }`, true only for an account that has never streamed and has not pressed Got it. When it cannot tell, 503 with `show: false`. |
+| `POST /ai-intro/done` | Got it: the card does not show again for this account. It stores no AI switch; those stay where they are. |
 
 ## Going live
 

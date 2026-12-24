@@ -1952,6 +1952,21 @@ router.get('/managed/:managedStreamId/profile', requireAuth, async (req, res) =>
     }
 });
 
+// The AI card on Go live for someone who has never streamed (./ai-intro.js). A read that fails shows no card.
+router.get('/ai-intro', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try { res.json({ show: await require('./ai-intro').shouldShow(req.user.id) }); } catch (err) {
+        console.warn('[AiIntro] read failed:', err.message);
+        res.status(503).json({ show: false, error: 'Could not check that now' });
+    }
+});
+router.post('/ai-intro/done', requireAuth, async (req, res) => {
+    try { await require('./ai-intro').done(req.user.id); res.json({ ok: true }); } catch (err) {
+        console.warn('[AiIntro] save failed:', err.message);
+        res.status(503).json({ error: 'Could not save that now' });
+    }
+});
+
 // List own managed streams
 // ── Setup progress: everything a streamer can set up, and what they have done ─────────────
 // Drives the Go Live setup hub and the home page's "next up" button. Every check is wrapped so

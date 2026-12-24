@@ -200,7 +200,8 @@ openvibe.network /api/admin/streamer-mod/*  maps to  OpenVibe.Live /api/mod/*</c
 <tr><td>DELETE</td><td>/api/auth/tokens/:id</td><td>Revoke a token</td></tr>
 </tbody>
 </table>
-<p><strong>Scopes:</strong> <code>chat</code>, <code>read</code>, <code>stream</code>, <code>control</code>, <code>vibe_coding_publish</code>. <strong>Presets:</strong> chat-bot (<code>chat,read</code>), stream-controller (<code>read,stream,control</code>), vibe-coding-publisher (<code>read,vibe_coding_publish</code>).</p>
+<p><strong>Scopes:</strong> <code>chat</code>, <code>read</code>, <code>stream</code>. <strong>Presets:</strong> chat-bot (<code>chat,read</code>), stream-controller (<code>read,stream</code>).</p>
+<p><strong>Retired:</strong> <code>control</code> (robots moved to OpenVibe.Bot: use <a href="https://openvibe.bot/docs" target="_blank" rel="noopener">its own API</a>) and <code>vibe_coding_publish</code>. New tokens cannot get them. An older token that has one keeps working, and the scope lets it read, nothing more. <a href="/docs/api-tokens#retired-scopes">More</a></p>
 
 <h3>Example: use an API token</h3>
 <pre><code>// Create the token once from Dashboard, then API Tokens (scopes: chat, read),
