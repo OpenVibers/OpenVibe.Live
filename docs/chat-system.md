@@ -25,7 +25,7 @@ path are deleted. Without Live's service credentials (development, tests) chat i
   operation; each carries one idempotency key reused on every retry. A Chat 4xx is logged and dropped; a 5xx
   or timeout is retried past Chat's five-minute delivery lease, then logged and dropped; neither is thrown.
 - `server/chat/chat-delivery.js` also carries the surface Live's remaining modules used on the old
-  chat server: the push names (`broadcastToStream`, `broadcastToChannelRoom`, `sendDm`, …) go to the
+  chat server: the push names (`broadcastToStream`, `broadcastToChannelRoom`, …) go to the
   same ingress; synchronous reads (`getTotalConnections`, viewer counts, slow modes, a connected user's
   IP, anon ids) come from Chat's presence snapshot, polled every 3 s by `init()`; Live's IP-approval and
   ban writes send Chat a cache hint; a push with no ingress target (`forwardToGlobal`,
