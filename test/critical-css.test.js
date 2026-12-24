@@ -135,12 +135,18 @@ ok('the home blocks on its own small subset of home.css, and the full file follo
 // first screen, so its own rules are in the first paint. A re-measure against a server with no batch dropped them, and the
 // pause button painted as a grey browser button that then shrank to its round 44 px when home.css came.
 {
+    // Every rule of each selector, at every width: the narrow phones' rule groups the number box with the delta, so a
+    // selector seen in one rule says nothing about the others (its base and per-width rules were all missing).
     const home = critical.subset('/css/features/home.core.css');
-    const inSubset = new Set();
-    const walk = (list) => { for (const n of list) { if (n.type === 'rule') critical.splitSelectors(n.selector).forEach((x) => inSubset.add(x)); else if (n.type === 'block') walk(n.children); } };
-    walk(critical.parse(home.css));
+    const rules = [];
+    const walk = (list) => { for (const n of list) { if (n.type === 'rule') rules.push(n); else if (n.type === 'block') walk(n.children); } };
+    walk(critical.parse(fs.readFileSync(critical.HOME, 'utf8')));
     for (const sel of ['.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-stat-strip .hero-stat-meta']) {
-        assert.ok(inSubset.has(sel), `${sel} is server-drawn on the first screen: its rule is in the home's first paint`);
+        const own = rules.filter((r) => critical.splitSelectors(r.selector).includes(sel));
+        assert.ok(own.length > 0, `home.css styles ${sel}`);
+        for (const r of own) {
+            assert.ok(home.css.includes(r.text.trim()), `${sel} is server-drawn on the first screen: its rule is in the home's first paint: ${r.selector}`);
+        }
     }
 }
 ok("the hero's server-drawn AI mark, clock, pause button and stat tiles are styled from the first paint");

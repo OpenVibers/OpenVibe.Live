@@ -1754,6 +1754,9 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
         const title = s.title || `Stream ${idx + 1}`;
         const viewers = tabViewers(s);
         const ai = tabAi(s);
+        // Chat's live count is OpenVibe's people only (chat.js updateTabViewerCount): the rest of the number (restreams,
+        // counted AI viewers) rides on the tab so a chat update does not drop it.
+        const rest = Math.max(0, Number(viewers) - (Number(s.viewer_counts?.native ?? s.viewer_count) || 0));
         const uptime = formatUptime(s.started_at);
         const hasRs = !!rsRestream[s.id];
         const uptimeTag = uptime ? `<span class="live-tab-uptime"><i class="fa-solid fa-clock"></i> ${uptime}</span>` : '';
@@ -1762,13 +1765,13 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
         const badgeSpan = hasRs ? `<span class="live-tab-badges"><i class="fa-solid fa-robot" style="color:#4fc3f7;font-size:0.62rem" title="RobotStreamer"></i></span>` : '';
         return `${sep}<button class="live-tab ${isActive ? 'active' : ''}"
                     onclick="switchToLiveStream('${esc(currentUsername)}', ${s.id}, this)"
-                    data-stream-id="${s.id}" data-username="${esc(currentUsername)}"
+                    data-stream-id="${s.id}" data-username="${esc(currentUsername)}" data-rest="${rest}"
                     role="tab" aria-selected="${isActive}" tabindex="${isActive ? '0' : '-1'}"
                     title="${esc(title)} — ${viewers} viewer${viewers !== 1 ? 's' : ''}${ai > 0 ? ` · ${ai} AI` : ''}${uptime ? ' — Live for ' + uptime : ''}">
             <span class="live-tab-dot"></span>
             <span class="live-tab-title">${esc(title)}</span>
             ${badgeSpan}
-            <span class="live-tab-viewers"><i class="fa-solid fa-user-group"></i> ${viewers}${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
+            <span class="live-tab-viewers"><i class="fa-solid fa-user-group"></i> <span class="live-tab-n">${viewers}</span>${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
             ${uptimeTag}
         </button>`;
     }).join('') +
@@ -3376,6 +3379,8 @@ function _applyBotEmbed(botEmbed, username) {
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
                 // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
                 video: () => document.querySelector('#video-container video'),
+                // A JSMPEG stream's live picture is this canvas: the stage hears its drawn rect as it does a video's.
+                canvas: () => document.getElementById('video-canvas'),
                 // A game reaches the video's foot, under the player's bar: the stage keeps its sheets and chips above the bar.
                 safeBottom: () => {
                     if (!slot || !slot.classList || !slot.classList.contains('is-stage-game') || !player || !player.querySelector) return 0;
