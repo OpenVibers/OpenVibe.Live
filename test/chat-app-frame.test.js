@@ -12,11 +12,17 @@ const embed = fs.readFileSync(path.join(shared, 'ov-chat-embed.js'), 'utf8');
 const style = fs.readFileSync(path.join(root, 'public/css/features/chatpage.css'), 'utf8');
 
 function el(tag) {
+    const events = new Map();
     const n = {
         tagName: tag.toUpperCase(), children: [], parentElement: null, attrs: {}, hidden: false, isConnected: false,
         classList: { values: new Set(), add(c) { this.values.add(c); }, remove(c) { this.values.delete(c); }, contains(c) { return this.values.has(c); } },
         setAttribute(k, v) { this.attrs[k] = String(v); },
         getAttribute(k) { return this.attrs[k] || null; },
+        removeAttribute(k) { delete this.attrs[k]; },
+        contains(node) { return node === this || this.children.some(child => child.contains(node)); },
+        addEventListener(type, fn) { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(fn); },
+        removeEventListener(type, fn) { events.get(type)?.delete(fn); },
+        dispatchEvent(event) { for (const fn of events.get(event.type) || []) fn.call(this, event); return !event.defaultPrevented; },
         append(...kids) { for (const k of kids) this.appendChild(k); },
         appendChild(k) { k.parentElement = this; k.isConnected = this.isConnected; this.children.push(k); return k; },
         insertBefore(k, ref) { k.parentElement = this; k.isConnected = this.isConnected; this.children.splice(this.children.indexOf(ref), 0, k); },
@@ -44,9 +50,10 @@ function setup({ search = '', token = 'fixture-person-a', includeEmbed = true } 
     const posts = [], timers = new Map(), intervals = new Map(), listeners = new Map(), navigations = [], toasts = [];
     const calls = { classic: 0, ai: 0, login: 0 };
     const html = el('html'); const head = el('head');
+    const page = el('section'); page.className = 'page active';
     const document = {
         documentElement: html, head, currentScript: { src: 'https://openvibe.live/shared/ov-chat-embed.js?v=example' },
-        getElementById: id => head.children.find(el => el.id === id),
+        getElementById: id => (id === 'page-chat' ? page : head.children.find(el => el.id === id)),
         querySelector: sel => sel === '#page-chat .chat-voice-layout' ? layout : null,
         createElement: tag => {
             const n = el(tag);
@@ -77,7 +84,7 @@ function setup({ search = '', token = 'fixture-person-a', includeEmbed = true } 
     const frame = () => layout.querySelector('iframe');
     const fire = (type, data) => [...(listeners.get(type) || [])].forEach(fn => fn(data));
     const message = (data, from = origin, sender = frame()?.contentWindow) => fire('message', { origin: from, source: sender, data });
-    return { ctx, layout, main, voice, frame, posts, intervals, timers, listeners, calls, location, navigations, toasts, head, message, fire,
+    return { ctx, layout, main, voice, page, frame, posts, intervals, timers, listeners, calls, location, navigations, toasts, head, message, fire,
         setToken: v => { token = v; } };
 }
 const plain = v => JSON.parse(JSON.stringify(v));
@@ -175,6 +182,22 @@ const plain = v => JSON.parse(JSON.stringify(v));
         assert.equal(f.listeners.get('message').size, 0, 'no message handler behind the classic fallback');
         f.ctx.loadChatPage();
         assert.equal(f.calls.classic, 2, 'the fallback stays for this visit');
+    }
+
+    // The person left /chat (a channel is in front) before Chat gave up: Live's Global chat must not take over that
+    // channel's chat box. It starts when they come back to /chat.
+    for (const leave of ['no answer', 'stored session refused']) {
+        const away = setup();
+        away.ctx.loadChatPage();
+        away.page.classList.remove('active');
+        if (leave === 'no answer') [...away.timers.values()].find(timer => timer.ms === 12000).fn();
+        else { away.message(hello); await settle(); away.message({ type: 'ov-chat-ready', signed_in: false }); }
+        assert.equal(away.frame(), null);
+        assert.equal(away.calls.classic, 0, leave + ': no Global chat while another page is in front');
+        assert.equal(away.calls.ai, 0);
+        away.page.classList.add('active');
+        away.ctx.loadChatPage();
+        assert.equal(away.calls.classic, 1, leave + ': Live chat starts on the way back to /chat');
     }
 
     for (const options of [{ search: '?classic=1' }, { includeEmbed: false }]) {

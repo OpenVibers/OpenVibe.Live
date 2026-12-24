@@ -16,6 +16,8 @@ const SCHEMA = {
     roster_size:           { def: 3,         type: 'int',    min: 0, max: 12, help: 'How many ambient AI viewers hang out in chat' },
     // Viewer number
     count_ai_viewers:      { def: true,      type: 'bool',   help: 'Count AI viewers in your viewer number (the AI share stays shown beside it)' },
+    // Privacy: "Nothing leaves this computer" (local-only.js); the streamer's own choice, never an admin default
+    local_only:            { def: false,     type: 'bool',   help: 'Skip every AI viewer job that cannot run on your own computer' },
     // Activity
     activity:              { def: 'normal',  type: 'enum',   values: ['quiet', 'normal', 'lively', 'chaos', 'custom'], help: 'Preset for how chatty the bots are' },
     lines_per_min:         { def: 3,         type: 'num',    min: 0.5, max: 12, help: 'Max bot lines per minute (admin ceiling applies)' },
@@ -133,6 +135,7 @@ async function getSettings(userId, cfgRow = null) {
     const admin = sanitize(await adminDefaults(), limits);
     const row = sanitize(_parseJson(cfg.settings_json), limits);
     const s = { ...base, ...admin, ...row };
+    s.local_only = row.local_only === true;
     // Legacy column fallbacks (rows that predate settings_json).
     if (row.roster_size == null && cfg.num_ambient_bots != null) s.roster_size = Math.min(limits.maxRoster, Math.max(0, cfg.num_ambient_bots));
     if (row.channel_personality == null && cfg.persona) s.channel_personality = String(cfg.persona).slice(0, 4000);
@@ -142,6 +145,20 @@ async function getSettings(userId, cfgRow = null) {
     s.lines_per_min = Math.min(s.lines_per_min, limits.maxLinesPerMin);
     s.roster_size = Math.min(s.roster_size, limits.maxRoster);
     return s;
+}
+
+/**
+ * The channel memory a channel's saved settings resolve to, read the way getSettings resolves it: the channel's own
+ * key when the row has one (an explicitly cleared '' stays empty: the fold clears a withdrawn memory that way),
+ * else the admin's site-wide default. → { memory, own } (own: the memory is the row's, so its past_stream_ids apply)
+ */
+async function savedChannelMemory(row) {
+    const r = _parseJson(row);
+    if (Object.prototype.hasOwnProperty.call(r, 'channel_memory')) {
+        return { memory: coerce('channel_memory', r.channel_memory) || '', own: true };
+    }
+    const admin = sanitize(await adminDefaults());
+    return { memory: admin.channel_memory || '', own: false };
 }
 
 /** Whether a channel counts its AI viewers in the public viewer number (default: counted). */
@@ -192,4 +209,4 @@ function isQuietNow(s, at = new Date()) {
     return from <= to ? (cur >= from && cur < to) : (cur >= from || cur < to);
 }
 
-module.exports = { SCHEMA, ACTIVITY_PRESETS, getSettings, updateSettings, countAiViewers, sanitize, describe, adminLimits, isQuietNow };
+module.exports = { SCHEMA, ACTIVITY_PRESETS, getSettings, updateSettings, countAiViewers, savedChannelMemory, sanitize, describe, adminLimits, isQuietNow };

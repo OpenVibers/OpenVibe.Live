@@ -37,8 +37,10 @@ async function documentFor(userId) {
     if (!streams.n) return null;
     if (u.is_banned) return { deleted: true };
     const ch = await d.prepare('SELECT description, category, chat_language FROM channels WHERE user_id = ?').get(userId) || {};
-    const last = await d.prepare('SELECT title, category, is_live, is_nsfw FROM streams WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(userId) || {};
-    const titles = (await d.prepare("SELECT title FROM streams WHERE user_id = ? AND title IS NOT NULL AND title != '' GROUP BY title ORDER BY MAX(id) DESC LIMIT 10").all(userId)).map((r) => r.title);
+    // An unlisted stream (migration 0078) is neither "live" nor a title in Search.
+    const listed = db.listedSql('s');
+    const last = await d.prepare(`SELECT title, category, is_live, is_nsfw FROM streams s WHERE user_id = ? AND ${listed} ORDER BY id DESC LIMIT 1`).get(userId) || {};
+    const titles = (await d.prepare(`SELECT title FROM streams s WHERE user_id = ? AND ${listed} AND title IS NOT NULL AND title != '' GROUP BY title ORDER BY MAX(id) DESC LIMIT 10`).all(userId)).map((r) => r.title);
     const followers = (await d.prepare('SELECT COUNT(*) AS n FROM follows WHERE streamer_id = ?').get(userId)).n;
     const name = u.display_name || u.username;
     const about = String(ch.description || u.bio || '').trim();
