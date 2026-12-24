@@ -1560,6 +1560,21 @@ async function getTimeline(streamId, { kind = null, from = null, to = null, limi
     try { return await all(sql, params); } catch (e) { if (strict) throw e; return []; }
 }
 
+/** Speech overlapping [from, to), starting in the recorded span. VOD scope is only for clips
+ * whose stream is unavailable. Give incomplete cues the same five seconds as clip titles. */
+async function getTimelineSpeechInWindow({ streamId, vodId, from, to, firstCue }) {
+    if ((!streamId && !vodId) || ![from, to, firstCue].every(Number.isFinite) || to <= from || from < firstCue) return [];
+    return all(
+        `SELECT start_sec, end_sec, text FROM stream_timeline_events
+         WHERE ${streamId ? 'stream_id' : 'vod_id'} = ? AND kind = 'speech'
+           AND start_sec >= ? AND start_sec < ?
+           AND COALESCE(end_sec, start_sec + 5) > GREATEST(start_sec, ?)
+         ORDER BY start_sec ASC, id ASC
+         LIMIT 20000`,
+        [streamId || vodId, firstCue, to, from],
+    );
+}
+
 /** Flat transcript text for a stream, speech rows only, in time order. */
 async function getTimelineText(streamId) {
     try {
@@ -4824,7 +4839,7 @@ module.exports = {
     getVodAiState, getClipAiState, forgetMediaItem,
     scheduleClipNotifyState, bumpClipNotifyNowState, markClipNotifiedState, getDueClipNotifies, clipAiWindow, setClipAiWindow,
     getDb, initDb, bootstrapOwner, run, get, all, tx, close,
-    getTimelineSpeechSince,
+    getTimelineSpeechSince, getTimelineSpeechInWindow,
     getTimelineSpeechUpTo,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
