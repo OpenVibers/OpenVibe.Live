@@ -112,6 +112,17 @@ async function check(name, fn) {
         assert.strictEqual((await page(64, 8)).hasMore, false);
     });
 
+    await check('a stream and a VOD of one recording are one group whatever order the clips come in', async () => {
+        // The review's order (12-23): the clip that ties stream 10 to VOD 100 comes after both were first seen apart.
+        const shapes = [[10, 101], [null, 100], [10, 100], [null, 100], [10, 100]];
+        rows = shapes.map(([s, v], i) => ({ id: 600 + i, stream_id: s, vod_id: v }))
+            .concat(Array.from({ length: 10 }, (_, i) => ({ id: 700 + i, stream_id: 2000 + i, vod_id: 6000 + i })));
+        const first = ids(await page(0, 8));
+        assert.deepStrictEqual(first, [600, 601, 700, 701, 702, 703, 704, 705]);
+        assert.strictEqual(first.filter((id) => id < 700).length, 2, 'two clips of the one recording, not four');
+        assert.deepStrictEqual(ids(await page(0, 15)).slice(8, 11), [602, 603, 604], 'the rest right after, in order');
+    });
+
     await check('a window of one recording only still fills the first cards', async () => {
         rows = SOURCE.slice(0, 4).concat(SOURCE.slice(0, 4).map((c) => ({ ...c, id: c.id + 100 })));
         assert.deepStrictEqual(ids(await page(0, 8)), [1, 2, 3, 4, 101, 102, 103, 104]);

@@ -18,35 +18,39 @@ const MAX_LIMIT = 100;
 
 /**
  * Clips of one recording share a group: the same stream (one broadcast) or the same VOD (Media files a recording's clips
- * under its first part). A clip with neither is a group of its own.
+ * under its first part), followed through each other, so a clip that names a stream and a VOD joins the two groups
+ * whatever order the clips come in. A clip with neither is a group of its own. Returns each clip's group, by index.
  */
-function grouper() {
+function groupsOf(list) {
+    const parent = [];
+    const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+    const join = (a, b) => { const ra = find(a); const rb = find(b); if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb); };
     const byStream = new Map();
     const byVod = new Map();
-    let next = 0;
-    return (c) => {
-        const s = c && c.stream_id != null && c.stream_id !== '' ? String(c.stream_id) : null;
-        const v = c && c.vod_id != null && c.vod_id !== '' ? String(c.vod_id) : null;
-        let g = (s && byStream.get(s)) || (v && byVod.get(v));
-        if (g === undefined || g === null) g = `g${next++}`;
-        if (s && !byStream.has(s)) byStream.set(s, g);
-        if (v && !byVod.has(v)) byVod.set(v, g);
-        return g;
-    };
+    const key = (x) => (x != null && x !== '' ? String(x) : null);
+    list.forEach((c, i) => {
+        parent[i] = i;
+        const s = key(c && c.stream_id);
+        const v = key(c && c.vod_id);
+        if (s) { if (byStream.has(s)) join(i, byStream.get(s)); else byStream.set(s, i); }
+        if (v) { if (byVod.has(v)) join(i, byVod.get(v)); else byVod.set(v, i); }
+    });
+    return list.map((_, i) => find(i));
 }
 
 /** The same clips, the first HEAD with at most PER of one recording where the window has enough others. */
 function spreadByRecording(rows, { head = HEAD, per = PER, window = WINDOW } = {}) {
     const list = Array.isArray(rows) ? rows : [];
-    const groupOf = grouper();
+    const inWindow = list.slice(0, window);
+    const group = groupsOf(inWindow);
     const top = [];
     const later = [];
     const counts = new Map();
-    for (const c of list.slice(0, window)) {
-        const g = groupOf(c);
+    inWindow.forEach((c, i) => {
+        const g = group[i];
         const n = counts.get(g) || 0;
         if (top.length < head && n < per) { top.push(c); counts.set(g, n + 1); } else later.push(c);
-    }
+    });
     // Too few other recordings in the window: the first cards are still full, from the earliest of the rest.
     while (top.length < head && later.length) top.push(later.shift());
     return top.concat(later, list.slice(window));
