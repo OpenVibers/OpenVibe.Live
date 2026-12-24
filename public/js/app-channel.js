@@ -140,9 +140,11 @@ let _activeChannelIsOwnerRank = false;
 /**
  * The category pill. A category the AI inferred from the stream (ai_category) says so, "Gaming ·
  * inferred" (roadmap 33.4); one the streamer chose is shown plain. Stream rows carry `category` as
- * the effective value (ai_category when there is one) and `ai_category` itself.
+ * the shown value (the streamer's pick, else the AI's read) and the server's `category_inferred`.
  */
-function _isInferredCategory(row) { return !!(row && row.ai_category && row.ai_category === row.category); }
+function _isInferredCategory(row) { return !!row && (row.category_inferred != null ? !!row.category_inferred : !!(row.ai_category && row.ai_category === row.category)); }
+/** The channel's own pill: the server's shown_category (pick first), else the old AI-first read. */
+function _channelCategory(ch) { return ch.shown_category !== undefined ? { value: ch.shown_category, inferred: !!ch.category_inferred } : { value: ch.ai_category || ch.category, inferred: !!ch.ai_category }; }
 function _setCategoryBadge(el, value, inferred) {
     if (!el) return;
     const device = { desktop: 'Streams from a computer', mobile: 'Streams from a phone', browser: 'Streams from a browser' }[String(value || '').toLowerCase()];
@@ -1057,6 +1059,12 @@ function _channelRecordKey(username) {
     return sid ? 'by-subject/' + encodeURIComponent(sid) : username;
 }
 
+/** The slot this page's address names (/@name/slot): a read that says it also finds an unlisted stream. */
+function _slotAsk(lead) {
+    const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname);
+    return m ? `${lead}slot=${m[1]}` : '';
+}
+
 function _channelSlotAddress(username, slot) {
     const sid = _profileSubject(username);
     return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
@@ -1261,8 +1269,9 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             if (_chUser) _chUser.textContent = '@' + ch.username;
             if (window.ChannelSocials) ChannelSocials.pills(document.getElementById('ch-socials-live'), ch.social_links || []);
             { const _ls0 = liveStreams[0], _liveCat = _ls0 && _ls0.category;
-              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || ch.ai_category || ch.category || 'Live',
-                  _liveCat ? _isInferredCategory(_ls0) : !!ch.ai_category); }
+              const _chCat = _channelCategory(ch);
+              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || _chCat.value || 'Live',
+                  _liveCat ? _isInferredCategory(_ls0) : !!_chCat.value && _chCat.inferred); }
             document.getElementById('ch-follower-count').textContent = `${ch.follower_count || 0} followers`;
             _loadGameBadge(ch.username);
             setupFollowBtn(document.getElementById('ch-btn-follow'));
@@ -1342,7 +1351,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             document.getElementById('ch-follower-count-offline').textContent = `${ch.follower_count || 0} followers`;
             _setWatchAlert(document.getElementById('ch-watch-offline'), ch.username);
             _loadGameBadge(ch.username);
-            _setCategoryBadge(document.getElementById('ch-category-badge-offline'), ch.ai_category || ch.category || 'Offline', !!ch.ai_category);
+            { const _chCat = _channelCategory(ch); _setCategoryBadge(document.getElementById('ch-category-badge-offline'), _chCat.value || 'Offline', !!_chCat.value && _chCat.inferred); }
             setupFollowBtn(document.getElementById('ch-btn-follow-offline'));
 
             // Customizable offline screen (image / video / custom HTML)
@@ -1754,6 +1763,9 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
         const title = s.title || `Stream ${idx + 1}`;
         const viewers = tabViewers(s);
         const ai = tabAi(s);
+        // Chat's live count is OpenVibe's people only (chat.js updateTabViewerCount): the rest of the number (restreams,
+        // counted AI viewers) rides on the tab so a chat update does not drop it.
+        const rest = Math.max(0, Number(viewers) - (Number(s.viewer_counts?.native ?? s.viewer_count) || 0));
         const uptime = formatUptime(s.started_at);
         const hasRs = !!rsRestream[s.id];
         const uptimeTag = uptime ? `<span class="live-tab-uptime"><i class="fa-solid fa-clock"></i> ${uptime}</span>` : '';
@@ -1762,13 +1774,13 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
         const badgeSpan = hasRs ? `<span class="live-tab-badges"><i class="fa-solid fa-robot" style="color:#4fc3f7;font-size:0.62rem" title="RobotStreamer"></i></span>` : '';
         return `${sep}<button class="live-tab ${isActive ? 'active' : ''}"
                     onclick="switchToLiveStream('${esc(currentUsername)}', ${s.id}, this)"
-                    data-stream-id="${s.id}" data-username="${esc(currentUsername)}"
+                    data-stream-id="${s.id}" data-username="${esc(currentUsername)}" data-rest="${rest}"
                     role="tab" aria-selected="${isActive}" tabindex="${isActive ? '0' : '-1'}"
                     title="${esc(title)} — ${viewers} viewer${viewers !== 1 ? 's' : ''}${ai > 0 ? ` · ${ai} AI` : ''}${uptime ? ' — Live for ' + uptime : ''}">
             <span class="live-tab-dot"></span>
             <span class="live-tab-title">${esc(title)}</span>
             ${badgeSpan}
-            <span class="live-tab-viewers"><i class="fa-solid fa-user-group"></i> ${viewers}${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
+            <span class="live-tab-viewers"><i class="fa-solid fa-user-group"></i> <span class="live-tab-n">${viewers}</span>${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
             ${uptimeTag}
         </button>`;
     }).join('') +
@@ -2150,7 +2162,7 @@ function switchToLiveStream(username, streamId, btn) {
     if (typeof destroyPlayer === 'function') destroyPlayer();
 
     // Fetch the full stream data (with endpoint info) from the /channel API
-    api(`/streams/channel/${_channelRecordKey(username)}`).then(data => {
+    api(`/streams/channel/${_channelRecordKey(username)}${_slotAsk('?')}`).then(data => {
         // A newer switch superseded this one — drop the stale result.
         if (myToken !== _streamSwitchToken) return;
         const streams = data.streams || [];
@@ -3376,6 +3388,8 @@ function _applyBotEmbed(botEmbed, username) {
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
                 // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
                 video: () => document.querySelector('#video-container video'),
+                // A JSMPEG stream's live picture is this canvas: the stage hears its drawn rect as it does a video's.
+                canvas: () => document.getElementById('video-canvas'),
                 // A game reaches the video's foot, under the player's bar: the stage keeps its sheets and chips above the bar.
                 safeBottom: () => {
                     if (!slot || !slot.classList || !slot.classList.contains('is-stage-game') || !player || !player.querySelector) return 0;
@@ -4723,7 +4737,7 @@ function startStreamStatusPoll(stream) {
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
-            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1`);
+            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}`);
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -4798,7 +4812,7 @@ function startOfflineStatusPoll(username) {
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
-            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1` : `/streams/channel/${username}/live`);
+            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}` : `/streams/channel/${username}/live${_slotAsk('?')}`);
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();
