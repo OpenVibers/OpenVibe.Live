@@ -31,10 +31,16 @@ const parseSlice = src.slice(src.indexOf('function _parseMsgTime('), src.indexOf
 // The real code, with only its read time limit made short so the test need not wait it out.
 const READ_LIMIT = /const _CHAT_EV_READ_MS = \d+;/;
 const slice = (parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3) + src.slice(start, end)).replace(READ_LIMIT, 'const _CHAT_EV_READ_MS = 700;');
+// The real videoHref from app.js: a recording's link goes to OpenVibe.Video, never a hand-made /vod/ path on Live.
+const appSrc = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+const hrefAt = appSrc.indexOf('function videoHref(');
+assert.ok(hrefAt > 0, 'videoHref is in app.js');
+const videoHrefSrc = appSrc.slice(hrefAt, appSrc.indexOf('\n}\n', hrefAt) + 3);
 const theme = (process.env.OV_THEME || 'dark') === 'light'
     ? ':root{--bg:#f6f8fb;--text-primary:#0f172a;--text-secondary:#334155;--text-muted:#5b6b82;--border:#d5dde8;--bg-card:#fff;--accent:#2563eb;--live:#dc2626}'
     : ':root{--bg:#0b1220;--text-primary:#e6edf7;--text-secondary:#96a7c2;--text-muted:#7386a3;--border:#1f2d47;--bg-card:#111a2c;--accent:#3b82f6;--live:#ef4444}';
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<meta name="ov-video-base" content="https://openvibe.video">
 <style>${theme}
 body{margin:0;background:var(--bg);font-family:system-ui,sans-serif}
 .col{box-sizing:border-box;display:flex;flex-direction:column;gap:2px;padding:8px 12px;overflow-y:auto;scrollbar-gutter:stable}
@@ -72,7 +78,7 @@ window.view = (el) => {
 };
 window.sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 </script>
-<script>${slice}</script>
+<script>${videoHrefSrc}${slice}</script>
 </body></html>`;
 
 // Live's answers: 101 over with recording 55, 103 over with none, 107 over with recording 77, 102 and 106 live,
@@ -132,7 +138,7 @@ const server = http.createServer((req, res) => {
             }
             const [liveLong, liveShort, overLong, overShort] = out.cards;
             for (const c of [liveLong, liveShort]) assert.deepEqual([c.over, c.watch, c.what], [false, true, 'is live'], `${label}: a live one keeps Watch`);
-            assert.deepEqual([overLong.over, overLong.watch, overLong.replay, overLong.what], [true, false, '/vod/55', 'stream ended'], `${label}: over, with its recording`);
+            assert.deepEqual([overLong.over, overLong.watch, overLong.replay, overLong.what], [true, false, 'https://openvibe.video/v/55', 'stream ended'], `${label}: over, with its recording`);
             assert.deepEqual([overShort.over, overShort.watch, overShort.replay, overShort.what], [true, false, null, 'stream ended'], `${label}: over, no recording`);
             if (shots) {
                 fs.mkdirSync(shots, { recursive: true });
@@ -164,13 +170,17 @@ const server = http.createServer((req, res) => {
             card('late', 106, { at: t + 60000 });
             await sleep(1200);
             const replay = afterHistory.fresh.replay && fresh.querySelector('.chat-ev-replay');
+            // A plain link off Live: nothing on the way stops it or routes it in the page (the listener on document
+            // runs last; it only notes what happened and keeps the test page from leaving).
+            let plain = null;
+            document.addEventListener('click', (e) => { plain = !e.defaultPrevented; e.preventDefault(); }, { once: true });
             replay.click();
-            return { afterHistory, afterFail, late: view(late), cards: document.querySelectorAll('.chat-ev').length, clicked: window.__clicked };
+            return { afterHistory, afterFail, late: view(late), cards: document.querySelectorAll('.chat-ev').length, clicked: window.__clicked, plain };
         })()`);
         assert.deepEqual(out.afterHistory.hist.map((v) => [v.over, v.watch, v.replay]),
-            [[true, false, '/vod/77'], [true, false, '/vod/55'], [false, true, null], [true, false, '/vod/77']], 'lines loaded from history have the same state');
-        assert.deepEqual([out.afterHistory.fresh.over, out.afterHistory.fresh.replay], [true, '/vod/55']);
-        assert.equal(out.clicked, '/vod/55', 'Replay opens the recording in the page');
+            [[true, false, 'https://openvibe.video/v/77'], [true, false, 'https://openvibe.video/v/55'], [false, true, null], [true, false, 'https://openvibe.video/v/77']], 'lines loaded from history have the same state');
+        assert.deepEqual([out.afterHistory.fresh.over, out.afterHistory.fresh.replay], [true, 'https://openvibe.video/v/55']);
+        assert.deepEqual([out.clicked, out.plain], [undefined, true], 'Replay is a plain link to OpenVibe.Video, not routed in the page');
         assert.deepEqual(asked[0].slice().sort(), [101, 102, 107], 'five cards of three streams: one read, each stream once');
         assert.deepEqual([out.afterFail.over, out.afterFail.watch, out.afterFail.what], [false, true, 'is live'], 'a failed read leaves Watch, never "over"');
         assert.equal(out.cards, 7, 'the second go-live folds into its card');

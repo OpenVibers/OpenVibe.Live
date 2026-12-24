@@ -3525,13 +3525,11 @@ function _chatEvApply(el, st) {
         replay = document.createElement('a');
         replay.className = 'chat-ev-replay';
         replay.innerHTML = '<i class="fa-solid fa-film" aria-hidden="true"></i> Replay';
-        replay.addEventListener('click', (e) => {
-            try { const u = new URL(replay.href); if (u.origin === window.location.origin && typeof handleLinkClick === 'function') handleLinkClick(e, u.pathname + u.search + u.hash); } catch { /* a normal link */ }
-        });
         const acts = el.querySelector('.chat-ev-acts');
         if (acts) acts.appendChild(replay);
     }
-    replay.href = `/vod/${vodId}`;
+    // Recordings play on OpenVibe.Video: a plain link off Live (public/js/app.js videoHref), no SPA navigation.
+    replay.href = videoHref('vod', vodId);
     const who = el.querySelector('.chat-ev-line b');
     replay.setAttribute('aria-label', who && who.textContent ? `Watch the replay of ${who.textContent}'s stream` : 'Watch the replay');
 }
