@@ -439,6 +439,7 @@
         "onOfflineTypeChange",
         "openDashObsOverlay",
         "regenerateDashStreamKey",
+        "removeAiClipsAlreadyMade",
         "saveAiDerivationSetting",
         "saveRecordingVisibility",
         "saveBotEmbedSetting",
