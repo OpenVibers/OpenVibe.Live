@@ -100,7 +100,7 @@ function slice(from, to) {
     return ws.slice(a, b);
 }
 
-function page({ answers, user = { id: 7 }, channel = { ai_derivation_enabled: 1, ai_overview_pref: 'auto' } }) {
+function page({ answers, user = { id: 7 }, channel = { ai_derivation_enabled: 1, ai_overview_pref: 'auto' }, channelKnown = true }) {
     const { parseHTML } = require('linkedom');
     const { window } = parseHTML(`<html><body>
         <section class="gl-ai-intro" id="gl-ai-intro" hidden></section>
@@ -115,7 +115,7 @@ function page({ answers, user = { id: 7 }, channel = { ai_derivation_enabled: 1,
     const ctx = {
         document: window.document, window: {}, console,
         currentUser: user,
-        _wsState: { selectedId: 11, selectedMs: { id: 11 }, channel },
+        _wsState: { selectedId: 11, selectedMs: { id: 11 }, channel, channelKnown },
         broadcastState: { streams: new Map() },
         _wsGetLiveSessionId: (id) => { for (const [sid, s] of ctx.broadcastState.streams) if (s.streamData?.managed_stream_id === id) return sid; return null; },
         toast: (m, k) => toasts.push([m, k]),
@@ -133,7 +133,7 @@ const deferred = () => { let resolve, reject; const p = new Promise((a, b) => { 
 async function client() {
     // Shown: four rows, each the switch's real state; the owner's line; Got it.
     {
-        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: {} } } });
+        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } } } });
         await ctx._glAiIntroLoad();
         const box = doc.getElementById('gl-ai-intro');
         assert.strictEqual(box.hasAttribute('hidden'), false, 'the card shows');
@@ -151,7 +151,7 @@ async function client() {
         ['stream', (ctx) => { ctx.broadcastState.streams.set('s1', { streamData: { managed_stream_id: 11 } }); }],
     ]) {
         const late = deferred();
-        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': () => late.p, 'GET /ai-viewers/config': { config: { enabled: 1 }, status: {} } } });
+        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': () => late.p, 'GET /ai-viewers/config': { config: { enabled: 1 }, status: { kill_switch: false } } } });
         const run = ctx._glAiIntroLoad();
         change(ctx);
         late.resolve({ show: true });
@@ -181,9 +181,52 @@ async function client() {
         await ctx._glAiIntroLoad();
         assert.ok(!doc.getElementById('gl-ai-intro').textContent.includes('AI viewers'), 'switched off site-wide: no row to press');
     }
+    // The channel read failed (_wsLoadManagedStreams keeps {}): AI Moments and the AI summary are not known, so their
+    // rows are left out, not shown as "on" for an account that may have turned them off.
+    {
+        const { ctx, doc } = page({ channel: {}, channelKnown: false, answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } } } });
+        await ctx._glAiIntroLoad();
+        const box = doc.getElementById('gl-ai-intro');
+        assert.strictEqual(box.querySelectorAll('input[data-gl-flag]').length, 0, 'a channel state it could not read is not shown as on');
+        assert.ok(box.querySelector('#gl-ai-intro-rec'), 'the rows it does know still show');
+    }
+    // Where channelKnown comes from: the real _wsLoadManagedStreams, its channel read failing and answering.
+    for (const [channelAnswer, known] of [[() => Promise.reject(new Error('500')), false], [() => Promise.resolve({ ai_derivation_enabled: 0 }), true]]) {
+        const ctx = { _wsState: {}, api: (url) => (url === '/streams/channel' ? channelAnswer() : Promise.resolve({ managed_streams: [] })) };
+        vm.createContext(ctx);
+        vm.runInContext(`${slice('async function _wsLoadManagedStreams()', 'const _WS_VIS_NAME')}; this.load = _wsLoadManagedStreams;`, ctx);
+        await ctx.load();
+        assert.strictEqual(ctx._wsState.channelKnown, known, `channel read ${known ? 'answered' : 'failed'}: known is ${known}`);
+    }
+    // The AI viewers status failed (statusSafe answers { error }): the kill switch is not known, so no row to press.
+    {
+        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { error: 'settings down' } } } });
+        await ctx._glAiIntroLoad();
+        assert.ok(!doc.getElementById('gl-ai-intro').textContent.includes('AI viewers'), 'an unknown kill switch is not "allowed"');
+    }
+    // Got it, then the panel is drawn again (a method or source picked) before the save lands, or after it failed:
+    // the server still says show, and the card must not come back on this page.
+    for (const outcome of ['pending', 'failed']) {
+        const save = deferred();
+        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } }, 'POST /streams/ai-intro/done': () => save.p } });
+        await ctx._glAiIntroLoad();
+        const done = ctx._glAiIntroDone();
+        if (outcome === 'failed') { save.reject(new Error('503')); await done; }
+        const again = doc.createElement('section');
+        again.id = 'gl-ai-intro';
+        again.setAttribute('hidden', '');
+        doc.body.appendChild(again);
+        await ctx._glAiIntroLoad();
+        assert.strictEqual(doc.getElementById('gl-ai-intro').hasAttribute('hidden'), true, `Got it (${outcome} save), panel redrawn: the card stays gone`);
+        // Another account on the same page still gets its own card.
+        ctx.currentUser = { id: 8 };
+        await ctx._glAiIntroLoad();
+        assert.strictEqual(doc.getElementById('gl-ai-intro').hasAttribute('hidden'), false, `Got it for one account hides nothing for another (${outcome})`);
+        if (outcome === 'pending') { save.resolve({ ok: true }); await done; }
+    }
     // The rows drive the switches that exist, and Details shows the same state.
     {
-        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: {} }, 'PUT /streams/channel': {}, 'PUT /ai-viewers/config': {} } });
+        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } }, 'PUT /streams/channel': {}, 'PUT /ai-viewers/config': {} } });
         await ctx._glAiIntroLoad();
         const box = doc.getElementById('gl-ai-intro');
         const moments = box.querySelector('input[data-gl-flag="ai_moments"]');
@@ -205,7 +248,7 @@ async function client() {
     // A failed AI viewers save goes back; two presses at once are one save.
     {
         const slow = deferred();
-        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: {} }, 'PUT /ai-viewers/config': () => slow.p } });
+        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } }, 'PUT /ai-viewers/config': () => slow.p } });
         await ctx._glAiIntroLoad();
         const aiv = doc.querySelector('#gl-ai-intro input[data-aiv-enabled]');
         aiv.checked = true;
@@ -218,7 +261,7 @@ async function client() {
     }
     // A press after an account switch changes nothing and the card goes.
     {
-        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: {} } } });
+        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } } } });
         await ctx._glAiIntroLoad();
         const moments = doc.querySelector('#gl-ai-intro input[data-gl-flag="ai_moments"]');
         ctx.currentUser = { id: 8 };
@@ -228,7 +271,7 @@ async function client() {
     }
     // Got it: the card goes at once, one post even for two presses.
     {
-        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: {} }, 'POST /streams/ai-intro/done': { ok: true } } });
+        const { ctx, doc, calls } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } }, 'POST /streams/ai-intro/done': { ok: true } } });
         await ctx._glAiIntroLoad();
         const btn = doc.querySelector('.gl-ai-intro-ok');
         await Promise.all([ctx._glAiIntroDone(btn), ctx._glAiIntroDone(btn)]);

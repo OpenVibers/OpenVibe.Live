@@ -74,6 +74,7 @@ async function _wsLoadManagedStreams() {
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
+        _wsState.channelKnown = !!ch;   // a failed read keeps {}: the AI card leaves out what it cannot know
         _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
     } catch {
         _wsState.managedStreams = [];
@@ -1850,12 +1851,15 @@ async function _glAiIntroLoad() {
     const box = document.getElementById('gl-ai-intro');
     const uid = currentUser && currentUser.id;
     const msId = _wsState.selectedId;
-    if (!box || !uid || (broadcastState?.streams && broadcastState.streams.size)) return;
+    if (!box || !uid || _glAiIntroDismissed.has(String(uid)) || (broadcastState?.streams && broadcastState.streams.size)) return;
     try { if (!(await api('/streams/ai-intro')).show) return; } catch { return; }
     let aiv = null;
-    try { const d = await api('/ai-viewers/config'); if (!(d.status && d.status.kill_switch)) aiv = !!(d.config && d.config.enabled); } catch { aiv = null; }
-    // The answers can come late: the card re-drawn, another slot picked, the account switched, or a stream started.
-    if (!box.isConnected || currentUser?.id !== uid || _wsState.selectedId !== msId || _wsGetLiveSessionId(msId)) return;
+    // Only a status that answered "not switched off" offers the row: a failed status ({ error }) is not "allowed".
+    try { const d = await api('/ai-viewers/config'); if (d.status && d.status.kill_switch === false) aiv = !!(d.config && d.config.enabled); } catch { aiv = null; }
+    // The answers can come late: the card re-drawn, another slot picked, the account switched, a stream started, or
+    // Got it pressed (its save may still be on the way, or have failed) while the panel was drawn again.
+    if (!box.isConnected || currentUser?.id !== uid || _glAiIntroDismissed.has(String(uid)) || _wsState.selectedId !== msId || _wsGetLiveSessionId(msId)) return;
+    const flags = _wsState.channelKnown === true;   // the channel read failed: AI Moments and the summary are not known
     const rec = document.getElementById('bc-ws-vod-recording');
     const row = (title, line, attrs, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span>`
         + `<input type="checkbox" class="ovk-switch" role="switch" ${attrs}${on ? ' checked' : ''}></label>`;
@@ -1863,8 +1867,8 @@ async function _glAiIntroLoad() {
     box.innerHTML = `<div class="gl-ai-intro-head"><i data-ov-icon="spark" aria-hidden="true"></i><div>
             <h3 id="gl-ai-intro-title">Your stream comes with AI</h3><p>Built in, ready for your first stream.</p></div></div>
         <div class="gl-ai-intro-rows" role="group" aria-label="AI on your stream">
-            ${row('Clips of your best moments', 'The AI cuts what chat goes wild for and posts it', 'data-gl-flag="ai_moments" onchange="_glAiIntroSet(\'ai_moments\', this)"', _glChannelFlag('ai_moments'))}
-            ${row('What they missed, written up', 'A write-up of your streams in your About', 'data-gl-flag="ai_about" onchange="_glAiIntroSet(\'ai_about\', this)"', _glChannelFlag('ai_about'))}
+            ${flags ? row('Clips of your best moments', 'The AI cuts what chat goes wild for and posts it', 'data-gl-flag="ai_moments" onchange="_glAiIntroSet(\'ai_moments\', this)"', _glChannelFlag('ai_moments')) : ''}
+            ${flags ? row('What they missed, written up', 'A write-up of your streams in your About', 'data-gl-flag="ai_about" onchange="_glAiIntroSet(\'ai_about\', this)"', _glChannelFlag('ai_about')) : ''}
             ${rec ? row('Searchable streams', 'Kept with every word written out, so people find you', 'id="gl-ai-intro-rec" onchange="_glAiIntroSet(\'rec\', this)"', rec.checked) : ''}
             ${aiv === null ? '' : row('AI viewers in a quiet chat', 'They watch and talk, so nobody walks into an empty room', 'data-aiv-enabled onchange="_glAiIntroSet(\'aiv\', this)"', aiv)}
         </div>
@@ -1872,6 +1876,10 @@ async function _glAiIntroLoad() {
             <button type="button" class="btn btn-outline gl-ai-intro-ok" onclick="_glAiIntroDone()">Got it</button></div>`;
     box.hidden = false;
 }
+
+/** Got it on this page, per account: the panel is drawn again on every method or source pick, and the server may not
+    have the save yet (or it failed), so the card must not come back from a fresh "show". */
+const _glAiIntroDismissed = new Set();
 
 /** A card drawn for one account never changes another's: after a switch it just goes. */
 function _glAiIntroMine() {
@@ -1907,6 +1915,7 @@ async function _glAiIntroSet(kind, input) {
 
 async function _glAiIntroDone() {
     if (!_glAiIntroMine()) return;   // the card goes first, so a second press finds none
+    _glAiIntroDismissed.add(String(currentUser.id));
     document.getElementById('gl-ai-intro')?.remove();
     try { await api('/streams/ai-intro/done', { method: 'POST', body: {} }); }
     catch { toast('Hidden for now. We could not save that, so it may show again.', 'error'); }
