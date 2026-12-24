@@ -1626,6 +1626,8 @@ function _pasteHandOver(target) {
     location.replace(signedIn ? `${base}/auth/login?silent=1&next=${encodeURIComponent(target)}` : base + target);
 }
 
+// The address the server answered for the document in this tab (routeFromURL: an unknown address is asked of it once).
+let OV_DOC_PATH = window.location.pathname;
 function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
@@ -1720,10 +1722,6 @@ function routeFromURL() {
         whenRouteReady('recap', () => { if (typeof loadRecapPage === 'function') loadRecapPage(segments[1]); });
     } else if (segments[0] === 'arena') {
         location.replace(location.pathname);   // the server sends it on to The Rundown
-    } else if (segments.length === 1 && /^(videos|recordings)$/i.test(segments[0])) {
-        // A moved or guessed address (server/web/moved-pages.js): the server's 301 takes it to its page, query kept.
-        location.replace(location.pathname + location.search + location.hash);
-        return;
     } else if (segments[0] === 'rundown') {
         showPage('rundown');
         whenRouteReady('rundown', () => { if (typeof loadRundownPage === 'function') loadRundownPage(segments); });
@@ -1784,8 +1782,12 @@ function routeFromURL() {
             showNotFound();
         }
     } else {
-        // No such page. The server answers these paths 404 with this same shell
-        // (server/web/page-status.js), so keep the two lists of routes in step.
+        // No such page here. Reached by an in-app move (a link, Back), the server has not seen this address: ask it
+        // once, as a page load. It knows the pages that moved and the guessed ones (server/web/moved-pages.js: /feed,
+        // /how-it-works, /videos …) and 301s there; anything else comes back as its 404 with this same shell, and this
+        // tab then shows the page below; so does a tab that is broadcasting, in a call or playing the small player, which a
+        // page load would cut off. The server's list of routes is server/web/page-status.js: keep the two in step.
+        if (path !== OV_DOC_PATH && !_ovHoldsMedia()) { OV_DOC_PATH = path; location.replace(`${path}${location.search}${location.hash}`); return; }
         showNotFound();
     }
 }

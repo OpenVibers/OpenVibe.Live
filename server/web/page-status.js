@@ -26,8 +26,10 @@
  *   /p/:slug                                            a paste that exists
  *   /recap/:streamId  /stream/:id                       a stream that exists
  *
- * Everything else is 404. Moved and guessed addresses (/videos, /recordings) 301 to their page before this runs
- * (server/web/moved-pages.js, one table). Server routes (API, docs, overlays, popouts, legal pages, static files)
+ * Pages that moved to another site (/how-it-works, /feed …) or that people guess (/videos, /recordings → /content) 301
+ * there before this runs (server/web/moved-pages.js).
+ *
+ * Everything else is 404. Server routes (API, docs, overlays, popouts, legal pages, static files)
  * answer before the fallback and are not affected.
  *
  * Cost: the home page and the fixed routes are a table lookup. Users and streams are one database
