@@ -212,6 +212,19 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .hero-latest:hover { border-color: var(--accent); color: var(--text-primary); }
 /* Until shipped.js fills it, the line keeps its height without showing an empty pill, so the stats below stay put. */
 .hero-latest:empty { visibility: hidden; min-height: 33px; }
+/* 12-23 (Ask 23, the owner's film at 390 px: the card pushed everything under it down by 60 px): the card comes after the
+   first paint, so its box is kept from the first paint on at the card's own height (openvibe-shared shipped.css: 7 px
+   and a 1 px edge around the 32 px tile or the two lines beside it, "Shipped · 5m ago", 1 px, then the title, which takes
+   two lines on a phone). Before it comes, and when the feed has nothing or fails (shipped.js hides it), the place stays
+   and shows nothing: no empty pill, and nothing under it moves. Wider, the card sits in a line: at its top, the empty box
+   (no words, no baseline) and the card stand the same (it stood 6 px lower and the stats rose when the card came). */
+#page-home .hero .hero-latest { box-sizing: border-box; min-height: calc(16px + max(32px, .975rem + 1px + 1.118rem)); vertical-align: top; }
+#page-home .hero .hero-latest[hidden] { display: inline-flex !important; visibility: hidden; }
+@media (max-width: 560px) {
+    #page-home .hero .hero-latest { min-height: calc(16px + max(32px, .975rem + 1px + 2.236rem)); }
+    #page-home .hero .hero-latest:empty, #page-home .hero .hero-latest[hidden] { display: flex !important; }
+}
+@media (pointer: coarse) { #page-home .hero .hero-latest[hidden] { display: flex !important; } }
 .pulse-grid { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 12px; scroll-snap-type: x mandatory; scrollbar-width: none; padding-block: 2px 8px; }
 .pulse-grid::-webkit-scrollbar { display: none; }
 .pulse-grid > .pulse-fact-card { flex: 0 0 230px; scroll-snap-align: start; }
@@ -1875,7 +1888,7 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 
 
 /* the small links */
-.hero .hero-philosophy-links{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px 14px;margin:18px auto 14px;font-size:13px}
+.hero .hero-philosophy-links{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px 14px;margin:18px auto 14px;font-size:.8125rem}
 .hero .hero-philosophy-links .hero-philosophy-sep,.hero .hero-legal>span[aria-hidden]{display:none}
 .hero .hero-legal{display:inline-flex;gap:14px}
 .hero .hero-philosophy-btn{color:var(--accent-light)!important;font-weight:650}
@@ -1883,7 +1896,7 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 /* stats: three groups stacked, three tiles a row, the key in symbols */
 .hero .hero-stat-strip{display:grid!important;grid-template-columns:minmax(0,1fr)!important;gap:14px!important;height:auto!important;min-height:0!important}
 .hero .hero-stat-group{display:grid;gap:7px;min-width:0}
-.hero .hero-stat-group>h3{margin:2px 2px 0;font:650 11px/1 var(--font-heading,inherit);letter-spacing:.14em;text-transform:uppercase;color:var(--text-secondary);display:flex;align-items:center;gap:8px}
+.hero .hero-stat-group>h3{margin:2px 2px 0;font:650 .6875rem/1 var(--font-heading,inherit);letter-spacing:.14em;text-transform:uppercase;color:var(--text-secondary);display:flex;align-items:center;gap:8px}
 .hero .hero-stat-group>h3::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,var(--live-home-glass-edge),transparent)}
 .hero .hero-stat-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 /* Keep the grouped hero tile shape; Home glass below supplies its themed surface. */
@@ -1898,7 +1911,7 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 #page-home .hero .hero-brand {
     display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px; margin: 0 auto 12px;
     background: var(--live-home-glass-fill); border: 1px solid var(--live-home-glass-edge); border-radius: var(--radius-pill);
-    font-size: 14px; line-height: 1.25; letter-spacing: normal; color: var(--text-primary);
+    font-size: .875rem; line-height: 1.25; letter-spacing: normal; color: var(--text-primary);
 }
 #page-home .hero-brand .hero-mark { width: 16px; height: 16px; margin: 0; }
 @media (max-width: 640px) {
@@ -1920,15 +1933,18 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-rotate { color: var(--accent-light); }
 .hero-say {
     display: grid; grid-template-rows: minmax(2.6em, auto) 24px; align-items: center;
-    font-size: 15px; margin: 0 auto 16px; max-width: 56ch;
+    font-size: .9375rem; margin: 0 auto 16px; max-width: 56ch;
 }
+/* A longer activity can now use the same 60-character budget as first paint.
+   Keep the full wording without pushing Go live down on narrow screens. */
+#page-home .hero #hero-tagline-generated .hero-activity[data-compact] { font-size: .68em; }
 .hero .hero-quip {
     width: 100%; margin: 0; font-size: inherit; font-weight: 500; line-height: 1.3;
     color: var(--text-primary); overflow-wrap: anywhere; text-wrap: balance;
 }
 .hero-copy-controls {
     display: flex; justify-content: center; align-items: center; gap: 8px;
-    color: var(--text-secondary); font-size: 12px; line-height: 1.25;
+    color: var(--text-secondary); font-size: .75rem; line-height: 1.25;
 }
 .hero-say-ai { color: var(--accent-light); font-weight: 750; letter-spacing: .06em; }
 .hero-say:not(.is-ai) .hero-say-ai, .hero-slogan-timer[aria-hidden="true"],
@@ -1950,33 +1966,36 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-primary { display: grid; justify-items: center; gap: 12px; width: 100%; }
 .hb-stream {
     display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 24px;
-    min-height: 48px; border: 0; border-radius: var(--radius-pill); font: inherit; font-size: 18px; font-weight: 750;
+    min-height: 48px; border: 0; border-radius: var(--radius-pill); font: inherit; font-size: 1.125rem; font-weight: 750;
     color: oklch(from var(--live-red) .19 .04 h);
     background: linear-gradient(105deg, oklch(from var(--live-red) .73 c h), oklch(from var(--warning) .8 c 52));
     box-shadow: 0 6px 16px -8px var(--live-red);
 }
-.hb-stream small { font-size: 13px; font-weight: 550; }
+.hb-stream small { font-size: .8125rem; font-weight: 550; }
 .hb-stream:hover { filter: brightness(1.06); }
+/* Five across at the default text size, down to a 360 px phone (3.5rem: five 56 px columns and their gaps fit 336 px);
+   larger text (Display text size) wraps the row instead of cutting a name.
+   The hero sizes its text in rem so TV mode (plan 178) and Display text size reach it; icons keep px. */
 .hero-methods {
-    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 3.5rem), 1fr)); gap: 8px;
     width: min(100%, 32rem); margin: 4px auto 0;
 }
 .hero-methods a {
     display: grid; justify-items: center; align-content: center; gap: 2px; min-height: 72px; padding: 8px 0;
-    font-size: 14px; line-height: 1.2; color: var(--text-primary); text-decoration: none;
+    font-size: .875rem; line-height: 1.2; color: var(--text-primary); text-decoration: none;
     background: var(--live-home-glass-fill); border: 1px solid var(--live-home-glass-edge); border-radius: 12px;
 }
 .hero-methods a > i { font-size: 18px; margin-bottom: 4px; color: var(--accent-light); }
-.hero-methods small { color: var(--text-secondary); font-size: 12px; }
+.hero-methods small { color: var(--text-secondary); font-size: .75rem; }
 .hero-methods a:hover { border-color: var(--accent-light); background: var(--bg-hover); }
 .hero-methods a:active, .hb-stream:active { box-shadow: inset 0 0 0 2px currentColor; }
-.hero .hero-golive-note { margin: 0; font-size: 13px; color: var(--text-secondary); }
+.hero .hero-golive-note { margin: 0; font-size: .8125rem; color: var(--text-secondary); }
 .hero-golive-note a { position: relative; display: inline-block; text-decoration: underline; text-underline-offset: .18em; color: var(--accent-light); font-weight: 650; }
 .hero-golive-note a::before { content: ''; position: absolute; inset: -12px 0; }
 .hero :is(.hero-copy-pause, .hb-stream, .hero-methods a, .hero-golive-note a):focus-visible { outline: 2px solid var(--accent-light); outline-offset: 2px; }
 @media (max-width: 640px) {
     #page-home .hero { padding-inline: 12px; }
-    .hero-methods a { font-size: 13px; }
+    .hero-methods a { font-size: .8125rem; }
 }
 
 /* Home glass: use Shared's surface contract when the pin carries it. The local defaults
