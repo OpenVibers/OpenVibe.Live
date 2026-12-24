@@ -1212,9 +1212,12 @@ function _homeStatBoard(stats) {
     const R = stats.recent || {}, CC = stats.concurrency || {};
     // A known number has the line box of the counter the browser mounts on it (ov-odometer.js, 1.25em), so nothing moves.
     const cell = ({ key, icon, num, label, cls = '', pill, ai }) => {
-        const unknown = (key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(num);
+        const chat = key === 'chatMessages' || key === 'weeklyActive';
+        const unknown = chat && !Number.isFinite(num);
+        // A known Chat count carries its number, so the browser can keep it as the last confirmed count during an outage.
+        const count = unknown ? ' aria-label="Unavailable"' : `${chat ? ` data-n="${Math.max(0, Math.round(num))}"` : ''} style="line-height:1.25em"`;
         const aiSpan = ai == null ? '' : ` <span class="hero-stat-ai" data-ai="${ai}"${ai > 0 ? '' : ' hidden'}>· ${ai} AI</span>`;
-        return `<div class="hero-stat ${cls}"${key ? ` data-stat="${key}"` : ''}><i class="fa-solid ${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${unknown ? ' aria-label="Unavailable"' : ' style="line-height:1.25em"'}>${unknown ? '—' : _statFmt(num)}</span><span class="hero-stat-label">${label}${aiSpan}</span></div>${unknown ? '' : pill}</div>`;
+        return `<div class="hero-stat ${cls}"${key ? ` data-stat="${key}"` : ''}><i class="fa-solid ${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${count}>${unknown ? '—' : _statFmt(num)}</span><span class="hero-stat-label">${label}${aiSpan}</span></div>${unknown ? '' : pill}</div>`;
     };
     const total = (key, icon, label, num, rec, unit = '') => cell({ key, icon, num, label, pill: _recentPill(rec, unit) });
     const live = (n) => (n > 0 ? 'hero-stat--live' : '');

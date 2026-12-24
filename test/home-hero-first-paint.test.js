@@ -98,7 +98,7 @@ async function run() {
             return hero[0];
         };
 
-        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"(?: style="[^"]*")?([^>]*)>([^<]*)</span>`))?.slice(1);
+        const stat = (html, name) => html.match(new RegExp(`data-stat="${name}"[^]*?<span class="hero-stat-num"(?: data-n="[0-9]+")?(?: style="[^"]*")?([^>]*)>([^<]*)</span>`))?.slice(1);
         const media = require('../server/media-client');
         const owner = (await db.run("INSERT INTO users (username, display_name, password_hash) VALUES ('moment-owner', 'Public credit', 'x') RETURNING id")).lastInsertRowid;
         await db.setState('home_hero_moments', JSON.stringify({ moments: [
@@ -149,13 +149,18 @@ async function run() {
         for (const stats of [(await getHero()).stats, await getPulse()]) {
             assert.equal(stats.chatMessages, null);
             assert.equal(stats.weeklyActive, null);
+            assert.deepEqual(stats.chatCountOutages, ['chatMessages', 'weeklyActive', 'prevWeeklyActive'], 'HTTP 200 must say Chat did not answer');
         }
 
         reads._reset();
         let finishRead;
         const heldRead = new Promise(resolve => { finishRead = resolve; });
         chat.readStats = async () => heldRead;
-        assert.equal((await getPulse()).chatMessages, null, 'a stalled Chat read returns as unavailable');
+        const stalled = await Promise.all([getPulse(), getHero().then(data => data.stats)]);
+        for (const stats of stalled) {
+            assert.equal(stats.chatMessages, null);
+            assert.deepEqual(stats.chatCountOutages, ['chatMessages', 'weeklyActive', 'prevWeeklyActive'], 'the Home deadline is an outage too');
+        }
         finishRead({ messages: 0, chatters: 123 });
         assert.equal((await getPulse()).chatMessages, 0, 'a later pulse can confirm zero after the read settles');
         chat.readStats = async () => counts;
@@ -163,8 +168,10 @@ async function run() {
         const legacyPulse = await server.request('GET', '/api/home/stats-live');
         assert.equal(legacyPulse.headers['cache-control'], 'public, max-age=5');
         assert.equal(JSON.parse(legacyPulse.text).chatMessages, 103);
+        assert.equal(Object.hasOwn(JSON.parse(legacyPulse.text), 'chatCountOutages'), false);
         const legacyHero = await server.request('GET', '/api/home/hero');
         assert.equal(JSON.parse(legacyHero.text).stats.chatMessages, 103);
+        assert.equal(Object.hasOwn(JSON.parse(legacyHero.text).stats, 'chatCountOutages'), false);
 
         const pulse = await server.request('GET', '/api/home/stats-live?chat=fresh');
         assert.equal(pulse.headers['cache-control'], 'no-store');
@@ -210,17 +217,55 @@ async function run() {
         counts = {};
         await getHome();
         assert.equal((await getHero()).stats.chatMessages, null, 'missing fields do not establish a zero');
+        chat.readStats = async ({ since, until }) => until != null ? { chatters: null }
+            : since != null ? { chatters: 0 } : null;
+        reads._reset();
+        for (const stats of [(await getHero()).stats, await getPulse()]) {
+            assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [null, 0, null]);
+            assert.deepEqual(stats.chatCountOutages, ['chatMessages'], 'a healthy zero and a reachable unknown have separate outcomes');
+        }
+        chat.available = () => false;
+        const disabledChat = await getPulse();
+        assert.equal(disabledChat.weeklyActive, null);
+        assert.deepEqual(disabledChat.chatCountOutages, [], 'a disabled Chat integration is unavailable');
+        chat.available = () => true;
         reads._reset();
         counts = { messages: 0, chatters: 123 };
+        chat.readStats = async () => counts;
         await getHome();
         for (const headers of [undefined, member]) {
             const recovered = await getHome(headers);
             assert.deepEqual(stat(recovered, 'chatMessages'), ['', '0']);
             assert.deepEqual(stat(recovered, 'weeklyActive'), ['', '123']);
+            // app-home.js keeps these as the last confirmed counts when the first hero answer reports a Chat outage.
+            for (const [key, n] of [['chatMessages', 0], ['weeklyActive', 123]]) {
+                assert.match(recovered, new RegExp(`data-stat="${key}"><i [^>]*></i><div class="hero-stat-meta"><span class="hero-stat-num" data-n="${n}" style="line-height:1.25em">`),
+                    `the server-drawn board carries the confirmed ${key} count`);
+            }
         }
         for (const stats of [(await getHero()).stats, await getPulse()]) {
             assert.equal(stats.chatMessages, 0);
             assert.equal(stats.weeklyActive, 123);
+        }
+        // Missing fields, a missing body, and refusal don't confirm an explicit null.
+        for (const reply of [{ chatters: 4 }, null, new Error('refused')]) {
+            reads._reset();
+            chat.readStats = async ({ since, until }) => {
+                if (until != null) return { chatters: null };
+                if (since != null) return { chatters: 0 };
+                if (reply instanceof Error) throw reply;
+                return reply;
+            };
+            for (const stats of [(await getHero()).stats, await getPulse()]) {
+                assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [null, 0, null]);
+                assert.deepEqual(stats.chatCountOutages, ['chatMessages'], 'missing Chat data never confirms null');
+            }
+            reads._age(reads.CACHE_TTL_MS + 1);
+            chat.readStats = async () => ({ messages: 66, chatters: 9 });
+            for (const stats of [(await getHero()).stats, await getPulse()]) {
+                assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [66, 9, 9]);
+                assert.deepEqual(stats.chatCountOutages, []);
+            }
         }
         // Resolve each window independently, even with the stale DB baseline above. All three
         // request paths must distinguish a verified zero from an unavailable window.
@@ -238,6 +283,7 @@ async function run() {
             }
             for (const stats of [(await getHero()).stats, await getPulse()]) {
                 assert.deepEqual([stats.chatMessages, stats.weeklyActive, stats.prevWeeklyActive], [messages, current, previous]);
+                assert.deepEqual(stats.chatCountOutages, []);
             }
         }
         // A page that is rendered afresh (signed in, or the page cache ran out) can take longer than the board's wait. A
