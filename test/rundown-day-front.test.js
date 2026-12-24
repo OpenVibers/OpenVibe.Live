@@ -83,7 +83,10 @@ console.log('rundown day on the front page: OK');
     await new Promise((r) => server.once('listening', r));
     const base = `http://127.0.0.1:${server.address().port}`;
     const get = async (p) => { const r = await fetch(base + p); return { cache: r.headers.get('cache-control') || '', body: await r.text() }; };
-    const unstored = (cache, what) => assert.ok(/no-store|no-cache/.test(cache) && !/stale-while-revalidate/.test(cache) && !/max-age=[1-9]/.test(cache), `${what}: no copy may be served without asking again (${cache})`);
+    // Asked again before every use (no-store, no-cache, or max-age=0 with must-revalidate), and never public: no shared
+    // cache keeps a Rundown page (main's rule, #1785).
+    const unstored = (cache, what) => assert.ok((/no-store|no-cache/.test(cache) || (/\bmax-age=0\b/.test(cache) && /must-revalidate/.test(cache)))
+        && !/\bpublic\b/.test(cache) && !/stale-while-revalidate/.test(cache) && !/max-age=[1-9]/.test(cache), `${what}: no copy may be served without asking again (${cache})`);
     try {
         for (let i = 0; i < 2; i++) {   // the second read is the warm one, from the page cache
             const page = await get('/rundown');
@@ -123,19 +126,16 @@ console.log('rundown day on the front page: OK');
             const sharing = require('../server/rundown/sharing');
             const { EventEmitter } = require('events');
             const res = (status) => Object.assign(new EventEmitter(), { statusCode: status });
-            const ok = res(200), refused = res(403), read = res(200);
-            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', path: `/api/v1/rundown-episode/${sid}/share` }, ok), true);
-            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', path: `/api/v1/rundown-episode/${sid}/share` }, refused), true);
-            assert.strictEqual(sharing.watchShareWrite({ method: 'GET', path: `/api/v1/rundown-episode/${sid}/share` }, read), false);
-            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', path: '/api/v1/agent-stream/x/share' }, res(200)), false);
+            const ok = res(200), read = res(200);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', url: `/api/v1/rundown-episode/${sid}/share` }, ok), true);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'GET', url: `/api/v1/rundown-episode/${sid}/share` }, read), false);
+            assert.strictEqual(sharing.watchShareWrite({ method: 'PATCH', url: '/api/v1/agent-stream/x/share' }, res(200)), false);
             emptied = 0;
-            refused.emit('finish');
-            assert.strictEqual(emptied, 0, 'a refused Share sheet write changes nothing');
             ok.emit('finish');
             assert.strictEqual(emptied, 1, 'a Share sheet change to an episode empties it');
             assert.ok(fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8').includes("require('./rundown/sharing').watchShareWrite(req, res);"), 'the Share sheet router is watched');
             const settings = fs.readFileSync(path.join(__dirname, '../server/rundown/sharing.js'), 'utf8');
-            assert.match(settings.slice(settings.indexOf('async function applyAudience'), settings.indexOf('async function audienceOf')), /invalidatePages\(\)/, 'and so is My Rundown\'s apply-to-all');
+            assert.match(settings.slice(settings.indexOf('async function applyAudience'), settings.indexOf('async function audienceOf')), /forgetRenderedPages\(\)/, 'and so is My Rundown\'s apply-to-all');
         } finally { pages.invalidateRundown = realInvalidate; }
     } finally { server.close(); }
     quiet('rundown day front: a deleted take leaves the warm page and the day at once: OK');

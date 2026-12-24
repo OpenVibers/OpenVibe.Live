@@ -242,11 +242,11 @@ const daysOf = (takes) => [...new Set((Array.isArray(takes) ? takes : []).filter
     .map((t) => String(t.said_at).slice(0, 10)))].filter(day.validDate);
 
 /**
- * No cached Rundown page keeps a deleted or withdrawn take's words (server/seo/pages.js): called by a delete and by every
- * withdrawal that is not one (staff hiding, an opt-out, an episode's or its recording's audience narrowed).
+ * No cached Rundown page keeps a deleted take's words (server/seo/pages.js): the pages are dropped the way every other
+ * withdrawal drops them (read.forgetRenderedPages), again once a running transaction commits.
  */
 function invalidatePages() {
-    try { require('../seo/pages').invalidateRundown(); } catch (err) { console.warn('[Rundown] could not empty the page cache:', err.message); }
+    try { require('./read').forgetRenderedPages(); } catch (err) { console.warn('[Rundown] could not empty the page cache:', err.message); }
 }
 
 /**

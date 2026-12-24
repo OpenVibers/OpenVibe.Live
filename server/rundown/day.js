@@ -32,7 +32,8 @@ async function watchIds(streamIds) {
 
 const AUDIENCE_JOINS = `LEFT JOIN shares sh ON sh.service='live' AND sh.kind='rundown-episode' AND sh.resource_id=CAST(st.id AS text)
     LEFT JOIN rundown_visibility vis ON vis.stream_id=st.id`;
-const PUBLIC_AUDIENCE = "COALESCE(sh.audience,'public')='public' AND COALESCE(vis.vod_audience,'public')='public'";
+// No share row yet (its registration failed): the streamer's default audience, as every Rundown page reads it.
+const PUBLIC_AUDIENCE = `COALESCE(sh.audience,${require('./visibility').DEFAULT_SQL('st.user_id')},'public')='public' AND COALESCE(vis.vod_audience,'public')='public'`;
 const LIVE_ON_DATE = "s.status='live' AND DATE(s.said_at)=?";
 // A take of an episode staff hid (or its streamer opted out of) is not on the day either: the episode's page is gone,
 // and so are its takes, for everyone (read.js hide, setOptOut). A take with no episode row yet is the desk's, and stays.

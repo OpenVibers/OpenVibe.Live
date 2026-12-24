@@ -79,6 +79,8 @@ async function register(streamId, ownerSubject, audience = 'public') {
             owner_subject: { type: 'user', id: ownerSubject },
             audience: ['public', 'link', 'people', 'private'].includes(audience) ? audience : 'public',
         });
+        // No row read as Everyone until now: an episode registered stricter leaves the kept pages too.
+        if (audience !== 'public') forgetRenderedPages();
         return true;
     } catch (err) {
         console.warn(`[Rundown] share registration for ${id} failed: ${err.message}`);
@@ -99,21 +101,39 @@ async function applyAudience(ownerSubject, streamIds, audience) {
         throw Object.assign(new Error('Specific people is chosen per episode'), { status: 400 });
     }
     let changed = 0;
-    for (const streamId of streamIds) {
-        await shares.update({ subject: { type: 'user', id: ownerSubject } }, { service: SERVICE, kind: KIND, id: String(streamId) }, { audience, members: [] });
-        changed++;
+    try {
+        for (const streamId of streamIds) {
+            await shares.update({ subject: { type: 'user', id: ownerSubject } }, { service: SERVICE, kind: KIND, id: String(streamId) }, { audience, members: [] });
+            changed++;
+        }
+    } finally {
+        // Each update is committed as it returns, so the episodes moved before a failure count too.
+        if (changed) forgetRenderedPages();
     }
-    if (changed) require('./today').invalidatePages();
     return changed;
 }
 
+/** The Rundown pages rendered for anonymous readers (server/seo/pages.js, five minutes), dropped. */
+function forgetRenderedPages() { require('./read').forgetRenderedPages(); }
+
 /**
- * The Share sheet changed an episode (a write to /api/v1/rundown-episode/<id>/…, server/index.js): once it succeeded, no
- * cached Rundown page keeps what its narrower audience withdrew.
+ * A Share sheet write about an episode (PUT, POST … /api/v1/rundown-episode/<id>/share): once it is answered (the
+ * SDK commits before it answers), the Rundown pages rendered for anonymous readers are dropped, so none keeps
+ * serving the words of an episode that is not Everyone any more. Called by server/index.js before the share router.
  */
 function watchShareWrite(req, res) {
-    if (!req || !res || ['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !/^\/api\/v1\/rundown-episode\//.test(String(req.path || ''))) return false;
-    res.on('finish', () => { if (res.statusCode < 400) require('./today').invalidatePages(); });
+    if (!req || !res || req.method === 'GET' || req.method === 'HEAD') return false;
+    let path;
+    try { path = new URL(req.url, 'http://share.local').pathname; } catch { return false; }
+    const m = /^\/api\/v1\/([^/]+)\/[^/]+\/share(?:\/|$)/.exec(path);
+    if (!m) return false;
+    let kind;
+    try { kind = decodeURIComponent(m[1]); } catch { return false; }   // the router refuses it too: nothing changed
+    if (kind !== KIND) return false;
+    let done = false;
+    const drop = () => { if (!done) { done = true; forgetRenderedPages(); } };
+    res.once('finish', drop);
+    res.once('close', drop);
     return true;
 }
 
@@ -162,7 +182,8 @@ async function describe(ref) {
 function router(options) {
     const shares = sdk();
     if (!shares) return null;
-    return shares.router({ service: SERVICE, ...options });
+    const inner = shares.router({ service: SERVICE, ...options });
+    return (req, res, next) => { watchShareWrite(req, res); return inner(req, res, next); };
 }
 
 /** Send the sharing system's queued deliveries. Called by the housekeeping loop, never inline. */
