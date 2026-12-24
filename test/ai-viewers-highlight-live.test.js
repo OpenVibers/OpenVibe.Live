@@ -2069,6 +2069,9 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             patch(dbm, 'updateStreamAiOverview', async () => {});
             patch(dbm, 'setStreamAiCategory', async () => {});
             patch(dbm, 'getDb', () => ({}));
+            // Media says what the stream's recording is now (ai/frame-visibility.js, main #1894): public, so its frame may go.
+            let recording = 'public';
+            patch(require('../server/media-client'), 'listVods', async () => ({ vods: [{ id: 1, visibility: recording }] }));
             const resetCounts = () => { counts.capture = 0; counts.analyze = 0; counts.persist = 0; counts.enabled = 0; captureImpl = null; analyzeImpl = null; };
             const mkStream = (id) => ({ id, user_id: USER_ID, is_live: 1, is_nsfw: 0, started_at: '2026-12-20 10:00:00', title: 't', ai_overview: 'existing' });
             try {
@@ -2104,6 +2107,13 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
                 allowed = true;
                 assert.strictEqual(await job.captureMemoryNow(mkStream(7105), { guard: async () => allowed }), true, 'allowed capture runs normally');
                 assert.deepStrictEqual([counts.capture, counts.analyze, counts.persist], [1, 1, 1]);
+
+                // Main's #1894 inside this guarded pipeline: a recording that is not everybody's sends no frame.
+                resetCounts();
+                recording = 'private';
+                assert.strictEqual(await job.captureMemoryNow(mkStream(7190), { guard: async () => allowed }), false, 'a private recording: no look');
+                assert.deepStrictEqual([counts.capture, counts.analyze, counts.persist], [1, 0, 0], 'the frame never reaches the vision run');
+                recording = 'public';
 
                 resetCounts();
                 assert.strictEqual(await job.captureMemoryNow(mkStream(7106)), true, 'no-guard caller keeps existing behavior');
@@ -2591,6 +2601,8 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             patch(ai, 'captureIntervalSec', async () => 120);
             patch(ai, 'analyzeStreamFrame', async () => { counts.analyze++; return { description: 'A desk', title: 'A desk', worthy: true, tags: [] }; });
             patch(ai, 'summarizeStreamMemories', async () => null);
+            // Media says the stream's recording is public now (ai/frame-visibility.js, main #1894): its frame may go.
+            patch(require('../server/media-client'), 'listVods', async () => ({ vods: [{ id: 1, visibility: 'public' }] }));
             patch(vision, 'captureFrame', async (stream, gate) => {
                 counts.capture++;
                 captureGate = gate;

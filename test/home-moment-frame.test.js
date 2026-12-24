@@ -224,6 +224,26 @@ async function main() {
     } finally {
         Date.now = clock;
     }
+    // Made private while its frame went to the vision run (main's #1894, ai/frame-visibility.js): that run carries a
+    // guard asking Media now, right before the request leaves, and the VOD is not promoted.
+    {
+        secondVod = null;
+        allowed = true;
+        const before = state.get('home_hero_moments');
+        ai.isEnabled = ai.bulkWithinBudget = async () => true;
+        require('../server/ai/ai-service').structured = async () => null;
+        let guarded = null, privateNow = false;
+        const listed = media.getVod;
+        media.getVod = async id => { const v = await listed(id); return v && privateNow ? {...v, visibility:'private', is_public:false} : v; };
+        ai.analyzeImagePaste = async (_file, _title, _kind, opts = {}) => { guarded = opts.guard; privateNow = true; return null; };
+        await run();
+        assert.equal(typeof guarded, 'function', 'the vision run of a moment frame carries a guard');
+        assert.equal(await guarded(), false, 'its guard says no once Media says the VOD is private');
+        const shown = s => JSON.parse(s || '{}').moments?.map(m => m.thumbnail) || [];
+        assert.deepEqual(shown(state.get('home_hero_moments')).filter(t => !shown(before).includes(t)), [], 'a VOD made private while its frame was looked at is not promoted');
+        privateNow = false;
+        assert.equal(await guarded(), true, 'and yes while it is public');
+    }
     assert.deepEqual(unexpected, [], 'no external request, even if a renderer catches it');
     console.log('✓ Home serves only the exact current selected JPEG; missing/withdrawn and repeat picks preserve the accepted frame and no Paste');
 }
