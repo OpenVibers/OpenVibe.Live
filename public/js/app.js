@@ -1129,6 +1129,10 @@ function browseAsGuest() { logout(); try { toast('Browsing as a guest — Sign i
 function logout() {
     _setSsoHint('guest');
     try { window.OpenVibeSSO && window.OpenVibeSSO.preventSilent(); } catch { /* */ }
+    // The small player's video in this tab (Shared's mini.js, plan 216) goes too: the navbar's own sign-out forgets it,
+    // but on Live the navbar hands sign-out to this function instead.
+    try { if (window.OpenVibeMini) window.OpenVibeMini.close(); } catch { /* */ }
+    try { sessionStorage.removeItem('ov-mini'); } catch { /* */ }
     // Clear server-side cookies via API
     fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
         .then(res => { if (res.ok) _signalLiveSessionChange(); }).catch(() => {});
