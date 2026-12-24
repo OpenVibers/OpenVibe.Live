@@ -170,7 +170,7 @@ async function tick() {
 
         try {
             let live = [];
-            try { live = await db.getLiveStreams() || []; } catch { return; }
+            try { live = await db.getListedStreams() || [];   /* no transcript of an unlisted stream */ } catch { return; }
             const liveIds = new Set(live.map(s => s.id));
 
             // Start capture for newly live streams.

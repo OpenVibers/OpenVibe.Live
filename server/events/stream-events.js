@@ -54,16 +54,20 @@ function datasetEligible(s, subjectId) {
 }
 
 /** The envelope for one lifecycle change, read inside the caller's transaction. */
-async function envelopeFor(kind, streamId) {
+async function envelopeFor(kind, streamId, { leaving = false } = {}) {
     const s = await db.getDb().prepare(`SELECT s.id, s.user_id, s.title, s.category, s.protocol, s.is_nsfw, s.started_at, s.ended_at,
             s.duration_seconds, s.managed_stream_id, s.content_labels, u.username, u.display_name, u.is_banned, u.is_test, u.deleted_at,
-            ms.kind AS managed_kind, a.visibility AS agent_visibility, ch.force_nsfw AS channel_force_nsfw, ch.is_nsfw AS channel_nsfw
+            ms.kind AS managed_kind, COALESCE(ms.unlisted, false) AS unlisted, a.visibility AS agent_visibility, ch.force_nsfw AS channel_force_nsfw, ch.is_nsfw AS channel_nsfw
         FROM streams s JOIN users u ON u.id = s.user_id
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
         LEFT JOIN channels ch ON ch.user_id = s.user_id
         WHERE s.id = ?`).get(streamId);
     if (!s) return null;
+    // An unlisted stream (migration 0078) is no public fact: neither its start nor its end is told. `leaving` is the
+    // switch pressed on air: the sites that heard "started" hear "ended" now, though the stream goes on.
+    if (s.unlisted && !leaving) return null;
+    if (leaving && !s.ended_at) s.ended_at = new Date().toISOString();
     const subjectId = await identity.subjectOf(s.user_id);
     const eligibleNow = datasetEligible(s, subjectId);
     if (kind === 'started') {
@@ -113,6 +117,18 @@ function toIso(v) {
     if (!v) return null;
     const d = new Date(String(v).includes('T') ? v : `${String(v).replace(' ', 'T')}Z`);
     return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/** A live stream leaves the public lists (it became unlisted on air). */
+async function leave(streamId) {
+    if (!outbox) return false;
+    await db.getDb().tx(async () => {
+        const env = await envelopeFor('ended', streamId, { leaving: true });
+        if (env) await outbox.enqueue(db.getDb(), env);
+    });
+    stats.queued++;
+    Promise.resolve(outbox.kick()).catch((err) => { stats.lastError = err.message; });
+    return true;
 }
 
 let pruneTimer = null;
@@ -191,4 +207,4 @@ function stop() {
 
 function _reset() { stop(); outbox = null; db.onStreamLifecycle(null); stats.queued = 0; stats.lastError = null; }
 
-module.exports = { init, enqueue, kick, stop, status, counts, envelopeFor, datasetEligible, _reset };
+module.exports = { init, enqueue, kick, stop, status, counts, envelopeFor, leave, datasetEligible, _reset };

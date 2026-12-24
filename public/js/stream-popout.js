@@ -88,7 +88,7 @@
     const gate = document.getElementById('gate');
     async function load() {
         try {
-            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1`);
+            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1${slotId ? `&slot=${encodeURIComponent(slotId)}` : ''}`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
             const streams = (data.streams || (data.stream ? [data.stream] : [])).filter((s) => s && s.is_live);

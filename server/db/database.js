@@ -271,7 +271,7 @@ async function getLiveStreams() {
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
-               ms.browser_mode, ms.streaming_method,
+               ms.browser_mode, ms.streaming_method, COALESCE(ms.unlisted, false) AS unlisted,
                EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live') AS openre_live
         FROM streams s
         JOIN users u ON s.user_id = u.id
@@ -279,6 +279,26 @@ async function getLiveStreams() {
         WHERE s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
         ORDER BY s.viewer_count DESC, s.started_at DESC
     `);
+}
+
+/**
+ * Unlisted streams (migration 0078). getLiveStreams() is every live stream, for the machinery (recorder, restreams,
+ * viewer sockets, chat relays); whatever shows streams to people, announces them or spends AI on them reads
+ * getListedStreams(). listedSql is the same rule for a query of its own: `alias` is the streams table's alias there.
+ */
+async function getListedStreams() { return (await module.exports.getLiveStreams()).filter((s) => !s.unlisted); }
+const listedSql = (alias) => `NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted)`;
+async function isStreamUnlisted(streamId) {
+    return Boolean(await get('SELECT 1 FROM streams s JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND ms.unlisted', [streamId]));
+}
+/**
+ * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
+ * (`slot`: its number or name), or to the streamer's own tools (`all`).
+ */
+async function getChannelLiveStreams(userId, { slot = null, all: everything = false } = {}) {
+    const ref = slot == null ? '' : String(slot).trim().toLowerCase();
+    return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => !s.unlisted || everything
+        || (ref !== '' && (String(s.managed_stream_id) === ref || String(s.managed_stream_slug || '').toLowerCase() === ref)));
 }
 
 /**
@@ -305,12 +325,12 @@ async function getRecentStreams(limit = 20) {
         FROM streams s
         JOIN (
             SELECT user_id, MAX(ended_at) AS latest_ended_at
-            FROM streams
-            WHERE is_live = 0 AND ended_at IS NOT NULL
+            FROM streams r
+            WHERE is_live = 0 AND ended_at IS NOT NULL AND ${listedSql('r')}
             GROUP BY user_id
         ) latest ON latest.user_id = s.user_id AND latest.latest_ended_at = s.ended_at
         JOIN users u ON s.user_id = u.id
-        WHERE s.is_live = 0 AND s.ended_at IS NOT NULL
+        WHERE s.is_live = 0 AND s.ended_at IS NOT NULL AND ${listedSql('s')}
         ORDER BY s.ended_at DESC
         LIMIT ?
     `, [limit]);
@@ -321,7 +341,8 @@ async function getStreamById(id) {
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol
+               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol,
+               COALESCE(ms.unlisted, false) AS unlisted
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -361,7 +382,8 @@ async function getLiveStreamsByUserId(userId) {
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach
+               ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach,
+               COALESCE(ms.unlisted, false) AS unlisted
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -1901,7 +1923,7 @@ async function updateManagedStream(managedStreamId, userId, fields) {
         'default_vod_visibility', 'default_clip_visibility', 'slot_vod_recording_enabled', 'slot_clip_recording_enabled',
         'slot_clip_notify_enabled', 'slot_powerchat_relay', 'slot_powerchat_count_rs_views',
         'weather_zip', 'weather_detail', 'weather_show_location', 'mic_only_image',
-        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach',
+        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted',
     ]);
     const updates = [];
     const params = [];
@@ -2240,7 +2262,7 @@ async function getRecentlyOnlineStreamers(limit = 20, offset = 0) {
                        'vod_thumbnail', NULL
                    ))::text
                    FROM managed_streams ms2
-                   WHERE ms2.user_id = u.id
+                   WHERE ms2.user_id = u.id AND NOT ms2.unlisted
                      AND EXISTS (SELECT 1 FROM streams sx WHERE sx.managed_stream_id = ms2.id AND (sx.ended_at IS NOT NULL OR sx.is_live = 1))
                ) AS managed_streams_json,
                -- The latest stream that never had a slot (the route lists it as the channel itself).
@@ -2253,7 +2275,7 @@ async function getRecentlyOnlineStreamers(limit = 20, offset = 0) {
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN streamer_overviews o ON o.user_id = u.id
-        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0
+        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0 AND ${listedSql('s')}
         GROUP BY u.id, o.overview, o.overview_short
         ORDER BY last_online_at DESC
         LIMIT ? OFFSET ?
@@ -2264,7 +2286,7 @@ async function countRecentlyOnlineStreamers() {
     return (await get(`
         SELECT COUNT(DISTINCT s.user_id) AS count
         FROM streams s JOIN users u ON u.id = s.user_id
-        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0
+        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0 AND ${listedSql('s')}
     `))?.count || 0;
 }
 
@@ -2695,7 +2717,7 @@ async function _computeHomeStats() {
     return {
         // ── Right-now + community-economy metrics ────────────────
         // Native viewers across everything currently live.
-        viewersNow: await c(`SELECT COALESCE(SUM(viewer_count)::float8, 0) AS count FROM streams WHERE is_live = 1`),
+        viewersNow: await c(`SELECT COALESCE(SUM(viewer_count)::float8, 0) AS count FROM streams s WHERE is_live = 1 AND ${listedSql('s')}`),
         // Community time actually spent watching (watch-time heartbeats → hours).
         hoursWatched: Math.round(await c(`SELECT COALESCE(SUM(minutes_watched)::float8, 0) AS count FROM watch_time`) / 60),
         // Vibes tipped to channels (channel_tips: on-site, PowerChat and OpenVibe.Tips; bit-style, 100 = $1).
@@ -2755,7 +2777,7 @@ async function _computeHomeStats() {
         // beat last week rather than just how big it was.
         prevWeeklyVisitors: await c(`SELECT COUNT(*) AS count FROM anon_ip_mappings WHERE created_at >= datetime('now', '-14 days') AND created_at < datetime('now', '-7 days')`),
         prevWeeklyActive: await (async () => { try { const s = await require('../chat/chat-reads').windowStatsPeek({ since: nowMs - 14 * 86400000, until: nowMs - 7 * 86400000 }); return s && s.chatters != null ? s.chatters : null; } catch { return null; } })(),
-        liveNow: await c(`SELECT COUNT(*) AS count FROM streams WHERE is_live = 1`),
+        liveNow: await c(`SELECT COUNT(*) AS count FROM streams s WHERE is_live = 1 AND ${listedSql('s')}`),
         // Rolling last-day / week / month deltas ({ d, w, m }) for the hero stat tooltips + subs.
         recent: {
             users: await winCount('users', 'created_at', 'COALESCE(is_banned, 0) = 0'),
@@ -4815,7 +4837,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,

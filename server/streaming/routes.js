@@ -319,8 +319,11 @@ async function channelPage(req, res) {
         channel.subject_id = channel.subject = await require('../auth/identity-sync').subjectOf(channel.user_id);
         if (sid && channel.subject_id !== sid) return res.status(404).json({ error: 'Channel not found' });
 
-        // Get live streams (may be multiple with different protocols)
-        const liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];
+        // Get live streams (may be multiple with different protocols). An unlisted one (migration 0078) is there only for
+        // the address that names its slot, and for the streamer's own studio (?mine=1).
+        const slotRef = String(req.query.slot || req.query.vodManagedStreamId || req.query.vodManagedStreamSlug || '').slice(0, 80);
+        const ownAsk = req.query.mine === '1' && !!req.user && Number(req.user.id) === Number(channel.user_id);
+        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: slotRef, all: ownAsk });
         // The live card's hover preview: Media's DVR playlist of the recording in progress (media-proxy/live-preview.js).
         require('../media-proxy/live-preview').attach(liveStreams);
         require('./live-thumb-cadence').markListed(liveStreams.map((x) => x.id));
@@ -445,8 +448,10 @@ async function channelPage(req, res) {
         const followerCount = await networkFollows.followerCount(channel.user_id);
         const isFollowing = req.user ? await networkFollows.isFollowing(req.user.id, channel.user_id) : false;
         // Managed streams for this channel
-        const managedStreams = await db.getManagedStreamsByUserId(channel.user_id) || [];
-        const history = pollOnly ? [] : await db.getStreamsByUserId(channel.user_id, 16).catch(() => []);
+        const allSlots = await db.getManagedStreamsByUserId(channel.user_id) || [];
+        const managedStreams = allSlots.filter((ms) => !ms.unlisted || ownAsk || String(ms.id) === slotRef || (ms.slug && String(ms.slug).toLowerCase() === slotRef.toLowerCase()));
+        const hiddenSlots = new Set(allSlots.filter((ms) => ms.unlisted).map((ms) => Number(ms.id)));
+        const history = pollOnly ? [] : (await db.getStreamsByUserId(channel.user_id, 16).catch(() => [])).filter((s) => !hiddenSlots.has(Number(s.managed_stream_id)));
         const lastSession = history.find((s) => !s.is_live && s.ended_at);
         const lastVod = lastSession && vods.find((v) => Number(v.stream_id) === Number(lastSession.id));
 
@@ -804,7 +809,7 @@ router.get('/channel/:username/viewers', async (req, res) => {
         const channel = await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
         const slot = String(req.query.slot || '').trim().slice(0, 80);
-        let liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];
+        let liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot });
         if (slot) liveStreams = liveStreams.filter((ls) => String(ls.managed_stream_id) === slot || String(ls.managed_stream_slug || '') === slot);
         const byKey = new Map();
         for (const ls of liveStreams) {
@@ -840,7 +845,7 @@ router.get('/channel/:username/live', async (req, res) => {
         const channel = person ? await db.getPublicChannelByUserId(person.id) : await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
 
-        const liveStreams = await db.getLiveStreamsByUserId(channel.user_id) || [];
+        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: String(req.query.slot || '').slice(0, 80) });
         // The live card's hover preview: Media's DVR playlist of the recording in progress (media-proxy/live-preview.js).
         require('../media-proxy/live-preview').attach(liveStreams);
         require('./live-thumb-cadence').markListed(liveStreams.map((x) => x.id));
@@ -1335,7 +1340,7 @@ router.get('/', optionalAuth, async (req, res) => {
         // A browser stream is listed once its picture or sound has reached us (media-seen.js, 11-28).
         // 12-12 (the owner's home: "LIVE 1" over "No one is streaming right now", the live slot labelled 18+): how many
         // were left out is said (a count only, never who), so a page can tell the truth instead of looking broken.
-        const withMediaNow = require('./media-seen').withMedia(await db.getLiveStreams());
+        const withMediaNow = require('./media-seen').withMedia(await db.getListedStreams());
         // 18+ streams are listed like every other (12-12, the owner: "It should show 18+ streams on homepage and elsewhere …
         // just blur thumbnail if user hasn't confirmed they are 18"): their cards carry the 18+ label and Shared's ov-gate
         // blurs them until the person confirms once (rule L1's "the home lists nothing 18+" is gone).
@@ -1636,8 +1641,8 @@ router.get('/recently-online', async (req, res) => {
         try {
             const ids = streamers.map(s => s.user_id).filter(Boolean);
             if (ids.length) {
-                const live = await db.all(`SELECT id, user_id, managed_stream_id, title, started_at, viewer_count, thumbnail_url FROM streams
-                    WHERE is_live = 1 AND user_id IN (${ids.map(() => '?').join(', ')}) ORDER BY started_at DESC`, ids);
+                const live = await db.all(`SELECT id, user_id, managed_stream_id, title, started_at, viewer_count, thumbnail_url FROM streams s
+                    WHERE is_live = 1 AND ${db.listedSql('s')} AND user_id IN (${ids.map(() => '?').join(', ')}) ORDER BY started_at DESC`, ids);
                 for (const s of streamers) {
                     const mine = live.filter(l => l.user_id === s.user_id);
                     if (!mine.length) continue;
@@ -2231,6 +2236,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             if (vis === '' || vis === 'account') return null;
             return ['unlisted', 'private'].includes(vis) ? vis : 'public';
         };
+        if (hasOwn(req.body, 'unlisted')) fields.unlisted = !!cleanBooleanFlag(req.body.unlisted);
         if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);
         if (hasOwn(req.body, 'default_clip_visibility')) fields.default_clip_visibility = slotVisibility(req.body.default_clip_visibility);
         if (hasOwn(req.body, 'slot_vod_recording_enabled')) {
@@ -2291,6 +2297,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         }
         const updated = await db.getManagedStreamById(msId);
         if (fields.content_labels) await db.setLiveStreamsContentLabels(msId, contentLabels.labelsOf(updated).labels);
+        if (fields.unlisted !== undefined && fields.unlisted !== !!ms.unlisted) await require('./unlisted').changed(updated);
 
         // If the title changed and this slot has a RobotStreamer integration, mirror the
         // new title to the RS robot name (best-effort, non-blocking).

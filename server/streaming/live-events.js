@@ -134,6 +134,9 @@ async function retryAnnounce(db, job) {
 async function announceResolved(db, job, stream, onlyCurrent = false) {
     // Wakes are not reconnects: a concurrently completed claim must not send another SSE event.
     if (job.wakeUnannounced && stream.broadcast_announced_at) return;
+    // An unlisted stream (migration 0078) is announced to nobody, and not marked as announced: listed again on air, its
+    // next announcement is its first.
+    if (await db.isStreamUnlisted(job.id)) return;
     const broadcastId = positiveId(await db.resolveStreamBroadcastId(stream, { onlyCurrent }));
     if (broadcastId == null) {
         if (onlyCurrent && !(await db.getCurrentBroadcastAnnounceStream(job.id))) return;

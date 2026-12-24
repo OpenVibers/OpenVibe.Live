@@ -870,7 +870,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
                 if (controller.holdReadiness && controller.readinessStage === 'timelineEnabled') return await readinessValue('true');
                 return 'true';
             },
-            async getLiveStreams() {
+            async getListedStreams() {
                 controller.liveCalls += 1;
                 return controller.liveStreams;
             },

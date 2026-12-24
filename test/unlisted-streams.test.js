@@ -1,0 +1,111 @@
+'use strict';
+// Unlisted streams (migration 0078; the owner, 12-24: a stream that only feeds RobotStreamer has no place on the front
+// page, and no AI looks at it). On the real schema, over HTTP where a page asks:
+//   - it is on no list: Live Now, the home's featured stream, who streamed lately, the site menu, the sitemap's read;
+//   - its channel is offline to everybody who does not name the slot; /@name/slot (number or name) gets it and only it;
+//   - nobody is told: no global line, no live.stream.* event; going unlisted on air tells the others "ended";
+//   - the AI jobs read the listed streams only;
+//   - listed again, everything is back.
+//   node --import ./test/helpers/pg-preload.mjs test/unlisted-streams.test.js
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const express = require('express');
+
+process.env.NODE_ENV = 'test';
+console.warn = () => {};
+const quiet = console.log;
+console.log = (...a) => { if (!/^\[/.test(String(a[0]))) quiet(...a); };
+
+const db = require('../server/db/database');
+(async () => {
+    await db.initDb();
+    const mk = async (username) => {
+        await db.createUser({ username, email: `${username}@x`, password_hash: 'x', display_name: username, stream_key: username.padEnd(32, '0') });
+        const id = (await db.getUserByUsername(username)).id; await db.ensureChannel(id); return id;
+    };
+    const ann = await mk('annie'), bob = await mk('bobby');
+    const slot = async (uid, slug) => Number((await db.run('INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ov_now(), ov_now()) RETURNING id',
+        [uid, slug, slug, 'webrtc', `${uid}${slug}`.padEnd(40, 'a')])).lastInsertRowid);
+    const saver = await slot(ann, 'saver'), main = await slot(bob, 'main');
+    const live = async (uid, ms, title) => Number((await db.run(`INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, media_seen_at, created_at)
+        VALUES (?, ?, ?, 'webrtc', 1, 2, ov_now(), ov_now(), ov_now()) RETURNING id`, [uid, ms, title])).lastInsertRowid);
+    const screensaver = await live(ann, saver, 'Holiday screensaver'), show = await live(bob, main, 'A real show');
+
+    require('../server/media-proxy/lookups').publicVodsForStreams = async () => new Map();
+    require('../server/media-proxy/lookups').publicPartsForStreams = async () => new Map();
+    const media = require('../server/media-client');
+    media.listVods = async () => ({ vods: [], total: 0 }); media.listClips = async () => ({ clips: [], total: 0 }); media.viewCounts = async () => ({});
+    const app = express();
+    app.use('/api/streams', require('../server/streaming/routes'));
+    app.use('/api/home', require('../server/home/routes'));
+    const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
+    const get = async (p) => { const r = await fetch(`http://127.0.0.1:${server.address().port}${p}`); assert.strictEqual(r.status, 200, p); return await r.json(); };
+    const titles = (rows) => (rows || []).filter((s) => s.is_live).map((s) => s.title);
+    const menu = async () => JSON.stringify(await require('../server/menu-card').createMenuCard().card());
+    const { createLiveGlobal } = require('../server/streaming/live-global');
+    const sent = [];
+    const global = () => createLiveGlobal({ db, deliver: async (b) => { sent.push(b); return 1; }, log: { warn() {} } }).post(screensaver);
+    const events = require('../server/events/stream-events');
+    const doc = async () => await require('../server/events/search-documents').documentFor(ann);
+    try {
+        // Listed, the default: there like any other.
+        assert.deepStrictEqual(titles((await get('/api/streams')).streams).sort(), ['A real show', 'Holiday screensaver']);
+        assert.deepStrictEqual(titles((await get('/api/streams/channel/annie/live')).streams), ['Holiday screensaver']);
+        assert.strictEqual((await events.envelopeFor('started', screensaver)).event_type, 'live.stream.started');
+        assert.strictEqual((await doc()).facets.live, true);
+
+        await db.updateManagedStream(saver, ann, { unlisted: true });
+        await require('../server/streaming/unlisted').changed(await db.getManagedStreamById(saver));
+
+        // On no list.
+        assert.deepStrictEqual(titles((await get('/api/streams')).streams), ['A real show']);
+        const featured = await get('/api/home/featured');
+        assert.deepStrictEqual([featured.stream.title, featured.count], ['A real show', 1]);
+        const lately = (await get('/api/streams/recently-online?limit=10')).streamers.map((s) => s.username);
+        assert.deepStrictEqual(lately, ['bobby'], 'who streamed lately');
+        assert.ok(!(await menu()).includes('annie') && !(await menu()).includes('Holiday'), 'the site menu');
+        assert.deepStrictEqual((await db.getListedStreams()).map((s) => Number(s.id)), [show]);
+        assert.deepStrictEqual((await db.getLiveStreams()).map((s) => Number(s.id)).sort(), [screensaver, show].sort(), 'the machinery still has it: recorder, restreams, chat relays');
+
+        // Its channel is offline, except to who names the slot.
+        for (const p of ['/api/streams/channel/annie/live', '/api/streams/channel/annie?pollOnly=1', '/api/streams/channel/annie?pollOnly=1&mine=1', '/api/streams/channel/annie/live?slot=other']) {
+            const d = await get(p);
+            assert.deepStrictEqual(titles(d.streams), [], p);
+            assert.ok(!JSON.stringify(d).includes('Holiday') && !JSON.stringify(d.managed_streams || []).includes('saver'), `${p} does not name it`);
+        }
+        for (const p of [`/api/streams/channel/annie/live?slot=${saver}`, '/api/streams/channel/annie/live?slot=saver', `/api/streams/channel/annie?pollOnly=1&slot=${saver}`, '/api/streams/channel/annie?vodManagedStreamSlug=saver']) {
+            const d = await get(p);
+            assert.deepStrictEqual(titles(d.streams), ['Holiday screensaver'], p);
+            assert.ok(!JSON.stringify(d).includes('aaaaaaaa'), 'and never its key');
+        }
+        assert.strictEqual((await get('/api/streams/channel/annie/viewers')).live, false);
+
+        // Nobody is told.
+        assert.deepStrictEqual(await global(), { posted: false, why: 'unlisted' }); assert.strictEqual(sent.length, 0);
+        assert.strictEqual(await events.envelopeFor('started', screensaver), null);
+        assert.strictEqual(await events.envelopeFor('ended', screensaver), null);
+        const bye = await events.envelopeFor('ended', screensaver, { leaving: true });
+        assert.strictEqual(bye.event_type, 'live.stream.ended');
+        assert.ok(bye.payload.ended_at && bye.payload.dataset_eligible === false, 'the sites that heard "started" hear "ended"');
+        const d = await doc();
+        assert.ok(d === null || (d.facets.live === false && !d.body.includes('Holiday')), 'Search');
+        assert.strictEqual(await db.isStreamUnlisted(screensaver), true); assert.strictEqual(await db.isStreamUnlisted(show), false);
+
+        // The AI rests: the three jobs that look and listen read the listed streams, and a direct ask is refused.
+        for (const f of ['stream-memory-job', 'timeline-job', 'auto-clip-job']) {
+            const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'ai', `${f}.js`), 'utf8');
+            assert.ok(src.includes('db.getListedStreams()') && !src.includes('db.getLiveStreams()'), f);
+        }
+        assert.ok(!await require('../server/ai/stream-memory-job').captureMemoryNow(await db.getStreamById(screensaver)));
+
+        // Listed again: back.
+        await db.updateManagedStream(saver, ann, { unlisted: false });
+        assert.deepStrictEqual(titles((await get('/api/streams')).streams).sort(), ['A real show', 'Holiday screensaver']);
+        assert.deepStrictEqual(titles((await get('/api/streams/channel/annie/live')).streams), ['Holiday screensaver']);
+        assert.deepStrictEqual(await global(), { posted: true });
+        quiet('unlisted-streams: on no list, only at its own address, told to nobody, no AI; and back when listed again');
+        process.exit(0);
+    } finally { server.close(); }
+})().catch((e) => { console.error(e); process.exit(1); });
