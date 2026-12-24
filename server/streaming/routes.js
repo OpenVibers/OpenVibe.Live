@@ -2319,6 +2319,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             let d = {};
             try { d = fields.pip_defaults ? JSON.parse(fields.pip_defaults) : {}; } catch { d = {}; }
             await db.setPipsForManagedStream(msId, fields.pip_source_msid ? [{ source_msid: fields.pip_source_msid, ...d }] : []);
+            try { void require('./live-events').emitPipsChanged(msId); } catch { /* the poll still settles it */ }
         }
         const updated = await db.getManagedStreamById(msId);
         if (fields.content_labels) await db.setLiveStreamsContentLabels(msId, contentLabels.labelsOf(updated).labels);
@@ -2386,6 +2387,8 @@ router.put('/managed/:id/pips', requireAuth, async (req, res) => {
             p.source_msid = src;
         }
         await db.setPipsForManagedStream(ms.id, list);
+        // Open viewers of this slot re-read their picture-in-picture list now (M7-PIP), not on the next poll.
+        try { void require('./live-events').emitPipsChanged(ms.id); } catch { /* the poll still settles it */ }
         res.json({ pips: await db.getPipsForManagedStream(ms.id), max: db.MAX_PIPS });
     } catch (err) {
         console.error('[PiP] Save error:', err.message);
@@ -2501,6 +2504,7 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
     const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
     if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
     // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
+    // The player's push-triggered re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
     res.set('Cache-Control', stream.unlisted ? 'private, max-age=15' : 'public, max-age=15');
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });

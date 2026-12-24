@@ -620,7 +620,7 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
         const owner = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]);
         if (!owner) return null;
         await lockBroadcastLifecycle(owner.user_id);
-        const stream = await get('SELECT started_at, ended_at, is_live FROM streams WHERE id = ? FOR UPDATE', [streamId]);
+        const stream = await get('SELECT started_at, ended_at, is_live, managed_stream_id FROM streams WHERE id = ? FOR UPDATE', [streamId]);
         if (!stream) return null;
         // The first reason given stays: a stream another path already ended keeps why it ended.
         const why = END_REASONS.has(reason) ? reason : null;
@@ -649,6 +649,13 @@ async function endStream(streamId, reason = null, { atLastHeartbeat = false } = 
             );
         if (stream.is_live && !await get('SELECT 1 FROM stream_openre_reservations WHERE stream_id = ? AND published_at IS NULL', [streamId])) {
             await fireStreamLifecycle('ended', streamId);
+            // Viewers carrying this stream as a picture-in-picture draw its box away now (M7-PIP) — but only
+            // once the OUTERMOST transaction commits: endStream also runs nested inside a caller's transaction
+            // (openre mirror parking), whose rollback must not leave a public "ended" for a stream still live.
+            // afterCommit gives exactly that, and the unpublished-reservation gate above (the same one the
+            // lifecycle uses) keeps never-published streams out of the public feed.
+            const endedRow = { id: streamId, managed_stream_id: stream.managed_stream_id };
+            getDb().afterCommit(() => { try { void require('../streaming/live-events').emitStreamEnded(endedRow); } catch { /* the poll still settles it */ } });
         }
         return result;
     });
