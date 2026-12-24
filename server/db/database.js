@@ -163,6 +163,21 @@ async function tx(fn, opts) {
     return await getDb().tx(fn, opts);
 }
 
+// A user's broadcast lifecycle (start, end, RTMP reactivation) is serialized on one advisory transaction lock with
+// broadcast device/event writes, so an ending part cannot pass a check and then overwrite or spend the successor's state.
+const broadcastLifecycleKey = (userId) => `live.broadcast-lifecycle:user:${Number(userId)}`;
+async function lockBroadcastLifecycle(userId) {
+    const uid = Number(userId);
+    if (!Number.isSafeInteger(uid) || uid <= 0) return;
+    await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [broadcastLifecycleKey(uid)]);
+}
+async function withBroadcastLifecycle(userId, fn) {
+    return await getDb().tx(async () => {
+        await lockBroadcastLifecycle(userId);
+        return await fn();
+    });
+}
+
 // ── User helpers ─────────────────────────────────────────────
 
 async function getUserById(id) {
@@ -448,8 +463,11 @@ async function lockManagedStreamPublication(slotId) {
 
 async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null, awaitOpenrePublication = false }) {
     const result = await getDb().tx(async () => {
+        // Slot before lifecycle, the order the OpenRestream mirror takes them (lockManagedStreamPublication, then
+        // withBroadcastLifecycle): the reverse order here could deadlock a native start against a mirrored one.
         const slot = await lockManagedStreamPublication(managed_stream_id || null);
-        // The live session starts with the slot's creator labels; AI suggestions stay on the session.
+        await lockBroadcastLifecycle(user_id);
+        // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
         const labels = content_labels || slot?.content_labels;
         const labelJson = typeof labels === 'string' ? labels : JSON.stringify(labels || { labels: [], suggested: [] });
         const result = await run(
@@ -507,10 +525,14 @@ async function noteStreamMedia(streamId, { afterPublication } = {}) {
     if (!Number.isInteger(id) || id <= 0) return false;
     try {
         return await getDb().tx(async () => {
-            const part = await get('SELECT managed_stream_id, media_seen_at FROM streams WHERE id = ?', [id]);
-            if (!part) return false;
-            if (part.media_seen_at != null) return 'already';
-            await lockManagedStreamPublication(part.managed_stream_id);
+            const owner = await get('SELECT user_id, managed_stream_id, media_seen_at FROM streams WHERE id = ?', [id]);
+            if (!owner) return false;
+            if (owner.media_seen_at != null) return 'already';
+            // First native media publishes a waiting reservation and can supersede an older part. Serialize it with
+            // scene persistence and mirrored publications on the slot, then (in that order, like the mirror) with
+            // broadcast device/event transactions, endings and successor creation under the same lifecycle lock.
+            await lockManagedStreamPublication(owner.managed_stream_id);
+            await lockBroadcastLifecycle(owner.user_id);
             // A native rollback can use an unmarked row. If the previous source's End arrived
             // before this payload, its wake skipped this then-empty part. The first payload
             // supplies the other wake, but only for an unannounced successor of a real binding.
@@ -542,6 +564,9 @@ const END_REASONS = new Set(['streamer', 'staff', 'broadcaster_left', 'ingest_en
 
 async function endStream(streamId, reason = null, { atLastHeartbeat = false } = {}) {
     return await getDb().tx(async () => {
+        const owner = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]);
+        if (!owner) return null;
+        await lockBroadcastLifecycle(owner.user_id);
         const stream = await get('SELECT started_at, ended_at, is_live FROM streams WHERE id = ? FOR UPDATE', [streamId]);
         if (!stream) return null;
         // The first reason given stays: a stream another path already ended keeps why it ended.
@@ -606,16 +631,19 @@ async function isOpenreReservation(streamId) {
 const hasOpenreHistory = slot => `(EXISTS (SELECT 1 FROM managed_streams ms WHERE ms.id = ${slot}
         AND (ms.ingest_authority = 'openre' OR ms.openre_stream_id IS NOT NULL))
     OR EXISTS (SELECT 1 FROM openre_sessions prior WHERE prior.managed_stream_id = ${slot} AND prior.stream_id IS NOT NULL))`;
-const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL) AND
-    (s.managed_stream_id IS NULL OR NOT EXISTS (
+const CURRENT_SLOT_PART = `s.is_live = 1 AND s.ended_at IS NULL
+    AND (s.managed_stream_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
           AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id
           AND (newer.media_seen_at IS NOT NULL OR EXISTS (
               SELECT 1 FROM openre_sessions published WHERE published.stream_id = newer.id)
               OR (NOT ${reservedForOpenre('newer')}
-                  AND NOT ${hasOpenreHistory('s.managed_stream_id')}
                   AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
+const CURRENT_ANNOUNCE = `${CURRENT_SLOT_PART}
+    AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL)`;
+// Native rollback ingest may reuse a waiting OpenRestream reservation (publication never happens until the first
+// payload), but a newer published part still fences it from the shared slot checks.
+const CURRENT_INGEST = CURRENT_SLOT_PART;
 
 // Style input needs positive media publication and a current, consenting normal channel.
 // Reuse the announcement path's reservation and superseded-slot fence; a native
@@ -885,13 +913,23 @@ async function verifiedBroadcastTiming(streamId, broadcastId) {
     [streamId, broadcastId]);
 }
 
-async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
+async function resolveStreamBroadcastId(stream, { onlyCurrent = false, persist = true } = {}) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
     // Already issued IDs are immutable. New IDs come from the oldest known root
     // in the same statement that writes them; a middle part may itself have
     // ended while waiting for proof and does not establish a fresh broadcast.
     if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
+    if (!persist) {
+        // Read-only resolution (attaching the remembered device to a stream view): never mint an identity for a
+        // reserved or unpublished row; a persisted broadcast_id is issued only by the announce/claim path.
+        const found = await get(`${broadcastPath()}
+            SELECT COALESCE(oldest.broadcast_id, oldest.id) AS broadcast_id
+              FROM oldest
+             WHERE (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+               AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)`, [id]);
+        return found?.broadcast_id == null ? null : Number(found.broadcast_id);
+    }
     const current = onlyCurrent ? ' AND ' + CURRENT_ANNOUNCE : '';
     const written = await get(`${broadcastPath()}
         UPDATE streams AS s SET broadcast_id = COALESCE(oldest.broadcast_id, oldest.id)
@@ -905,16 +943,22 @@ async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
 }
 
 /**
- * End any OTHER live session on the same managed-stream slot (keep the newest).
- * Prevents "going live twice" from leaving a stale/broken duplicate tab.
+ * Retire older duplicates only if the keeper is still this slot's active part.
+ * A delayed publisher must never end the successor that overtook it.
  * Returns the list of ended stream ids.
  */
 async function endOtherLiveStreamsForSlot(managedStreamId, keepStreamId) {
-    if (!managedStreamId) return [];
-    const rows = await all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 AND id != ?',
-        [managedStreamId, keepStreamId || 0]);
-    for (const r of rows) await endStream(r.id);
-    return rows.map(r => r.id);
+    if (!managedStreamId || !keepStreamId) return [];
+    const keeper = await get('SELECT user_id FROM streams WHERE id = ? AND managed_stream_id = ?', [keepStreamId, managedStreamId]);
+    if (!keeper) return [];
+    return (await withActiveBroadcastPart(keepStreamId, keeper.user_id, async () => {
+        const rows = await all(`SELECT older.id FROM streams older
+            JOIN streams keep ON keep.id = ? AND keep.managed_stream_id = older.managed_stream_id
+            WHERE older.user_id = ? AND older.managed_stream_id = ? AND older.is_live = 1 AND older.id < keep.id`,
+        [keepStreamId, keeper.user_id, managedStreamId]);
+        for (const r of rows) await endStream(r.id);
+        return rows.map(r => r.id);
+    }, { ingest: true })) || [];
 }
 
 // ── AI analysis helpers ──────────────────────────────────────
@@ -2183,17 +2227,65 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
     );
 }
 
-/** The last device class recorded for a logical broadcast (Task AA): key is the show's live stream id. */
-async function getBroadcastDevice(broadcastKey) {
-    if (!broadcastKey) return null;
-    const row = await get('SELECT device FROM broadcast_device_state WHERE broadcast_key = ?', [String(broadcastKey)]);
-    return row && ['desktop', 'phone', 'tablet'].includes(row.device) ? row.device : null;
+/** The last device class recorded for a logical broadcast (Task AA); every legacy row-keyed part of the chain is read beside it. */
+async function getBroadcastDevice(broadcastKey, legacyKey = null) {
+    const keys = new Set([broadcastKey, legacyKey].filter(Boolean).map(String));
+    const root = /^s:(\d+)$/.exec(String(broadcastKey || ''));
+    if (root) {
+        const id = Number(root[1]);
+        if (Number.isSafeInteger(id) && id > 0) {
+            const rows = await all('SELECT id FROM streams WHERE id = ? OR broadcast_id = ?', [id, id]);
+            for (const row of rows || []) keys.add(`s:${Number(row.id)}`);
+        }
+    }
+    if (!keys.size) return null;
+    const list = [...keys];
+    const rows = await all(`SELECT device FROM broadcast_device_state
+        WHERE broadcast_key IN (${list.map(() => '?').join(', ')})
+        ORDER BY updated_at DESC, CASE WHEN broadcast_key = ? THEN 0 ELSE 1 END`, [...list, String(broadcastKey || legacyKey || '')]);
+    const valid = (rows || []).find((row) => row && ['desktop', 'phone', 'tablet'].includes(row.device));
+    return valid ? valid.device : null;
 }
 async function setBroadcastDevice(broadcastKey, device) {
     if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
     await run(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at) VALUES (?, ?, ov_now())
         ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()`, [String(broadcastKey), device]);
     return true;
+}
+/**
+ * Run fn under the user's broadcast lifecycle lock only while this stream is still the active part. State writes and
+ * in-memory quota claims happen inside fn, so ending or superseding the part cannot interleave with them.
+ */
+async function withActiveBroadcastPart(streamId, userId, fn, { ingest = false } = {}) {
+    const id = Number(streamId), uid = Number(userId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0 || typeof fn !== 'function') return null;
+    return await getDb().tx(async () => {
+        await lockBroadcastLifecycle(uid);
+        const active = await get(`SELECT s.id FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${ingest ? CURRENT_INGEST : CURRENT_ANNOUNCE}`, [id, uid]);
+        if (!active) return null;
+        return await fn();
+    });
+}
+/** Reuse the RTMP row selected earlier only if this exact owner, slot and active part still match. */
+async function reuseRtmpStreamIfActive(streamId, userId, managedStreamId, { resetStart = false } = {}) {
+    return (await withActiveBroadcastPart(streamId, userId, async () => {
+        const changed = await run(`UPDATE streams AS s SET started_at = CASE WHEN ? THEN ov_now() ELSE s.started_at END
+            WHERE s.id = ? AND s.user_id = ? AND s.protocol = 'rtmp'
+              AND s.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND ${CURRENT_INGEST}`,
+        [resetStart, streamId, userId, managedStreamId ?? null]);
+        return changed.changes === 1;
+    }, { ingest: true })) === true;
+}
+/** Convenience active-part device write used by callers/tests; same serialization as withActiveBroadcastPart. */
+async function setBroadcastDeviceIfActive(streamId, userId, broadcastKey, device) {
+    if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
+    return (await withActiveBroadcastPart(streamId, userId, async () => {
+        await setBroadcastDevice(broadcastKey, device);
+        return true;
+    })) === true;
+}
+async function isActiveBroadcastPart(streamId, userId) {
+    return (await withActiveBroadcastPart(streamId, userId, async () => true)) === true;
 }
 
 async function countManagedStreamsByUser(userId) {
@@ -4837,7 +4929,7 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
-    getBroadcastDevice, setBroadcastDevice,
+    getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, isLivePipOfSameOwner, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
