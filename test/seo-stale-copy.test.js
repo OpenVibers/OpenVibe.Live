@@ -35,6 +35,11 @@
  *   - rundown-late-render-after-withdrawal: a stalled Rundown render that read before a withdrawal and finishes after
  *     it is not put back in the cache by the late refill (nor sent later as a fresh page or as the copy);
  *   - a fresh Rundown page stays Cache-Control private (main's rule); its stale copy is no-store.
+ Merge of main's AI training signal (#1878, LIVE_AI_TRAINING_SIGNALS):
+ *   - train-changed-copy-not-sent: a page about a person whose AI training answer changed since its copy was
+ *     rendered (they turned it off) is not sent as that copy, as main never sends such a kept page;
+ *   - train-off-copy-says-noai: a copy rendered while the answer was already no is sent, and still says noai in its
+ *     robots meta and X-Robots-Tag.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -405,6 +410,40 @@ const settle = () => new Promise((r) => setImmediate(r));
     r = await get(port, '/rundown/t/desks');
     assert.ok(r.body.includes('pine is fine') && !r.body.includes('oak beats pine'),
         'rundown-late-render-after-withdrawal: the late render read before the withdrawal is not kept');
+
+    // ::train-changed-copy-not-sent / ::train-off-copy-says-noai: the recap is about Alice, whose Network switch
+    // (server/auth/ai-training.js, stubbed here) is read on every request, the kept page and its copy included.
+    const aiTraining = require('../server/auth/ai-training');
+    const realTraining = { enabled: aiTraining.enabled, subjectOf: aiTraining.subjectOf, trainNow: aiTraining.trainNow };
+    let aliceTrains = true;
+    aiTraining.enabled = () => true;
+    aiTraining.subjectOf = async () => 'usr_01JALICE000000000000000000';
+    aiTraining.trainNow = () => aliceTrains;
+    const robotsMeta = (html) => [...html.slice(0, html.search(/<\/head>/i)).matchAll(/<meta name="robots" content="([^"]+)">/g)].map((m) => m[1]).join(' | ');
+    shift += 2 * MIN;
+    upstream = async () => report('Alice builds a training desk');
+    r = await get(port, '/recap/20');
+    assert.ok(r.body.includes('training desk') && !/noai/.test(robotsMeta(r.body)), 'train: warm, owner on, no noai');
+    aliceTrains = false;   // Alice turns it off; the cache then runs out and the next render fails
+    shift += 6 * MIN;
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/recap/20');
+    assets.renderRoute = realRoute;
+    assert.ok(!r.body.includes('training desk') || /noai, noimageai/.test(robotsMeta(r.body)),
+        'train-changed-copy-not-sent: a copy that still says yes to AI training is not sent');
+    assert.ok(r.body.includes('EMPTY APP PAGE'), 'train-changed-copy-not-sent: the app page, as with no copy');
+    // Rendered while she is off: the copy is sent, and still says no.
+    upstream = async () => report('Alice builds a private desk');
+    r = await get(port, '/recap/21');
+    assert.ok(r.body.includes('private desk') && /noai, noimageai/.test(robotsMeta(r.body)), 'train: warm, owner off says noai');
+    shift += 6 * MIN;
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/recap/21');
+    assets.renderRoute = realRoute;
+    assert.ok(r.body.includes('private desk') && r.body.includes('data-ov-stale'), 'train-off-copy-says-noai: the copy is sent');
+    assert.match(robotsMeta(r.body), /noai, noimageai/, 'train-off-copy-says-noai: its robots meta says noai');
+    assert.match(String(r.headers['x-robots-tag']), /noai, noimageai/, 'train-off-copy-says-noai: its X-Robots-Tag says noai');
+    Object.assign(aiTraining, realTraining);
 
     server.close();
     Date.now = realNow;

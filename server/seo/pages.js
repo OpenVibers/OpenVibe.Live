@@ -20,6 +20,12 @@ const kit = require('openvibe-shared/kit');
 const glyphs = require('openvibe-shared/glyphs');
 const { esc } = seo;
 const { setRobotsHeader } = require('../web/robots-header');
+const aiTraining = require('../auth/ai-training');
+// A page about one person (a channel, its sections, a stream report) carries who they are on Network, so their AI
+// training switch is asked on every request, the kept page included (server/auth/ai-training.js).
+const _owner = (subject) => (aiTraining.enabled() ? { trainSubject: subject ?? null } : {});
+/** The page's `train` now: undefined for a page about nobody, or while the switch is off here. */
+const _train = (m) => (m && Object.prototype.hasOwnProperty.call(m, 'trainSubject') ? aiTraining.trainNow(m.trainSubject) : undefined);
 const db = require('../db/database');
 const media = require('../media-client');
 let config = null; try { config = require('../config'); } catch { /* */ }
@@ -299,7 +305,7 @@ async function _channelSectionMeta(username, section, page, identity) {
     return {
         title: `${name} — ${title}, page ${page} | ${SITE_NAME}`, description: `Browse ${name}'s ${title.toLowerCase()} on ${SITE_NAME}.`,
         canonicalPath, robots: page > 1 && !rows.length ? 'noindex,follow' : 'index,follow',
-        jsonLd: ld, snapshot, standalone: true, cacheTtlMs: CHANNEL_CACHE_MS,
+        jsonLd: ld, snapshot, standalone: true, cacheTtlMs: CHANNEL_CACHE_MS, ..._owner(acct.subject),
         feeds: channelFeedLinks(acct.username, section, name),
     };
 }
@@ -327,6 +333,8 @@ async function _channelAccount(username, identity) {
         bio: (ch && ch.bio) || (user && user.bio) || '',
         banned: !!(user && (user.is_banned === 1 || user.is_banned === true)),
         followLinks,
+        // Its owner on Network, for the AI training switch (only read while LIVE_AI_TRAINING_SIGNALS is on).
+        ...(aiTraining.enabled() ? { subject: identity ? identity.subject : await aiTraining.subjectOf(ch ? ch.user_id : user.id) } : {}),
         // The streamer's offline picture (channels.offline_screen_*, uploaded as /data/offline/<name>.webp): an offline
         // channel page's largest paint, preloaded with the page (2026-11-19).
         offlineImage: ch && ch.offline_screen_type === 'image' && /^\/data\/offline\/[A-Za-z0-9._-]{1,120}$/.test(String(ch.offline_screen_url || '')) ? ch.offline_screen_url : null,
@@ -479,6 +487,7 @@ async function _channelMeta(username, page = 1, identity) {
             pastes: Number(pr?.total) || pastes.length,
         } : null,
         channelUsername: acct.username,
+        ..._owner(acct.subject),
         cacheTtlMs: track.partial ? SHORT_CACHE_MS : CHANNEL_CACHE_MS,
     };
 }
@@ -644,6 +653,7 @@ async function _recapMeta(streamId) {
         title: `${title} — ${ai ? 'AI recap of ' : ''}${name}'s stream${ai ? '' : ' report'} | ${SITE_NAME}`, description: desc,
         canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article',
         robots: ai ? AI_ROBOTS : 'index,follow',
+        ...(aiTraining.enabled() ? _owner(await aiTraining.subjectOf(r.streamer.id)) : {}),
         jsonLd: [article, _breadcrumb([{ name: 'Home', url: '/' }, { name, url: `/@${r.streamer.username}` }, { name: ai ? 'AI recap' : 'Report', url: selfPath }])],
         snapshot,
     };
@@ -1070,6 +1080,7 @@ function _headBlock(meta) {
         alternates: canonical.startsWith(`${baseUrl()}/`) || canonical === baseUrl() ? [{ hreflang: 'en', href: canonical }, { hreflang: 'x-default', href: canonical }] : [],
         image: abs(meta.image || DEFAULT_OG_IMAGE), type: meta.ogType || 'website', siteName: SITE_NAME,
         robots: meta.robots || 'index,follow', jsonLd: meta.jsonLd && meta.jsonLd.length ? oneGraph(meta.jsonLd) : [],
+        ...(meta.train !== undefined ? { train: meta.train } : {}),
     });
     // og:url is the page itself: a shared AI clip previews as that clip, while its canonical names the source.
     if (meta.ogUrlPath) tags = tags.replace(`<meta property="og:url" content="${esc(canonical)}">`, `<meta property="og:url" content="${esc(abs(meta.ogUrlPath))}">`);
@@ -1395,6 +1406,8 @@ async function shellHtml(urlPath, status) {
         let user = null;
         try { user = await db.getUserByUsername(slot[1]); } catch { user = null; }
         if (user) head += `\n    <link rel="canonical" href="${esc(abs(`/@${user.username}`))}">\n`;
+        // A stream slot is its channel's page: it says no to AI training when the channel's owner did (sendShell adds the header).
+        if (user && aiTraining.enabled() && aiTraining.trainNow(await aiTraining.subjectOf(user.id)) !== true) head = require('openvibe-shared/agent-layer').noTrainingMeta(head);
     }
     return head + rest;
 }
@@ -1437,7 +1450,8 @@ function _cacheDrop(key, startedAt) {
 // the empty app page or an endless wait. A page that answered "not found" or "private" is never replaced by a copy
 // (that answer drops it, _cacheDrop, and no render that started before it puts it back), and a copy that says a
 // stream is live is never sent (it may have ended): the live JSON-LD, or the home's Live now and a channel's byline
-// (meta.saysLive).
+// (meta.saysLive). Nor is a copy about a person whose AI training answer changed since it was rendered (_train, the
+// kept page's rule): its robots meta would say the old answer.
 // setTimeout fires at once for a delay past 2^31-1 ms, so a larger afterMs is as invalid as NaN.
 const _MAX_TIMER_MS = 2 ** 31 - 1;
 const _okMs = (n, min, max) => typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max;
@@ -1457,7 +1471,7 @@ function _youngEnough(time, s) {
 }
 function _staleCopy(key, s) {
     const e = _cache.get(key);
-    if (!e || !e.html || e.saysLive || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true')) return null;
+    if (!e || !e.html || e.saysLive || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true') || _train(e) !== e.train) return null;
     return e;
 }
 /**
@@ -1576,7 +1590,7 @@ async function middleware(req, res, next) {
     const homeBuild = homeCopy ? Promise.resolve().then(() => require('../home/routes').heroPayload()).then((built) => { homeBuilt = built; return built; }, () => null) : null;
     const homeBoard = homeCopy ? _within(homeBuild, HOME_BOARD_WAIT.ms) : null;
     const staleSettings = noStore ? null : _staleSettings();
-    const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl, staleAt = 0) => {
+    const send = async ({ html, ttl, homeStats, train, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl, staleAt = 0) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
         if (homeCopy) {
@@ -1596,6 +1610,7 @@ async function middleware(req, res, next) {
         if (staleAt && !(staleSettings && _youngEnough(staleAt, staleSettings))) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
+        if (train !== undefined && train !== true) require('openvibe-shared/agent-layer').noTraining(res);
         res.set('Cache-Control', staleAt || noStore || p === '/' ? 'no-store' : `${rundownPage ? 'private' : 'public'}, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
         if (staleAt) res.set('Age', String(Math.max(0, Math.floor((now - staleAt) / 1000))));
         res.set('Link', link);
@@ -1610,7 +1625,7 @@ async function middleware(req, res, next) {
         _base();
         const cached = noStore ? null : _cacheGet(key);
         if (cached) {
-            if (!cached.html.includes('"isLiveBroadcast":true') && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
+            if (!cached.html.includes('"isLiveBroadcast":true') && _train(cached) === cached.train && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
         const stale = staleSettings ? _staleCopy(key, staleSettings) : null;
@@ -1621,7 +1636,7 @@ async function middleware(req, res, next) {
             const startedAt = Date.now();
             // A Rundown page whose words were withdrawn while it was read (invalidateRundown ran in between) may carry
             // them: it is read again, once, and one still raced is sent to this reader alone and never kept.
-            let meta, html, generation, raced = false;
+            let meta, html, generation, train, raced = false;
             for (let attempt = 0; attempt < 2; attempt++) {
                 generation = _rundownGeneration;
                 meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
@@ -1629,7 +1644,8 @@ async function middleware(req, res, next) {
                 // signed-out render says so: a signed-in visitor's answers for their own account (another's channel is
                 // null to them) and the public copy is not theirs to drop.
                 if (!meta) { if (!noStore) _cacheDrop(key, startedAt); return { meta: null }; }
-                html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
+                train = _train(meta);
+                html = render(p === '/' ? { ...meta, homeStats: null } : train === undefined ? meta : { ...meta, train }, p);
                 if (!html) return { meta, entry: null };
                 raced = rundownPage && generation !== _rundownGeneration;
                 if (!raced) break;
@@ -1637,7 +1653,7 @@ async function middleware(req, res, next) {
             const at = Date.now();
             const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
             const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, raced, saysLive: meta.saysLive === true } };
+            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, raced, saysLive: meta.saysLive === true, train, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) } };
         })();
         let done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
         if (stale && (done === _TIMED_OUT || done == null)) {
@@ -1647,7 +1663,7 @@ async function middleware(req, res, next) {
             // While this request waited, another may have cached a newer page, and the copy may have aged past
             // maxAgeMs: what is sent is read from the cache now, never the entry looked at before the wait.
             const newer = _cacheGet(key);
-            if (newer && !newer.html.includes('"isLiveBroadcast":true') && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
+            if (newer && !newer.html.includes('"isLiveBroadcast":true') && _train(newer) === newer.train && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
             const copy = _staleCopy(key, staleSettings);
             if (copy && await send(copy, 0, _copyTime(copy))) {
                 refill();
@@ -1692,4 +1708,4 @@ function invalidateRundown() {
     _rundownGeneration++;
     for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, invalidateRundown, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
