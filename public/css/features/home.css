@@ -212,6 +212,19 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .hero-latest:hover { border-color: var(--accent); color: var(--text-primary); }
 /* Until shipped.js fills it, the line keeps its height without showing an empty pill, so the stats below stay put. */
 .hero-latest:empty { visibility: hidden; min-height: 33px; }
+/* 12-23 (Ask 23, the owner's film at 390 px: the card pushed everything under it down by 60 px): the card comes after the
+   first paint, so its box is kept from the first paint on at the card's own height (openvibe-shared shipped.css: 7 px
+   and a 1 px edge around the 32 px tile or the two lines beside it, "Shipped · 5m ago", 1 px, then the title, which takes
+   two lines on a phone). Before it comes, and when the feed has nothing or fails (shipped.js hides it), the place stays
+   and shows nothing: no empty pill, and nothing under it moves. Wider, the card sits in a line: at its top, the empty box
+   (no words, no baseline) and the card stand the same (it stood 6 px lower and the stats rose when the card came). */
+#page-home .hero .hero-latest { box-sizing: border-box; min-height: calc(16px + max(32px, .975rem + 1px + 1.118rem)); vertical-align: top; }
+#page-home .hero .hero-latest[hidden] { display: inline-flex !important; visibility: hidden; }
+@media (max-width: 560px) {
+    #page-home .hero .hero-latest { min-height: calc(16px + max(32px, .975rem + 1px + 2.236rem)); }
+    #page-home .hero .hero-latest:empty, #page-home .hero .hero-latest[hidden] { display: flex !important; }
+}
+@media (pointer: coarse) { #page-home .hero .hero-latest[hidden] { display: flex !important; } }
 .pulse-grid { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 12px; scroll-snap-type: x mandatory; scrollbar-width: none; padding-block: 2px 8px; }
 .pulse-grid::-webkit-scrollbar { display: none; }
 .pulse-grid > .pulse-fact-card { flex: 0 0 230px; scroll-snap-align: start; }
