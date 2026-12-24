@@ -730,12 +730,16 @@ function _ovRaiseToasts() {
         // layer, lets clicks through, and when there is no room it waits under the layer, as before this change.
         const layers = [...document.querySelectorAll('[data-ov-top]:popover-open:not(#toast-container)')];
         t.classList.toggle('ov-toast-through', layers.length > 0);
-        if (layers.length && t.children.length) {
-            const r = layers[layers.length - 1].getBoundingClientRect();
-            const h = t.getBoundingClientRect().height;
-            if (r.top >= h + 16) t.style.top = '8px';
-            else if (innerHeight - r.bottom >= h + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
-            else t.hidePopover();
+        // 12-22: over the dialog's own card they move too, or stay in sight and let taps through.
+        const o = layers[layers.length - 1] || document.querySelector('#modal-overlay:popover-open .modal');
+        if (o && t.children.length) {
+            const r = o.getBoundingClientRect(), b = t.getBoundingClientRect();
+            if (layers.length || (b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) {
+                if (r.top >= b.height + 16) t.style.top = '8px';
+                else if (innerHeight - r.bottom >= b.height + 16) { t.style.top = 'auto'; t.style.bottom = '8px'; }
+                else if (layers.length) t.hidePopover();
+                else t.classList.add('ov-toast-through');
+            }
         }
     } catch { /* no top layer */ }
 }
@@ -1622,10 +1626,13 @@ function _pasteHandOver(target) {
     location.replace(signedIn ? `${base}/auth/login?silent=1&next=${encodeURIComponent(target)}` : base + target);
 }
 
+// The address the server answered for the document in this tab (routeFromURL: an unknown address is asked of it once).
+let OV_DOC_PATH = window.location.pathname;
 function routeFromURL() {
     // Remove the server-rendered SEO prerender block once the SPA takes over (it's crawlable
     // content for no-JS scrapers; JS clients render the real interactive page instead).
     try { document.getElementById('seo-prerender')?.remove(); } catch { /* */ }
+    ovTvSync(); // ?tv=1 / ?tv=0 on an in-app move or Back turns TV mode on or off (plan 178)
     setPageTitle(null); // reset to default; per-route loaders set it once content loads
     const path = window.location.pathname;
     const segments = path.split('/').filter(Boolean);
@@ -1775,8 +1782,12 @@ function routeFromURL() {
             showNotFound();
         }
     } else {
-        // No such page. The server answers these paths 404 with this same shell
-        // (server/web/page-status.js), so keep the two lists of routes in step.
+        // No such page here. Reached by an in-app move (a link, Back), the server has not seen this address: ask it
+        // once, as a page load. It knows the pages that moved to another site (server/web/moved-pages.js: /feed,
+        // /how-it-works …) and 301s there; anything else comes back as its 404 with this same shell, and this tab
+        // then shows the page below; so does a tab that is broadcasting, in a call or playing the small player, which a
+        // page load would cut off. The server's list of routes is server/web/page-status.js: keep the two in step.
+        if (path !== OV_DOC_PATH && !_ovHoldsMedia()) { OV_DOC_PATH = path; location.replace(`${path}${location.search}${location.hash}`); return; }
         showNotFound();
     }
 }
@@ -3105,6 +3116,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Covers /popout-chat.html AND the pretty /popout/<user>[/<id>] URLs.
     if (!location.pathname.startsWith('/popout')) {
         routeFromURL();
+        // Back from paying somewhere (?purchase=…, ?sub=…): vibes.js says what came of it.
+        if (/[?&](purchase|sub)=/.test(location.search) && window.ov) ov.load('money').then(() => showCheckoutOutcome()).catch(() => {});
     }
     // Real-user timings and errors, once idle (js/ov-rum.js, server/web/rum.js).
     if (window.ov) (window.requestIdleCallback || setTimeout)(() => ov.loadScript('/js/ov-rum.js'));
@@ -3129,6 +3142,22 @@ window.addEventListener('popstate', () => {
 });
 
 
+
+// TV mode (plan 178, off by default): ?tv=1 turns it on in this browser and ?tv=0 off, on the first load and on every
+// in-app move too (routeFromURL calls this), so a ?tv=0 link or Back to one ends it without a reload. Only when it is
+// on does the "tv" feature load (remote arrows move focus, larger text; js/tv-nav.js, css/tv.css), so phones and
+// desktops are unchanged; turning it off removes .ov-tv, which every TV rule and the arrow handler require.
+function ovTvSync() {
+    const tv = new URLSearchParams(location.search).get('tv');
+    let on = tv === '1';
+    try {
+        if (tv === '1') localStorage.setItem('ov_tv', '1'); else if (tv === '0') localStorage.removeItem('ov_tv');
+        else on = localStorage.getItem('ov_tv') === '1';
+    } catch { /* storage off: only this page's ?tv=1 turns it on */ }
+    document.documentElement.classList.toggle('ov-tv', on);
+    if (on && window.ov && ov.load) ov.load('tv').catch(() => { /* in ov.diagnostics() */ });
+}
+ovTvSync();
 
 /* ── Content labels (L1): what a stream or recording carries, for Shared's ov-labels.js (each viewer's show, blur or
    hide) and as chips in words. The streamer's own content always shows to them, so it is never marked for them. ── */
