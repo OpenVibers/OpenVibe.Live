@@ -91,16 +91,31 @@ function rosterBlock(bots, settings, allowedMemories = null) {
 }
 
 /**
+ * The channel memory as saved now, read for every prompt (one row), not the worker's copy: the fold clears a withdrawn
+ * one (and its sources) only in the database, and saves a newer one there, so the worker's copy would bring the old
+ * one back. A channel without its own key inherits the admin's site-wide default (as getSettings resolves it); an
+ * explicitly cleared one stays empty. An unreadable row sends no channel memory.
+ * → { ok, memory, ids } (ids: the past-stream sources the memory was built from; the site default has none)
+ */
+async function savedChannel(userId) {
+    const ps = require('../viewers/past-streams');
+    try {
+        const cfg = await db.getChannelAiConfig(userId);
+        const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
+        const saved = await require('../viewers/settings').savedChannelMemory(raw);
+        const memory = saved.memory || '';
+        return { ok: true, memory, ids: memory && saved.own ? ps.sourceIds(raw.past_stream_ids) : [] };
+    } catch { return { ok: false, memory: '', ids: [] }; }
+}
+
+/**
  * Stored memories that cite past-stream sources (brain_json.past_stream_ids, settings_json.past_stream_ids) must
  * stop contributing as soon as a source is withdrawn (deleted write-up, hidden/out episode, private audience,
  * opt-out), and a source that cannot be settled keeps its memory out of the prompt too. A local check (no Media
- * call); the fold re-verifies fresh with Media. The channel memory itself is read here, from the saved settings, not
- * from the worker's copy: the fold clears a withdrawn one (and its sources) only in the database, so the worker's copy
- * would bring it back. A channel without its own key inherits the admin's site-wide default (as getSettings resolves
- * it); an explicitly cleared one stays empty. An unreadable row sends no channel memory.
+ * call); the fold re-verifies fresh with Media. `channel` is savedChannel's answer.
  * → { allowedBots: Set(bot id) | null, channelAllowed, channelMemory, settled }
  */
-async function trustedMemories(userId, bots, settings) {
+async function trustedMemories(userId, bots, channel) {
     const ps = require('../viewers/past-streams');
     const botIds = new Map();
     const wanted = new Set();
@@ -110,34 +125,28 @@ async function trustedMemories(userId, bots, settings) {
         botIds.set(b.id, ids);
         for (const id of ids) wanted.add(id);
     }
-    let channelIds = [];
-    let channelMemory = '';
-    let settled = true;
-    try {
-        const cfg = await db.getChannelAiConfig(userId);
-        const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
-        const saved = await require('../viewers/settings').savedChannelMemory(raw);
-        channelMemory = saved.memory;
-        // The site-wide default is the admin's text, not built from this channel's past streams: no sources to check.
-        channelIds = channelMemory && saved.own ? ps.sourceIds(raw.past_stream_ids) : [];
-        for (const id of channelIds) wanted.add(id);
-    } catch { channelIds = []; channelMemory = ''; settled = false; }
+    const settled = Boolean(channel && channel.ok);
+    const channelMemory = settled ? channel.memory : '';
+    const channelIds = settled ? channel.ids : [];
+    for (const id of channelIds) wanted.add(id);
     if (!wanted.size) return { allowedBots: null, channelAllowed: true, channelMemory, settled };
     let status;
     try { status = await ps.sourceStatus(userId, [...wanted], { localOnly: true }); } catch { status = null; }
     if (!status) status = { eligible: new Set(), withdrawn: new Set(), unknown: new Set(wanted) };
-    if (status.unknown.size) settled = false;
     const allowedBots = new Set();
     for (const [id, ids] of botIds) if (ps.memoryStatus(ids, status) === 'eligible') allowedBots.add(id);
     const channelAllowed = !channelIds.length || ps.memoryStatus(channelIds, status) === 'eligible';
-    return { allowedBots, channelAllowed, channelMemory: channelAllowed ? channelMemory : '', settled };
+    return { allowedBots, channelAllowed, channelMemory: channelAllowed ? channelMemory : '', settled: settled && !status.unknown.size };
 }
 
 /** How long the memory check above is reused with the cached prefix (a withdrawal reaches live prompts within it). */
 const MEMORY_CHECK_MS = 60 * 1000;
-/** What the memory check depends on: the channel, its memory, and each bot's id and recorded sources. */
-function memoryCheckKey(userId, bots, settings) {
-    const parts = [String(userId), hash(String((settings && settings.channel_memory) || ''))];
+/**
+ * What the memory check depends on: the channel, its saved memory and that memory's sources (read fresh for every
+ * prompt, so a cleared, replaced or newly inherited memory is a new key at once), and each bot's id and recorded sources.
+ */
+function memoryCheckKey(userId, bots, channel) {
+    const parts = [String(userId), channel && channel.ok ? `${hash(channel.memory)}:${JSON.stringify(channel.ids)}` : 'unread'];
     for (const b of bots || []) {
         let brain = {}; try { brain = JSON.parse(b.brain_json || '{}'); } catch { /* */ }
         parts.push(`${b.id}:${JSON.stringify(brain.past_stream_ids == null ? null : brain.past_stream_ids)}`);
@@ -149,11 +158,12 @@ function memoryCheckKey(userId, bots, settings) {
  * same, for at most MEMORY_CHECK_MS (and never longer than the prefix itself); cleared with the prefix. An unsettled
  * answer (a failed read) is not reused.
  */
-async function memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs) {
-    const key = memoryCheckKey(userId, bots, settings);
+async function memoriesFor(userId, bots, cacheHolder, maxAgeMs) {
+    const channel = await savedChannel(userId);
+    const key = memoryCheckKey(userId, bots, channel);
     const prev = cacheHolder && cacheHolder.stable && cacheHolder.stable.memories;
     if (prev && prev.key === key && Date.now() - prev.at < Math.min(maxAgeMs, MEMORY_CHECK_MS)) return prev;
-    const value = await trustedMemories(userId, bots, settings);
+    const value = await trustedMemories(userId, bots, channel);
     return { key, at: Date.now(), value, cacheable: value.settled };
 }
 function rulesBlock(settings) {
@@ -181,7 +191,7 @@ async function runningBitsBlock(userId) {
  * Cached on `cacheHolder.stable` until its inputs' hash changes or maxAgeMs elapses.
  */
 async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null, maxAgeMs = 10 * 60 * 1000 }) {
-    const checked = await memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs);
+    const checked = await memoriesFor(userId, bots, cacheHolder, maxAgeMs);
     const memories = checked.value;
     const safeSettings = { ...settings, channel_memory: memories.channelAllowed ? (memories.channelMemory || '') : '' };
     const text = [
