@@ -74,6 +74,46 @@ function fakePage({ tv = true, href = 'https://openvibe.live/@ann', qr = OVQR, l
 }
 const tick = () => new Promise((r) => setImmediate(r));
 
+// The stylesheets as the browser reads them: each rule's declarations, and a value worked out to px for a window of a
+// given size (var() from :root.ov-tv and the page's own custom properties, calc, max, min; px, rem, vw, vh).
+const TV_CSS = fs.readFileSync(path.join(PUB, 'css', 'tv.css'), 'utf8');
+const STYLE_CSS = fs.readFileSync(path.join(PUB, 'css', 'style.css'), 'utf8');
+function rulesOf(css) {
+    const out = {};
+    for (const m of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        const decls = {};
+        for (const d of m[2].split(';')) {
+            const i = d.indexOf(':');
+            if (i > 0) decls[d.slice(0, i).trim()] = d.slice(i + 1).trim();
+        }
+        for (const sel of m[1].split(/,(?![^()]*\))/)) out[sel.trim()] = Object.assign(out[sel.trim()] || {}, decls);
+    }
+    return out;
+}
+function px(value, { rem, vw, vh, vars = {} }) {
+    let v = String(value);
+    for (let i = 0; i < 20 && v.includes('var('); i++) {
+        v = v.replace(/var\((--[\w-]+)(?:,\s*([^()]*(?:\([^()]*\))?[^()]*))?\)/, (_, name, fb) => {
+            if (name in vars) return vars[name];
+            assert.ok(fb !== undefined, `${name} is not set and has no fallback`);
+            return fb;
+        });
+    }
+    const js = v.replace(/\bcalc\(/g, '(').replace(/\bmax\(/g, 'Math.max(').replace(/\bmin\(/g, 'Math.min(')
+        .replace(/(\d*\.?\d+)(px|rem|vw|vh)\b/g, (_, n, u) => `(${n}*${{ px: 1, rem, vw: vw / 100, vh: vh / 100 }[u]})`);
+    assert.match(js, /^[\d\s.()*+\-/,Mathmaxin]+$/, `a value this test can work out: ${value}`);
+    return Function(`return (${js});`)();
+}
+// TV mode's root size (tv.css: 125 %, 150 % from 1600 px wide, times the person's Display text size) for a window.
+function tvWindow(vw, vh, scale = 1, extra = {}) {
+    const rem = 16 * (vw >= 1600 ? 1.5 : 1.25) * scale;
+    const root = rulesOf(TV_CSS)[':root.ov-tv'];
+    const vars = { ...extra };
+    for (const [k, val] of Object.entries(root)) if (k.startsWith('--')) vars[k] = val;
+    return { rem, vw, vh, vars };
+}
+const TV_WINDOWS = [[1920, 1080, 1], [1280, 720, 1], [3840, 2160, 1], [1920, 1080, 1.5], [1280, 720, 0.875], [960, 540, 1]];
+
 (async () => {
     await check('the link is the page\'s address only: no query, no #part, so no sign-in token and no ?tv=1', () => {
         assert.strictEqual(handoff.handoffUrl('https://openvibe.live/@ann?token=hbt_abc&tv=1#access_token=eyJx.y.z'), 'https://openvibe.live/@ann');
@@ -258,6 +298,77 @@ const tick = () => new Promise((r) => setImmediate(r));
         assert.deepStrictEqual(loads, []);
     });
 
+    await check('Global Chat\'s button never covers Phone: they stand side by side in the corner at every TV size', () => {
+        // style.css's .floating-chat-fab: fixed in the bottom right, drawn above Phone (z-index 9998 against 900).
+        const fab = rulesOf(STYLE_CSS)['.floating-chat-fab'];
+        assert.strictEqual(fab.position, 'fixed');
+        const btn = rulesOf(TV_CSS)[':root.ov-tv .ov-tv-handoff-btn'];
+        assert.ok(Number(fab['z-index']) > Number(btn['z-index']), 'the chat button is the one on top, so Phone must keep out of its way');
+        for (const [w, h, scale] of TV_WINDOWS) {
+            const win = tvWindow(w, h, scale);
+            const fabLeft = px(fab.right, win) + px(fab.width, win);   // its left edge, from the window's right
+            const fabTop = px(fab.bottom, win) + px(fab.height, win);
+            const right = px(btn.right, win), bottom = px(btn.bottom, win);
+            assert.ok(right >= fabLeft + 8 || bottom >= fabTop + 8,
+                `${w}x${h} at ${scale}x: Phone ends ${right} px from the right edge, the chat button reaches ${fabLeft} px (and up to ${fabTop} px)`);
+        }
+    });
+
+    await check('the Phone button is a 44 px target that its glyph and word fit in, at every TV size', () => {
+        const btn = rulesOf(TV_CSS)[':root.ov-tv .ov-tv-handoff-btn'];
+        assert.strictEqual(btn['box-sizing'], 'border-box');
+        assert.strictEqual(btn['white-space'], 'nowrap', 'the word never wraps out of the pill');
+        for (const [w, h, scale] of TV_WINDOWS) {
+            const win = tvWindow(w, h, scale);
+            const height = px(btn.height, win);
+            assert.ok(height >= 44, `${w}x${h} at ${scale}x: ${height} px tall`);
+            assert.ok(height - 2 >= Math.max(24, win.rem * Number(btn['line-height'])), `${w}x${h} at ${scale}x: the 24 px glyph and one line of text fit`);
+        }
+    });
+
+    await check('the page ends a strip lower in TV mode, so its last row (the footer\'s links) scrolls clear of both buttons', () => {
+        const body = rulesOf(TV_CSS)[':root.ov-tv body'];
+        assert.ok(body && body['padding-bottom'], 'TV mode keeps room at the end of the page');
+        const btn = rulesOf(TV_CSS)[':root.ov-tv .ov-tv-handoff-btn'];
+        const fab = rulesOf(STYLE_CSS)['.floating-chat-fab'];
+        for (const [w, h, scale] of TV_WINDOWS) {
+            const win = tvWindow(w, h, scale);
+            const room = px(body['padding-bottom'], win);
+            const phoneTop = px(btn.bottom, win) + px(btn.height, win);
+            const fabTop = px(fab.bottom, win) + px(fab.height, win);
+            assert.ok(room >= Math.max(phoneTop, fabTop) + 8, `${w}x${h} at ${scale}x: ${room} px of room under a ${phoneTop} px tall corner`);
+        }
+    });
+
+    await check('on a phone\'s width (?tv=1 there too) Phone stands on Shared\'s app bar, and the page keeps the bar\'s room', () => {
+        // appbar.css sets --ovnav-appbar-h only while its bar shows (z-index 9990, at the bottom edge).
+        const btn = rulesOf(TV_CSS)[':root.ov-tv .ov-tv-handoff-btn'];
+        const body = rulesOf(TV_CSS)[':root.ov-tv body'];
+        const phoneRoom = rulesOf(STYLE_CSS)['html.ov-has-appbar body'];   // style.css: the bar plus the chat button's place
+        assert.ok(phoneRoom && /--ovnav-appbar-h/.test(phoneRoom['padding-bottom']));
+        for (const bar of ['58px', '92px']) {
+            const win = tvWindow(390, 844, 1, { '--ovnav-appbar-h': bar });
+            const barH = parseFloat(bar);
+            assert.ok(px(btn.bottom, win) >= barH + 8, `Phone clears a ${bar} bar`);
+            assert.ok(px(body['padding-bottom'], win) >= px(phoneRoom['padding-bottom'], win), 'TV mode\'s strip never takes away the room style.css keeps for the bar');
+        }
+        const noBar = tvWindow(1920, 1080);
+        assert.strictEqual(px(btn.bottom, noBar), px('max(1rem, 3vh)', noBar), 'without the bar, nothing is added');
+    });
+
+    await check('the code\'s dialog is centred: style.css\'s margin reset would pin a modal dialog to the top left', () => {
+        // The reset (style.css: *, *::before, *::after { margin: 0 }) takes the browser's auto margins that centre a
+        // modal <dialog>, so the dialog's own rule must give them back.
+        const reset = rulesOf(STYLE_CSS)['*'];
+        assert.ok(reset && reset.margin === '0', 'the reset this guards against is still there');
+        const dlg = rulesOf(TV_CSS)[':root.ov-tv .ov-tv-handoff'];
+        assert.strictEqual(dlg.margin, 'auto');
+        for (const [w, h, scale] of TV_WINDOWS) {
+            const win = tvWindow(w, h, scale);
+            assert.ok(px(dlg.width, win) <= w - 16 && px(dlg['max-height'], win) <= h - 16, `${w}x${h} at ${scale}x: it fits the window`);
+        }
+    });
+
     await check('wiring: part of the opt-in tv feature, ov-qr.js from Shared on the first press, no route loads either', () => {
         const reg = JSON.parse(fs.readFileSync(path.join(PUB, 'features.json'), 'utf8'));
         assert.ok(reg.features.tv.js.includes('/js/tv-handoff.js'));
@@ -265,11 +376,8 @@ const tick = () => new Promise((r) => setImmediate(r));
         for (const r of reg.routes) assert.ok(!r.features.includes('tv') && !r.features.includes('tv-qr'), `route ${r.path}`);
         const index = fs.readFileSync(path.join(PUB, 'index.html'), 'utf8');
         assert.ok(!index.includes('tv-handoff.js'), 'not an eager tag');
-        const css = fs.readFileSync(path.join(PUB, 'css', 'tv.css'), 'utf8');
-        for (const cls of ['.ov-tv-handoff-btn', '.ov-tv-handoff-close']) {
-            const rule = css.slice(css.indexOf(`:root.ov-tv ${cls} {`)).split('}')[0];
-            assert.match(rule, /min-height: 44px/, `${cls} is a 44 px target`);
-        }
+        const close = rulesOf(TV_CSS)[':root.ov-tv .ov-tv-handoff-close'];
+        assert.strictEqual(close['min-height'], '44px', 'Close is a 44 px target');
         assert.ok(!fs.readFileSync(path.join(PUB, 'js', 'tv-handoff.js'), 'utf8').includes('function matrix'), 'the QR maker is Shared\'s, not a copy');
     });
 
