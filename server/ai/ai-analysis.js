@@ -8,6 +8,7 @@
  * cap. Token usage + cost are recorded to `ai_usage` for the admin cost breakdown.
  */
 const db = require('../db/database');
+const { shownCategory } = require('../streaming/category');
 
 async function b(k) { const v = await db.getSetting(k); return v === true || v === 'true' || v === 1 || v === '1'; }
 async function num(k, d) { const v = parseFloat(await db.getSetting(k)); return Number.isFinite(v) ? v : d; }
@@ -124,9 +125,9 @@ async function generateStreamerOverview(userId) {
     if (!memLines.length && !vods.length && !summarized.length) return null;
 
     const o = await aiService.structured('live.streamer.overview', {
-        streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: (channel?.ai_category || channel?.category) ? String(channel.ai_category || channel.category) : undefined, category_inferred: Boolean(channel?.ai_category) },
+        streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: shownCategory(channel).category || undefined, category_inferred: shownCategory(channel).inferred },
         memories: memLines,
-        vods: vods.map(v => ({ title: String(v.title || 'Untitled VOD').slice(0, 300), category: (v.ai_category || v.category) ? String(v.ai_category || v.category) : undefined })),
+        vods: vods.map(v => ({ title: String(v.title || 'Untitled VOD').slice(0, 300), category: shownCategory(v).category || undefined })),
         pastes: summarized.map(p => ({ title: String(p.title || 'paste').slice(0, 300), summary: String(p.ai_summary).slice(0, 600) })),
     }, {
         target: { service: 'live', type: 'user', id: String(userId) }, meter: { kind: 'streamer_overview', role: 'legacy' },
