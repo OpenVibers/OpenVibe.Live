@@ -183,10 +183,15 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const checked = await memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs);
     const memories = checked.value;
     const safeSettings = memories.channelAllowed ? settings : { ...settings, channel_memory: '' };
-    const senses = !stream || (await localOnly.allowsNow(stream.user_id, 'hear') && await localOnly.allowsNow(stream.user_id, 'see'));
+    // The session's AI title, overview and inferred category are a rollup of frame descriptions and speech: they enter
+    // only while both senses are in use (a sense set to off/Never is not named as sent) and allowed now.
+    const senses = !stream || (localOnly.inUse('hear', settings) && localOnly.inUse('see', settings)
+        && await localOnly.allowsNow(stream.user_id, 'hear') && await localOnly.allowsNow(stream.user_id, 'see'));
+    const session = sessionBlock(stream, { senses });
+    const rollup = senses && !!stream && session !== sessionBlock(stream, { senses: false });
     const text = [
         await streamerBlock(userId),
-        sessionBlock(stream, { senses }),
+        session,
         `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings, memories.allowedBots)}`,
         rulesBlock(safeSettings),
         await runningBitsBlock(userId),
@@ -195,9 +200,10 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const keep = checked.cacheable === false ? null : checked;
     if (cacheHolder && cacheHolder.stable && cacheHolder.stable.hash === h && Date.now() - cacheHolder.stable.at < maxAgeMs) {
         cacheHolder.stable.memories = keep;
+        cacheHolder.stable.carries = rollup ? ['hear', 'see'] : [];
         return cacheHolder.stable;
     }
-    const out = { text, hash: h, at: Date.now(), memories: keep };
+    const out = { text, hash: h, at: Date.now(), memories: keep, carries: rollup ? ['hear', 'see'] : [] };
     if (cacheHolder) cacheHolder.stable = out;
     return out;
 }
@@ -232,8 +238,11 @@ async function heardBlock(stream, settings) {
     return { text, ageMs, count: speech.length, sounds: uniqSounds, latestSound: heardSounds.length ? heardSounds[heardSounds.length - 1] : null };
 }
 
-async function seenBlock(stream) {
+// settings: the channel's AI viewer settings; with vision_policy 'off' ("Never") no frame description enters, so the
+// panel's words (local-only.describe) can leave pictures unnamed. Without settings (wantFreshFrame) only the switch applies.
+async function seenBlock(stream, settings = null) {
     if (!stream) return { text: '', ageMs: null, memoryId: null, tags: [] };
+    if (settings && !localOnly.inUse('see', settings)) return { text: '', ageMs: null, memoryId: null, tags: [], off: true };
     if (!await localOnly.allowsNow(stream.user_id, 'see')) return { text: '', ageMs: null, memoryId: null, tags: [], resting: true };
     let m = null;
     try { m = await db.getLatestStreamMemory(stream.id); } catch { m = null; }
@@ -318,7 +327,7 @@ function viewerCountOf(stream) {
  */
 async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null }) {
     const heard = await heardBlock(stream, settings);
-    const seen = await seenBlock(stream);
+    const seen = await seenBlock(stream, settings);
     const chat = await chatDelta(userId, sinceChatId, { botNames });
     const mood = moodBlock();
     const threads = await threadsBlock(userId, settings.max_open_threads || 3);
@@ -351,7 +360,17 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
         delta: { newChat: chat.lines.filter(l => !l.isBot).length, newChatAll: chat.lines.length, speechLines: heard.count, memoryId: seen.memoryId, latestSound: heard.latestSound },
         sources: { heardAgeMs: heard.ageMs, seenAgeMs: seen.ageMs, seenMemoryId: seen.memoryId, chatLines: chat.lines.length, people: people.length, threads: threads.rows.length, mood: !!mood },
         chatLines: chat.lines, threads: threads.rows,
+        // The senses whose text is in this tail: the run's "Nothing leaves this computer" fence refuses it once on.
+        carries: carriedBy(heard, seen),
     };
+}
+
+/** The senses a heardBlock / seenBlock pair put in a prompt (ai-run.js refuses them once the switch is on). */
+function carriedBy(heard, seen) {
+    const out = [];
+    if (heard && (heard.text || (heard.sounds && heard.sounds.length) || heard.latestSound)) out.push('hear');
+    if (seen && seen.text) out.push('see');
+    return out;
 }
 
 /**
@@ -372,4 +391,4 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = 
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, volatileTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };

@@ -171,7 +171,8 @@
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings } });
             _cfg = { ..._cfg, ...data };
             const st = $('aiv-save-state'); if (st) { st.textContent = 'Saved ✓'; setTimeout(() => { if (st.textContent === 'Saved ✓') st.textContent = ''; }, 2500); }
-            renderStatus(data.status, data.budget);
+            // The words follow the senses, the voice and PowerChat: a setting saved here changes what still leaves.
+            renderStatus(data.status, data.budget); renderLocal();
             if (settings.activity && settings.activity !== 'custom' && data.settings) { const el = $('aivs-lines_per_min'); if (el) { el.value = data.settings.lines_per_min; const v = $('aivs-lines_per_min-val'); if (v) v.textContent = data.settings.lines_per_min; } }
         } catch (e) { toast(e.message || 'Save failed', 'error'); }
     }

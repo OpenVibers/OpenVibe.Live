@@ -69,7 +69,7 @@ console.warn = () => {};
 
     const stream = { id: 98110, user_id: U, started_at: new Date(Date.now() - 5000).toISOString(), title: 'test' };
     const allOn = { hear_enabled: true, hear_window_sec: 90, vision_policy: 'when_addressed', tts_enabled: true, powerchat_forward: true, max_open_threads: 3, lines_per_tick: 3 };
-    const plan = (provider) => director.plan({ stableText: 's', volatileText: 'v', provider, ownerUserId: U });
+    const plan = (provider, carries) => director.plan({ stableText: 's', volatileText: 'v', provider, ownerUserId: U, carries });
     const tail = () => context.volatileTail({ userId: U, stream, settings: allOn, sinceChatId: 0 });
     const bot = { id: 1, username: 'botty', persona_json: '{}' };
     const post = async () => { delivered.length = 0; forwarded.length = 0; await poster.post({ streamId: stream.id, userId: U, settings: allOn }, bot, 'hello'); await new Promise((r) => setImmediate(r)); };
@@ -110,11 +110,14 @@ console.warn = () => {};
     assert.deepStrictEqual(d1.resting, ['Hearing the stream', 'Looking at the screen', 'Reading lines aloud', 'Lines on your PowerChat overlay']);
     assert.ok(/Resting so nothing leaves: Hearing the stream, .* and Lines on your PowerChat overlay\./.test(d1.resting_sentence), d1.resting_sentence);
     assert.strictEqual((await budget.budgetStatus(U)).active, true, 'their computer may think');
-    runs.length = 0; await plan(SUBJECT);
-    assert.deepStrictEqual(runs.map((r) => r.credential), [SUBJECT.credentialSubject], 'the run goes to their own computer');
-    runs.length = 0; await plan(null);
-    assert.strictEqual(runs.length, 0, 'a stale snapshot asking for the site AI is skipped');
     t = await tail();
+    assert.deepStrictEqual(t.carries, [], 'a tail built with the switch on carries no sense');
+    runs.length = 0; await plan(SUBJECT, t.carries);
+    assert.deepStrictEqual(runs.map((r) => r.credential), [SUBJECT.credentialSubject], 'the run goes to their own computer');
+    runs.length = 0; await plan(null, t.carries);
+    assert.strictEqual(runs.length, 0, 'a stale snapshot asking for the site AI is skipped');
+    runs.length = 0; await plan(SUBJECT);
+    assert.strictEqual(runs.length, 0, 'a caller that does not say what its prompt carries counts as carrying the senses');
     assert.ok(!t.text.includes('my secret plans') && !t.text.includes('passport'), 'no speech to text or picture in the context');
     assert.ok(!t.text.includes('Heard on stream'), 'no empty hearing line either');
     assert.strictEqual(t.delta.memoryId, null); assert.ok(!t.delta.latestSound);
@@ -137,7 +140,7 @@ console.warn = () => {};
     assert.ok(/not your computer/.test(localOnly.describe(await db.getChannelAiConfig(U), allOn).resting_sentence));
     await setCfg({ use_shared_key: 0, byo_in_ai: 1 }, { byo: { provider: 'openai' }, local_only: true });
     assert.strictEqual((await budget.budgetStatus(U)).reason, 'local_only');
-    runs.length = 0; await plan(SUBJECT);
+    runs.length = 0; await plan(SUBJECT, []);
     assert.strictEqual(runs.length, 0, 'their cloud key is skipped too');
 
     // ── Changed while it waited: turned on after the checks, before the request leaves.
@@ -149,12 +152,129 @@ console.warn = () => {};
     // A late PowerChat callback after the switch went on sends nothing.
     await setCfg({}, {});
     forwarded.length = 0;
-    delivery.after = (v, fn) => { setTimeout(() => fn(v), 20); };
+    let arrive = null;
+    delivery.after = (v, fn) => { arrive = () => fn(v); };
     await poster.post({ streamId: stream.id, userId: U, settings: allOn }, bot, 'later');
     await setCfg({}, { local_only: true });
-    await new Promise((r) => setTimeout(r, 60));
+    await arrive();
     assert.deepStrictEqual(forwarded, [], 'checked again when the chat id arrives');
     delivery.after = (v, fn) => fn(v);
+
+    // ── Changed while it waited, on their own computer: speech and frame text taken into the prompt while the switch
+    // was off never leave once it is on, whichever path built the prompt (tick, fast reply, preview).
+    const engine = require('../server/ai/viewers/engine');
+    const roster = require('../server/ai/viewers/roster');
+    const live = { ...stream, is_live: 1 };
+    db.getStreamById = async () => live;
+    db.getLiveStreamsByUserId = async () => [live];
+    roster.ensureRoster = async () => [bot];
+    chatReads.channelMaxIdPeek = async () => 0;
+    chatReads.channelMaxId = async () => 0;
+    poster.log = async () => {};
+    engine._isCurrent = () => true;
+    engine._stillOwned = async () => true;
+    engine._killActive = async () => false;
+    engine._aiGuard = () => async () => true;
+    engine._maybeVision = async () => {};
+    engine._scheduleTick = () => {};
+    engine._acceptPlan = async () => 0;
+    engine.activeBots = (w) => w.bots;
+    const worker = () => ({ streamId: stream.id, userId: U, stream: live, cfg: { use_shared_key: 0 }, settings: { ...allOn, react_to_scene_changes: false, react_to_sounds: false, director_interval_sec: 30, idle_interval_sec: 60, mention_fast_path_sec: 0, max_words: 18 },
+        bots: [bot], intents: [{ kind: 'streamer', text: 'answer me', soft: false }], scheduler: { botShare: () => 0, pending: () => 0, enqueue() {} }, stats: { ticks: 0, cost: 0, skips: 0 },
+        lastChatId: 0, lastVolatileHash: null, lastTickAt: 0, lastRealInputAt: Date.now(), recentLines: [], botLines: new Map(), nextTickAt: null });
+    engine._providerFor = async () => SUBJECT;
+    const paths = {
+        tick: () => engine._tick(worker()),
+        'fast reply': () => engine._fastPath(worker(), { line: 'hey chat', bots: [], replyTo: 'localai', msgId: 1 }),
+        preview: () => engine.preview(U),
+    };
+    const SEE = { byo: NODE, vision_policy: 'when_addressed', hear_enabled: true };
+    for (const [name, run] of Object.entries(paths)) {
+        await setCfg({ enabled: 1, use_shared_key: 0, byo_in_ai: 1 }, SEE);
+        runs.length = 0; await run();
+        assert.strictEqual(runs.length, 1, `${name}: switch off, their computer answers`);
+        assert.ok(JSON.stringify(runs[0].input).includes('passport'), `${name}: the prompt holds the frame text`);
+        duringRun = async () => { await setCfg({}, { ...SEE, local_only: true }); };
+        await setCfg({}, SEE);
+        runs.length = 0; await run();
+        duringRun = null;
+        assert.strictEqual(runs.length, 0, `${name}: turned on after the frame text entered the prompt, the prompt does not leave`);
+        // Turned on between building the prompt and the run's first check: refused before the request too.
+        await setCfg({}, SEE);
+        const realPlan = director.plan; const realReply = director.quickReply;
+        director.plan = async (a) => { await setCfg({}, { ...SEE, local_only: true }); return realPlan(a); };
+        director.quickReply = async (a) => { await setCfg({}, { ...SEE, local_only: true }); return realReply(a); };
+        runs.length = 0;
+        try { await run(); } finally { director.plan = realPlan; director.quickReply = realReply; }
+        assert.strictEqual(runs.length, 0, `${name}: turned on before the run, the already-built prompt does not leave`);
+        // With the switch on from the start the prompt has no sense text, and their computer still answers.
+        runs.length = 0; await run();
+        assert.strictEqual(runs.length, 1, `${name}: switch on, their computer still answers`);
+        assert.ok(!/passport|secret plans/.test(JSON.stringify(runs[0].input)), `${name}: and the prompt has no sense text`);
+    }
+
+    // ── A sense set to off is not named, and none of its text reaches a prompt (switch off, every path).
+    const NEVER = { ...allOn, vision_policy: 'off' };
+    const DEAF = { ...allOn, hear_enabled: false };
+    for (const [label, cfgSettings] of [['vision Never', { vision_policy: 'off', hear_enabled: true }], ['hearing off', { hear_enabled: false, vision_policy: 'when_addressed' }]]) {
+        await setCfg({ enabled: 1, use_shared_key: 1, byo_in_ai: 0 }, cfgSettings);
+        const sOff = label === 'vision Never' ? NEVER : DEAF;
+        const words = localOnly.describe(await db.getChannelAiConfig(U), sOff).sentence;
+        const vt = await context.volatileTail({ userId: U, stream, settings: sOff, sinceChatId: 0 });
+        const sp = (await context.stablePrefix({ userId: U, stream: seenStream, bots: [], settings: sOff })).text;
+        const fs2 = await context.seenBlock(stream, sOff);
+        if (label === 'vision Never') {
+            assert.ok(!words.includes('pictures'), 'Never: the words leave pictures out');
+            assert.ok(!vt.text.includes('passport') && !vt.carries.includes('see'), `Never: no frame text in the tail: ${vt.text}`);
+            assert.strictEqual(fs2.text, '', 'Never: the fast reply\'s screen line is empty');
+            assert.ok(vt.text.includes('my secret plans'), 'hearing still works');
+        } else {
+            assert.ok(!words.includes('speech to text'), 'hearing off: the words leave speech to text out');
+            assert.ok(!vt.text.includes('my secret plans') && !vt.carries.includes('hear'), 'hearing off: no speech in the tail');
+        }
+        assert.ok(!sp.includes('a desk with a passport') && !sp.includes('The passport reveal') && !sp.includes('judged from the stream itself'), `${label}: no frame or speech rollup in the stable prefix: ${sp}`);
+        assert.ok(sp.includes('Stream title: "test"'), `${label}: the streamer's own title stays`);
+        // Through the engine: preview, tick and the fast reply send no frame text with vision Never.
+        if (label === 'vision Never') {
+            const wN = () => { const w = worker(); w.settings = { ...w.settings, vision_policy: 'off' }; return w; };
+            engine._providerFor = async () => null;
+            for (const [name, run] of Object.entries({ tick: () => engine._tick(wN()), 'fast reply': () => engine._fastPath(wN(), { line: 'hey chat', bots: [], replyTo: 'localai', msgId: 1 }), preview: () => engine.preview(U) })) {
+                runs.length = 0; await run();
+                assert.strictEqual(runs.length, 1, `${name} ran`);
+                assert.ok(!JSON.stringify(runs[0].input).includes('passport'), `${name}: Never sends no frame text: ${JSON.stringify(runs[0].input).slice(0, 300)}`);
+            }
+            engine._providerFor = async () => SUBJECT;
+        }
+    }
+
+    // ── The panel: a setting saved in the dashboard (PowerChat here) refreshes what still leaves, without a reload.
+    {
+        const vm = require('vm');
+        const el = (id) => ({ id, textContent: '', hidden: true, checked: false, disabled: false, style: {}, value: '', classList: { toggle() {}, add() {}, remove() {}, contains: () => false } });
+        const els = new Map(['aiv-local', 'aiv-local-sends', 'aiv-local-only', 'aiv-local-rests', 'aiv-save-state', 'aiv-status-pill'].map((id) => [id, el(id)]));
+        const timers = [];
+        const puts = [];
+        await setCfg({ enabled: 1, use_shared_key: 0, byo_in_ai: 1 }, { byo: NODE, powerchat_forward: false });
+        const before = localOnly.describe(await db.getChannelAiConfig(U), await settingsMod.getSettings(U));
+        await setCfg({}, { byo: NODE, powerchat_forward: true });
+        const after = localOnly.describe(await db.getChannelAiConfig(U), await settingsMod.getSettings(U));
+        assert.ok(!before.sentence.includes('PowerChat') && after.sentence.includes('PowerChat'));
+        const win = {};
+        const sandbox = {
+            window: win, console, JSON, Math, Date, Object, Array, String, Number, Promise, Set, Map,
+            document: { getElementById: (id) => els.get(id) || null, querySelectorAll: () => [], querySelector: () => null },
+            setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+            api: async (url, o) => { puts.push(o && o.body); return { settings: { powerchat_forward: true }, local_ai: after, status: {}, budget: {} }; },
+            toast: () => {}, confirm: () => true,
+        };
+        sandbox.window = sandbox; vm.createContext(sandbox);
+        vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public/js/ai-viewers.js'), 'utf8'), sandbox);
+        els.get('aiv-local-sends').textContent = before.sentence;
+        sandbox.aivSet('powerchat_forward', true);
+        await timers.shift()();
+        assert.strictEqual(JSON.stringify(puts[0]), JSON.stringify({ settings: { powerchat_forward: true } }), 'the setting is saved');
+        assert.strictEqual(els.get('aiv-local-sends').textContent, after.sentence, 'the words now name PowerChat');
+    }
 
     // ── An error is not "off": a config that cannot be read refuses every step.
     await setCfg({ use_shared_key: 1 }, {});

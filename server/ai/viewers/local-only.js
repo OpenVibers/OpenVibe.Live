@@ -3,13 +3,17 @@
  * "Nothing leaves this computer" (settings_json.local_only, off by default; change list 10).
  *
  * STEPS is every step of an AI viewer job that reaches a server. Each gate reads it right before its send:
- *   think      viewers/ai-run.js viewerRun (director plan, fast reply, memory fold, clone brief), budget.budgetStatus
+ *   think      viewers/ai-run.js viewerRun (director plan, fast reply, memory fold, clone brief), budget.budgetStatus;
+ *              a prompt that carries speech or frame text says so (carries: ['hear', 'see']) and is refused once the
+ *              switch is on, even on the person's own computer: it was built while those senses were allowed
  *   hear       context.heardBlock (the live transcript and sounds put in the context)
  *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision);
  *              with hear, context.stablePrefix (the session's AI title, overview and inferred category)
  *   voice      poster.post (Chat speaks the line)
  *   powerchat  poster.forwardToPowerChat
- * and the dashboard's words are made from the same table (describe), so the panel cannot name a step the gates
+ * A sense the streamer turned off (hear_enabled false, vision_policy 'off') is out of use (inUse): the context leaves its
+ * text out, so the words below can leave it unnamed.
+ * The dashboard's words are made from the same table (describe), so the panel cannot name a step the gates
  * do not know. test/ai-viewers-local-only.test.js fails when a new outbound call in the AI viewers is not one of them.
  *
  * With the switch on, a step runs only when it can run on the person's own computer: thinking, when their AI source is
@@ -63,12 +67,22 @@ async function allowsNow(userId, key) {
     return allows(key, await _read(userId));
 }
 
-/** A model run: with the switch on, only on the person's own credential while their AI source is their computer. */
-async function allowsRunNow(userId, ownCredential) {
+/** Is this step in use under these settings? An unknown step is (so its data is never assumed absent). */
+function inUse(key, settings) {
+    const step = BY_KEY.get(key);
+    return !step || !!step.inUse(settings || {});
+}
+
+/**
+ * A model run: with the switch on, only on the person's own credential while their AI source is their computer, and
+ * only when the prompt carries no step that may not leave (carries: the step keys whose data is in the input).
+ */
+async function allowsRunNow(userId, ownCredential, carries = []) {
     if (userId == null) return true;
     const cfg = await _read(userId);
     if (!switchOn(cfg)) return true;
-    return !!ownCredential && allows('think', cfg);
+    if (!ownCredential || !allows('think', cfg)) return false;
+    return (carries || []).every((key) => allows(key, cfg));
 }
 
 function _list(parts) {
@@ -95,4 +109,4 @@ function describe(cfg, settings = {}) {
     return { on, source, still_sent: stillSent, resting, sentence, resting_sentence: restingSentence };
 }
 
-module.exports = { STEPS, sourceOf, switchOn, allows, allowsNow, allowsRunNow, describe };
+module.exports = { STEPS, sourceOf, switchOn, allows, inUse, allowsNow, allowsRunNow, describe };
