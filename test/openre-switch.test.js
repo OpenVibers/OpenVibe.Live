@@ -396,6 +396,21 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
     assert.strictEqual(await post(personalCh.videoPort, 'personalkey601'), 404, "JSMPEG: the owner's personal key is refused while a slot is on OpenRestream");
     assert.strictEqual(await post(liveCh.videoPort, 'jsmpeglive707'), 200, 'JSMPEG: a Live slot is admitted');
     assert.strictEqual(await post(liveCh.audioPort, 'jsmpeglive707'), 200);
+    // The authority cannot be read: the JSMPEG relay refuses, so a slot that may be OpenRestream's is never ingested
+    // twice (it used to admit the key holder). The other publishers keep their answer.
+    const realSlotByKey = db.getManagedStreamByStreamKey;
+    db.getManagedStreamByStreamKey = async () => { throw new Error('database unavailable'); };
+    try {
+        assert.strictEqual(await post(liveCh.videoPort, 'jsmpeglive707'), 404, 'JSMPEG: a slot lookup that fails refuses');
+        assert.strictEqual(await post(liveCh.audioPort, 'jsmpeglive707'), 404);
+    } finally { db.getManagedStreamByStreamKey = realSlotByKey; }
+    const realGet = db.get;
+    db.get = async (sql, params) => { if (/ingest_authority = 'openre'/.test(sql)) throw new Error('database unavailable'); return realGet(sql, params); };
+    try {
+        assert.strictEqual(await authority.refusesLiveIngest({ managedStream: null, user: { id: 602 }, protocol: 'jsmpeg', failClosed: true }), true, "the JSMPEG relay's personal-key check refuses when it cannot be read");
+        assert.strictEqual(await authority.refusesLiveIngest({ managedStream: null, user: { id: 602 }, protocol: 'rtmp' }), false, 'callers that did not ask keep the old answer');
+    } finally { db.get = realGet; }
+    assert.strictEqual(await post(liveCh.videoPort, 'jsmpeglive707'), 200, 'and admits again once the lookup works');
 
     // OPENRE_URL unset: nothing is refused, for any protocol.
     delete process.env.OPENRE_URL;

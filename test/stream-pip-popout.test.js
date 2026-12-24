@@ -53,7 +53,7 @@ function dom() {
     return { document, make: (parent) => new Element(parent) };
 }
 
-async function host() {
+async function host(more = {}) {
     const { document, make } = dom();
     const video = make(document.body), chat = make(document.body);
     video.main = make(video); video.main.muted = false;
@@ -81,7 +81,7 @@ async function host() {
             const item = { url, closed: false, focused: 0, close() { this.closed = true; }, focus() { this.focused++; } };
             windows.push(item); return item;
         } }),
-        fetch() { const req = defer(); requests.push(req); return req.promise; },
+        fetch(url, opts) { const req = defer(); Object.assign(req, { url, opts }); requests.push(req); return req.promise; },
         flvjs: { isSupported: () => true, Events: { ERROR: 'error' }, createPlayer(cfg) {
             const item = { id: Number(/\/([0-9]+)\.flv/.exec(cfg.url)[1]), destroyed: false, attachMediaElement() {},
                 load() {}, on(_event, fn) { this.error = fn; }, destroy() { this.destroyed = true; } };
@@ -92,7 +92,7 @@ async function host() {
     const api = context.window.streamPip;
     const source = (id, more = {}) => ({ live: id !== null, stream_id: id, source_msid: 222, slug: 'main-camera',
         username: 'camera-fixture', protocol: 'rtmp', muted: true, ...more });
-    await api.attach({ id: 555, managed_stream_id: 777, pip_overlays: [source(900)] });
+    await api.attach({ id: 555, managed_stream_id: 777, pip_overlays: [source(900)], ...more });
     const box = () => video.overlay;
     const button = () => box().querySelector('[data-act="popout"]');
     const open = () => { button().focus(); api.act(222, 'popout'); return windows.at(-1); };
@@ -260,6 +260,27 @@ const cases = [
         h.api.detach();
         h.push('pips-changed', { managed_id: 777 });
         assert.equal(h.has(250), false, 'a detached page stops listening');
+    }],
+    ['a push re-read revalidates past the 15 s cache, the 30 s poll does not, and every read names an unlisted slot (#1628 x #1888)', async () => {
+        const h = await host({ managed_stream_slug: 'hidden-k3x9' });
+        assert.ok(h.time(250), 'attach queues its catch-up read');
+        const first = h.requests.at(-1);
+        assert.equal(first.url, '/api/streams/555/pips?slot=hidden-k3x9', 'the read names the slot, as main\'s gate needs');
+        assert.equal(first.opts.cache, 'no-cache', 'the catch-up read revalidates');
+        await h.answer(first, [h.source(900)]);
+        h.push('pips-changed', { managed_id: 777 });
+        assert.ok(h.time(250), 'a Go Live edit re-reads at once');
+        const pushed = h.requests.at(-1);
+        assert.equal(pushed.opts.cache, 'no-cache', 'and that read does not take the copy cached before the edit');
+        assert.equal(pushed.url, '/api/streams/555/pips?slot=hidden-k3x9');
+        await h.answer(pushed, [h.source(900)]);
+        h.next(30000);
+        const timed = h.requests.at(-1);
+        assert.notEqual(timed, pushed, 'the 30 s poll reads');
+        assert.equal(timed.opts.cache, undefined, 'the plain poll keeps the shared cache main serves (public max-age=15)');
+        const listed = await host();
+        assert.ok(listed.time(250));
+        assert.equal(listed.requests.at(-1).url, '/api/streams/555/pips', 'a listed slot reads by number, as before');
     }],
     ['a blocked note survives live/error/retry updates and reveals the current state at expiry', async () => {
         const h = await host(), box = h.box();

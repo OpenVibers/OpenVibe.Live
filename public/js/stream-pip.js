@@ -739,10 +739,12 @@
     function pollNow() {
         if (!host || document.hidden) return;
         clearTimeout(host.pollTimer);
-        host.pollTimer = setTimeout(() => { if (host) poll(); }, 250);
+        host.pollTimer = setTimeout(() => { if (host) poll(true); }, 250);
     }
 
-    async function poll() {
+    // fresh: a push or a catch-up read, which revalidates (cache: 'no-cache'): the answer may sit in a cache for 15 s
+    // (public for a listed stream, private for an unlisted one, #1888), and a re-read must not get the copy it replaces.
+    async function poll(fresh) {
         if (!host || document.hidden) return;
         const h = host;
         // Only an answer at least as new as the last applied one may apply (review FIX, 12-20, and #1630): a
@@ -750,7 +752,7 @@
         // undo a source restart, or rewind a popped-out box's source.
         const request = ++h.pollIssued;
         try {
-            const r = await fetch(`/api/streams/${encodeURIComponent(h.streamId)}/pips`, { credentials: 'same-origin' });
+            const r = await fetch(`/api/streams/${encodeURIComponent(h.streamId)}/pips${h.ref ? `?slot=${encodeURIComponent(h.ref)}` : ''}`, fresh === true ? { credentials: 'same-origin', cache: 'no-cache' } : { credentials: 'same-origin' });
             if (!r.ok) return;
             const d = await r.json();
             if (host !== h || request < h.pollApplied) return;
@@ -776,7 +778,8 @@
             : (stream.pip_overlay ? [Object.assign({ source_msid: stream.pip_overlay.source_msid || 0 }, stream.pip_overlay)] : []);
         // Always watch, even with no PIPs yet (M7-PIP): a streamer can add the first one on Go Live while this
         // page is open, and a page that never polls never learns. One small request a poll (instant on push).
-        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null, pollIssued: 0, pollApplied: 0, dirtyPush: false, sources: new Set(pips.map((p) => p && Number(p.source_msid)).filter(Number.isFinite)) };
+        // ref: the slot's name, which the poll sends (a named unlisted stream's PIPs answer only a read that names it).
+        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, ref: stream.managed_stream_slug || '', container, overlays: new Map(), gen: ++gen, timer: null, pollTimer: null, pollIssued: 0, pollApplied: 0, dirtyPush: false, sources: new Set(pips.map((p) => p && Number(p.source_msid)).filter(Number.isFinite)) };
         host = h;
         // Watch from the first instant (review FIX, 12-20): the push listeners and the poll timer go in BEFORE
         // the account read below, so an edit landing during page setup triggers a re-read instead of being

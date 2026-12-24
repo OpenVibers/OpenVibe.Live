@@ -2,13 +2,15 @@
  * M7-PIP (owner, 12-20): a picture-in-picture must follow its source and its setting without a reload.
  *
  * Server side of that contract:
- *   - GET /api/streams/:id/pips is never cached (a push-triggered re-read must not land on a stale copy),
- *     answers 404 for an unknown stream and [] for an ended one;
+ *   - GET /api/streams/:id/pips keeps main's cache rule (#1888: public max-age=15 for a listed stream, private for an
+ *     unlisted one; the player's push-triggered re-reads revalidate instead), answers 404 for an unknown stream and
+ *     [] for an ended one;
  *   - saving a slot's PiPs (the Go Live page: PUT /managed/:id/pips and the legacy single-PIP field) pushes
  *     `pips-changed` on the live feed at once;
  *   - a stream ending pushes `stream-ended` exactly once (on the live -> ended transition), so a viewer
  *     carrying it as a PiP draws the box away within seconds, and a source that comes back as a NEW stream
- *     on the same slot resolves to the new id on the next read.
+ *     on the same slot resolves to the new id on the next read;
+ *   - an unlisted slot (migration 0078, #1884: "told to nobody") pushes neither: not its PiP edits, not its end.
  */
 const assert = require('assert');
 const http = require('http');
@@ -85,11 +87,11 @@ try {
     assert.strictEqual((await call('GET', '/api/streams/9999/pips')).status, 404, 'an unknown stream has no PIP list');
     const live = await call('GET', '/api/streams/500/pips');
     assert.strictEqual(live.status, 200);
-    assert.strictEqual(live.headers.get('cache-control'), 'no-store', 'a push-triggered re-read never lands on a cached copy');
+    assert.strictEqual(live.headers.get('cache-control'), 'public, max-age=15', 'a listed stream\'s PIPs keep main\'s shared-cacheable answer (#1888)');
     assert.deepStrictEqual(live.body.pips.map((p) => [p.source_msid, p.live, p.stream_id]), [[11, true, 501]], 'the source slot resolves to its live stream');
     await db.run("INSERT INTO streams (id, user_id, managed_stream_id, is_live, protocol) OVERRIDING SYSTEM VALUE VALUES (599, 1, 10, 0, 'webrtc')");
     assert.deepStrictEqual((await call('GET', '/api/streams/599/pips')).body.pips, [], 'an ended main stream has no live PIPs to draw');
-    console.log('OK A: poll route 404s unknown, [] when ended, no-store, resolves the live source');
+    console.log('OK A: poll route 404s unknown, [] when ended, main\'s cache rule, resolves the live source');
 
     // ── B: saving PiPs pushes pips-changed at once (both save paths); strangers still refused ──
     const sse = await sseReader();
@@ -113,7 +115,7 @@ try {
     assert.deepStrictEqual([ended.stream_id, ended.managed_id], [501, 11], 'the ended source announces its slot');
     assert.deepStrictEqual((await call('GET', '/api/streams/500/pips')).body.pips.map((p) => [p.live, p.stream_id]), [[false, null]], 'the poll now reports the source offline');
     await db.endStream(501, 'streamer');
-    liveEvents.emitPipsChanged(10);   // sentinel: anything emitted before it has arrived by the time it does
+    await liveEvents.emitPipsChanged(10);   // sentinel: anything emitted before it has arrived by the time it does
     await sse2.next('event: pips-changed');
     await db.run(`INSERT INTO streams (id, user_id, managed_stream_id, is_live, protocol) OVERRIDING SYSTEM VALUE VALUES (502, 1, 11, 1, 'rtmp')`);
     const back = await call('GET', '/api/streams/500/pips');
@@ -129,7 +131,7 @@ try {
     const first = await origNext('event: stream-ended');
     seen.push(first.stream_id);
     await db.endStream(502, 'staff');
-    liveEvents.emitStreamEnded({ id: 500, managed_stream_id: 10 });   // sentinel event of another kind
+    await liveEvents.emitStreamEnded({ id: 500, managed_stream_id: 10 });   // sentinel event of another kind
     const sentinel = await origNext('event: stream-ended').catch(() => null);
     assert.ok(sentinel && sentinel.stream_id === 500, 'the sentinel arrived');
     assert.deepStrictEqual(seen, [502], 'ending an already-ended stream again pushes nothing more');
@@ -141,11 +143,31 @@ try {
     await db.run(`INSERT INTO stream_openre_reservations (stream_id, published_at) VALUES (503, NULL)`);
     const sse4 = await sseReader();
     await db.endStream(503, 'ingest_ended');
-    liveEvents.emitStreamEnded({ id: 500, managed_stream_id: 10 });   // sentinel: anything emitted before it arrived first
+    await liveEvents.emitStreamEnded({ id: 500, managed_stream_id: 10 });   // sentinel: anything emitted before it arrived first
     const sentinel4 = await sse4.next('event: stream-ended');
     assert.strictEqual(sentinel4.stream_id, 500, 'the unpublished reservation announced no public end (only the sentinel arrived)');
     sse4.close();
     console.log('OK E: unpublished reservations stay out of the public end feed');
+
+    // ── F: an unlisted slot is told to nobody (#1884): neither its PiP edits nor its end ride the public feed ──
+    await db.run(`INSERT INTO managed_streams (id, user_id, title, slug, stream_key, unlisted) OVERRIDING SYSTEM VALUE VALUES
+        (12, 1, 'Hidden', 'hidden-k3x9', 'key-hidden', true)`);
+    await db.run(`INSERT INTO streams (id, user_id, managed_stream_id, is_live, protocol) OVERRIDING SYSTEM VALUE VALUES
+        (504, 1, 12, 1, 'webrtc'), (505, 1, 11, 1, 'webrtc')`);
+    await db.run('UPDATE streams SET kept_unlisted = true WHERE id = 505');   // a session hidden on air, its slot listed again
+    const sse5 = await sseReader();
+    actAs = owner;
+    assert.strictEqual((await call('PUT', '/api/streams/managed/12/pips', { pips: [{ source_msid: 11, x: 0.1, y: 0.1, w: 0.3 }] })).status, 200, 'the owner saves an unlisted slot\'s PiPs');
+    await call('PUT', '/api/streams/managed/12', { pip_source_msid: 11, pip_defaults: { x: 0.5, y: 0.5, w: 0.3 } });
+    assert.strictEqual(await liveEvents.emitPipsChanged(12), false, 'an unlisted slot\'s edit is not pushed');
+    assert.strictEqual(await liveEvents.emitPipsChanged(10), true, 'a listed slot\'s is');   // sentinel
+    assert.strictEqual((await sse5.next('event: pips-changed')).managed_id, 10, 'no pips-changed for the unlisted slot reached the feed');
+    await db.endStream(504, 'streamer');
+    await db.endStream(505, 'streamer');
+    assert.strictEqual(await liveEvents.emitStreamEnded({ id: 500, managed_stream_id: 10 }), true);   // sentinel
+    assert.strictEqual((await sse5.next('event: stream-ended')).stream_id, 500, 'no stream-ended for an unlisted slot\'s or a kept-unlisted stream reached the feed');
+    sse5.close();
+    console.log('OK F: an unlisted slot\'s PiP edits and ends are told to nobody');
 } finally {
     liveEvents.closeAll();
     server.close();

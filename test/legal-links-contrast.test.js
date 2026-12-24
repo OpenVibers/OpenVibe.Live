@@ -133,7 +133,8 @@ async function checkWithoutScripts(chrome, base, width) {
             assert.ok(fallback.fits, label + ' fits the viewport');
             assert.ok(contrast(fallback.foreground, fallback.background) >= 4.5, label + ' keeps the date readable');
             assert.equal(fallback.home, 'https://openvibe.live');
-            assert.equal(fallback.contact, 'mailto:dmca@openvibe.live');
+            // 12-23: questions go to the contact address; only copyright notices keep their own mailbox.
+            assert.equal(fallback.contact, index === 2 ? 'mailto:dmca@openvibe.live' : 'mailto:Contact@OpenVibe.Network');
             assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
         }
     } finally {

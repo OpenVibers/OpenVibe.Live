@@ -229,9 +229,12 @@ async function gather(streamId) {
             .map(c => ({ id: c.id, title: c.title || 'Clip', thumbnail_url: c.thumbnail_url || null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), by: c.display_name || c.username || null }));
     } catch { /* Media down — the report still ships */ }
 
+    // The category comes off the terminal part's listing row: it carries the SQL answer of server/streaming/category.js,
+    // slot and channel included, which the chain's raw streams rows cannot (an old slot's copied 'irl' is no pick).
+    const shownRow = Number(stream.id) === Number(requested.id) ? requested : ((await db.getStreamById(Number(stream.id))) || stream);
     const peakViewers = Math.max(...chain.map(s => Number(s.peak_viewers) || 0), peakAt ? Number(peakAt.v) || 0 : 0);
     return {
-        stream: { id: stream.id, title: stream.title || first.title || 'Untitled stream', category: stream.ai_category || stream.category || null, protocol: stream.protocol || null, started_at: multi ? first.started_at : stream.started_at, ended_at: stream.ended_at || end, duration_seconds: durationSec, peak_viewers: peakViewers, ai_overview: (multi ? (stream.ai_overview_short || stream.ai_overview || first.ai_overview_short || first.ai_overview) : (stream.ai_overview_short || stream.ai_overview)) || null },
+        stream: { id: stream.id, title: stream.title || first.title || 'Untitled stream', category: require('../streaming/category').shownCategory(shownRow).category, protocol: stream.protocol || null, started_at: multi ? first.started_at : stream.started_at, ended_at: stream.ended_at || end, duration_seconds: durationSec, peak_viewers: peakViewers, ai_overview: (multi ? (stream.ai_overview_short || stream.ai_overview || first.ai_overview_short || first.ai_overview) : (stream.ai_overview_short || stream.ai_overview)) || null },
         streamer: { id: user.id, username: user.username, display_name: user.display_name || user.username, avatar_url: user.avatar_url || null, profile_color: user.profile_color || null },
         viewers: { avg: viewersAvg, peak_at: peakAt ? peakAt.t : null, curve: curve.map(p => [p.t, Number(p.v) || 0, Number(p.c) || 0]) },
         chat: { messages: Number(chat.messages) || 0, chatters: Number(chat.chatters) || 0, top: topChatters.map(r => ({ username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url || null, profile_color: r.profile_color || null, n: Number(r.count) })), busiest_at: busiest && Number(busiest.c) > 0 ? busiest.t : null, busiest_n: busiest ? Number(busiest.c) : 0, sounds: Number(chat.sounds) || 0 },

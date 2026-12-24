@@ -103,22 +103,32 @@ function emitLive(stream, streamer, repeat, broadcastId = null) {
  * A stream ended (M7-PIP, 12-20): viewers of OTHER streams that carry this one as a picture-in-picture must
  * learn it now, not on their next 30 s poll — the poll then draws the box away, and when the slot goes live
  * again `stream-live` (managed_id) brings it back. Ids only: nothing personal rides this feed.
+ * An unlisted stream (migration 0078) is told to nobody, its end neither, and a failed read tells nothing either:
+ * its viewers' 30 s poll still settles the box. Resolves once sent or skipped; never rejects.
  */
-function emitStreamEnded(stream) {
+async function emitStreamEnded(stream) {
     const streamId = positiveId(stream && stream.id);
-    if (!streamId) return;
+    if (!streamId) return false;
+    const listed = await require('../db/database').isStreamUnlisted(streamId).then((unlisted) => !unlisted, () => false);
+    if (!listed) return false;
     broadcast('stream-ended', {
         stream_id: streamId,
         managed_id: positiveId(stream && stream.managed_stream_id),
         at: Date.now(),
     });
+    return true;
 }
 
-/** A slot's picture-in-picture list changed on the Go Live page (M7-PIP): open viewers re-read their list now. */
-function emitPipsChanged(managedId) {
+/** A slot's picture-in-picture list changed on the Go Live page (M7-PIP): open viewers re-read their list now. An
+ *  unlisted slot's edit is told to nobody (its viewers' poll picks it up); a failed read tells nothing. Never rejects. */
+async function emitPipsChanged(managedId) {
     const id = positiveId(managedId);
-    if (!id) return;
+    if (!id) return false;
+    const listed = await require('../db/database').get('SELECT 1 FROM managed_streams WHERE id = ? AND NOT COALESCE(unlisted, false)', [id])
+        .then(Boolean, () => false);
+    if (!listed) return false;
     broadcast('pips-changed', { managed_id: id, at: Date.now() });
+    return true;
 }
 
 async function startAnnounce(job) {
@@ -131,7 +141,9 @@ async function startAnnounce(job) {
         if (job.abort.signal.aborted) return;
         // Recover only a verified current player, without guessing a broadcast ID or taking a claim.
         console.warn('[LiveEvents] broadcast identity unresolved:', err.message);
-        if (!job.wakeUnannounced && (!job.onlyCurrent || stream)) emitLive(stream || job.stream, job.streamer, true);
+        // Not known to be listed is not told: this failure may be the very read that says so (migration 0078).
+        const listed = await db.isStreamUnlisted(job.id).then((unlisted) => !unlisted, () => false);
+        if (listed && !job.wakeUnannounced && (!job.onlyCurrent || stream)) emitLive(stream || job.stream, job.streamer, true);
         recovering = true;
         void retryAnnounce(db, job);
     } finally { if (!recovering) releaseAnnounce(job); }
@@ -156,6 +168,9 @@ async function retryAnnounce(db, job) {
 async function announceResolved(db, job, stream, onlyCurrent = false) {
     // Wakes are not reconnects: a concurrently completed claim must not send another SSE event.
     if (job.wakeUnannounced && stream.broadcast_announced_at) return;
+    // An unlisted stream (migration 0078) is announced to nobody, and not marked as announced: listed again on air, its
+    // next announcement is its first.
+    if (await db.isStreamUnlisted(job.id)) return;
     const broadcastId = positiveId(await db.resolveStreamBroadcastId(stream, { onlyCurrent }));
     if (broadcastId == null) {
         if (onlyCurrent && !(await db.getCurrentBroadcastAnnounceStream(job.id))) return;
