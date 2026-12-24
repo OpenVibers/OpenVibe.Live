@@ -479,7 +479,7 @@ check('off by default: app.js loads the tv feature only after ?tv=1, and ?tv=0 e
     env.location.search = ''; sync();
     assert.ok(!classes.has('ov-tv'));
     const reg = JSON.parse(fs.readFileSync(path.join(PUB, 'features.json'), 'utf8'));
-    assert.deepStrictEqual(reg.features.tv, { css: ['/css/tv.css'], js: ['/js/tv-nav.js'] });
+    assert.deepStrictEqual(reg.features.tv, { css: ['/css/tv.css'], js: ['/js/tv-nav.js', '/js/tv-handoff.js'] });
     for (const r of reg.routes) assert.ok(!r.features.includes('tv'), `route ${r.path} must not load TV mode for everyone`);
     const index = fs.readFileSync(path.join(PUB, 'index.html'), 'utf8');
     assert.ok(!index.includes('tv-nav.js') && !index.includes('/css/tv.css'), 'not an eager tag');
