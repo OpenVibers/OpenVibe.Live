@@ -576,6 +576,8 @@ async function channelPage(req, res) {
         // Whether the weather widget is on (without leaking the zip) — used by the
         // client to decide if the About tab should show.
         publicChannel.weather_enabled = !!(channel.weather_zip && channel.weather_detail && channel.weather_detail !== 'off');
+        // The channel's category pill: the streamer's pick first, the AI's read when nothing was picked.
+        { const shown = require('./category').shownCategory(channel); publicChannel.shown_category = shown.category; publicChannel.category_inferred = shown.inferred; }
         // About-tab edit permission: the owner always can; channel mods can only when
         // the streamer has opted in (mods_can_edit_about). Surfaced so the client can
         // show the pencil edit button to the right people.
@@ -605,7 +607,7 @@ async function channelPage(req, res) {
         // Streamer AI overview for the top of the About tab (unless the streamer hid it).
         // `hide_ai_overview` rides along on the channel row spread above.
         try {
-            const _ov = pollOnly ? null : await db.getStreamerOverview(channel.user_id);
+            const _ov = pollOnly ? null : await require('../media-proxy/hidden-streams').overviewFor(channel.user_id);
             // A row stored as the AI's JSON before the write path unwrapped it reads as its prose (12-12).
             const _ovText = (_ov && (_ov.overview || _ov.overview_short)) || null;
             publicChannel.ai_overview = _ovText ? (db.aiTextFromJson(_ovText).text || null) : null;
@@ -636,7 +638,8 @@ async function channelPage(req, res) {
                 lookups.countClipsTaken(channel.user_id, { includePrivate: canSeeHidden }),
             ]);
         }
-        try { aiEventTotal = pollOnly ? 0 : await db.countStreamMemoriesByUser(channel.user_id); } catch { /* */ }
+        try { const shown = pollOnly ? null : await require('../media-proxy/hidden-streams').forUser(channel.user_id);
+            aiEventTotal = shown && shown.complete ? await db.countStreamMemoriesByUser(channel.user_id, { without: shown.hidden }) : 0; } catch { /* */ }
 
         // Tab-hide flags: when a streamer defaults ALL their slots' VODs (or clips) to private,
         // and there's no public content to show, hide that tab on the public channel page.
@@ -2676,7 +2679,10 @@ async function createGoLive(req, managedStream, { title, description, category, 
     // Use managed stream's settings as defaults, allow per-session overrides
     const streamProtocol = protocol || cleanProtocol(managedStream.protocol) || cleanProtocol(channel.protocol) || 'webrtc';
     const awaitOpenrePublication = openreAuthority.authorityOf(managedStream) === 'openre';
-    const streamCategory = category || cleanText(managedStream.category, { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(channel.category, { maxLength: MAX_CATEGORY_LENGTH }) || null;   // null → the AI classifies the stream from what it shows
+    // The slot's or channel's pick carries over; an untouched one (Auto, Other, the old 'irl' default) does not,
+    // so the AI's read can show (server/streaming/category.js). null → the AI classifies the stream from what it shows.
+    const { pickedCategory } = require('./category');
+    const streamCategory = category || cleanText(pickedCategory(managedStream), { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(pickedCategory(channel), { maxLength: MAX_CATEGORY_LENGTH }) || null;
 
     // The relay's ports first: with none free there must be no live stream that nothing can be sent to.
     if (streamProtocol === 'jsmpeg') await jsmpegRelay.createChannel(managedStream.stream_key);
@@ -3001,9 +3007,53 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 // reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
 // scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
 // persisted by logical broadcast so a fresh studio on another device emits the switch card.
+/** The durable broadcast key for a stream; a lookup failure must never fall back to a different key for writes. */
+async function broadcastKeyFor(stream, { onlyCurrent = false, persist = true } = {}) {
+    if (!stream) return null;
+    const key = broadcastEvents.broadcastKey(stream);
+    if (stream.broadcast_id == null) {
+        const id = await db.resolveStreamBroadcastId(stream, { onlyCurrent, persist });
+        if (id == null) {
+            if (!persist) return key;
+            const err = new Error(onlyCurrent ? 'Stream is no longer the active part' : 'Broadcast identity unresolved');
+            err.status = onlyCurrent ? 409 : 500;
+            throw err;
+        }
+        if (!persist) return broadcastEvents.broadcastKey({ ...stream, broadcast_id: id }) || key;
+        stream.broadcast_id = id;
+    }
+    return broadcastEvents.broadcastKey(stream) || key;
+}
 async function attachBroadcastDevice(stream) {
     if (!stream) return stream;
-    stream.broadcast_device = await db.getBroadcastDevice(broadcastEvents.broadcastKey(stream)).catch(() => null);
+    const legacyKey = broadcastEvents.broadcastKey({ id: stream.id });
+    let key = null;
+    stream.broadcast_device_pending = false;
+    try {
+        if (stream.broadcast_id != null) {
+            key = broadcastEvents.broadcastKey(stream);
+        } else {
+            const id = await db.resolveStreamBroadcastId(stream, { persist: false });
+            if (id != null) {
+                key = broadcastEvents.broadcastKey({ ...stream, broadcast_id: id }) || legacyKey;
+            } else {
+                // The durable chain is still waiting for an OpenRestream predecessor's terminal proof. Its remembered
+                // device cannot be chosen yet: a deliberate End would make this a fresh show. The studio waits for
+                // the announcement wake, then refreshes this baseline and emits any cross-resume switch.
+                const proof = await db.streamBroadcastProof(stream.id).catch(() => null);
+                if (proof && proof.awaiting) {
+                    stream.broadcast_device_pending = true;
+                } else if (proof) {
+                    // Terminal proof can commit between the identity read and the proof read: resolve again so this
+                    // snapshot carries the predecessor's remembered device instead of an empty legacy baseline.
+                    const resolved = await db.resolveStreamBroadcastId(stream, { persist: false });
+                    if (resolved != null) key = broadcastEvents.broadcastKey({ ...stream, broadcast_id: resolved }) || legacyKey;
+                }
+            }
+        }
+    } catch { /* read the legacy device without inventing a write key */ }
+    const device = stream.broadcast_device_pending ? null : await db.getBroadcastDevice(key || legacyKey, key ? legacyKey : null).catch(() => null);
+    stream.broadcast_device = device;
     return stream;
 }
 router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
@@ -3014,9 +3064,15 @@ router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
         if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
         const device = req.body && req.body.device;
         if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
-        await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), device);
+        const saved = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            await db.setBroadcastDevice(broadcastKey, device);
+            return true;
+        });
+        if (!saved) return res.status(409).json({ error: 'Stream is no longer the active part' });
         res.json({ ok: true, device });
     } catch (err) {
+        if (err && err.status === 409) return res.status(409).json({ error: 'Stream is no longer the active part' });
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not save broadcast device' });
     }
@@ -3034,10 +3090,15 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         const ownerName = owner && (owner.display_name || owner.username);
         if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
         else delete event.name;
-        if (event.kind === 'device' && event.device) {
-            await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), event.device).catch(() => {});
-        }
-        if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
+        // Ownership, state write and bucket claim run in one transaction under the broadcast lifecycle lock, so an
+        // ending or superseded part can never pass the check and then overwrite or spend the successor's state.
+        const outcome = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            if (event.kind === 'device') await db.setBroadcastDevice(broadcastKey, event.device);
+            return { broadcastKey, allowed: broadcastEvents.allow(broadcastKey, event.kind) };
+        });
+        if (!outcome) return res.status(409).json({ error: 'Stream is no longer the active part' });
+        if (!outcome.allowed) return res.json({ ok: true, rate_limited: true });
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
@@ -3048,6 +3109,7 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         });
         res.json({ ok: true, sent: !!sent });
     } catch (err) {
+        if (err && err.status === 409) return res.status(409).json({ error: 'Stream is no longer the active part' });
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not record broadcast event' });
     }
@@ -3199,5 +3261,7 @@ router.get('/rtmp-proxy/:streamId.flv', async (req, res) => {
         if (!res.headersSent) res.status(500).end();
     }
 });
+
+router._attachBroadcastDevice = attachBroadcastDevice;
 
 module.exports = router;

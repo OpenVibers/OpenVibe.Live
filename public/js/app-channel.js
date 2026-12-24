@@ -140,9 +140,11 @@ let _activeChannelIsOwnerRank = false;
 /**
  * The category pill. A category the AI inferred from the stream (ai_category) says so, "Gaming ·
  * inferred" (roadmap 33.4); one the streamer chose is shown plain. Stream rows carry `category` as
- * the effective value (ai_category when there is one) and `ai_category` itself.
+ * the shown value (the streamer's pick, else the AI's read) and the server's `category_inferred`.
  */
-function _isInferredCategory(row) { return !!(row && row.ai_category && row.ai_category === row.category); }
+function _isInferredCategory(row) { return !!row && (row.category_inferred != null ? !!row.category_inferred : !!(row.ai_category && row.ai_category === row.category)); }
+/** The channel's own pill: the server's shown_category (pick first), else the old AI-first read. */
+function _channelCategory(ch) { return ch.shown_category !== undefined ? { value: ch.shown_category, inferred: !!ch.category_inferred } : { value: ch.ai_category || ch.category, inferred: !!ch.ai_category }; }
 function _setCategoryBadge(el, value, inferred) {
     if (!el) return;
     const device = { desktop: 'Streams from a computer', mobile: 'Streams from a phone', browser: 'Streams from a browser' }[String(value || '').toLowerCase()];
@@ -1261,8 +1263,9 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             if (_chUser) _chUser.textContent = '@' + ch.username;
             if (window.ChannelSocials) ChannelSocials.pills(document.getElementById('ch-socials-live'), ch.social_links || []);
             { const _ls0 = liveStreams[0], _liveCat = _ls0 && _ls0.category;
-              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || ch.ai_category || ch.category || 'Live',
-                  _liveCat ? _isInferredCategory(_ls0) : !!ch.ai_category); }
+              const _chCat = _channelCategory(ch);
+              _setCategoryBadge(document.getElementById('ch-category-badge'), _liveCat || _chCat.value || 'Live',
+                  _liveCat ? _isInferredCategory(_ls0) : !!_chCat.value && _chCat.inferred); }
             document.getElementById('ch-follower-count').textContent = `${ch.follower_count || 0} followers`;
             _loadGameBadge(ch.username);
             setupFollowBtn(document.getElementById('ch-btn-follow'));
@@ -1342,7 +1345,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             document.getElementById('ch-follower-count-offline').textContent = `${ch.follower_count || 0} followers`;
             _setWatchAlert(document.getElementById('ch-watch-offline'), ch.username);
             _loadGameBadge(ch.username);
-            _setCategoryBadge(document.getElementById('ch-category-badge-offline'), ch.ai_category || ch.category || 'Offline', !!ch.ai_category);
+            { const _chCat = _channelCategory(ch); _setCategoryBadge(document.getElementById('ch-category-badge-offline'), _chCat.value || 'Offline', !!_chCat.value && _chCat.inferred); }
             setupFollowBtn(document.getElementById('ch-btn-follow-offline'));
 
             // Customizable offline screen (image / video / custom HTML)
@@ -3379,6 +3382,8 @@ function _applyBotEmbed(botEmbed, username) {
                 onOpenPanel: () => _applyBotEmbed.choose('panel'),
                 // The stream's own shape, for the stage's taps over it (OpenVibe.Bot public/stage-view.js).
                 video: () => document.querySelector('#video-container video'),
+                // A JSMPEG stream's live picture is this canvas: the stage hears its drawn rect as it does a video's.
+                canvas: () => document.getElementById('video-canvas'),
                 // A game reaches the video's foot, under the player's bar: the stage keeps its sheets and chips above the bar.
                 safeBottom: () => {
                     if (!slot || !slot.classList || !slot.classList.contains('is-stage-game') || !player || !player.querySelector) return 0;
