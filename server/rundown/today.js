@@ -43,8 +43,10 @@ const takeUrl = (streamId, takeId) => `/rundown/e/${Number(streamId)}#rd-take-${
 /**
  * Today's public takes, oldest first, up to MAX_FETCH (the day endpoint's own audience rule), less any take the card
  * could not be served with (withNames: highlightCredits also leaves out a take whose episode staff hid or its streamer
- * took out). 12-23: the day list still carries a hidden episode's takes, so a card withheld for one was rewritten from
- * it every half hour, the AI fed the hidden episode each time, and every new card withheld again. A failed lookup
+ * took out). 12-23: the day list carried a hidden episode's takes, so a card withheld for one was rewritten from it every
+ * half hour, the AI fed the hidden episode each time, and every new card withheld again. 12-23 review: dayData now leaves
+ * those takes out itself, before its LIMIT and in its COUNT, so 400 takes of a hidden episode no longer fill the fetch and
+ * leave the day's public take unread; the check here stays for a take hidden between the two reads. A failed lookup
  * throws: it is not read as "all public".
  */
 async function takesFor(date) {
@@ -231,6 +233,9 @@ async function refresh(date, { now = Date.now(), force = false, ai = null } = {}
     const shown = await withNames(stored, { strict: true });
     if (!force && !isDue(stored, { now, total, latest_take_id: latest, withheld: !!stored && !shown })) return shown;
     const sample = sampleTakes(takes);
+    // No take the card could be served with (all hidden since the count, say): nothing is sent, nothing is stored, no AI
+    // is paid for a card with empty take_ids that no reader would get.
+    if (!sample.length) return shown;
     const input = cardInput(date, sample);
     let out = null;
     try { out = await (ai || require('../ai/ai-service').structured)('live.rundown.today', input, { meter: { kind: 'rundown_today', role: 'chat', source: 'rundown' } }); }
