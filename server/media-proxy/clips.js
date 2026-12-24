@@ -18,7 +18,9 @@ const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('./source-revision');
+const clipTitle = require('../ai/clip-title');
 const { spreadPage } = require('./clip-spread');
+const removal = require('./ai-clip-removal');
 
 const router = express.Router();
 
@@ -39,7 +41,7 @@ async function refuse(req, res, clip, message, unknown = false) {
 }
 
 /**
- * The clip editor's Save and Delete, and its title-only prompt, name the account that pressed Clip
+ * The clip editor's Save, Delete and AI title assist, and its title-only prompt, name the account that pressed Clip
  * (X-OV-Expected-Account, public/js/clip-editor.js): when the request now signs in as another one (accounts switched
  * in another tab, or a token refresh brought another), it is refused before anything is read or written. A caller
  * that does not send the header (an API client) is unchanged.
@@ -249,6 +251,40 @@ router.get('/my-stream', requireAuth, async (req, res) => {
     }
 });
 
+/**
+ * "Remove what's already there" beside the AI Moments switch: the AI clips of the caller's own streams, in the background
+ * (./ai-clip-removal.js). Only for a channel's owner, and only of that channel: there is no way to name another one.
+ *   GET  → { run } (the run going on or just finished, else null); ?count=1 adds { count }, how many there are now
+ *   POST → 202 { run, started } (started false: the run already going on)
+ */
+async function ownChannel(req, res) {
+    if (await db.getChannelByUserId(req.user.id)) return true;
+    res.status(403).json({ error: 'Only a channel\'s owner can remove its AI clips' });
+    return false;
+}
+router.get('/my-stream/ai-removal', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        if (!await ownChannel(req, res)) return;
+        const run = removal.current(req.user.id);
+        const out = { run: removal.view(run) };
+        if (req.query.count === '1' && !(run && run.state === 'running')) out.count = await removal.count(req.user.id);
+        res.json(out);
+    } catch (err) {
+        mediaErr(res, err, 'Could not count the AI clips just now');
+    }
+});
+router.post('/my-stream/ai-removal', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
+    try {
+        if (!await ownChannel(req, res)) return;
+        const { run, started } = removal.start(req.user.id);
+        res.status(202).json({ run: removal.view(run), started });
+    } catch {
+        res.status(500).json({ error: 'Could not start removing the AI clips' });
+    }
+});
+
 // ── Channel clip settings (Live-local) ───────────────────────
 router.get('/settings/channel', requireAuth, async (req, res) => {
     try {
@@ -425,8 +461,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 clip.stream_started_at = stream.started_at;
                 clip.stream_ended_at = stream.ended_at;
                 clip.stream_title = stream.title;
-                clip.stream_category = stream.ai_category || stream.category;
-                clip.stream_category_inferred = !!stream.ai_category;   // shown as "inferred" (roadmap 33.4)
+                const cat = require('../streaming/category').shownCategory(stream);   // the streamer's pick first
+                clip.stream_category = cat.category;
+                clip.stream_category_inferred = cat.inferred;   // shown as "inferred" (roadmap 33.4)
                 clip.stream_peak_viewers = stream.peak_viewers;
                 clip.stream_protocol = stream.protocol;
             }
@@ -628,6 +665,38 @@ router.delete('/:id', requireAuth, async (req, res) => {
  *   body { start, end, title? }, seconds into the clip → { id, title, title_saved, unchanged, status, job_id }; a job_id is the cut
  *   the editor follows (GET /api/clips/:id/job).
  */
+/** The trim dialog's sparkle button: improve (or propose) this clip's title from its context, through
+ *  OpenVibe.AI's live.clip.title. Maker or channel owner only, rate-limited per person; the result is a
+ *  suggestion the dialog shows editable — nothing is saved here. */
+router.post('/:id/title-assist', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
+    const id = req.params.id;
+    if (!/^\d+$/.test(String(id))) return clipNotFound(res);
+    let clip;
+    try { clip = await media.getClip(id); } catch (err) { return mediaErr(res, err, 'Media service unavailable'); }
+    if (!clip) return clipNotFound(res);
+    const channelOwnerId = clipTitle.canAssist(req.user.id, clip) ? null : await clipChannelOwnerId(clip).catch(() => null);
+    if (!clipTitle.canAssist(req.user.id, clip, channelOwnerId)) return await refuse(req, res, clip, 'Only the clip maker or the channel owner can improve this title');
+    const body = req.body || {};
+    const draft = body.title == null ? '' : String(body.title);
+    if (draft.length > 200) return res.status(422).json({ error: 'That title is too long to improve.' });
+    const dur = Number(clip.duration_seconds ?? clip.duration) || 0;
+    const clampT = (v, dflt) => { const n = Number(v); return Number.isFinite(n) ? Math.max(0, dur > 0 ? Math.min(n, dur) : n) : dflt; };
+    let a = clampT(body.start, 0);
+    let b = clampT(body.end, dur);
+    if (b < a) [a, b] = [b, a];
+    try {
+        const out = await clipTitle.assistTitle({ clip, userId: req.user.id, draft, a, b, channelOwnerId, mayReadVod: (vod) => access.canView(req.user, vod) });
+        if (!out) return res.status(503).json({ error: 'The AI is resting right now — try again in a moment.', code: 'ai.resting' });
+        return res.json(out);
+    } catch (err) {
+        if (err && err.code === 'clip.title_assist_rate') return res.status(429).json({ error: 'Slow down a little — many titles improved this hour already.', code: err.code });
+        if (err && err.code === 'clip.title_assist_forbidden') return await refuse(req, res, clip, 'Only the clip maker or the channel owner can improve this title');
+        console.warn('[Clips proxy] title-assist', err && err.message);
+        return res.status(502).json({ error: 'The AI could not improve the title just now.' });
+    }
+});
+
 router.post('/:id/trim', requireAuth, async (req, res) => {
     if (otherAccount(req, res)) return;
     try {
@@ -716,5 +785,5 @@ router.get('/:id/job', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
-module.exports._internals = { clipChannelOwnerId };
+module.exports._internals = { clipChannelOwnerId, clipChannel, isAiClip };
 module.exports.rights = { deleteRight, visibilityRight };   // the bulk routes of a person's own media (vods.js) ask the same

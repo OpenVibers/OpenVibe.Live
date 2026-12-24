@@ -560,6 +560,27 @@ async function privateStreamClips(req, vod) {
     } catch { return []; }
 }
 
+/**
+ * The after-show report's grade and headline on a recording's page. The report is written from every part of the
+ * broadcast, so a public part's page shows it only when strangers may read the whole report (recap.shownToEveryone: a
+ * private part hides it); the streamer sees their own, never through a shared cache. Asked on every answer, not kept
+ * with the context below, since a part may go private after the context was kept (2026-12-23 review).
+ */
+async function contextRecap(req, data) {
+    const sid = data && data.stream && data.stream.id;
+    if (!sid) return { recap: null, own: false };
+    try {
+        const recaps = require('../recap/recap');
+        const r = await recaps.getRecap(sid);
+        if (!r || !r.write) return { recap: null, own: false };
+        const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
+        // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
+        if (await recaps.shownToEveryone(r.stream && r.stream.id != null ? r.stream.id : sid, { exact: true })) return { recap: view, own: false };
+        const owner = r.streamer && r.streamer.id != null ? r.streamer.id : (data.streamer && data.streamer.id);
+        return req.user && req.user.id != null && Number(req.user.id) === Number(owner) ? { recap: view, own: true } : { recap: null, own: false };
+    } catch { return { recap: null, own: false }; }
+}
+
 router.get('/:id/context', optionalAuth, async (req, res) => {
     try {
         if (!/^\d+$/.test(req.params.id)) return res.status(404).json({ error: 'VOD not found' });
@@ -579,9 +600,10 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         const hit = _ctxCache.get(id);
         if (hit && Date.now() - hit.at < 120000) {
             const priv = await privateStreamClips(req, vod);
-            // An answer with someone's private clips in it is theirs alone: never a shareable cache entry.
-            res.set('Cache-Control', priv.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
-            return res.json(priv.length ? { ...hit.data, clips: (hit.data.clips || []).concat(priv) } : hit.data);
+            const rc = await contextRecap(req, hit.data);
+            // An answer with someone's private clips or report in it is theirs alone: never a shareable cache entry.
+            res.set('Cache-Control', rc.own || priv.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
+            return res.json({ ...hit.data, clips: priv.length ? (hit.data.clips || []).concat(priv) : hit.data.clips, recap: rc.recap });
         }
         const stream = vod.stream_id ? await db.getStreamById(vod.stream_id) : null;
         const streamer = await db.getUserById(vod.user_id || (stream && stream.user_id));
@@ -618,18 +640,17 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         // The recording's private clips: Media's public list has none of them, and the streamer (or staff)
         // must still find them on the recording's page. They never go into the shared cache below.
         const privateClips = await privateStreamClips(req, vod);
-        let recap = null;
-        try { const r = stream ? await require('../recap/recap').getRecap(stream.id) : null; if (r) recap = { stream_id: stream.id, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null }; } catch { recap = null; }
         const data = {
             vod: { id: vod.id, title: vod.title, thumbnail_url: vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null, duration_seconds: vod.duration_seconds || vod.duration || 0, view_count: viewTotal(vod), created_at: vod.created_at, visibility: vod.visibility || 'public', is_recording: !!vod.is_recording },
-            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: stream.ai_category || stream.category || null, protocol: stream.protocol, is_live: !!stream.is_live } : null,
+            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: require('../streaming/category').shownCategory(stream).category, protocol: stream.protocol, is_live: !!stream.is_live } : null,
             streamer: streamer ? { id: streamer.id, username: streamer.username, display_name: streamer.display_name || streamer.username, avatar_url: streamer.avatar_url || null, profile_color: streamer.profile_color || null } : null,
-            stats, clips, recap,
+            stats, clips,
         };
         _ctxCache.set(id, { at: Date.now(), data });
         if (_ctxCache.size > 500) { const k = _ctxCache.keys().next().value; _ctxCache.delete(k); }
-        res.set('Cache-Control', privateClips.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
-        res.json(privateClips.length ? { ...data, clips: (data.clips || []).concat(privateClips) } : data);
+        const rc = await contextRecap(req, data);
+        res.set('Cache-Control', rc.own || privateClips.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
+        res.json({ ...data, clips: privateClips.length ? (data.clips || []).concat(privateClips) : data.clips, recap: rc.recap });
     } catch (err) {
         console.error('[VODs] context error:', err.message);
         res.status(500).json({ error: 'Failed to load context' });
@@ -702,8 +723,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
             if (stream) {
                 vod.stream_started_at = stream.started_at;
                 vod.stream_ended_at = stream.ended_at;
-                vod.stream_category = stream.ai_category || stream.category;
-                vod.stream_category_inferred = !!stream.ai_category;   // shown as "inferred" (roadmap 33.4)
+                const cat = require('../streaming/category').shownCategory(stream);   // the streamer's pick first
+                vod.stream_category = cat.category;
+                vod.stream_category_inferred = cat.inferred;   // shown as "inferred" (roadmap 33.4)
                 vod.stream_peak_viewers = stream.peak_viewers;
             }
         }

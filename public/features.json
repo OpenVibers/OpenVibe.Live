@@ -289,7 +289,13 @@
         "/css/tv.css"
       ],
       "js": [
-        "/js/tv-nav.js"
+        "/js/tv-nav.js",
+        "/js/tv-handoff.js"
+      ]
+    },
+    "tv-qr": {
+      "js": [
+        "/shared/ov-qr.js"
       ]
     },
     "guide": {
@@ -433,6 +439,7 @@
         "onOfflineTypeChange",
         "openDashObsOverlay",
         "regenerateDashStreamKey",
+        "removeAiClipsAlreadyMade",
         "saveAiDerivationSetting",
         "saveRecordingVisibility",
         "saveBotEmbedSetting",
