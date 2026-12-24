@@ -72,6 +72,7 @@ let removal;
     await db.run('INSERT INTO streams (id, user_id) OVERRIDING SYSTEM VALUE VALUES (10, 3), (11, 4)');
 
     const media = require('../server/media-client');
+    const realGetClip = media.getClip;
     const gone = () => new media.MediaApiError('Clip not found', 404, { error: 'Clip not found' });
     media.listClips = async (q = {}) => {
         if (hold) await hold;
@@ -126,7 +127,7 @@ let removal;
     await check('it says how many first: the AI clips of my own streams', async () => {
         const r = await call('GET', `${URL}?count=1`, 3);
         assert.strictEqual(r.status, 200);
-        assert.strictEqual(r.json.count, 3, 'clips 1, 2 and the misfiled 6 as Media lists them');
+        assert.strictEqual(r.json.count, 2, 'clips 1 and 2: the misfiled 6 is of Bob\'s stream, which pressing never removes');
         assert.strictEqual(r.json.run, null);
         assert.deepStrictEqual(deleted, [], 'counting deletes nothing');
     });
@@ -204,7 +205,7 @@ let removal;
         const after = await call('GET', `${URL}?count=1`, 3);
         assert.strictEqual(after.json.run.state, 'done');
         assert.strictEqual(after.json.run.removed, 2);
-        assert.strictEqual(after.json.count, 1, 'the misfiled one Media still lists');
+        assert.strictEqual(after.json.count, 0, 'nothing is offered that pressing would not remove (Media still lists the misfiled 6)');
     });
 
     await check('somebody else is refused: no channel, another account, nothing anyone else has', async () => {
@@ -231,6 +232,67 @@ let removal;
         assert.strictEqual(run.state, 'failed');
         assert.ok(/Media/.test(run.error));
         assert.deepStrictEqual(deleted, []);
+    });
+
+    await check('a Media that answers 200 with something that is not the clip has removed nothing', async () => {
+        // The real media-client: a 200 whose body is not JSON (a page from something in between) reads as null.
+        const stub = media.getClip;
+        const realFetch = global.fetch;
+        global.fetch = async (url, opts) => (/\/clips\/2$/.test(String(url)) && (!opts || !opts.method || opts.method === 'GET')
+            ? new Response('<html>Bad gateway page</html>', { status: 200, headers: { 'content-type': 'text/html' } })
+            : realFetch(url, opts));
+        media.getClip = async (id, opts) => (Number(id) === 2 ? await realGetClip(id, opts) : await stub(id, opts));
+        try {
+            await call('POST', URL, 3);
+            const run = await finish(3);
+            assert.ok(CLIPS.some((c) => c.id === 2), 'clip 2 is still at Media');
+            assert.deepStrictEqual({ removed: run.removed, failed: run.failed }, { removed: 1, failed: 1 }, 'not "removed"');
+            assert.deepStrictEqual(deleted, [1]);
+        } finally { media.getClip = stub; global.fetch = realFetch; }
+    });
+
+    await check('a delete Media did but whose answer was lost is removed, after-delete included', async () => {
+        const stub = media.deleteClip;
+        media.deleteClip = async (id) => { await stub(id); throw new media.MediaApiError('Media timed out after 30000ms', 0, null); };
+        try {
+            await call('POST', URL, 3);
+            const run = await finish(3);
+            assert.deepStrictEqual({ removed: run.removed, failed: run.failed }, { removed: 2, failed: 0 });
+            assert.deepStrictEqual(purged.sort(), ['clip:1', 'clip:2'], "the thread, Live's rows and the search entry of 1 and 2");
+        } finally { media.deleteClip = stub; }
+    });
+
+    await check('a delete Media finished only later: the next press still owes it its after-delete', async () => {
+        const stub = media.deleteClip;
+        const late = [];
+        media.deleteClip = async (id) => { late.push(Number(id)); throw new media.MediaApiError('Media timed out after 30000ms', 0, null); };
+        try {
+            await call('POST', URL, 3);
+            const first = await finish(3);
+            assert.deepStrictEqual({ removed: first.removed, failed: first.failed }, { removed: 0, failed: 2 });
+        } finally { media.deleteClip = stub; }
+        CLIPS = CLIPS.filter((c) => !late.includes(c.id));   // Media got there after all: it lists them no more
+        const count = await call('GET', `${URL}?count=1`, 3);
+        assert.strictEqual(count.json.count, 2, 'the page has something to press for');
+        await call('POST', URL, 3);
+        const again = await finish(3);
+        assert.deepStrictEqual({ removed: again.removed, failed: again.failed }, { removed: 2, failed: 0 });
+        assert.deepStrictEqual(purged.sort(), ['clip:1', 'clip:2']);
+        assert.strictEqual((await call('GET', `${URL}?count=1`, 3)).json.count, 0);
+    });
+
+    await check('my AI clip whose stream and recording are gone goes, as its one delete lets me', async () => {
+        CLIPS.push({ id: 7, user_id: 3, channel_user_id: 3, vod_id: 70, auto_generated: true, title: 'AI: from a deleted upload' });
+        CLIPS.push({ id: 8, user_id: 3, channel_user_id: 3, vod_id: 70, auto_generated: true, title: 'AI: another' });
+        // Of nobody's resolved channel, and Media's record names Bob's: not mine to take.
+        CLIPS.push({ id: 9, user_id: 3, channel_user_id: 4, vod_id: 70, auto_generated: true, title: 'AI: filed under Bob' });
+        assert.strictEqual((await call('DELETE', '/api/clips/8', 3)).status, 200, 'the normal delete lets Alice delete it');
+        assert.strictEqual((await call('GET', `${URL}?count=1`, 3)).json.count, 3, 'clips 1, 2 and 7');
+        await call('POST', URL, 3);
+        const run = await finish(3);
+        assert.deepStrictEqual(deleted.sort(), [1, 2, 7, 8]);
+        assert.ok(CLIPS.some((c) => c.id === 9));
+        assert.strictEqual(run.removed, 3);
     });
 
     server.close();

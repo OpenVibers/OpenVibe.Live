@@ -32,27 +32,65 @@ function view(run) {
     return { state, total, removed, kept, failed, error, started_at, finished_at };
 }
 
-/** The ids of the AI clips of this person's streams, as Media lists them (each is checked again before its delete). */
-async function listAiClipIds(userId) {
+/** The AI clips of this person's streams, as Media lists them (each is checked again before its delete). */
+async function listAiClips(userId) {
     const { isAiClip } = clips();
-    const ids = new Set();
+    const ids = new Map();
     for (let offset = 0; ids.size < MAX;) {
         const out = await media.listClips({ channel_user_id: userId, auto_generated: 1, include_private: 1, limit: PAGE, offset });
         const rows = (out && Array.isArray(out.clips)) ? out.clips : null;
         if (!rows) throw new Error('Media answered without a clip list');
         for (const c of rows) {
             // A Media that ignores a filter still never hands this run a person's clip or another channel's.
-            if (isAiClip(c) && (c.channel_user_id == null || String(c.channel_user_id) === String(userId))) ids.add(c.id);
+            if (isAiClip(c) && (c.channel_user_id == null || String(c.channel_user_id) === String(userId)) && !ids.has(c.id)) ids.set(c.id, c);
         }
         offset += rows.length;
         if (rows.length < PAGE || offset >= (Number(out.total) || 0)) break;
     }
-    return [...ids].slice(0, MAX);
+    return [...ids.values()].slice(0, MAX);
 }
 
-/** How many there are now (what the dialog says before it asks). Throws when Media cannot be read. */
+/**
+ * Whether this run may take the clip: 'remove', 'kept' (not an AI clip, or of another channel) or 'failed' (its channel
+ * could not be read just now). The channel's resolver decides, as for one delete; a clip it finds no channel for (its
+ * stream and recording are gone) is its maker's, as one delete has it, so it goes when the AI cut it in this person's
+ * name and Media's record names no other channel.
+ */
+async function decide(userId, clip) {
+    const { isAiClip, clipChannel } = clips();
+    if (!isAiClip(clip)) return 'kept';
+    const { ownerId, unknown } = await clipChannel(clip);
+    if (unknown) return 'failed';
+    if (ownerId) return Number(ownerId) === Number(userId) ? 'remove' : 'kept';
+    const mine = Number(clip.user_id) === Number(userId) && (clip.channel_user_id == null || Number(clip.channel_user_id) === Number(userId));
+    return mine ? 'remove' : 'kept';
+}
+
+/**
+ * How many pressing would remove now (what the dialog says before it asks): the listed ones this run would take, so a clip
+ * filed under another channel's stream is not offered again after every run. One whose channel cannot be read just now is
+ * counted (the run tries it and says when it could not), and so is what the last press could not remove. Throws when
+ * Media cannot be read.
+ */
 async function count(userId) {
-    return (await listAiClipIds(userId)).length;
+    const rows = await listAiClips(userId);
+    const listed = new Set(rows.map((c) => String(c.id)));
+    let n = carried(userId).filter((id) => !listed.has(String(id))).length;
+    for (let i = 0; i < rows.length; i += 10) {
+        const verdicts = await Promise.all(rows.slice(i, i + 10).map((c) => decide(userId, c).catch(() => 'failed')));
+        n += verdicts.filter((v) => v !== 'kept').length;
+    }
+    return n;
+}
+
+/**
+ * What the last finished run could not remove (and what it never reached, when its list failed): the next press tries those
+ * first, by id, since Media no longer lists a clip it deleted while its answer was lost, and its after-delete is still owed.
+ */
+function carried(userId) {
+    const last = current(userId);
+    if (!last || last.state === 'running') return [];
+    return [...new Set([...last.failedIds, ...(last.total == null ? last.retry : [])])];
 }
 
 function current(userId) {
@@ -61,27 +99,45 @@ function current(userId) {
     return run || null;
 }
 
-async function removeOne(userId, id) {
-    const { isAiClip, clipChannel } = clips();
-    let clip;
-    try { clip = await media.getClip(id); }
-    catch (err) { return err && err.status === 404 ? 'removed' : 'failed'; }   // 404: already gone (deleted elsewhere, or twice)
-    if (!clip) return 'removed';
-    if (!isAiClip(clip)) return 'kept';
-    const { ownerId, unknown } = await clipChannel(clip);
-    if (unknown) return 'failed';
-    if (Number(ownerId) !== Number(userId)) return 'kept';
-    try { await media.deleteClip(clip.id); }
-    catch (err) { if (!err || err.status !== 404) return 'failed'; }
-    await purge.afterDelete('clip', clip.id);
+/** Media says the clip is gone: what a delete does after Media's goes (Live's rows, the thread, search) still has to run. */
+const isGone = (err) => !!err && err.status === 404;
+// Its own deadline keeps the read out of media-client's 10 s shared reads: the answer is Media's now, not a page's earlier one.
+const fresh = () => ({ signal: AbortSignal.timeout(15_000) });
+async function gone(id) {
+    await purge.afterDelete('clip', id);
     return 'removed';
+}
+
+async function removeOne(userId, id) {
+    let clip;
+    try { clip = await media.getClip(id, fresh()); }
+    catch (err) { return isGone(err) ? await gone(id) : 'failed'; }   // 404: deleted elsewhere, or by a delete whose answer was lost
+    // A 2xx that is not this clip (an empty or non-JSON body from something in between) has removed nothing.
+    if (!clip || typeof clip !== 'object' || String(clip.id) !== String(id)) return 'failed';
+    const verdict = await decide(userId, clip);
+    if (verdict !== 'remove') return verdict;
+    try { await media.deleteClip(clip.id); }
+    catch (err) {
+        if (!isGone(err)) {
+            // No answer (a timeout, a 5xx) is not "not deleted": Media may have deleted it and lost the reply, and the
+            // next press no longer sees it in the list. Ask again whether it is there.
+            try { await media.getClip(clip.id, fresh()); return 'failed'; }
+            catch (again) { return isGone(again) ? await gone(clip.id) : 'failed'; }
+        }
+    }
+    return await gone(clip.id);
 }
 
 async function run(job) {
     try {
-        const ids = await listAiClipIds(job.userId);
+        // What the last press could not remove goes first: Media may have deleted it after all and no longer lists it.
+        const ids = [...new Set([...job.retry, ...(await listAiClips(job.userId)).map((c) => c.id)])].slice(0, MAX);
         job.total = ids.length;
-        for (const id of ids) job[await removeOne(job.userId, id).catch(() => 'failed')]++;
+        for (const id of ids) {
+            const out = await removeOne(job.userId, id).catch(() => 'failed');
+            job[out]++;
+            if (out === 'failed') job.failedIds.push(id);
+        }
         job.state = 'done';
     } catch (err) {
         console.warn(`[AI clips] removal for user ${job.userId} stopped:`, err && err.message);
@@ -101,7 +157,7 @@ function start(userId) {
     const uid = Number(userId);
     const running = current(uid);
     if (running && running.state === 'running') return { run: running, started: false };
-    const job = { userId: uid, state: 'running', total: null, removed: 0, kept: 0, failed: 0, error: null, started_at: new Date().toISOString(), finished_at: null };
+    const job = { userId: uid, state: 'running', total: null, removed: 0, kept: 0, failed: 0, error: null, started_at: new Date().toISOString(), finished_at: null, retry: carried(uid), failedIds: [] };
     runs.set(uid, job);
     job.promise = run(job);
     return { run: job, started: true };
