@@ -415,7 +415,7 @@ async function _channelMeta(username, page = 1, identity) {
     let body = `<article><h1>${esc(`${name} (${handle})`)}</h1>`;
     const facts = [followers ? `${followers} follower${followers === 1 ? '' : 's'} on ${SITE_NAME}` : null];
     if (live.length) {
-        const category = clean(live[0].ai_category || live[0].category || '', 40);
+        const category = clean(require('../streaming/category').shownCategory(live[0]).category || '', 40);
         facts.push(`Live now: ${clean(live[0].title || 'streaming', 100)}${category ? ` · ${category}` : ''}`);
     }
     if (facts.filter(Boolean).length) body += `<p class="byline">${esc(facts.filter(Boolean).join(' · '))}</p>`;

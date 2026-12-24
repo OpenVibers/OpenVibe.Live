@@ -13,6 +13,7 @@
 const { takeViews, viewTotal } = require('../media-proxy/views-shape');
 const express = require('express');
 const db = require('../db/database');
+const { shownCategory, categorySql } = require('../streaming/category');
 const { can } = require('../auth/permissions');
 const media = require('../media-client');
 const { videoUrl } = require('../web/video-url');
@@ -580,8 +581,8 @@ router.get('/star', async (req, res) => {
                 username: user.username, display_name: user.display_name || user.username,
                 avatar_url: user.avatar_url || null, profile_color: user.profile_color || null,
                 bio, bio_en, language: { code, name: i18n.langName(code), flag: i18n.langFlag(code) },
-                ai_overview: channel.ai_overview || null, category: channel.ai_category || channel.category || null,
-                category_inferred: !!channel.ai_category,
+                ai_overview: channel.ai_overview || null, category: shownCategory(channel).category,
+                category_inferred: shownCategory(channel).inferred,
                 follower_count, live: liveSafe,
                 last_live_at: live ? null : (last_stream && (last_stream.ended_at || last_stream.started_at)) || null,
                 pick: await (async () => {
@@ -930,7 +931,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
         let similar = [];
         try {
             const cat = me ? (await db.getChannelByUserId(me.id) || {}) : {};
-            const category = cat.ai_category || cat.category || null;
+            const category = shownCategory(cat).category;
             // Who is actually active: ranked by hours + sessions in the window (followers only as a
             // nudge, category only as a tiebreak), live people first. 14 days; widen to 30 only if
             // that leaves fewer than 3 names — nobody wants "live 29d ago" as a recommendation.
@@ -938,7 +939,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
                     SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color, MAX(s.started_at) AS last_live_at, COUNT(s.id) AS sessions,
                     ROUND(SUM(COALESCE(s.duration_seconds, CASE WHEN s.ended_at IS NOT NULL THEN (julianday(s.ended_at) - julianday(s.started_at)) * 86400 ELSE 0 END)) / 3600.0, 1)::float8 AS hours,
                     (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id) AS followers,
-                    (SELECT COALESCE(ch.ai_category, ch.category) FROM channels ch WHERE ch.user_id = u.id) AS category
+                    (SELECT ${categorySql('ch')} FROM channels ch WHERE ch.user_id = u.id) AS category
                 FROM streams s JOIN users u ON u.id = s.user_id
                 WHERE s.started_at >= datetime('now', ?) AND COALESCE(u.is_banned, 0) = 0 AND u.id != COALESCE(?::bigint, -1)
                 GROUP BY u.id
