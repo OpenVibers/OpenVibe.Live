@@ -22,6 +22,8 @@ async function until(cond, what) {
 (async () => {
     const db = require('../server/db/database');
     await db.initDb();
+    // Media says the stream's recording is public now: its live frames may go (main's #1894, server/ai/frame-visibility.js).
+    require('../server/media-client').listVods = async () => ({ vods: [{ id: 1, visibility: 'public' }] });
     const raw = db.getDb();
     for (const [id, name] of [[961, 'hostfacts'], [962, 'legacyeye'], [963, 'savedoff'], [964, 'savedthumb']]) {
         await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?)`)

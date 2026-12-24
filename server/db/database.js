@@ -1730,6 +1730,17 @@ async function markStreamerOverviewRefused(userId, rule) {
                 VALUES (?, '', NULL, 'openvibe-ai', ?, ov_now())
                 ON CONFLICT(user_id) DO UPDATE SET sources = excluded.sources, generated_at = ov_now()`, [userId, sources]);
 }
+/**
+ * Nothing the streamer has is everyone's (every stream hidden, no public recording or note): the overview is emptied and
+ * its time set, so the job waits the sparse hour like any thin one instead of taking this streamer first on every tick
+ * (2026-12-23: four such accounts filled each batch). `without` is kept as the job wrote it (hidden-streams.js).
+ */
+async function clearStreamerOverview(userId, without = []) {
+    const sources = JSON.stringify({ memories: 0, vods: 0, pastes: 0, nothing_public: true, without: [...without].map(Number).filter(Number.isSafeInteger) });
+    return await run(`INSERT INTO streamer_overviews (user_id, overview, overview_short, model, sources, generated_at)
+                VALUES (?, '', NULL, 'openvibe-ai', ?, ov_now())
+                ON CONFLICT(user_id) DO UPDATE SET overview = '', overview_short = NULL, sources = excluded.sources, generated_at = ov_now()`, [userId, sources]);
+}
 async function getStreamerOverview(userId) {
     return await get('SELECT * FROM streamer_overviews WHERE user_id = ?', [userId]);
 }
@@ -3063,7 +3074,8 @@ async function resolveStreamRecordingMode(stream) {
     return clipsEnabled ? 'clips' : 'none';
 }
 // Effective VOD/clip visibility for a stream: per-slot setting first, else channel, else public.
-async function resolveStreamVodVisibility(stream) {
+// strict: a read that fails throws instead of answering 'public' (ai/frame-visibility.js sends no picture on it).
+async function resolveStreamVodVisibility(stream, { strict = false } = {}) {
     try {
         if (stream && stream.managed_stream_id) {
             const ms = await get('SELECT default_vod_visibility FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
@@ -3071,7 +3083,7 @@ async function resolveStreamVodVisibility(stream) {
         }
         const ch = stream && await getChannelByUserId(stream.user_id);
         if (ch && ch.default_vod_visibility) return ch.default_vod_visibility;
-    } catch { /* fall through */ }
+    } catch (e) { if (strict) throw e; }
     return 'public';
 }
 async function resolveStreamClipVisibility(stream) {
@@ -4941,7 +4953,7 @@ module.exports = {
     cleanupMalformedAiText, publicMemoryText: _publicMemoryText, plainProse: _plainProse, recordAiUsage, holdAiUsage, settleAiUsageHold, getAiCostToday, getAiCostTodayForUser, getAiUsageSummary,
     getStreamMemoriesByUser, countStreamMemoriesByUser, getStreamTranscriptSegments,
     addTimelineEvents, getTimeline, getTimelineSince, getTimelineMaxId, getTimelineText, getTimelineCoverage, linkTimelineToVod, getTimelineByVod, getTimelineVodId,
-    upsertStreamerOverview, markStreamerOverviewRefused, getStreamerOverview, shapeStoredStreamerOverviewShorts, getAllStreamerOverviews, getStreamersNeedingOverview,
+    upsertStreamerOverview, markStreamerOverviewRefused, clearStreamerOverview, getStreamerOverview, shapeStoredStreamerOverviewShorts, getAllStreamerOverviews, getStreamersNeedingOverview,
     readStreamerAiTimelineCache, buildStreamerAiTimeline, assembleStreamerAiTimeline, setStreamAiTitle, getUntitledAiSessions, clearAiTimelineCache,
     // Homepage helpers
     getRecentlyOnlineStreamers, countRecentlyOnlineStreamers,

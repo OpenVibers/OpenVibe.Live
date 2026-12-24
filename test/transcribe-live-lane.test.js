@@ -136,6 +136,8 @@ stub('../server/ai/ai-analysis', {
     async summarizeStreamMemories() { return null; },
 });
 stub('../server/ai/stream-vision', { async captureFrame() { return null; } });
+// Media says each stream's recording is public now: its live frames may go (main's #1894).
+stub('../server/ai/frame-visibility', { async streamNow() { return 'public'; }, async itemNow() { return 'public'; }, stateOf() { return 'public'; } });
 stub('../server/media-proxy/live-thumbs', { async getStreamThumbnailState() { return { filePath: touch('thumb.jpg') }; } });
 stub('../server/ai/stream-audio', {
     isCapturing() { return true; },

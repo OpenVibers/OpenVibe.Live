@@ -22,6 +22,10 @@ async function until(cond, what) {
 (async () => {
     const db = require('../server/db/database');
     await db.initDb();
+    // Media says the stream's recording is public now: its live frames may go (main's #1894, server/ai/frame-visibility.js).
+    // A paid look follows that rule too: made private while the frame is grabbed, the frame is not sent (section 3).
+    let recording = 'public';
+    require('../server/media-client').listVods = async () => ({ vods: [{ id: 1, visibility: recording }] });
     const raw = db.getDb();
     const users = { fresh: 971, legacyOff: 972, legacyOn: 973, settingsOnly: 976, cap: 974, pause: 975 };
     for (const [name, id] of Object.entries(users)) {
@@ -151,6 +155,8 @@ async function until(cond, what) {
         ['viewers off', async () => { await db.upsertChannelAiConfig(users.pause, { enabled: 0 }); }, async () => { await db.upsertChannelAiConfig(users.pause, { enabled: 1 }); }],
         ['seeing off', async () => { await settingsMod.updateSettings(users.pause, { vision_policy: 'off' }); }, async () => { await settingsMod.updateSettings(users.pause, { vision_policy: 'periodic' }); }],
         ['own key gone', async () => { await db.upsertChannelAiConfig(users.pause, { use_shared_key: 0 }); }, async () => { await db.upsertChannelAiConfig(users.pause, { use_shared_key: 1 }); }],
+        ['the recording made private', () => { recording = 'private'; }, () => { recording = 'public'; }],
+        ['the recording unreadable', () => { recording = null; }, () => { recording = 'public'; }],
     ];
     for (const [what, change, undo] of during) {
         await resetLooks(S);

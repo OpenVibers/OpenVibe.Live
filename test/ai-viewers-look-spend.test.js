@@ -62,6 +62,8 @@ async function until(cond, what) {
 (async () => {
     const db = require('../server/db/database');
     await db.initDb();
+    // Media says the stream's recording is public now: its live frames may go (main's #1894, server/ai/frame-visibility.js).
+    require('../server/media-client').listVods = async () => ({ vods: [{ id: 1, visibility: 'public' }] });
     const raw = db.getDb();
     const users = { slots: 981, g1: 982, g2: 983, gate: 984, fail: 985, edge: 986, unk: 987, g3: 988, brk: 989 };
     for (const [name, id] of Object.entries(users)) {

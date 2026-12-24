@@ -59,6 +59,8 @@ require('../server/recap/recap').getRecap = async (id) => (Number(id) === 77 ? {
     stream: { id: 77, title: 'Build night', ended_at: '2026-12-01 20:00:00', duration_seconds: 3600 },
     write: { headline: 'Build night', summary: 'A table got built.', grade: 'A' },
 } : null);
+// The report is everyone's (its Rundown audience is Everyone and Media hides no part of it): a stranger may read its head.
+require('../server/recap/recap').shownToEveryone = async (id) => Number(id) === 77;
 
 // ── The app, mounted as server/index.js mounts it ──
 const express = require('express');
