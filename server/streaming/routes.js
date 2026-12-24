@@ -450,7 +450,7 @@ async function channelPage(req, res) {
         // Managed streams for this channel
         const allSlots = await db.getManagedStreamsByUserId(channel.user_id) || [];
         const managedStreams = allSlots.filter((ms) => !ms.unlisted || ownAsk || String(ms.id) === slotRef || (ms.slug && String(ms.slug).toLowerCase() === slotRef.toLowerCase()));
-        const hiddenSlots = new Set(allSlots.filter((ms) => ms.unlisted).map((ms) => Number(ms.id)));
+        const hiddenSlots = new Set(allSlots.filter((ms) => !managedStreams.includes(ms)).map((ms) => Number(ms.id)));
         const history = pollOnly ? [] : (await db.getStreamsByUserId(channel.user_id, 16).catch(() => [])).filter((s) => !hiddenSlots.has(Number(s.managed_stream_id)));
         const lastSession = history.find((s) => !s.is_live && s.ended_at);
         const lastVod = lastSession && vods.find((v) => Number(v.stream_id) === Number(lastSession.id));
@@ -845,7 +845,7 @@ router.get('/channel/:username/live', async (req, res) => {
         const channel = person ? await db.getPublicChannelByUserId(person.id) : await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
 
-        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: String(req.query.slot || '').slice(0, 80) });
+        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: String(req.query.slot || '').slice(0, 80), stream: parseInt(req.query.stream, 10) || null });
         // The live card's hover preview: Media's DVR playlist of the recording in progress (media-proxy/live-preview.js).
         require('../media-proxy/live-preview').attach(liveStreams);
         require('./live-thumb-cadence').markListed(liveStreams.map((x) => x.id));
@@ -2297,7 +2297,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         }
         const updated = await db.getManagedStreamById(msId);
         if (fields.content_labels) await db.setLiveStreamsContentLabels(msId, contentLabels.labelsOf(updated).labels);
-        if (fields.unlisted !== undefined && fields.unlisted !== !!ms.unlisted) await require('./unlisted').changed(updated);
+        if (fields.unlisted !== undefined && fields.unlisted !== !!ms.unlisted) await require('./unlisted').changed(updated).catch((err) => console.warn('[Unlisted] after the save:', err.message));
 
         // If the title changed and this slot has a RobotStreamer integration, mirror the
         // new title to the RS robot name (best-effort, non-blocking).

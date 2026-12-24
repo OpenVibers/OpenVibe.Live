@@ -293,11 +293,11 @@ async function isStreamUnlisted(streamId) {
 }
 /**
  * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
- * (`slot`: its number or name), or to the streamer's own tools (`all`).
+ * (`slot`: its number or name; `stream`: the session a chat pop-out names), or to the streamer's own tools (`all`).
  */
-async function getChannelLiveStreams(userId, { slot = null, all: everything = false } = {}) {
+async function getChannelLiveStreams(userId, { slot = null, stream = null, all: everything = false } = {}) {
     const ref = slot == null ? '' : String(slot).trim().toLowerCase();
-    return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => !s.unlisted || everything
+    return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => !s.unlisted || everything || (Number(stream) > 0 && Number(s.id) === Number(stream))
         || (ref !== '' && (String(s.managed_stream_id) === ref || String(s.managed_stream_slug || '').toLowerCase() === ref)));
 }
 

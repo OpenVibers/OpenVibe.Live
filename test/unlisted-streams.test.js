@@ -84,16 +84,32 @@ const db = require('../server/db/database');
             assert.deepStrictEqual(titles(d.streams), [], p);
             assert.ok(!JSON.stringify(d).includes('Holiday') && !JSON.stringify(d.managed_streams || []).includes('saver'), `${p} does not name it`);
         }
-        for (const p of [`/api/streams/channel/annie/live?slot=${saver}`, '/api/streams/channel/annie/live?slot=saver', `/api/streams/channel/annie?pollOnly=1&slot=${saver}`, '/api/streams/channel/annie?vodManagedStreamSlug=saver']) {
+        for (const p of [`/api/streams/channel/annie/live?slot=${saver}`, '/api/streams/channel/annie/live?slot=saver', `/api/streams/channel/annie?pollOnly=1&slot=${saver}`, '/api/streams/channel/annie?vodManagedStreamSlug=saver', `/api/streams/channel/annie/live?stream=${screensaver}`]) {
             const d = await get(p);
             assert.deepStrictEqual(titles(d.streams), ['Holiday screensaver'], p);
             assert.ok(!JSON.stringify(d).includes('aaaaaaaa'), 'and never its key');
         }
         assert.strictEqual((await get('/api/streams/channel/annie/viewers')).live, false);
 
+        assert.deepStrictEqual(titles((await get(`/api/streams/channel/annie/live?stream=${show}`)).streams), [], "another channel's stream names nothing here");
+        // The pages that carry a slot in their own address pass it on: the OBS chat overlay, the embed, the pop-outs.
+        const page = (f) => fs.readFileSync(path.join(__dirname, '..', 'public', f), 'utf8');
+        assert.match(page('obs/chat.html'), /channel\/\$\{encodeURIComponent\(lookupUsername\)\}\$\{slotParam \? `\?slot=/);
+        assert.match(page('js/channel-embed.js'), /pollOnly=1\$\{wantSource \|\| wantSlot \? `&slot=/);
+        assert.match(page('js/stream-popout.js'), /pollOnly=1\$\{slotId \? `&slot=/);
+        assert.match(page('popout-chat.html'), /\/live\$\{pinnedStreamId \? `\?stream=/);
+
         // Nobody is told.
         assert.deepStrictEqual(await global(), { posted: false, why: 'unlisted' }); assert.strictEqual(sent.length, 0);
         assert.strictEqual(await events.envelopeFor('started', screensaver), null);
+        // ... not even when the database fails while the go-live is worked out: not known to be listed is not told.
+        {
+            const live = require('../server/streaming/live-events'), known = db.isStreamUnlisted, emitted = [];
+            const res = { write: (x) => emitted.push(String(x)), on() {}, set() {}, status() { return res; }, flushHeaders() {}, writeHead() {} };
+            db.isStreamUnlisted = async () => { throw new Error('pool closed'); };
+            try { live.subscribe({ on() {}, headers: {}, query: {}, socket: { setTimeout() {}, setNoDelay() {}, setKeepAlive() {} } }, res); await live.announceGoLive({ id: screensaver, user_id: ann, title: 'Holiday screensaver' }, { id: ann, username: 'annie' }); await new Promise((r) => setTimeout(r, 80)); } finally { db.isStreamUnlisted = known; }
+            assert.ok(!emitted.join('').includes('Holiday'), 'a failed read announces nothing');
+        }
         assert.strictEqual(await events.envelopeFor('ended', screensaver), null);
         const bye = await events.envelopeFor('ended', screensaver, { leaving: true });
         assert.strictEqual(bye.event_type, 'live.stream.ended');
