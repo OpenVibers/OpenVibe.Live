@@ -83,6 +83,9 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     poster.post = async () => { posts++; return 1; };
     db.closeStaleAiViewerThreads = async () => {};
     db.getChannelAiBot = async () => null;
+    // "Nothing leaves this computer" (local-only.js) reads the channel's config right before every run and refuses on a
+    // failed read: this channel's row, switch off (the default), so the runs below are judged on the refusal wait alone.
+    db.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: '{}' });
     const realMaybeVision = engine._maybeVision.bind(engine);
     engine._maybeVision = async () => { visionCalls++; };
     let provider = null;
@@ -187,6 +190,22 @@ const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(
     await engine._tick(w);
     assert.strictEqual(w.refusal.remainingMs(), REFUSAL_MAX_MS, 'a Retry-After too large even in seconds waits the cap');
     assert.strictEqual(fetchScript.length, 0);
+    // "Nothing leaves this computer" on while the site's AI would run: the run is never sent, so it is no refusal and
+    // starts no wait (the switch, not AI, said no); with the switch off again the next pass goes out at once.
+    {
+        const sentBefore = fetched.length;
+        db.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: JSON.stringify({ local_only: true }) });
+        const attempt = await require('../server/ai/viewers/ai-run').viewerAttempt('live.viewers.plan', {}, { ownerUserId: 968, kind: 'ai_viewers_director', role: 'director', carries: [] });
+        assert.deepStrictEqual(attempt, { kind: 'skipped', reason: 'local_only' }, 'the switch refuses the site AI run as skipped, not refused');
+        w = mkWorker();
+        await engine._tick(w);
+        assert.strictEqual(fetched.length, sentBefore, 'nothing was sent while the switch is on');
+        assert.strictEqual(w.refusal.remainingMs(), 0, 'and no refusal wait started');
+        db.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: '{}' });
+        fetchScript = [res(200, runBody())];
+        await engine._tick(w);
+        assert.strictEqual(fetched.length, sentBefore + 1, 'switch off: the next pass is sent at once, no wait in the way');
+    }
     global.fetch = async () => { throw new Error('no fetch past this point'); };
 
     // ── (2) Stubbed director runs: fences, completion orders, cancellation, hard intents ──

@@ -205,7 +205,7 @@ class AiViewersEngineV3 {
                 const settings = await settingsMod.getSettings(userId);
                 if (!settings) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false)) return null;
                 const bots = await roster.ensureRoster(userId, settings.roster_size);
                 if (!bots || !bots.length) return null;
                 const cfgAfter = await db.getChannelAiConfig(userId);
@@ -213,7 +213,7 @@ class AiViewersEngineV3 {
                 const settingsAfter = await settingsMod.getSettings(userId);
                 if (!settingsAfter) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false)) return null;
                 const botsAfter = await roster.ensureRoster(userId, settingsAfter.roster_size);
                 if (!botsAfter || !botsAfter.length) return null;
                 const cfgSame = String(cfg.enabled) === String(cfgAfter.enabled) &&
@@ -271,7 +271,7 @@ class AiViewersEngineV3 {
                 try { freshSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!freshSettings) return;
                 if (this.workers.has(stream.id)) return;
-                if (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false)) return;
                 let freshBots;
                 try { freshBots = await roster.ensureRoster(stream.user_id, freshSettings.roster_size); } catch { return; }
                 if (!freshBots || !freshBots.length) return;
@@ -279,7 +279,7 @@ class AiViewersEngineV3 {
                 try { confirmSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!confirmSettings) return;
                 if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
-                if (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false)) return;
                 if (Number(confirmSettings.roster_size) !== Number(freshSettings.roster_size)
                     || Number(confirmSettings.roster_size) !== Number(snap.settings.roster_size)
                     || this._rosterSig(freshBots) !== this._rosterSig(snap.bots)) continue;
@@ -399,7 +399,7 @@ class AiViewersEngineV3 {
             if (this.configGenerations.get(uid) !== generation) return;
             const killed = await this._killSwitch();
             if (this.configGenerations.get(uid) !== generation) return;
-            if (!cfg.enabled || killed || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
+            if (!cfg.enabled || killed || live.some((x) => x.unlisted && Number(x.id) === Number(sid)) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
                 if (this.workers.get(sid) !== w || w.stopped) continue;   // a stale refresh never stops a newer worker
                 await this.stopForStream(sid, { expected: w, fold: !killed });
                 continue;
@@ -785,6 +785,7 @@ class AiViewersEngineV3 {
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; },
+                carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
             });
             const waitMs = this._settleRun(w, ticket, attempt);
             if (!await this._stillOwned(w) || !await allowed()) return;
@@ -916,7 +917,7 @@ class AiViewersEngineV3 {
         await this._maybeVision(w, true);
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
         const heard = await context.heardBlock(w.stream, s);
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, s);
         const situation = [
             heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
             seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
@@ -925,9 +926,10 @@ class AiViewersEngineV3 {
         const admit = this._aiAdmit(w, allowed);
         const provider = await this._providerFor(w);
         if (!await admit()) return;
+        const carries = [...new Set([...(stable.carries || ['hear', 'see']), ...context.carriedBy({ text: heard.text }, seen)])];
         const ticket = this._refusal(w).begin();
         let attempt = null;
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, onOutcome: (a) => { attempt = a; } });
+        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: admit, carries, onOutcome: (a) => { attempt = a; } });
         this._settleRun(w, ticket, attempt);
         if (!r || !r.text || !await allowed()) return;
         const text = poster.clean(r.text, s.max_words);
@@ -945,7 +947,7 @@ class AiViewersEngineV3 {
         const s = w.settings;
         if (s.vision_policy === 'off') return;
         if (this._refusal(w).remainingMs() > 0) return;   // AI refused a run of this worker: no vision look either
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, s);
         const stale = seen.ageMs == null || seen.ageMs > (s.vision_max_age_sec || 180) * 1000;
         const periodicDue = s.vision_policy === 'periodic' && (Date.now() - w.lastPeriodicVisionAt) > (s.vision_periodic_sec || 300) * 1000 && (Date.now() - w.lastRealInputAt) < 5 * 60000;
         if (!stale && !periodicDue) return;
@@ -1033,7 +1035,7 @@ class AiViewersEngineV3 {
         const timelineOn = await (async () => { try { return await require('../timeline-job').timelineEnabled(); } catch { return false; } })();
         const base = { engine: 'v3', running: !!w, mode: st.mode, budget_active: st.active, budget_reason: st.reason, spent_today_usd: st.spentToday, cap_usd: st.capUsd, timeline_enabled: timelineOn, kill_switch: await this._killSwitch() };
         if (!w) return base;
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, w.settings);
         const heard = await context.heardBlock(w.stream, w.settings);
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
             ai_refused_wait_ms: this._refusal(w).remainingMs(),
@@ -1059,7 +1061,7 @@ class AiViewersEngineV3 {
         const s = w.settings;
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
         const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
+        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9, carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])] });
         return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: tail.text.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: tail.text.slice(0, 1500) };
     }
 

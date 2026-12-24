@@ -8,6 +8,7 @@
  * cap. Token usage + cost are recorded to `ai_usage` for the admin cost breakdown.
  */
 const db = require('../db/database');
+const { shownCategory } = require('../streaming/category');
 
 async function b(k) { const v = await db.getSetting(k); return v === true || v === 'true' || v === 1 || v === '1'; }
 async function num(k, d) { const v = parseFloat(await db.getSetting(k)); return Number.isFinite(v) ? v : d; }
@@ -62,13 +63,17 @@ async function analyzeTextPaste(content, title) {
     return o && o.description ? { description: o.description, tags: [] } : null;
 }
 
-/** Analyze a live-stream frame → { description, tags }. */
-async function analyzeStreamFrame(image) {
+/**
+ * Analyze a live-stream frame → { description, tags }. guard: the requester's check (stream-memory-job's 'see'),
+ * awaited by the run right before its request leaves, after the frame's conversion and the service token: a frame
+ * withdrawn while it was converted never reaches OpenVibe.AI.
+ */
+async function analyzeStreamFrame(image, { guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
     if (!await bulkKeyReady()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 768 });
-    const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' } }) : null;
+    const o = img ? await aiService.structured('live.stream.describe_frame', { image: img }, { meter: { kind: 'stream_memory', role: 'vision' }, guard: guard || undefined }) : null;
     return o && o.description ? { description: o.description, tags: o.tags || [], worthy: o.worthy === true, title: o.worthy === true ? String(o.title || '').slice(0, 80) : '' } : null;
 }
 
@@ -76,8 +81,8 @@ async function analyzeStreamFrame(image) {
 const CATEGORIES = ['outdoors', 'travel', 'building', 'music', 'gaming', 'robot', 'desktop', 'irl', 'other'];
 function normalizeCategory(c) { const t = String(c || '').toLowerCase().trim(); if (!t) return null; if (CATEGORIES.includes(t)) return t; const map = { 'just chatting': 'irl', chatting: 'irl', talk: 'irl', coding: 'desktop', programming: 'desktop', software: 'desktop', tech: 'desktop', art: 'building', craft: 'building', diy: 'building', cooking: 'irl', hiking: 'outdoors', driving: 'travel', 'road trip': 'travel', robotics: 'robot', game: 'gaming', games: 'gaming', dj: 'music' }; return map[t] || null; }
 
-/** Condense a stream's memories into a one-line "AI Overview" for the home card. */
-async function summarizeStreamMemories(memories, streamId = null) {
+/** Condense a stream's memories into a one-line "AI Overview" for the home card. guard: as analyzeStreamFrame's. */
+async function summarizeStreamMemories(memories, streamId = null, { guard = null } = {}) {
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
     const observations = (memories || []).slice(-80).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
@@ -95,7 +100,7 @@ async function summarizeStreamMemories(memories, streamId = null) {
     }
     // The same run also classifies the stream: the category is inferred from what is actually on
     // screen / said, never from the streamer's go-live selector.
-    const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, meter: { kind: 'stream_memory', role: 'legacy' } });
+    const o = await aiService.structured('live.stream.summarize', input, { target: streamId ? { service: 'live', type: 'stream', id: String(streamId) } : undefined, meter: { kind: 'stream_memory', role: 'legacy' }, guard: guard || undefined });
     return o && o.overview ? { overview: o.overview, category: normalizeCategory(o.category), tags: Array.isArray(o.tags) ? o.tags.map(String).slice(0, 6) : [] } : null;
 }
 
@@ -109,7 +114,10 @@ async function generateStreamerOverview(userId) {
     if (!user) return null;
     const channel = (typeof db.getChannelByUserId === 'function') ? await db.getChannelByUserId(userId) : null;
 
-    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60) : []) || [];
+    // Everybody reads this overview, so it is written from what everybody may watch. Media silent: not now, the job comes back.
+    const shown = await require('../media-proxy/hidden-streams').forUser(userId);
+    if (!shown.complete) return null;
+    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60, { without: shown.hidden }) : []) || [];
     const memLines = memories.slice(0, 40).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
 
     // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community (any visibility:
@@ -121,9 +129,9 @@ async function generateStreamerOverview(userId) {
     if (!memLines.length && !vods.length && !summarized.length) return null;
 
     const o = await aiService.structured('live.streamer.overview', {
-        streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: (channel?.ai_category || channel?.category) ? String(channel.ai_category || channel.category) : undefined, category_inferred: Boolean(channel?.ai_category) },
+        streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: shownCategory(channel).category || undefined, category_inferred: shownCategory(channel).inferred },
         memories: memLines,
-        vods: vods.map(v => ({ title: String(v.title || 'Untitled VOD').slice(0, 300), category: (v.ai_category || v.category) ? String(v.ai_category || v.category) : undefined })),
+        vods: vods.map(v => ({ title: String(v.title || 'Untitled VOD').slice(0, 300), category: shownCategory(v).category || undefined })),
         pastes: summarized.map(p => ({ title: String(p.title || 'paste').slice(0, 300), summary: String(p.ai_summary).slice(0, 600) })),
     }, {
         target: { service: 'live', type: 'user', id: String(userId) }, meter: { kind: 'streamer_overview', role: 'legacy' },
@@ -145,7 +153,7 @@ async function generateStreamerOverview(userId) {
             // The card's own line (OpenVibe.AI #466); kept only when it passes channel-line.js humanLine.
             line: o && typeof o.line === 'string' ? o.line.slice(0, 140) : null,
             model: 'openvibe-ai',
-            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length }),
+            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, without: [...shown.hidden] }),
         });
     } catch (e) { console.warn('[AI] overview store failed:', e.message); }
     return overview;

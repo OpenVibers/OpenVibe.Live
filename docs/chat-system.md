@@ -270,6 +270,14 @@ the streamer's picture, who and what, the time, and Watch). Chat keeps each row'
 
 The same person going live again within 15 minutes updates their card instead of adding another.
 
+A go-live card names its stream (the `first-<stream id>.jpg` picture, else the row's `stream_id`) and the page asks
+`GET /api/streams/states?ids=…` (24 at most, one read for every card on the page, history included) whether that
+broadcast is still on: the stream itself or a newer part of the same broadcast. Over, the card loses Watch, says
+"stream ended" and offers Replay to the public recording on OpenVibe.Video when there is one. Until the answer is settled (30 minutes
+after the end with a recording, three hours without) it is asked again every two minutes; a failed read, or one with
+no answer in six seconds, leaves Watch and is asked again.
+The streamer's name has its own line, so a narrow column cuts the picture, never the name.
+
 ## The overlay alert feed (2026-10-31)
 
 The moments a streamer wants on their OBS overlay — "X followed", "X tipped 5 Vibes: message",
