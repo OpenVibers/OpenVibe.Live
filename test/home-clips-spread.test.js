@@ -84,10 +84,23 @@ async function check(name, fn) {
         assert.ok(!('spread' in asked[0]), 'Media is not sent the switch');
     });
 
-    await check('the clips moved out come right after, in their own order, and none is dropped', async () => {
+    await check('the clips held back come in their own order as soon as they fit, and none is dropped', async () => {
         const all = ids(await page(0, 70));
-        assert.deepStrictEqual(all.slice(8, 13), [3, 4, 9, 12, 13]);
+        assert.deepStrictEqual(all.slice(8, 17), [3, 4, 12, 13, 14, 15, 16, 17, 9]);
         assert.deepStrictEqual([...all].sort((a, b) => a - b), SOURCE.map((c) => c.id));
+    });
+
+    await check('any eight cards in a row hold at most two of one recording, the 6-column home\'s second row too', async () => {
+        // 12-23: one stream's six newest clips. The first load of a 6-column home is twelve cards; with the held-back
+        // clips put right after the first eight, its second row was ". . S S S S": four of one stream side by side.
+        rows = Array.from({ length: 6 }, (_, i) => ({ id: 800 + i, stream_id: 10, vod_id: 100 }))
+            .concat(Array.from({ length: 54 }, (_, i) => ({ id: 900 + i, stream_id: 3000 + i, vod_id: 7000 + i })));
+        const first = (await page(0, 12)).clips;
+        const ofStream = (list) => list.filter((c) => c.stream_id === 10).length;
+        assert.ok(ofStream(first.slice(6, 12)) <= 2, `second row: ${first.slice(6, 12).map((c) => c.id)}`);
+        const all = (await page(0, 60)).clips;
+        for (let at = 0; at + 8 <= 48; at++) assert.ok(ofStream(all.slice(at, at + 8)) <= 2, `cards ${at}–${at + 7}: ${all.slice(at, at + 8).map((c) => c.id)}`);
+        assert.deepStrictEqual(all.filter((c) => c.stream_id === 10).map((c) => c.id), [800, 801, 802, 803, 804, 805], 'held back in their own order');
     });
 
     await check('every page of the row is cut from the same order, across the end of the window too', async () => {
@@ -120,7 +133,7 @@ async function check(name, fn) {
         const first = ids(await page(0, 8));
         assert.deepStrictEqual(first, [600, 601, 700, 701, 702, 703, 704, 705]);
         assert.strictEqual(first.filter((id) => id < 700).length, 2, 'two clips of the one recording, not four');
-        assert.deepStrictEqual(ids(await page(0, 15)).slice(8, 11), [602, 603, 604], 'the rest right after, in order');
+        assert.deepStrictEqual(ids(await page(0, 15)).slice(8), [602, 603, 706, 707, 708, 709, 604], 'the rest as soon as they fit, in order');
     });
 
     await check('a window of one recording only still fills the first cards', async () => {

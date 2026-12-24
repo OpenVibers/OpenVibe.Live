@@ -2,8 +2,9 @@
  * OpenVibe.Live — the home's Recent Clips row, spread over recordings.
  *
  * Four clips cut from one stream side by side look like the same clip four times (the owner on a phone, 12-23). With
- * GET /api/clips?spread=recording the first HEAD cards hold at most PER clips of one recording; the clips that would
- * have been more go further back, in their own order, and none is dropped.
+ * GET /api/clips?spread=recording any HEAD cards in a row hold at most PER clips of one recording (the first HEAD, and so
+ * every row of the 6-column home too); the clips that would have been more go further back, in their own order, and
+ * none is dropped.
  *
  * The arrangement looks at the newest WINDOW clips only, whatever page is asked for, so every page of the row is cut
  * from the same order: from position WINDOW on it is Media's own order (the clips moved into the first HEAD cards all
@@ -38,22 +39,27 @@ function groupsOf(list) {
     return list.map((_, i) => find(i));
 }
 
-/** The same clips, the first HEAD with at most PER of one recording where the window has enough others. */
+/**
+ * The same clips, any HEAD cards in a row of the window holding at most PER of one recording where the window has
+ * others: each card is the newest clip left whose recording has fewer than PER among the HEAD-1 cards before it, or,
+ * when every clip left is of such a recording, the newest clip left. The first HEAD cards are the newest that fit, and
+ * the clips held back come as soon as they fit again, in their own order, never side by side in a run (12-23: put
+ * right after the first eight, a recording's held-back clips filled the 6-column home's second row with four of it).
+ */
 function spreadByRecording(rows, { head = HEAD, per = PER, window = WINDOW } = {}) {
     const list = Array.isArray(rows) ? rows : [];
     const inWindow = list.slice(0, window);
     const group = groupsOf(inWindow);
-    const top = [];
-    const later = [];
-    const counts = new Map();
-    inWindow.forEach((c, i) => {
-        const g = group[i];
-        const n = counts.get(g) || 0;
-        if (top.length < head && n < per) { top.push(c); counts.set(g, n + 1); } else later.push(c);
-    });
-    // Too few other recordings in the window: the first cards are still full, from the earliest of the rest.
-    while (top.length < head && later.length) top.push(later.shift());
-    return top.concat(later, list.slice(window));
+    const left = inWindow.map((_, i) => i);
+    const placed = [];
+    while (left.length) {
+        const recent = new Map();
+        for (const i of placed.slice(-(head - 1))) recent.set(group[i], (recent.get(group[i]) || 0) + 1);
+        let at = left.findIndex((i) => (recent.get(group[i]) || 0) < per);
+        if (at < 0) at = 0;
+        placed.push(left.splice(at, 1)[0]);
+    }
+    return placed.map((i) => inWindow[i]).concat(list.slice(window));
 }
 
 /**
