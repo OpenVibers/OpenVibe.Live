@@ -2,9 +2,10 @@
 // Plan card 79 OPS-06: a channel whose database read fails is not "no such channel". _channelAccount used to swallow
 // every failed read as null, so during a database outage /@name/feed.xml answered 404 (feed readers drop it), the
 // /@name.md twin was not a "try again", and a channel row read without its owner's row showed a banned channel as not
-// banned. Now a failed read throws ChannelReadError: the feed answers 503, the named twin 503, the HTML page still
-// goes on to the app page (never a 500), and a channel that is really missing is still not found. The page whose read
-// failed once is not drawn again by the agent layer for shared caches, and the popout and embed say 503, not 404.
+// banned. Now a failed read throws main's ChannelAccountTimeout (#1832, the rule this PR was fitted to): the feed
+// answers 503, the twin and the HTML page 503 "try again" (never a 500, never the app page), and a channel that is
+// really missing is still not found. The page whose read failed once is not drawn again by the agent layer for shared
+// caches, the account behind a name without a channel row is read once, and the popout and embed say 503, not 404.
 const assert = require('assert');
 const http = require('http');
 const express = require('express');
@@ -31,8 +32,10 @@ const answer = (name, value) => async () => {
 };
 db.getChannelByUsername = answer('channel', () => rows.ch);
 db.getPublicChannelByUserId = answer('channel', () => rows.ch);
-db.getUserByUsername = answer('user', () => rows.user);
-db.getUserById = answer('user', () => rows.user);
+let userReads = 0;      // how many account reads one lookup made
+const counted = (fn) => async (...a) => { userReads++; return fn(...a); };
+db.getUserByUsername = counted(answer('user', () => rows.user));
+db.getUserById = counted(answer('user', () => rows.user));
 db.get = answer('slot', () => (rows.slot === undefined ? SLOT : rows.slot));
 db.getStreamerOverview = async () => null;
 db.getLiveStreamsByUserId = async () => [];
@@ -57,22 +60,24 @@ const outage = async (names, fn) => { down = new Set(names); try { return await 
     assert.strictEqual((await pages._channelAccount('alice')).userId, 7, 'the channel answers');
     for (const names of [['channel'], ['user'], ['channel', 'user']]) {
         await outage(names, async () => {
-            await assert.rejects(pages._channelAccount('alice'), (e) => e instanceof pages.ChannelReadError && e.status === 503, `${names} read failed: not "not found"`);
-            await assert.rejects(pages._channelAccount('alice', { userId: 7, username: 'alice' }), pages.ChannelReadError, `${names} failed for the guarded identity too`);
+            await assert.rejects(pages._channelAccount('alice'), (e) => e instanceof pages.ChannelAccountTimeout && e.status === 503, `${names} read failed: not "not found"`);
+            await assert.rejects(pages._channelAccount('alice', { userId: 7, username: 'alice' }), pages.ChannelAccountTimeout, `${names} failed for the guarded identity too`);
         });
     }
     // The channel row came back but its owner's row did not: the page must not be drawn as "not banned".
     rows = { ch: CH, user: { ...USER, is_banned: 1 } };
     assert.strictEqual((await pages._channelAccount('alice')).banned, true);
-    await outage(['user'], () => assert.rejects(pages._channelAccount('alice'), pages.ChannelReadError));
+    await outage(['user'], () => assert.rejects(pages._channelAccount('alice'), pages.ChannelAccountTimeout));
     const banned = await pages._pageMeta('/@alice');
     assert.ok(/suspended/.test(banned.snapshot) && banned.robots === 'noindex,follow', 'a banned channel says so and is not indexed');
-    await outage(['user'], () => assert.rejects(pages._pageMeta('/@alice'), pages.ChannelReadError, 'never drawn as not banned while its ban cannot be read'));
+    await outage(['user'], () => assert.rejects(pages._pageMeta('/@alice'), pages.ChannelAccountTimeout, 'never drawn as not banned while its ban cannot be read'));
     // Missing for real: still null (no channel, no account), and an account without a channel still has a page.
     rows = { ch: null, user: null };
     assert.strictEqual(await pages._channelAccount('nobody'), null);
     rows = { ch: null, user: USER };
+    userReads = 0;
     assert.strictEqual((await pages._channelAccount('alice')).username, 'alice');
+    assert.strictEqual(userReads, 1, 'no channel row: the account is read once, by its name, not again by its id');
     rows = { ch: CH, user: USER };
 
     // 2. The channel feed: 503 with Retry-After while the database fails, 404 only when there is no channel.
@@ -107,16 +112,19 @@ const outage = async (names, fn) => { down = new Set(names); try { return await 
                 const text = await r.text();
                 assert.deepStrictEqual([r.status, r.headers.get('retry-after'), r.headers.get('cache-control')], [503, '30', 'no-store'], `${path} during an outage`);
                 assert.match(r.headers.get('content-type'), /^text\/markdown/);
-                assert.match(text, /could not be read just now/);
+                assert.match(text, /could not be loaded just now/);
             }
+            // Main's rule (#1832): the HTML page is the "Try again" page, 503, never the app page and never a 500.
             const page = await fetch(`${base}/@alice`, { headers: { accept: 'text/html' } });
-            assert.deepStrictEqual([page.status, /app page/.test(await page.text())], [200, true], 'the HTML page goes on to the app page, never a 500');
+            const html = await page.text();
+            assert.deepStrictEqual([page.status, page.headers.get('retry-after'), page.headers.get('cache-control'), /app page/.test(html)], [503, '30', 'no-store', false], 'the HTML page during an outage');
+            assert.match(html, /Try again in a moment/);
             const negotiated = await fetch(`${base}/@alice`, { headers: { accept: 'text/markdown' } });
-            assert.strictEqual(negotiated.status, 200, 'a page asked for by Accept alone stays the page');
+            assert.strictEqual(negotiated.status, 503, 'a twin asked for by Accept is a 503 too');
         });
     });
-    // 4. One failed read, then the database answers again: the SEO renderer's read failed, so the page goes on to the
-    // app page. The agent layer must not read it again and send the channel page itself as `public, max-age=300` (a
+    // 4. One failed read, then the database answers again: the SEO renderer's read failed, so the page is the 503
+    // "try again". The agent layer must not read it again and send the channel page itself as `public, max-age=300` (a
     // shared cache would keep a page the renderer makes no-store: rename and revocation safety).
     const guarded = express();
     guarded.use((req, res, next) => { req.liveLocalProfile = true; next(); });   // what channelGuard sets for /@name
@@ -132,7 +140,7 @@ const outage = async (names, fn) => { down = new Set(names); try { return await 
             const r = await fetch(base + path);
             const text = await r.text();
             flaky = 0;
-            assert.deepStrictEqual([r.status, r.headers.get('cache-control'), /app page/.test(text)], [200, 'no-cache', true], `${path} after one failed read: the app page, not a page drawn again for shared caches`);
+            assert.deepStrictEqual([r.status, r.headers.get('cache-control'), /Try again in a moment/.test(text)], [503, 'no-store', true], `${path} after one failed read: "try again", not a page drawn again for shared caches`);
         }
     });
 

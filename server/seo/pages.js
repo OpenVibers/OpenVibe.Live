@@ -312,26 +312,32 @@ async function _channelSectionMeta(username, section, page, identity) {
 const CHANNEL_MAX_PAGE = 500;
 const CHANNEL_CACHE_MS = 60_000;   // the page says who is live, so it is kept a minute, not five
 
-/**
- * A channel's database read failed: the account may exist (a database outage), so this is never "no such channel".
- * The page goes on to the app page as before, its feed answers 503 with Retry-After (feeds.js), and its Markdown twin
- * 503 (server/agent-pages.js), where each used to say "not found". Plan card 79 OPS-06.
- */
-class ChannelReadError extends Error {
+// The account is the one read a channel page, its twin and its feeds cannot do without: when the database has not
+// answered it in ACCOUNT_WAIT_MS, or answered with an error, they answer 503 "try again" at once instead of holding the
+// request or saying "not found" (plan 79 OPS-06). A failed read is never "no account" and never "not banned". A late
+// answer is dropped; nothing is cached from it.
+const ACCOUNT_WAIT_MS = 1500;
+class ChannelAccountTimeout extends Error {
     constructor(cause) {
-        super(`channel read failed: ${(cause && cause.message) || cause}`);
-        this.name = 'ChannelReadError';
-        this.status = 503;
+        super(cause ? 'channel account lookup failed' : 'channel account lookup timed out', cause ? { cause } : undefined);
+        this.name = 'ChannelAccountTimeout'; this.status = 503;
     }
 }
+function _accountWithin(read) {
+    let timer;
+    const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new ChannelAccountTimeout()), ACCOUNT_WAIT_MS); });
+    const answer = Promise.resolve().then(read).catch((err) => { throw new ChannelAccountTimeout(err); });
+    return Promise.race([answer, late]).finally(() => clearTimeout(timer));
+}
 
-/** The account behind /@<name>: its channel row, or just the account when it has none yet. Null only when the
- * reads answered and found nothing; a read that fails throws ChannelReadError. */
+/** The account behind /@<name>: its channel row, or just the account when it has none yet. Throws ChannelAccountTimeout. */
 async function _channelAccount(username, identity) {
-    const read = async (fn) => { try { return await fn(); } catch (e) { throw new ChannelReadError(e); } };
-    const ch = await read(() => (identity ? db.getPublicChannelByUserId(identity.userId) : db.getChannelByUsername(username)));
-    // With a channel its owner's row is read too: a failed read there must not show a banned channel as not banned.
-    const user = await read(() => (identity || ch ? db.getUserById(identity ? identity.userId : ch.user_id) : db.getUserByUsername(username)));
+    const { ch, user } = await _accountWithin(async () => {
+        const ch = await (identity ? db.getPublicChannelByUserId(identity.userId) : db.getChannelByUsername(username)) || null;
+        // With no channel row the account row comes straight from its name (one read, not that and then its id again).
+        const user = await (identity || ch ? db.getUserById(identity ? identity.userId : ch.user_id) : db.getUserByUsername(username)) || null;
+        return { ch, user };
+    });
     if (identity && (!user || user.username.toLowerCase() !== username.toLowerCase()
         || (ch && (ch.user_id !== identity.userId || ch.username.toLowerCase() !== username.toLowerCase())))) return null;
     if (!ch && !user) return null;
@@ -347,8 +353,9 @@ async function _channelAccount(username, identity) {
         bio: (ch && ch.bio) || (user && user.bio) || '',
         banned: !!(user && (user.is_banned === 1 || user.is_banned === true)),
         followLinks,
-        // Its owner on Network, for the AI training switch (only read while LIVE_AI_TRAINING_SIGNALS is on).
-        ...(aiTraining.enabled() ? { subject: identity ? identity.subject : await aiTraining.subjectOf(ch ? ch.user_id : user.id) } : {}),
+        // Its owner on Network, for the AI training switch (only read while LIVE_AI_TRAINING_SIGNALS is on). That read
+        // waits at most ACCOUNT_WAIT_MS too: one that does not answer in time counts as failed, so the page says no.
+        ...(aiTraining.enabled() ? { subject: identity ? identity.subject : await _accountWithin(() => aiTraining.subjectOf(ch ? ch.user_id : user.id)).catch(() => null) } : {}),
         // The streamer's offline picture (channels.offline_screen_*, uploaded as /data/offline/<name>.webp): an offline
         // channel page's largest paint, preloaded with the page (2026-11-19).
         offlineImage: ch && ch.offline_screen_type === 'image' && /^\/data\/offline\/[A-Za-z0-9._-]{1,120}$/.test(String(ch.offline_screen_url || '')) ? ch.offline_screen_url : null,
@@ -634,13 +641,19 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
     return null;
 }
 
+// A head built from a stream's words is kept no longer than hidden-streams.js keeps its answer.
+const HIDDEN_CHECK_MS = 60_000;
+
 // After-show report: /recap/:streamId
 // The AI-written report is an AI Moment: labelled, attributed to no person (the streamer did not
 // write it), noindex,follow and canonical to the stream's VOD when there is one. A template report
 // (stats only, no model) is not AI writing and keeps its own indexable page; it has no Person
 // author either, since the streamer did not write that one.
 async function _recapMeta(streamId) {
-    let r; try { r = await require('../recap/recap').getRecap(streamId); } catch { r = null; }
+    // A report a stranger may not read tells nothing in the page head either (recap.shownToEveryone).
+    const recap = require('../recap/recap');
+    // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
+    let r; try { r = await recap.getRecap(streamId); if (r && !(r.stream && await recap.shownToEveryone(r.stream.id, { exact: true }))) r = null; } catch { r = null; }
     if (!r) return null;
     const ai = r.ai === true || Number(r.ai) === 1;
     const name = r.streamer.display_name || r.streamer.username;
@@ -664,7 +677,7 @@ async function _recapMeta(streamId) {
     return {
         title: `${title} — ${ai ? 'AI recap of ' : ''}${name}'s stream${ai ? '' : ' report'} | ${SITE_NAME}`, description: desc,
         canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article',
-        robots: ai ? AI_ROBOTS : 'index,follow',
+        robots: ai ? AI_ROBOTS : 'index,follow', cacheTtlMs: HIDDEN_CHECK_MS,
         ...(aiTraining.enabled() ? _owner(await aiTraining.subjectOf(r.streamer.id)) : {}),
         jsonLd: [article, _breadcrumb([{ name: 'Home', url: '/' }, { name, url: `/@${r.streamer.username}` }, { name: ai ? 'AI recap' : 'Report', url: selfPath }])],
         snapshot,
@@ -979,8 +992,12 @@ async function _aiPasteMeta(p, slug) {
     // The source: the VOD link the job recorded, else the VOD of the stream it was caught on.
     let source = null;
     const link = typeof meta.vod_link === 'string' ? meta.vod_link.match(VOD_MOMENT_RE) : null;
-    if (link) source = await _sourceMoment(link[1], link[2]);
-    else if (streamId) {
+    // A note from a stream or a recording strangers may not watch tells nothing (media-proxy/hidden-streams.js).
+    if (streamId && await require('../media-proxy/hidden-streams').isHidden(streamId).catch(() => true)) return null;
+    if (link) {
+        source = await _sourceMoment(link[1], link[2]);
+        if (!source) return null;   // its recording is not everyone's (or Media cannot say)
+    } else if (streamId) {
         let v = null;
         try { v = await _vodOfStream(Number(streamId)); } catch { v = null; }
         if (v) source = await _sourceMoment(v.id, meta.offset);
@@ -1011,7 +1028,7 @@ async function _aiPasteMeta(p, slug) {
     });
     return {
         title: `${title} — AI note from ${from} | ${SITE_NAME}`, description: desc,
-        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS,
+        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS, cacheTtlMs: HIDDEN_CHECK_MS,
         jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'AI Moments', url: '/moments' }, { name: title, url: selfPath }])],
         snapshot,
     };
@@ -1386,9 +1403,10 @@ function render(meta, urlPath) {
  * the home page must not claim to be it:
  *   404 → "Page not found", robots noindex, no canonical, no og:url, no structured data, and a
  *         not-found body for readers without JavaScript;
+ *   503 → the same, titled "Try again in a moment", with a link back to `retryUrl` (sendChannelUnavailable);
  *   200 → the home canonical and og:url dropped (a channel slot, /@user/<slot>, names /@user).
  */
-async function shellHtml(urlPath, status) {
+async function shellHtml(urlPath, status, retryUrl = null) {
     let html = _base();
     if (!html) return null;
     const p = String(urlPath || '/');
@@ -1402,7 +1420,7 @@ async function shellHtml(urlPath, status) {
         .replace(/\s*<link\s+rel=["']canonical["'][^>]*>/ig, '')
         .replace(/\s*<meta\s+property=["']og:url["'][^>]*>/ig, '')
         .replace(/\s*<meta\s+name=["']twitter:url["'][^>]*>/ig, '');
-    if (status === 404) {
+    if (status === 404 || status === 503) {
         head = head
             .replace(/\s*<title>[\s\S]*?<\/title>/i, '')
             .replace(/\s*<meta\s+name=["']description["'][^>]*>/ig, '')
@@ -1410,16 +1428,22 @@ async function shellHtml(urlPath, status) {
             .replace(/\s*<meta\s+property=["']og:[^"']*["'][^>]*>/ig, '')
             .replace(/\s*<meta\s+name=["']twitter:[^"']*["'][^>]*>/ig, '')
             .replace(/\s*<script type="application\/ld\+json">[\s\S]*?<\/script>/ig, '');
+        if (status === 503) {
+            // The channel's account did not load in time (ChannelAccountTimeout): the navigation and a way to try again.
+            head += `\n    <title>Try again in a moment — ${SITE_NAME}</title>\n    <meta name="robots" content="noindex">\n    ${NOJS_STYLE}\n`;
+            return _prerender(head + rest, `<h1>Try again in a moment</h1><p>This page could not be loaded just now.</p><p><a href="${esc(retryUrl || p)}">Try again</a> · <a href="/">Go to the home page</a></p>`);
+        }
         head += `\n    <title>Page not found — ${SITE_NAME}</title>\n    <meta name="description" content="There is nothing at this address on ${SITE_NAME}.">\n    <meta name="robots" content="noindex">\n    ${NOJS_STYLE}\n`;
         return _prerender(head + rest, `<h1>Page not found</h1><p>There is nothing at this address on ${SITE_NAME}. It may have been deleted or made private, or the link may be mistyped.</p><p><a href="/">Go to the home page</a></p>`);
     }
     const slot = p.match(/^\/@([A-Za-z0-9_]{3,24})\/[^/]+\/?$/);
     if (slot) {
-        let user = null;
-        try { user = await db.getUserByUsername(slot[1]); } catch { user = null; }
+        // At most ACCOUNT_WAIT_MS: a stalled database costs the slot page its canonical, never a held request.
+        const user = await _accountWithin(() => db.getUserByUsername(slot[1])).catch(() => null);
         if (user) head += `\n    <link rel="canonical" href="${esc(abs(`/@${user.username}`))}">\n`;
-        // A stream slot is its channel's page: it says no to AI training when the channel's owner did (sendShell adds the header).
-        if (user && aiTraining.enabled() && aiTraining.trainNow(await aiTraining.subjectOf(user.id)) !== true) head = require('openvibe-shared/agent-layer').noTrainingMeta(head);
+        // A stream slot is its channel's page: it says no to AI training when the channel's owner did (sendShell adds the
+        // header). Its owner's read waits at most ACCOUNT_WAIT_MS as well; one that runs out says no.
+        if (user && aiTraining.enabled() && aiTraining.trainNow(await _accountWithin(() => aiTraining.subjectOf(user.id)).catch(() => null)) !== true) head = require('openvibe-shared/agent-layer').noTrainingMeta(head);
     }
     return head + rest;
 }
@@ -1596,13 +1620,24 @@ async function middleware(req, res, next) {
         if (!fallback) return next();
         await send({ html: fallback, at, ttl: 0 });
     } catch (e) {
+        if (e instanceof ChannelAccountTimeout) return await sendChannelUnavailable(req, res, p);
         console.warn('[SEO] render failed for', p, '-', e.message);
-        // A channel whose read failed goes on as an error, past the agent layer (which would read it again and, if
-        // that read answered, send this page as `public, max-age=300` where it is no-store), to agent-pages.js's
-        // handler, which sends it on to the app page.
-        if (e instanceof ChannelReadError) return next(e);
         return next();
     }
+}
+
+/** 503 for a channel whose account did not load in time: the shell with the navigation and "Try again", never cached. */
+async function sendChannelUnavailable(req, res, p) {
+    console.warn('[SEO] channel account lookup timed out for', p);
+    let html = null;
+    // "Try again" reloads this address (its ?section= and ?page=), never one on another host (//… or /\…).
+    const here = String(req.originalUrl || '');
+    try { html = await shellHtml(p, 503, /^\/(?![/\\])/.test(here) ? here : p); } catch { html = null; }
+    res.status(503).set('Retry-After', '30').set('Cache-Control', 'no-store');
+    if (!html) return res.type('text/plain').send('This page could not be loaded just now. Try again in a moment.');
+    setRobotsHeader(res, html);
+    res.set('Content-Security-Policy-Report-Only', assets.cspReportOnly(html));
+    return res.type('html').send(html);
 }
 
 // _clearCache: for tests (the cache is keyed by path and page, so a query string does not pass it).
@@ -1616,4 +1651,4 @@ function invalidateRundown() {
     _rundownGeneration++;
     for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
 }
-module.exports = { ChannelReadError, _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

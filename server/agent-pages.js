@@ -62,16 +62,14 @@ function mount(app) {
         descriptor: require('./agent-descriptor'),
         render: createAgentPages(parseQuery).renderPublicPage,
     });
-    // A channel whose database read failed (pages.ChannelReadError) is not "not found": its named Markdown twin
-    // (/@name.md, ?format=markdown) says "try again" (503, never cached). Anything else goes on to the page, as when
-    // the renderer finds nothing (a page asked for by Accept alone stays the page). The SEO renderer sends its own
-    // ChannelReadError here too, past the agent layer, so a page whose read failed is not drawn again with a shared cache.
+    // A channel whose account the database did not answer in time (pages.ChannelAccountTimeout) reaches here through
+    // the agent layer's next(error): its twin, and a HEAD of the page, get the same 503 as the page, not a 500.
     app.use((err, req, res, next) => {
-        if (!(err instanceof pages.ChannelReadError) || res.headersSent) return next(err);
-        const url = new URL(req.url, 'https://agent.invalid');
-        if (!url.pathname.endsWith('.md') && url.searchParams.get('format') !== 'markdown') return next();
-        res.status(503).set({ 'Retry-After': '30', 'Cache-Control': 'no-store', 'Content-Type': 'text/markdown; charset=utf-8' });
-        return res.end(req.method === 'HEAD' ? undefined : '# Unavailable\n\nThis channel could not be read just now. Ask again in half a minute.\n');
+        if (!(err instanceof pages.ChannelAccountTimeout) || res.headersSent) return next(err);
+        const twin = req.path.endsWith('.md') || req.query.format === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
+        if (!twin) return pages.sendChannelUnavailable(req, res, req.path).catch(next);
+        res.status(503).set('Retry-After', '30').set('Cache-Control', 'no-store').type('text/markdown; charset=utf-8');
+        return res.send('# Try again in a moment\n\nThis page could not be loaded just now.\n');
     });
 }
 

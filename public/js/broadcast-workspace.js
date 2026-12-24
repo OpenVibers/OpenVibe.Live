@@ -1271,7 +1271,7 @@ function _glAutoTitlePaint() {
     btn.setAttribute('aria-checked', _glAuto.enabled ? 'true' : 'false');
     btn.classList.toggle('is-on', !!_glAuto.enabled);
     if (state) state.textContent = _glAuto.enabled
-        ? (_glAuto.v2 === true ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : `every ${_glAuto.every_minutes || 10} min`)
+        ? (_glAuto.v2 === true ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : 'on')
         : 'off';
     // With Auto title on there is no title to type (12-15, the owner of the Go Live page, the title box circled: "no input
     // on auto title, pure vibes"): the AI names the stream when it goes live and keeps it named. Off, the box is back with
@@ -1280,6 +1280,9 @@ function _glAutoTitlePaint() {
     if (row) row.classList.toggle('is-auto', !!_glAuto.enabled);
     const field = document.getElementById('bc-title');
     if (field) field.disabled = !!_glAuto.enabled;
+    // An open "Your style" panel follows the state too (turned on or off while it is open, or a save the server refused).
+    const offNote = document.querySelector('#gl-ideas .gl-auto-off-note');
+    if (offNote) offNote.hidden = !!_glAuto.enabled;
     _glAutoLivePaint();
 }
 
@@ -1360,15 +1363,23 @@ function _glAutoLivePaint() {
     const box = document.getElementById('gl-auto-live');
     if (!box) return;
     const live = !!(_glAuto && _glAuto.v2 === true && _glAuto.msId && _wsState.selectedMs && _wsState.selectedMs.id === _glAuto.msId && _wsIsManagedStreamLive(_glAuto.msId));
-    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); return; }
+    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); delete box.dataset.paintKey; return; }
+    const hist0 = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    // A repaint with nothing new (the 15 s poll) leaves the card as it is, so a focused Undo keeps its focus.
+    const key = JSON.stringify([_glAutoCurrentTitle(), _glAuto.mode, hist0.slice(0, 8).map((h) => (h ? [h.title, h.source, h.at, h.reason] : null))]);
+    if (!box.hidden && box.dataset.paintKey === key && box.childNodes.length) return;
+    const had = document.activeElement && box.contains(document.activeElement) && document.activeElement.classList.contains('gl-auto-undo')
+        ? document.activeElement.dataset.title : null;
     box.hidden = false;
+    box.replaceChildren();   // a repaint (the 15 s poll, a mode change) replaces the card, never stacks a second copy
+    box.dataset.paintKey = key;
     const make = (tag, cls, text) => {
         const n = document.createElement(tag);
         if (cls) n.className = cls;
         if (text != null) n.textContent = text;
         return n;
     };
-    const hist = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    const hist = hist0;
     const title = _glAutoCurrentTitle() || 'Untitled stream';
     const latest = hist[0] || null;
     const aiSet = !!(latest && latest.title === title && (latest.source === 'auto' || latest.source === 'start'));
@@ -1379,7 +1390,8 @@ function _glAutoLivePaint() {
     head.appendChild(titleWrap);
     head.appendChild(make('span', 'gl-auto-live-mode', _glAuto.mode === 'lock' ? 'Lock' : 'Auto'));
     box.appendChild(head);
-    box.appendChild(make('p', 'gl-auto-live-hint', 'Updates when the stream moves on'));
+    // Lock keeps the title (docs/auto-title-v2.md: a locked slot supersedes the AI), so only Auto says it updates.
+    box.appendChild(make('p', 'gl-auto-live-hint', _glAuto.mode === 'lock' ? 'Locked: the title stays until you change it' : 'Updates when the stream moves on'));
     const reason = hist.find((h) => h && h.reason);
     if (reason) {
         const p = make('p', 'gl-auto-live-reason');
@@ -1412,11 +1424,17 @@ function _glAutoLivePaint() {
             const ic = document.createElement('i');
             ic.className = 'ovk-i'; ic.setAttribute('data-ov-icon', 'undo'); ic.setAttribute('aria-hidden', 'true');
             undo.append(ic, document.createTextNode('Undo'));
+            undo.dataset.title = String(h.title);
             undo.addEventListener('click', () => _glAutoTitleUndo(h.title));
             li.appendChild(undo);
             list.appendChild(li);
         });
         if (list.childNodes.length) box.appendChild(list);
+    }
+    // A changed card: the focus goes back to the same title's Undo when it is still listed.
+    if (had != null) {
+        const again = [...box.querySelectorAll('.gl-auto-undo')].find((b) => b.dataset.title === had);
+        if (again) again.focus({ preventScroll: true });
     }
 }
 
@@ -1466,6 +1484,23 @@ async function _glAutoTitleSave(patch) {
     return r;
 }
 
+/** One history line's small print, from only the parts the server really sent: an old row without a source or a
+ * time shows neither (never "null" or a 1970 date). */
+function _glAutoHistoryMeta(h, words) {
+    const bits = [];
+    const src = h && typeof h.source === 'string' ? (words[h.source] || '') : '';
+    if (src) bits.push(src);
+    const d = h && h.at ? new Date(h.at) : null;
+    if (d && Number.isFinite(d.getTime()) && d.getTime() > 0) bits.push(d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
+    return bits.join(' · ');
+}
+
+/** What the legacy writer really does (server/streaming/auto-title.js runFor): it checks on a timer and changes the
+ * title only when the stream moved on; the streamer's own edit holds for two checks; past titles are style examples. */
+function _glAutoLegacyCheckLine(min) {
+    return `Every ${min} min it checks what you say, what the camera shows and your chat. It changes the title only when the stream moved on, and waits two checks after you edit the title yourself.`;
+}
+
 function _glAutoTitleLegacyHow() {
     const box = document.getElementById('gl-ideas');
     const how = document.getElementById('gl-auto-how');
@@ -1475,23 +1510,39 @@ function _glAutoTitleLegacyHow() {
     if (how) how.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (!open) return;
     const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter(Boolean)); return n; };
-    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions });
-    const every = el('select', { id: 'gl-auto-every', 'aria-label': 'How often' });
-    [5, 10, 15, 30, 60].forEach((m) => every.append(el('option', { value: String(m), textContent: `every ${m} min`, selected: m === _glAuto.every_minutes })));
-    const save = el('button', { type: 'button', className: 'ovk-btn', textContent: 'Save' });
+    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions || '' });
+    const every = el('select', { id: 'gl-auto-every' });
+    const cur = Number(_glAuto.every_minutes) || 10;
+    const mins = [5, 10, 15, 30, 60].includes(cur) ? [5, 10, 15, 30, 60] : [5, 10, 15, 30, 60, cur].sort((a, b) => a - b);
+    mins.forEach((m) => every.append(el('option', { value: String(m), textContent: `${m} min`, selected: m === cur })));
+    const checkLine = el('p', { className: 'gl-ideas-note gl-auto-check', textContent: _glAutoLegacyCheckLine(cur) });
+    every.addEventListener('change', () => { checkLine.textContent = _glAutoLegacyCheckLine(Number(every.value) || cur); });
+    const offLine = el('p', { className: 'gl-ideas-note gl-auto-off-note', textContent: 'Auto title is off. Save keeps these for when you turn it on.', hidden: !!_glAuto.enabled });
+    const save = el('button', { type: 'button', className: 'ovk-btn gl-auto-legacy-save', textContent: 'Save style' });
+    const slotId = _glAuto.msId;
     save.onclick = async () => {
-        try { await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) }); toast('Saved: Auto title writes your next title this way', 'success'); }
-        catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
+        try {
+            const r = await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            // The words follow what the server confirmed, not what this panel last showed.
+            offLine.hidden = !!r.enabled;
+            toast(r.enabled ? 'Saved: the next check uses this style.' : 'Saved. Auto title is still off.', 'success');
+        } catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
     };
-    const when = (iso) => { try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch { return ''; } };
     const words = { streamer: 'you', start: 'Auto title, at the start', auto: 'Auto title' };
-    const list = el('ol', { className: 'gl-auto-history' }, ...(_glAuto.history || []).slice(0, 8).map((h) => el('li', {}, el('b', { textContent: h.title }), el('small', { textContent: ` · ${words[h.source] || h.source} · ${when(h.at)}` }))));
+    const hist = (_glAuto.history || []).filter((h) => h && typeof h.title === 'string' && h.title.trim()).slice(0, 8);
+    const list = el('ol', { className: 'gl-auto-history' }, ...hist.map((h) => {
+        const meta = _glAutoHistoryMeta(h, words);
+        return el('li', {}, el('b', { textContent: h.title }), meta ? el('small', { textContent: ` · ${meta}` }) : null);
+    }));
     box.replaceChildren(
         el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-instructions', textContent: 'Your style, in your words' }), area,
-        el('div', { className: 'gl-auto-row' }, every, save),
-        el('p', { className: 'gl-ideas-note', textContent: 'It reads what you say, what the camera shows and your chat, and writes in the style of your past titles. When you go live it starts from those titles.' }),
-        (_glAuto.history || []).length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
-        (_glAuto.history || []).length ? list : null,
+        el('div', { className: 'gl-auto-row' }, el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-every', textContent: 'Check every' }), every, save),
+        checkLine,
+        el('p', { className: 'gl-ideas-note gl-auto-style-note', textContent: 'Your past titles show it your style. It writes a new title from them, not a copy of an old one.' }),
+        offLine,
+        hist.length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
+        hist.length ? list : null,
     );
 }
 
@@ -1500,10 +1551,14 @@ async function _glAutoTitleToggle(btn) {
     if (!_glAuto || !_glAuto.msId || (btn && btn.getAttribute('aria-busy') === 'true')) return;
     if (_glAuto.v2 !== true) {
         if (btn) btn.setAttribute('aria-busy', 'true');
+        const slotId = _glAuto.msId;
+        const want = !_glAuto.enabled;
         try {
-            await _glAutoTitleSave({ enabled: !_glAuto.enabled });
-            toast(_glAuto.enabled
-                ? `Auto title is on: the AI names your stream in your style when you go live, then keeps the name up to date every ${_glAuto.every_minutes || 10} minutes.`
+            const r = await _glAutoTitleSave({ enabled: want });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            if (!!r.enabled !== want) toast(`Auto title is still ${r.enabled ? 'on' : 'off'}: it did not change.`, 'error');
+            else toast(r.enabled
+                ? `Auto title is on: it names your stream when you go live, then checks every ${r.every_minutes || 10} min and changes the title only when the stream moved on.`
                 : 'Auto title is off: write your own title.', 'info');
         } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
         finally { if (btn) btn.removeAttribute('aria-busy'); }
@@ -1525,7 +1580,7 @@ async function _glAutoTitleToggle(btn) {
             || !_wsState.selectedMs || _wsState.selectedMs.id !== slotId) return;
         _glAutoMerge(r);
         _glAutoTitlePaint();
-        toast('Auto title is off: write your own title.', 'info');
+        toast(_glAuto.enabled ? 'Auto title is still on: it did not change.' : 'Auto title is off: write your own title.', _glAuto.enabled ? 'error' : 'info');
     } catch (err) {
         if (seq === _glAutoLoadSeq && _glAuto === owner && _wsState.selectedMs && _wsState.selectedMs.id === slotId) {
             toast((err && err.message) || 'Could not change Auto title', 'error');
@@ -1764,7 +1819,9 @@ async function _glAutoSaveSheet(state) {
         _glAutoMerge(r);
         _glAutoTitlePaint();
         state.close();
-        toast(mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.', 'success');
+        // The words follow the state the server confirmed (merged above), not the one this sheet asked for.
+        toast(!_glAuto.enabled ? 'Saved. Auto title is still off.'
+            : (_glAuto.mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.'), 'success');
     } catch (err) {
         state.errBox.hidden = false;
         state.errBox.textContent = err && err.status === 409
@@ -2435,12 +2492,18 @@ function _glPreviewSync() {
     if (want !== _glPv.key && want !== _glPv.failed) _glPreviewStart(want);
 }
 
+/** Place the preview again: its size (a phone held sideways), then its controls clear of what is fixed over its foot. */
+function _glPreviewFit() {
+    _glPreviewSize();
+    _glPreviewLift();
+}
+
 /** A phone held sideways (broadcast.css, "A phone held sideways"): the preview is sticky in the left column. Its size comes
  *  from the real bars on the screen (12-21 review: a fixed guess let the Go Live bar cover it under a Stream health card
  *  or a slot row that wrapped, and at 1180 px a scrolled page put it behind the navbar): it sticks under the navbar (or the
  *  top of the box that scrolls it, whichever is lower) and ends above the Go Live bar wherever it sits now. Under a tall
  *  health card it is short at the top of the page and grows to its full height as the page scrolls it up to the navbar. */
-function _glPreviewFit() {
+function _glPreviewSize() {
     const pv = document.getElementById('gl-preview');
     if (!pv || !pv.style || typeof getComputedStyle !== 'function') return;
     const off = () => { pv.style.removeProperty('--gl-pv-h'); pv.style.removeProperty('--gl-pv-top'); pv.removeAttribute('data-no-room'); };
@@ -2474,6 +2537,61 @@ function _glPreviewFit() {
     pv.style.setProperty('--gl-pv-h', `${h}px`);
     // a sliver is no picture: hidden until the page scrolls it room
     pv.toggleAttribute('data-no-room', h < 48);
+}
+
+/** The preview's own controls (Flip, Lens, Mic, More) and its device chips stay where a thumb can reach them (plan 70,
+ *  12-23). On a phone held upright the Go Live bar is fixed at the bottom, and on the first screen it covered the
+ *  preview's lower edge, the controls with it (at 390x844 Flip sat 726-765 under the bar's 693-762). Now each group rides
+ *  up to the lowest edge nothing covers over its own columns: the top of whatever is fixed at the bottom there (the Go
+ *  Live bar, the app bar, the Go live dock, the Dock's bubble) or the screen's own edge (above a keyboard), never closer
+ *  than 64 px to the preview's top (its eye and "Camera on" stay clear); with no room for that they wait at its foot.
+ *  With nothing over the preview they sit at its foot as before. The lift is each group's own --gl-pv-lift (broadcast.css adds it to their bottom). */
+function _glPreviewLift() {
+    const pv = document.getElementById('gl-preview');
+    if (!pv || typeof getComputedStyle !== 'function' || typeof pv.querySelectorAll !== 'function') return;
+    const parts = [...pv.querySelectorAll('.gl-pv-controls, .gl-pv-chips')];
+    const set = (el, px) => {
+        if (!el.style || (parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0) === px) return;
+        if (px > 0) el.style.setProperty('--gl-pv-lift', `${px}px`);
+        else el.style.removeProperty('--gl-pv-lift');
+    };
+    if (!pv.isConnected || !pv.getClientRects().length) return parts.forEach((el) => set(el, 0));
+    const r = pv.getBoundingClientRect();
+    // what is fixed at the bottom of the screen now, in its lower half (a bubble moved to a top corner is not under them)
+    const covers = [];
+    for (const el of [document.getElementById('gl-go-bar'), document.querySelector('.ovnav-appbar'), document.getElementById('bcs-golive'), document.querySelector('.ovdk-pill')]) {
+        if (!el || !el.getClientRects().length) continue;
+        const css = getComputedStyle(el);
+        if (css.position !== 'fixed' || css.visibility === 'hidden') continue;
+        const b = el.getBoundingClientRect();
+        if (b.width && b.height && b.top + b.height / 2 > window.innerHeight / 2) covers.push(b);
+    }
+    const vv = window.visualViewport;
+    const screen = vv && vv.height > 0 ? vv.offsetTop + vv.height : window.innerHeight;
+    // the controls first (the actions), then the chips (readouts): a chip that would land on a control waits, hidden,
+    // until the page gives both room (a narrow card stacks the chips over the controls)
+    const placed = [];
+    for (const el of parts.sort((a, b) => Number(b.classList.contains('gl-pv-controls')) - Number(a.classList.contains('gl-pv-controls')))) {
+        if (el.classList.contains('gl-pv-chips')) el.removeAttribute('data-crowded');
+        if (!el.getClientRects().length) { set(el, 0); continue; }
+        const b = el.getBoundingClientRect();
+        const lifted = parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0;
+        let edge = screen;
+        for (const c of covers) if (c.right > b.left && c.left < b.right) edge = Math.min(edge, c.top);
+        // the most it may rise (its own height above the preview's foot, 64 px clear of the top), and what it needs; a
+        // group that cannot clear the edge stays at the foot, wholly under it: half a button over Go Live is a press on Go Live
+        const most = Math.max(0, Math.floor(r.height - 64 - (r.bottom - b.top - lifted)));
+        const need = Math.max(0, Math.ceil(r.bottom - edge));
+        const lift = need <= most ? need : 0;
+        const at = { left: b.left, right: b.right, top: b.top + lifted - lift, bottom: b.bottom + lifted - lift };
+        if (placed.some((o) => o.right > at.left && o.left < at.right && o.bottom > at.top && o.top < at.bottom)) {
+            el.setAttribute('data-crowded', '');
+            set(el, 0);
+            continue;
+        }
+        placed.push(at);
+        set(el, lift);
+    }
 }
 
 /** A field that types: the keyboard comes up for it (a list, a box to tick or a button opens none). */
@@ -2517,6 +2635,10 @@ function _glPreviewFitWatch() {
             document.addEventListener('scroll', fit, { capture: true, passive: true });
             document.addEventListener('focusin', (e) => _glKeyboardSync(e.target), true);
             document.addEventListener('focusout', (e) => _glKeyboardSync(e.relatedTarget || null), true);
+            // the preview's pop-in and a bar or a dock sliding in move them with no resize and no scroll
+            const moved = (e) => { if (e.target && typeof e.target.matches === 'function' && e.target.matches('#gl-preview, #gl-go-bar, .ovnav-appbar, #bcs-golive, .ovdk-pill')) _glPreviewLift(); };
+            document.addEventListener('animationend', moved, true);
+            document.addEventListener('transitionend', moved, true);
         }
         if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
         if (typeof MutationObserver === 'function' && document.documentElement) {
