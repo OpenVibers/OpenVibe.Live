@@ -186,4 +186,5 @@ const NET = 'https://openvibe.network';
     server.close();
     if (failures) { console.log(`\n${failures} failed`); process.exit(1); }
     console.log('\nmoved-pages: all passed');
+    process.exit(0);   // the database the real-fallback check opened keeps the event loop alive
 })().catch((err) => { console.error(err); process.exit(1); });
