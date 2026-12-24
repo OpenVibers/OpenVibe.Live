@@ -102,7 +102,7 @@ window.switchDashTab = switchDashTab;
 
 // Per-tab loaders (guarded so a missing fn never breaks the tab).
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
-window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
+window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadAiRemovalStatus'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
 window._dashTabLoaders.chatai = () => { _call('loadAiViewers'); loadDashVibe(); };
 window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); };
 
@@ -1051,6 +1051,64 @@ async function saveAiDerivationSetting(box) {
     }
 }
 
+/* "Remove what's already there": the AI clips of my streams, through OpenVibe.Media like a normal delete
+   (/api/clips/my-stream/ai-removal). It says how many and asks once; the run goes on on the server, and coming back
+   (a reload, another tab) shows its count again. Clips a person made stay. */
+let _aiRemovalTimer = null;
+function _aiRemovalShow(run) {
+    const status = document.getElementById('dash-ai-remove-status');
+    const btn = document.getElementById('dash-ai-remove');
+    if (!status || !btn) return false;
+    const n = (k) => Number(run && run[k]) || 0;
+    const clips = (x) => `${x} AI clip${x === 1 ? '' : 's'}`;
+    const running = !!run && run.state === 'running';
+    btn.disabled = running;
+    if (!run) status.textContent = '';
+    else if (running) status.textContent = run.total == null ? 'Finding the AI clips…' : `Removing… ${n('removed') + n('kept') + n('failed')} of ${run.total}`;
+    else if (run.state === 'failed') status.textContent = `${n('removed') ? `Removed ${clips(n('removed'))}. ` : ''}${run.error || 'Stopped.'}`;
+    else status.textContent = `Removed ${clips(n('removed'))}.${n('failed') ? ` ${n('failed')} could not be removed just now: press again to try them again.` : ''}`;
+    return running;
+}
+async function loadAiRemovalStatus() {
+    clearTimeout(_aiRemovalTimer);
+    const me = currentUser && currentUser.id;
+    try {
+        const data = await api('/clips/my-stream/ai-removal');
+        if (!currentUser || currentUser.id !== me) return;
+        if (_aiRemovalShow(data && data.run)) { _aiRemovalTimer = setTimeout(loadAiRemovalStatus, 1500); return; }
+        if (data && data.run) {
+            loadDashAiMomentsCount();
+            if (document.getElementById('dash-ai-clips')?.childElementCount) loadDashAiClips();
+        }
+    } catch {
+        // A channel-less account, or the status could not be read: no status line, and the button stays usable.
+        const btn = document.getElementById('dash-ai-remove');
+        if (btn) btn.disabled = false;
+    }
+}
+async function removeAiClipsAlreadyMade(btn) {
+    if (!currentUser || btn.disabled) return;
+    const me = currentUser.id;
+    let following = false;   // the status line owns the button from here on
+    btn.disabled = true;
+    try {
+        const data = await api('/clips/my-stream/ai-removal?count=1');
+        if (data.run && data.run.state === 'running') { following = true; loadAiRemovalStatus(); return; }
+        const n = Number(data.count) || 0;
+        if (!n) { toast('There are no AI clips of your streams to remove', 'info'); return; }
+        if (!confirm(`Remove ${n} AI clip${n === 1 ? '' : 's'} cut from your streams? They go for good, with their pages. Clips people made stay.`)) return;
+        if (!currentUser || currentUser.id !== me) return;
+        const out = await api('/clips/my-stream/ai-removal', { method: 'POST', headers: { 'X-OV-Expected-Account': String(me) } });
+        following = true;
+        _aiRemovalShow(out && out.run);
+        loadAiRemovalStatus();
+    } catch (e) {
+        toast(e.message || 'Could not remove the AI clips', 'error');
+    } finally {
+        if (!following) btn.disabled = false;
+    }
+}
+
 /* ── Bot robot on the channel page (roadmap T15 R9) ──────────────────────────
    The card shows only when the channel JSON carries bot_embed (LIVE_BOT_EMBED on). Saving PUTs
    /api/streams/channel/<me>/bot; an empty id unbinds. */
@@ -1271,6 +1329,36 @@ const DASH_TOKEN_PRESET_FALLBACKS = Object.freeze([
     },
 ]);
 
+// Scopes no longer offered (server/auth/routes.js RETIRED_TOKEN_SCOPE_DEFINITIONS): an older token that has one still
+// works, and the list says what that scope does today.
+const DASH_TOKEN_RETIRED_SCOPE_FALLBACKS = Object.freeze([
+    { id: 'control', description: 'Retired on 2026-10-13, when robots moved to OpenVibe.Bot. It lets a token read, nothing more. To drive a robot, use OpenVibe.Bot\'s own API.', docs_url: 'https://openvibe.bot/docs' },
+    { id: 'vibe_coding_publish', description: 'Retired on 2026-10-24, when vibe coding feeds moved to OpenVibe.Chat. It lets a token read, nothing more.', docs_url: 'https://openvibe.chat/feeds' },
+]);
+let dashTokenRetiredScopes = DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+
+function normalizeDashTokenRetiredScopes(definitions) {
+    const source = Array.isArray(definitions) && definitions.length ? definitions : DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+    return source.map((definition) => ({
+        id: String(definition?.id || '').trim(),
+        description: String(definition?.description || '').trim(),
+        docs_url: /^https:\/\//.test(String(definition?.docs_url || '')) ? String(definition.docs_url) : '',
+    })).filter((definition) => definition.id);
+}
+
+// One token's scopes as the list shows them ("control (retired), read"), and the notes for the retired ones it holds.
+function dashTokenScopeSummary(scopes) {
+    const list = Array.isArray(scopes) ? scopes : [];
+    const retired = list.map((scope) => (dashTokenRetiredScopes || []).find((entry) => entry.id === scope)).filter(Boolean);
+    const text = list.map((scope) => retired.some((entry) => entry.id === scope) ? `${scope} (retired)` : scope).join(', ') || 'None';
+    return { text, retired };
+}
+
+function renderDashTokenRetiredNotes(retired) {
+    if (!retired.length) return '';
+    return retired.map((entry) => `<p class="muted" style="font-size:0.78rem;margin:8px 0 0"><strong>${esc(entry.id)}</strong>: ${esc(entry.description)}${entry.docs_url ? ` <a href="${esc(entry.docs_url)}" target="_blank" rel="noopener">${entry.id === 'control' ? 'OpenVibe.Bot API' : 'Read more'}</a>` : ''}</p>`).join('');
+}
+
 let dashTokenScopeDefinitions = DASH_TOKEN_SCOPE_FALLBACKS.map((definition) => ({ ...definition }));
 let dashTokenPresets = DASH_TOKEN_PRESET_FALLBACKS.map((preset) => ({ ...preset, scopes: [...preset.scopes] }));
 
@@ -1372,6 +1460,7 @@ async function loadDashTokens() {
         const data = await api('/auth/tokens');
         dashTokenScopeDefinitions = normalizeDashTokenScopeDefinitions(data.scope_definitions);
         dashTokenPresets = normalizeDashTokenPresets(data.token_presets);
+        dashTokenRetiredScopes = normalizeDashTokenRetiredScopes(data.retired_scopes);
         const tokens = Array.isArray(data.tokens) ? data.tokens : [];
         const maxActiveTokens = Number.isInteger(data.max_active_tokens)
             ? data.max_active_tokens
@@ -1393,8 +1482,11 @@ async function loadDashTokens() {
             list.innerHTML = '<p class="muted" style="font-size:0.82rem">No API tokens yet. Create one to connect bots or integrations.</p>';
             return;
         }
+        const retiredHeld = new Map();
         list.innerHTML = `<div style="display:flex;flex-direction:column;gap:6px">${tokens.map(t => {
-            const scopes = (t.scopes || []).join(', ') || 'None';
+            const scopeInfo = dashTokenScopeSummary(t.scopes);
+            if (t.is_active) scopeInfo.retired.forEach((entry) => retiredHeld.set(entry.id, entry));
+            const scopes = scopeInfo.text;
             const created = t.created_at ? new Date(t.created_at).toLocaleDateString() : 'Unknown';
             const lastUsed = t.last_used_at ? new Date(t.last_used_at).toLocaleDateString() : 'Never';
             const expires = t.expires_at ? new Date(t.expires_at).toLocaleDateString() : 'Never';
@@ -1407,7 +1499,7 @@ async function loadDashTokens() {
                 </div>
                 ${t.is_active ? `<button class="btn btn-small btn-danger" onclick="revokeDashToken(${t.id})" title="Revoke"><i class="fa-solid fa-ban"></i></button>` : ''}
             </div>`;
-        }).join('')}</div>`;
+        }).join('')}</div>${renderDashTokenRetiredNotes([...retiredHeld.values()])}`;
     } catch (e) {
         if (summary) summary.textContent = 'Failed to load tokens';
         if (createButton) {
