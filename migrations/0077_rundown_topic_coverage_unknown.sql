@@ -1,0 +1,12 @@
+-- phase: migrate
+-- A topic page's record of the takes it was written from (rundown_topic_summary_takes, included) decides whether the
+-- page is shown (server/rundown/read.js PAGE_SHOWN: only while every one of those takes is still Everyone). Releases
+-- before this one saved that record before they knew whether the rewrite brought a page: a rewrite that failed left
+-- the old page under a record of the takes it had just sent, and the takes the old page was really written from (if
+-- the 30-take bound skipped them) marked as not included. Making such a take private left its words on the page.
+--
+-- No row written so far can be trusted, so none is: every page standing now has an unknown source, and is shown only
+-- while every take on its topic is Everyone (PAGE_SHOWN's other branch). The rows stay, marked handled (included
+-- false), so no topic is due again for them; the next page the desk writes records its takes with it, in one
+-- transaction (server/rundown/desk.js applyTopic), and a rewrite that brings no page keeps the source unknown.
+UPDATE rundown_topic_summary_takes SET included = false WHERE included;

@@ -159,7 +159,7 @@ async function fallback(p, label) {
     await keepVideo(p, label);
 }
 
-async function ready(p, label, { signed, direct = false, theme }) {
+async function ready(p, label, { signed, theme }) {
     await wait(p, `!!document.querySelector('.ov-mp-chat.is-open .ov-chat-embed.is-ready iframe') && ${echo('fixture-room', 'e.signed === ' + signed)}`, label + ': operational channel');
     await wait(p, echo('fixture-theme', `e.scheme === ${JSON.stringify(theme.mode)} && e.shell === 'channel'`), label + ': theme passed to Chat');
     const state = await p.evaluate(`(() => {
@@ -174,9 +174,10 @@ async function ready(p, label, { signed, direct = false, theme }) {
     assert.equal(state.urls.length, 1, label + ': exactly one Chat frame');
     const u = new URL(state.urls[0]);
     assert.equal(u.origin, chatOrigin, label + ': only Chat can be framed');
-    assert.equal(u.pathname, direct ? '/channel/bob' : '/embed/app');
-    if (direct) assert.equal(u.searchParams.get('oc_from'), hostOrigin);
-    else assert.equal(u.searchParams.get('path'), '/channel/bob');
+    // Every room, a guest's too, opens through Chat's bootstrap: Shared counts a room only after its frame's own
+    // bootstrap hello, so a frame pointed straight at the room never shows.
+    assert.equal(u.pathname, '/embed/app');
+    assert.equal(u.searchParams.get('path'), '/channel/bob');
     assert.ok(state.inView && state.reachable, `${label}: ${JSON.stringify(state)}`);
     assert.equal(await p.evaluate(q(chatButton) + '.getAttribute("aria-pressed")'), 'true');
     await keepVideo(p, label);
@@ -206,17 +207,20 @@ async function runCase(browser, width, theme, mode) {
             await ready(p, label, { signed, theme });
             assert.ok(await p.evaluate(echo('fixture-bootstrap-token', `e.token === ${signed ? "'fixture-session-inert'" : 'null'}`)));
         } else if (mode === 'refused') {
-            await ready(p, label, { signed:false, direct:true, theme });
+            await ready(p, label, { signed:false, theme });
             assert.ok(await p.evaluate(echo('fixture-bootstrap-token', "e.token === 'fixture-session-inert'")));
+            assert.ok(await p.evaluate(echo('fixture-bootstrap-token', 'e.token === null')), label + ': guest bootstrap sent no session');
             await wait(p, echo('fixture-room-token', 'e.token === null'), label + ': guest frame sent no session');
             await p.evaluate(`${q(frameSelector)}.contentWindow.postMessage({type:'fixture-click-signin'}, window.OpenVibeChatBase)`);
             await wait(p, '__loginClicks === 1', label + ': Chat Sign in invokes Live’s sign-in button');
             roomMode = 'signed';
             await setAuth(p, true);
             await ready(p, label + ' signed again', { signed:true, theme });
+            await p.evaluate('__echo.length = 0');
             await setAuth(p, false);
-            await wait(p, `document.querySelector('.ov-mp-chat .ov-chat-embed.is-ready iframe')?.src.includes('/channel/bob?oc_from=')`, label + ': sign-out restores a direct public room');
-            await ready(p, label + ' signed out', { signed:false, direct:true, theme });
+            await ready(p, label + ' signed out', { signed:false, theme });
+            assert.ok(await p.evaluate(echo('fixture-bootstrap-token', 'e.token === null')), label + ': signed-out bootstrap sent no session');
+            assert.ok(!(await p.evaluate(echo('fixture-bootstrap-token', 'e.token !== null'))), label + ': sign-out sends no old session');
         } else if (mode === 'missing' || mode === 'blocked') {
             await fallback(p, label);
             assert.ok(received.includes('/channel/bob'), label + ': actual room was requested');

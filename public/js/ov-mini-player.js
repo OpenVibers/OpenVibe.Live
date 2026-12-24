@@ -334,8 +334,11 @@
             const base = chatBase();
             const path = `/channel/${encodeURIComponent(st.user)}`;
             opening.timer = setTimeout(fail, CHAT_TIMEOUT_MS);
+            // A browser that keeps no sign-in in the frame gets the room read-only as a guest: Shared opens it again
+            // through Chat's bootstrap with no token (keepRoom). A room only counts after its frame's own bootstrap
+            // (Shared's 12-23 rule), so the guest room is never set on the frame directly.
             opening.handle = api.mount(holder, {
-                base, path, shell: 'channel', title: `${st.title} chat`,
+                base, path, shell: 'channel', title: `${st.title} chat`, keepRoom: true,
                 token: guest ? () => null : chatToken,
                 onReady: () => { if (current()) clearTimeout(opening.timer); },
                 onSignin: () => {
@@ -344,18 +347,9 @@
                     if (b && typeof b.click === 'function') b.click();
                     else if (typeof doLogin === 'function') doLogin();
                 },
-                onFallback: (why) => {
-                    if (!current()) return;
-                    if (why === 'not signed in' && !guest) return void openChannelChat(holder, true);
-                    fail();
-                },
+                onFallback: fail,
             });
             if (!opening.handle?.frame) { fail(); return; }
-            if (guest) {
-                const room = new URL(path, base);
-                room.searchParams.set('oc_from', location.origin);
-                opening.handle.frame.src = room.href;
-            }
         } catch { fail(); }
     }
     window.addEventListener('openvibe-auth-changed', (event) => {
