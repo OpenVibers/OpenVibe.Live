@@ -766,6 +766,8 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+// Pages that moved to another OpenVibe site (/how-it-works, /how-openvibe-works, /feed → OpenVibe.Network).
+require('./web/moved-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
@@ -814,9 +816,10 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js)
-app.use('/data/ai-moments', express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '30d', immutable: true, index: false, dotfiles: 'deny',
+// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js). They leave with their
+// recording (media-proxy/hidden-streams.js), so no cache may keep one for a month: five minutes, then it asks again.
+app.use('/data/ai-moments', require('./media-proxy/hidden-streams').pictureGate, express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
+    maxAge: '5m', index: false, dotfiles: 'deny',
 }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
