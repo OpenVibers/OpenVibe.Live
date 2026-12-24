@@ -1130,7 +1130,11 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // further down (the live branch's name link and its URL fixes); a local of that name made every live channel
         // stop at "d is not a function" before its player started (11-19 to 11-20).
         const channelKey = _channelRecordKey(username);
-        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}`;
+        // The slot this visit is for, also when it is not a fresh visit (/@name to /@name/slot inside the site, and the
+        // polls' and the player's reloads, which pass no slot): an unlisted stream is there only for a read that names
+        // its slot. A fresh visit names it already (initialVodExtra), and its address stays the one the page's head asked.
+        const slotAsk = initialVodExtra ? '' : (managedStreamRef ? `&slot=${encodeURIComponent(managedStreamRef)}` : _slotAsk('&'));
+        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}${slotAsk}`;
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
         if (currentChannelUsername !== username || channelKey !== _channelRecordKey(username)) return;

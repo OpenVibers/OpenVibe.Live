@@ -1328,6 +1328,7 @@ class AiViewersEngineV3 {
                     res = await director.plan({
                         stableText: stable.text, volatileText, maxLines: linesAllowed,
                         provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
+                        carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
                         onDispatch, onUnsent, onRefused,
                     });
                 } catch { res = null; }
@@ -1577,7 +1578,7 @@ class AiViewersEngineV3 {
             if (!await allowed()) return;
             const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
             const heard = await context.heardBlock(w.stream, s);
-            const seen = await context.seenBlock(w.stream);
+            const seen = await context.seenBlock(w.stream, s);
             const situation = [
                 heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
                 seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
@@ -1585,12 +1586,13 @@ class AiViewersEngineV3 {
             if (!await allowed()) return;
             const provider = await this._providerFor(w);
             if (!await allowed()) return;
+            const carries = [...new Set([...(stable.carries || ['hear', 'see']), ...context.carriedBy({ text: heard.text }, seen)])];
             let dispatched = false, unsent = false, refused = false;
             let r = null;
             try {
                 r = await director.quickReply({
                     stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words,
-                    provider, ownerUserId: w.userId, guard: allowed,
+                    provider, ownerUserId: w.userId, guard: allowed, carries,
                     idempotencyKey: msgId == null ? null : 'live-viewer-reply:' + require('node:crypto').createHash('sha256')
                         .update(JSON.stringify([baseline, String(msgId)])).digest('hex'),
                     onDispatch: () => { dispatched = true; refused = false; },
@@ -1639,7 +1641,7 @@ class AiViewersEngineV3 {
         });
         const guard = async () => !signal.aborted && await check() && !signal.aborted;
         const work = (async () => {
-            const seen = await context.seenBlock(stream);
+            const seen = await context.seenBlock(stream, s);
             if (signal.aborted) return false;
             const stale = seen.ageMs == null || seen.ageMs > (s.vision_max_age_sec || 180) * 1000;
             if (!stale && !periodicDue) return false;
@@ -1699,7 +1701,7 @@ class AiViewersEngineV3 {
         const timelineOn = await (async () => { try { return await require('../timeline-job').timelineEnabled(); } catch { return false; } })();
         const base = { engine: 'v3', running: !!w, mode: st.mode, budget_active: st.active, budget_reason: st.reason, spent_today_usd: st.spentToday, cap_usd: st.capUsd, timeline_enabled: timelineOn, kill_switch: await this._killSwitch() };
         if (!w) return base;
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, w.settings);
         const heard = await context.heardBlock(w.stream, w.settings);
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
@@ -1724,7 +1726,7 @@ class AiViewersEngineV3 {
         const s = w.settings;
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: w.bots, settings: s, cacheHolder: temp ? null : w });
         const tail = await context.volatileTail({ userId: w.userId, stream: w.stream, settings: s, sinceChatId: Math.max(0, (w.lastChatId || 0) - 25), botNames: new Set(w.bots.map(b => b.username.toLowerCase())), intents: w.intents, mode: 'normal', linesAllowed: s.lines_per_tick, botShare: w.scheduler.botShare() });
-        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9 });
+        const res = await director.plan({ stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w), ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9, carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])] });
         return { plan: res ? res.plan : null, usage: res ? res.usage : null, cost: res ? res.cost : null, model: res ? res.model : null, context: { stable_chars: stable.text.length, volatile_chars: tail.text.length, sources: tail.sources }, stable_preview: stable.text.slice(0, 1200), volatile_preview: tail.text.slice(0, 1500) };
     }
 

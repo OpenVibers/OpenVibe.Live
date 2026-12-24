@@ -609,7 +609,7 @@ while True:
 <table class="doc-table" tabindex="0">
 <thead><tr><th>Method</th><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td>GET / PUT</td><td>/api/ai-viewers/config</td><td>My config + budget/usage (enabled, num_ambient_bots, pacing_seconds, persona, transcribe/vision, use_shared_key, daily_budget_cents, BYO key/base/model)</td></tr>
+<tr><td>GET / PUT</td><td>/api/ai-viewers/config</td><td>My config + budget/usage (enabled, num_ambient_bots, pacing_seconds, persona, transcribe/vision, use_shared_key, daily_budget_cents, BYO key/base/model). <code>settings.local_only</code>: &ldquo;Nothing leaves this computer&rdquo; (off by default); <code>local_ai</code> says what still goes to a server and what rests</td></tr>
 <tr><td>GET</td><td>/api/ai-viewers/roster</td><td>My persistent bot roster (identity, memory, msg_count, cloned_from)</td></tr>
 <tr><td>PATCH / DELETE</td><td>/api/ai-viewers/bots/:id</td><td>Edit (display_name/identity/is_active) / delete a bot</td></tr>
 <tr><td>POST</td><td>/api/ai-viewers/bots/:id/clear-memory</td><td>Wipe a bot's rolling memory</td></tr>

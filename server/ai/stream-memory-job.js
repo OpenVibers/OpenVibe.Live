@@ -26,14 +26,15 @@ const SUMMARY_MAX_AGE_MS = 5 * 60 * 1000; // ...or at least this long since the 
 // still fail closed before the AI analysis step.
 const _inflight = new Map(); // streamId → { promise, guards }
 
-async function _guardAllows(guard) {
+// step: the send being checked ('see' / 'hear', see captureMemoryNow); guards that check the stream ignore it.
+async function _guardAllows(guard, step) {
     if (guard == null) return true;
     if (typeof guard !== 'function') return false;
-    try { return (await guard()) === true; } catch { return false; }
+    try { return (await guard(step)) === true; } catch { return false; }
 }
-async function _guardsAllow(guards) {
+async function _guardsAllow(guards, step) {
     for (const g of guards || []) {
-        if (!await _guardAllows(g)) return false;
+        if (!await _guardAllows(g, step)) return false;
     }
     return true;
 }
@@ -66,15 +67,19 @@ function _publicationGuard(stream) {
  * guard returns false without capturing, calling the model or writing a memory. Every caller,
  * including the periodic job, needs current publication regardless of its optional guard.
  */
+// guard(step): the requester's own check right before each send ('see': the vision call, the store that feeds the
+// overview rollup; 'hear': the speech folded in). The AI viewers pass "Nothing leaves this computer" and their sense
+// settings read now (viewers/local-only.js senseNow) with their stream checks; a guard that refuses or throws stops
+// that send (a refused 'hear' only leaves the speech out).
 async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', guard = null, authorize = null, signal = null } = {}) {
     if (stream && stream.unlisted) return false;   // nobody pays for looking at an unlisted stream (migration 0078)
     if (!stream || !stream.id) return false;
     const gated = guard != null || authorize != null;
     const g = typeof guard === 'function' ? guard : (typeof authorize === 'function' ? authorize : (guard != null ? guard : authorize));
     const pubGuard = _publicationGuard(stream);
-    const effective = async () => {
-        if (signal?.aborted || !await _guardAllows(pubGuard)) return false;
-        if (gated && !await _guardAllows(g)) return false;
+    const effective = async (step = 'see') => {
+        if (signal?.aborted || !await _guardAllows(pubGuard, step)) return false;
+        if (gated && !await _guardAllows(g, step)) return false;
         return !signal?.aborted;
     };
     if (!await effective()) return false;
@@ -95,7 +100,7 @@ async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual',
         if (!await effective()) return false;
         if (_inflight.has(stream.id)) continue;   // another caller created the shared capture while the guard awaited
         const entry = { guards: [effective] };
-        const entryGuard = async () => await _guardsAllow(entry.guards);
+        const entryGuard = async (step = 'see') => await _guardsAllow(entry.guards, step);
         const p = _analyzeOne(stream, { allowFfmpeg, reason, guard: entryGuard, signal })
             .then((ran) => ran !== false)
             .catch(() => false)
@@ -153,10 +158,11 @@ function _stableThumb(url) {
 }
 
 async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', guard = null, signal = null } = {}) {
-    const allowed = async () => {
+    // step: 'see' (the frame, its vision call, the store and rollup) unless named; 'hear' for the speech folded in.
+    const allowed = async (step = 'see') => {
         if (guard == null) return true;
         if (typeof guard !== 'function') return false;
-        try { return (await guard()) === true; } catch { return false; }
+        try { return (await guard(step)) === true; } catch { return false; }
     };
     if (!await allowed()) return false;
     let image = null;
@@ -197,7 +203,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     // time) as contextual data for the AI system.
     let heard = '';
     let heardSegments = null;
-    try {
+    // The speech is taken only for a look that still stands ('see') with hearing still on ('hear').
+    const hearStill = async () => await allowed('see') && await allowed('hear');
+    if (await hearStill()) try {
         // When the continuous timeline is running it already transcribes ALL of the audio,
         // so grabbing another 12s chunk here would duplicate the work and — worse — open a
         // second PlainRTP consumer on the same producer, which is what made this path start
@@ -225,7 +233,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
                     const transcribe = require('./transcribe');
                     const language = await transcribe.speechLanguage(stream.user_id);
                     if (!await allowed()) return false;
-                    const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), language, guard: allowed });
+                    const tx = await transcribe.transcribeWavDetailed(audio, { offsetSec: Math.max(0, offset - CHUNK_SEC), language, guard: hearStill });
                     if (!await allowed()) return false;
                     heard = tx.text || '';
                     heardSegments = (tx.segments && tx.segments.length) ? tx.segments : null;
@@ -241,6 +249,8 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
         }
     } catch (e) { console.warn(`[AI-Hear] stream ${stream.id}: transcription error`, e.message); }
     if (!await allowed()) return false;
+    // Hearing withdrawn while the speech was read: none of it is stored or rolled up.
+    if ((heard || heardSegments) && !await allowed('hear')) { heard = ''; heardSegments = null; }
     // Only fold in the "heard" part when the transcript is actual speech. Whisper emits
     // non-speech markers on silence/noise (>> continuation, [INAUDIBLE], [BLANK_AUDIO],
     // (music), etc.) — strip those and, if nothing with real words remains, drop the

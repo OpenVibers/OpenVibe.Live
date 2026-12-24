@@ -55,8 +55,8 @@ async function _guardAllows(guard) {
  * One call to Community's paste API. body: plain object (JSON) or FormData. act: { liveUserId } to act
  * as a person, { staff: true } when Live has already decided the caller is staff
  * (X-OV-Staff; needs community.paste.moderate), {} for Live itself.
- * An optional guard is rechecked after token resolution and before the fetch (and its 401 retry), so
- * a revoked permission never dispatches a paste.
+ * guard: the caller's last check, awaited after the service token and the subject lookup, right before each attempt
+ * leaves (the first and the 401 retry); when it refuses or throws nothing is sent and the call answers null.
  */
 async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20000, retried = false, guard = null } = {}) {
     if (act.origin === 'ai' || !await _guardAllows(guard)) return null;
@@ -86,7 +86,7 @@ async function request(method, path, { query, body, act = {}, ip, timeoutMs = 20
     return out;
 }
 
-/** createPaste: user_id -> acting person; automatic Paste requests return no result. */
+/** createPaste: user_id -> acting person; automatic Paste requests return no result; opts.guard: see request() (null when it refuses). */
 async function createPaste({ screenshot, user_id, ...fields } = {}, opts = {}) {
     // Live never publishes automatic Pastes. Manual creator Paste requests keep their existing authorization.
     if (opts.origin === 'ai') return null;
@@ -96,9 +96,9 @@ async function createPaste({ screenshot, user_id, ...fields } = {}, opts = {}) {
         const fd = new FormData();
         for (const [k, v] of Object.entries(fields)) if (v != null) fd.append(k, String(v));
         fd.append('screenshot', new Blob([screenshot.buffer], { type: screenshot.contentType || 'image/png' }), screenshot.filename || 'screenshot.png');
-        return await request('POST', '', { body: fd, act, timeoutMs: 60000, guard: opts.guard });
+        return await request('POST', '', { body: fd, act, timeoutMs: 60000, guard: opts.guard || null });
     }
-    return await request('POST', '', { body: fields, act, guard: opts.guard });
+    return await request('POST', '', { body: fields, act, guard: opts.guard || null });
 }
 
 async function getPaste(slug) {

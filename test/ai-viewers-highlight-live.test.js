@@ -2058,6 +2058,9 @@ const CANARIES = ['CANARY_CHAT_LINE_123', 'CANARY_USERNAME', 'CANARY_TRANSCRIPT'
             });
             patch(dbm, 'getSetting', async () => null);
             patch(dbm, 'getLatestStreamMemory', async () => null);
+            // An AI viewer's frame request also reads the channel's vision setting now (local-only.senseNow, main #1882):
+            // this channel looks when addressed.
+            patch(dbm, 'getChannelAiConfig', async (uid) => ({ user_id: uid, enabled: 1, use_shared_key: 1, settings_json: JSON.stringify({ vision_policy: 'when_addressed' }) }));
             patch(dbm, 'getCurrentPublishedBroadcast', async (id) => ({ id, user_id: USER_ID, started_at: '2026-12-20 10:00:00' }));
             patch(dbm, 'discardStreamMemory', async () => ({ changes: 1 }));
             patch(dbm, 'addStreamMemory', async () => { counts.persist++; return { changes: 1, lastInsertRowid: 1 }; });
