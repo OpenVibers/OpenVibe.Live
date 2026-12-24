@@ -860,11 +860,17 @@ router.get('/digest', optionalAuth, async (req, res) => {
             // the videos of the first three.
             const ids = streamed.map((r) => r.user_id);
             const [recaps, vods] = await Promise.all([
-                db.all(`SELECT DISTINCT ON (r.user_id) r.user_id, r.stream_id FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
-                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ? ORDER BY r.user_id, r.created_at DESC`, [...ids, sinceSql]).catch(() => []),
+                db.all(`SELECT r.user_id, r.stream_id FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ? ORDER BY r.user_id, r.created_at DESC LIMIT 200`, [...ids, sinceSql]).catch(() => []),
                 require('../media-proxy/lookups').publicVodsForStreams(streamed.slice(0, 3).map((r) => r.last_stream_id), { budgetMs: 900 }),
             ]);
-            const recapOf = new Map((recaps || []).map((x) => [Number(x.user_id), x.stream_id]));
+            // Each streamer's newest report a stranger may read (recap.shownToEveryone), newest first.
+            const { everyoneOnly } = require('../recap/recap');
+            const recapOf = new Map();
+            await Promise.all(ids.map(async (id) => {
+                const [first] = await everyoneOnly((recaps || []).filter((x) => Number(x.user_id) === Number(id)).slice(0, 12), 1);
+                if (first) recapOf.set(Number(id), first.stream_id);
+            }));
             for (const r of streamed) {
                 r.recap_stream_id = recapOf.has(Number(r.user_id)) ? recapOf.get(Number(r.user_id)) : null;
                 const vod = vods.get(Number(r.last_stream_id));
