@@ -58,7 +58,7 @@ function datasetEligible(s, subjectId) {
 async function envelopeFor(kind, streamId, { leaving = false } = {}) {
     const s = await db.getDb().prepare(`SELECT s.id, s.user_id, s.title, s.category, s.protocol, s.is_nsfw, s.started_at, s.ended_at,
             s.duration_seconds, s.managed_stream_id, s.content_labels, u.username, u.display_name, u.is_banned, u.is_test, u.deleted_at,
-            ms.kind AS managed_kind, COALESCE(ms.unlisted, false) AS unlisted, a.visibility AS agent_visibility, ch.force_nsfw AS channel_force_nsfw, ch.is_nsfw AS channel_nsfw
+            ms.kind AS managed_kind, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted, a.visibility AS agent_visibility, ch.force_nsfw AS channel_force_nsfw, ch.is_nsfw AS channel_nsfw
         FROM streams s JOIN users u ON u.id = s.user_id
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
