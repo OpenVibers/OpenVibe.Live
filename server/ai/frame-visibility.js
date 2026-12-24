@@ -15,6 +15,7 @@ const media = require('../media-client');
 const { isPublic } = require('../media-proxy/lookups');
 
 const fresh = () => ({ headers: { 'x-ov-fresh-read': '1' }, timeoutMs: 5000 });
+const PAGE = 50, MAX_PAGES = 20;   // a stream's recording rows, read a page at a time (Media caps a page at 500)
 
 function stateOf(row) {
     if (!row || typeof row !== 'object') return 'unknown';
@@ -32,12 +33,20 @@ async function itemNow(kind, id) {
 async function streamNow(stream) {
     const sid = Number(stream && stream.id);
     if (!Number.isSafeInteger(sid) || sid <= 0) return 'unknown';
-    let rows;
-    try {
-        const r = await media.listVods({ stream_id: sid, include_private: 1, include_recording: 1, include_parts: 1, limit: 50 }, fresh());
-        rows = Array.isArray(r) ? r : (r && Array.isArray(r.vods) ? r.vods : null);
-    } catch { return 'unknown'; }
-    if (!rows) return 'unknown';
+    // Every page: a stream with more rows than one page (reconnects, clips buffers) had its older parts unread, and a
+    // private one among them let the frame go. A list that does not end within MAX_PAGES is not an answer.
+    let rows = [];
+    for (let page = 0; ; page++) {
+        if (page >= MAX_PAGES) return 'unknown';
+        let got;
+        try {
+            const r = await media.listVods({ stream_id: sid, include_private: 1, include_recording: 1, include_parts: 1, limit: PAGE, offset: page * PAGE }, fresh());
+            got = Array.isArray(r) ? r : (r && Array.isArray(r.vods) ? r.vods : null);
+        } catch { return 'unknown'; }
+        if (!got) return 'unknown';
+        rows = rows.concat(got);
+        if (got.length < PAGE) break;
+    }
     rows = rows.filter((v) => v && !v.clips_only && Number(v.stream_id ?? sid) === sid);
     if (rows.length) {
         const states = rows.map(stateOf);

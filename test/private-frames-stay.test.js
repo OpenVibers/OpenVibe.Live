@@ -60,7 +60,15 @@ const vision = require('../server/ai/stream-vision');
     };
     media.getVod = async (id) => row('vod', id);
     media.getClip = async (id) => row('clip', id);
-    media.listVods = async () => { if (listDown) throw new media.MediaApiError('Media unreachable', 0); return { vods: streamVods.map((v) => ({ ...v })) }; };
+    let listEndless = false;   // a Media whose list never ends
+    // As Media pages it: ?limit (at most 500) and ?offset.
+    media.listVods = async (q = {}) => {
+        if (listDown) throw new media.MediaApiError('Media unreachable', 0);
+        const limit = Math.min(500, Number(q.limit) || 50), offset = Number(q.offset) || 0;
+        if (listEndless) return { vods: Array.from({ length: limit }, (_, i) => ({ id: 9000 + offset + i, stream_id: Number(q.stream_id), visibility: 'public' })), hasMore: true };
+        const page = streamVods.slice(offset, offset + limit);
+        return { vods: page.map((v) => ({ ...v })), total: streamVods.length, hasMore: offset + page.length < streamVods.length };
+    };
     // The recording's bytes, as Media's signed URL serves them (any visibility).
     const server = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'video/mp4' }); fs.createReadStream(video).pipe(res); });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -173,6 +181,20 @@ const vision = require('../server/ai/stream-vision');
     streamVods = [{ id: 40, stream_id: streamId, visibility: 'public' }];
     await memoryJob.captureMemoryNow(stream, { reason: 'test' });
     assert.strictEqual(pictures.length, 1, 'a public recording: the live frame goes (the control)');
+    reset();
+    // More rows than one page of Media's list: the private part on the second page is read too (review of 0d163431).
+    streamVods = [...Array.from({ length: 50 }, (_, i) => ({ id: 100 + i, stream_id: streamId, visibility: 'public' })), { id: 150, stream_id: streamId, visibility: 'private' }];
+    await memoryJob.captureMemoryNow(stream, { reason: 'test' });
+    assert.strictEqual(pictures.length, 0, 'a private part past the first page of the list: no frame');
+    streamVods = streamVods.slice(0, 50);
+    await memoryJob.captureMemoryNow(stream, { reason: 'test' });
+    assert.strictEqual(pictures.length, 1, 'fifty public parts, all of them read: the frame goes');
+    reset();
+    listEndless = true;
+    await memoryJob.captureMemoryNow(stream, { reason: 'test' });
+    assert.strictEqual(pictures.length, 0, 'a list that never ends is no answer: no frame');
+    listEndless = false;
+    streamVods = [{ id: 40, stream_id: streamId, visibility: 'public' }];
     reset();
     // Made private while the frame was converted: the request never leaves.
     const realImageInput = require('../server/ai/ai-service').imageInput;
