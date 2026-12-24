@@ -109,7 +109,9 @@ async function startAnnounce(job) {
         if (job.abort.signal.aborted) return;
         // Recover only a verified current player, without guessing a broadcast ID or taking a claim.
         console.warn('[LiveEvents] broadcast identity unresolved:', err.message);
-        if (!job.wakeUnannounced && (!job.onlyCurrent || stream)) emitLive(stream || job.stream, job.streamer, true);
+        // Not known to be listed is not told: this failure may be the very read that says so (migration 0078).
+        const listed = await db.isStreamUnlisted(job.id).then((unlisted) => !unlisted, () => false);
+        if (listed && !job.wakeUnannounced && (!job.onlyCurrent || stream)) emitLive(stream || job.stream, job.streamer, true);
         recovering = true;
         void retryAnnounce(db, job);
     } finally { if (!recovering) releaseAnnounce(job); }
@@ -134,6 +136,9 @@ async function retryAnnounce(db, job) {
 async function announceResolved(db, job, stream, onlyCurrent = false) {
     // Wakes are not reconnects: a concurrently completed claim must not send another SSE event.
     if (job.wakeUnannounced && stream.broadcast_announced_at) return;
+    // An unlisted stream (migration 0078) is announced to nobody, and not marked as announced: listed again on air, its
+    // next announcement is its first.
+    if (await db.isStreamUnlisted(job.id)) return;
     const broadcastId = positiveId(await db.resolveStreamBroadcastId(stream, { onlyCurrent }));
     if (broadcastId == null) {
         if (onlyCurrent && !(await db.getCurrentBroadcastAnnounceStream(job.id))) return;

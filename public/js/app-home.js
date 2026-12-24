@@ -56,7 +56,7 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } = {}) {
+async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePath = path } = {}) {
     const key = _swrKey(cachePath);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
@@ -65,6 +65,7 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } 
     if (fresh) { try { onData(cached.d, true); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
     try {
         const live = await api(path);
+        if (isCurrent && !isCurrent()) return;
         const same = cached && JSON.stringify(cached.d) === JSON.stringify(live);
         try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: live })); _swrTrim(); } catch { /* quota or private mode */ }
         if (!fresh || !same) onData(live, false);
@@ -163,7 +164,10 @@ function _setHeroAudience(copy, phrase) {
     copy.audience.node.textContent = phrase;
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
-    if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    if (act) {
+        act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+        act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+    }
     // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
     // screen moves (Chrome counted the old " for " as a layout shift).
     for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);
@@ -702,21 +706,54 @@ function _renderHeroStats(stats) {
  * backs off when a request fails so a server having a bad minute does not get hammered.
  */
 let _heroStatsTimer = null, _heroStatsBackoff = 0;
+const HERO_CHAT_COUNT_KEYS = ['weeklyActive', 'chatMessages', 'prevWeeklyActive'];
 function _acceptHeroStatsResult(view, request) {
     if (!_heroSlogansCurrent(view) || request <= view.statsApplied) return false;
     view.statsApplied = request;
     return true;
 }
 
-function _markHeroChatStatsStale(wrap, stale) {
+function _heroStatsObject(value) {
+    return value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function _rememberHeroChatStats(view, stats, latest) {
+    const outages = HERO_CHAT_COUNT_KEYS.filter(key => {
+        const value = stats[key];
+        return !Object.hasOwn(stats, key) || (value !== null && !Number.isFinite(value))
+            || (Array.isArray(stats.chatCountOutages) && stats.chatCountOutages.includes(key));
+    });
+    for (const key of HERO_CHAT_COUNT_KEYS) {
+        if (!outages.includes(key) && (latest || !Object.hasOwn(view.chatCounts, key))) {
+            view.chatCounts[key] = stats[key];
+        }
+    }
+    if (!outages.includes('chatMessages') && Object.hasOwn(stats.recent || {}, 'messages')
+        && (latest || view.recentMessages === undefined)) {
+        view.recentMessages = stats.recent.messages;
+    }
+    if (latest) view.chatCountOutages = outages;
+}
+
+function _setHeroStatDelta(wrap, key, html) {
+    wrap.querySelectorAll(`[data-stat="${key}"]`).forEach(chip => {
+        const pill = chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)');
+        if (!html) pill?.remove();
+        else if (!pill) chip.insertAdjacentHTML('beforeend', html);
+        else if (pill.outerHTML !== html) pill.outerHTML = html;
+    });
+}
+
+function _markHeroChatStatsStale(wrap, outages) {
     const suffix = ' — last confirmed count';
     wrap?.querySelectorAll('[data-stat="weeklyActive"], [data-stat="chatMessages"]').forEach(chip => {
         const number = chip.querySelector('.hero-stat-num');
-        const mark = stale && !!number && number.textContent !== '—';
+        const mark = outages.includes(chip.getAttribute('data-stat')) && !!number && number.textContent !== '—';
         if (mark === chip.hasAttribute('data-stat-stale')) return;
         chip.toggleAttribute('data-stat-stale', mark);
         const label = chip.getAttribute('aria-label');
         if (mark) {
+            chip.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
             chip.insertAdjacentHTML('beforeend', '<span class="hero-stat-delta is-flat hero-stat-stale-note" title="Last confirmed count">Stale</span>');
             if (label) chip.setAttribute('aria-label', label + suffix);
         } else {
@@ -740,31 +777,29 @@ function _startHeroStatsLive() {
         const next = (ms) => { if (_heroStatsTimer === timer) schedule(ms); };
         try {
             const d = await api('/home/stats-live?chat=fresh');
-            if (!d || !Object.hasOwn(d, 'chatMessages')) throw new Error('Missing live stats');
+            if (!_heroStatsObject(d)) throw new Error('Missing live stats');
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
             _heroStatsBackoff = 0;
-            const counts = _heroChatStats(d);
-            view.liveStats = counts;
-            view.statsStale = false;
-            _markHeroChatStatsStale(wrap, false);
+            view.liveStats = d;
+            _rememberHeroChatStats(view, d, true);
+            const counts = { ...d, ...view.chatCounts };
+            const outages = view.chatCountOutages;
 
             // Deltas move too — refresh them in place rather than rebuilding the chip.
             const DELTA_FOR = {
                 users: counts.recent?.users, anons: counts.recent?.anons,
-                chatMessages: counts.recent?.messages,
                 streamers: counts.recent?.streamers,
                 liveSessions: counts.recent?.sessions,
                 hoursWatched: counts.recent?.hoursWatched,
             };
             // Keep the same chip and focus in both views. One unknown window hides the comparison
             // without hiding a verified count; a later complete pair can restore the pill.
-            const comparison = _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
-            wrap.querySelectorAll('[data-stat="weeklyActive"]').forEach(chip => {
-                const pill = chip.querySelector('.hero-stat-delta');
-                if (!comparison) pill?.remove();
-                else if (!pill) chip.insertAdjacentHTML('beforeend', comparison);
-                else if (pill.outerHTML !== comparison) pill.outerHTML = comparison;
-            });
+            const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
+                ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+            _setHeroStatDelta(wrap, 'weeklyActive', comparison);
+            const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
+                ? '' : _heroRecentDeltaHTML(view.recentMessages);
+            _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
             // The two instantaneous readings are re-rendered whole: their pill is a percentage
             // against a moving baseline, not a running total, so patching one number isn't enough.
             const cc = d.concurrency || {};
@@ -778,12 +813,13 @@ function _startHeroStatsLive() {
                 });
             }
             for (const [key, rec] of Object.entries(DELTA_FOR)) {
+                if (outages.includes(key)) continue;
                 const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
                 if (!html) continue;
-                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+                wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
             }
             for (const [key, value] of Object.entries(counts)) {
-                if (key === 'recent') continue;
+                if (key === 'recent' || key === 'chatCountOutages' || outages.includes(key)) continue;
                 wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`).forEach(el => {
                     if ((key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(value)) {
                         delete el.dataset.n;
@@ -791,7 +827,7 @@ function _startHeroStatsLive() {
                         el.classList.remove('ovnum', 'is-up', 'is-down');
                         el.setAttribute('aria-label', 'Unavailable');
                         if (el.textContent !== '—') el.textContent = '—';
-                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta')?.remove();
+                        el.closest('.hero-stat')?.querySelector('.hero-stat-delta:not(.hero-stat-stale-note)')?.remove();
                         return;
                     }
                     el.removeAttribute('aria-label');
@@ -800,6 +836,7 @@ function _startHeroStatsLive() {
                     el.dataset.n = String(value);
                 });
             }
+            _markHeroChatStatsStale(wrap, outages);
             // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
             // disclosure follow the same poll, not just the first render.
             const aiNow = Number(d.aiViewersNow) || 0;
@@ -820,8 +857,8 @@ function _startHeroStatsLive() {
             next(BASE);
         } catch {
             if (!_acceptHeroStatsResult(view, request)) return next(BASE);
-            view.statsStale = true;
-            _markHeroChatStatsStale(wrap, true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(wrap, view.chatCountOutages);
             _heroStatsBackoff = Math.min(6, _heroStatsBackoff + 1);
             next(BASE * (1 + _heroStatsBackoff));
         }
@@ -1112,21 +1149,13 @@ function _applyHeroSlogans(view, input) {
     return true;
 }
 
-function _heroChatStats(stats) {
-    return {
-        ...stats,
-        weeklyActive: stats.weeklyActive ?? null,
-        prevWeeklyActive: stats.prevWeeklyActive ?? null,
-        chatMessages: stats.chatMessages ?? null,
-    };
-}
-
 async function loadHeroData() {
     if (_heroSloganView) _stopHeroSlogans(_heroSloganView);
     const page = document.getElementById('page-home'), timer = document.getElementById('hero-slogan-timer');
     if (!page) return;
     const view = _heroSloganView = {
-        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null, statsStale: false,
+        page, timer, updatedAt: 0, statsRequest: 0, statsApplied: 0, liveStats: null,
+        chatCounts: {}, chatCountOutages: [], recentMessages: undefined,
         loading: true, clock: null, retry: null, overdue: null,
     };
     _mountHeroCopy(view);
@@ -1149,21 +1178,33 @@ async function loadHeroData() {
             // Even a byte-identical fresh response confirms the current counts.
             onFresh: (data) => {
                 if (!_heroSlogansCurrent(view)) return;
-                receivedStats = data?.stats != null && Object.hasOwn(data.stats, 'chatMessages');
-                let stats = receivedStats ? _heroChatStats(data.stats) : null;
-                if (stats) {
-                    // Only the full response can build the board. A newer poll still owns its
-                    // live counts and outage state, so overlay those before mounting the board.
-                    if (_acceptHeroStatsResult(view, request)) {
-                        view.liveStats = null;
-                        view.statsStale = false;
-                    } else if (view.liveStats) {
-                        const live = view.liveStats;
-                        stats = { ...stats, ...live, recent: { ...stats.recent, ...live.recent } };
+                receivedStats = _heroStatsObject(data?.stats);
+                let stats = null;
+                if (receivedStats) {
+                    const full = data.stats;
+                    const latest = _acceptHeroStatsResult(view, request);
+                    if (latest) view.liveStats = null;
+                    _rememberHeroChatStats(view, full, latest);
+
+                    // The full response builds the board. A delayed build may fill a field that
+                    // never had a confirmation, even when newer polls reported it as stale.
+                    const live = view.liveStats;
+                    stats = { ...full, ...live, recent: { ...full.recent, ...live?.recent } };
+                    const wrap = page.querySelector('#hero-stats');
+                    for (const key of HERO_CHAT_COUNT_KEYS) {
+                        if (Object.hasOwn(view.chatCounts, key)) {
+                            stats[key] = view.chatCounts[key];
+                        } else {
+                            const number = Number(wrap?.querySelector(`[data-stat="${key}"] .hero-stat-num`)?.dataset.n);
+                            stats[key] = Number.isFinite(number) ? number : null;
+                        }
                     }
+                    const outages = view.chatCountOutages;
+                    if (outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')) stats.prevWeeklyActive = null;
+                    stats.recent.messages = outages.includes('chatMessages') ? null : view.recentMessages;
                 }
                 _renderHeroData({ ...data, stats });
-                if (stats && view.statsStale) _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+                if (stats) _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
                 _applyHeroSlogans(view, data?.slogans);
             },
         });
@@ -1172,8 +1213,8 @@ async function loadHeroData() {
         view.loading = false;
         // A cached collage can make apiSWR resolve even when the fresh request failed.
         if (!receivedStats && _acceptHeroStatsResult(view, request)) {
-            view.statsStale = true;
-            _markHeroChatStatsStale(page.querySelector('#hero-stats'), true);
+            view.chatCountOutages = HERO_CHAT_COUNT_KEYS;
+            _markHeroChatStatsStale(page.querySelector('#hero-stats'), view.chatCountOutages);
         }
         // Recover the SSR counts through the live stats endpoint, even when the
         // initial hero request failed and no cached stats were rendered.
@@ -1897,7 +1938,8 @@ function loadHomeFeedGlimpse() {
     if (state.scope === scope) return;
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
-    const wide = window.matchMedia('(min-width: 700px)');
+    // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
+    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -1905,7 +1947,7 @@ function loadHomeFeedGlimpse() {
     };
     const mount = async () => {
         if (!near || !live()) return;
-        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
@@ -1947,6 +1989,7 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
     wait();
     const start = () => { if (!near && live()) { near = true; void mount(); } };
@@ -1958,8 +2001,20 @@ function loadHomeFeedGlimpse() {
 }
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
+let _homePulseRequest = 0;
 async function loadHomePulse() {
-    try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
+    // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
+    // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
+    // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
+    const request = ++_homePulseRequest;
+    const latest = () => request === _homePulseRequest;
+    const row = document.getElementById('home-moments-row');
+    homeMomentsWithhold(row);
+    try {
+        await apiSWR('/home/pulse', (pulse, cached) => {
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
+    } catch { /* keep the cached activity; the picks stay without a name */ }
 }
 function _renderHomePulse(p) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
@@ -2007,7 +2062,7 @@ function _renderHomePulse(p) {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
-        card.className = 'pulse-card pulse-fact-card' + (opts.compact ? ' is-compact' : '');
+        card.className = 'pulse-card pulse-fact-card';
         card.href = href;
         const k = document.createElement('span');
         k.className = 'pulse-kicker';
@@ -2038,9 +2093,31 @@ function _renderHomePulse(p) {
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
             // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
-            img.onerror = () => { if (_wholeOnce(img, avatar)) return; img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
+            // 12-22: the face keeps its colour until the picture is really there, shows the initial after a second, and asks
+            // once more after six; clocks run from the request (home-pulse-face-fallback-chrome.test.js says why).
+            const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
+            let late = 0, stuck = 0, started = false, seen = null, loaded = false;
+            const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
+            const shown = () => { loaded = true; settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            const asked = () => {
+                if (started) return;
+                started = true;
+                late = setTimeout(standIn, 1000);
+                stuck = setTimeout(() => { if (img.isConnected && !loaded && !(img.complete && img.naturalWidth)) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
+            };
+            _faceTint(face, person);
+            img.onload = shown;
+            img.onerror = () => {
+                settle();
+                if (_wholeOnce(img, avatar)) { started = false; asked(); return; }
+                img.remove(); face.classList.remove('has-pic'); standIn();
+            };
             face.append(img);
-            face.classList.add('has-pic');
+            if (img.complete && img.naturalWidth) shown();
+            else if (typeof IntersectionObserver === 'function') {
+                seen = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { seen.disconnect(); asked(); } });
+                seen.observe(img);
+            } else asked();
         } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;
@@ -2056,7 +2133,7 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2066,7 +2143,7 @@ function _renderHomePulse(p) {
         const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
         const peak = Number(wrapped.peak_viewers) || 0;
         const ago = typeof timeAgo === 'function' ? timeAgo(wrapped.ended_at) : '';
-        add('JUST WRAPPED', wrapped, sec, ['live', ago ? `ended ${ago}` : '', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
+        add('JUST WRAPPED', wrapped, sec, [ago ? `ended ${ago}` : 'live', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
             '/@' + encodeURIComponent(wrapped.username), { big: h ? `${h} h ${m} m` : `${Math.max(1, m)} min` });
     }
     const day = p.streamsDay;
@@ -2131,7 +2208,7 @@ function _renderHomePulse(p) {
     }
     const days = p.mostDaysLive;
     if (days && days.username && Number(days.days) >= 2) {
-        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7`, compact: true });
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
     }
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
@@ -2189,13 +2266,7 @@ function _renderHomePulse(p) {
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
         const ms = (p.moments || []).filter(m => m.thumbnail);
-        // The pulse is drawn twice (kept copy, then fresh): the same picks keep the row, and the cards it has loaded since.
-        const picks = ms.map((m) => m.href).join('|');
-        if (momentsRow.dataset.picks !== picks || !momentsRow.childElementCount) {
-            momentsRow.dataset.picks = picks;
-            momentsRow.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
-            homeMomentsStart(momentsRow, ms);
-        }
+        homeMomentsPicks(momentsRow, ms);
         momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
         if (window.OVRail) OVRail.attach(momentsRow, { label: 'AI Moments' });
@@ -2246,14 +2317,48 @@ function homeMomentCard({ title, image, href, who, label }) {
     t.className = 'moment-title';
     t.textContent = title || 'AI Moment';
     o.appendChild(t);
-    if (who) {
-        const u = document.createElement('div');
+    a.appendChild(o);
+    homeMomentWho(a, who);
+    return a;
+}
+/** A card's credit line: set, renamed, or gone when nobody is known any more. */
+function homeMomentWho(card, who) {
+    const o = card.querySelector('.moment-overlay');
+    if (!o) return;
+    let u = o.querySelector('.moment-user');
+    if (!who) { if (u) u.remove(); return; }
+    if (!u) {
+        u = document.createElement('div');
         u.className = 'moment-user';
-        u.textContent = who;
         o.appendChild(u);
     }
-    a.appendChild(o);
-    return a;
+    if (u.textContent !== who) u.textContent = who;
+}
+/**
+ * The AI's picks at the head of the row. The pulse is drawn twice (kept copy, then fresh) and again on every warm visit:
+ * the same picks keep the row, the feed cards it has loaded since and the focus, but each pick's credit follows the
+ * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line).
+ */
+function homeMomentsPicks(row, ms) {
+    const picks = ms.map((m) => m.href).join('|');
+    if (row.dataset.picks !== picks || !row.childElementCount) {
+        row.dataset.picks = picks;
+        row.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
+        homeMomentsStart(row, ms);
+        return;
+    }
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    ms.forEach((m, i) => {
+        const card = cards[i];
+        if (card && card.getAttribute('href') === m.href) homeMomentWho(card, m.display_name || m.username || '');
+    });
+}
+/** The AI picks keep their cards, nodes and focus, but lose their credit line until a fresh answer names them again. */
+function homeMomentsWithhold(row) {
+    if (!row || !row.dataset.picks) return;
+    const hrefs = row.dataset.picks.split('|');
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    hrefs.forEach((href, i) => { if (cards[i] && cards[i].getAttribute('href') === href) homeMomentWho(cards[i], ''); });
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {
@@ -2654,8 +2759,9 @@ async function loadHomeClips(opts) {
             homeRailLoaded(rail, offset, clips.length, data.total);
             renderHomePagination('home-clips-pagination', rail);
         };
-        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail).
-        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0`, render, { ttl: 180000 });
+        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail). spread=recording: at
+        // most two clips of one recording in the first eight, the same order on every page (server/media-proxy/clip-spread.js).
+        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0&spread=recording`, render, { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
@@ -3418,6 +3524,7 @@ function renderHomePagination(containerId, rail) {
 }
 
 /** Home "Recent Changes": Live's deployed changes grouped by day, drawn by the shared view. */
+const HOME_BUMP_TITLE = /^(?:openvibe-[a-z][a-z0-9-]* v\d+\.\d+\.\d+[0-9A-Za-z.+-]* \(was [^()]+\)|CI: pin the OpenVibe\.Shared security workflow at [0-9a-f]{7,40})(?: \(#\d+\))?$/;
 async function loadHomeChangelog() {
     const container = document.getElementById('home-changelog');
     if (!container) return;
@@ -3425,9 +3532,14 @@ async function loadHomeChangelog() {
     if (!shipped) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
     shipped.scan(document);   // the hero one-liner
     try {
-        const res = await fetch(`${shipped.API}?service=live&limit=15`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
-        const data = res.ok ? await res.json() : null;
-        const entries = data && Array.isArray(data.entries) ? data.entries : [];
+        const res = await fetch(`${shipped.API}?service=live&limit=40`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
+        if (!res.ok) throw new Error(`changelog ${res.status}`);   // a failed read is "not available", never "no changes"
+        const data = await res.json();
+        // Library bumps ("openvibe-sdk v0.243.0 (was v0.242.0)") are not news (the owner, 12-24): an entry the feed marks
+        // internal, or whose whole title is a pin bot's (server/chat/deploy-notice.js BUMP_TITLE, the chat line's rule),
+        // is left out. A title that goes on past the bump is a real change; /updates keeps every commit.
+        const bump = (e) => Boolean(e && (e.kind === 'internal' || HOME_BUMP_TITLE.test(String(e.subject || '').trim())));
+        const entries = (data && Array.isArray(data.entries) ? data.entries : []).filter((e) => !bump(e)).slice(0, 15);
         container.textContent = '';
         if (!entries.length) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">No recent changes.</p>'; return; }
         container.classList.add('ov-shipped-log');

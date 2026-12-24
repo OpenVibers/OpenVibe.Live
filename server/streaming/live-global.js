@@ -18,7 +18,7 @@
  * One attempt per broadcast: a resumed part or a restart asks again and gets the same attempt. Only Chat's persisted
  * id is a post; an unanswered send is retried (RETRY_MS) under the same key until Chat acknowledges it, refuses it for
  * good, or the broadcast's 30-minute window (from its go-live) closes. The settled attempt is recorded on the
- * broadcast's root row (broadcast_global_settled_at, migration 0075), so a restart recovers only unsettled ones
+ * broadcast's root row (broadcast_global_settled_at, migration 0079), so a restart recovers only unsettled ones
  * (recover()) and an expired broadcast stays expired.
  */
 
@@ -73,7 +73,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
     }
     const warn = (m) => { if (log && log.warn) log.warn(m); };
 
-    const SELECT = `SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, s.broadcast_id, COALESCE(ms.kind, 'normal') AS slot_kind,
+    const SELECT = `SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, s.broadcast_id, COALESCE(ms.kind, 'normal') AS slot_kind, COALESCE(ms.unlisted, false) AS unlisted,
             u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw,
             (SELECT min(la.subject_id) FROM linked_accounts la WHERE la.service = 'network' AND la.user_id = u.id HAVING count(*) = 1) AS subject_id
         FROM streams s
@@ -81,7 +81,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
         LEFT JOIN channels c ON c.user_id = s.user_id`;
 
-    /** The stream as it is now: the live part of this broadcast (a resumed part inside grace), live, 18+, banned, agent slot. */
+    /** The stream as it is now: the live part of this broadcast (a resumed part inside grace), live, 18+, banned, agent slot, unlisted. */
     async function current(streamId, broadcastId = null) {
         const own = await db.get(`${SELECT} WHERE s.id = ?`, [streamId]);
         const chain = Number(broadcastId || (own && own.broadcast_id)) || null;
@@ -103,6 +103,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
         if (Number(s.is_nsfw) || Number(s.force_nsfw)) return { posted: false, why: '18+' };
         if (Number(s.is_banned)) return { posted: false, why: 'banned' };
         if (s.slot_kind === 'agent') return { posted: false, why: 'an agent stream' };
+        if (s.unlisted) return { posted: false, why: 'unlisted' };
         if (!s.username) return { posted: false, why: 'no name' };
         const t = now();
         times = times.filter((x) => t - x < 3600_000);

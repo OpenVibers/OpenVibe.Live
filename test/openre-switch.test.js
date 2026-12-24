@@ -9,7 +9,6 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const http = require('http');
-const { once } = require('node:events');
 
 delete process.env.OPENRE_URL;
 delete process.env.OPENRE_EVENTS_SECRET;
@@ -388,35 +387,30 @@ function sessionEvent(type, sessionId, revision, payload = {}) {
         r.on('error', reject);
         r.end(Buffer.from('mpeg'));
     });
-    // For just the six fixture servers, bind the real relay handlers to OS-assigned loopback
-    // ports. Picking a port from the PID (or probing and releasing it) races other test processes.
-    const keys = ['jsmpegopenre706', 'jsmpeglive707', 'personalkey601'];
-    const createServer = http.createServer;
-    try {
-        http.createServer = (...args) => {
-            const s = createServer(...args);
-            const listen = s.listen;
-            s.listen = (_port, callback) => listen.call(s, 0, '127.0.0.1', callback);
-            return s;
-        };
-        for (const key of keys) relay.createChannel(key);
-    } finally {
-        http.createServer = createServer;
-    }
-    const portOf = async (s) => {
-        if (!s.listening) await once(s, 'listening');
-        return s.address().port;
-    };
-    const [openreCh, liveCh, personalCh] = await Promise.all(keys.map(async (key) => {
-        const { videoServer, audioServer } = relay.channels.get(key);
-        const [videoPort, audioPort] = await Promise.all([portOf(videoServer), portOf(audioServer)]);
-        return { videoPort, audioPort };
-    }));
+    relay.basePort = 0;   // ports the system assigns: other test processes run beside this one
+    const openreCh = await relay.createChannel('jsmpegopenre706');
+    const liveCh = await relay.createChannel('jsmpeglive707');
+    const personalCh = await relay.createChannel('personalkey601');
     assert.strictEqual(await post(openreCh.videoPort, 'jsmpegopenre706'), 404, 'JSMPEG video: an OpenRestream slot key is refused');
     assert.strictEqual(await post(openreCh.audioPort, 'jsmpegopenre706'), 404, 'JSMPEG audio: an OpenRestream slot key is refused');
     assert.strictEqual(await post(personalCh.videoPort, 'personalkey601'), 404, "JSMPEG: the owner's personal key is refused while a slot is on OpenRestream");
     assert.strictEqual(await post(liveCh.videoPort, 'jsmpeglive707'), 200, 'JSMPEG: a Live slot is admitted');
     assert.strictEqual(await post(liveCh.audioPort, 'jsmpeglive707'), 200);
+    // The authority cannot be read: the JSMPEG relay refuses, so a slot that may be OpenRestream's is never ingested
+    // twice (it used to admit the key holder). The other publishers keep their answer.
+    const realSlotByKey = db.getManagedStreamByStreamKey;
+    db.getManagedStreamByStreamKey = async () => { throw new Error('database unavailable'); };
+    try {
+        assert.strictEqual(await post(liveCh.videoPort, 'jsmpeglive707'), 404, 'JSMPEG: a slot lookup that fails refuses');
+        assert.strictEqual(await post(liveCh.audioPort, 'jsmpeglive707'), 404);
+    } finally { db.getManagedStreamByStreamKey = realSlotByKey; }
+    const realGet = db.get;
+    db.get = async (sql, params) => { if (/ingest_authority = 'openre'/.test(sql)) throw new Error('database unavailable'); return realGet(sql, params); };
+    try {
+        assert.strictEqual(await authority.refusesLiveIngest({ managedStream: null, user: { id: 602 }, protocol: 'jsmpeg', failClosed: true }), true, "the JSMPEG relay's personal-key check refuses when it cannot be read");
+        assert.strictEqual(await authority.refusesLiveIngest({ managedStream: null, user: { id: 602 }, protocol: 'rtmp' }), false, 'callers that did not ask keep the old answer');
+    } finally { db.get = realGet; }
+    assert.strictEqual(await post(liveCh.videoPort, 'jsmpeglive707'), 200, 'and admits again once the lookup works');
 
     // OPENRE_URL unset: nothing is refused, for any protocol.
     delete process.env.OPENRE_URL;

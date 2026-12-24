@@ -319,6 +319,19 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         assert.ok(/function unmount\(\) \{\s*studioMountGen\+\+;/.test(studioSrc), 'unmount bumps the mount generation first');
     });
 
+    await check('the caption preview says the language of its words (plan 67)', async () => {
+        // eslint-disable-next-line no-new-func
+        const captionPreviewLang = new Function(`${extract(studioSrc, 'captionPreviewLang')}; return captionPreviewLang;`)();
+        assert.strictEqual(captionPreviewLang({ text: 'hola', engine: 'server', lang: 'es' }), 'es', 'a server cue in Spanish');
+        assert.strictEqual(captionPreviewLang({ text: 'olá', lang: 'PT-BR' }), 'pt-br', 'a region tag, lower-cased');
+        for (const cue of [{ text: 'hi' }, { text: 'hi', lang: 'english' }, { text: 'hi', lang: 'en-"><b' }, { text: 'hi', lang: 7 }, null]) {
+            assert.strictEqual(captionPreviewLang(cue), '', `no or a junk language is unknown, not a guess (${JSON.stringify(cue)})`);
+        }
+        // Wiring: each painted line sets its own language next to its words, behind the same session guard.
+        const toggle = extract(studioSrc, 'toggleCaptions');
+        assert.ok(toggle.includes('{ pv.textContent = cue.text; pv.lang = captionPreviewLang(cue); }'), 'the preview sets lang with every line it paints');
+    });
+
     if (failures) { console.log(`\n${failures} failed`); process.exit(1); }
     console.log('\nall passed');
 })();

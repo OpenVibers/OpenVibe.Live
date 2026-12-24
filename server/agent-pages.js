@@ -12,7 +12,7 @@ const pages = require('./seo/pages');
 
 const HANDED_OVER_RE = /^\/(?:vod|clip|p)\//;
 
-function createAgentPages() {
+function createAgentPages(parseQuery = require('express')().get('query parser fn')) {
     async function renderPublicPage(path, { query } = {}) {
         const p = String(path || '/').replace(/\/+$/, '') || '/';
         // The Chat page's shell carries a live room and hidden modals: give the Markdown twin only the no-JS
@@ -21,14 +21,47 @@ function createAgentPages() {
             return { title: 'Chat and voice channels | OpenVibe.Live', html: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Chat and voice channels | OpenVibe.Live</title><link rel="canonical" href="https://openvibe.live/chat"></head><body><main><h1>Chat and voice channels</h1><p>The chat room and its voice channels arrive live over a WebSocket. Anyone can read along without an account; sign in free to join the conversation. Without JavaScript you can still browse what is on:</p><p><a href="/">live channels</a> · <a href="/vods">recordings</a> · <a href="/clips">clips</a> · <a href="/moments">moments</a> · <a href="/documentation">API documentation</a> · <a href="https://openvibe.chat">OpenVibe.Chat</a>.</p></main></body></html>' };
         }
         if (!pages.SEO_ROUTE_RE.test(p) || HANDED_OVER_RE.test(p)) return null;
-        const page = pages._pageParam(p, { page: (query && query.get('page')) || '' });
-        const meta = await pages._pageMeta(p, { page });
+        const rundown = p === '/rundown' || p.startsWith('/rundown/');
+        const params = rundown ? parseQuery(query?.toString() || '') : { page: query?.get('page') };
+        const page = pages._pageParam(p, params);
+        const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
         if (!meta) return null;
-        const html = pages.render(meta, p);
-        return html ? { html, title: meta.title, updated: null } : null;
+        // A channel or stream report whose owner said no to AI training: the twin says ai-train=no (as its page does).
+        const train = pages._train(meta);
+        const html = pages.render(train === undefined ? meta : { ...meta, train }, p);
+        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train }) } : null;
     }
 
     return { renderPublicPage };
 }
 
-module.exports = { createAgentPages };
+function mount(app) {
+    const parseQuery = app.get('query parser fn');
+    app.use((req, res, next) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+        const url = new URL(req.url, 'https://agent.invalid');
+        if (!/^\/rundown(?:\.md|\/[^]*)?$/.test(url.pathname)) return next();
+        url.searchParams.delete('format');
+        const first = /^\/rundown\/*(?:\.md)?$/.test(url.pathname) && pages._pageParam('/rundown', parseQuery(url.searchParams.toString())) === 1;
+        // Shared sets max-age immediately before ending both named and negotiated responses.
+        // Apply Live's policy when headers go out, including HEAD and 304: the first page is never kept, and no
+        // Rundown twin is kept by a shared cache (Shared names a twin public): a hide, an opt-out or a stricter
+        // audience withdraws its words at once, and only this server can follow that (as server/seo/pages.js).
+        const writeHead = res.writeHead;
+        res.writeHead = function (...args) {
+            if (first) this.setHeader('Cache-Control', 'no-store');
+            else {
+                const cc = String(this.getHeader('Cache-Control') || '');
+                if (/\bpublic\b/i.test(cc)) this.setHeader('Cache-Control', cc.replace(/\bpublic\b/i, 'private'));
+            }
+            return writeHead.apply(this, args);
+        };
+        next();
+    });
+    require('openvibe-shared/agent-layer').mount(app, {
+        descriptor: require('./agent-descriptor'),
+        render: createAgentPages(parseQuery).renderPublicPage,
+    });
+}
+
+module.exports = { createAgentPages, mount };
