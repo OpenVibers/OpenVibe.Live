@@ -368,6 +368,8 @@ class StreamRecorder {
     /** After a JSMPEG publisher's first media, how long to wait for sound on the audio port before the recording starts. */
     static get JSMPEG_SETTLE_MS() { return envPositiveMs(process.env.VOD_JSMPEG_SETTLE_MS, 1500); }
     static get MPEGTS_MISSING_RETRY_MS() { return 10 * 60 * 1000; }
+    /** After Media accepts an MPEG-TS ingest, how long to wait for its pull to learn where the VOD's time 0 is. */
+    static get MPEGTS_PULL_WAIT_MS() { return 2000; }
     static get DISK_RETRY_DELAY_MS() { return 5 * 60 * 1000; }
     static get DISK_RETRY_MAX() { return 12; } // ≈ 1 h of a still-live stream
 
@@ -477,6 +479,7 @@ class StreamRecorder {
         if (Date.now() < this._mpegtsMissingUntil) return this._abort(streamId, rec);   // said once already
         await this._createVod(streamId, stream, rec, rec);
         if (rec._cancel || (opts.stillWanted && !opts.stillWanted())) return this._abort(streamId, rec);
+        const askedAt = Date.now();
         try {
             await media.ingestMpegts(rec.vodId, sources);
         } catch (err) {
@@ -485,7 +488,16 @@ class StreamRecorder {
             console.error(`[VOD] OpenVibe.Media has no MPEG-TS ingest (404 on /ingest/mpegts): JSMPEG stream ${streamId} is not recorded; asking again in ${StreamRecorder.MPEGTS_MISSING_RETRY_MS / 60000} min`);
             return this._abort(streamId, rec);
         }
+        // The VOD's time 0 is where the relay's bytes for Media start (the kept head of the publisher's request, or when
+        // Media's pull came): wait up to 2 s for that pull, which mostly comes just after the 202.
+        const relay = require('./jsmpeg-relay');
+        let from = relay.readerStartedAt(endpoint.streamKey, sources.url, askedAt);
+        for (let i = 0; from == null && !rec._cancel && i < StreamRecorder.MPEGTS_PULL_WAIT_MS / 100; i++) {
+            await new Promise((resolve) => { const t = setTimeout(resolve, 100); if (t.unref) t.unref(); });
+            from = relay.readerStartedAt(endpoint.streamKey, sources.url, askedAt);
+        }
         if (rec._cancel) return;
+        rec.mediaStartedAt = from ?? (sources.from && Date.now() - sources.from <= relay.HEAD_MS ? sources.from : Date.now());
         this._partStarted(stream, rec);
         console.log(`[VOD] Media MPEG-TS ingest started: stream ${streamId} to vod ${rec.vodId} (${sources.audioUrl ? 'picture and sound ports' : 'one port'}, ${rec.mode})`);
         this._tellBroadcaster(streamId, { type: 'recording-status', state: 'recording' });
@@ -807,25 +819,48 @@ class StreamRecorder {
      * The JSMPEG relay saw the first picture or sound of a publisher request (first-media.jsmpegRequestNotifier): record
      * the key's live stream from now, in its slot's recording mode. Before, only opening the endpoint page started it.
      * Waits JSMPEG_SETTLE_MS first, so sound sent to the audio port alongside the picture is in the recording. Never rejects.
+     * Every answer about the mode goes to the relay (recordingObserved), which keeps bytes for the recording only while
+     * it is on; the mode is asked again after the wait, so turning recording off meanwhile starts nothing.
      */
     async startOnJsmpegMedia(streamKey) {
         if (!streamKey || this._jsmpegStarts.has(streamKey)) return;
         this._jsmpegStarts.add(streamKey);
         try {
+            const relay = require('./jsmpeg-relay');
             const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
             if (!id || this.activeRecordings.has(id) || this._startClaims.has(id)) return;
-            const stream = await db.getStreamById(id);
-            if (!stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg') return;
-            const mode = await db.resolveStreamRecordingMode(stream);
-            if (mode === 'none') return;
+            const modeNow = async () => {
+                const askedAt = Date.now();
+                const stream = await db.getStreamById(id);
+                const mode = !stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg' ? null : await db.resolveStreamRecordingMode(stream);
+                relay.recordingObserved(streamKey, mode != null && mode !== 'none', askedAt);
+                return mode;
+            };
+            if ((await modeNow() || 'none') === 'none') return;
             await new Promise((resolve) => { const t = setTimeout(resolve, StreamRecorder.JSMPEG_SETTLE_MS); if (t.unref) t.unref(); });
             if (this.activeRecordings.has(id)) return;
-            const relay = require('./jsmpeg-relay');
+            const mode = await modeNow();
+            if (!mode || mode === 'none' || this.activeRecordings.has(id)) return;
             await this.startRecording(id, 'jsmpeg', { streamKey }, { mode, stillWanted: () => !!relay.recordingSources(streamKey) });
         } catch (e) {
             console.warn('[VOD] JSMPEG start on first media failed:', e.message);
         } finally {
             this._jsmpegStarts.delete(streamKey);
+        }
+    }
+
+    /**
+     * Whether the key's live JSMPEG stream records now (its recording mode is not 'none'): the relay asks at each
+     * publisher request, before reading its first byte. False when there is no such stream or it cannot be read.
+     */
+    async jsmpegRecordingWanted(streamKey) {
+        try {
+            const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
+            const stream = id ? await db.getStreamById(id) : null;
+            if (!stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg') return false;
+            return await db.resolveStreamRecordingMode(stream) !== 'none';
+        } catch {
+            return false;
         }
     }
 
@@ -904,6 +939,7 @@ class StreamRecorder {
             if (this.isActivelyRecording(sid) || this._produceStarts.has(sid)) continue;
 
             let mode = 'none';
+            const modeAskedAt = Date.now();
             try { mode = await db.resolveStreamRecordingMode(stream); } catch { /* */ }
             if (mode === 'none') continue;
             if (now - (this._healAttempts.get(sid) || 0) < 60000) continue;
@@ -939,6 +975,7 @@ class StreamRecorder {
                 let streamKey = stream.managed_stream_key;
                 if (!streamKey) { try { streamKey = (await db.getUserById(stream.user_id))?.stream_key; } catch { /* */ } }
                 if (!streamKey || !relay.recordingSources(streamKey)) continue;   // no publisher sending right now
+                relay.recordingObserved(streamKey, true, modeAskedAt);
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing JSMPEG recording for live stream ${sid} (mode: ${mode})`);
                 try { await this.startRecording(sid, 'jsmpeg', { streamKey }, { mode, stillWanted: () => !!relay.recordingSources(streamKey) }); }

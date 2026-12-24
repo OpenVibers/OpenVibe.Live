@@ -1,13 +1,14 @@
 'use strict';
 /**
- * The crawler behind test/security-stream-keys.test.js and test/security-secrets.test.js (roadmap
+ * The drill world behind test/security-stream-keys.test.js and test/security-secrets.test.js (roadmap
  * WS-R task 5). Not a test itself (no .test.js): it boots the real server/index.js in the calling
  * process as a restore-drill instance (LIVE_DRILL, server/drill.js: HTTP on one loopback port, reads
  * only, no outbound connection, no job, no socket server) against a temp database the caller seeded,
- * lists every GET route Express knows after boot, and requests each one.
+ * and walk() hands the booted app to the SDK's route walker (openvibe-sdk/testing crawlRoutes), which
+ * lists every route Express knows after boot and asks each one as each person.
  *
  * Listing the routes from the booted app (not from a hand-kept list) is the point: a route added
- * next month is crawled without anyone remembering to add it here.
+ * next month is walked without anyone remembering to add it here.
  *
  * Sign-in is real: the caller gets an RSA key pair whose public half is the "Network" key Live
  * verifies (OV_NETWORK_PUBLIC_KEY), and signs user session tokens with the private half.
@@ -19,7 +20,10 @@ const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { crawlRoutes } = require('openvibe-sdk/testing');
+
+// The process's own listen and connect, before boot() installs the drill's guards over them.
+const UNGUARDED = { listen: net.Server.prototype.listen, connect: net.Socket.prototype.connect };
 
 const REPO = path.resolve(__dirname, '..');
 const ISSUER = 'https://network.crawl.test';
@@ -58,64 +62,10 @@ function freePort() {
     return new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
 }
 
-/** The path an Express 4 layer is mounted at ('' for app-level middleware), or null if it is a pattern we cannot turn back into a path. */
-function mountPath(layer) {
-    if (!layer.regexp || layer.regexp.fast_slash) return '';
-    let src = layer.regexp.source.replace(/^\^/, '').replace(/\\\/\?\(\?=\\\/\|\$\)$/i, '').replace(/\/\?\(\?=\/\|\$\)$/i, '');
-    let i = 0;
-    src = src.replace(/\(\?:\(\[\^\\\/\]\+\?\)\)/g, () => `:${(layer.keys[i++] || {}).name || 'param'}`);
-    src = src.replace(/\\\//g, '/').replace(/\\\./g, '.').replace(/\\-/g, '-');
-    return /[\\^$()|[\]*+?]/.test(src) ? null : src;
-}
-
-/** Every route of an Express app: [{ path, methods }] with `path` a string template (':param'). */
-function listRoutes(app) {
-    const out = [];
-    const walk = (stack, prefix) => {
-        for (const layer of stack) {
-            if (layer.route) {
-                const methods = Object.keys(layer.route.methods).filter((m) => layer.route.methods[m]);
-                for (const p of [].concat(layer.route.path)) {
-                    if (typeof p === 'string') out.push({ path: prefix + p, methods });
-                }
-            } else if (layer.handle && Array.isArray(layer.handle.stack)) {
-                const mp = mountPath(layer);
-                if (mp !== null) walk(layer.handle.stack, prefix + mp);
-            } else {
-                // A plain middleware mounted on a path (e.g. the "moved" answers): it answers everything under it.
-                const mp = mountPath(layer);
-                if (mp) out.push({ path: prefix + mp, methods: ['_all'] });
-            }
-        }
-    };
-    walk(app._router.stack, '');
-    const seen = new Set();
-    return out.filter((r) => { const k = `${r.methods.join(',')} ${r.path}`; if (seen.has(k)) return false; seen.add(k); return true; });
-}
-
-/**
- * Concrete paths for a route template. `values(name)` gives the candidate values of a parameter;
- * a template yields one path per candidate position (candidate i for every parameter), so a route
- * with an unknown parameter is tried with each seeded id without multiplying out.
- */
-function expand(template, values) {
-    const names = [];
-    const t = `/${template.replace(/^\/+/, '')}`.replace(/\*/g, 'x').replace(/:([A-Za-z0-9_]+)\??(\([^)]*\))?/g, (m, n) => { names.push(n); return `:${n}`; });
-    if (!names.length) return [t];
-    const lists = names.map((n) => values(n));
-    const width = Math.max(...lists.map((l) => l.length));
-    const paths = new Set();
-    for (let i = 0; i < width; i++) {
-        let j = 0;
-        paths.add(t.replace(/:([A-Za-z0-9_]+)/g, () => { const l = lists[j++]; return encodeURIComponent(String(l[Math.min(i, l.length - 1)])); }));
-    }
-    return [...paths];
-}
-
 /**
  * Boot server/index.js in this process as a drill instance on a free loopback port. `env` is added
- * to process.env first (the tests put their sentinel secrets there). Resolves with the app, its
- * routes, and request(method, path, { headers, timeoutMs }).
+ * to process.env first (the tests put their sentinel secrets there). Resolves with the app and
+ * request(method, path, { headers, timeoutMs }).
  */
 async function boot(tmp, env = {}) {
     const port = await freePort();
@@ -160,7 +110,7 @@ async function boot(tmp, env = {}) {
         if (ready.status !== 200) await new Promise((r) => setTimeout(r, 100));
     }
     assert.strictEqual(ready && ready.status, 200, `drill instance not ready: ${ready && ready.text}`);
-    return { app, port, base, request, routes: listRoutes(app) };
+    return { app, port, base, request };
 }
 
 /** Capture console output (the logs a public request writes) until stop() is called. */
@@ -181,64 +131,106 @@ function captureLogs() {
     };
 }
 
-/** Which of `needles` ({ label: value }) occur in a response's body or headers: [{ label, where }]. */
-function leaks(res, needles) {
-    const found = [];
-    const headerText = Object.entries(res.headers || {}).map(([k, v]) => `${k}: ${[].concat(v).join(', ')}`).join('\n');
-    for (const [label, value] of Object.entries(needles)) {
-        if (!value) continue;
-        if (res.text && res.text.includes(value)) found.push({ label, where: 'body' });
-        if (headerText.includes(value)) found.push({ label, where: 'headers' });
-    }
-    return found;
+/** Where a net.Socket#connect call goes: its port, or null for a socket file. */
+function connectPort(args) {
+    let a = args[0];
+    if (Array.isArray(a)) a = a[0];
+    if (a && typeof a === 'object') return a.path != null ? null : { host: a.host, port: Number(a.port) };
+    return { host: typeof args[1] === 'string' ? args[1] : undefined, port: Number(a) };
 }
 
 /**
- * Every GET path to crawl: each GET route (and path-mounted handler) expanded with `values(name)`,
- * each also with `query` appended when given, plus `extra` (pages the route list shows only as '*').
+ * Walk the booted app with the SDK's walker: `runs` is a list of crawlRoutes options (each may name
+ * its own `app`, default srv.app), walked at the same time. → their reports, in order.
+ *
+ * The walker serves the app it is given on a free loopback port of its own and asks it there, and a
+ * drill refuses both (it listens and connects on its one port only). For the walk, and only for the
+ * servers the walker makes around the apps it was given, a listen on a free loopback port goes
+ * through, and so does a connection to one of those ports. Everything else stays refused, and the
+ * drill's guards are back as soon as the walk ends.
  */
-function getPaths(srv, values, { query = '', extra = [] } = {}) {
-    const paths = new Set();
-    for (const r of srv.routes) {
-        if (!r.methods.includes('get') && !r.methods.includes('_all')) continue;
-        for (const p of expand(r.path, values)) {
-            paths.add(p);
-            if (query && !p.includes('?')) paths.add(`${p}?${query}`);
+let walking = false;
+async function walk(srv, runs) {
+    // One walk at a time: a second one would put back the first one's opening when it ended.
+    assert.ok(!walking, 'walk(): one walk at a time (hand it every run at once)');
+    const apps = runs.map((r) => r.app || srv.app);
+    walking = true;
+    const guarded = { listen: net.Server.prototype.listen, connect: net.Socket.prototype.connect };
+    const ports = new Set();
+    net.Server.prototype.listen = function walkerListen(...args) {
+        if (args[0] === 0 && args[1] === '127.0.0.1' && this.listeners('request').some((h) => apps.includes(h))) {
+            this.once('listening', () => ports.add(this.address().port));
+            return UNGUARDED.listen.apply(this, args);
         }
+        return guarded.listen.apply(this, args);
+    };
+    net.Socket.prototype.connect = function walkerConnect(...args) {
+        const t = connectPort(args);
+        if (t && ports.has(t.port) && (t.host == null || t.host === '127.0.0.1')) return UNGUARDED.connect.apply(this, args);
+        return guarded.connect.apply(this, args);
+    };
+    try {
+        return await Promise.all(runs.map(({ app, ...options }, i) => crawlRoutes(apps[i], options)));
+    } finally {
+        net.Server.prototype.listen = guarded.listen;
+        net.Socket.prototype.connect = guarded.connect;
+        walking = false;
     }
-    for (const p of extra) paths.add(p);
-    return [...paths];
 }
 
 /**
- * GET every path as every person, a few requests at a time. `needlesFor(who)` names the values that
- * person must never see. Resolves { found: ['who: GET path → status carries label in its where'],
- * answered, timedOut: [paths], statuses: { '2xx': n, ... } }.
+ * The paths plain handlers are mounted at (app.use('/x', fn): a static folder, a "moved" answer, an
+ * upload guard). The walker walks routes and routers, not these, so pages() adds them.
  */
-async function crawlAll(srv, paths, people, needlesFor, { concurrency = 12, timeoutMs = 3000 } = {}) {
-    const found = [];
-    const timedOut = new Set();
-    const statuses = {};
-    let answered = 0;
-    // One queue across every person (the full matrix, same order of checks per request):
-    // crawling person-by-person left most of the concurrency idle between people.
-    const jobs = [];
-    for (const [who, headers] of Object.entries(people)) {
-        const needles = needlesFor(who);
-        for (const p of paths) jobs.push({ who, headers, needles, p });
-    }
-    await Promise.all(Array.from({ length: concurrency }, async () => {
-        while (jobs.length) {
-            const { who, headers, needles, p } = jobs.shift();
-            const r = await srv.request('GET', p, { headers, timeoutMs });
-            if (r.status) answered++;
-            if (r.timedOut) timedOut.add(p);
-            const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
-            statuses[cls] = (statuses[cls] || 0) + 1;
-            for (const l of leaks(r, needles)) found.push(`${who}: GET ${p} → ${r.status} carries ${l.label} in its ${l.where}`);
+function mounts(app) {
+    const out = new Set();
+    const walkStack = (stack, prefix) => {
+        for (const layer of stack) {
+            if (layer.route) continue;
+            const re = layer.regexp;
+            let p = '';
+            if (re && !re.fast_slash) {
+                let i = 0;
+                p = re.source.replace(/^\^/, '').replace(/\\\/\?\(\?=\\\/\|\$\)$/, '')
+                    .replace(/\(\?:\\\/\(\[\^\\?\/\]\+\?\)\)/g, () => `/:${(layer.keys[i++] || {}).name || 'param'}`)
+                    .replace(/\\(.)/g, '$1');
+                if (/[\^$()|[\]*+?]/.test(p)) continue;
+            }
+            if (layer.handle && Array.isArray(layer.handle.stack)) walkStack(layer.handle.stack, prefix + p);
+            else if (p) out.add(prefix + p);
         }
-    }));
-    return { found, answered, timedOut: [...timedOut], statuses };
+    };
+    walkStack(app._router.stack, '');
+    return [...out];
 }
 
-module.exports = { REPO, ISSUER, tempEnv, seed, networkKeys, boot, listRoutes, expand, getPaths, crawlAll, captureLogs, leaks };
+/**
+ * The pages the route list shows only as '*' (the SPA fallback and the server-rendered pages) and
+ * the paths plain handlers are mounted at, as GET routes the walker can ask: each one hands the
+ * request to the booted app.
+ */
+function pages(srv, list) {
+    const router = require('express').Router();
+    for (const p of new Set([...list, ...mounts(srv.app)])) router.get(p, (req, res) => srv.app.handle(req, res));
+    return router;
+}
+
+/**
+ * What a walk found: `leaks` (who saw which secret where, by name), `unanswered` (every cell whose
+ * answer could not be read in full: missed, refused, timed out or cut short), `cells` and `statuses`.
+ */
+function findings(reports) {
+    const out = { leaks: [], unanswered: [], cells: 0, statuses: {} };
+    for (const report of [].concat(reports)) {
+        for (const c of report.cells) {
+            out.cells++;
+            const cls = c.status ? `${String(c.status)[0]}xx` : c.outcome;
+            out.statuses[cls] = (out.statuses[cls] || 0) + 1;
+            if (c.outcome !== 'answered') out.unanswered.push(`${c.identity}: ${c.method} ${c.path || c.route} ${c.outcome}${c.error ? ` (${c.error})` : ''}`);
+            for (const l of c.leakDetails) out.leaks.push(`${c.identity}: ${c.method} ${c.path} → ${c.status} carries ${l.name} in its ${l.where}`);
+        }
+    }
+    return out;
+}
+
+module.exports = { REPO, ISSUER, tempEnv, seed, networkKeys, boot, walk, pages, findings, captureLogs };

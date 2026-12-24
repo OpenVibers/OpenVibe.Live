@@ -92,7 +92,7 @@ async function forStream(ls) {
 }
 
 async function detailsById(streams) {
-    const rows = streams || await require('../db/database').getLiveStreams() || [];
+    const rows = streams || await require('../db/database').getListedStreams() || [];
     const out = new Map();
     await Promise.all(rows.map(async (s) => { out.set(Number(s.id), await detailForStream(s)); }));
     return out;
