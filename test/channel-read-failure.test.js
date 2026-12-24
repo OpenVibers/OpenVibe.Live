@@ -169,6 +169,15 @@ const outage = async (names, fn) => { down = new Set(names); try { return await 
         await outage(['channel'], async () => assert.strictEqual((await fetch(`${base}/embed/alice`)).status, 404, 'the account read answered: not found'));
         rows = { ch: CH, user: USER, slot: null };
         assert.strictEqual((await fetch(`${base}/@alice/nope/popout`)).status, 404, 'no such slot');
+        // Main's rule (#1888) still holds with this one: a named unlisted slot opens by its name only, and its number
+        // (it counts up) is "not found"; a failed slot read is 503 whichever way it was asked, so it tells nothing.
+        rows = { ch: CH, user: USER, slot: { ...SLOT, unlisted: true } };
+        assert.strictEqual((await fetch(`${base}/@alice/cam/popout`)).status, 200, 'an unlisted slot opens by its name');
+        assert.strictEqual((await fetch(`${base}/@alice/265/popout`)).status, 404, 'a named unlisted slot never opens by its number');
+        await outage(['slot'], async () => {
+            await unavailable('/@alice/cam/popout', 'the unlisted slot read failed');
+            await unavailable('/@alice/265/popout', 'the slot read failed, asked by number');
+        });
         rows = { ch: CH, user: USER, slot: SLOT };
     });
     console.log('channel read failure: ok');

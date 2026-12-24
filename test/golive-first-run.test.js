@@ -37,7 +37,7 @@ const app = ws.slice(ws.indexOf('function wsFirstAppStream'), ws.indexOf('functi
 assert.ok(/showCreateManagedStreamModal\(\)/.test(app) && /_cmsSelectMethod\('rtmp'\)/.test(app), 'apps open the form with RTMP picked');
 
 // No streams: the slot row is empty (the card has the ways to start); with streams, New slot is at the end of the row.
-const side = ws.slice(ws.indexOf('function _wsRenderSidebar'), ws.indexOf('function _wsRenderSidebar') + 1800);
+const side = /function _wsRenderSidebar[\s\S]*?\n\}\n/.exec(ws)[0];   // the whole function, however long it grows
 assert.ok(/managedStreams\.length === 0\) \{\s*list\.innerHTML = '';/.test(side), 'no New slot pill beside the first-run card');
 assert.ok(/\}\)\.join\(''\) \+ add;/.test(side), 'New slot still ends the row once streams exist');
 

@@ -204,7 +204,7 @@ class AiViewersEngineV3 {
                 const settings = await settingsMod.getSettings(userId);
                 if (!settings) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false)) return null;
                 const bots = await roster.ensureRoster(userId, settings.roster_size);
                 if (!bots || !bots.length) return null;
                 const cfgAfter = await db.getChannelAiConfig(userId);
@@ -212,7 +212,7 @@ class AiViewersEngineV3 {
                 const settingsAfter = await settingsMod.getSettings(userId);
                 if (!settingsAfter) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false)) return null;
                 const botsAfter = await roster.ensureRoster(userId, settingsAfter.roster_size);
                 if (!botsAfter || !botsAfter.length) return null;
                 const cfgSame = String(cfg.enabled) === String(cfgAfter.enabled) &&
@@ -270,7 +270,7 @@ class AiViewersEngineV3 {
                 try { freshSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!freshSettings) return;
                 if (this.workers.has(stream.id)) return;
-                if (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false)) return;
                 let freshBots;
                 try { freshBots = await roster.ensureRoster(stream.user_id, freshSettings.roster_size); } catch { return; }
                 if (!freshBots || !freshBots.length) return;
@@ -278,7 +278,7 @@ class AiViewersEngineV3 {
                 try { confirmSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!confirmSettings) return;
                 if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
-                if (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false)) return;
                 if (Number(confirmSettings.roster_size) !== Number(freshSettings.roster_size)
                     || Number(confirmSettings.roster_size) !== Number(snap.settings.roster_size)
                     || this._rosterSig(freshBots) !== this._rosterSig(snap.bots)) continue;
@@ -397,7 +397,7 @@ class AiViewersEngineV3 {
             if (this.configGenerations.get(uid) !== generation) return;
             const killed = await this._killSwitch();
             if (this.configGenerations.get(uid) !== generation) return;
-            if (!cfg.enabled || killed || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
+            if (!cfg.enabled || killed || live.some((x) => x.unlisted && Number(x.id) === Number(sid)) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
                 if (this.workers.get(sid) !== w || w.stopped) continue;   // a stale refresh never stops a newer worker
                 await this.stopForStream(sid, { expected: w, fold: !killed });
                 continue;
