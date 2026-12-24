@@ -337,12 +337,21 @@ function routeAssets(urlPath) {
  * chatUI, 673 KB of chat that ran before the channel could draw; it is fetched now, at low priority, and runs when the
  * channel first starts chat, through the feature's stubs). Scripts the route already runs are left out.
  */
-function soonScripts(urlPath, have = []) {
+function soonScripts(urlPath, have = []) { return soonAssets(urlPath, 'js', have); }
+
+/**
+ * Stylesheets those features need that the route does not link (Ask 23, 12-23: chatUI's /shared/ov-composer.css, the
+ * box's look). They are prefetched too, not linked: the runtime links each when the feature starts and runs its scripts
+ * once they have loaded (or failed, or timed out), so the box is styled when it mounts and the cache has the file.
+ */
+function soonStyles(urlPath, have = []) { return soonAssets(urlPath, 'css', have); }
+
+function soonAssets(urlPath, kind, have) {
     const reg = features();
     const out = [];
     for (const r of reg.routes) {
         if (!r.re.test(urlPath || '/')) continue;
-        for (const name of r.soon || []) for (const j of (reg.features[name] && reg.features[name].js) || []) if (!have.includes(j) && !out.includes(j)) out.push(j);
+        for (const name of r.soon || []) for (const j of (reg.features[name] && reg.features[name][kind]) || []) if (!have.includes(j) && !out.includes(j)) out.push(j);
     }
     return out;
 }
@@ -395,7 +404,8 @@ function renderRoute(html, urlPath) {
     const cssTags = css.filter(isEarlyCss).map(tag).join('\n    ');
     const lateTags = css.filter((c) => !isEarlyCss(c)).map(tag).join('\n    ');
     const jsTags = js.map((j) => `<script src="${versioned(j)}" defer data-ov-feature-asset></script>`)
-        .concat(soonScripts(urlPath, js).map((j) => `<link rel="prefetch" as="script" href="${versioned(j)}" data-ov-soon>`)).join('\n');
+        .concat(soonScripts(urlPath, js).map((j) => `<link rel="prefetch" as="script" href="${versioned(j)}" data-ov-soon>`))
+        .concat(soonStyles(urlPath, css).map((c) => `<link rel="prefetch" as="style" href="${versioned(c)}" data-ov-soon>`)).join('\n');
     const bootTag = `<script type="application/json" id="ov-route-features">${JSON.stringify(names)}</script>`;
     let out = html.replace(ROUTE_CSS_MARK, cssTags).replace(ROUTE_JS_MARK, `${bootTag}\n${jsTags}`);
     out = firstPaintCss(out, urlPath);
@@ -598,6 +608,7 @@ function staticHeaders(res) {
 
 module.exports = {
     soonScripts,
+    soonStyles,
     PUBLIC_DIR, MANIFEST_MARK, SHARED_LOADED,
     setSharedDir, hashOf, versioned, manifest, clientRelease, rewriteHtml, document, features, featuresFor, routeAssets, renderRoute, fragment, cspReportOnly,
     versionedStatic, sendSmall, servedSmall, servedBytes, staticHeaders, setNoCache, setImmutable, serveCoreCss, firstPaintCss, CORE_CSS, FIRST_PAINT_ROUTES,
