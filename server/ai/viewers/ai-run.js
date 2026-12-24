@@ -16,7 +16,7 @@ const llm = require('../llm');
 const localOnly = require('./local-only');
 
 /** → { output, usage: { input, output, cached }, model, cost, latencyMs } or null (quiet). */
-async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = [] }) {
+async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null }) {
     const own = provider ? provider.credentialSubject : null;
     if (provider && !own) return null;
     if (!aiService.enabled()) return null;

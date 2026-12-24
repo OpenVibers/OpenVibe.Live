@@ -59,8 +59,9 @@ function allows(key, cfg) {
     return !!(step && step.local(sourceOf(cfg)));
 }
 
+/** The channel's config now: {} when nothing was ever saved (nobody turned the switch on), null when the read failed. */
 async function _read(userId) {
-    try { return await db.getChannelAiConfig(userId); } catch { return null; }
+    try { return await db.getChannelAiConfig(userId) || {}; } catch { return null; }
 }
 
 /** The same, on the channel's config read now (right before a send); a failed read refuses. */
@@ -86,12 +87,14 @@ async function _settings(userId, cfg) {
  * only when the prompt carries no step that may not leave (carries: the step keys whose data is in the input). With
  * the switch on or off, a sense the streamer has turned off since the prompt was built (vision Never, hearing off) is
  * refused too: its text was taken in while it was allowed and must not leave now. Settings that cannot be read refuse.
+ * carries null is a caller that does not say: with the switch on it counts as carrying speech and frames; with the
+ * switch off nothing is known to be in it that may not leave, and it runs as it did before there was a switch.
  */
-async function allowsRunNow(userId, ownCredential, carries = []) {
+async function allowsRunNow(userId, ownCredential, carries = null) {
     if (userId == null) return true;
-    const cfg = await _read(userId);
-    const keys = carries || [];
-    if (switchOn(cfg)) {
+    const cfg = await _read(userId), on = switchOn(cfg);
+    const keys = carries || (on ? ['hear', 'see'] : []);
+    if (on) {
         if (!ownCredential || !allows('think', cfg)) return false;
         if (!keys.every((key) => allows(key, cfg))) return false;
     }

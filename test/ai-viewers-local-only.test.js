@@ -433,6 +433,19 @@ console.warn = () => {};
     // ── An error is not "off": a config that cannot be read refuses every step.
     await setCfg({ use_shared_key: 1 }, {});
     const realGet = db.getChannelAiConfig;
+    // Nobody has to have saved anything: no config row is "never switched on", and a caller that does not say what its
+    // prompt carries runs as before the switch existed; with the switch on it counts as carrying speech and frames.
+    {
+        const gate = require('../server/ai/viewers/local-only'), on = JSON.stringify({ local_only: true, byo: { provider: 'node' } });
+        db.getChannelAiConfig = async () => undefined;
+        assert.strictEqual(await gate.allowsRunNow(7, true), true, 'no config saved: the switch is off');
+        assert.strictEqual(await gate.allowsRunNow(7, false), true);
+        db.getChannelAiConfig = async () => ({ user_id: 7, use_shared_key: 0, settings_json: on });
+        assert.strictEqual(await gate.allowsRunNow(7, true), false, 'switch on, the caller does not say: refused');
+        assert.strictEqual(await gate.allowsRunNow(7, true, []), true, 'switch on, their own computer, nothing sensed in it');
+        assert.strictEqual(await gate.allowsRunNow(7, false, []), false, "switch on: never the site's AI");
+        db.getChannelAiConfig = realGet;
+    }
     db.getChannelAiConfig = async () => { throw new Error('db down'); };
     try {
         for (const s of localOnly.STEPS) assert.strictEqual(await localOnly.allowsNow(U, s.key), false, s.key);

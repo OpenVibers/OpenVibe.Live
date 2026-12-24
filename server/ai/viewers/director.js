@@ -18,10 +18,9 @@ const clip = (t, n) => String(t == null ? '' : t).slice(0, n);
  * Returns { plan, usage, model, cost, latencyMs } or null (quiet).
  * @param {object} args { stableText, volatileText, maxLines, provider (null = site AI, { credentialSubject } = own key), ownerUserId, temperature }
  */
-// carries: the senses whose text is in the context (context.stablePrefix / volatileTail say); a caller that does not
-// say counts as carrying both, so the "Nothing leaves this computer" fence refuses it (local-only.js).
-const BOTH = Object.freeze(['hear', 'see']);
-async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, carries = BOTH }) {
+// carries: the senses whose text is in the context (context.stablePrefix / volatileTail say); null = the caller does not
+// say, which the "Nothing leaves this computer" fence counts as carrying both (local-only.js allowsRunNow).
+async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, carries = null }) {
     const r = await viewerRun('live.viewers.plan', {
         stable: clip(stableText, 40000), volatile: clip(volatileText, 60000), max_lines: Math.max(1, Math.min(12, Math.round(maxLines) || 3)), temperature,
     }, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries });
@@ -34,7 +33,7 @@ async function plan({ stableText, volatileText, maxLines = 3, provider = null, o
 /**
  * Fast path: ONE line from ONE bot answering the streamer right now (no full plan): live.viewers.reply.
  */
-async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = BOTH }) {
+async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null }) {
     const r = await viewerRun('live.viewers.reply', {
         stable: clip(stableText, 40000), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
     }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries });
