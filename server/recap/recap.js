@@ -379,13 +379,21 @@ async function pending() {
 async function unannounced() {
     return await db.all(`SELECT r.stream_id, r.json FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
         WHERE r.announced_at IS NULL AND s.is_live = 0 AND s.ended_at >= datetime('now', ?)
+          -- A report the broadcast resumed past is superseded: the next part's audience is not this report's.
+          AND NOT EXISTS (SELECT 1 FROM streams l
+               WHERE l.user_id = s.user_id AND l.id > s.id AND l.broadcast_id = COALESCE(s.broadcast_id, s.id))
         ORDER BY r.created_at DESC LIMIT 50`, [`-${LOOKBACK_HOURS} hours`]) || [];
 }
 
 /** Tells the channel's chat that the report is in, with its title and headline: only for a report everybody may read
- *  (shownToEveryone), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not announced. */
+ *  (shownToEveryone), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not announced.
+ *  Nor is a superseded one: once the broadcast resumed, shownToEveryone answers for the new terminal part, whose
+ *  audience says nothing of this older report (2026-12-23 review of a56a9488: an Only me headline reached chat after a
+ *  public resume). The report written when the whole broadcast ends is the one announced. */
 async function announce(recap) {
     try {
+        const { chain, complete } = await broadcastChain(recap.stream.id);
+        if (!complete || !chain.length || Number(chain[chain.length - 1].id) !== Number(recap.stream.id)) return false;
         if (!(await shownToEveryone(recap.stream.id))) return false;
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;

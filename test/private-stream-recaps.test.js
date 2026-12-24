@@ -221,6 +221,31 @@ const db = require('../server/db/database');
     } finally { partsFail(false); }
     assert.strictEqual(await recap.shownToEveryone(ids.open), true, 'back when the parts are read');
 
+    // An Only me report, then the broadcast resumes with a public part: the old report is superseded and chat never hears
+    // its headline, not before the resume, not while the parts cannot be read, not after (review of a56a9488, point 1).
+    const solo = await stream('Night');
+    await visibility.noteVodVisibility(solo, 'private');
+    await report(solo, 'ONLYME', null);
+    const onlyMe = () => told.filter((m) => m.includes('ONLYME'));
+    told.length = 0; hidden._reset();
+    await recap.tick();
+    assert.deepStrictEqual(onlyMe(), [], 'an Only me report is not told');
+    partsFail(true);
+    try { await recap.tick(); } finally { partsFail(false); }
+    assert.deepStrictEqual(onlyMe(), [], 'nor while the parts cannot be read');
+    const resumed = Number((await db.createStream({ user_id: 81, channel_id: channel.id, title: 'Night', protocol: 'rtmp' })).lastInsertRowid);
+    await db.run('UPDATE streams SET broadcast_id = ?, is_live = 1 WHERE id = ?', [solo, resumed]);
+    await visibility.noteVodVisibility(resumed, 'public');
+    hidden._reset();
+    partsFail(true);
+    try { await recap.tick(); } finally { partsFail(false); }
+    hidden._reset();
+    await recap.tick();
+    await recap.tick();
+    assert.deepStrictEqual(onlyMe(), [], 'the resumed public part does not publish the old report');
+    assert.strictEqual(await recap.announce(asBuilt(solo, 'ONLYME')), false, 'a superseded report is never announced');
+    assert.deepStrictEqual((await recap.unannounced()).map((r) => Number(r.stream_id)).filter((id) => id === solo), [], 'nor asked again');
+
     server.close();
     say('private stream recaps: lists, reports, Discover, the digest, Moments and page heads tell nothing of a hidden stream');
     process.exit(0);
