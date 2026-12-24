@@ -58,6 +58,11 @@ function deferred() {
         });
         stubModule('../server/ai/timeline-job', { timelineEnabled: async () => false });
         stubModule('../server/pastes-client', { createPaste: async () => { pasteCalls++; return null; } });
+        // Media says each fixture stream's recording is public now, so its live frames may go (server/ai/frame-visibility.js);
+        // a stream named in privateRecordings is recording privately.
+        const privateRecordings = new Set();
+        require('../server/media-client').listVods = async (q = {}) => ({
+            vods: [{ id: 1, stream_id: Number(q.stream_id), visibility: privateRecordings.has(Number(q.stream_id)) ? 'private' : 'public' }] });
         llm.isEnabled = async () => true;
         ai.streamMemoryEnabled = async () => true;
         ai.captureIntervalSec = async () => 30;
@@ -139,6 +144,20 @@ function deferred() {
         assert.equal(await job.captureMemoryNow(stream(4411)), false, 'same moment cannot publish a duplicate frame');
         assert.deepEqual(folders(4411), [path.basename(firstFrame)], 'duplicate cleanup removes only its private staging');
         assert.deepEqual(fs.readFileSync(framePath(firstFrame)), firstBytes, 'stale cleanup preserves the valid JPEG');
+
+        // A live part whose recording is private: its frame never reaches the vision run, so it makes no scene memory,
+        // no frame file and nothing downstream; made public again, the next look goes as usual.
+        privateRecordings.add(4418);
+        const runsBefore = runs, privateDown = downstream();
+        assert.equal(await job.captureMemoryNow(stream(4418)), false, 'a privately recorded live part is not looked at');
+        assert.equal(runs, runsBefore, 'no vision run for a private recording');
+        assert.equal(await memoryCount(4418), 0, 'and no scene memory');
+        assert.deepEqual(folders(4418), [], 'and no frame file');
+        assertNoNewDownstream(privateDown, 'a private recording feeds nothing downstream');
+        privateRecordings.delete(4418);
+        assert.equal(await job.captureMemoryNow(stream(4418)), true, 'public again: the frame goes');
+        assert.equal(runs, runsBefore + 1);
+        assert.equal((await db.getLatestLiveStreamMemory(4418, { nowMs: now })).source, 'live');
 
         now += 1500;
         assert.equal(await job.captureMemoryNow(stream(4411), { allowFfmpeg: false }), true);

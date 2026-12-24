@@ -1068,7 +1068,7 @@ function handoffFixture({ outcome = 'confirmed', refusal = false, status } = {})
         if (name === '../db/database') return db;
         if (name === '../paths') return { dir: () => 'unused' };
         if (name === '../utils/limit') return () => undefined;
-        if (['./ai-analysis', '../labels', '../streaming/auto-title-sources', './viewers/scene-moments', './stream-vision'].includes(name)) {
+        if (['./ai-analysis', '../labels', '../streaming/auto-title-sources', './viewers/scene-moments', './stream-vision', './frame-visibility'].includes(name)) {
             return Object.freeze({});
         }
         throw Error('Only dummy dependencies are allowed in this fixture');
