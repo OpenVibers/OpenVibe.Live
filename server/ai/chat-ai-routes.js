@@ -361,7 +361,8 @@ router.get('/transcript/:streamId', async (req, res) => {
     try {
         const sid = parseInt(req.params.streamId, 10);
         if (!Number.isFinite(sid)) return res.status(400).json({ error: 'Invalid stream id' });
-        if (await hiddenStreams.isHidden(sid)) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No public transcript for this stream' }); }
+        // A stream that is not everyone's reads as one without a word (an answer, not a 404: pages opened before this ask for it too).
+        if (await hiddenStreams.isHidden(sid)) { res.set('Cache-Control', 'no-store'); return res.json({ streamId: sid, vodId: null, parts: [], segments: [], events: [], coverageSec: 0 }); }
         const segments = await db.getStreamTranscriptSegments(sid) || [];
         let vodId = null;
         try {

@@ -79,14 +79,14 @@ const db = require('../server/db/database');
     for (const name of ['CLOSED', 'LINK ONLY', 'FOR PEOPLE', 'DELETED', 'TAKEN DOWN', 'TWO PARTS', 'BEFORE HISTORY']) assert.ok(!card.text.includes(name) && !JSON.stringify(timeline).includes(name), name);
     for (const key of HIDDEN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
-        assert.deepStrictEqual([t.status, p.status, t.text.includes('WORDS'), t.cache, p.cache], [404, 404, false, 'no-store', 'no-store'], key);
+        assert.deepStrictEqual([JSON.parse(t.text), p.status, t.cache, p.cache], [{ streamId: ids[key], vodId: null, parts: [], segments: [], events: [], coverageSec: 0 }, 404, 'no-store', 'no-store'], key);
     }
     for (const key of SHOWN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
         assert.deepStrictEqual([t.status, p.status, t.text.includes('WORDS')], [200, 200, true], key);
         assert.ok(/max-age=300\b/.test(p.cache) && !/immutable/.test(p.cache), 'no cache keeps a picture for a month');
     }
-    assert.strictEqual((await get('/api/chat-ai/transcript/999999')).status, 404, 'an unknown stream');
+    assert.deepStrictEqual(JSON.parse((await get('/api/chat-ai/transcript/999999')).text).segments, [], 'an unknown stream');
 
     // The public overview is written from what everybody may watch.
     const seen = (await db.getStreamMemoriesByUser(61, 4, { without: (await hidden.forUser(61)).hidden })).map((m) => m.stream_id).sort((a, b) => a - b);
@@ -118,9 +118,9 @@ const db = require('../server/db/database');
     down = true;
     hidden._reset();
     assert.deepStrictEqual(JSON.parse((await get('/api/chat-ai/timeline/erin')).text).sessions, []);
-    assert.strictEqual((await get(`/api/chat-ai/transcript/${ids.never}`)).status, 404);
+    assert.ok(!(await get(`/api/chat-ai/transcript/${ids.never}`)).text.includes('WORDS'));
     down = false;
-    assert.strictEqual((await get(`/api/chat-ai/transcript/${ids.never}`)).status, 200, 'and back when Media answers');
+    assert.ok((await get(`/api/chat-ai/transcript/${ids.never}`)).text.includes('WORDS'), 'and back when Media answers');
 
     server.close();
     fs.rmSync(pictures, { recursive: true, force: true });
