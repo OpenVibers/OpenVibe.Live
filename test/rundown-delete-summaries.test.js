@@ -314,6 +314,49 @@ const db = require('../server/db/database');
         assert.doesNotMatch(JSON.stringify(await day.summary(C1, (await day.dayData(C1, { limit: 100 })).all)), /UNFEDSECRET/, 'and a copy of it is never served');
     } finally { Object.assign(llm, realLlm); ais.structured = realStructured; await db.setSetting('ai_rundown_day_summary_enabled', 'false'); }
 
+    // ── default audience (review of 9f1b3867, point 2): a take with no share row has its streamer's default ──
+    // The streamer sets their default to Only me (no apply to all): their takes leave the timeline and the Today card,
+    // and the day's cited summary written from them goes with them, for a past day too (an ended day's summary has no age).
+    const P1 = '2026-11-26';
+    const pat = await mk('delsumpat');
+    const pStream = await stream(pat, 'Default private');
+    const pTakes = [];
+    for (const [i, text] of ['PRIVSECRET one', 'PRIVSECRET two', 'PRIVSECRET three'].entries()) pTakes.push(await take(pStream, pat, `${P1} 0${i + 1}:00:00`, text));
+    // Three public takes of someone else keep the day at its minimum, so the stored summary is what a reader is given.
+    const qStream = await stream(ann, 'Default private neighbours');
+    for (const [i, text] of ['Neighbour one', 'Neighbour two', 'Neighbour three'].entries()) await take(qStream, ann, `${P1} 1${i}:00:00`, text);
+    assert.ok(!await db.get("SELECT 1 FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(pStream)]), 'the episode has no share row');
+    const settings = require('../server/rundown/settings');
+    llm.isEnabled = async () => true;
+    llm.bulkWithinBudget = async () => true;
+    await db.setSetting('ai_rundown_day_summary_enabled', 'true');
+    try {
+        ais.structured = async () => ({ summary: `Pat said PRIVSECRET. [takes: ${pTakes[0]}] And more. [takes: ${pTakes[1]}]` });
+        await cardFor(P1, Date.parse(`${P1}T12:00:00Z`));
+        const open = await day.getDay(P1, {});
+        assert.strictEqual(open.summary.status, 'ready');
+        assert.match(JSON.stringify(open.summary.sentences), /PRIVSECRET/, 'written while the default is Everyone');
+        assert.match(JSON.stringify(await today.get(P1)), /PRIVSECRET/);
+        await settings.setDefaultAudience(pat, 'private');
+        ais.structured = async () => { throw new Error('nothing is written from private takes'); };
+        const closed = await day.getDay(P1, {});
+        assert.deepStrictEqual([closed.timeline.total, closed.summary.sentences], [3, []], 'the cached summary is not served once the default is Only me');
+        assert.doesNotMatch(JSON.stringify(closed), /PRIVSECRET/, 'nor any word of it');
+        assert.strictEqual(await today.get(P1), null, 'and the Today card is withheld, as before');
+        assert.deepStrictEqual(await day.sources(pTakes), { exist: true, public: false }, 'private by default is not public');
+        assert.strictEqual(await day.storeBound(day.summaryKey('2026-11-27'), { sentences: [] }, pTakes), false, 'and nothing is stored from it');
+        // The default changes while the AI writes: the summary is not stored, so it is not served afterwards either.
+        await settings.setDefaultAudience(pat, 'public');
+        await db.deleteSetting(day.summaryKey(P1));
+        ais.structured = async () => { await settings.setDefaultAudience(pat, 'private'); return { summary: `Pat said PRIVSECRET. [takes: ${pTakes[0]}]` }; };
+        assert.deepStrictEqual((await day.getDay(P1, {})).summary.sentences, [], 'a summary whose takes went private while it was written is not shown');
+        assert.strictEqual(await db.getSetting(day.summaryKey(P1)), null, 'nor stored');
+        // Its own share row still decides over the default: Everyone on the episode is served under an Only me default.
+        assert.strictEqual(await settings.defaultAudience(pat), 'private');
+        await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, ?, 'public')", [String(pStream), JSON.stringify({ kind: 'user', id: 'pat' })]);
+        assert.deepStrictEqual(await day.sources(pTakes), { exist: true, public: true }, 'a share row of Everyone outranks the default');
+    } finally { Object.assign(llm, realLlm); ais.structured = realStructured; await db.setSetting('ai_rundown_day_summary_enabled', 'false'); }
+
     // Nothing to forget changes nothing.
     assert.strictEqual(await today.forgetTakes([]), 0);
     assert.strictEqual(await today.forgetTakes([{ id: 1, said_at: 'not a day' }]), 0);

@@ -86,7 +86,8 @@ const summaryKey = (date) => `rundown_day_summary:${date}`;
 /**
  * The takes a stored day summary (this file's cited summary, today.js's Today card) was written from, checked now:
  * { exist, public }. exist: every one of them is still a row (a deleted take is gone; a hidden or private one is
- * not). public: every one is still live, in no hidden episode, and public: dayData's own rule for a reader with no account. A summary is
+ * not). public: every one is still live, in no hidden episode, and public: dayData's own rule for a reader with no account
+ * (PUBLIC_AUDIENCE: an episode with no share row yet has its streamer's default audience, never Everyone). A summary is
  * stored and served only while its takes are public, and dropped once one of them is gone, so a deleted or
  * withdrawn take takes its derived words with it whatever order the writer and the delete ran in. A summary that
  * does not list its takes (one from before they did) cannot be checked: it is neither.
@@ -96,7 +97,8 @@ async function sources(ids) {
     if (!want.length || want.some((id) => !Number.isSafeInteger(id) || id <= 0)) return { exist: false, public: false };
     const row = await db.get(`SELECT COUNT(DISTINCT s.id) AS n,
             COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'live' AND st.id IS NOT NULL AND u.id IS NOT NULL AND ${EPISODE_SHOWN}
-                AND COALESCE(sh.audience, 'public') = 'public' AND COALESCE(vis.vod_audience, 'public') = 'public') AS pub
+                AND COALESCE(sh.audience, ${require('./visibility').DEFAULT_SQL('st.user_id')}, 'public') = 'public'
+                AND COALESCE(vis.vod_audience, 'public') = 'public') AS pub
         FROM rundown_segments s LEFT JOIN streams st ON st.id = s.stream_id LEFT JOIN users u ON u.id = s.user_id
         LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(s.stream_id AS text)
         LEFT JOIN rundown_visibility vis ON vis.stream_id = s.stream_id
