@@ -10,7 +10,9 @@
  *   files()          { favicon, touch, manifest, card }: the addresses the pages name
  *   head()           the three head tags for them
  *   apply(html)      a page's <!--ov:brand--> marker becomes head(), and a bare share card URL gets its revision
- *                    (server/web/assets.js rewriteHtml runs it on every document: the shell, SEO pages, legal pages)
+ *                    (server/web/assets.js rewriteHtml runs it on every document: the shell, SEO pages, docs)
+ *   complete(html)   a page Live does not write (the shared Terms, Privacy and DMCA, server/web/legal-pages.js) gets
+ *                    whichever of the three head tags it lacks, so it names the same touch icon and manifest
  *   register(app)    /shared/icons/* and /shared/manifest/* answer from Shared, and the old addresses
  *                    (/manifest.webmanifest, /assets/logo-192.png…) answer Shared's current bytes, short cache, for
  *                    installed apps, the ban page and the sites that still link them
@@ -57,6 +59,23 @@ function apply(html) {
     if (html.includes(MARK)) html = html.replace(MARK, head);
     if (html.includes(BARE_CARD)) html = html.split(BARE_CARD).join(`"${files().card}"`);
     return html;
+}
+
+/**
+ * A page from openvibe-shared (the legal pages since 12-24) names Shared's favicon itself but no touch icon and no
+ * manifest. Add whichever of the three tags its head lacks, before </head>; a tag it has is left as it is.
+ */
+function complete(html) {
+    if (typeof html !== 'string') return html;
+    const end = html.indexOf('</head>');
+    if (end < 0) return html;
+    const top = html.slice(0, end);
+    const [favicon, touch, manifest] = head().split('\n    ');
+    const add = [];
+    if (!/<link\b[^>]*\brel="(?:shortcut )?icon"/.test(top)) add.push(favicon);
+    if (!/<link\b[^>]*\brel="apple-touch-icon"/.test(top)) add.push(touch);
+    if (!/<link\b[^>]*\brel="manifest"/.test(top)) add.push(manifest);
+    return add.length ? `${top}${add.join('\n')}\n${html.slice(end)}` : html;
 }
 
 // Shared ships no 72 px icon: the old badge address answers the 192 px one. /assets/logo.svg is the mark on its tile.
@@ -118,4 +137,4 @@ function localCopies(publicDir = path.join(__dirname, '..', '..', 'public')) {
     return Object.keys(LEGACY).filter((p) => fs.existsSync(path.join(publicDir, p)));
 }
 
-module.exports = { MARK, FAMILY_URL, LEGACY, SHARED_ROUTE, files, head, apply, register, ours, check, localCopies };
+module.exports = { MARK, FAMILY_URL, LEGACY, SHARED_ROUTE, files, head, apply, complete, register, ours, check, localCopies };

@@ -107,6 +107,16 @@ function readyFlagAudience(flag) {
 }
 
 /**
+ * Is this recording or clip of an unlisted slot's stream (migration 0078)? Then no AI: no row in the AI queues (they are made
+ * here, and the backfill job works them off), no pass at the end, no line that says it is there. A read that fails is a yes:
+ * the outcome is delivered again when it matters, a paid job cannot be taken back.
+ */
+async function ofUnlisted(data) {
+    const sid = Number(data.stream_id || data.streamId);
+    return sid > 0 ? await db.isStreamUnlisted(sid).catch(() => true) : false;
+}
+
+/**
  * Live's database writes for one outcome (synchronous: runs inside the inbox transaction) and the
  * side effects to run after the commit. Returns { outcome, after? }.
  */
@@ -116,8 +126,9 @@ async function apply(event, data) {
         case 'vod.ready': {
             const vodId = data.id;
             if (!vodId) return { outcome: 'ignored' };
+            const unlisted = await ofUnlisted(data);
             // Seed the Live-owned AI state row (queues transcript/overview work).
-            try { await db.setVodTranscriptStatus(vodId, 'pending'); } catch { /* */ }
+            if (!unlisted) try { await db.setVodTranscriptStatus(vodId, 'pending'); } catch { /* */ }
             // Point the live timeline rows at the VOD so the recording inherits the transcript that
             // was already built while the stream was running — no second transcription.
             try {
@@ -151,8 +162,8 @@ async function apply(event, data) {
                     // No picture of its own? A recording made from a live stream takes that stream's last frame
                     // (media-proxy/live-picture-fallback.js), still on disk for an hour after the stream ended.
                     try { await require('./live-picture-fallback').adoptForVod(vodId, data); } catch { /* best effort */ }
-                    // Kick the on-finalize AI pass right away (both budget-gated).
-                    try {
+                    // Kick the on-finalize AI pass right away (both budget-gated). Not for an unlisted slot's.
+                    if (!unlisted) try {
                         const ai = require('../ai/ai-analysis');
                         const vodMeta = { id: vodId, ...data };
                         const remote = require('../ai/ai-media-analyze');
@@ -163,7 +174,7 @@ async function apply(event, data) {
                         }
                     } catch { /* backfill poller will pick it up */ }
                     // A public recording of a Live stream is said in its channel's chat and in global chat (vod-notify.js).
-                    try { await require('./vod-notify').announce({ ...data, id: vodId }); } catch (e) { console.warn('[MediaOutcome] VOD line failed:', e.message); }
+                    if (!unlisted) try { await require('./vod-notify').announce({ ...data, id: vodId }); } catch (e) { console.warn('[MediaOutcome] VOD line failed:', e.message); }
                     console.log(`[MediaOutcome] VOD ${vodId} ready (${data.duration || data.duration_seconds || '?'}s)`);
                 },
             };
@@ -183,14 +194,16 @@ async function apply(event, data) {
             if (!data.id) return { outcome: 'ignored' };
             // Schedule the chat announce with a grace period (creator titles the clip first); the
             // clip-notify sweeper fires it (survives restarts).
-            try { await require('./clip-notify').scheduleClipNotify(data.id); } catch { /* */ }
+            const unlisted = await ofUnlisted(data);
+            if (!unlisted) try { await require('./clip-notify').scheduleClipNotify(data.id); } catch { /* */ }
             // A clip trimmed in place keeps its id with a narrower window: an overview and transcript of the old window
             // are cleared, and the analysis below runs under a new key (db.setClipAiWindow).
             try { await db.setClipAiWindow(data.id, db.clipAiWindow(data)); } catch { /* */ }
-            try { await db.setClipTranscriptStatus(data.id, 'pending'); } catch { /* */ }
+            if (!unlisted) try { await db.setClipTranscriptStatus(data.id, 'pending'); } catch { /* */ }
             return {
                 outcome: 'clip_ready',
                 after: async () => {
+                    if (unlisted) return;
                     try {
                         const ai = require('../ai/ai-analysis');
                         const remote = require('../ai/ai-media-analyze');
@@ -213,7 +226,9 @@ async function apply(event, data) {
             const vodId = vodIdOf(data);
             if (!vodId) return { outcome: 'ignored' };
             await require('../rundown/visibility').noteVodChange(vodId, data.stream_id || null, data.audience || data.visibility, data.members);
-            return { outcome: 'object_visibility_changed' };
+            // Once committed, the Rundown pages rendered for anonymous readers go again: one rendered while this
+            // delivery was applied may still carry the words of a take that is not Everyone any more.
+            return { outcome: 'object_visibility_changed', after: () => require('../rundown/read').forgetRenderedPages() };
         }
         case 'storage.alert':
         case 'storage.recovered':

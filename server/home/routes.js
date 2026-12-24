@@ -13,6 +13,7 @@
 const { takeViews, viewTotal } = require('../media-proxy/views-shape');
 const express = require('express');
 const db = require('../db/database');
+const { shownCategory, categorySql } = require('../streaming/category');
 const { can } = require('../auth/permissions');
 const media = require('../media-client');
 const { videoUrl } = require('../web/video-url');
@@ -112,7 +113,7 @@ function _pasteThumb(p) {
 async function heroMedia() {
     const items = [];
     try {
-        for (const s of require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).slice(0, 8)) {
+        for (const s of require('../streaming/media-seen').withMedia(await db.getListedStreams() || []).slice(0, 8)) {
             items.push({ kind: 'live', title: s.title || 'Live now', thumbnail: s.thumbnail_url || null, href: `/@${s.username}`, username: s.username });
         }
     } catch { /* */ }
@@ -344,7 +345,7 @@ router.get('/featured', async (req, res) => {
     try {
         // The same streams Live Now lists (streaming/routes.js GET /): 18+ streams are listed too; their cards carry
         // the label and Shared's ov-labels/ov-gate blurs, gates or hides them by the viewer's own setting.
-        const live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []);
+        const live = require('../streaming/media-seen').withMedia(await db.getListedStreams() || []);
         require('../media-proxy/live-preview').attach(live);
         require('../streaming/live-thumb-cadence').markListed(live.map((x) => x.id));
         if (!live.length) return res.json({ stream: null, count: 0 });
@@ -395,7 +396,7 @@ router.get('/featured', async (req, res) => {
                 LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(g.stream_id AS text)
                 LEFT JOIN rundown_visibility v ON v.stream_id = g.stream_id
                 WHERE g.stream_id = ? AND g.status = 'live' AND t.status = 'live'
-                  AND COALESCE(sh.audience, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
+                  AND COALESCE(sh.audience, ${require('../rundown/visibility').DEFAULT_SQL('g.user_id')}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
                 ORDER BY g.start_sec DESC, g.id DESC LIMIT 1`, [pick.id]);
             if (t && t.title) topic = { slug: t.slug || null, title: String(t.title).slice(0, 160) };
         } catch { /* no Rundown topic is fine */ }
@@ -565,7 +566,7 @@ router.get('/star', async (req, res) => {
         const i18n = require('../i18n/translate');
         const channel = await db.getChannelByUserId(user.id) || {};
         const code = await i18n.channelLanguage(user.id);
-        const live = (await db.getLiveStreams() || []).find(s => s.user_id === user.id) || null;
+        const live = (await db.getListedStreams() || []).find(s => s.user_id === user.id) || null;
         let liveSafe = null;
         if (live) { const { managed_stream_key, stream_key, ...safe } = live; liveSafe = safe; }
         const bio = String(user.bio || '').trim();
@@ -580,8 +581,8 @@ router.get('/star', async (req, res) => {
                 username: user.username, display_name: user.display_name || user.username,
                 avatar_url: user.avatar_url || null, profile_color: user.profile_color || null,
                 bio, bio_en, language: { code, name: i18n.langName(code), flag: i18n.langFlag(code) },
-                ai_overview: channel.ai_overview || null, category: channel.ai_category || channel.category || null,
-                category_inferred: !!channel.ai_category,
+                ai_overview: channel.ai_overview || null, category: shownCategory(channel).category,
+                category_inferred: shownCategory(channel).inferred,
                 follower_count, live: liveSafe,
                 last_live_at: live ? null : (last_stream && (last_stream.ended_at || last_stream.started_at)) || null,
                 pick: await (async () => {
@@ -782,15 +783,15 @@ router.get('/digest', optionalAuth, async (req, res) => {
         const [followed, liveRows, streamedAll, stats, changes, newPeople, topics] = await Promise.all([
             uid ? db.all('SELECT streamer_id FROM follows WHERE follower_id = ?', [uid]).then((rows) => new Set((rows || []).map(r => r.streamer_id))) : new Set(),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color, s.id, s.managed_stream_id, s.title, s.viewer_count, s.started_at
-            FROM streams s JOIN users u ON u.id = s.user_id WHERE s.is_live = 1 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
+            FROM streams s JOIN users u ON u.id = s.user_id WHERE s.is_live = 1 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0 AND ${db.listedSql('s')}
             ORDER BY s.viewer_count DESC, s.started_at DESC LIMIT 10`),
             db.all(`SELECT u.id AS user_id, u.username, u.display_name, u.avatar_url, u.profile_color,
                 COUNT(s.id) AS sessions, MAX(s.started_at) AS last_at, MAX(COALESCE(s.peak_viewers, 0)) AS peak_viewers,
                 ROUND(SUM(COALESCE(s.duration_seconds, CASE WHEN s.ended_at IS NOT NULL THEN (julianday(s.ended_at) - julianday(s.started_at)) * 86400 ELSE 0 END)) / 3600.0, 1)::float8 AS hours,
-                (SELECT title FROM streams t WHERE t.user_id = u.id AND t.started_at >= ? ORDER BY t.started_at DESC LIMIT 1) AS last_title,
-                (SELECT id FROM streams t WHERE t.user_id = u.id AND t.started_at >= ? ORDER BY t.started_at DESC LIMIT 1) AS last_stream_id
+                (SELECT title FROM streams t WHERE t.user_id = u.id AND t.started_at >= ? AND ${db.listedSql('t')} ORDER BY t.started_at DESC LIMIT 1) AS last_title,
+                (SELECT id FROM streams t WHERE t.user_id = u.id AND t.started_at >= ? AND ${db.listedSql('t')} ORDER BY t.started_at DESC LIMIT 1) AS last_stream_id
             FROM streams s JOIN users u ON u.id = s.user_id
-            WHERE s.started_at >= ? AND s.is_live = 0 AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
+            WHERE s.started_at >= ? AND s.is_live = 0 AND ${db.listedSql('s')} AND COALESCE(u.is_banned, 0) = 0 AND COALESCE(u.is_test, 0) = 0
             GROUP BY u.id ORDER BY hours DESC, last_at DESC LIMIT 14`, [sinceSql, sinceSql, sinceSql]),
             Promise.all([
                 count('SELECT COUNT(*) AS n FROM streams WHERE started_at >= ?', [sinceSql]),
@@ -832,11 +833,17 @@ router.get('/digest', optionalAuth, async (req, res) => {
             // the videos of the first three.
             const ids = streamed.map((r) => r.user_id);
             const [recaps, vods] = await Promise.all([
-                db.all(`SELECT DISTINCT ON (r.user_id) r.user_id, r.stream_id FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
-                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ? ORDER BY r.user_id, r.created_at DESC`, [...ids, sinceSql]).catch(() => []),
+                db.all(`SELECT r.user_id, r.stream_id FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+                    WHERE r.user_id IN (${ids.map(() => '?').join(', ')}) AND s.started_at >= ? ORDER BY r.user_id, r.created_at DESC LIMIT 200`, [...ids, sinceSql]).catch(() => []),
                 require('../media-proxy/lookups').publicVodsForStreams(streamed.slice(0, 3).map((r) => r.last_stream_id), { budgetMs: 900 }),
             ]);
-            const recapOf = new Map((recaps || []).map((x) => [Number(x.user_id), x.stream_id]));
+            // Each streamer's newest report a stranger may read (recap.shownToEveryone), newest first.
+            const { everyoneOnly } = require('../recap/recap');
+            const recapOf = new Map();
+            await Promise.all(ids.map(async (id) => {
+                const [first] = await everyoneOnly((recaps || []).filter((x) => Number(x.user_id) === Number(id)).slice(0, 12), 1);
+                if (first) recapOf.set(Number(id), first.stream_id);
+            }));
             for (const r of streamed) {
                 r.recap_stream_id = recapOf.has(Number(r.user_id)) ? recapOf.get(Number(r.user_id)) : null;
                 const vod = vods.get(Number(r.last_stream_id));
@@ -909,7 +916,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
         const exclude = me ? me.id : null;
         const media = require('../media-client');
         const strip = (s) => { if (!s) return s; const { stream_key, managed_stream_key, ...rest } = s; return rest; };
-        const live = require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter(s => s.user_id !== exclude).slice(0, 6).map(strip);
+        const live = require('../streaming/media-seen').withMedia(await db.getListedStreams() || []).filter(s => s.user_id !== exclude).slice(0, 6).map(strip);
         await require('../streaming/viewer-totals').attach(live);
         let clips = [];
         try {
@@ -930,7 +937,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
         let similar = [];
         try {
             const cat = me ? (await db.getChannelByUserId(me.id) || {}) : {};
-            const category = cat.ai_category || cat.category || null;
+            const category = shownCategory(cat).category;
             // Who is actually active: ranked by hours + sessions in the window (followers only as a
             // nudge, category only as a tiebreak), live people first. 14 days; widen to 30 only if
             // that leaves fewer than 3 names — nobody wants "live 29d ago" as a recommendation.
@@ -938,9 +945,9 @@ router.get('/discover', optionalAuth, async (req, res) => {
                     SELECT u.id, u.username, u.display_name, u.avatar_url, u.profile_color, MAX(s.started_at) AS last_live_at, COUNT(s.id) AS sessions,
                     ROUND(SUM(COALESCE(s.duration_seconds, CASE WHEN s.ended_at IS NOT NULL THEN (julianday(s.ended_at) - julianday(s.started_at)) * 86400 ELSE 0 END)) / 3600.0, 1)::float8 AS hours,
                     (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id) AS followers,
-                    (SELECT COALESCE(ch.ai_category, ch.category) FROM channels ch WHERE ch.user_id = u.id) AS category
+                    (SELECT ${categorySql('ch')} FROM channels ch WHERE ch.user_id = u.id) AS category
                 FROM streams s JOIN users u ON u.id = s.user_id
-                WHERE s.started_at >= datetime('now', ?) AND COALESCE(u.is_banned, 0) = 0 AND u.id != COALESCE(?::bigint, -1)
+                WHERE s.started_at >= datetime('now', ?) AND ${db.listedSql('s')} AND COALESCE(u.is_banned, 0) = 0 AND u.id != COALESCE(?::bigint, -1)
                 GROUP BY u.id
                 ) sub WHERE sub.hours >= 0.25 OR sub.sessions >= 2
                 ORDER BY sub.last_live_at DESC LIMIT 40`, [`-${days} days`, exclude]) || []);
@@ -997,6 +1004,7 @@ module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
+module.exports.heroPayload = heroPayload;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and
 // the first home page load after it used to wait on every upstream call cold (~2.3s measured right

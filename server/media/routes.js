@@ -55,7 +55,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         if (!user) return res.status(404).json({ error: 'Channel not found' });
 
         const channel = await db.getChannelByUserId(user.id) || await db.ensureChannel(user.id);
-        const streams = await db.getLiveStreamsByUserId(user.id) || [];
+        const streams = await db.getChannelLiveStreams(user.id, { slot: req.query.slot });
         const state = await mediaQueue.getState(user.id);
         const settings = await mediaQueue.getSettings(user.id);
 

@@ -16,8 +16,8 @@ const path = require('path');
 
 const SHELL_FILES = [
     'public/js', 'public/fragments', 'public/obs', 'public/index.html', 'public/features.json', 'public/service-worker.js',
-    'public/live-notify.js', 'public/banned.html', 'public/dmca.html', 'public/kiosk.html',
-    'public/media-player.html', 'public/popout-chat.html', 'public/privacy.html', 'public/tos.html', 'public/whip-publisher.html',
+    'public/live-notify.js', 'public/banned.html', 'public/kiosk.html',
+    'public/media-player.html', 'public/popout-chat.html', 'public/whip-publisher.html',
     'server/web', 'server/seo', 'package-lock.json',
 ];
 

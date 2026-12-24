@@ -35,7 +35,8 @@ async function run() {
         });
 
         await check('each page names one favicon, touch icon and manifest, Shared\'s at their revisions, and a versioned share card', async () => {
-            for (const p of ['/', '/tos', '/privacy', '/dmca', '/docs/whip']) {
+            // The legal pages are openvibe-shared's since 12-24 (server/web/legal-pages.js); /tos is a 301 to /terms.
+            for (const p of ['/', '/terms', '/privacy', '/dmca', '/docs/whip']) {
                 const r = await get(p);
                 assert.equal(r.status, 200, p);
                 assert.deepEqual(all(r.text, /<link rel="icon"[^>]* href="([^"]+)"/g), [f.favicon], `${p}: favicon`);
@@ -46,6 +47,18 @@ async function run() {
                 for (const card of all(r.text, /<meta (?:property="og:image"|name="twitter:image") content="([^"]+)"/g)) assert.match(card, /\?v=[0-9a-f]+$/, `${p}: ${card}`);
                 if (p !== '/docs/whip') assert.ok(r.text.includes(`content="${f.card}"`), `${p}: the site card at its revision`);
             }
+        });
+
+        await check('complete(): a shared page gets the tags its head lacks, once, and keeps the ones it has', () => {
+            const shared = `<html><head><meta charset="utf-8">\n<link rel="icon" type="image/svg+xml" href="${f.favicon}">\n</head><body><a rel="manifest">x</a></body></html>`;
+            const done = brand.complete(shared);
+            assert.deepEqual(all(done, /<link rel="icon"[^>]* href="([^"]+)"/g), [f.favicon]);
+            assert.deepEqual(all(done, /<link rel="apple-touch-icon" href="([^"]+)"/g), [f.touch]);
+            assert.deepEqual(all(done, /<link rel="manifest" href="([^"]+)"/g), [f.manifest], 'a body link does not count');
+            assert.ok(done.indexOf(f.manifest) < done.indexOf('</head>'), 'in the head');
+            assert.equal(brand.complete(done), done, 'twice is once');
+            assert.equal(brand.complete('<p>no head</p>'), '<p>no head</p>');
+            assert.equal(brand.complete(Buffer.from('x')).toString(), 'x');
         });
 
         await check('each named address answers Shared\'s bytes, immutable at its revision', async () => {
