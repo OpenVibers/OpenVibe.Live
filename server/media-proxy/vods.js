@@ -602,7 +602,7 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
             const priv = await privateStreamClips(req, vod);
             const rc = await contextRecap(req, hit.data);
             // An answer with someone's private clips or report in it is theirs alone: never a shareable cache entry.
-            res.set('Cache-Control', priv.length || rc.own ? cache.htmlHeaders({ private: true }) : cacheHeader);
+            res.set('Cache-Control', rc.own || priv.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
             return res.json({ ...hit.data, clips: priv.length ? (hit.data.clips || []).concat(priv) : hit.data.clips, recap: rc.recap });
         }
         const stream = vod.stream_id ? await db.getStreamById(vod.stream_id) : null;
@@ -649,7 +649,7 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         _ctxCache.set(id, { at: Date.now(), data });
         if (_ctxCache.size > 500) { const k = _ctxCache.keys().next().value; _ctxCache.delete(k); }
         const rc = await contextRecap(req, data);
-        res.set('Cache-Control', privateClips.length || rc.own ? cache.htmlHeaders({ private: true }) : cacheHeader);
+        res.set('Cache-Control', rc.own || privateClips.length ? cache.htmlHeaders({ private: true }) : cacheHeader);
         res.json({ ...data, clips: privateClips.length ? (data.clips || []).concat(privateClips) : data.clips, recap: rc.recap });
     } catch (err) {
         console.error('[VODs] context error:', err.message);
