@@ -185,17 +185,23 @@ function samples(featuredTheme) {
                     }
                     console.log('home glass ' + JSON.stringify({ before, width, theme, measured }));
                     if (!before && width === 390 && theme === 'light') {
-                        await page.evaluate("document.documentElement.dataset.ovMotion='off';document.querySelector('.hero-stats').classList.add('is-swapping')");
+                        await page.evaluate("document.querySelector('.hero-stats').classList.add('is-swapping')");
                         const swapping = await read(page);
                         assert.equal(swapping.stat.filter, 'none', 'there is no active filter while the stat board changes height');
                         assert.notEqual(swapping.chat.filter, 'none', 'no unrelated style changes outside the board');
-                        await page.evaluate("document.documentElement.dataset.ovWindow='solid'");
-                        const solid = await read(page);
-                        for (const key of ['stat','legacy','shared','chat']) {
-                            assert.equal(solid[key].filter, 'none');
-                            assert.equal(solid[key].image, 'none');
-                            assert.doesNotMatch(solid[key].background, /\/\s*0\.6|rgba/);
-                        }
+                        // Calm and Off motion ask for solid surfaces too (openvibe-shared 4.504, ov-home.css), not only the window style.
+                        await page.evaluate("document.documentElement.dataset.ovMotion='off'");
+                        assert.equal((await read(page)).chat.filter, 'none', 'no glass with motion off');
+                        await page.evaluate("delete document.documentElement.dataset.ovMotion;document.documentElement.dataset.ovWindow='solid'");
+                        // With motion back on the surfaces fade to solid, so this waits for the end of the fade.
+                        await h.eventually(async () => {
+                            const solid = await read(page);
+                            for (const key of ['stat','legacy','shared','chat']) {
+                                assert.equal(solid[key].filter, 'none');
+                                assert.equal(solid[key].image, 'none');
+                                assert.doesNotMatch(solid[key].background, /\/\s*0\.\d|rgba/);
+                            }
+                        }, { timeout: 5000 });
                         await page.goto(baseUrl + '&core=1', { maxMs: 8000 });
                         await h.eventually(async () => {
                             const core = await read(page); assert.ok(hasAll(core), 'waiting for first-paint glass fixture: ' + JSON.stringify(core));

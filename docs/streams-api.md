@@ -29,7 +29,7 @@ In JavaScript, [`openvibe-sdk/live`](https://github.com/OpenVibers/OpenVibe.SDK)
 |------|--------------|
 | `GET /managed` | Your slots: `{ managed_streams: [{ id, title, slug, description, is_nsfw, streaming_method, browser_mode, … }] }` |
 | `POST /managed` | Make a slot: `{ title, description?, slug?, is_nsfw?, streaming_method? }` → `{ managed_stream }`. The number of slots per account is limited; the error says the limit. |
-| `PUT /managed/:id` | Change a slot. Send only what changes: `title`, `description`, `slug`, `is_nsfw`, `streaming_method` (`browser`, `rtmp`, `whip`, `cli`), `browser_mode` (`camera`, `camera_only`, `mic_only`, `screen`), `default_vod_visibility` and `default_clip_visibility` (`public`, `unlisted`, `private`), `slot_vod_recording_enabled`, `slot_clip_recording_enabled`, `slot_clip_notify_enabled` (`1` or `0`), `weather_zip` and `weather_detail`. |
+| `PUT /managed/:id` | Change a slot. Send only what changes: `title`, `description`, `slug`, `is_nsfw`, `streaming_method` (`browser`, `rtmp`, `whip`, `cli`), `browser_mode` (`camera`, `camera_only`, `mic_only`, `screen`), `default_vod_visibility` and `default_clip_visibility` (`public`, `unlisted`, `private`), `slot_vod_recording_enabled`, `slot_clip_recording_enabled`, `slot_clip_notify_enabled` (`1` or `0`), `unlisted` (`true` or `false`: only `/@you/<slot>` shows it; it is on no list, nobody is notified and no AI looks at it, while restreams and chat keep going), `weather_zip` and `weather_detail`. |
 | `PUT /managed/:id { bot }` | The robot this slot's stream shows: `"channel"` (the channel's robot, the default), `"none"`, or one of your OpenVibe.Bot robots (`"rob_…"`). Two slots can show two robots at once; chat's `!forward` and `!say` drive the robot the live stream shows (the channel's own when several streams show different ones and it is among them). Your own reading of the slot carries it as `bot_attach` (`null` = the channel's, `{ "robot_id": null }` = none). |
 | `GET /my-robots` | Your robots on OpenVibe.Bot, to pick from: `{ robots: [{ id, name, online }], channel_robot_id, bot_reachable }`. |
 | `DELETE /managed/:id` | Delete a slot. A live slot cannot be deleted (409): end its stream first. |
@@ -38,6 +38,8 @@ In JavaScript, [`openvibe-sdk/live`](https://github.com/OpenVibers/OpenVibe.SDK)
 | `POST /managed/:id/regenerate-key` | A new stream key for the slot. The old one stops working at once. |
 | `GET /managed/:id/history` | The slot's past streams, newest first: `{ sessions: [{ id, title, started_at, duration_seconds, peak_viewers, vod_id, … }] }` |
 | `POST /managed/:id/title-ideas` | Three title ideas for the next stream, written from the slot's last streams: `{ weekday?: "Sunday", hour?: 21, title?: "what is typed now" }` → `{ titles: ["…", "…", "…"] }`. A few calls a minute at most (429 says to wait). It uses your own AI allowance, and nothing is stored. |
+| `GET /ai-intro` | Whether Go live shows the AI card: `{ show }`, true only for an account that has never streamed and has not pressed Got it. When it cannot tell, 503 with `show: false`. |
+| `POST /ai-intro/done` | Got it: the card does not show again for this account. It stores no AI switch; those stay where they are. |
 
 ## Going live
 

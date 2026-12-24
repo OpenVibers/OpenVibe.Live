@@ -9,6 +9,10 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { createDb } = require('openvibe-sdk/db');
+const categoryRule = require('../streaming/category');
+// A listing's category: the streamer's pick first, the AI's read when nothing was picked (server/streaming/category.js).
+const SHOWN_CATEGORY_SQL = categoryRule.categorySql('s', { stream: true });
+const CATEGORY_INFERRED_SQL = categoryRule.inferredSql('s', { stream: true });
 
 const MIGRATIONS = path.join(__dirname, '..', '..', 'migrations');
 
@@ -163,6 +167,21 @@ async function tx(fn, opts) {
     return await getDb().tx(fn, opts);
 }
 
+// A user's broadcast lifecycle (start, end, RTMP reactivation) is serialized on one advisory transaction lock with
+// broadcast device/event writes, so an ending part cannot pass a check and then overwrite or spend the successor's state.
+const broadcastLifecycleKey = (userId) => `live.broadcast-lifecycle:user:${Number(userId)}`;
+async function lockBroadcastLifecycle(userId) {
+    const uid = Number(userId);
+    if (!Number.isSafeInteger(uid) || uid <= 0) return;
+    await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [broadcastLifecycleKey(uid)]);
+}
+async function withBroadcastLifecycle(userId, fn) {
+    return await getDb().tx(async () => {
+        await lockBroadcastLifecycle(userId);
+        return await fn();
+    });
+}
+
 // ── User helpers ─────────────────────────────────────────────
 
 async function getUserById(id) {
@@ -249,10 +268,10 @@ async function getOrCreateAnonGameUser(anonId) {
 async function getLiveStreams() {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
-               ms.browser_mode, ms.streaming_method,
+               ms.browser_mode, ms.streaming_method, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
                EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live') AS openre_live
         FROM streams s
         JOIN users u ON s.user_id = u.id
@@ -260,6 +279,26 @@ async function getLiveStreams() {
         WHERE s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
         ORDER BY s.viewer_count DESC, s.started_at DESC
     `);
+}
+
+/**
+ * Unlisted streams (migration 0078). getLiveStreams() is every live stream, for the machinery (recorder, restreams,
+ * viewer sockets, chat relays); whatever shows streams to people, announces them or spends AI on them reads
+ * getListedStreams(). listedSql is the same rule for a query of its own: `alias` is the streams table's alias there.
+ */
+async function getListedStreams() { return (await module.exports.getLiveStreams()).filter((s) => !s.unlisted); }
+const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted))`;
+async function isStreamUnlisted(streamId) {
+    return Boolean(await get('SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [streamId]));
+}
+/**
+ * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
+ * (`slot`: its number or name; `stream`: the session a chat pop-out names), or to the streamer's own tools (`all`).
+ */
+async function getChannelLiveStreams(userId, { slot = null, stream = null, all: everything = false } = {}) {
+    const ref = slot == null ? '' : String(slot).trim().toLowerCase();
+    return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => !s.unlisted || everything || (Number(stream) > 0 && Number(s.id) === Number(stream))
+        || (ref !== '' && (String(s.managed_stream_id) === ref || String(s.managed_stream_slug || '').toLowerCase() === ref)));
 }
 
 /**
@@ -272,8 +311,8 @@ async function getStreamTagUsage() {
     return await all(`
         SELECT tags, ai_tags, is_live,
                CASE WHEN started_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END AS recent
-        FROM streams
-        WHERE is_live = 1 OR started_at >= datetime('now', '-7 days')
+        FROM streams s
+        WHERE (is_live = 1 OR started_at >= datetime('now', '-7 days')) AND ${listedSql('s')}
     `);
 }
 
@@ -282,16 +321,16 @@ async function getStreamTagUsage() {
 async function getRecentStreams(limit = 20) {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM streams s
         JOIN (
             SELECT user_id, MAX(ended_at) AS latest_ended_at
-            FROM streams
-            WHERE is_live = 0 AND ended_at IS NOT NULL
+            FROM streams r
+            WHERE is_live = 0 AND ended_at IS NOT NULL AND ${listedSql('r')}
             GROUP BY user_id
         ) latest ON latest.user_id = s.user_id AND latest.latest_ended_at = s.ended_at
         JOIN users u ON s.user_id = u.id
-        WHERE s.is_live = 0 AND s.ended_at IS NOT NULL
+        WHERE s.is_live = 0 AND s.ended_at IS NOT NULL AND ${listedSql('s')}
         ORDER BY s.ended_at DESC
         LIMIT ?
     `, [limit]);
@@ -300,9 +339,10 @@ async function getRecentStreams(limit = 20) {
 async function getStreamById(id) {
     return await get(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol
+               ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol,
+               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -340,9 +380,10 @@ function publicStream(row) {
 async function getLiveStreamsByUserId(userId) {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
-               ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach
+               ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach,
+               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -374,6 +415,23 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
     return rows.map(r => r.id);
 }
 
+/**
+ * Whether each go-live announcement's broadcast is still on (12-23, the chat's "went live" lines): the stream itself,
+ * or a later part of the same broadcast (a reconnect resumes it in a new row). A row from before broadcast_id is its
+ * own broadcast. → [{ id, live, ended_at }], streams that do not exist left out.
+ */
+async function getBroadcastLiveStates(streamIds) {
+    if (!streamIds.length) return [];
+    const marks = streamIds.map(() => '?').join(', ');
+    const rows = await all(`
+        SELECT s.id, s.ended_at,
+               EXISTS (SELECT 1 FROM streams p WHERE p.user_id = s.user_id AND p.id >= s.id
+                         AND p.is_live = 1 AND p.ended_at IS NULL
+                         AND COALESCE(p.broadcast_id, p.id) = COALESCE(s.broadcast_id, s.id)) AS live
+        FROM streams s WHERE s.id IN (${marks})`, streamIds);
+    return rows.map((r) => ({ id: Number(r.id), live: r.live === true || Number(r.live) === 1, ended_at: r.ended_at || null }));
+}
+
 /** The most viewers a stream ever had on one restream platform (12-16, the owner: viewers by destination),
  *  kept from every numeric platform count a live read saw. A null count keeps no row: nothing was ever seen. */
 async function recordDestinationPeak(streamId, platform, viewers) {
@@ -401,7 +459,7 @@ async function getDestinationPeaks(streamIds) {
 
 async function getStreamsByUserId(userId, limit = 50) {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.id AS managed_stream_ref_id
         FROM streams s
@@ -441,6 +499,7 @@ async function fireStreamLifecycle(kind, streamId) {
 
 async function createStream({ user_id, channel_id, managed_stream_id, title, description, category, protocol, is_nsfw, thumbnail_url, content_labels = null, place_name = null, place_url = null, awaitOpenrePublication = false }) {
     const result = await getDb().tx(async () => {
+        await lockBroadcastLifecycle(user_id);
         // The live session starts with the slot's creator labels; the AI's suggestions stay on the session.
         let labels = content_labels;
         if (!labels && managed_stream_id) {
@@ -503,6 +562,11 @@ async function noteStreamMedia(streamId, { afterPublication } = {}) {
     if (!Number.isInteger(id) || id <= 0) return false;
     try {
         return await getDb().tx(async () => {
+            const owner = await get('SELECT user_id FROM streams WHERE id = ?', [id]);
+            if (!owner) return false;
+            // First native media publishes a waiting reservation and can supersede an older part. Serialize it with
+            // broadcast device/event transactions, endings and successor creation under the same lifecycle lock.
+            await lockBroadcastLifecycle(owner.user_id);
             // A native rollback can use an unmarked row. If the previous source's End arrived
             // before this payload, its wake skipped this then-empty part. The first payload
             // supplies the other wake, but only for an unannounced successor of a real binding.
@@ -534,6 +598,9 @@ const END_REASONS = new Set(['streamer', 'staff', 'broadcaster_left', 'ingest_en
 
 async function endStream(streamId, reason = null, { atLastHeartbeat = false } = {}) {
     return await getDb().tx(async () => {
+        const owner = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]);
+        if (!owner) return null;
+        await lockBroadcastLifecycle(owner.user_id);
         const stream = await get('SELECT started_at, ended_at, is_live FROM streams WHERE id = ? FOR UPDATE', [streamId]);
         if (!stream) return null;
         // The first reason given stays: a stream another path already ended keeps why it ended.
@@ -598,16 +665,19 @@ async function isOpenreReservation(streamId) {
 const hasOpenreHistory = slot => `(EXISTS (SELECT 1 FROM managed_streams ms WHERE ms.id = ${slot}
         AND (ms.ingest_authority = 'openre' OR ms.openre_stream_id IS NOT NULL))
     OR EXISTS (SELECT 1 FROM openre_sessions prior WHERE prior.managed_stream_id = ${slot} AND prior.stream_id IS NOT NULL))`;
-const CURRENT_ANNOUNCE = `s.is_live = 1 AND s.ended_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL) AND
-    (s.managed_stream_id IS NULL OR NOT EXISTS (
+const CURRENT_SLOT_PART = `s.is_live = 1 AND s.ended_at IS NULL
+    AND (s.managed_stream_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM streams newer WHERE newer.user_id = s.user_id
           AND newer.managed_stream_id = s.managed_stream_id AND newer.id > s.id
           AND (newer.media_seen_at IS NOT NULL OR EXISTS (
               SELECT 1 FROM openre_sessions published WHERE published.stream_id = newer.id)
               OR (NOT ${reservedForOpenre('newer')}
-                  AND NOT ${hasOpenreHistory('s.managed_stream_id')}
                   AND NOT EXISTS (SELECT 1 FROM openre_sessions bound WHERE bound.stream_id = s.id)))))`;
+const CURRENT_ANNOUNCE = `${CURRENT_SLOT_PART}
+    AND NOT EXISTS (SELECT 1 FROM stream_openre_reservations waiting WHERE waiting.stream_id = s.id AND waiting.published_at IS NULL)`;
+// Native rollback ingest may reuse a waiting OpenRestream reservation (publication never happens until the first
+// payload), but a newer published part still fences it from the shared slot checks.
+const CURRENT_INGEST = CURRENT_SLOT_PART;
 
 // Style input needs positive media publication and a current, consenting normal channel.
 // Reuse the announcement path's reservation and superseded-slot fence; a native
@@ -837,13 +907,23 @@ async function verifiedBroadcastTiming(streamId, broadcastId) {
     [streamId, broadcastId]);
 }
 
-async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
+async function resolveStreamBroadcastId(stream, { onlyCurrent = false, persist = true } = {}) {
     const id = Number(stream.id), userId = Number(stream.user_id);
     if (!Number.isFinite(id) || !Number.isFinite(userId)) return null;
     // Already issued IDs are immutable. New IDs come from the oldest known root
     // in the same statement that writes them; a middle part may itself have
     // ended while waiting for proof and does not establish a fresh broadcast.
     if (stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id))) return Number(stream.broadcast_id);
+    if (!persist) {
+        // Read-only resolution (attaching the remembered device to a stream view): never mint an identity for a
+        // reserved or unpublished row; a persisted broadcast_id is issued only by the announce/claim path.
+        const found = await get(`${broadcastPath()}
+            SELECT COALESCE(oldest.broadcast_id, oldest.id) AS broadcast_id
+              FROM oldest
+             WHERE (oldest.openre_session_id IS NULL OR oldest.openre_state IN ('ended', 'failed'))
+               AND (oldest.depth < ${BROADCAST_MAX_HOPS} OR oldest.broadcast_id IS NOT NULL)`, [id]);
+        return found?.broadcast_id == null ? null : Number(found.broadcast_id);
+    }
     const current = onlyCurrent ? ' AND ' + CURRENT_ANNOUNCE : '';
     const written = await get(`${broadcastPath()}
         UPDATE streams AS s SET broadcast_id = COALESCE(oldest.broadcast_id, oldest.id)
@@ -857,16 +937,22 @@ async function resolveStreamBroadcastId(stream, { onlyCurrent = false } = {}) {
 }
 
 /**
- * End any OTHER live session on the same managed-stream slot (keep the newest).
- * Prevents "going live twice" from leaving a stale/broken duplicate tab.
+ * Retire older duplicates only if the keeper is still this slot's active part.
+ * A delayed publisher must never end the successor that overtook it.
  * Returns the list of ended stream ids.
  */
 async function endOtherLiveStreamsForSlot(managedStreamId, keepStreamId) {
-    if (!managedStreamId) return [];
-    const rows = await all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1 AND id != ?',
-        [managedStreamId, keepStreamId || 0]);
-    for (const r of rows) await endStream(r.id);
-    return rows.map(r => r.id);
+    if (!managedStreamId || !keepStreamId) return [];
+    const keeper = await get('SELECT user_id FROM streams WHERE id = ? AND managed_stream_id = ?', [keepStreamId, managedStreamId]);
+    if (!keeper) return [];
+    return (await withActiveBroadcastPart(keepStreamId, keeper.user_id, async () => {
+        const rows = await all(`SELECT older.id FROM streams older
+            JOIN streams keep ON keep.id = ? AND keep.managed_stream_id = older.managed_stream_id
+            WHERE older.user_id = ? AND older.managed_stream_id = ? AND older.is_live = 1 AND older.id < keep.id`,
+        [keepStreamId, keeper.user_id, managedStreamId]);
+        for (const r of rows) await endStream(r.id);
+        return rows.map(r => r.id);
+    }, { ingest: true })) || [];
 }
 
 // ── AI analysis helpers ──────────────────────────────────────
@@ -958,8 +1044,8 @@ async function setStreamAiCategory(streamId, category, tags) {
     if (cat) { const s = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]); if (s) await run('UPDATE channels SET ai_category = ? WHERE user_id = ?', [cat, s.user_id]); }
     return r;
 }
-/** What to call a stream's category: the AI's read of the stream beats the self-selected default. */
-function effectiveCategory(row) { if (!row) return null; return row.ai_category || row.category || null; }
+/** What to call a stream's category: the streamer's pick, else the AI's read of the stream. */
+function effectiveCategory(row) { return categoryRule.shownCategory(row).category; }
 // AI overview/transcript state lives in vod_ai_state / clip_ai_state (Live-owned,
 // keyed by the Media vod/clip id) — the moved vods/clips tables are never written.
 async function _ensureVodAiState(vodId) {
@@ -1123,6 +1209,8 @@ async function getStreamMemoriesInRange(streamId, startSec, endSec) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? AND offset_seconds BETWEEN ? AND ? ORDER BY offset_seconds ASC', [streamId, startSec, endSec]);
 }
 // Backfill queues (items still lacking AI output).
+// A row that waits because its stream's slot is unlisted (ai/backfill-job.js) is in none of them until its time comes.
+const UNLISTED_WAIT = 'the stream is unlisted';
 async function getVodsNeedingOverview(limit = 4) {
     // Also re-queue rows whose short was truncated ('…') but whose full text was never
     // stored (older builds threw it away) — once regenerated, ai_overview is set and the
@@ -1130,6 +1218,7 @@ async function getVodsNeedingOverview(limit = 4) {
     return await all(`SELECT vod_id AS id, s.* FROM vod_ai_state s
         WHERE (ai_overview IS NULL OR ai_overview = '')
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
+          AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY vod_id DESC LIMIT ?`, [limit]);
 }
 // Finished VODs whose AI timeline has fewer than 2 points — used to backfill the
@@ -1146,6 +1235,7 @@ async function getClipsNeedingOverview(limit = 4) {
     return await all(`SELECT clip_id AS id, s.* FROM clip_ai_state s
         WHERE (ai_overview IS NULL OR ai_overview = '')
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
+          AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY clip_id DESC LIMIT ?`, [limit]);
 }
 // Transcript backfill queues — driven by transcript_status (see the migration above).
@@ -1370,12 +1460,14 @@ async function getAiUsageSummary(days = 30) {
 }
 
 // Memories across ALL of a streamer's streams (for the per-streamer AI overview + explorer).
-async function getStreamMemoriesByUser(userId, limit = 60) {
-    return await all('SELECT * FROM stream_memories WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]);
+/** Newest first. `without`: stream ids to leave out (media-proxy/hidden-streams.js), so private streams never use up the limit. */
+const _notIn = (without) => { const ids = [...without].map(Number).filter(Number.isSafeInteger); return ids.length ? ` AND stream_id NOT IN (${ids.join(',')})` : ''; };
+async function getStreamMemoriesByUser(userId, limit = 60, { without = [] } = {}) {
+    return await all(`SELECT * FROM stream_memories WHERE user_id = ?${_notIn(without)} ORDER BY created_at DESC LIMIT ?`, [userId, limit]);
 }
 // Total AI "events" (captured memory moments) for a user — powers the AI Timeline tab badge.
-async function countStreamMemoriesByUser(userId) {
-    try { return (await get('SELECT COUNT(*) AS count FROM stream_memories WHERE user_id = ?', [userId]))?.count || 0; }
+async function countStreamMemoriesByUser(userId, { without = [] } = {}) {
+    try { return (await get(`SELECT COUNT(*) AS count FROM stream_memories WHERE user_id = ?${_notIn(without)}`, [userId]))?.count || 0; }
     catch { return 0; }
 }
 
@@ -1466,6 +1558,21 @@ async function getTimeline(streamId, { kind = null, from = null, to = null, limi
     // whose retry bookkeeping reads [] as verified-empty (descriptions publish)
     // must keep its retry owed on failure, never clear it as a completed empty.
     try { return await all(sql, params); } catch (e) { if (strict) throw e; return []; }
+}
+
+/** Speech overlapping [from, to), starting in the recorded span. VOD scope is only for clips
+ * whose stream is unavailable. Give incomplete cues the same five seconds as clip titles. */
+async function getTimelineSpeechInWindow({ streamId, vodId, from, to, firstCue }) {
+    if ((!streamId && !vodId) || ![from, to, firstCue].every(Number.isFinite) || to <= from || from < firstCue) return [];
+    return all(
+        `SELECT start_sec, end_sec, text FROM stream_timeline_events
+         WHERE ${streamId ? 'stream_id' : 'vod_id'} = ? AND kind = 'speech'
+           AND start_sec >= ? AND start_sec < ?
+           AND COALESCE(end_sec, start_sec + 5) > GREATEST(start_sec, ?)
+         ORDER BY start_sec ASC, id ASC
+         LIMIT 20000`,
+        [streamId || vodId, firstCue, to, from],
+    );
 }
 
 /** Flat transcript text for a stream, speech rows only, in time order. */
@@ -1835,7 +1942,7 @@ async function updateManagedStream(managedStreamId, userId, fields) {
         'default_vod_visibility', 'default_clip_visibility', 'slot_vod_recording_enabled', 'slot_clip_recording_enabled',
         'slot_clip_notify_enabled', 'slot_powerchat_relay', 'slot_powerchat_count_rs_views',
         'weather_zip', 'weather_detail', 'weather_show_location', 'mic_only_image',
-        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach',
+        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted',
     ]);
     const updates = [];
     const params = [];
@@ -2022,8 +2129,10 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 }
 
 async function deleteManagedStream(managedStreamId, userId) {
-    // Unlink sessions first (don't delete them — they're historical)
-    await run('UPDATE streams SET managed_stream_id = NULL WHERE managed_stream_id = ?', [managedStreamId]);
+    // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
+    // (migration 0079): without the slot they would read as listed and come back onto the lists.
+    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ms.unlisted FROM managed_streams ms WHERE ms.id = ?), false),
+        managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
     return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
 }
 
@@ -2041,17 +2150,65 @@ async function updateManagedStreamBroadcastSettings(managedStreamId, userId, set
     );
 }
 
-/** The last device class recorded for a logical broadcast (Task AA): key is the show's live stream id. */
-async function getBroadcastDevice(broadcastKey) {
-    if (!broadcastKey) return null;
-    const row = await get('SELECT device FROM broadcast_device_state WHERE broadcast_key = ?', [String(broadcastKey)]);
-    return row && ['desktop', 'phone', 'tablet'].includes(row.device) ? row.device : null;
+/** The last device class recorded for a logical broadcast (Task AA); every legacy row-keyed part of the chain is read beside it. */
+async function getBroadcastDevice(broadcastKey, legacyKey = null) {
+    const keys = new Set([broadcastKey, legacyKey].filter(Boolean).map(String));
+    const root = /^s:(\d+)$/.exec(String(broadcastKey || ''));
+    if (root) {
+        const id = Number(root[1]);
+        if (Number.isSafeInteger(id) && id > 0) {
+            const rows = await all('SELECT id FROM streams WHERE id = ? OR broadcast_id = ?', [id, id]);
+            for (const row of rows || []) keys.add(`s:${Number(row.id)}`);
+        }
+    }
+    if (!keys.size) return null;
+    const list = [...keys];
+    const rows = await all(`SELECT device FROM broadcast_device_state
+        WHERE broadcast_key IN (${list.map(() => '?').join(', ')})
+        ORDER BY updated_at DESC, CASE WHEN broadcast_key = ? THEN 0 ELSE 1 END`, [...list, String(broadcastKey || legacyKey || '')]);
+    const valid = (rows || []).find((row) => row && ['desktop', 'phone', 'tablet'].includes(row.device));
+    return valid ? valid.device : null;
 }
 async function setBroadcastDevice(broadcastKey, device) {
     if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
     await run(`INSERT INTO broadcast_device_state (broadcast_key, device, updated_at) VALUES (?, ?, ov_now())
         ON CONFLICT (broadcast_key) DO UPDATE SET device = excluded.device, updated_at = ov_now()`, [String(broadcastKey), device]);
     return true;
+}
+/**
+ * Run fn under the user's broadcast lifecycle lock only while this stream is still the active part. State writes and
+ * in-memory quota claims happen inside fn, so ending or superseding the part cannot interleave with them.
+ */
+async function withActiveBroadcastPart(streamId, userId, fn, { ingest = false } = {}) {
+    const id = Number(streamId), uid = Number(userId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(uid) || uid <= 0 || typeof fn !== 'function') return null;
+    return await getDb().tx(async () => {
+        await lockBroadcastLifecycle(uid);
+        const active = await get(`SELECT s.id FROM streams s WHERE s.id = ? AND s.user_id = ? AND ${ingest ? CURRENT_INGEST : CURRENT_ANNOUNCE}`, [id, uid]);
+        if (!active) return null;
+        return await fn();
+    });
+}
+/** Reuse the RTMP row selected earlier only if this exact owner, slot and active part still match. */
+async function reuseRtmpStreamIfActive(streamId, userId, managedStreamId, { resetStart = false } = {}) {
+    return (await withActiveBroadcastPart(streamId, userId, async () => {
+        const changed = await run(`UPDATE streams AS s SET started_at = CASE WHEN ? THEN ov_now() ELSE s.started_at END
+            WHERE s.id = ? AND s.user_id = ? AND s.protocol = 'rtmp'
+              AND s.managed_stream_id IS NOT DISTINCT FROM CAST(? AS bigint) AND ${CURRENT_INGEST}`,
+        [resetStart, streamId, userId, managedStreamId ?? null]);
+        return changed.changes === 1;
+    }, { ingest: true })) === true;
+}
+/** Convenience active-part device write used by callers/tests; same serialization as withActiveBroadcastPart. */
+async function setBroadcastDeviceIfActive(streamId, userId, broadcastKey, device) {
+    if (!broadcastKey || !['desktop', 'phone', 'tablet'].includes(device)) return false;
+    return (await withActiveBroadcastPart(streamId, userId, async () => {
+        await setBroadcastDevice(broadcastKey, device);
+        return true;
+    })) === true;
+}
+async function isActiveBroadcastPart(streamId, userId) {
+    return (await withActiveBroadcastPart(streamId, userId, async () => true)) === true;
 }
 
 async function countManagedStreamsByUser(userId) {
@@ -2126,7 +2283,7 @@ async function getRecentlyOnlineStreamers(limit = 20, offset = 0) {
                        'vod_thumbnail', NULL
                    ))::text
                    FROM managed_streams ms2
-                   WHERE ms2.user_id = u.id
+                   WHERE ms2.user_id = u.id AND NOT ms2.unlisted
                      AND EXISTS (SELECT 1 FROM streams sx WHERE sx.managed_stream_id = ms2.id AND (sx.ended_at IS NOT NULL OR sx.is_live = 1))
                ) AS managed_streams_json,
                -- The latest stream that never had a slot (the route lists it as the channel itself).
@@ -2139,7 +2296,7 @@ async function getRecentlyOnlineStreamers(limit = 20, offset = 0) {
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN streamer_overviews o ON o.user_id = u.id
-        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0
+        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0 AND ${listedSql('s')}
         GROUP BY u.id, o.overview, o.overview_short
         ORDER BY last_online_at DESC
         LIMIT ? OFFSET ?
@@ -2150,7 +2307,7 @@ async function countRecentlyOnlineStreamers() {
     return (await get(`
         SELECT COUNT(DISTINCT s.user_id) AS count
         FROM streams s JOIN users u ON u.id = s.user_id
-        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0
+        WHERE ((s.is_live = 0 AND s.ended_at IS NOT NULL) OR s.is_live = 1) AND COALESCE(u.is_test, 0) = 0 AND ${listedSql('s')}
     `))?.count || 0;
 }
 
@@ -2219,7 +2376,7 @@ async function getHomePulse() {
     const safe = async (fn, fallback = null) => { try { return await fn() || fallback; } catch { return fallback; } };
     const liveChannels = await safe(() => all(`SELECT s.id AS stream_id, s.viewer_count, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM streams s JOIN users u ON u.id=s.user_id
-        WHERE s.is_live=1 AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0
+        WHERE s.is_live=1 AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND ${listedSql('s')}
         ORDER BY s.viewer_count DESC LIMIT 8`), []);
     const topStreamer = await safe(() => get(`SELECT u.username,u.display_name,u.avatar_url,u.profile_color,
         ROUND(SUM(CASE WHEN s.duration_seconds>0 THEN s.duration_seconds
@@ -2227,7 +2384,7 @@ async function getHomePulse() {
             ELSE (julianday('now')-julianday(s.started_at))*86400 END)/3600.0,1) AS hours,
         MAX(s.peak_viewers) AS peak_viewers
         FROM streams s JOIN users u ON u.id=s.user_id
-        WHERE s.started_at >= datetime('now','-7 days') AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0
+        WHERE s.started_at >= datetime('now','-7 days') AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND ${listedSql('s')}
         GROUP BY u.id ORDER BY hours DESC LIMIT 1`));
     const topFan = await safe(() => get(`SELECT u.username,u.display_name,u.avatar_url,u.profile_color,
         SUM(p.delta) AS points FROM channel_points_log p JOIN users u ON u.id=p.user_id
@@ -2271,7 +2428,7 @@ async function getHomePulse() {
     const secs = `CASE WHEN s.duration_seconds>0 THEN s.duration_seconds
             WHEN s.ended_at IS NOT NULL THEN (julianday(s.ended_at)-julianday(s.started_at))*86400
             ELSE (julianday('now')-julianday(s.started_at))*86400 END`;
-    const shown = 'COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0';
+    const shown = `COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0 AND ${listedSql('s')}`;
     const [streamsDay, justWrapped, followsDay, newChannels] = await Promise.all([
         safe(() => get(`SELECT COUNT(*) AS streams, COUNT(DISTINCT s.user_id) AS channels, ROUND(SUM(${secs})/3600.0,1) AS hours
             FROM streams s JOIN users u ON u.id=s.user_id
@@ -2581,7 +2738,7 @@ async function _computeHomeStats() {
     return {
         // ── Right-now + community-economy metrics ────────────────
         // Native viewers across everything currently live.
-        viewersNow: await c(`SELECT COALESCE(SUM(viewer_count)::float8, 0) AS count FROM streams WHERE is_live = 1`),
+        viewersNow: await c(`SELECT COALESCE(SUM(viewer_count)::float8, 0) AS count FROM streams s WHERE is_live = 1 AND ${listedSql('s')}`),
         // Community time actually spent watching (watch-time heartbeats → hours).
         hoursWatched: Math.round(await c(`SELECT COALESCE(SUM(minutes_watched)::float8, 0) AS count FROM watch_time`) / 60),
         // Vibes tipped to channels (channel_tips: on-site, PowerChat and OpenVibe.Tips; bit-style, 100 = $1).
@@ -2641,7 +2798,7 @@ async function _computeHomeStats() {
         // beat last week rather than just how big it was.
         prevWeeklyVisitors: await c(`SELECT COUNT(*) AS count FROM anon_ip_mappings WHERE created_at >= datetime('now', '-14 days') AND created_at < datetime('now', '-7 days')`),
         prevWeeklyActive: await (async () => { try { const s = await require('../chat/chat-reads').windowStatsPeek({ since: nowMs - 14 * 86400000, until: nowMs - 7 * 86400000 }); return s && s.chatters != null ? s.chatters : null; } catch { return null; } })(),
-        liveNow: await c(`SELECT COUNT(*) AS count FROM streams WHERE is_live = 1`),
+        liveNow: await c(`SELECT COUNT(*) AS count FROM streams s WHERE is_live = 1 AND ${listedSql('s')}`),
         // Rolling last-day / week / month deltas ({ d, w, m }) for the hero stat tooltips + subs.
         recent: {
             users: await winCount('users', 'created_at', 'COALESCE(is_banned, 0) = 0'),
@@ -4682,7 +4839,7 @@ module.exports = {
     getVodAiState, getClipAiState, forgetMediaItem,
     scheduleClipNotifyState, bumpClipNotifyNowState, markClipNotifiedState, getDueClipNotifies, clipAiWindow, setClipAiWindow,
     getDb, initDb, bootstrapOwner, run, get, all, tx, close,
-    getTimelineSpeechSince,
+    getTimelineSpeechSince, getTimelineSpeechInWindow,
     getTimelineSpeechUpTo,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
@@ -4695,13 +4852,13 @@ module.exports = {
     updateManagedStream, deleteManagedStream, followAccountVisibility,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
-    getBroadcastDevice, setBroadcastDevice,
+    getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,
     getPipOverlayForManagedStream, getPipCandidateSlots, getPipsForManagedStream, setPipsForManagedStream, getPipSourceSlots, isLivePipOfSameOwner, MAX_PIPS,
     countManagedStreamsByUser, getManagedStreamLimit,
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,

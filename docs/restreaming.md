@@ -128,6 +128,13 @@ gave up stays visible as `failed` with its reason until **Retry**
 `next_restart_at`, `uptime_ms`, `video_codec`, `has_audio`, `keyframe_requests`, `ingest_stalls`, `source_switches`
 and RS's own RTCP view of us (`rs.loss_pct`, `rs.rtt_ms`, `rs.nacks`, `rs.plis`).
 
+While a run is live, `audio` says whether sound really reaches RobotStreamer, apart from the video
+(`server/integrations/rs-audio-watch.js`): `none` (a video-only source), `waiting`, `flowing`, `silent` (every
+audio level for 30 s was quieter than -70 dBov: a muted or dead microphone), `stalled` (no audio from the source
+for 5 s) or `failing` (audio arrives but none was sent on to RobotStreamer, or RobotStreamer took no audio
+producer). With `ok: false` the dashboard shows **Live, no sound** and the one line in `note`. Levels come from the
+source's audio-level RTP extension; without it (`level_known: false`) silence is never claimed.
+
 ## Every stream-end path stops the forwarders
 
 | End path | Where | Stops |

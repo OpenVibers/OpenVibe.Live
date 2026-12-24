@@ -450,6 +450,9 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
             const out = await media.listClips({ user_id: req.user.id, include_private: 1, limit: 1000 });
             for (const c of (out?.clips || [])) {
                 if (!tooOld(c)) continue;
+                // A clip of another channel is under that channel's rules here too, as it is one by one (clips.js).
+                const { deleteRight, visibilityRight } = require('./clips').rights;
+                if (await (action === 'delete' ? deleteRight : visibilityRight)(req.user, c) !== 'yes') continue;
                 if (action === 'delete') { if (await media.deleteClip(c.id).then(() => true, () => false)) await purge.afterDelete('clip', c.id); }
                 else await media.updateClip(c.id, { visibility: action }).catch(() => {});
                 clipCount++;
@@ -619,7 +622,7 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         try { const r = stream ? await require('../recap/recap').getRecap(stream.id) : null; if (r) recap = { stream_id: stream.id, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null }; } catch { recap = null; }
         const data = {
             vod: { id: vod.id, title: vod.title, thumbnail_url: vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null, duration_seconds: vod.duration_seconds || vod.duration || 0, view_count: viewTotal(vod), created_at: vod.created_at, visibility: vod.visibility || 'public', is_recording: !!vod.is_recording },
-            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: stream.ai_category || stream.category || null, protocol: stream.protocol, is_live: !!stream.is_live } : null,
+            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: require('../streaming/category').shownCategory(stream).category, protocol: stream.protocol, is_live: !!stream.is_live } : null,
             streamer: streamer ? { id: streamer.id, username: streamer.username, display_name: streamer.display_name || streamer.username, avatar_url: streamer.avatar_url || null, profile_color: streamer.profile_color || null } : null,
             stats, clips, recap,
         };
@@ -699,8 +702,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
             if (stream) {
                 vod.stream_started_at = stream.started_at;
                 vod.stream_ended_at = stream.ended_at;
-                vod.stream_category = stream.ai_category || stream.category;
-                vod.stream_category_inferred = !!stream.ai_category;   // shown as "inferred" (roadmap 33.4)
+                const cat = require('../streaming/category').shownCategory(stream);   // the streamer's pick first
+                vod.stream_category = cat.category;
+                vod.stream_category_inferred = cat.inferred;   // shown as "inferred" (roadmap 33.4)
                 vod.stream_peak_viewers = stream.peak_viewers;
             }
         }
@@ -872,31 +876,33 @@ async function streamPastesOf(streamId, ownerId) {
 async function relatedOf(vod, viewerId = null) {
     let ownerId = Number(vod.user_id) || null;
     if (!ownerId && vod.stream_id) { const s = await db.getStreamById(vod.stream_id).catch(() => null); ownerId = s ? Number(s.user_id) : null; }
-    const clips = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
+    // Made from this recording: the lookup also brings the stream's clips from its other parts, and those stay with them. A clip
+    // that names no recording is this one's only when the stream has no other.
+    const found = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
+    const alone = vod.stream_id ? await onlyRecording(vod) : true;
+    const clips = found.filter((c) => (c.vod_id == null ? alone : Number(c.vod_id) === Number(vod.id)));
     const theirs = (c) => !(c.auto_generated === true || Number(c.auto_generated) === 1) && !(ownerId && Number(c.user_id) === ownerId);
     const mine = clips.filter((c) => !theirs(c));
     let moments = 0;
-    if (vod.stream_id) {
-        // Another recording of the same stream keeps them: they are the stream's, not this part's.
-        let parts = [];
-        try { const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, limit: 5 }, { timeoutMs: 8000 }); parts = Array.isArray(r) ? r : ((r && (r.vods || r.items)) || []); } catch { parts = [vod]; }
-        if (!parts.some((p) => p && Number(p.id) !== Number(vod.id))) {
-            const n = await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?', [vod.stream_id]).catch(() => null);
-            moments = Number(n && n.n) || 0;
-        }
+    // Another recording of the same stream keeps them: they are the stream's, not this part's (also when nobody can say).
+    if (vod.stream_id && alone) {
+        const n = await db.get('SELECT COUNT(*) AS n FROM stream_memories WHERE stream_id = ?', [vod.stream_id]).catch(() => null);
+        moments = Number(n && n.n) || 0;
     }
     let ai = false;
     try { ai = !!(await db.get('SELECT 1 AS x FROM vod_ai_state WHERE vod_id = ? LIMIT 1', [vod.id])); } catch { /* */ }
     // The stream's pastes go with the stream's last recording only, and only when its streamer deletes it.
-    const pastes = vod.stream_id && ownerId && Number(viewerId) === ownerId && await onlyRecording(vod)
+    const pastes = vod.stream_id && ownerId && Number(viewerId) === ownerId && alone
         ? await streamPastesOf(vod.stream_id, ownerId) : [];
     return { mine, others: clips.length - mine.length, moments, ai, pastes, ownerId };
 }
+/** Whether Media says this is the stream's one recording: later parts and one still being made are asked for too, and an
+ *  answer that does not name this recording proves nothing. */
 async function onlyRecording(vod) {
     try {
-        const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, limit: 5 }, { timeoutMs: 8000 });
-        const parts = Array.isArray(r) ? r : ((r && (r.vods || r.items)) || []);
-        return !parts.some((p) => p && Number(p.id) !== Number(vod.id));
+        const r = await media.listVods({ stream_id: vod.stream_id, include_private: 1, include_parts: 1, include_recording: 1, limit: 5 }, { timeoutMs: 8000 });
+        const parts = (Array.isArray(r) ? r : ((r && (r.vods || r.items)) || [])).filter(Boolean);
+        return parts.length > 0 && parts.every((p) => Number(p.id) === Number(vod.id));
     } catch { return false; }
 }
 

@@ -121,7 +121,7 @@ function studio(streamData, { ua, width, height }) {
     };
     // The server attaches the remembered device when the studio fetches/creates its stream.
     const ss = { streamData: { ...streamData, broadcast_device: serverDevices.get(logicalKey(streamData)) || null }, signalingWs: {}, localStream: null };
-    const code = ['_bcRememberedDevice', '_bcRememberDevice', '_bcCurrentOrientation', '_bcCurrentSource', '_bcPostBroadcastEvent', '_bcObserveEvents']
+    const code = ['_bcRememberedDevice', '_bcRememberDevice', '_bcCurrentOrientation', '_bcCurrentSource', '_bcPostBroadcastEvent', '_bcRetryRejectedBroadcastEvent', '_bcRefreshDeviceBaseline', '_bcOnStreamLive', '_bcObserveEvents']
         .map(fn).join('\n') + '\nreturn _bcObserveEvents;';
     const observe = new Function(...Object.keys(env), code)(...Object.values(env));
     return { ss, observe, calls, browserStore };
@@ -159,6 +159,127 @@ assert.strictEqual(newShowPhone.calls.length, 0, 'the new show baseline emits no
 assert.strictEqual(serverDevices.get('s:43'), 'phone');
 assert.strictEqual(serverDevices.get('s:42'), 'desktop', 'the previous show device is untouched');
 
+// A fresh studio opening while the preceding OpenRestream part awaits terminal proof gets a pending baseline:
+// it neither primes from its empty row key nor writes a baseline yet. The later announcement wake refreshes the
+// snapshot, sees the predecessor's remembered desktop, and emits the cross-resume phone switch.
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+function asyncStudio(streamData, { ua, width, height, server }) {
+    const calls = [], eventPosts = [], devicePosts = [], acceptedEvents = [];
+    const broadcastState = { streams: new Map() };
+    const env = {
+        window: { OVBroadcastEvents: EV, innerWidth: width, innerHeight: height, addEventListener() {} },
+        document: { getElementById: () => null },
+        navigator: { userAgent: ua },
+        screen: {},
+        localStorage: { getItem: () => 'token' },
+        broadcastState,
+        WebSocket: {},
+        fetch: (url, opts = {}) => server.fetch(url, opts, { calls, eventPosts, devicePosts, acceptedEvents }),
+    };
+    const code = ['_bcRememberedDevice', '_bcRememberDevice', '_bcCurrentOrientation', '_bcCurrentSource',
+        '_bcPostBroadcastEvent', '_bcRetryRejectedBroadcastEvent', '_bcRefreshDeviceBaseline', '_bcOnStreamLive', '_bcObserveEvents']
+        .map(fn).join('\n') + '\nreturn { observe: _bcObserveEvents, onLive: _bcOnStreamLive };';
+    const api = new Function(...Object.keys(env), code)(...Object.values(env));
+    const ss = { streamData: { ...streamData }, signalingWs: {}, localStream: null };
+    broadcastState.streams.set(streamData.id, ss);
+    return { ss, observe: api.observe, onLive: api.onLive, calls, eventPosts, devicePosts, acceptedEvents };
+}
+async function verifyProofPendingScenarios() {
+    const PHONE = { ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148', width: 390, height: 844 };
+    {
+        const state = { stream: { id: 44, managed_stream_id: 7, protocol: 'webrtc', broadcast_id: null, broadcast_device: null, broadcast_device_pending: true } };
+        const studio = asyncStudio(state.stream, {
+            ...PHONE,
+            server: {
+                fetch(url, opts, logs) {
+                    logs.calls.push(url);
+                    if (url === '/api/streams/44') return Promise.resolve({ ok: true, json: async () => ({ stream: { ...state.stream } }) });
+                    if (url === '/api/streams/44/broadcast-device') {
+                        const body = JSON.parse(opts.body);
+                        logs.devicePosts.push(body);
+                        if (state.stream.broadcast_device_pending) return Promise.resolve({ ok: false, status: 409 });
+                        state.stream.broadcast_device = body.device;
+                        return Promise.resolve({ ok: true });
+                    }
+                    if (url === '/api/streams/44/broadcast-event') {
+                        const body = JSON.parse(opts.body);
+                        logs.eventPosts.push(body);
+                        if (state.stream.broadcast_device_pending) return Promise.resolve({ ok: false, status: 409 });
+                        logs.acceptedEvents.push(body);
+                        return Promise.resolve({ ok: true });
+                    }
+                    return Promise.resolve({ ok: true });
+                },
+            },
+        });
+        studio.observe(studio.ss);
+        await flush();
+        assert.strictEqual(studio.devicePosts.length, 0, 'a pending baseline is not written under the unresolved row key');
+        assert.strictEqual(studio.eventPosts.length, 0, 'a pending baseline primes nothing and emits nothing');
+        assert.ok(studio.calls.includes('/api/streams/44'), 'the studio asks for the current snapshot while proof awaits');
+        assert.strictEqual(studio.ss._bcEvents, undefined, 'the detector stays unprimed until the chain resolves');
+        // Later terminal proof announces the resumed part (live-notify SSE wake). The refreshed snapshot resolves the
+        // predecessor's remembered desktop; the fresh phone studio now reports the cross-resume switch.
+        state.stream.broadcast_id = 42;
+        state.stream.broadcast_device = 'desktop';
+        state.stream.broadcast_device_pending = false;
+        studio.onLive({ stream_id: 44, broadcast_id: 42 });
+        await flush();
+        assert.strictEqual(studio.acceptedEvents.length, 1, 'proof arrival produces the promised cross-resume switch');
+        assert.deepStrictEqual({
+            kind: studio.acceptedEvents[0].kind, from: studio.acceptedEvents[0].from_device,
+            to: studio.acceptedEvents[0].device, orientation: studio.acceptedEvents[0].orientation,
+        }, { kind: 'device', from: 'desktop', to: 'phone', orientation: 'portrait' });
+        assert.strictEqual(studio.devicePosts.length, 1, 'the resolved baseline saves the current phone device');
+        assert.strictEqual(state.stream.broadcast_device, 'phone');
+        assert.strictEqual(studio.ss.streamData.broadcast_device, 'phone');
+    }
+    {
+        // A switch detected while the active part is not writable yet gets 409. The later proof wake retries the
+        // rejected event and the baseline write instead of silently dropping the switch.
+        const state = { stream: { id: 45, managed_stream_id: 7, protocol: 'webrtc', broadcast_id: 42, broadcast_device: 'desktop', broadcast_device_pending: false }, writable: false };
+        const studio = asyncStudio(state.stream, {
+            ...PHONE,
+            server: {
+                fetch(url, opts, logs) {
+                    logs.calls.push(url);
+                    if (url === '/api/streams/45/broadcast-device') {
+                        const body = JSON.parse(opts.body);
+                        logs.devicePosts.push(body);
+                        if (!state.writable) return Promise.resolve({ ok: false, status: 409 });
+                        state.stream.broadcast_device = body.device;
+                        return Promise.resolve({ ok: true });
+                    }
+                    if (url === '/api/streams/45/broadcast-event') {
+                        const body = JSON.parse(opts.body);
+                        logs.eventPosts.push(body);
+                        if (!state.writable) return Promise.resolve({ ok: false, status: 409 });
+                        logs.acceptedEvents.push(body);
+                        return Promise.resolve({ ok: true });
+                    }
+                    return Promise.resolve({ ok: true });
+                },
+            },
+        });
+        studio.observe(studio.ss);
+        await flush();
+        assert.strictEqual(studio.eventPosts.length, 1, 'the detected switch was posted before the part became writable');
+        assert.strictEqual(studio.acceptedEvents.length, 0, 'the first post was rejected with 409');
+        assert.strictEqual(studio.devicePosts.length, 1, 'the baseline write was also rejected with 409');
+        assert.strictEqual(studio.ss.streamData.broadcast_device, 'desktop', 'no rejected baseline write is treated as saved');
+        state.writable = true;
+        studio.onLive({ stream_id: 45, broadcast_id: 42 });
+        await flush();
+        assert.strictEqual(studio.acceptedEvents.length, 1, 'the proof wake retries the rejected switch event');
+        assert.strictEqual(studio.eventPosts.length, 2, 'exactly one retry carried the rejected switch');
+        assert.deepStrictEqual({ from: studio.acceptedEvents[0].from_device, to: studio.acceptedEvents[0].device }, { from: 'desktop', to: 'phone' });
+        assert.strictEqual(studio.devicePosts.length, 2, 'the proof wake also retries the rejected baseline write');
+        assert.strictEqual(state.stream.broadcast_device, 'phone');
+        assert.strictEqual(studio.ss.streamData.broadcast_device, 'phone');
+    }
+
+}
+
 // Server module shares the vocabulary and rate limit
 const srv = require('../server/streaming/broadcast-events');
 assert.deepStrictEqual(srv.normalize({ kind: 'reconnect', gap_s: 25, timestamp: '2026-12-17T10:00:00.000Z' }),
@@ -183,3 +304,4 @@ assert.ok(/Attribution is the verified stream owner/.test(routes) && /event\.nam
 assert.ok(/const at = Date\.now\(\);\s*event\.timestamp = new Date\(at\)\.toISOString\(\);/.test(routes), 'the switch record uses server time, not the browser clock');
 
 console.log('broadcast-events: device/orientation/source/reconnect detection, both events in one observe, server-side handoff within one show, no leak to a new show on the same slot, server time, rate limit and server validation');
+verifyProofPendingScenarios().catch((e) => { console.error(e); process.exit(1); });

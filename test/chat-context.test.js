@@ -438,7 +438,7 @@ const waitFor = async (pred, what, ms = 3000) => {
         })).lastInsertRowid);
         const pendingId = await createOrdinary('Waiting for first media');
         // publication-proof: a stamp equal to the start is the ingest's (an RTMP publish stamps both in one second)
-        // unless migration 0058 copied it; 0076 tells the two apart from 0058's ledger time.
+        // unless migration 0058 copied it; 0080 tells the two apart from 0058's ledger time.
         const sameSecondId = await createOrdinary('Media in the first second');
         await db.run('UPDATE streams SET media_seen_at = started_at WHERE id = ?', [sameSecondId]);
         // Streams from before 0058 (production applied it 12-17): its copy is no evidence, Live's own audio capture is.
@@ -452,12 +452,12 @@ const waitFor = async (pred, what, ms = 3000) => {
         const legacyHeardId = await createLegacy('Old stream Live heard');
         const legacySoundId = await createLegacy('Old stream with only sound');
         const legacyTitledId = await createLegacy('Old placeholder with a title edit');
-        const migration0076 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0076_stream_media_seen_copied.sql'), 'utf8')
+        const migration0080 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0080_stream_media_seen_copied.sql'), 'utf8')
             .replace(/^--.*$/gm, '').split(';').map((q) => q.trim()).filter(Boolean);
-        for (const q of migration0076) await db.run(q);
+        for (const q of migration0080) await db.run(q);
         const copied = await db.all('SELECT id, media_seen_copied FROM streams WHERE id IN (?, ?, ?)', [streamId, sameSecondId, legacyId]);
         assert.deepStrictEqual(Object.fromEntries(copied.map((r) => [Number(r.id), r.media_seen_copied])),
-            { [streamId]: false, [sameSecondId]: false, [legacyId]: true }, '0076 marks only the rows 0058 copied');
+            { [streamId]: false, [sameSecondId]: false, [legacyId]: true }, '0080 marks only the rows 0058 copied');
         await db.addTimelineEvents([
             { stream_id: legacyHeardId, kind: 'speech', start_sec: 12, end_sec: 14, text: 'hello chat' },
             { stream_id: legacySoundId, kind: 'sound', start_sec: 30, label: 'Music' },
@@ -504,6 +504,58 @@ const waitFor = async (pred, what, ms = 3000) => {
         const byActiveId = new Map(activeArchive.map((r) => [Number(r.id), Number(r.archive_public)]));
         assert.deepStrictEqual(archiveCases.map((id) => byActiveId.get(id)), archiveExpected, 'active and recently ended reads apply the same eligibility');
         assert.strictEqual((await call('GET', '/internal/chat-context/streams/999999', { token: READ })).body.stream, null, 'a missing stream is not confirmed');
+        // Unlisted (OpenVibe.Live#1884): every stream is still answered (rooms, relays and read aloud need it), and each
+        // row says whether its slot is unlisted, so Chat's public places can leave it out. A stream on no slot is listed.
+        {
+            assert.strictEqual(s.stream.unlisted, 0, 'a stream on a listed slot is listed');
+            const hider = await mkUser('hider', 'streamer');
+            const slot = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'quiet', 'Quiet', 'sk_quiet') RETURNING id", [hider])).lastInsertRowid);
+            // rtmp, so the session still classifies as an ordinary broadcast once its slot is deleted (archive_public below).
+            const hidden = Number((await db.createStream({ user_id: hider, managed_stream_id: slot, title: 'By link only', protocol: 'rtmp' })).lastInsertRowid);
+            await fixtureMedia(hidden);
+            const read = async () => {
+                const one = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+                const page = (await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0];
+                const live = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows.find((r) => r.id === hidden);
+                const ms = (await call('GET', `/internal/chat-context/managed-streams?after_id=${slot - 1}&limit=1`, { token: READ })).body.rows[0];
+                assert.ok(live, 'an unlisted stream stays in the live rows: its room and relays keep working');
+                assert.ok(!('stream_key' in ms), 'the slot projection carries no stream key');
+                return [one.stream.unlisted, one.managed_stream.unlisted, page.unlisted, live.unlisted, ms.unlisted];
+            };
+            // The chat archive is public: an unlisted stream's chat is not in it, on any of the three reads.
+            const archived = async () => {
+                const one = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body.stream;
+                const page = (await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0];
+                const live = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows.find((r) => r.id === hidden);
+                return [one.archive_public, page.archive_public, live.archive_public];
+            };
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'a listed slot reads 0 everywhere');
+            assert.deepStrictEqual(await archived(), [1, 1, 1], 'a listed, published stream is in the chat archive');
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [1, 1, 1, 1, 1], 'the slot switched to unlisted reads 1 at once, on the stream it already runs too');
+            assert.deepStrictEqual(await archived(), [0, 0, 0], 'an unlisted stream is not in the public chat archive');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body.stream.unlisted, 0, 'another slot is untouched');
+            await db.run('UPDATE managed_streams SET unlisted = false WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'switched back, it is listed again');
+            assert.deepStrictEqual(await archived(), [1, 1, 1], 'switched back, its chat is archivable again');
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [hidden]);
+            // The slot deleted while unlisted (migration 0079): its past session stays unlisted, it does not come back as
+            // listed; a listed slot deleted leaves its session listed.
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            const open = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'open', 'Open', 'sk_open') RETURNING id", [hider])).lastInsertRowid);
+            const shown = Number((await db.createStream({ user_id: hider, managed_stream_id: open, title: 'For all', protocol: 'rtmp' })).lastInsertRowid);
+            await fixtureMedia(shown);
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [shown]);
+            await db.deleteManagedStream(slot, hider); await db.deleteManagedStream(open, hider);
+            const gone = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+            assert.deepStrictEqual([gone.stream.managed_stream_id, gone.managed_stream], [null, null], 'the slot is gone');
+            assert.strictEqual(gone.stream.unlisted, 1, 'a deleted unlisted slot leaves its session unlisted');
+            assert.strictEqual(gone.stream.archive_public, 0, 'a deleted unlisted slot keeps its session out of the chat archive');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0].unlisted, 1);
+            const shownGone = (await call('GET', `/internal/chat-context/streams/${shown}`, { token: READ })).body.stream;
+            assert.strictEqual(shownGone.unlisted, 0, 'a deleted listed slot leaves its session listed');
+            assert.strictEqual(shownGone.archive_public, 1, 'a deleted listed slot leaves its published rtmp session in the chat archive');
+        }
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them
         // locally; Live answers only the channel row and the language it owns.

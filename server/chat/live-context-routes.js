@@ -12,8 +12,8 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id   (rows carry archive_public computed from actual public publication: unpublished OpenRestream reservations, private/unlisted agent streams, withdrawn accounts and rows with no publication evidence (first media, a signed binding, or speech/sound Live heard) are 0; active/ended public streams with that evidence are 1)
- *   GET  /managed-streams?after_id&limit, /channels?after_id&limit, /channels/by-user/:userId
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id (every stream; each row says unlisted 1/0, and carries archive_public computed from actual public publication: unpublished OpenRestream reservations, private/unlisted agent streams, unlisted slots and their kept sessions, withdrawn accounts and rows with no publication evidence (first media, a signed binding, or speech/sound Live heard) are 0; active/ended listed public streams with that evidence are 1)
+ *   GET  /managed-streams?after_id&limit (unlisted 1/0), /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
  *   GET  /bans?version                       → { version, bans } | { version, unchanged: true }
@@ -59,6 +59,8 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
 const ARCHIVE_PUBLIC_SQL = `CASE WHEN
     NOT EXISTS (SELECT 1 FROM stream_openre_reservations r WHERE r.stream_id = s.id AND r.published_at IS NULL)
     AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id AND u.deleted_at IS NULL AND u.is_banned = 0 AND u.is_test = 0)
+    -- An unlisted slot (0078), or the kept switch of a deleted one (0079), is told to nobody: its chat is not archived.
+    AND ${db.listedSql('s')}
     AND (
         EXISTS (SELECT 1 FROM stream_openre_reservations r
                 WHERE r.stream_id = s.id AND ov_ts(r.published_at) IS NOT NULL)
@@ -66,7 +68,7 @@ const ARCHIVE_PUBLIC_SQL = `CASE WHEN
                    WHERE os.stream_id = s.id AND os.managed_stream_id = s.managed_stream_id
                      AND os.state IN ('live', 'ended', 'failed') AND ov_ts(os.confirmed_at) IS NOT NULL)
         -- The ingest's first-media stamp, even in the second the stream started (an RTMP publish stamps both).
-        -- Migration 0058 copied started_at into older rows: 0076 marks that copy, and a copy is not evidence.
+        -- Migration 0058 copied started_at into older rows: 0080 marks that copy, and a copy is not evidence.
         OR (s.media_seen_at IS NOT NULL AND s.media_seen_copied IS FALSE)
         -- Older streams keep their history when Live's own audio capture heard them: timeline-job writes
         -- speech and sound rows only from the stream's media, decoded on the server.
@@ -92,9 +94,13 @@ const ARCHIVE_PUBLIC_SQL = `CASE WHEN
         )
     )
  THEN 1 ELSE 0 END`;
-const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.broadcast_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;
-
-const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at FROM managed_streams';
+// broadcast_id joins resumed stream parts into one broadcast; Chat's event chain needs it.
+// unlisted (1/0, migration 0078) is the slot's switch, read fresh on every row, and kept on its sessions when an unlisted
+// slot is deleted (0079): the rooms, relays and read aloud keep every stream, and Chat's public places (the count, the
+// cards, the room list, its page, llms.txt) leave out a 1.
+const STREAM_SQL = `SELECT s.id, s.user_id, s.channel_id, s.managed_stream_id, s.broadcast_id, s.title, s.is_live, s.started_at, s.ended_at, s.created_at,
+        CASE WHEN ${db.listedSql('s')} THEN 0 ELSE 1 END AS unlisted, ${ARCHIVE_PUBLIC_SQL} AS archive_public FROM streams s`;
+const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at, CASE WHEN unlisted THEN 1 ELSE 0 END AS unlisted FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 
 /** The chat projection of a user row (no secrets: no email, password, stream key, balances). */
