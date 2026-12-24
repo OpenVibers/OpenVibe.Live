@@ -130,7 +130,9 @@ camera into the picture as before, so restreams show it too.
 API: `GET`/`PUT /api/streams/managed/:id/pips` (`{ pips: [{ source_msid, x, y, w, muted }] }`, fractions of the
 player), `GET /api/streams/pip-sources?username=` (a streamer's slots; another streamer's unlisted slots are not
 among them, cannot be picked by number, and one picked before it was unlisted no longer shows), and
-`GET /api/streams/:id/pips` (a live stream's PIPs now). The stream objects carry `pip_overlays`.
+`GET /api/streams/:id/pips` (a live stream's PIPs now; for a named unlisted slot's stream, like `/:id/health`,
+`/:id/history`, `GET /api/streams/:id` and `/channel/:username/resolve/:ref`, only by `?slot=<its name>`, or for its
+streamer and staff). The stream objects carry `pip_overlays`.
 
 ### Viewer counts across platforms
 A live stream's viewers are counted wherever it goes out (`server/streaming/viewer-places.js`): OpenVibe itself (the

@@ -1848,6 +1848,13 @@ router.get('/channel/:username/resolve/:ref', optionalAuth, async (req, res) => 
         // Resolve the ref to a managed stream
         const managed = await db.getManagedStreamByIdOrSlug(channel.user_id, ref);
         if (!managed) return res.status(404).json({ error: 'Managed stream not found' });
+        // An unlisted slot answers its streamer (or staff), or a ref that opens it: its name, or its number while it has
+        // none. Its number counts up, so answering by it would tell the name (and the live stream) to anyone counting.
+        if (managed.unlisted
+            && !(req.user && (Number(req.user.id) === Number(managed.user_id) || require('../auth/permissions').isStaff(req.user)))
+            && !db.unlistedSlotOpens(managed, ref)) {
+            return res.status(404).json({ error: 'Managed stream not found' });
+        }
 
         // Find a live session linked to this managed stream
         const liveStreams = await db.getLiveStreamsByUserId(channel.user_id);
@@ -2479,11 +2486,22 @@ router.post('/managed/:id/openre-recording', requireAuth, async (req, res) => {
 // viewer cannot see is listed without its VOD.
 // A live stream's PIPs now (attachPips), for a player already showing it: it asks again every 30 s, so a PIP whose
 // stream goes live later appears, and one that ends goes.
+// A stream's number counts up: one of a named unlisted slot is read by its streamer (or staff), or by a read that names
+// the slot (?slot=<name>), never by the number alone, which would tell its name, its PIPs and its parts. `stream` needs
+// user_id, managed_stream_id, unlisted and managed_stream_slug. GET /:id, /:id/pips, /:id/health and /:id/history.
+function unlistedStreamClosed(req, stream) {
+    return !!(stream && stream.unlisted && db.unlistedNamed({ slug: stream.managed_stream_slug })
+        && !(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)))
+        && !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80)));
+}
+const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug
+    FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ?`;
 router.get('/:id/pips', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get('SELECT id, managed_stream_id, is_live FROM streams WHERE id = ?', [id]) : null;
-    if (!stream) return res.status(404).json({ error: 'Stream not found' });
-    res.set('Cache-Control', 'public, max-age=15');
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
+    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+    // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
+    res.set('Cache-Control', stream.unlisted ? 'private, max-age=15' : 'public, max-age=15');
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });
 
@@ -2492,8 +2510,8 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
 // the way in, which tracks the server receives, and the sound state; never a key, an address or a session id.
 router.get('/:id/health', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get('SELECT id, protocol, is_live FROM streams WHERE id = ?', [id]) : null;
-    if (!stream) return res.status(404).json({ error: 'Stream not found' });
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
+    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
     let ingest = stream.protocol || 'unknown';
     let tracks = null;
     if (stream.is_live && ['webrtc', 'browser', 'screen'].includes(stream.protocol)) {
@@ -2548,7 +2566,7 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
 router.get('/:id/history', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
-        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
         const history = require('./stream-history');
         const media = require('../media-client');
         const access = require('../media-proxy/access');
@@ -2589,13 +2607,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
         if (!stream) return res.status(404).json({ error: 'Stream not found' });
-        // A stream's number counts up: one of a named unlisted slot is read by its streamer (or staff), or by a read that
-        // names the slot (?slot=<name>), never by the number alone, which would tell its name and play it.
-        if (stream.unlisted && db.unlistedNamed({ slug: stream.managed_stream_slug })
-            && !(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)))
-            && !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80))) {
-            return res.status(404).json({ error: 'Stream not found' });
-        }
+        if (unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
 
         // Read the key before redacting it: the JSMPEG relay channel is addressed by the slot key,
         // and deleting it first sent slot-keyed JSMPEG streams to the account-key channel.
