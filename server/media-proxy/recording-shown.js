@@ -1,0 +1,96 @@
+'use strict';
+/**
+ * recording-shown.js: may everyone see a frame, a title or words taken from a recording right now?
+ *
+ * A row Live wrote earlier (an AI moment, an auto-clip, an after-show recap) keeps the visibility its recording had
+ * when the row was written. The recording can turn private later. So each place that shows such a row asks here,
+ * and this asks OpenVibe.Media what the recording's audience is now.
+ *
+ *   vodsShown(ids, { unknown }) → Set of the VOD ids that are public now; `unknown`, a Set, is given the ids Media
+ *                             could not be asked about (an error, a timeout or an empty answer; a 404 is an answer,
+ *                             deleted), for a caller that may not act on "not shown" alone
+ *   vodShown(id)            → true when that one VOD is public now
+ *   streamShown(id, extra)  → true when the stream's replay was not taken down and every recording part Live knows of
+ *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now,
+ *                             and hidden-streams.js does not count it among the streamer's hidden streams
+ *
+ * Closed when unknown: private, link-only, people-only, deleted, an error, a timeout or a stream with no known
+ * recording all answer "not shown". Each answer is kept 60 s (an error 10 s), and the same lookup made twice at
+ * once is asked once.
+ */
+const db = require('../db/database');
+const media = require('../media-client');
+const { isPublic } = require('./lookups');
+
+const KEEP_MS = 60_000;
+const KEEP_ERROR_MS = 10_000;
+const LOOKUP_MS = 3000;
+const MAX_KEPT = 2000;
+const AT_ONCE = 6;
+
+const kept = new Map();   // vod id → { at, ttl, promise }
+
+const vodIdOf = (v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+};
+
+function ask(id) {
+    const hit = kept.get(id);
+    if (hit && Date.now() - hit.at < hit.ttl) return hit.promise;
+    const entry = { at: Date.now(), ttl: KEEP_MS, promise: null };
+    // null: not known (vodsShown counts it not shown, and names it in `unknown`). A 200 with no recording in it (its body
+    // never came) is not known either. Media's 404 is an answer: Live's key sees every recording of its own, private ones
+    // too, so the id is gone (deleted), as final as "private" (2026-12-24 review: read as unknown, it left the overview
+    // job never stamping a streamer whose one public note pointed at a deleted recording).
+    const unknownNow = () => { entry.ttl = KEEP_ERROR_MS; return null; };
+    entry.promise = media.getVod(id, { timeoutMs: LOOKUP_MS }).then(
+        (v) => (v && vodIdOf(v.id) === id ? isPublic(v) : unknownNow()),
+        (err) => (err && (err.status === 404 || err.status === 410) ? false : unknownNow()),
+    );
+    kept.delete(id);
+    kept.set(id, entry);
+    if (kept.size > MAX_KEPT) kept.delete(kept.keys().next().value);
+    return entry.promise;
+}
+
+async function vodsShown(ids, { unknown = null } = {}) {
+    const list = [...new Set((Array.isArray(ids) ? ids : []).map(vodIdOf))];
+    const shown = new Set();
+    if (list.includes(null)) list.splice(list.indexOf(null), 1);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(AT_ONCE, list.length) }, async () => {
+        while (next < list.length) {
+            const id = list[next++];
+            const answer = await ask(id);
+            if (answer) shown.add(id);
+            else if (answer === null && unknown) unknown.add(id);
+        }
+    }));
+    return shown;
+}
+
+async function vodShown(id) {
+    const n = vodIdOf(id);
+    return n != null && (await vodsShown([n])).has(n);
+}
+
+async function streamShown(streamId, extra = []) {
+    const sid = vodIdOf(streamId);
+    if (sid == null) return false;
+    let ids;
+    try {
+        const stream = await db.get('SELECT id, replay_removed_at FROM streams WHERE id = ?', [sid]);
+        if (!stream || stream.replay_removed_at) return false;
+        const parts = await db.all("SELECT DISTINCT vod_id FROM stream_history WHERE stream_id = ? AND kind = 'part' AND vod_id IS NOT NULL", [sid]);
+        ids = [...new Set([...(parts || []).map((p) => vodIdOf(p.vod_id)), ...extra.map(vodIdOf)].filter((n) => n != null))];
+    } catch { return false; }
+    if (!ids.length) return false;
+    const shown = await vodsShown(ids);
+    // Media may know a recording of this stream that Live's history does not (hidden-streams.js asks it for all of them).
+    return ids.every((n) => shown.has(n)) && !(await require('./hidden-streams').isHidden(sid).catch(() => true));
+}
+
+function _reset() { kept.clear(); }
+
+module.exports = { vodsShown, vodShown, streamShown, KEEP_MS, _reset };
