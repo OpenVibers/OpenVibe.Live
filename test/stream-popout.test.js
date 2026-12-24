@@ -25,7 +25,7 @@ const response = () => ({ headers: {}, statusCode: 200, set(k, v) { this.headers
     const bySlug = response();
     await embed.popout({ params: { username: 'alex', slot: 'adeept' } }, bySlug);
     assert.strictEqual(bySlug.statusCode, 200);
-    assert.match(bySlug.body, /data-ov-popout="\{&quot;username&quot;:&quot;alex&quot;,&quot;slotId&quot;:265,&quot;label&quot;:&quot;@alex\/adeept&quot;\}"/, 'the slot by its slug');
+    assert.match(bySlug.body, /data-ov-popout="\{&quot;username&quot;:&quot;alex&quot;,&quot;slotId&quot;:265,&quot;slotRef&quot;:&quot;adeept&quot;,&quot;label&quot;:&quot;@alex\/adeept&quot;\}"/, 'the slot by its slug');
     assert.match(bySlug.body, /<title>Adeept · OpenVibe Live<\/title>/);
     const scripts = [...bySlug.body.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
     assert.deepStrictEqual(scripts, ['/js/dvr-time.js', '/js/stream-player.js', '/js/stream-popout.js'], 'the bar\'s time model, the player and the popout, no chat and no page script');
