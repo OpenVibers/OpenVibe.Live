@@ -8,6 +8,7 @@
  * its number, and the channel's AI Timeline listed the numbers. Every public reader of those rows asks here first.
  *
  *   forUser(userId)     → { hidden: Set<stream id>, complete }   complete is false when Media did not answer: show nothing
+ *   overviewFor(userId) → the stored AI overview of the person, or null while it may still tell of a stream that is hidden now
  *   isHidden(streamId)  → true when nothing of that stream may be shown to everybody (also when it cannot be known)
  *
  * Hidden: the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
@@ -23,11 +24,12 @@ const kept = new Map();   // user id → { at, value, asking }
 
 const idOf = (v) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : null; };
 
+// include_parts: a stream whose broadcaster reconnected has one recording a part, and a list shows only the first unless asked.
 async function read(userId) {
     const open = new Map();   // recording id → public now
     const hidden = new Set();
     for (let offset = 0; offset < MAX_ROWS; offset += PAGE) {
-        const r = await media.listVods({ user_id: userId, include_private: 1, include_recording: 1, limit: PAGE, offset }, { timeoutMs: 5000 });
+        const r = await media.listVods({ user_id: userId, include_private: 1, include_recording: 1, include_parts: 1, limit: PAGE, offset }, { timeoutMs: 5000 });
         const rows = r && Array.isArray(r.vods) ? r.vods : (Array.isArray(r) ? r : null);
         if (!rows) throw new Error('Media answered without a list');
         for (const v of rows) {
@@ -70,6 +72,28 @@ async function isHidden(streamId) {
     return !complete || hidden.has(sid);
 }
 
+/**
+ * The overview everybody reads is written from what everybody may watch (ai/ai-analysis.js keeps in `sources.without` which
+ * streams it left out). One written before a stream was hidden is withheld and asked for again: the job takes it next.
+ */
+const askedAgain = new Map();   // user id → when
+async function overviewFor(userId) {
+    const row = await db.getStreamerOverview(userId);
+    if (!row) return null;
+    const { hidden, complete } = await forUser(userId);
+    if (!complete) return null;
+    if (!hidden.size) return row;
+    let left = null;
+    try { left = JSON.parse(row.sources || '{}').without; } catch { /* an old row */ }
+    if (Array.isArray(left)) { const out = new Set(left.map(Number)); if ([...hidden].every((id) => out.has(id))) return row; }
+    if (Date.now() - (askedAgain.get(Number(userId)) || 0) > STALE_MS) {
+        askedAgain.set(Number(userId), Date.now());
+        if (askedAgain.size > MAX_KEPT) askedAgain.delete(askedAgain.keys().next().value);
+        await db.run("UPDATE streamer_overviews SET generated_at = '2000-01-01 00:00:00' WHERE user_id = ?", [userId]).catch(() => { /* the 12 h pass takes it */ });
+    }
+    return null;
+}
+
 /** Express: a picture under /data/ai-moments/<stream>/… leaves with its stream. */
 async function pictureGate(req, res, next) {
     const m = /^\/(\d+)\//.exec(req.path);
@@ -78,4 +102,4 @@ async function pictureGate(req, res, next) {
     return res.status(404).end();
 }
 
-module.exports = { forUser, isHidden, pictureGate, _reset: () => kept.clear() };
+module.exports = { forUser, isHidden, overviewFor, pictureGate, _reset: () => { kept.clear(); askedAgain.clear(); } };

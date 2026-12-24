@@ -148,7 +148,7 @@ async function generateStreamerOverview(userId) {
             // The card's own line (OpenVibe.AI #466); kept only when it passes channel-line.js humanLine.
             line: o && typeof o.line === 'string' ? o.line.slice(0, 140) : null,
             model: 'openvibe-ai',
-            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length }),
+            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, without: [...shown.hidden] }),
         });
     } catch (e) { console.warn('[AI] overview store failed:', e.message); }
     return overview;

@@ -1414,13 +1414,13 @@ async function getAiUsageSummary(days = 30) {
 
 // Memories across ALL of a streamer's streams (for the per-streamer AI overview + explorer).
 /** Newest first. `without`: stream ids to leave out (media-proxy/hidden-streams.js), so private streams never use up the limit. */
+const _notIn = (without) => { const ids = [...without].map(Number).filter(Number.isSafeInteger); return ids.length ? ` AND stream_id NOT IN (${ids.join(',')})` : ''; };
 async function getStreamMemoriesByUser(userId, limit = 60, { without = [] } = {}) {
-    const ids = [...without].map(Number).filter(Number.isSafeInteger);
-    return await all(`SELECT * FROM stream_memories WHERE user_id = ?${ids.length ? ` AND stream_id NOT IN (${ids.join(',')})` : ''} ORDER BY created_at DESC LIMIT ?`, [userId, limit]);
+    return await all(`SELECT * FROM stream_memories WHERE user_id = ?${_notIn(without)} ORDER BY created_at DESC LIMIT ?`, [userId, limit]);
 }
 // Total AI "events" (captured memory moments) for a user — powers the AI Timeline tab badge.
-async function countStreamMemoriesByUser(userId) {
-    try { return (await get('SELECT COUNT(*) AS count FROM stream_memories WHERE user_id = ?', [userId]))?.count || 0; }
+async function countStreamMemoriesByUser(userId, { without = [] } = {}) {
+    try { return (await get(`SELECT COUNT(*) AS count FROM stream_memories WHERE user_id = ?${_notIn(without)}`, [userId]))?.count || 0; }
     catch { return 0; }
 }
 

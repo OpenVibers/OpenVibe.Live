@@ -39,9 +39,10 @@ const db = require('../server/db/database');
     };
     const ids = {
         open: await stream('OPEN', 71), closed: await stream('CLOSED', 72), link: await stream('LINK ONLY', 73), people: await stream('FOR PEOPLE', 74), gone: await stream('DELETED', 75),
-        taken: await stream('TAKEN DOWN', 76), mixed: await stream('TWO PARTS', 77), early: await stream('BEFORE HISTORY'), never: await stream('NEVER RECORDED'), live: await stream('LIVE NOW', 79),
+        joined: await stream('RECONNECTED', 80), taken: await stream('TAKEN DOWN', 76), mixed: await stream('TWO PARTS', 77), early: await stream('BEFORE HISTORY'), never: await stream('NEVER RECORDED'), live: await stream('LIVE NOW', 79),
     };
     await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 600, 900, 78)", [ids.mixed]);
+    await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 600, 900, 81)", [ids.joined]);
     await db.run('UPDATE streams SET replay_removed_at = ov_now() WHERE id = ?', [ids.taken]);
     await db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [ids.live]);
 
@@ -49,12 +50,13 @@ const db = require('../server/db/database');
     const media = require('../server/media-client');
     const vod = (id, streamId, visibility, extra = {}) => ({ id, user_id: 61, stream_id: streamId, visibility, is_public: visibility === 'public', status: 'ready', ...extra });
     let rows = [vod(71, ids.open, 'public'), vod(72, ids.closed, 'private'), vod(73, ids.link, 'unlisted'), vod(74, ids.people, 'public', { audience: 'people' }), vod(76, ids.taken, 'public'),
-        vod(77, ids.mixed, 'public'), vod(78, ids.mixed, 'private'), vod(70, ids.early, 'private'), vod(79, ids.live, 'private', { is_recording: true })];
+        vod(77, ids.mixed, 'public'), vod(78, ids.mixed, 'private', { part_of: 77 }), vod(80, ids.joined, 'public'), vod(81, ids.joined, 'public', { part_of: 80 }), vod(70, ids.early, 'private'), vod(79, ids.live, 'private', { is_recording: true })];
     let down = false, asked = 0;
     media.listVods = async (q = {}) => {
         if (q.include_private) asked++;
         if (down) throw new media.MediaApiError('Media unreachable', 0);
-        const list = rows.filter((v) => (q.include_private || v.visibility === 'public') && (!q.stream_id || v.stream_id === Number(q.stream_id)));
+        // Like Media: a joined recording is one row, its first part, unless the parts are asked for.
+        const list = rows.filter((v) => (q.include_parts || !v.part_of) && (q.include_private || v.visibility === 'public') && (!q.stream_id || v.stream_id === Number(q.stream_id)));
         return { vods: list.slice(Number(q.offset) || 0, (Number(q.offset) || 0) + (Number(q.limit) || 50)), total: list.length };
     };
     media.getVod = async (id) => rows.find((v) => v.id === Number(id)) || null;
@@ -67,12 +69,12 @@ const db = require('../server/db/database');
     const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
     const get = async (p) => { const r = await fetch(`http://127.0.0.1:${server.address().port}${p}`); return { status: r.status, text: await r.text(), cache: r.headers.get('cache-control') }; };
 
-    const SHOWN = ['open', 'never', 'live'], HIDDEN = ['closed', 'link', 'people', 'gone', 'taken', 'mixed', 'early'];
+    const SHOWN = ['open', 'joined', 'never', 'live'], HIDDEN = ['closed', 'link', 'people', 'gone', 'taken', 'mixed', 'early'];
     assert.deepStrictEqual([...(await hidden.forUser(61)).hidden].sort((a, b) => a - b), HIDDEN.map((k) => ids[k]).sort((a, b) => a - b), 'private, link, people, deleted, taken down, one private part, from before the history');
 
     const timeline = JSON.parse((await get('/api/chat-ai/timeline/erin')).text);
     assert.deepStrictEqual(timeline.sessions.map((s) => s.id).sort((a, b) => a - b), SHOWN.map((k) => ids[k]).sort((a, b) => a - b));
-    assert.deepStrictEqual([timeline.index.length, timeline.sessionCount, timeline.momentCount], [3, 3, 3], 'the counts tell nothing either');
+    assert.deepStrictEqual([timeline.index.length, timeline.sessionCount, timeline.momentCount], [4, 4, 4], 'the counts tell nothing either');
     const card = await get('/api/chat-ai/user/61');
     for (const name of ['CLOSED', 'LINK ONLY', 'FOR PEOPLE', 'DELETED', 'TAKEN DOWN', 'TWO PARTS', 'BEFORE HISTORY']) assert.ok(!card.text.includes(name) && !JSON.stringify(timeline).includes(name), name);
     for (const key of HIDDEN) {
@@ -87,8 +89,21 @@ const db = require('../server/db/database');
     assert.strictEqual((await get('/api/chat-ai/transcript/999999')).status, 404, 'an unknown stream');
 
     // The public overview is written from what everybody may watch.
-    const seen = (await db.getStreamMemoriesByUser(61, 3, { without: (await hidden.forUser(61)).hidden })).map((m) => m.stream_id).sort((a, b) => a - b);
+    const seen = (await db.getStreamMemoriesByUser(61, 4, { without: (await hidden.forUser(61)).hidden })).map((m) => m.stream_id).sort((a, b) => a - b);
     assert.deepStrictEqual(seen, SHOWN.map((k) => ids[k]).sort((a, b) => a - b), 'private ones do not use up the limit');
+
+    assert.strictEqual(await db.countStreamMemoriesByUser(61, { without: (await hidden.forUser(61)).hidden }), 4, 'nor does the tab\'s number');
+
+    // An overview written before is withheld until it is written again without them, and again when one more goes private.
+    await db.upsertStreamerOverview(61, { overview: 'Erin talks about CLOSED things at home.', sources: JSON.stringify({ memories: 9 }) });
+    assert.strictEqual(await hidden.overviewFor(61), null, 'written when nobody asked');
+    assert.ok(String((await db.getStreamerOverview(61)).generated_at).startsWith('2000-01-01'), 'the job takes it next');
+    assert.ok(!(await get('/api/chat-ai/user/61')).text.includes('CLOSED things') && !(await get('/api/chat-ai/timeline/erin')).text.includes('CLOSED things'));
+    const left = [...(await hidden.forUser(61)).hidden];
+    await db.upsertStreamerOverview(61, { overview: 'Erin plays games with friends.', sources: JSON.stringify({ without: left }) });
+    assert.ok((await hidden.overviewFor(61)).overview.includes('plays games') && (await get('/api/chat-ai/user/61')).text.includes('plays games'));
+    await db.upsertStreamerOverview(61, { overview: 'Erin plays games with friends.', sources: JSON.stringify({ without: left.slice(1) }) });
+    assert.strictEqual(await hidden.overviewFor(61), null, 'one more is hidden than it left out');
 
     // Going private takes effect though the timeline itself is kept 15 minutes; one minute's answers cost one question.
     asked = 0;
