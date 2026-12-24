@@ -1922,6 +1922,9 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
     display: grid; grid-template-rows: minmax(2.6em, auto) 24px; align-items: center;
     font-size: 15px; margin: 0 auto 16px; max-width: 56ch;
 }
+/* A longer activity can now use the same 60-character budget as first paint.
+   Keep the full wording without pushing Go live down on narrow screens. */
+#page-home .hero #hero-tagline-generated .hero-activity[data-compact] { font-size: .68em; }
 .hero .hero-quip {
     width: 100%; margin: 0; font-size: inherit; font-weight: 500; line-height: 1.3;
     color: var(--text-primary); overflow-wrap: anywhere; text-wrap: balance;
