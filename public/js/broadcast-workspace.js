@@ -2350,10 +2350,10 @@ async function _glPreviewStart(key) {
         _glPvLight(stream);
     } catch (err) {
         _glPv.failed = key;
-        // Preview was waiting for this camera: it did not open, so the button comes back now (the note says why).
-        if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
         const failedBox = document.getElementById('gl-preview');
         if (failedBox) failedBox.dataset.state = 'failed';
+        // Preview was waiting for this camera: it did not open, so the button comes back now (the note says why).
+        if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
         const note = document.getElementById('gl-pv-note');
         if (note) note.textContent = err && err.name === 'NotReadableError' ? 'Another app is using the camera. Close it, then try again.'
             : 'The camera did not open. Choose another camera or turn it on again.';
