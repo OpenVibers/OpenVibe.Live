@@ -167,6 +167,28 @@ const db = require('../server/db/database');
         assert.deepStrictEqual(titles((await get('/api/streams/channel/annie/live')).streams), ['Holiday screensaver']);
         assert.deepStrictEqual(await global(), { posted: true });
         assert.strictEqual((await events.envelopeFor('ended', screensaver)).payload.dataset_eligible, false, 'hidden for a while: in no public dataset, listed again or not');
+        // The slot deleted while unlisted (migration 0079): its sessions keep out of everything, they do not come back.
+        await db.updateManagedStream(saver, ann, { unlisted: true });
+        await db.run("UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?", [screensaver]);
+        await db.deleteManagedStream(saver, ann);
+        require('../server/media-proxy/hidden-streams').forget(ann);
+        assert.strictEqual((await db.get('SELECT managed_stream_id FROM streams WHERE id = ?', [screensaver])).managed_stream_id, null, 'the slot is gone');
+        assert.strictEqual(await db.isStreamUnlisted(screensaver), true, 'still unlisted');
+        assert.strictEqual((await db.getStreamById(screensaver)).unlisted, true);
+        assert.ok(!(await db.getRecentStreams(20)).some((s) => Number(s.id) === screensaver), 'who streamed lately');
+        assert.ok(!(await get('/api/streams/recently-online?limit=10')).streamers.some((s) => s.username === 'annie'), 'who streamed lately, over HTTP');
+        assert.ok(!(await db.getStreamTagUsage()).some((r) => String(r.tags).includes('annies-tag')), 'tags in use');
+        assert.strictEqual(await require('../server/media-proxy/hidden-streams').isHidden(screensaver), true, 'its AI words stay off the public pages');
+        assert.strictEqual(await events.envelopeFor('ended', screensaver), null, 'no public fact');
+        const after = await doc();
+        assert.ok(after === null || !after.body.includes('Holiday'), 'Search');
+        assert.strictEqual(await db.isStreamUnlisted(show), false, 'another stream is untouched');
+        // A session that went live between the "not live" check and the delete keeps out too: no global line, no AI.
+        await db.run('UPDATE streams SET is_live = 1, ended_at = NULL WHERE id = ?', [screensaver]);
+        assert.deepStrictEqual(await global(), { posted: false, why: 'unlisted' }, 'nobody is told');
+        assert.deepStrictEqual((await db.getListedStreams()).map((s) => Number(s.id)), [show], 'the AI jobs read the listed streams');
+        assert.ok(!(await db.getChannelLiveStreams(ann)).length, 'its channel is offline');
+        await db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE id = ?', [screensaver]);
         quiet('unlisted-streams: on no list, only at its own address, told to nobody, no AI; and back when listed again');
         process.exit(0);
     } finally { server.close(); }

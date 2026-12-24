@@ -26,7 +26,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
 
     /** The stream as it is now: live, 18+, banned, an agent slot. */
     async function current(streamId) {
-        return await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, COALESCE(ms.kind, 'normal') AS slot_kind, COALESCE(ms.unlisted, false) AS unlisted,
+        return await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, COALESCE(ms.kind, 'normal') AS slot_kind, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
                 u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw,
                 (SELECT min(la.subject_id) FROM linked_accounts la WHERE la.service = 'network' AND la.user_id = u.id HAVING count(*) = 1) AS subject_id
             FROM streams s
