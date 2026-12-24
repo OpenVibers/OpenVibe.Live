@@ -579,6 +579,21 @@ console.warn = () => {};
         await timers.shift()();
         assert.strictEqual(JSON.stringify(puts[0]), JSON.stringify({ settings: { powerchat_forward: true } }), 'the setting is saved');
         assert.strictEqual(els.get('aiv-local-sends').textContent, after.sentence, 'the words now name PowerChat');
+
+        // The switch itself, when the answer to a save gets lost: it shows what the server holds, and when nobody can say, that.
+        const box = els.get('aiv-local-only'), hold = { on: false }; let reads = 0;
+        sandbox.api = async (url, o) => {
+            if (o && o.method === 'PUT') { hold.on = o.body.settings.local_only; throw new Error('Failed to fetch'); }   // saved, the answer lost
+            reads++; if (reads > 1) throw new Error('Failed to fetch');
+            return { settings: {}, local_ai: { ...after, on: hold.on, sentence: `held ${hold.on}` } };
+        };
+        box.checked = false;
+        await sandbox.aivSetLocalOnly(box);
+        assert.deepStrictEqual([box.checked, els.get('aiv-local-sends').textContent, box.disabled], [false, 'held false', false], 'turned off and saved, the answer lost: shown off, never back on');
+        box.checked = true;
+        await sandbox.aivSetLocalOnly(box);
+        assert.strictEqual(box.indeterminate, true, 'nobody can say: neither on nor off');
+        assert.match(els.get('aiv-local-sends').textContent, /Not known right now/);
     }
 
     // ── An error is not "off": a config that cannot be read refuses every step.

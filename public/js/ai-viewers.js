@@ -68,7 +68,7 @@
     function renderLocal() {
         const la = _cfg && _cfg.local_ai; if (!la) return;
         const sends = $('aiv-local-sends'); if (sends) sends.textContent = la.sentence || '';
-        const box = $('aiv-local-only'); if (box) box.checked = !!la.on;
+        const box = $('aiv-local-only'); if (box) { box.checked = !!la.on; box.indeterminate = false; }
         const rests = $('aiv-local-rests'); if (rests) { rests.textContent = la.resting_sentence || ''; rests.hidden = !la.resting_sentence; }
         _aivToggleKeyMode();
     }
@@ -80,7 +80,13 @@
             _cfg = { ..._cfg, ...data };
             renderLocal(); renderStatus(data.status, data.budget);
             toast(on ? 'Nothing leaves this computer: jobs it cannot do are skipped' : 'AI viewer jobs may use the site again', 'success');
-        } catch (e) { box.checked = !on; toast(e.message || 'Save failed', 'error'); }
+        } catch (e) {
+            // The answer got lost, the save may not have: say what the server holds now, and when that cannot be read
+            // either, say so. A privacy switch never shows a guess.
+            toast(e.message || 'Save failed', 'error');
+            try { _cfg = { ..._cfg, ...await api('/ai-viewers/config') }; renderLocal(); }
+            catch { box.indeterminate = true; const s = $('aiv-local-sends'); if (s) s.textContent = 'Not known right now whether this is on. Reload the page to see it.'; }
+        }
         finally { box.disabled = false; }
     };
 
