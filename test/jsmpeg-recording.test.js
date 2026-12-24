@@ -224,6 +224,78 @@ const openChannel = async (relay, key) => {
         offPub.end();
         tap.destroyChannel(offKey);
 
+        // Picture on the video port, sound from a second publisher on the audio port that started 1 s later. Media's
+        // ffmpeg starts each port's bytes at 0 on its own, so both pulls must start at the same moment (as two live
+        // readers do), else the VOD's sound plays 1 s early. The clock moves on instead of a wait.
+        tap.recordingWantedFor = async () => true;
+        const realNow = Date.now;
+        let skew = 0;
+        Date.now = () => realNow() + skew;
+        try {
+            const syncKey = fixtureKey('sync');
+            const syncPorts = await openChannel(tap, syncKey);
+            const syncCh = tap.channels.get(syncKey);
+            const pub = (port) => {
+                const r = http.request({ host: '127.0.0.1', port, path: `/${syncKey}/640/480/`, method: 'POST', agent: false });
+                r.on('error', () => {});
+                return r;
+            };
+            const pic = pub(syncPorts.video);
+            const frame = fixture('mixed');
+            for (let i = 0; i < 3; i++) pic.write(frame);
+            assert.ok(await waitFor(() => syncCh.heads.video?.bytes === 3 * frame.length), 'the picture is kept');
+            skew += 1000;
+            const snd = pub(syncPorts.audio);
+            const beep = fixture('audio');
+            snd.write(beep);
+            assert.ok(await waitFor(() => syncCh.heads.audio?.bytes === beep.length), 'the sound is kept');
+            pic.write(frame);
+            assert.ok(await waitFor(() => syncCh.heads.video.bytes === 4 * frame.length));
+            skew += 500;
+            const syncSrc = tap.recordingSources(syncKey);
+            assert.ok(syncSrc.audioUrl, 'both ports are pulled');
+            const syncSince = Date.now();
+            const vPull = await get(syncPorts.video, `/${syncKey}/`);
+            const aPull = await get(syncPorts.audio, `/${syncKey}/`);
+            assert.ok(await waitFor(() => aPull.bytes === beep.length), 'the sound pull gets its whole head');
+            assert.ok(await waitFor(() => vPull.bytes >= frame.length));
+            assert.strictEqual(vPull.bytes, frame.length, 'the picture pull starts when the sound started, not 1 s before it');
+            const vFrom = tap.readerStartedAt(syncKey, syncSrc.url, syncSince);
+            const aFrom = tap.readerStartedAt(syncKey, syncSrc.audioUrl, syncSince);
+            assert.ok(vFrom >= aFrom && vFrom - aFrom < 500, `both pulls start at the same moment (picture ${vFrom - aFrom} ms after the sound)`);
+            assert.strictEqual(syncSrc.from, vFrom, 'recordingSources offers that start');
+            vPull.res.destroy();
+            aPull.res.destroy();
+            snd.end();
+
+            // A sound request older than HEAD_MS keeps no head: its pull starts now, so the picture's does too.
+            const sndHead = syncCh.heads.audio;
+            const late = pub(syncPorts.audio);
+            late.write(beep);
+            assert.ok(await waitFor(() => syncCh.heads.audio && syncCh.heads.audio !== sndHead && syncCh.heads.audio.bytes === beep.length));
+            skew += HEAD_MS + 1;
+            late.write(beep);
+            assert.ok(await waitFor(() => syncCh.heads.audio === null), 'the old sound head is dropped');
+            const pic2 = pub(syncPorts.video);
+            pic2.write(frame);
+            assert.ok(await waitFor(() => syncCh.heads.video?.bytes === frame.length), 'a new picture request is kept');
+            const lateSrc = tap.recordingSources(syncKey);
+            assert.strictEqual(lateSrc.from, null, 'no head is offered while the sound has none');
+            const sinceSync = Date.now();
+            const vLate = await get(syncPorts.video, `/${syncKey}/`);
+            assert.ok(await waitFor(() => syncCh.readers.video.size === 1));
+            assert.ok(tap.readerStartedAt(syncKey, lateSrc.url, sinceSync) >= sinceSync, "the picture pull's time 0 is when it came");
+            pic2.write(frame);
+            assert.ok(await waitFor(() => vLate.bytes >= frame.length));
+            assert.strictEqual(vLate.bytes, frame.length, 'the picture pull gets only what comes after it, as the sound pull does');
+            vLate.res.destroy();
+            pic.end(); pic2.end(); late.end();
+            tap.destroyChannel(syncKey);
+        } finally {
+            Date.now = realNow;
+        }
+        console.log('✅ picture and sound kept on two ports start at the same moment');
+
         // A reader that stops reading is dropped at 8 MB; the publisher and a reader that keeps up are not.
         const slow = net.connect(ports.video, '127.0.0.1');
         await once(slow, 'connect');

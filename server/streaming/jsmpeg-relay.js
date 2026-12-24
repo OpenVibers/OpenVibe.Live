@@ -164,7 +164,21 @@ class JSMPEGRelay {
             keep.askedAt = askedAt;
             if (on) { keep.from = keep.from || Date.now(); return; }
             keep.from = 0;
-            for (const head of [heads.video, heads.audio]) if (head) Object.assign(head, { at: 0, chunks: [], bytes: 0 });
+            for (const head of [heads.video, heads.audio]) if (head) Object.assign(head, { at: 0, chunks: [], times: [], bytes: 0 });
+        };
+        const sending = (kind, now) => lastData[kind] > 0 && now - lastData[kind] <= SOURCE_LIVE_MS;
+        const freshHead = (kind, now) => (heads[kind]?.at && now - heads[kind].at <= HEAD_MS ? heads[kind] : null);
+        // What a recording reader of `kind` that comes `now` gets first, and when its bytes start. Media's ffmpeg starts
+        // each port's bytes at 0 on its own, so while the other port sends too (sound from a second publisher) both
+        // readers start at the same moment, as two live readers do: the later of the two heads' starts, or now when the
+        // other port keeps no head. Otherwise a sound publisher that started 1 s after the picture plays 1 s early.
+        const replay = (kind, now = Date.now()) => {
+            const own = freshHead(kind, now);
+            if (!own) return { chunks: [], from: now };
+            const other = kind === 'video' ? 'audio' : 'video';
+            const start = sending(other, now) ? Math.max(own.at, freshHead(other, now)?.at ?? now) : own.at;
+            const i = own.times.findIndex((t) => t >= start);
+            return i < 0 ? { chunks: [], from: now } : { chunks: own.chunks.slice(i), from: own.times[i] };
         };
         const masked = () => require('../utils/redact').maskKey(streamKey);
 
@@ -175,9 +189,9 @@ class JSMPEGRelay {
                 res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-store' });
                 res.flushHeaders();
                 const now = Date.now();
-                const head = heads[kind]?.at && now - heads[kind].at <= HEAD_MS ? heads[kind] : null;
-                for (const chunk of head?.chunks || []) res.write(chunk);
-                attached[kind] = { at: now, from: head ? head.at : now };
+                const { chunks, from } = replay(kind, now);
+                for (const chunk of chunks) res.write(chunk);
+                attached[kind] = { at: now, from };
                 readers[kind].add(res);
                 res.on('close', () => readers[kind].delete(res));
                 return;
@@ -193,7 +207,7 @@ class JSMPEGRelay {
                 const noteMedia = require('./first-media').jsmpegRequestNotifier(streamKey, {
                     onMedia: () => { void require('./recorder').startOnJsmpegMedia(streamKey); },
                 });
-                const head = { at: 0, chunks: [], bytes: 0 };
+                const head = { at: 0, chunks: [], times: [], bytes: 0 };
                 heads[kind] = head;
                 req.on('close', () => { if (heads[kind] === head) heads[kind] = null; });
                 req.on('data', (chunk) => {
@@ -203,6 +217,7 @@ class JSMPEGRelay {
                         if (!head.at) head.at = lastData[kind];
                         if (lastData[kind] - head.at <= HEAD_MS && head.bytes + chunk.length <= HEAD_BYTES) {
                             head.chunks.push(chunk);
+                            head.times.push(lastData[kind]);
                             head.bytes += chunk.length;
                         } else heads[kind] = null;
                     }
@@ -268,7 +283,7 @@ class JSMPEGRelay {
         return {
             videoWss, audioWss, videoServer, audioServer,
             videoPort, audioPort,
-            dataTaps, readers, lastData, heads, attached, keep, observe,
+            dataTaps, readers, lastData, heads, attached, keep, observe, replay,
         };
     }
 
@@ -299,15 +314,15 @@ class JSMPEGRelay {
      * What Media should pull to record this key: `{ url, audioUrl }` (127.0.0.1 URLs holding the key: never log them),
      * or null while no publisher has sent within SOURCE_LIVE_MS. Publishers mostly mux sound into the video port; some
      * send sound alone to the audio port, which is passed only when it is live too. Sound alone records as sound alone.
-     * `from` is when the bytes a reader of `url` gets would start if it came now (the publisher request's first byte,
-     * still kept), or null: then they start when it comes.
+     * `from` is when the bytes a reader of `url` gets would start if it came now (the first kept byte it would be
+     * given, both ports from the same moment), or null: then they start when it comes.
      */
     recordingSources(streamKey, { now = Date.now(), liveMs = SOURCE_LIVE_MS } = {}) {
         const ch = this.channels.get(streamKey);
         if (!ch) return null;
         const live = (kind) => ch.lastData[kind] > 0 && now - ch.lastData[kind] <= liveMs;
         const url = (server, port) => `http://127.0.0.1:${server.address()?.port || port}/${encodeURIComponent(streamKey)}/`;
-        const from = (kind) => (ch.heads[kind]?.at && now - ch.heads[kind].at <= HEAD_MS ? ch.heads[kind].at : null);
+        const from = (kind) => { const r = ch.replay(kind, now); return r.chunks.length ? r.from : null; };
         const audio = live('audio') ? url(ch.audioServer, ch.audioPort) : null;
         if (live('video')) return { url: url(ch.videoServer, ch.videoPort), audioUrl: audio, from: from('video') };
         return audio ? { url: audio, audioUrl: null, from: from('audio') } : null;
