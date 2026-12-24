@@ -26,6 +26,8 @@
  *   /p/:slug                                            a paste that exists
  *   /recap/:streamId  /stream/:id                       a stream that exists
  *
+ * Pages that moved to another site (/how-it-works, /feed …) 301 there before this runs (server/web/moved-pages.js).
+ *
  * Everything else is 404. Server routes (API, docs, overlays, popouts, legal pages, static files)
  * answer before the fallback and are not affected.
  *
