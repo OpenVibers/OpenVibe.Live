@@ -74,6 +74,7 @@ async function _wsLoadManagedStreams() {
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
+        _wsState.channelKnown = !!ch;   // a failed read keeps {}: the AI card leaves out what it cannot know
         _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
     } catch {
         _wsState.managedStreams = [];
@@ -505,6 +506,8 @@ function _wsRenderPanel() {
                      _goLiveMediaProblem): the cause, and what can be pressed. No stream was made. -->
                 <div class="gl-fix" id="gl-golive-fix" role="alert" hidden></div>
 
+                <!-- The AI card for someone who has never streamed (_glAiIntroLoad): before Go live, never over it. -->
+                <section class="gl-ai-intro" id="gl-ai-intro" aria-labelledby="gl-ai-intro-title" hidden></section>
                 <div class="gl-go-bar" id="gl-go-bar">
                 <button class="btn btn-primary btn-lg bc-ws-golive-btn${browserMode !== 'screen' && !window._glCameraAllowed ? ' is-waiting' : ''}"
                     onclick="goLiveFromWorkspace()" id="bc-ws-golive-btn">
@@ -526,6 +529,7 @@ function _wsRenderPanel() {
             </div>
             ` : `
             ${_glAppPickHTML(method)}
+            ${liveSessionId ? '' : '<section class="gl-ai-intro" id="gl-ai-intro" aria-labelledby="gl-ai-intro-title" hidden></section>'}
             <div class="gl-wait" id="bc-ws-golive-section"${liveSessionId ? ' style="display:none"' : ''}>
                 <span class="gl-wait-dot" aria-hidden="true"></span>
                 <div>
@@ -565,11 +569,11 @@ function _wsRenderPanel() {
                 <div class="gl-switches" role="group" aria-label="Who sees what">
                     <label class="ovk-set-row ovk-set-switch">
                         <span class="ovk-set-text"><b>AI summary in your About</b><small>The AI's write-up of your past streams, beside your own words</small></span>
-                        <input type="checkbox" class="ovk-switch" id="gl-ai-about" role="switch" ${_glChannelFlag('ai_about') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_about', this)">
+                        <input type="checkbox" class="ovk-switch" id="gl-ai-about" data-gl-flag="ai_about" role="switch" ${_glChannelFlag('ai_about') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_about', this)">
                     </label>
                     <label class="ovk-set-row ovk-set-switch">
                         <span class="ovk-set-text"><b>AI Moments from your streams</b><small>Highlights the AI finds and posts; off leaves it to your own clips</small></span>
-                        <input type="checkbox" class="ovk-switch" id="gl-ai-moments" role="switch" ${_glChannelFlag('ai_moments') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_moments', this)">
+                        <input type="checkbox" class="ovk-switch" id="gl-ai-moments" data-gl-flag="ai_moments" role="switch" ${_glChannelFlag('ai_moments') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_moments', this)">
                     </label>
                 </div>
                 </div>
@@ -1034,6 +1038,7 @@ function _wsRenderPanel() {
 
     // AI viewers per-slot section (async; the panel HTML above only holds the placeholder).
     try { const aiv = document.getElementById('bc-ws-aiv'); if (aiv && window.aivRenderSlotSection) window.aivRenderSlotSection(aiv, aiv.dataset.ms); } catch { /* */ }
+    _glAiIntroLoad();
 }
 
 /* ── The setup's one screen: summaries and chips (broadcast-workspace.js _wsRenderPanel) ── */
@@ -1851,12 +1856,107 @@ async function _glSetChannelFlag(kind, input) {
     try {
         await api('/streams/channel', { method: 'PUT', body });
         Object.assign(_wsState.channel = _wsState.channel || {}, body);
+        document.querySelectorAll(`input[data-gl-flag="${kind}"]`).forEach((el) => { el.checked = on; });
         toast(kind === 'ai_about' ? (on ? 'The AI summary shows in your About' : 'The AI summary is hidden from your About')
             : (on ? 'The AI may make Moments from your streams' : 'No AI Moments from your streams'), 'success');
     } catch (err) {
         input.checked = !on;
         toast((err && err.message) || 'Could not save that', 'error');
     } finally { input.disabled = false; }
+}
+
+/* The AI card (the owner, change list 11): someone who has never streamed sees what the AI does for them before the Go
+   live button, never over it, each row with the switch that already stores it (Details: AI Moments and the AI summary;
+   Recording: Record VODs; the AI viewers fold: /api/ai-viewers/config). Gone after the first stream or one press on Got
+   it, kept on the account (server/streaming/ai-intro.js). A read that fails shows no card, and no row it cannot know. */
+async function _glAiIntroLoad() {
+    const box = document.getElementById('gl-ai-intro');
+    const uid = currentUser && currentUser.id;
+    const msId = _wsState.selectedId;
+    if (!box || !uid || _glAiIntroDismissed.has(String(uid)) || _glAiIntroAnyLive()) return;
+    try { if (!(await api('/streams/ai-intro')).show) return; } catch { return; }
+    let aiv = null;
+    // Only a status that answered "not switched off" offers the row: a failed status ({ error }) is not "allowed".
+    try { const d = await api('/ai-viewers/config'); if (d.status && d.status.kill_switch === false) aiv = !!(d.config && d.config.enabled); } catch { aiv = null; }
+    // The answers can come late: the card re-drawn, another slot picked, the account switched, a stream started on any
+    // slot (and maybe ended again: _glAiIntroGone keeps that), or Got it pressed (its save may still be on the way, or
+    // have failed) while the panel was drawn again.
+    if (!box.isConnected || currentUser?.id !== uid || _glAiIntroDismissed.has(String(uid)) || _wsState.selectedId !== msId || _glAiIntroAnyLive()) return;
+    const flags = _wsState.channelKnown === true;   // the channel read failed: AI Moments and the summary are not known
+    const rec = document.getElementById('bc-ws-vod-recording');
+    const row = (title, line, attrs, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span>`
+        + `<input type="checkbox" class="ovk-switch" role="switch" ${attrs}${on ? ' checked' : ''}></label>`;
+    box.dataset.uid = String(uid);
+    box.innerHTML = `<div class="gl-ai-intro-head"><i data-ov-icon="spark" aria-hidden="true"></i><div>
+            <h3 id="gl-ai-intro-title">Your stream comes with AI</h3><p>Built in, ready for your first stream.</p></div></div>
+        <div class="gl-ai-intro-rows" role="group" aria-label="AI on your stream">
+            ${flags ? row('Clips of your best moments', 'The AI cuts what chat goes wild for and posts it', 'data-gl-flag="ai_moments" onchange="_glAiIntroSet(\'ai_moments\', this)"', _glChannelFlag('ai_moments')) : ''}
+            ${flags ? row('What they missed, written up', 'A write-up of your streams in your About', 'data-gl-flag="ai_about" onchange="_glAiIntroSet(\'ai_about\', this)"', _glChannelFlag('ai_about')) : ''}
+            ${rec ? row('Searchable streams', 'Kept with every word written out, so people find you', 'id="gl-ai-intro-rec" onchange="_glAiIntroSet(\'rec\', this)"', rec.checked) : ''}
+            ${aiv === null ? '' : row('AI viewers in a quiet chat', 'They watch and talk, so nobody walks into an empty room', 'data-aiv-enabled onchange="_glAiIntroSet(\'aiv\', this)"', aiv)}
+        </div>
+        <div class="gl-ai-intro-foot"><span>Change any time here or in your dashboard</span>
+            <button type="button" class="btn btn-outline gl-ai-intro-ok" onclick="_glAiIntroDone()">Got it</button></div>`;
+    box.hidden = false;
+}
+
+/** Got it on this page, per account: the panel is drawn again on every method or source pick, and the server may not
+    have the save yet (or it failed), so the card must not come back from a fresh "show". */
+const _glAiIntroDismissed = new Set();
+
+/** A stream on any slot, not only the one picked: one from this browser, or one the server lists live (another
+    device, OBS). Any of them is the first stream, and the card is for someone who has never streamed. */
+function _glAiIntroAnyLive() {
+    if (typeof broadcastState !== 'undefined' && broadcastState?.streams && broadcastState.streams.size) return true;
+    return !!(typeof window !== 'undefined' && window._bcMyLive && window._bcMyLive.length);
+}
+
+/** Called whenever the live state changes (updateWorkspaceLiveStatus, the server's live list in broadcast.js): live on
+    any slot, the card goes, and stays gone on this page after that stream ends too. */
+function _glAiIntroGone() {
+    if (!_glAiIntroAnyLive()) return;
+    if (typeof currentUser !== 'undefined' && currentUser && currentUser.id) _glAiIntroDismissed.add(String(currentUser.id));
+    document.getElementById('gl-ai-intro')?.remove();
+}
+
+/** A card drawn for one account never changes another's: after a switch it just goes. */
+function _glAiIntroMine() {
+    const box = document.getElementById('gl-ai-intro');
+    if (box && box.dataset.uid && String(currentUser?.id || '') === box.dataset.uid) return true;
+    if (box) box.remove();
+    return false;
+}
+
+async function _glAiIntroSet(kind, input) {
+    if (!_glAiIntroMine()) return;
+    if (kind === 'ai_about' || kind === 'ai_moments') return _glSetChannelFlag(kind, input);
+    if (kind === 'rec') {
+        const el = document.getElementById('bc-ws-vod-recording');
+        if (!el) { input.checked = !input.checked; return; }
+        el.checked = input.checked;
+        _wsSlotSettingChanged();
+        return;
+    }
+    const on = !!input.checked;
+    input.disabled = true;
+    try {
+        await api('/ai-viewers/config', { method: 'PUT', body: { enabled: on ? 1 : 0 } });
+        document.querySelectorAll('input[data-aiv-enabled]').forEach((el) => { el.checked = on; });
+        const fold = document.getElementById('bc-ws-aiv');
+        if (fold && window.aivRenderSlotSection) window.aivRenderSlotSection(fold, fold.dataset.ms);
+        toast(on ? 'AI viewers join your next stream' : 'No AI viewers on your channel', 'success');
+    } catch (err) {
+        input.checked = !on;
+        toast((err && err.message) || 'Could not save that', 'error');
+    } finally { input.disabled = false; }
+}
+
+async function _glAiIntroDone() {
+    if (!_glAiIntroMine()) return;   // the card goes first, so a second press finds none
+    _glAiIntroDismissed.add(String(currentUser.id));
+    document.getElementById('gl-ai-intro')?.remove();
+    try { await api('/streams/ai-intro/done', { method: 'POST', body: {} }); }
+    catch { toast('Hidden for now. We could not save that, so it may show again.', 'error'); }
 }
 
 /* Video quality with the kit's controls (12-11, the owner: "The video quality section looks terrible. Redo that design
@@ -3886,6 +3986,7 @@ function _wsSlotSettingChanged() {
     ms.weather_zip = document.getElementById('bc-ws-weather-zip')?.value.trim() || null;
     ms.weather_detail = document.getElementById('bc-ws-weather-detail')?.value || 'basic';
     ms.weather_show_location = document.getElementById('bc-ws-weather-location')?.checked ? 1 : 0;
+    { const rec = document.getElementById('gl-ai-intro-rec'); if (rec) rec.checked = ms.slot_vod_recording_enabled !== 0; }
     _wsMarkDirty();
 }
 
@@ -4324,6 +4425,7 @@ async function startGoLiveFromWorkspace(accept = null) {
 
 function updateWorkspaceLiveStatus() {
     _wsRenderSidebar();
+    _glAiIntroGone();   // gone after the first stream, on whichever slot it is
     if (!_wsState.selectedId) return;
     const liveSessionId = _wsGetLiveSessionId(_wsState.selectedId);
     const banner = document.getElementById('bc-ws-live-banner');
