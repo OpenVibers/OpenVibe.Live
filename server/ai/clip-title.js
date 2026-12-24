@@ -349,6 +349,11 @@ async function assistTitle({ clip, stream = null, userId, draft = '', a = 0, b =
     const view = await clipWindow(clip, stream, { a, b }, mayReadVod);
     // A source the person may not read is refused before it costs them one of their hourly asks.
     if (view.unavailable) return null;
+    // What the AI noted of a stream (its moments, transcript) goes private with its recording
+    // (media-proxy/hidden-streams.js): only the stream's own streamer still has it read for them.
+    const sid = view.stream?.id;
+    if (sid && String(view.stream.user_id) !== String(userId) &&
+        await require('../media-proxy/hidden-streams').isHidden(sid).catch(() => true)) return null;
     if (!consumeTitleAssist(userId)) {
         const err = new Error('title assist rate limit'); err.status = 429; err.code = 'clip.title_assist_rate'; throw err;
     }

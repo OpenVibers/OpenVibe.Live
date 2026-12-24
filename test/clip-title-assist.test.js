@@ -58,6 +58,10 @@ console.warn = () => {};
             return { messages: chatRows };
         },
     });
+    // main's rule (hidden-streams.js): a stream whose recording is not everyone's any more lends its AI notes to nobody but its streamer.
+    const hiddenStreams = new Set();
+    const hiddenAsks = [];
+    stub('../server/media-proxy/hidden-streams', { isHidden: async (id) => { hiddenAsks.push(Number(id)); return hiddenStreams.has(Number(id)); } });
     const titles = require('../server/ai/clip-title');
 
     // Transcript on the VOD: lines at source seconds 50-55 and 90-95.
@@ -281,6 +285,27 @@ console.warn = () => {};
     assert.strictEqual(calls.length, hidden, 'no AI run for an unreadable source');
     assert.strictEqual((await titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 0, b: 10, mayReadVod: () => true })).title, 'Fine Title',
         'refusals did not use up the quota');
+
+    // A stream gone private (its recording made private or taken down) gives the clip's maker no AI context and costs
+    // no ask; its own streamer is never asked about and still gets a title.
+    titles.resetTitleAssist();
+    hiddenStreams.add(9);
+    hiddenAsks.length = 0;
+    const beforeHidden = calls.length;
+    for (let i = 0; i <= titles.ASSIST_LIMIT; i++) {
+        assert.strictEqual(await titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 0, b: 10, mayReadVod: () => true }), null,
+            'a maker gets nothing from a stream that went private');
+    }
+    assert.ok(hiddenAsks.length && hiddenAsks.every((id) => id === 9), 'the clip\'s own stream is the one asked about');
+    assert.strictEqual(calls.length, beforeHidden, 'no AI run reads a hidden stream for a stranger to it');
+    hiddenAsks.length = 0;
+    assert.strictEqual((await titles.assistTitle({ clip, stream, userId: 8, channelOwnerId: 8, draft: 'x', a: 0, b: 10 })).title, 'Fine Title',
+        'the streamer still improves a clip of their own private stream');
+    assert.deepStrictEqual(hiddenAsks, [], 'the streamer is not checked against their own stream');
+    hiddenStreams.delete(9);
+    titles.resetTitleAssist();
+    assert.strictEqual((await titles.assistTitle({ clip, stream, userId: 7, draft: 'x', a: 0, b: 10 })).title, 'Fine Title',
+        'refusals for a hidden stream did not use up the maker\'s quota');
 
     // Askers whose last ask left the hour are forgotten, so the limiter's memory stays bounded.
     const realNow = Date.now;
