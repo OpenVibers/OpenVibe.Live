@@ -114,6 +114,7 @@ function _wsRenderSidebar() {
                 <i class="fa-solid fa-${_glMethodIcon(method, ms.browser_mode)}" aria-hidden="true"></i>
                 <span class="gl-slot-name">${esc(ms.title || 'Untitled')}</span>
                 ${isLive ? '<span class="gl-slot-live"><span class="gl-slot-live-dot" aria-hidden="true"></span>Live</span>' : ''}
+                ${ms.unlisted ? '<span class="gl-unlisted-chip">Unlisted</span>' : ''}
             </button>`;
     }).join('') + add;
 }
@@ -314,8 +315,9 @@ function _wsRenderPanel() {
     // Determine browser submode from managed stream or profile
     const browserMode = ms.browser_mode || p.browserMode || 'camera';
 
+    // An unlisted slot's address is its name only (its number counts up): none to show until the save names it.
     const link = currentUser?.username
-        ? `OpenVibe.Live${channelPath(_glAddressName(currentUser), ms.slug || ms.id)}`
+        ? (ms.slug || !ms.unlisted ? `OpenVibe.Live${channelPath(_glAddressName(currentUser), ms.slug || ms.id)}` : '')
         : (ms.slug ? `OpenVibe.Live/${ms.slug}` : `Stream #${ms.id}`);
     const isBrowser = method === 'browser';
     const endpoint = `            <div class="bc-ws-endpoint-section">
@@ -354,6 +356,7 @@ function _wsRenderPanel() {
             <div class="bc-ws-live-banner">
                 <div class="bc-ws-live-banner-left">
                     <span class="bc-live-badge"><i class="fa-solid fa-circle"></i> LIVE</span>
+                    <span class="gl-unlisted-chip" id="gl-live-unlisted" ${ms.unlisted ? '' : 'hidden'}>Unlisted</span>
                     <div class="bc-ws-uptime-wrap">
                         <i class="fa-solid fa-clock"></i>
                         <span id="bc-ws-uptime">${liveSessionId ? _wsFormatUptime(liveSessionData?.startedAt) : ''}</span>
@@ -811,11 +814,11 @@ function _wsRenderPanel() {
                 <!-- Chat Overlay -->
                 <details class="gl-fold">
                     <summary><i class="fa-solid fa-closed-captioning" aria-hidden="true"></i><span class="bc-sum-title">Chat overlay</span><small class="bc-sum-val">An OBS browser source</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
-                    <div class="bc-ws-slot-settings-inner gl-ov" data-ov-base="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                    <div class="bc-ws-slot-settings-inner gl-ov" data-ov-base="${esc(_glOverlayBase(ms))}">
                         <p class="gl-ov-lede">A browser source for OBS: this slot's chat, restream chat included, over your stream.</p>
                         <div class="gl-ov-url">
                             <input type="text" readonly id="bc-ws-overlay-url" aria-label="Chat overlay address"
-                                value="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                                value="${esc(_glOverlayBase(ms))}" placeholder="Making your link\u2026">
                             <button type="button" class="gl-ov-btn" onclick="_wsCopyOverlayUrl()" title="Copy the address" aria-label="Copy the address"><i class="fa-solid fa-copy" aria-hidden="true"></i></button>
                             <button type="button" class="gl-ov-btn" onclick="_wsPreviewOverlay()" title="Open it" aria-label="Open the overlay"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></button>
                         </div>
@@ -903,8 +906,14 @@ function _wsRenderPanel() {
                                         onchange="_wsSlotSettingChanged()">
                                     Unlisted
                                 </label>
+                                <div class="gl-unlisted-link" id="gl-unlisted-link" ${ms.unlisted ? '' : 'hidden'}>
+                                    <code id="gl-unlisted-url">${esc(_glUnlistedLink(ms) || 'Making your link\u2026')}</code>
+                                    <button type="button" class="btn btn-small" id="gl-unlisted-copy" onclick="_glCopyUnlistedLink()" ${_glUnlistedLink(ms) ? '' : 'disabled'}>
+                                        <i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link
+                                    </button>
+                                </div>
                                 <p class="muted" style="font-size:0.78rem;margin:4px 0 0">
-                                    Only people with the link can watch: <strong>${esc(location.host)}/@${esc((currentUser && currentUser.username) || '')}/${esc(ms.slug || String(ms.id))}</strong>. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
+                                    Only people with the link can watch. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no titles, descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
                                 </p>
                             </div>
                         </div>
@@ -1130,6 +1139,41 @@ function _glRecSummary(ms) {
 
 function _glListedSummary(ms) { return ms.unlisted ? 'Unlisted, link only' : 'Everybody'; }
 
+/** The link an unlisted slot is watched at: by its saved name only. Its number counts up, so it is never the link
+ *  offered; a slot turned unlisted gets a name nobody can guess when it is saved (db.updateManagedStream). */
+function _glUnlistedLink(ms) {
+    const name = String((ms && ms.slug) || '').trim();
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : '';
+    if (!ms || !ms.unlisted || !name || !user || typeof channelPath !== 'function') return '';
+    return `${location.origin}${channelPath(user, name)}`;
+}
+
+function _glSyncUnlisted(ms) {
+    const box = document.getElementById('gl-unlisted-link');
+    if (box) box.hidden = !ms.unlisted;
+    const link = _glUnlistedLink(ms);
+    const url = document.getElementById('gl-unlisted-url');
+    if (url) url.textContent = link || 'Making your link\u2026';
+    const copy = document.getElementById('gl-unlisted-copy');
+    if (copy) copy.disabled = !link;
+    const chip = document.getElementById('gl-live-unlisted');
+    if (chip) chip.hidden = !ms.unlisted;
+}
+
+/** The chat overlay's address for OBS: the slot by its saved name, else its number. An unlisted slot opens by its name
+ *  only once it has one (the number counts up), so until the save names it there is no address to give OBS. */
+function _glOverlayBase(ms) {
+    const name = String((ms && ms.slug) || '').trim();
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : '';
+    if (!ms || (ms.unlisted && !name)) return '';
+    return `${location.origin}/overlay/chat/${encodeURIComponent(user)}/${encodeURIComponent(name || String(ms.id))}`;
+}
+
+function _glCopyUnlistedLink() {
+    const link = _glUnlistedLink(_wsState.selectedMs);
+    if (link) _wsCopyText(link, 'Link copied');
+}
+
 function _glWeatherSummary(ms) {
     if (ms.weather_detail === 'off') return 'Off';
     return ms.weather_zip ? esc(ms.weather_zip) : 'No place set';
@@ -1147,6 +1191,10 @@ function _glSyncSummaries() {
     if (howIcon) howIcon.className = `fa-solid fa-${_glMethodIcon(method, mode)}`;
     set('gl-rec-sum', _glRecSummary(ms));
     set('gl-listed-sum', _glListedSummary(ms));
+    _glSyncUnlisted(ms);
+    // The chat overlay's address follows the saved slot: unlisted, its number would leave OBS waiting for chat.
+    const ov = document.querySelector('.gl-ov');
+    if (ov) { ov.dataset.ovBase = _glOverlayBase(ms); _glOverlayUrl(); }
     set('gl-weather-sum', _glWeatherSummary(ms));
     const pc = document.getElementById('bc-ws-powerchat-relay');
     if (pc) set('gl-pc-sum', pc.checked ? 'Relaying chat' : 'Not relaying');
@@ -1155,10 +1203,11 @@ function _glSyncSummaries() {
     const slug = (document.getElementById('bc-slug')?.value ?? ms.slug ?? '').trim().toLowerCase();
     const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? _glAddressName(currentUser) : '';
     if (user && typeof channelPath === 'function') {
-        const words = `OpenVibe.Live${channelPath(user, slug || ms.id)}`;
+        // Unlisted with no name yet: no address (its number would not open it once the save names it).
+        const words = slug || !ms.unlisted ? `OpenVibe.Live${channelPath(user, slug || ms.id)}` : '';
         set('gl-link', esc(words));
         const a = document.getElementById('gl-link');
-        if (a && a.tagName === 'A') a.href = `https://${words}`;
+        if (a && a.tagName === 'A') { if (words) a.href = `https://${words}`; else a.removeAttribute('href'); }
     }
 }
 
@@ -1835,7 +1884,9 @@ function _glOverlayUrl() {
     if (size !== '32') q.set('fontsize', size);
     if (bg) q.set('bg', '0b0f17b3');
     if (!outline) q.set('shadow', '0');
-    input.value = box.dataset.ovBase + (q.toString() ? `?${q}` : '');
+    const base = box.dataset.ovBase || '';
+    input.value = base ? base + (q.toString() ? `?${q}` : '') : '';
+    box.querySelectorAll('.gl-ov-url .gl-ov-btn').forEach((b) => { b.disabled = !base; });
     const mv = document.getElementById('gl-ov-max-v'); if (mv) mv.textContent = max;
     const sv = document.getElementById('gl-ov-size-v'); if (sv) sv.textContent = `${size} px`;
 }
@@ -3144,7 +3195,8 @@ function _wsOpenPopoutChat() {
     // right window before going live too (never global chat).
     const liveSessionId = _wsGetLiveSessionId(ms.id) || null;
     const username = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) || null;
-    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username); return; }
+    // An unlisted slot's name goes along: the pop-out finds a named unlisted stream by it, never by its number.
+    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username, ms.unlisted ? (ms.slug || null) : null); return; }
     if (!username) return;
     window.open(`/popout/${encodeURIComponent(username)}`, `openvibe_chat_chan-${username}`, 'width=400,height=600,menubar=no,toolbar=no,resizable=yes');
 }
@@ -3864,6 +3916,9 @@ async function _wsSaveAll() {
 
         // Update local state
         if (updated.managed_stream) {
+            // The name the server gave an unlisted slot goes in the name box, so the next save sends it back.
+            const slugBox = document.getElementById('bc-slug');
+            if (slugBox && !slugBox.value.trim() && updated.managed_stream.slug) slugBox.value = updated.managed_stream.slug;
             _wsState.selectedMs = { ..._wsState.selectedMs, ...updated.managed_stream };
             const idx = _wsState.managedStreams.findIndex(m => m.id === _wsState.selectedId);
             if (idx !== -1) _wsState.managedStreams[idx] = { ..._wsState.managedStreams[idx], ...updated.managed_stream };
@@ -5432,12 +5487,12 @@ function _wsRestreamPlatformChanged() {
 
 function _wsCopyOverlayUrl() {
     const input = document.getElementById('bc-ws-overlay-url');
-    if (!input) return;
+    if (!input || !input.value) return;
     copyWords(input.value).then((ok) => { if (ok) toast('Overlay URL copied!', 'success'); else prompt('Copy manually:', input.value); });
 }
 
 function _wsPreviewOverlay() {
     const input = document.getElementById('bc-ws-overlay-url');
-    if (!input) return;
+    if (!input || !input.value) return;
     window.open(input.value, '_blank', 'noopener');
 }
