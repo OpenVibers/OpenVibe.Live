@@ -9,9 +9,9 @@ const source = fs.readFileSync(require.resolve('../public/js/app-home.js'), 'utf
 const CHAT_STATS = { weeklyActive: 0, prevWeeklyActive: null, chatMessages: null, users: 12 };
 
 function chip(key, value) {
-    const attrs = new Map([['aria-label', key + ' — show over time']]);
+    const attrs = new Map([['aria-label', key + ' — show over time'], ['data-stat', key]]);
     const number = {
-        dataset: {}, textContent: value, classList: { remove() {} },
+        dataset: value === '—' ? {} : { n: value }, textContent: value, classList: { remove() {} },
         setAttribute() {}, removeAttribute() {}, closest: () => result,
     };
     const result = {
@@ -36,6 +36,7 @@ function chip(key, value) {
 function fixture(weekly = '0', messages = '—') {
     const chips = [chip('weeklyActive', weekly), chip('chatMessages', messages), chip('users', '12')];
     const wrap = {
+        querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
         querySelectorAll(selector) {
             if (selector === '[data-stat="weeklyActive"], [data-stat="chatMessages"]') return chips.slice(0, 2);
             const match = selector.match(/^\[data-stat="(\w+)"\]( .hero-stat-num)?$/);
@@ -50,8 +51,8 @@ function fixture(weekly = '0', messages = '—') {
 function mountedFixture() {
     const { document } = parseHTML(`<html data-ov-motion="off"><body>
         <section class="active" id="page-home"><div id="hero-stats">
-        <div data-stat="weeklyActive"><span class="hero-stat-num">3</span></div>
-        <div data-stat="chatMessages"><span class="hero-stat-num">7</span></div>
+        <div data-stat="weeklyActive"><span class="hero-stat-num" data-n="3">3</span></div>
+        <div data-stat="chatMessages"><span class="hero-stat-num" data-n="7">7</span></div>
         </div></section></body></html>`);
     return { document, page: document.getElementById('page-home'), wrap: document.getElementById('hero-stats') };
 }
@@ -130,6 +131,11 @@ function mountedFixture() {
     await olderSuccess;
     assertState(home, ['8', '6', '12'], [true, true, false], 'an older success cannot clear a newer failure or replace the retained counts');
 
+    const outage = nextPoll();
+    requests.shift().resolve({ ...CHAT_STATS, users: 13, chatCountOutages: ['chatMessages'] });
+    await outage;
+    assertState(home, ['0', '6', '13'], [false, true, false], 'HTTP 200 retains only the count affected by the Chat outage');
+
     const partial = nextPoll();
     requests.shift().resolve(CHAT_STATS);
     await partial;
@@ -149,8 +155,15 @@ function mountedFixture() {
     ctx._renderHeroData = renderHeroData;
     const fullStats = { ...CHAT_STATS, weeklyActive: 23, chatMessages: 31, follows: 19 };
     const boardCounts = (root, key) => [...root.querySelectorAll(`[data-stat="${key}"] .hero-stat-num`)].map(el => el.textContent);
+    home = mountedFixture();
+    const initialOutage = run('loadHeroData()');
+    requests.shift().resolve({ stats: { ...fullStats, chatMessages: null, chatCountOutages: ['chatMessages'] } });
+    await initialOutage;
+    assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), ['7', '7'], 'first hydration retains the confirmed SSR count');
+    assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"][data-stat-stale]').length, 2);
+
     for (const order of ['poll first', 'full first']) {
-        for (const pollFails of [false, true]) {
+        for (const outcome of ['available', 'partial outage', 'request failure']) {
             home = mountedFixture();
             const initialLoad = run('loadHeroData()');
             requests.shift().reject(Error('initial visit offline'));
@@ -165,8 +178,8 @@ function mountedFixture() {
                 await returning;
             };
             const finishPoll = async () => {
-                if (pollFails) pollRequest.reject(Error('poll offline'));
-                else pollRequest.resolve(CHAT_STATS);
+                if (outcome === 'request failure') pollRequest.reject(Error('poll offline'));
+                else pollRequest.resolve({ ...CHAT_STATS, chatCountOutages: outcome === 'partial outage' ? ['chatMessages'] : [] });
                 await poll;
             };
             if (order === 'poll first') {
@@ -176,18 +189,65 @@ function mountedFixture() {
                 await finishFull();
                 await finishPoll();
             }
-            const label = `${order}, poll ${pollFails ? 'failed' : 'succeeded'}`;
+            const label = `${order}, ${outcome}`;
             const showAll = home.wrap.querySelector('#hero-stat-more');
             assert.match(showAll?.textContent || '', /Show all \d+ stats/, label);
-            assert.deepEqual(boardCounts(home.wrap, 'weeklyActive'), pollFails ? ['23', '23'] : ['0', '0'], label);
-            assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), pollFails ? ['31', '31'] : ['—', '—'], label);
-            assert.equal(home.wrap.querySelectorAll('[data-stat-stale]').length, pollFails ? 4 : 0, label);
+            assert.deepEqual(boardCounts(home.wrap, 'weeklyActive'), outcome === 'request failure' ? ['23', '23'] : ['0', '0'], label);
+            assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), outcome === 'available' ? ['—', '—'] : ['31', '31'], label);
+            assert.equal(home.wrap.querySelectorAll('[data-stat-stale]').length, { available: 0, 'partial outage': 2, 'request failure': 4 }[outcome], label);
             showAll.click();
             assert.equal(showAll.getAttribute('aria-expanded'), 'true', label);
             assert.equal(home.wrap.querySelector('#hero-stat-full').hidden, false, label);
             assert.equal(home.wrap.querySelector('[data-metric="follows"] .hero-stat-num').textContent, '19', label);
         }
     }
+    // A confirmed value can be zero, positive or explicitly unavailable. Two later
+    // outages must retain it, even if the original full load has yet to mount the board.
+    for (const fullFirst of [false, true]) {
+        for (const count of [0, 42, null]) {
+            home = mountedFixture();
+            const returning = run('loadHeroData()');
+            const full = requests.shift();
+            if (fullFirst) {
+                full.resolve({ stats: fullStats });
+                await returning;
+            }
+            for (const answer of [{ chatMessages: count, weeklyActive: 8 }, { weeklyActive: 9 }, null]) {
+                const poll = nextPoll();
+                const live = requests.shift();
+                if (answer) live.resolve(answer);
+                else live.reject(Error('offline'));
+                await poll;
+            }
+            if (!fullFirst) {
+                full.resolve({ stats: fullStats });
+                await returning;
+            }
+            const display = count === null ? '—' : String(count);
+            assert.deepEqual(boardCounts(home.wrap, 'chatMessages'), [display, display], 'an older full response cannot overwrite a confirmed Message total');
+            assert.deepEqual(boardCounts(home.wrap, 'weeklyActive'), ['9', '9'], 'a partial response confirms the fields it carries');
+            assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"][data-stat-stale]').length, count === null ? 0 : 2);
+        }
+    }
+
+    home = mountedFixture();
+    const messagesBoard = run('loadHeroData()');
+    const recent = { messages: { w: 14, pw: 7 } };
+    requests.shift().resolve({ stats: { ...fullStats, recent } });
+    await messagesBoard;
+    const messageDelta = () => [...home.wrap.querySelectorAll('[data-stat="chatMessages"] .hero-stat-pair')];
+    assert.equal(messageDelta().length, 2);
+    const messageOutage = nextPoll();
+    requests.shift().resolve({ weeklyActive: 6, prevWeeklyActive: 4 });
+    await messageOutage;
+    assert.equal(messageDelta().length, 0);
+    assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"] .hero-stat-stale-note').length, 2);
+    const messageRecovery = nextPoll();
+    requests.shift().resolve({ ...fullStats, recent: { messages: { w: 20, pw: 10 } } });
+    await messageRecovery;
+    assert.deepEqual(messageDelta().map(delta => delta.querySelector('b')?.textContent), ['+20', '+20']);
+    assert.equal(home.wrap.querySelectorAll('[data-stat="chatMessages"] .hero-stat-stale-note').length, 0);
+
     home = mountedFixture();
     const departed = run('loadHeroData()');
     const departedRequest = requests.shift();
