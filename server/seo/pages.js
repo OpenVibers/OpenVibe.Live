@@ -360,7 +360,8 @@ async function _channelMeta(username, page = 1, identity) {
     const track = { partial: false };
     const offset = (page - 1) * CHANNEL_PAGE_SIZE;
     const [[ov, followerCount, liveRows, linkSet], [vr, cr, ar, tr, pr]] = await Promise.all([Promise.all([
-        extra(() => (db.getStreamerOverview ? db.getStreamerOverview(acct.userId) : null)),
+        // Through hidden-streams: an overview written while a stream that is hidden now was public is withheld.
+        extra(() => (db.getStreamerOverview ? require('../media-proxy/hidden-streams').overviewFor(acct.userId) : null)),
         extra(() => require('../social/network-follows').followerCount(acct.userId)),
         acct.banned ? [] : extra(() => db.getLiveStreamsByUserId(acct.userId)),
         // The links a viewer can follow the channel on (its OpenVibe profile, the platforms it restreams to, and
