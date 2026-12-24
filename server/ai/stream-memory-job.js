@@ -11,6 +11,7 @@ const db = require('../db/database');
 const ai = require('./ai-analysis');
 const contentLabels = require('../labels');
 const titleSources = require('../streaming/auto-title-sources');
+const frameVis = require('./frame-visibility');
 
 let vision = null;
 try { vision = require('./stream-vision'); } catch { /* optional */ }
@@ -97,9 +98,12 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     }
     if (!image) return;
 
-    if (!await may('see')) return;
+    // The picture goes only while Media says this stream's recording is everybody's (a private, link-only or unreadable
+    // one sends none: frame-visibility.js), asked here and again right before the request leaves.
+    const look = async () => await may('see') && await frameVis.streamNow(stream) === 'public';
+    if (!await look()) return;
     // Checked again inside the run, right before the request leaves (after the frame's conversion).
-    const r = await ai.analyzeStreamFrame(image, guard ? { guard: () => may('see') } : {});
+    const r = await ai.analyzeStreamFrame(image, { guard: look });
     if (!r || !r.description) return;
 
     const startedMs = stream.started_at ? new Date(String(stream.started_at).replace(' ', 'T') + 'Z').getTime() : Date.now();
@@ -202,7 +206,9 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     // Live paste: when the vision model flags THIS frame as screenshot-worthy, post it as an image
     // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream
     // and deduped through the shared moment registry so the paste job / clip job never re-use it.
-    try { if (await may('see')) await _maybeLivePaste(stream, image, r, offset, { may }); } catch (e) { console.warn('[AI] live paste:', e.message); }
+    // A frame posted for everybody: not while the recording is private, link-only or unreadable now.
+    const mayPost = async (step) => step === 'see' ? await look() : await may(step);
+    try { if (await mayPost('see')) await _maybeLivePaste(stream, image, r, offset, { may: mayPost }); } catch (e) { console.warn('[AI] live paste:', e.message); }
 }
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;

@@ -15,6 +15,7 @@ async function num(k, d) { const v = parseFloat(await db.getSetting(k)); return 
 
 const llm = require('./llm');
 const aiService = require('./ai-service');
+const frameVis = require('./frame-visibility');
 async function isEnabled() { return await llm.isEnabled(); }
 async function pasteAnalysisEnabled() { return await isEnabled() && await b('ai_paste_analysis_enabled'); }
 async function streamMemoryEnabled() { return await isEnabled() && await b('ai_stream_memory_enabled'); }
@@ -48,11 +49,11 @@ async function bulkKeyReady() { return await isEnabled() && await bulkWithinBudg
 
 // ── Public analysis functions ──
 
-/** Describe an image paste → { description, tags }. */
-async function analyzeImagePaste(image, title, kind = 'paste_image') {
+/** Describe an image paste → { description, tags }. guard: as analyzeStreamFrame's. */
+async function analyzeImagePaste(image, title, kind = 'paste_image', { guard = null } = {}) {
     if (!await bulkKeyReady()) return null;
     const img = await aiService.imageInput(image, { toVisionJpeg: llm.toVisionJpeg, maxWidth: 1280 });
-    const o = img ? await aiService.structured('live.paste.describe_image', { title: String(title || '').slice(0, 500), image: img }, { meter: { kind, role: 'vision' } }) : null;
+    const o = img ? await aiService.structured('live.paste.describe_image', { title: String(title || '').slice(0, 500), image: img }, { meter: { kind, role: 'vision' }, guard: guard || undefined }) : null;
     return o && o.description ? { description: o.description, tags: o.tags || [] } : null;
 }
 
@@ -212,6 +213,8 @@ async function generateVodOverview(vod) {
     if (!vod) return null;
     if (require('./ai-media-analyze').enabled()) return require('./ai-media-analyze').analyze('vod', vod);
     if (!await isEnabled() || !await bulkWithinBudget()) return null;
+    // Media cannot say now who may watch it: no picture of it goes, and the pass waits for the next look (frame-visibility.js).
+    if (await frameVis.itemNow('vod', vod.id) === 'unknown') return null;
     // Guard against the on-finalize trigger and the backfill poller processing the same
     // VOD at once (that would double-extract frames + duplicate timeline memories).
     if (_overviewInFlight.has(vod.id)) return null;
@@ -263,6 +266,7 @@ async function _generateVodOverviewInner(vod) {
         storeMemories: !!vod.stream_id, offsetBase: 0, audioOnly: !!vod.audio_only,
         ref: { kind: 'vod', id: vod.id, userId: vod.user_id || null },
     });
+    if (r && r.withheld === 'unknown') return null;   // its visibility went unreadable on the way: asked again, not marked done
     const overview = r && r.overview ? r.overview : ' '; // ' ' = tried, nothing to say
     try { await db.setVodAiOverview(vod.id, overview); } catch { /* */ }
     // Persist the whisper transcript (+ timestamped segments) for the VOD page, and mark
@@ -284,6 +288,9 @@ async function ensureVodTimeline(vod) {
     if (vod.audio_only) return;   // no frames to anchor (Media#240/R4); the transcript pass carries the moments
     if (require('./ai-media-analyze').enabled()) return;
     if (!await isEnabled() || !await bulkWithinBudget()) return;
+    // Its anchors are pictures only: none is taken from a recording that is not everybody's now (frame-visibility.js).
+    const see = () => frameVis.itemNow('vod', vod.id);
+    if (await see() !== 'public') return;
     const ma = require('./media-analysis');
     const src = await _mediaSource(vod);
     if (!src) return;
@@ -292,7 +299,7 @@ async function ensureVodTimeline(vod) {
     const existingOffsets = (await db.getStreamMemories(vod.stream_id) || []).map((m) => m.offset_seconds);
     const times = await ma.pickFrameTimes(src, duration, { existingOffsets });
     if (!times.length) return;
-    await ma.captureFrameMemories(src, times, { streamId: vod.stream_id, userId: vod.user_id, offsetBase: 0, store: true });
+    await ma.captureFrameMemories(src, times, { streamId: vod.stream_id, userId: vod.user_id, offsetBase: 0, store: true, see });
 }
 
 // Transcription retries: a transient failure (killed by a restart, ffmpeg/whisper
@@ -414,6 +421,7 @@ async function generateClipOverview(clip) {
     if (!clip) return null;
     if (require('./ai-media-analyze').enabled()) return require('./ai-media-analyze').analyze('clip', clip);
     if (!await isEnabled() || !await bulkWithinBudget()) return null;
+    if (await frameVis.itemNow('clip', clip.id) === 'unknown') return null;   // as generateVodOverview: asked again
     const src = await _mediaSource(clip, 'clip');
     if (!src) { try { await db.setClipAiOverview(clip.id, { overview: ' ', transcript: null }); } catch { /* */ } return null; }
     const r = await require('./media-analysis').analyzeMedia(src, {
@@ -421,6 +429,7 @@ async function generateClipOverview(clip) {
         numFrames: 3, storeMemories: !!clip.stream_id, offsetBase: clip.start_time || 0,
         audioOnly: !!clip.audio_only, ref: { kind: 'clip', id: clip.id, userId: clip.user_id || null },
     });
+    if (r && r.withheld === 'unknown') return null;
     const overview = (r && r.overview) ? r.overview : ' ';
     const transcript = r ? r.transcript : '';
     const speech = clipOverviewSpeech(r);
@@ -452,6 +461,7 @@ async function testStatus({ probe = true } = {}) {
         stream_memory: await streamMemoryEnabled(),
         budget_cap_usd_per_day: await num('ai_max_cost_usd_per_day', 0),
         within_budget: await withinBudget(),
+        budget: await llm.budgetToday(),
     };
     try { cfg.cost_today = await db.getAiCostToday(); } catch { cfg.cost_today = null; }
     if (!cfg.enabled) return { ...cfg, ok: false, error: aiService.enabled() ? 'AI is disabled (ai_enabled=false)' : 'AI is off (AI_SERVICE=off)' };
