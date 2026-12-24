@@ -116,6 +116,9 @@ const world = { live: [], spool: new Map(), lang: 'en', timeline: true };    // 
 stub('../server/db/database', {
     async getSetting(k) { return k === 'ai_timeline_enabled' ? String(world.timeline) : undefined; },
     async getLiveStreams() { return world.live; },
+    // The AI jobs read only listed streams since main's #1884 (migration 0078); every stream here is listed.
+    async getListedStreams() { return world.live; },
+    async isStreamUnlisted() { return false; },
     async getTimelineVodId() { return null; },
     async addTimelineEvents(rows) { return rows.length; },
     // The stream-memory job's writes (case 8).
