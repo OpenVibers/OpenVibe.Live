@@ -207,7 +207,8 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;
 // may(step): the capture's guard; asked again right before the paste is published (the dedupe, darkness and name
-// lookups await first), so a frame withdrawn while they ran is never posted.
+// lookups await first) and by the Community client after its service token, before each attempt (the 401 retry too),
+// so a frame withdrawn while they ran is never posted.
 async function _maybeLivePaste(stream, image, r, offset, { may = null } = {}) {
     if (!r || !r.worthy || !r.title || !image) return;
     try { if (String(await db.getSetting('ai_live_pastes_enabled') ?? 'true') === 'false') return; } catch { /* default on */ }
@@ -236,7 +237,7 @@ async function _maybeLivePaste(stream, image, r, offset, { may = null } = {}) {
         stream_id: stream.id, metadata: JSON.stringify({ ai_moment: true, live: true, stream_id: stream.id, offset, username, vod_link: null }),
         ai_summary: desc, ai_tags: JSON.stringify(Array.isArray(r.tags) ? r.tags.slice(0, 8) : []),
         screenshot: { buffer, filename: `live-${stream.id}-${offset}.jpg`, contentType: 'image/jpeg' },
-    }, { origin: 'ai' });
+    }, { origin: 'ai', guard: may ? () => may('see') : null });
     if (paste) {
         await registry.record({ kind: 'paste', stream_id: stream.id, offset, desc: r.description, title: r.title });
         console.log(`[AI-Moments] live paste for stream ${stream.id} at ${offset}s: "${title}"`);

@@ -269,7 +269,8 @@ console.warn = () => {};
         const realTimeline = require('../server/ai/timeline-job').timelineEnabled;
         const realAdd = db.addStreamMemory; const realMems = db.getStreamMemories; const realLabels = db.inferStreamContentLabels; const realOverview = db.updateStreamAiOverview;
         const seenCalls = []; const heardCalls = []; const stored = []; const rolled = []; const pasted = [];
-        let onGrab = null; let onLook = null; let onConvert = null; let onDedupe = null;
+        let onGrab = null; let onLook = null; let onConvert = null; let onDedupe = null; let onPasteToken = null; let onPasteAnswer = null;
+        const pastePosts = []; let pasteStatus = 200;
         // The real frame analysis and OpenVibe.AI client: only the conversion, the service token and fetch are stubbed,
         // so a frame counts as sent when its run POST leaves (seenCalls), after the conversion awaited.
         const principal = require('../server/net/network-principal');
@@ -283,8 +284,15 @@ console.warn = () => {};
         require('../server/ai/timeline-job').timelineEnabled = async () => false;
         vision.captureFrame = async () => { if (onGrab) await onGrab(); return Buffer.alloc(4096, 7); };
         llm.toVisionJpeg = async () => { if (onConvert) await onConvert(); return 'data:image/jpeg;base64,AAAA'; };
-        principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+        principal.serviceHeaders = async (aud) => { if (aud === 'openvibe.community' && onPasteToken) await onPasteToken(); return { Authorization: 'Bearer test' }; };
         global.fetch = async (url, o) => {
+            // Community's paste API (the real pastes-client): the screenshot counts as published when its POST leaves.
+            if (/\/api\/pastes/.test(String(url))) {
+                pastePosts.push(o && o.body);
+                const status = pasteStatus; pasteStatus = 200;
+                if (onPasteAnswer) await onPasteAnswer();
+                return { ok: status < 300, status, headers: { get: () => null }, json: async () => (status < 300 ? { id: 1 } : { error: 'token' }) };
+            }
             const body = o && o.body ? JSON.parse(o.body) : {};
             const output = body.workflow === 'live.stream.describe_frame' ? { description: 'a passport on the desk', tags: [], worthy: true, title: 'The passport' } : { overview: 'x' };
             if (body.workflow === 'live.stream.describe_frame') { seenCalls.push(body.input.image); if (onLook) await onLook(); }
@@ -334,6 +342,25 @@ console.warn = () => {};
                 assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
                 assert.strictEqual(pasted.length, 0, `${label} during the paste's dedupe: the screenshot is not posted`);
             }
+            // Community's own client: the screenshot's POST waits for its service token after the last check in the
+            // capture, and resends once on a 401. Changed in either wait, the screenshot does not leave (again).
+            pastes.createPaste = realCreatePaste;
+            try {
+                await setCfg({}, {});
+                pastePosts.length = 0; await grab();
+                assert.strictEqual(pastePosts.length, 1, 'unchanged: the real client posts the live paste');
+                for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
+                    await setCfg({}, {});
+                    pastePosts.length = 0; onPasteToken = async () => { onPasteToken = null; await setCfg({}, change); };
+                    await grab(); onPasteToken = null;
+                    assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
+                    assert.strictEqual(pastePosts.length, 0, `${label} while Community's token is fetched: the screenshot is not posted`);
+                    await setCfg({}, {});
+                    pastePosts.length = 0; pasteStatus = 401; onPasteAnswer = async () => { onPasteAnswer = null; await setCfg({}, change); };
+                    await grab(); onPasteAnswer = null; pasteStatus = 200;
+                    assert.strictEqual(pastePosts.length, 1, `${label} as Community answers 401: the screenshot is not sent again`);
+                }
+            } finally { pastes.createPaste = async (p) => { pasted.push(p); return { id: 1 }; }; onPasteToken = null; onPasteAnswer = null; pasteStatus = 200; }
             // The rollup's own run: withdrawn after its timeline reads, it is not sent.
             rolled.length = 0;
             assert.strictEqual(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, { guard: async () => false }), null);
@@ -600,6 +627,21 @@ console.warn = () => {};
         assert.ok(KNOWN[f], `${f} calls out: add its step to local-only.js STEPS, gate it, and list it here`);
         if (/think|voice|hear/.test(KNOWN[f]) && f !== 'server/ai/viewers/director.js' && f !== 'server/ai/viewers/fold.js' && f !== 'server/ai/viewers/roster.js') {
             assert.ok(/local-only'\)|localOnly|budget\.budgetStatus/.test(src), `${f} reads the switch`);
+        }
+    }
+    // The contracts check (CI's openvibe-contracts-check) reads guard('<id>') / requireCapability('<id>') as a service
+    // capability: a sense key passed to a local function named guard failed it ("capability see is not defined").
+    {
+        const contracts = require('openvibe-contracts');
+        const CAP_RE = /\b(?:requireCapability|guard)\(\s*['"]([a-z][a-z0-9_.]+)['"]|capabilities\.check\([^,]+,\s*['"]([a-z][a-z0-9_.]+)['"]|\bcapability:\s*['"]([a-z][a-z0-9_.]+)['"]/g;
+        const touched = files.concat(['server/ai/stream-memory-job.js', 'server/ai/ai-analysis.js', 'server/chat/chat-client.js', 'server/chat/chat-delivery.js',
+            'server/integrations/powerchat-oauth.js', 'server/integrations/powerchat-platform.js', 'server/pastes-client.js']);
+        for (const f of touched) {
+            const text = fs.readFileSync(path.join(root, f), 'utf8');
+            for (const m of text.matchAll(CAP_RE)) {
+                const id = m[1] || m[2] || m[3];
+                assert.ok(contracts.capabilities.get(id), `${f}: ${m[0]} reads as capability ${id}, which openvibe-contracts does not define`);
+            }
         }
     }
     // The unwired senses stay unwired: wiring one in must register a step first.

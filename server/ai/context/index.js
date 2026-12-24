@@ -387,9 +387,10 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = 
         if (typeof job.captureMemoryNow !== 'function') return false;
         // The switch and vision Never, read now and again right before each send of the capture (the switch turned on,
         // or Never chosen, while the frame is grabbed stops it before the site's vision sees it).
-        const guard = (key) => localOnly.senseNow(stream.user_id, key);
-        if (!await guard('see')) return false;
-        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard });
+        // (Named senseStill, not guard: the contracts check reads guard('<id>') as a service capability.)
+        const senseStill = (key) => localOnly.senseNow(stream.user_id, key);
+        if (!await senseStill('see')) return false;
+        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard: senseStill });
         return true;
     } catch { return false; }
 }
