@@ -16,6 +16,7 @@
   "#hero-stats .hsd .hero-stat > i",
   "#hero-stats .hsd .hero-stat-label",
   "#hero-stats .hsd .hero-stat-label .hero-stat-chart-hint",
+  "#hero-stats .hsd .hero-stat-meta",
   "#hero-stats .hsd .hero-stat-num",
   "#hero-stats .hsd .hero-stat:hover",
   "#hero-stats .hsd .hsd-grid .hero-stat",

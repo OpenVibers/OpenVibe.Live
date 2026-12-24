@@ -40,7 +40,9 @@ const SERVER_DRAWN = { 'features/home.css': [
     // these, Pause painted as the browser's grey button until the full home.css came (12-22, the recheck of #1699).
     '.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-copy-pause:is(:hover, :focus-visible)',
     // The server-drawn stat tiles' number and label box is display: contents at the measured widths, so it has no box to see.
-    '.hero-stat-strip .hero-stat-meta',
+    // The board's own rule must come too: it outranks the strip's 1024-1279 px flex row, which without it set the number
+    // and label side by side until the full home.css stacked them (12-22, the review of #1802).
+    '.hero-stat-strip .hero-stat-meta', '#hero-stats .hsd .hero-stat-meta',
     // The first-paint sample may not expand stats, render a live chat, or exercise these accessibility states.
     '#page-home',
     '.hero-apps',

@@ -141,12 +141,20 @@ ok('the home blocks on its own small subset of home.css, and the full file follo
     const rules = [];
     const walk = (list) => { for (const n of list) { if (n.type === 'rule') rules.push(n); else if (n.type === 'block') walk(n.children); } };
     walk(critical.parse(fs.readFileSync(critical.HOME, 'utf8')));
-    for (const sel of ['.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-stat-strip .hero-stat-meta']) {
+    // The board's own number and label rule (#hero-stats .hsd, display: contents) outranks the strip's: with only the
+    // strip's, its 1024-1279 px flex row set each number beside its label until the full home.css stacked them.
+    const drawn = ['.hero-say-ai', '.hero-slogan-timer', '.hero-slogan-timer b', '.hero-copy-pause', '.hero-stat-strip .hero-stat-meta', '#hero-stats .hsd .hero-stat-meta'];
+    // A re-measure cannot see a display: contents box, so the measuring script pins each of them for the next run too.
+    const script = fs.readFileSync(require('path').join(__dirname, '..', 'scripts', 'perf', 'critical-home-css.js'), 'utf8');
+    const pinned = script.match(/const SERVER_DRAWN = \{ 'features\/home\.css': \[([\s\S]*?)\] \};/);
+    assert.ok(pinned, 'the measuring script pins the server-drawn selectors');
+    for (const sel of drawn) {
         const own = rules.filter((r) => critical.splitSelectors(r.selector).includes(sel));
         assert.ok(own.length > 0, `home.css styles ${sel}`);
         for (const r of own) {
             assert.ok(home.css.includes(r.text.trim()), `${sel} is server-drawn on the first screen: its rule is in the home's first paint: ${r.selector}`);
         }
+        assert.ok(pinned[1].includes(`'${sel}'`), `scripts/perf/critical-home-css.js pins ${sel}, so a re-measure keeps it`);
     }
 }
 ok("the hero's server-drawn AI mark, clock, pause button and stat tiles are styled from the first paint");
