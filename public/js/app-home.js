@@ -3576,6 +3576,7 @@ function renderHomePagination(containerId, rail) {
 }
 
 /** Home "Recent Changes": Live's deployed changes grouped by day, drawn by the shared view. */
+const HOME_BUMP_TITLE = /^(?:openvibe-[a-z][a-z0-9-]* v\d+\.\d+\.\d+[0-9A-Za-z.+-]* \(was [^()]+\)|CI: pin the OpenVibe\.Shared security workflow at [0-9a-f]{7,40})(?: \(#\d+\))?$/;
 async function loadHomeChangelog() {
     const container = document.getElementById('home-changelog');
     if (!container) return;
@@ -3583,9 +3584,14 @@ async function loadHomeChangelog() {
     if (!shipped) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
     shipped.scan(document);   // the hero one-liner
     try {
-        const res = await fetch(`${shipped.API}?service=live&limit=15`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
-        const data = res.ok ? await res.json() : null;
-        const entries = data && Array.isArray(data.entries) ? data.entries : [];
+        const res = await fetch(`${shipped.API}?service=live&limit=40`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
+        if (!res.ok) throw new Error(`changelog ${res.status}`);   // a failed read is "not available", never "no changes"
+        const data = await res.json();
+        // Library bumps ("openvibe-sdk v0.243.0 (was v0.242.0)") are not news (the owner, 12-24): an entry the feed marks
+        // internal, or whose whole title is a pin bot's (server/chat/deploy-notice.js BUMP_TITLE, the chat line's rule),
+        // is left out. A title that goes on past the bump is a real change; /updates keeps every commit.
+        const bump = (e) => Boolean(e && (e.kind === 'internal' || HOME_BUMP_TITLE.test(String(e.subject || '').trim())));
+        const entries = (data && Array.isArray(data.entries) ? data.entries : []).filter((e) => !bump(e)).slice(0, 15);
         container.textContent = '';
         if (!entries.length) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">No recent changes.</p>'; return; }
         container.classList.add('ov-shipped-log');

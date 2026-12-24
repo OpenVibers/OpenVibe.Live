@@ -79,7 +79,9 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
     if (!sOv || !cOv) return sOv || cOv;
 
     const key = `ai_whole_overview_${userId}`;
-    const srcLen = sOv.length + '|' + cOv.length; // cheap change-detector
+    // What the synthesis was made from, by content: two lengths matched an equal-length rewrite, and the synthesis of a
+    // withdrawn overview was shown again (2026-12-23 review). A row keyed the old way never matches, so it is made again.
+    const srcLen = 'sha256:' + require('crypto').createHash('sha256').update(sOv).update('\0').update(cOv).digest('hex');
     let cachedText = null, fresh = false, same = false;
     try {
         const raw = await db.getState(key);
@@ -164,7 +166,10 @@ router.get('/timeline/:username', async (req, res) => {
         // insight is the same one shape every Chat room answers (Chat's /api/v1/rooms/channel:<id>/insight).
         let chatInsight, combinedOverview, channelInsight, chatMemory, overview = null;
         if (first) {
-            overview = (await hiddenStreams.overviewFor(user.id)) ? timeline.overview : null;
+            // The row overviewFor checked, not the timeline's copy: that is kept 15 minutes and may hold an overview
+            // written again since, because it told of a stream that is hidden now.
+            const ov = await hiddenStreams.overviewFor(user.id);
+            overview = ov ? { overview: ov.overview, overview_short: ov.overview_short, generated_at: ov.generated_at } : null;
             chatInsight = await insights.getUser(user.id);
             channelInsight = await insights.getChannel(user.id);
             chatMemory = await insights.getPersonMemory(user.username);
@@ -220,7 +225,7 @@ router.get('/live-captions/:username', async (req, res) => {
         let whisperOk = false, multi = false;
         try { whisperOk = transcribe.available(); multi = !!transcribe.multilingualModel(); } catch { /* */ }
         const available = timelineOn && whisperOk && (code === 'en' || multi);
-        const live = (await db.getLiveStreamsByUserId(user.id) || [])[0] || null;
+        const live = (await db.getChannelLiveStreams(user.id, { slot: req.query.slot }))[0] || null;
         const after = Math.max(0, parseInt(req.query.after, 10) || 0);
         const shape = (l) => ({
             id: l.id, t: l.start_sec, text: l.text, text_en: l.text_en || null, lang: l.lang || 'en', at: l.created_at,

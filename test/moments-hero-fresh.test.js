@@ -56,7 +56,17 @@ const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
         return answer(siteList);
     };
     media.listClips = async () => ({ clips: [] });
-    media.getVod = async () => { throw new media.MediaApiError('stubbed', 0, null); };
+    // Media's own record of one VOD, from the lists above (frame-visibility.js asks it before a frame is looked at:
+    // a VOD Media does not describe is not public now, and no moment is made of it). Any other VOD is unknown.
+    media.getVod = async (id) => {
+        const lists = [siteList, ...userLists.values(), ...streamParts.values()];
+        for (const l of lists) {
+            const vods = l && !(l instanceof Error) && typeof l !== 'function' && Array.isArray(l.vods) ? l.vods : [];
+            const v = vods.find((x) => x && Number(x.id) === Number(id));
+            if (v) return v;
+        }
+        throw new media.MediaApiError('stubbed', 0, null);
+    };
     media.request = async () => { throw new media.MediaApiError('stubbed', 0, null); };
     media.viewLiveNow = async () => null;
     media.viewNetworkPeople = async () => null;

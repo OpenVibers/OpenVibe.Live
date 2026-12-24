@@ -95,7 +95,8 @@ const OVERLAY_CSS = 'html.pv-overlay,.pv-overlay body,.pv-overlay #video-contain
     + '.pv-bare .pv{display:none!important}.pv-bare body{cursor:none}';
 function popoutHtml({ username, slot = null, title = '', overlay = false, controls = true }) {
     const label = slot ? `${username}/${slot.slug || slot.id}` : username;
-    const cfg = escHtml(JSON.stringify({ username, slotId: slot ? slot.id : null, label: `@${label}` }));
+    // slotRef: what the player's read names the slot by (its name, which an unlisted slot opens by; else its number).
+    const cfg = escHtml(JSON.stringify({ username, slotId: slot ? slot.id : null, slotRef: slot ? String(slot.slug || slot.id) : null, label: `@${label}` }));
     const modes = [overlay && 'pv-overlay', !controls && 'pv-bare'].filter(Boolean).join(' ');
     return `<!doctype html><html lang="en"${modes ? ` class="${modes}"` : ''}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${escHtml(title || `@${label}`)} · OpenVibe Live</title>`
         + '<style>*{box-sizing:border-box}' + LOADER_CSS + 'html,body,#video-container{margin:0;width:100%;height:100%;background:#000;color:#fff;font:14px system-ui,sans-serif;overflow:hidden}'
@@ -134,9 +135,10 @@ async function popout(req, res) {
     let slot = null;
     if (slotParam != null) {
         slot = /^\d+$/.test(slotParam)
-            ? await db.get('SELECT id, slug, title FROM managed_streams WHERE user_id = ? AND id = ?', [user.id, Number(slotParam)]).catch(() => null)
-            : await db.get('SELECT id, slug, title FROM managed_streams WHERE user_id = ? AND lower(slug) = lower(?)', [user.id, slotParam]).catch(() => null);
-        if (!slot) return res.sendStatus(404);
+            ? await db.get('SELECT id, slug, title, COALESCE(unlisted, false) AS unlisted FROM managed_streams WHERE user_id = ? AND id = ?', [user.id, Number(slotParam)]).catch(() => null)
+            : await db.get('SELECT id, slug, title, COALESCE(unlisted, false) AS unlisted FROM managed_streams WHERE user_id = ? AND lower(slug) = lower(?)', [user.id, slotParam]).catch(() => null);
+        // A named unlisted slot opens by its name only: by its number (it counts up) this page would tell the name.
+        if (!slot || (slot.unlisted && !db.unlistedSlotOpens(slot, slotParam))) return res.sendStatus(404);
     }
     res.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors *; base-uri 'none'; form-action 'none'");
     applyStandaloneCsp(res, 'popout');

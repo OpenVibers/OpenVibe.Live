@@ -23,6 +23,7 @@ const roster = require('./roster');
 const { clearBrain } = require('./fold');
 const engine = require('./index');
 const settingsMod = require('./settings');
+const localOnly = require('./local-only');
 const ai = require('../ai-analysis');
 
 const router = express.Router();
@@ -85,9 +86,11 @@ async function statusSafe(userId) { try { return await engine.status(userId); } 
 router.get('/config', requireAuth, async (req, res) => {
     try {
         const cfg = await db.getChannelAiConfig(req.user.id);
+        const settings = await settingsMod.getSettings(req.user.id, cfg);
         res.json({
             config: sanitizeConfig(cfg),
-            settings: await settingsMod.getSettings(req.user.id, cfg),
+            settings,
+            local_ai: localOnly.describe(cfg, settings),
             schema: await settingsMod.describe(),
             budget: await budgetSummary(req.user.id),
             status: await statusSafe(req.user.id),
@@ -181,9 +184,11 @@ router.put('/config', requireAuth, async (req, res) => {
         }
         try { engine.applyConfigForUser(req.user.id); } catch { /* */ }
         const cfg = await db.getChannelAiConfig(req.user.id);
+        const settings = await settingsMod.getSettings(req.user.id, cfg);
         res.json({
             config: sanitizeConfig(cfg),
-            settings: await settingsMod.getSettings(req.user.id, cfg),
+            settings,
+            local_ai: localOnly.describe(cfg, settings),
             budget: await budgetSummary(req.user.id),
             status: await statusSafe(req.user.id),
         });

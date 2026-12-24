@@ -291,12 +291,14 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     });
 
     await check('the legal pages name themselves canonical and carry share tags', () => {
-        for (const name of ['tos', 'privacy', 'dmca']) {
-            const html = fs.readFileSync(path.join(__dirname, '..', 'public', `${name}.html`), 'utf8');
-            assert.ok(html.includes(`<link rel="canonical" href="https://openvibe.live/${name}">`), name);
-            assert.ok(html.includes(`<meta property="og:url" content="https://openvibe.live/${name}">`), name);
-            assert.ok(/<meta property="og:title" content="[^"]+">/.test(html) && html.includes('<meta property="og:image" content="https://openvibe.live/shared/social/live.jpg">'), name);
-            assert.ok(!/for the OpenVibe\b/.test(html.slice(0, html.indexOf('</head>'))), `${name}: "for the OpenVibe" reads wrong`);
+        // Since 12-24 they are openvibe-shared's (server/web/legal-pages.js); test/legal-pages.test.js reads them over HTTP.
+        const { SITE, withLookBoot } = require('../server/web/legal-pages'), legal = require('openvibe-shared/legal');
+        for (const kind of ['terms', 'privacy', 'dmca']) {
+            const html = withLookBoot(legal.page(kind, SITE)), head = html.slice(0, html.indexOf('</head>'));
+            assert.ok(head.includes(`<link rel="canonical" href="https://openvibe.live/${kind}">`), `${kind}: canonical`);
+            assert.ok(head.includes(`<meta property="og:url" content="https://openvibe.live/${kind}">`), `${kind}: og:url`);
+            assert.ok(/<meta property="og:title" content="[^"]+">/.test(head) && /<meta property="og:image" content="https:\/\/[^"]+">/.test(head), `${kind}: title and picture`);
+            assert.ok(!/for the OpenVibe\b/.test(head), `${kind}: "for the OpenVibe" reads wrong`);
         }
     });
 
