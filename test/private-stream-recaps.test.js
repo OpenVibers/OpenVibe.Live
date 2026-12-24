@@ -331,6 +331,33 @@ const db = require('../server/db/database');
     assert.deepStrictEqual(told.filter((m) => m.includes('RACE')), [], 'chat never hears the Only me headline');
     assert.strictEqual(await announcedAt(racy), null);
 
+    // Live's record says "Anyone with the link" and the recording says so too; then Media makes it Only me, or people-only,
+    // or deletes it, before Live hears (review of bc0c792c, point 4): a link holder is told nothing, the streamer still reads it.
+    const linked = await stream('Night', 99);
+    await visibility.noteVodVisibility(linked, 'link');
+    await report(linked, 'LINKED', 99);
+    const linkedVod = vod(99, linked, 'link');
+    VODS.push(linkedVod);
+    hidden._reset();
+    const holder = await read(`/api/recap/${linked}`);
+    assert.deepStrictEqual([holder.status, holder.cache, holder.text.includes('LINKED headline')], [200, 'private, no-store', true], 'a link holder reads a link-shared report');
+    for (const [what, change] of [['Only me', () => { linkedVod.visibility = 'private'; }], ['people', () => { linkedVod.visibility = 'people'; }],
+        ['deleted', () => { VODS.splice(VODS.indexOf(linkedVod), 1); }]]) {
+        linkedVod.visibility = 'link'; if (!VODS.includes(linkedVod)) VODS.push(linkedVod);
+        hidden._reset();
+        assert.strictEqual((await read(`/api/recap/${linked}`)).status, 200, `${what}: before`);
+        change(); hidden._reset();
+        const stale = await read(`/api/recap/${linked}`);
+        assert.deepStrictEqual([stale.status, stale.cache, stale.text.includes('LINKED')], [404, 'no-store', false], `Media made it ${what}: a link holder is told nothing`);
+        const own = await read(`/api/recap/${linked}`, 81);
+        assert.deepStrictEqual([own.status, own.text.includes('LINKED headline')], [200, true], `${what}: the streamer still reads it`);
+    }
+    linkedVod.visibility = 'link'; if (!VODS.includes(linkedVod)) VODS.push(linkedVod);
+    down = true; hidden._reset();
+    assert.strictEqual((await read(`/api/recap/${linked}`)).status, 404, 'Media silent: a link holder is not let in');
+    down = false; hidden._reset();
+    assert.strictEqual((await read(`/api/recap/${linked}`)).status, 200, 'and is again when Media answers');
+
     server.close();
     say('private stream recaps: lists, reports, Discover, the digest, Moments and page heads tell nothing of a hidden stream');
     process.exit(0);

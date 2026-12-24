@@ -332,6 +332,23 @@ async function shownToEveryone(streamId, { exact = false } = {}) {
     } catch { return false; }
 }
 
+/**
+ * A reader Live let in by link or by name (a report whose audience is not Everyone) is let in only while OpenVibe.Media
+ * does not say a recording of the broadcast is stricter than Live last heard: Media may have made it Only me, or people-only,
+ * or deleted it, before the change reached Live (2026-12-24 review: a link holder still read the report). True when none
+ * of the parts is stricter than `audience`. Anything that cannot be known (a failed read of the parts, Media silent) answers no.
+ */
+async function notStricterAtMedia(streamId, audience) {
+    try {
+        const { chain, complete: allParts } = await broadcastChain(streamId);
+        if (!allParts || !chain.length) return false;
+        const { audiences, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
+        if (!complete) return false;
+        const visibility = require('../rundown/visibility');
+        return chain.every((part) => { const at = audiences.get(Number(part.id)); return !at || visibility.stricter(audience, at) === audience; });
+    } catch { return false; }
+}
+
 /** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
  *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
  *  wait, not one per row. */
@@ -448,5 +465,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

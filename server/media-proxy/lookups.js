@@ -443,10 +443,24 @@ async function userPastesForAi(user, limit = 30) {
  * stream, or its recording in metadata.vod_id): what the overview everybody reads may be written from. null when
  * Community did not answer (a timeout is not "no pastes": the overview job must not clear a saved overview on it).
  */
-async function publicPastesForAi(user, limit = 30) {
+async function publicPastesForAi(user, limit = 30, { unchecked, pages = 8 } = {}) {
     if (!user || !user.id || !user.username) return [];
-    let pastes;
-    try { ({ pastes } = await _listUserPastes(user, { limit })); } catch { return null; }
+    // Community answers one page and its total: the rest are asked for too (2026-12-24 review: the only summarized paste was
+    // the 26th, the job saw 25, and a page it had not read counted as "nothing public"). Any page left unread, whatever
+    // the cap or an empty page says, sets unchecked.partial so the caller keeps what it saved.
+    const seen = new Map();
+    let total = 0;
+    try {
+        for (let page = 0, offset = 0; page < Math.max(1, pages); page++) {
+            const got = await _listUserPastes(user, { limit, offset });
+            total = got.total;
+            for (const p of got.pastes) if (p && !seen.has(p.id)) seen.set(p.id, p);
+            offset += got.pastes.length;
+            if (!got.pastes.length || seen.size >= total) break;
+        }
+    } catch { return null; }
+    if (seen.size < total && unchecked) unchecked.partial = true;
+    const pastes = [...seen.values()];
     return pastes.filter((p) => p && p.visibility === 'public').map((p) => {
         let m = p.metadata;
         if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }

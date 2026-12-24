@@ -248,12 +248,16 @@ const db = require('../server/db/database');
         { id: 7, slug: 'p-private', title: 'A PRIVATE PASTE', visibility: 'private', ai_summary: 'only for me' },
         { id: 8, slug: 'p-unlisted', title: 'AN UNLISTED PASTE', visibility: 'unlisted', ai_summary: 'only for the link' },
     ] };
-    let communityDown = false;
+    let communityDown = false, pageTwoEmpty = false;
+    const pasteAsks = [];
     const realPasteRequest = require('../server/pastes-client').request;
     require('../server/pastes-client').request = async (method, p, { query = {} } = {}) => {
         if (communityDown) throw new Error('Community timed out');
         const list = (PASTES[query.username] || []).filter((x) => query.include_unlisted || x.visibility === 'public');
-        return { pastes: list.map((x) => ({ ...x })), total: list.length };
+        pasteAsks.push({ username: query.username, limit: query.limit, offset: query.offset });
+        if (pageTwoEmpty && Number(query.offset) > 0) return { pastes: [], total: list.length };
+        const page = list.slice(Number(query.offset) || 0, (Number(query.offset) || 0) + (Number(query.limit) || list.length));
+        return { pastes: page.map((x) => ({ ...x })), total: list.length };
     };
     // The overview everybody reads is written from public pastes only, and none of a hidden stream or recording.
     let wrote = null;
@@ -338,6 +342,35 @@ const db = require('../server/db/database');
     assert.strictEqual(await irisText(), '', 'a deleted recording is a finished check: emptied');
     assert.ok(!(await db.getStreamersNeedingOverview({ limit: 50 })).some((r) => Number(r.user_id) === 64), 'and stamped: not due again at once');
     await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
+    // 26 public pastes and only the 26th is summarized: the first page of 25 does not hold it (review of bc0c792c, point 2).
+    // Community's total says more is there, so the next page is read: the overview is written from that paste, and a page
+    // that cannot be read keeps the saved texts instead of clearing them.
+    const many = (summarizedAt) => Array.from({ length: 26 }, (_, i) => ({ id: 100 + i, slug: `i-${i}`, title: `IRIS PASTE ${i + 1}`, visibility: 'public', ai_summary: i + 1 === summarizedAt ? 'the one that counts' : null }));
+    PASTES.iris = many(26);
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
+    pasteAsks.length = 0;
+    let irisInput = null;
+    const structured = require('../server/ai/ai-service').structured;
+    require('../server/ai/ai-service').structured = async (kind, input) => { irisInput = input; return { overview: 'Iris wrote one note that counts.', line: 'Iris notes.' }; };
+    try { await analysis.generateStreamerOverview(64); } finally { require('../server/ai/ai-service').structured = structured; }
+    assert.deepStrictEqual(irisInput && irisInput.pastes.map((x) => x.title), ['IRIS PASTE 26'], 'the 26th paste is read from the second page');
+    assert.deepStrictEqual(pasteAsks.map((a) => a.offset), [0, 25], 'both pages were asked for');
+    assert.strictEqual(await irisText(), 'Iris wrote one note that counts.');
+    // The second page does not come (an empty page though the total says 26): the first 25 hold nothing, which is not "nothing public".
+    PASTES.iris = many(26).map((x) => ({ ...x, ai_summary: null }));
+    await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    pageTwoEmpty = true;
+    try { assert.strictEqual(await analysis.generateStreamerOverview(64), null); } finally { pageTwoEmpty = false; }
+    assert.strictEqual(await irisText(), SAVED, 'a page left unchecked keeps the saved overview');
+    assert.ok((await db.getStreamerOverview(64)).overview_short, 'and the card line');
+    // All pages read and none summarized: nothing public, emptied.
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    assert.strictEqual(await analysis.generateStreamerOverview(64), null);
+    assert.strictEqual(await irisText(), '', 'every page read, none summarized: emptied');
+    await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
+
     // Every source answered and nothing is public: then it is emptied, as for Hale.
     PASTES.iris = [];
     hidden._reset(); require('../server/media-proxy/recording-shown')._reset();

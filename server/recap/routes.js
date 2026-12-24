@@ -70,6 +70,8 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         const owner = reader.userId != null && reader.userId === Number(reportStream.user_id);
         const everyone = gate.eff.audience === 'public' && await recap.shownToEveryone(reportId, { exact: true });
         if (!owner && gate.eff.audience === 'public' && !everyone) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
+        // Link holders and named people were let in by Live's record; Media may have made a recording stricter since.
+        if (!owner && gate.eff.audience !== 'public' && !await recap.notStricterAtMedia(reportId, gate.eff.audience)) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
         let r = await recap.getRecap(reportId);
         if (!r) {
             const dur = await recap.broadcastDuration(reportId);

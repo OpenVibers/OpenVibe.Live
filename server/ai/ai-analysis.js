@@ -121,18 +121,20 @@ async function generateStreamerOverview(userId) {
     // not public now (the staff's AI explorer reads every paste; this overview is shown to everybody).
     const lookups = require('../media-proxy/lookups');
     // A lookup that did not answer reads as nothing from it (as on main), and is remembered: see the clearing below.
-    const [vodsRead, pastesRead] = await Promise.all([lookups.userVods(userId, { limit: 20, orNull: true }), lookups.publicPastesForAi(user, 25)]);
+    // Community lists them by page: a page not read leaves `pasteState.partial`, and then "nothing public" is not known.
+    const pasteState = {};
+    const [vodsRead, pastesRead] = await Promise.all([lookups.userVods(userId, { limit: 20, orNull: true }), lookups.publicPastesForAi(user, 25, { unchecked: pasteState })]);
     const vods = vodsRead || [], pastes = pastesRead || [];
     const fromVods = pastes.filter(p => p.ai_summary && p.vod_id).map(p => p.vod_id);
     const unknownVods = new Set();
     const openVods = fromVods.length ? await require('../media-proxy/recording-shown').vodsShown(fromVods, { unknown: unknownVods }) : new Set();
-    const summarized = pastes.filter(p => p.ai_summary && !(p.stream_id && shown.hidden.has(p.stream_id)) && !(p.vod_id && !openVods.has(p.vod_id)));
+    const summarized = pastes.filter(p => p.ai_summary && !(p.stream_id && shown.hidden.has(p.stream_id)) && !(p.vod_id && !openVods.has(p.vod_id))).slice(0, 25);
 
     // Nothing public to write from: the row is emptied and stamped, or this streamer stays due and is taken first on every tick.
     // Only when every source answered: a Community or Media timeout is not "nothing public", and the saved overview stays
     // (2026-12-23 review: a timeout emptied the overview of a streamer whose only public source was a paste).
     if (!memLines.length && !vods.length && !summarized.length) {
-        const allAnswered = vodsRead !== null && pastesRead !== null && !unknownVods.size;
+        const allAnswered = vodsRead !== null && pastesRead !== null && !unknownVods.size && !pasteState.partial;
         if (shown.hidden.size && allAnswered) await db.clearStreamerOverview(userId, shown.hidden).catch((e) => console.warn('[AI] overview clear failed:', e.message));
         return null;
     }
