@@ -9,6 +9,10 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { createDb } = require('openvibe-sdk/db');
+const categoryRule = require('../streaming/category');
+// A listing's category: the streamer's pick first, the AI's read when nothing was picked (server/streaming/category.js).
+const SHOWN_CATEGORY_SQL = categoryRule.categorySql('s', { stream: true });
+const CATEGORY_INFERRED_SQL = categoryRule.inferredSql('s', { stream: true });
 
 const MIGRATIONS = path.join(__dirname, '..', '..', 'migrations');
 
@@ -264,7 +268,7 @@ async function getOrCreateAnonGameUser(anonId) {
 async function getLiveStreams() {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
                ms.browser_mode, ms.streaming_method,
@@ -297,7 +301,7 @@ async function getStreamTagUsage() {
 async function getRecentStreams(limit = 20) {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM streams s
         JOIN (
             SELECT user_id, MAX(ended_at) AS latest_ended_at
@@ -315,7 +319,7 @@ async function getRecentStreams(limit = 20) {
 async function getStreamById(id) {
     return await get(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol
         FROM streams s
@@ -355,7 +359,7 @@ function publicStream(row) {
 async function getLiveStreamsByUserId(userId) {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach
         FROM streams s
@@ -389,6 +393,23 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
     return rows.map(r => r.id);
 }
 
+/**
+ * Whether each go-live announcement's broadcast is still on (12-23, the chat's "went live" lines): the stream itself,
+ * or a later part of the same broadcast (a reconnect resumes it in a new row). A row from before broadcast_id is its
+ * own broadcast. → [{ id, live, ended_at }], streams that do not exist left out.
+ */
+async function getBroadcastLiveStates(streamIds) {
+    if (!streamIds.length) return [];
+    const marks = streamIds.map(() => '?').join(', ');
+    const rows = await all(`
+        SELECT s.id, s.ended_at,
+               EXISTS (SELECT 1 FROM streams p WHERE p.user_id = s.user_id AND p.id >= s.id
+                         AND p.is_live = 1 AND p.ended_at IS NULL
+                         AND COALESCE(p.broadcast_id, p.id) = COALESCE(s.broadcast_id, s.id)) AS live
+        FROM streams s WHERE s.id IN (${marks})`, streamIds);
+    return rows.map((r) => ({ id: Number(r.id), live: r.live === true || Number(r.live) === 1, ended_at: r.ended_at || null }));
+}
+
 /** The most viewers a stream ever had on one restream platform (12-16, the owner: viewers by destination),
  *  kept from every numeric platform count a live read saw. A null count keeps no row: nothing was ever seen. */
 async function recordDestinationPeak(streamId, platform, viewers) {
@@ -416,7 +437,7 @@ async function getDestinationPeaks(streamIds) {
 
 async function getStreamsByUserId(userId, limit = 50) {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.id AS managed_stream_ref_id
         FROM streams s
@@ -1001,8 +1022,8 @@ async function setStreamAiCategory(streamId, category, tags) {
     if (cat) { const s = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]); if (s) await run('UPDATE channels SET ai_category = ? WHERE user_id = ?', [cat, s.user_id]); }
     return r;
 }
-/** What to call a stream's category: the AI's read of the stream beats the self-selected default. */
-function effectiveCategory(row) { if (!row) return null; return row.ai_category || row.category || null; }
+/** What to call a stream's category: the streamer's pick, else the AI's read of the stream. */
+function effectiveCategory(row) { return categoryRule.shownCategory(row).category; }
 // AI overview/transcript state lives in vod_ai_state / clip_ai_state (Live-owned,
 // keyed by the Media vod/clip id) — the moved vods/clips tables are never written.
 async function _ensureVodAiState(vodId) {
@@ -4794,7 +4815,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,

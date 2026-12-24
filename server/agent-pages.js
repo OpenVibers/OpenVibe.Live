@@ -31,8 +31,10 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
         if (!meta) return null;
         if (meta.unavailable) throw Object.assign(new Error('page read unavailable'), { [UNAVAILABLE]: { meta, path: p } });
-        const html = pages.render(meta, p);
-        return html ? { html, title: meta.title, updated: null } : null;
+        // A channel or stream report whose owner said no to AI training: the twin says ai-train=no (as its page does).
+        const train = pages._train(meta);
+        const html = pages.render(train === undefined ? meta : { ...meta, train }, p);
+        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train }) } : null;
     }
 
     return { renderPublicPage };

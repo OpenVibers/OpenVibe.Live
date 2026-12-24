@@ -903,7 +903,7 @@
         const up = (typeof formatUptime === 'function' && s.started_at) ? formatUptime(s.started_at) : '';
         // 2026-11-11 (owner: "you don't need the featured live text on that area … have it floating on top of it"): the
         // stream's title, who and how long ride on the picture, so the card is the picture and what it says right now.
-        const inferred = s.ai_category && s.ai_category === s.category;
+        const inferred = s.category_inferred != null ? !!s.category_inferred : (s.ai_category && s.ai_category === s.category);
         const labelAttr = st.labelAttr = labelsAttr(s);
         const viewAttr = typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : '';
         const labelChips = typeof ovLabelChips === 'function' ? ovLabelChips(s) : '';
