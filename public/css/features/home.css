@@ -1709,9 +1709,7 @@ html[data-ov-motion=off] .ovnet-switch-go > i { animation: none; }
 .home-feed-glimpse-list { min-height: 240px; }
 .home-feed-glimpse-list.is-ready { min-height: 0; }
 .home-feed-glimpse-list .ovfd-list { grid-template-columns: minmax(0, 1fr); }
-.home-feed-glimpse-list .ovfd .ov-site-chip .ovsc-long,
 .home-feed-glimpse-list .ovfd-sitename .ovfd-dom { display: inline; }
-.home-feed-glimpse-list .ovfd .ov-site-chip .ovsc-short,
 .home-feed-glimpse-list .ovfd-sitename .ovfd-sn { display: none; }
 .home-feed-glimpse-list .ovfd-who small { flex-wrap: wrap; white-space: normal; }
 .home-feed-glimpse-list .ovfd-who small .ovfd-mp:has(.ovfd-sitename) { display: inline; }
