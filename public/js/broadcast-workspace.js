@@ -1851,14 +1851,15 @@ async function _glAiIntroLoad() {
     const box = document.getElementById('gl-ai-intro');
     const uid = currentUser && currentUser.id;
     const msId = _wsState.selectedId;
-    if (!box || !uid || _glAiIntroDismissed.has(String(uid)) || (broadcastState?.streams && broadcastState.streams.size)) return;
+    if (!box || !uid || _glAiIntroDismissed.has(String(uid)) || _glAiIntroAnyLive()) return;
     try { if (!(await api('/streams/ai-intro')).show) return; } catch { return; }
     let aiv = null;
     // Only a status that answered "not switched off" offers the row: a failed status ({ error }) is not "allowed".
     try { const d = await api('/ai-viewers/config'); if (d.status && d.status.kill_switch === false) aiv = !!(d.config && d.config.enabled); } catch { aiv = null; }
-    // The answers can come late: the card re-drawn, another slot picked, the account switched, a stream started, or
-    // Got it pressed (its save may still be on the way, or have failed) while the panel was drawn again.
-    if (!box.isConnected || currentUser?.id !== uid || _glAiIntroDismissed.has(String(uid)) || _wsState.selectedId !== msId || _wsGetLiveSessionId(msId)) return;
+    // The answers can come late: the card re-drawn, another slot picked, the account switched, a stream started on any
+    // slot (and maybe ended again: _glAiIntroGone keeps that), or Got it pressed (its save may still be on the way, or
+    // have failed) while the panel was drawn again.
+    if (!box.isConnected || currentUser?.id !== uid || _glAiIntroDismissed.has(String(uid)) || _wsState.selectedId !== msId || _glAiIntroAnyLive()) return;
     const flags = _wsState.channelKnown === true;   // the channel read failed: AI Moments and the summary are not known
     const rec = document.getElementById('bc-ws-vod-recording');
     const row = (title, line, attrs, on) => `<label class="ovk-set-row ovk-set-switch"><span class="ovk-set-text"><b>${title}</b><small>${line}</small></span>`
@@ -1880,6 +1881,21 @@ async function _glAiIntroLoad() {
 /** Got it on this page, per account: the panel is drawn again on every method or source pick, and the server may not
     have the save yet (or it failed), so the card must not come back from a fresh "show". */
 const _glAiIntroDismissed = new Set();
+
+/** A stream on any slot, not only the one picked: one from this browser, or one the server lists live (another
+    device, OBS). Any of them is the first stream, and the card is for someone who has never streamed. */
+function _glAiIntroAnyLive() {
+    if (typeof broadcastState !== 'undefined' && broadcastState?.streams && broadcastState.streams.size) return true;
+    return !!(typeof window !== 'undefined' && window._bcMyLive && window._bcMyLive.length);
+}
+
+/** Called whenever the live state changes (updateWorkspaceLiveStatus, the server's live list in broadcast.js): live on
+    any slot, the card goes, and stays gone on this page after that stream ends too. */
+function _glAiIntroGone() {
+    if (!_glAiIntroAnyLive()) return;
+    if (typeof currentUser !== 'undefined' && currentUser && currentUser.id) _glAiIntroDismissed.add(String(currentUser.id));
+    document.getElementById('gl-ai-intro')?.remove();
+}
 
 /** A card drawn for one account never changes another's: after a switch it just goes. */
 function _glAiIntroMine() {
@@ -4385,13 +4401,13 @@ async function startGoLiveFromWorkspace(accept = null) {
 
 function updateWorkspaceLiveStatus() {
     _wsRenderSidebar();
+    _glAiIntroGone();   // gone after the first stream, on whichever slot it is
     if (!_wsState.selectedId) return;
     const liveSessionId = _wsGetLiveSessionId(_wsState.selectedId);
     const banner = document.getElementById('bc-ws-live-banner');
     const goliveSection = document.getElementById('bc-ws-golive-section');
     if (banner) banner.style.display = liveSessionId ? '' : 'none';
     if (goliveSection) goliveSection.style.display = liveSessionId ? 'none' : '';
-    if (liveSessionId) document.getElementById('gl-ai-intro')?.remove();   // gone after the first stream
     _glAutoLivePaint();
 }
 

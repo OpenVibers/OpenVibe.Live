@@ -19,6 +19,7 @@ console.warn = () => {};
 
 const root = path.join(__dirname, '..');
 const ws = fs.readFileSync(path.join(root, 'public/js/broadcast-workspace.js'), 'utf8');
+const bc = fs.readFileSync(path.join(root, 'public/js/broadcast.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'public/css/features/broadcast.css'), 'utf8');
 
 async function server() {
@@ -94,10 +95,10 @@ async function server() {
 }
 
 // ── The page: the real functions, cut from the shipped file, on a small DOM ──
-function slice(from, to) {
-    const a = ws.indexOf(from), b = ws.indexOf(to, a);
+function slice(from, to, src = ws) {
+    const a = src.indexOf(from), b = src.indexOf(to, a);
     assert.ok(a > 0 && b > a, `found ${from}`);
-    return ws.slice(a, b);
+    return src.slice(a, b);
 }
 
 function page({ answers, user = { id: 7 }, channel = { ai_derivation_enabled: 1, ai_overview_pref: 'auto' }, channelKnown = true }) {
@@ -107,7 +108,7 @@ function page({ answers, user = { id: 7 }, channel = { ai_derivation_enabled: 1,
         <input type="checkbox" id="gl-ai-moments" data-gl-flag="ai_moments" checked>
         <input type="checkbox" id="gl-ai-about" data-gl-flag="ai_about" checked>
         <input type="checkbox" id="bc-ws-vod-recording" checked>
-        <div id="bc-ws-aiv" data-ms="11"></div></body></html>`);
+        <div id="bc-ws-aiv" data-ms="11"></div><div id="bc-active-list"></div></body></html>`);
     // linkedom keeps the checked attribute apart from the property; a browser starts the property from it.
     for (const el of window.document.querySelectorAll('input[checked]')) el.checked = true;
     const calls = [];
@@ -117,7 +118,8 @@ function page({ answers, user = { id: 7 }, channel = { ai_derivation_enabled: 1,
         currentUser: user,
         _wsState: { selectedId: 11, selectedMs: { id: 11 }, channel, channelKnown },
         broadcastState: { streams: new Map() },
-        _wsGetLiveSessionId: (id) => { for (const [sid, s] of ctx.broadcastState.streams) if (s.streamData?.managed_stream_id === id) return sid; return null; },
+        _wsRenderSidebar: () => {}, _glAutoLivePaint: () => {},
+        renderStreamItem: () => '', _renderEndedStream: () => '', _bcLoadHealthSummary: () => Promise.resolve(), _updateBroadcastTopTabs: () => {},
         toast: (m, k) => toasts.push([m, k]),
         slotChanged: 0,
         _wsSlotSettingChanged: () => { ctx.slotChanged += 1; },
@@ -125,6 +127,9 @@ function page({ answers, user = { id: 7 }, channel = { ai_derivation_enabled: 1,
     };
     vm.createContext(ctx);
     vm.runInContext(slice('function _glChannelFlag(kind)', '/* Video quality with the kit'), ctx);
+    // The live-status refresh broadcast.js calls on every start and end, and the server's live list (any device).
+    vm.runInContext(slice('function updateWorkspaceLiveStatus()', '/* ── Uptime'), ctx);
+    vm.runInContext(slice('async function loadExistingStreams(', '/** How long ago, in words', bc), ctx);
     return { ctx, doc: window.document, calls, toasts };
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -157,6 +162,51 @@ async function client() {
         late.resolve({ show: true });
         await run;
         assert.strictEqual(doc.getElementById('gl-ai-intro').hasAttribute('hidden'), true, `a late answer after the ${what} changed draws nothing`);
+    }
+    // late-stream-other-slot: the read is out for slot 11 (the one picked) while slot 12 goes live, from this browser
+    // (broadcast.js calls updateWorkspaceLiveStatus), from another device (the server's live list), or live and ended
+    // again before the answer: that was the first stream, and the late "show" draws nothing.
+    for (const [what, change] of [
+        ['live here', (ctx) => { ctx.broadcastState.streams.set('s2', { streamData: { managed_stream_id: 12 } }); ctx.updateWorkspaceLiveStatus(); }],
+        ['live elsewhere', async (ctx) => { await ctx.loadExistingStreams(); }],
+        ['live and ended', (ctx) => {
+            ctx.broadcastState.streams.set('s2', { streamData: { managed_stream_id: 12 } }); ctx.updateWorkspaceLiveStatus();
+            ctx.broadcastState.streams.delete('s2'); ctx.updateWorkspaceLiveStatus();
+        }],
+    ]) {
+        const late = deferred();
+        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': () => late.p, 'GET /streams/mine?limit=30&vods=1': { streams: [{ id: 2, managed_stream_id: 12, is_live: 1 }] }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } } } });
+        const run = ctx._glAiIntroLoad();
+        await change(ctx);
+        late.resolve({ show: true });
+        await run;
+        const box = doc.getElementById('gl-ai-intro');
+        assert.ok(!box || box.hasAttribute('hidden'), `late-stream-other-slot (${what}): no card after the first stream on another slot`);
+        // The panel drawn again on this page (a method picked): still none, even with the stream over.
+        ctx.broadcastState.streams.clear(); ctx.window._bcMyLive = [];
+        if (!doc.getElementById('gl-ai-intro')) { const again = doc.createElement('section'); again.id = 'gl-ai-intro'; again.setAttribute('hidden', ''); doc.body.appendChild(again); }
+        await ctx._glAiIntroLoad();
+        assert.strictEqual(doc.getElementById('gl-ai-intro').hasAttribute('hidden'), true, `late-stream-other-slot (${what}): not back when the panel is drawn again`);
+    }
+    // The card is up on slot 11 and slot 12 goes live, here or on another device: it goes.
+    for (const [what, change] of [
+        ['live here', (ctx) => { ctx.broadcastState.streams.set('s2', { streamData: { managed_stream_id: 12 } }); ctx.updateWorkspaceLiveStatus(); }],
+        ['live elsewhere', (ctx) => ctx.loadExistingStreams()],
+        ['live here, nothing picked', (ctx) => { ctx._wsState.selectedId = null; ctx.broadcastState.streams.set('s2', { streamData: { managed_stream_id: 12 } }); ctx.updateWorkspaceLiveStatus(); }],
+    ]) {
+        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /streams/mine?limit=30&vods=1': { streams: [{ id: 2, managed_stream_id: 12, is_live: 1 }] }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } } } });
+        await ctx._glAiIntroLoad();
+        assert.strictEqual(doc.getElementById('gl-ai-intro').hasAttribute('hidden'), false, 'shown first');
+        await change(ctx);
+        assert.strictEqual(doc.getElementById('gl-ai-intro'), null, `a stream on another slot (${what}) takes the card away`);
+    }
+    // The server's list with nothing live leaves the card where it is; so does a live refresh with nothing live.
+    {
+        const { ctx, doc } = page({ answers: { 'GET /streams/ai-intro': { show: true }, 'GET /streams/mine?limit=30&vods=1': { streams: [] }, 'GET /ai-viewers/config': { config: { enabled: 0 }, status: { kill_switch: false } } } });
+        await ctx._glAiIntroLoad();
+        await ctx.loadExistingStreams();
+        ctx.updateWorkspaceLiveStatus();
+        assert.strictEqual(doc.getElementById('gl-ai-intro').hasAttribute('hidden'), false, 'nothing live: the card stays');
     }
     // Already live on another slot: no read at all.
     {
@@ -285,7 +335,6 @@ async function client() {
     assert.ok(render.indexOf('id="gl-ai-intro"') < render.indexOf('id="gl-go-bar"'), 'before Go live');
     assert.ok(/\$\{liveSessionId \? '' : '<section class="gl-ai-intro" id="gl-ai-intro"[^']*'\}\s*<div class="gl-wait"/.test(render), 'before the wait line, not when live');
     assert.ok(/_glAiIntroLoad\(\);\n\}/.test(render), 'loaded after the panel is drawn');
-    assert.ok(/if \(liveSessionId\) document\.getElementById\('gl-ai-intro'\)\?\.remove\(\)/.test(ws), 'gone once a stream starts');
     // 390 and 1280: one column, two from 640 px; 44 px Got it; theme tokens only.
     const block = css.slice(css.indexOf('.gl-ai-intro {'), css.indexOf('.gl-ai-intro-ok {') + 80);
     assert.ok(/\.gl-ai-intro-rows \{[^}]*grid-template-columns: minmax\(0, 1fr\)/.test(block) && /@media \(min-width: 640px\)[\s\S]*repeat\(2, minmax\(0, 1fr\)\)/.test(block));
