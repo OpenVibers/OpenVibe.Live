@@ -3531,9 +3531,12 @@ async function loadHomeChangelog() {
     if (!shipped) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">Recent changes are not available right now.</p>'; return; }
     shipped.scan(document);   // the hero one-liner
     try {
-        const res = await fetch(`${shipped.API}?service=live&limit=15`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
-        const data = res.ok ? await res.json() : null;
-        const entries = data && Array.isArray(data.entries) ? data.entries : [];
+        const res = await fetch(`${shipped.API}?service=live&limit=40`, { headers: { Accept: 'application/json' }, credentials: 'omit' });
+        if (!res.ok) throw new Error(`changelog ${res.status}`);   // a failed read is "not available", never "no changes"
+        const data = await res.json();
+        // Library bumps ("openvibe-sdk v0.243.0 (was v0.242.0)") are not news (the owner, 12-24): the shared rule that
+        // keeps them off the "Shipped" card keeps them off this list too; /updates keeps every commit.
+        const entries = (data && Array.isArray(data.entries) ? data.entries : []).filter((e) => !shipped.isHousekeeping(e)).slice(0, 15);
         container.textContent = '';
         if (!entries.length) { container.innerHTML = '<p style="opacity:0.5;text-align:center;padding:16px 0;">No recent changes.</p>'; return; }
         container.classList.add('ov-shipped-log');

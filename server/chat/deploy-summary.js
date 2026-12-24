@@ -14,6 +14,7 @@
 const express = require('express');
 const { execFile } = require('child_process');
 const path = require('path');
+const { isHousekeeping } = require('openvibe-shared/shipped');
 
 const REPO_DIR = path.join(__dirname, '..', '..');
 const MAX = 40;            // commits in one card
@@ -42,7 +43,8 @@ async function subjectsOf(shorts, { gitRun = git } = {}) {
         if (!hash || !subject) continue;
         if (![...want].some((s) => hash.startsWith(s))) continue;
         const clean = subject.replace(/\s*\(#\d+\)\s*$/, '').trim();
-        if (clean && !DOCS_ONLY.test(clean)) out.push(clean.slice(0, 200));
+        // Library bumps are not news (12-24): a card stored before deploy-notice.js left them out may still hold them.
+        if (clean && !DOCS_ONLY.test(clean) && !isHousekeeping({ subject: clean })) out.push(clean.slice(0, 200));
     }
     return out;
 }
