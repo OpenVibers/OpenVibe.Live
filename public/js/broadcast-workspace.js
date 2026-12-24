@@ -113,6 +113,7 @@ function _wsRenderSidebar() {
                 <i class="fa-solid fa-${_glMethodIcon(method, ms.browser_mode)}" aria-hidden="true"></i>
                 <span class="gl-slot-name">${esc(ms.title || 'Untitled')}</span>
                 ${isLive ? '<span class="gl-slot-live"><span class="gl-slot-live-dot" aria-hidden="true"></span>Live</span>' : ''}
+                ${ms.unlisted ? '<span class="gl-unlisted-chip">Unlisted</span>' : ''}
             </button>`;
     }).join('') + add;
 }
@@ -353,6 +354,7 @@ function _wsRenderPanel() {
             <div class="bc-ws-live-banner">
                 <div class="bc-ws-live-banner-left">
                     <span class="bc-live-badge"><i class="fa-solid fa-circle"></i> LIVE</span>
+                    <span class="gl-unlisted-chip" id="gl-live-unlisted" ${ms.unlisted ? '' : 'hidden'}>Unlisted</span>
                     <div class="bc-ws-uptime-wrap">
                         <i class="fa-solid fa-clock"></i>
                         <span id="bc-ws-uptime">${liveSessionId ? _wsFormatUptime(liveSessionData?.startedAt) : ''}</span>
@@ -899,8 +901,14 @@ function _wsRenderPanel() {
                                         onchange="_wsSlotSettingChanged()">
                                     Unlisted
                                 </label>
+                                <div class="gl-unlisted-link" id="gl-unlisted-link" ${ms.unlisted ? '' : 'hidden'}>
+                                    <code id="gl-unlisted-url">${esc(_glUnlistedLink(ms) || 'Making your link\u2026')}</code>
+                                    <button type="button" class="btn btn-small" id="gl-unlisted-copy" onclick="_glCopyUnlistedLink()" ${_glUnlistedLink(ms) ? '' : 'disabled'}>
+                                        <i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link
+                                    </button>
+                                </div>
                                 <p class="muted" style="font-size:0.78rem;margin:4px 0 0">
-                                    Only people with the link can watch: <strong>${esc(location.host)}/@${esc((currentUser && currentUser.username) || '')}/${esc(ms.slug || String(ms.id))}</strong>. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
+                                    Only people with the link can watch. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no titles, descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
                                 </p>
                             </div>
                         </div>
@@ -1125,6 +1133,32 @@ function _glRecSummary(ms) {
 
 function _glListedSummary(ms) { return ms.unlisted ? 'Unlisted, link only' : 'Everybody'; }
 
+/** The link an unlisted slot is watched at: by its saved name only. Its number counts up, so it is never the link
+ *  offered; a slot turned unlisted gets a name nobody can guess when it is saved (server/streaming/unlisted.js). */
+function _glUnlistedLink(ms) {
+    const name = String((ms && ms.slug) || '').trim();
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : '';
+    if (!ms || !ms.unlisted || !name || !user || typeof channelPath !== 'function') return '';
+    return `${location.origin}${channelPath(user, name)}`;
+}
+
+function _glSyncUnlisted(ms) {
+    const box = document.getElementById('gl-unlisted-link');
+    if (box) box.hidden = !ms.unlisted;
+    const link = _glUnlistedLink(ms);
+    const url = document.getElementById('gl-unlisted-url');
+    if (url) url.textContent = link || 'Making your link\u2026';
+    const copy = document.getElementById('gl-unlisted-copy');
+    if (copy) copy.disabled = !link;
+    const chip = document.getElementById('gl-live-unlisted');
+    if (chip) chip.hidden = !ms.unlisted;
+}
+
+function _glCopyUnlistedLink() {
+    const link = _glUnlistedLink(_wsState.selectedMs);
+    if (link) _wsCopyText(link, 'Link copied');
+}
+
 function _glWeatherSummary(ms) {
     if (ms.weather_detail === 'off') return 'Off';
     return ms.weather_zip ? esc(ms.weather_zip) : 'No place set';
@@ -1142,6 +1176,7 @@ function _glSyncSummaries() {
     if (howIcon) howIcon.className = `fa-solid fa-${_glMethodIcon(method, mode)}`;
     set('gl-rec-sum', _glRecSummary(ms));
     set('gl-listed-sum', _glListedSummary(ms));
+    _glSyncUnlisted(ms);
     set('gl-weather-sum', _glWeatherSummary(ms));
     const pc = document.getElementById('bc-ws-powerchat-relay');
     if (pc) set('gl-pc-sum', pc.checked ? 'Relaying chat' : 'Not relaying');
@@ -3764,6 +3799,9 @@ async function _wsSaveAll() {
 
         // Update local state
         if (updated.managed_stream) {
+            // The name the server gave an unlisted slot goes in the name box, so the next save sends it back.
+            const slugBox = document.getElementById('bc-slug');
+            if (slugBox && !slugBox.value.trim() && updated.managed_stream.slug) slugBox.value = updated.managed_stream.slug;
             _wsState.selectedMs = { ..._wsState.selectedMs, ...updated.managed_stream };
             const idx = _wsState.managedStreams.findIndex(m => m.id === _wsState.selectedId);
             if (idx !== -1) _wsState.managedStreams[idx] = { ..._wsState.managedStreams[idx], ...updated.managed_stream };

@@ -1116,7 +1116,8 @@ async function loadBotEmbedSetting() {
     const card = document.getElementById('dash-card-bot-embed');
     if (!card || !currentUser) return;
     try {
-        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1`);
+        // mine=1: the streamer's own read, so a slot they made unlisted is in it too (migration 0078).
+        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1&mine=1`);
         const be = data && data.bot_embed;
         if (!be || !be.enabled) { card.style.display = 'none'; return; }
         document.getElementById('dash-bot-robot-id').value = be.robot_id || '';

@@ -3447,6 +3447,13 @@ html[data-ov-motion=off] .bcs-gl-burst{display: none}
 .gl-slot-live-dot { width: 7px; height: 7px; border-radius: 50%; background: #fff; animation: gl-live-dot 1.6s ease-in-out infinite; }
 @keyframes gl-live-dot { 0%, 100% { opacity: 1; scale: 1; } 50% { opacity: .45; scale: .7; } }
 html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
+/* An unlisted slot (migration 0078): a small quiet chip beside Live, and its link with a copy button under the switch. */
+.gl-unlisted-chip { flex: none; padding: 2px 7px; border-radius: 999px; font-size: .72rem; font-weight: 700; color: var(--text-secondary); background: var(--bg-hover); border: 1px solid var(--border); }
+.gl-unlisted-chip[hidden] { display: none; }
+.gl-unlisted-link { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; min-width: 0; }
+.gl-unlisted-link[hidden] { display: none; }
+.gl-unlisted-link code { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; font-size: .8rem; color: var(--text-primary); }
+.gl-unlisted-link .btn { min-height: 44px; }
 .gl-slot.is-live { color: var(--text-primary); border-color: color-mix(in srgb, var(--live-red, #e11d48) 70%, var(--border)); background: color-mix(in srgb, var(--live-red, #e11d48) 10%, var(--bg-card)); }
 .gl-slot.is-live i { color: var(--live-red, #e11d48); }
 .gl-slot.is-live.is-on { border-color: var(--live-red, #e11d48); background: color-mix(in srgb, var(--live-red, #e11d48) 18%, var(--bg-card)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--live-red, #e11d48) 22%, transparent); }

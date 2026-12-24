@@ -2237,6 +2237,9 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             return ['unlisted', 'private'].includes(vis) ? vis : 'public';
         };
         if (hasOwn(req.body, 'unlisted')) fields.unlisted = !!cleanBooleanFlag(req.body.unlisted);
+        const willBeUnlisted = fields.unlisted !== undefined ? fields.unlisted : !!ms.unlisted;
+        // An unlisted slot keeps its name: without one its link is its number, and numbers count up (anyone can guess).
+        if (willBeUnlisted && fields.slug === null && ms.slug) delete fields.slug;
         if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);
         if (hasOwn(req.body, 'default_clip_visibility')) fields.default_clip_visibility = slotVisibility(req.body.default_clip_visibility);
         if (hasOwn(req.body, 'slot_vod_recording_enabled')) {
@@ -2295,6 +2298,9 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             try { d = fields.pip_defaults ? JSON.parse(fields.pip_defaults) : {}; } catch { d = {}; }
             await db.setPipsForManagedStream(msId, fields.pip_source_msid ? [{ source_msid: fields.pip_source_msid, ...d }] : []);
         }
+        // No name yet: one nobody can guess. Failed, the slot stays without one: the studio offers no link to copy, and
+        // the next save tries again.
+        if (willBeUnlisted) await require('./unlisted').nameIt(msId).catch((err) => console.warn('[Unlisted] naming:', err.message));
         const updated = await db.getManagedStreamById(msId);
         if (fields.content_labels) await db.setLiveStreamsContentLabels(msId, contentLabels.labelsOf(updated).labels);
         if (fields.unlisted !== undefined && fields.unlisted !== !!ms.unlisted) await require('./unlisted').changed(updated).catch((err) => console.warn('[Unlisted] after the save:', err.message));

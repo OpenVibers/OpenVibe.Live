@@ -31,4 +31,17 @@ async function changed(slot) {
     try { await require('../ai/viewers').applyConfigForUser(slot.user_id); } catch (e) { console.warn('[Unlisted] AI viewers:', e.message); }
 }
 
-module.exports = { changed };
+// 32 letters and digits, no 0/o/1/l: 15 of them are 75 random bits. The name starts with a letter, as a slot's must.
+const NAME_LETTERS = 'abcdefghijkmnpqrstuvwxyz23456789';
+function secretName() {
+    return 'u' + [...require('crypto').randomBytes(15)].map((b) => NAME_LETTERS[b & 31]).join('');
+}
+
+/** An unlisted slot with no name gets one that cannot be guessed: its own address is then /@name/<that>, not its
+ *  number, which counts up. Only a slot that still has no name is written, so two saves at once keep one name. */
+async function nameIt(msId) {
+    const r = await db.run("UPDATE managed_streams SET slug = ?, updated_at = ov_now() WHERE id = ? AND unlisted AND COALESCE(slug, '') = ''", [secretName(), msId]);
+    return !!r.changes;
+}
+
+module.exports = { changed, nameIt, secretName };
