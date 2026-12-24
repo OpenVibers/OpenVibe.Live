@@ -43,12 +43,16 @@
     "home": {
       "ready": "loadHome", "fragment": "home",
       "css": [
+        "/shared/ov-icons.css",
+        "/shared/ov-app-row.css",
         "/css/features/home.css",
         "/css/home-fx.css",
         "/css/home-tour.css",
         "/css/i18n-star.css"
       ],
       "deferCss": [
+        "/shared/ov-icons.css",
+        "/shared/ov-app-row.css",
         "/css/home-tour.css",
         "/css/i18n-star.css"
       ],
@@ -62,6 +66,7 @@
         "/js/ov-odometer.js",
         "/js/ov-density.js",
         "/js/home-fx.js",
+        "/shared/ov-app-row.js",
         "/shared/tooltip.js"
       ],
       "idle": [
@@ -121,6 +126,7 @@
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
         "/js/stream-player.js",
+        "/js/clip-editor.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"
@@ -277,6 +283,14 @@
         "/js/home-tour.js"
       ]
     },
+    "tv": {
+      "css": [
+        "/css/tv.css"
+      ],
+      "js": [
+        "/js/tv-nav.js"
+      ]
+    },
     "guide": {
       "css": [
         "/css/ov-guide.css",
@@ -372,6 +386,9 @@
       ]
     },
     "money": {
+      "css": [
+        "/css/features/money.css"
+      ],
       "js": [
         "/js/vibes.js",
         "/js/opencoins.js"

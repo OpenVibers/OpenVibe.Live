@@ -56,7 +56,7 @@ function _swrTrim(max = 40) {
         for (const { k } of aged.slice(0, keys.length - max)) localStorage.removeItem(k);
     } catch { /* */ }
 }
-async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } = {}) {
+async function apiSWR(path, onData, { ttl = 120000, onFresh, isCurrent, cachePath = path } = {}) {
     const key = _swrKey(cachePath);
     let cached = null;
     try { const raw = localStorage.getItem(key); if (raw) cached = JSON.parse(raw); } catch { /* storage unavailable or corrupt */ }
@@ -65,6 +65,7 @@ async function apiSWR(path, onData, { ttl = 120000, onFresh, cachePath = path } 
     if (fresh) { try { onData(cached.d, true); } catch (e) { console.warn('[swr] cached render failed', path, e); } }
     try {
         const live = await api(path);
+        if (isCurrent && !isCurrent()) return;
         const same = cached && JSON.stringify(cached.d) === JSON.stringify(live);
         try { localStorage.setItem(key, JSON.stringify({ v: _SWR_SCHEMA, at: Date.now(), d: live })); _swrTrim(); } catch { /* quota or private mode */ }
         if (!fresh || !same) onData(live, false);
@@ -150,6 +151,11 @@ function ovPutCards(container, html, append) {
 }
 
 /* ── Home Page ────────────────────────────────────────────────── */
+// A picture asked for at its shown size that did not come: the whole one, once (Media answers 404 for what it cannot resize).
+function _wholeOnce(img, url) {
+    if (img.dataset.whole || ovImgW(url, 96) === url) return false;
+    img.dataset.whole = '1'; img.src = url; return true;
+}
 let _heroCopyPaused = false;
 
 function _setHeroAudience(copy, phrase) {
@@ -158,7 +164,10 @@ function _setHeroAudience(copy, phrase) {
     copy.audience.node.textContent = phrase;
     const act = document.getElementById('hero-activity');
     const acts = _heroSloganView && _heroSloganView.activities;
-    if (act) act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+    if (act) {
+        act.textContent = OVHomeHeroCopy.activity(acts, phrase);
+        act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+    }
     // The words between are drawn anew with every phrase: the line re-centres as a new line, and nothing already on
     // screen moves (Chrome counted the old " for " as a layout shift).
     for (const node of [...copy.generated.childNodes]) if (node.nodeType === Node.TEXT_NODE) node.replaceWith(node.data);
@@ -569,7 +578,7 @@ function _renderHeroStats(stats) {
     // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
     const HEADLINE = [
         { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-eye', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
+        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
         { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
         { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
         { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
@@ -1771,7 +1780,21 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
+// The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
+async function _heroAppsRow() {
+    const place = document.getElementById('hero-apps');
+    if (!place || place.dataset.filled != null) return;
+    place.dataset.filled = '';
+    try {
+        const r = await fetch('/fragments/home-app-row.html');
+        if (!r.ok) throw new Error(String(r.status));
+        place.innerHTML = await r.text();   // our own server's markup, the same the page itself is sent with
+        window.OVAppRow?.mount(place.firstElementChild);
+    } catch { delete place.dataset.filled; }
+}
+
 async function loadHome() {
+    _heroAppsRow();
     initHomeNetwork();    // the OpenVibe network: every site, alive (no tabs: everything shows)
     demoteHomeIntroSections();
     void loadHomeChangelog();
@@ -1915,7 +1938,8 @@ function loadHomeFeedGlimpse() {
     if (state.scope === scope) return;
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
-    const wide = window.matchMedia('(min-width: 700px)');
+    // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
+    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -1923,7 +1947,7 @@ function loadHomeFeedGlimpse() {
     };
     const mount = async () => {
         if (!near || !live()) return;
-        const id = ++serial, glimpse = wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
@@ -1965,6 +1989,7 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
     wait();
     const start = () => { if (!near && live()) { near = true; void mount(); } };
@@ -1976,8 +2001,20 @@ function loadHomeFeedGlimpse() {
 }
 
 /* ── Community pulse: happening-now rail, weekly leaders, AI moments, latest ship ── */
+let _homePulseRequest = 0;
 async function loadHomePulse() {
-    try { await apiSWR('/home/pulse', (p) => _renderHomePulse(p), { ttl: 10 * 60 * 1000 }); } catch { /* section stays as it was */ }
+    // 12-21 review: an older reply could land after a newer one and put back a name the newer one withheld, and a failed
+    // request after the kept copy expired left the last visit's credit up. Only the latest request may draw, and until it
+    // answers the AI picks keep their cards (and focus) without a name: a credit is shown only from the latest public proof.
+    const request = ++_homePulseRequest;
+    const latest = () => request === _homePulseRequest;
+    const row = document.getElementById('home-moments-row');
+    homeMomentsWithhold(row);
+    try {
+        await apiSWR('/home/pulse', (pulse, cached) => {
+            if (cached && latest() && row?.dataset.picks === undefined) _renderHomePulse({ ...pulse, moments: (pulse.moments || []).map((m) => ({ ...m, username: null, display_name: null })) });
+        }, { ttl: 10 * 60 * 1000, isCurrent: latest, onFresh: (pulse) => { if (latest()) _renderHomePulse(pulse); } });
+    } catch { /* keep the cached activity; the picks stay without a name */ }
 }
 function _renderHomePulse(p) {
     /** A person's initial gets their own colour (their profile colour, else one drawn from the name), never a flat accent,
@@ -2025,7 +2062,7 @@ function _renderHomePulse(p) {
         const number = Number(value);
         if (!Number.isFinite(number) || number <= 0) return;
         const card = document.createElement('a');
-        card.className = 'pulse-card pulse-fact-card' + (opts.compact ? ' is-compact' : '');
+        card.className = 'pulse-card pulse-fact-card';
         card.href = href;
         const k = document.createElement('span');
         k.className = 'pulse-kicker';
@@ -2051,14 +2088,36 @@ function _renderHomePulse(p) {
             // Legacy Twitch pictures use the same image proxy as the home digest.
             img.src = avatar.startsWith('https://static-cdn.jtvnw.net/')
                 ? `/api/img-proxy?url=${encodeURIComponent(avatar)}`
-                : avatar;
+                : ovImgW(avatar, 96);   // shown at 34 px: the whole 512 px picture was 80 KB, this is 4 (12-22)
             img.alt = '';
             img.loading = 'lazy';
             // 12-20 (the owner: "broken default avatar"): a picture that fails to load left the face marked has-pic, so the
             // initial stood dark on the dark picture background; it falls back to the coloured initial like no picture at all
-            img.onerror = () => { img.remove(); face.classList.remove('has-pic'); face.textContent = initial; _faceTint(face, person); };
+            // 12-22: the face keeps its colour until the picture is really there, shows the initial after a second, and asks
+            // once more after six; clocks run from the request (home-pulse-face-fallback-chrome.test.js says why).
+            const standIn = () => { if (!face.classList.contains('has-pic') && !face.querySelector('b')) { const b = document.createElement('b'); b.textContent = initial; face.prepend(b); } };
+            let late = 0, stuck = 0, started = false, seen = null, loaded = false;
+            const settle = () => { clearTimeout(late); clearTimeout(stuck); if (seen) seen.disconnect(); };
+            const shown = () => { loaded = true; settle(); const b = face.querySelector('b'); if (b) b.remove(); face.classList.add('has-pic'); };
+            const asked = () => {
+                if (started) return;
+                started = true;
+                late = setTimeout(standIn, 1000);
+                stuck = setTimeout(() => { if (img.isConnected && !loaded && !(img.complete && img.naturalWidth)) { const again = img.src; img.src = again + (again.includes('?') ? '&' : '?') + 'again=1'; } }, 6000);
+            };
+            _faceTint(face, person);
+            img.onload = shown;
+            img.onerror = () => {
+                settle();
+                if (_wholeOnce(img, avatar)) { started = false; asked(); return; }
+                img.remove(); face.classList.remove('has-pic'); standIn();
+            };
             face.append(img);
-            face.classList.add('has-pic');
+            if (img.complete && img.naturalWidth) shown();
+            else if (typeof IntersectionObserver === 'function') {
+                seen = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) { seen.disconnect(); asked(); } });
+                seen.observe(img);
+            } else asked();
         } else { face.textContent = initial; _faceTint(face, person); }
         const label = document.createElement('span');
         label.textContent = name;
@@ -2074,7 +2133,7 @@ function _renderHomePulse(p) {
         card.append(k, identity, big, sub);
         cards.push(card);
     };
-    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, ['viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
+    if (p.liveNow) add('LIVE NOW', p.liveNow, p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count, [Number(p.liveNow.total_viewer_count != null ? p.liveNow.total_viewer_count : p.liveNow.viewer_count) === 1 ? 'viewer watching' : 'viewers watching', Number(p.liveNow.ai_viewer_count) > 0 ? `${Number(p.liveNow.ai_viewer_count)} AI` : ''].filter(Boolean).join(' · '), '/@' + encodeURIComponent(p.liveNow.username));
     // 12-15 (the owner: "more … recently live … channels, active people … community stats"): the stream that ended last,
     // the last day's streams and chat, the week's new channels and the day's follows.
     const plural = (n, one, many) => `${new Intl.NumberFormat().format(n)} ${n === 1 ? one : many}`;
@@ -2084,7 +2143,7 @@ function _renderHomePulse(p) {
         const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
         const peak = Number(wrapped.peak_viewers) || 0;
         const ago = typeof timeAgo === 'function' ? timeAgo(wrapped.ended_at) : '';
-        add('JUST WRAPPED', wrapped, sec, ['live', ago ? `ended ${ago}` : '', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
+        add('JUST WRAPPED', wrapped, sec, [ago ? `ended ${ago}` : 'live', peak > 1 ? `peak ${plural(peak, 'viewer', 'viewers')}` : ''].filter(Boolean).join(' · '),
             '/@' + encodeURIComponent(wrapped.username), { big: h ? `${h} h ${m} m` : `${Math.max(1, m)} min` });
     }
     const day = p.streamsDay;
@@ -2149,7 +2208,7 @@ function _renderHomePulse(p) {
     }
     const days = p.mostDaysLive;
     if (days && days.username && Number(days.days) >= 2) {
-        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7`, compact: true });
+        add('MOST DAYS LIVE', days, Number(days.days), 'days live in the last seven', '/@' + encodeURIComponent(days.username), { big: `${Number(days.days)} of 7` });
     }
     const rising = p.risingChannel;
     if (rising && rising.username && Number(rising.follows) > 0) {
@@ -2207,13 +2266,7 @@ function _renderHomePulse(p) {
     const momentsSection = document.getElementById('home-moments-section');
     if (momentsRow && momentsSection) {
         const ms = (p.moments || []).filter(m => m.thumbnail);
-        // The pulse is drawn twice (kept copy, then fresh): the same picks keep the row, and the cards it has loaded since.
-        const picks = ms.map((m) => m.href).join('|');
-        if (momentsRow.dataset.picks !== picks || !momentsRow.childElementCount) {
-            momentsRow.dataset.picks = picks;
-            momentsRow.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
-            homeMomentsStart(momentsRow, ms);
-        }
+        homeMomentsPicks(momentsRow, ms);
         momentsSection.style.display = momentsRow.querySelector('.moment-card:not(.home-rail-tail)') || ms.length ? '' : 'none';
         // Hidden scrollbar, snap, arrows, position bar (public/js/ov-rail.js). Idempotent.
         if (window.OVRail) OVRail.attach(momentsRow, { label: 'AI Moments' });
@@ -2264,14 +2317,48 @@ function homeMomentCard({ title, image, href, who, label }) {
     t.className = 'moment-title';
     t.textContent = title || 'AI Moment';
     o.appendChild(t);
-    if (who) {
-        const u = document.createElement('div');
+    a.appendChild(o);
+    homeMomentWho(a, who);
+    return a;
+}
+/** A card's credit line: set, renamed, or gone when nobody is known any more. */
+function homeMomentWho(card, who) {
+    const o = card.querySelector('.moment-overlay');
+    if (!o) return;
+    let u = o.querySelector('.moment-user');
+    if (!who) { if (u) u.remove(); return; }
+    if (!u) {
+        u = document.createElement('div');
         u.className = 'moment-user';
-        u.textContent = who;
         o.appendChild(u);
     }
-    a.appendChild(o);
-    return a;
+    if (u.textContent !== who) u.textContent = who;
+}
+/**
+ * The AI's picks at the head of the row. The pulse is drawn twice (kept copy, then fresh) and again on every warm visit:
+ * the same picks keep the row, the feed cards it has loaded since and the focus, but each pick's credit follows the
+ * fresh answer (12-21 review: a rename, an owner newly known, or an owner no longer known, kept the old line).
+ */
+function homeMomentsPicks(row, ms) {
+    const picks = ms.map((m) => m.href).join('|');
+    if (row.dataset.picks !== picks || !row.childElementCount) {
+        row.dataset.picks = picks;
+        row.replaceChildren(...ms.map((m) => homeMomentCard({ title: m.title, image: m.thumbnail, href: m.href, who: m.display_name || m.username })));
+        homeMomentsStart(row, ms);
+        return;
+    }
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    ms.forEach((m, i) => {
+        const card = cards[i];
+        if (card && card.getAttribute('href') === m.href) homeMomentWho(card, m.display_name || m.username || '');
+    });
+}
+/** The AI picks keep their cards, nodes and focus, but lose their credit line until a fresh answer names them again. */
+function homeMomentsWithhold(row) {
+    if (!row || !row.dataset.picks) return;
+    const hrefs = row.dataset.picks.split('|');
+    const cards = [...row.children].filter((c) => c.classList.contains('moment-card') && !c.classList.contains('home-rail-tail'));
+    hrefs.forEach((href, i) => { if (cards[i] && cards[i].getAttribute('href') === href) homeMomentWho(cards[i], ''); });
 }
 /** A feed item as a moment card's fields, or null (no picture, or already shown). */
 function _homeMomentFromFeed(i) {
@@ -2417,8 +2504,8 @@ function renderRecentlyOnline(containerId, streamers, append) {
         face.addEventListener('contextmenu', (e) => ovUserMenu(e));
         face.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ovUserMenu(e); } });
         if (s.avatar_url) {
-            const img = el('img'); img.src = s.avatar_url; img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
-            img.onerror = () => img.remove(); face.append(img);
+            const img = el('img'); img.src = ovImgW(s.avatar_url, 160); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
+            img.onerror = () => { if (!_wholeOnce(img, s.avatar_url)) img.remove(); }; face.append(img);
         }
         const who = el('span', 'recent-streamer-who');
         // Their name as they set it, wearing what they have equipped (12-15); the @handle on hover when it differs.
@@ -2851,7 +2938,7 @@ function _livePill(s) {
     const n = _liveWatching(s);
     const ai = _liveAi(s);
     const words = `Live, ${n} watching${ai > 0 ? ` · ${ai} AI` : ''}`;
-    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
+    return `<span class="stream-card-live" role="img" aria-label="${words}" title="${words}"><i class="fa-solid fa-user-group" aria-hidden="true"></i><b class="stream-card-vcount">${ovNumber(n)}</b>${ai > 0 ? `<span class="stream-card-ai">· ${ovNumber(ai)} AI</span>` : ''}</span>`;
 }
 
 /**

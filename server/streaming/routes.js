@@ -329,7 +329,7 @@ async function channelPage(req, res) {
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
             // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
-            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
@@ -846,7 +846,7 @@ router.get('/channel/:username/live', async (req, res) => {
             const lsKey = liveStream.managed_stream_key
                 || (await db.getUserById(liveStream.user_id))?.stream_key;
             // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
-            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint });
+            const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
@@ -2238,6 +2238,8 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
                 } catch { /* the history is not the save */ }
             }
         }
+        // A relayed !word on this slot's streams plays the robot it shows now, not the one cached before the save.
+        if (hasOwn(fields, 'bot_attach')) chatRelayService.forgetStageRobots({ managedStreamId: msId });
         // The one PIP an older page sets (pip_source_msid, pip_defaults) becomes the slot's whole PIP list (stream_pips).
         if (hasOwn(req.body, 'pip_source_msid')) {
             let d = {};
@@ -2524,7 +2526,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         delete stream.managed_stream_key;
 
         if (stream.is_live) {
-            const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint });
+            const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) stream.endpoint = endpoint;
             await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
             if (stream.playback) res.set('Cache-Control', 'private, no-store');
@@ -2590,7 +2592,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
 // phone studio sat in the other, and the RobotStreamer relay, started on both, delivered every line twice.
 const GO_LIVE_REPEAT_MS = 15_000;
 const _goLiveInFlight = new Map();   // managed stream id → Promise<{ status, body }>
-function goLiveEndpoint(stream, managedStream) {
+async function goLiveEndpoint(stream, managedStream) {
     if (stream.protocol === 'jsmpeg') return jsmpegRelay.createChannel(managedStream.stream_key);
     if (stream.protocol === 'webrtc') return { roomId: `stream-${stream.id}` };
     return {};
@@ -2647,7 +2649,7 @@ router.post('/', requireAuth, async (req, res) => {
         const recentAt = recent && recent.started_at ? Date.parse(String(recent.started_at).replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(String(recent.started_at)) ? '' : 'Z')) : NaN;
         if (recent && recent.user_id === req.user.id && Date.now() - recentAt < GO_LIVE_REPEAT_MS) {
             const stream = await attachBroadcastDevice(await db.getStreamById(recent.id));
-            return res.status(200).json({ stream, endpoint: goLiveEndpoint(stream, managedStream), reused: true });
+            return res.status(200).json({ stream, endpoint: await goLiveEndpoint(stream, managedStream), reused: true });
         }
         const creating = createGoLive(req, managedStream, { title, description, category, protocol, tags, callMode, placeName, placeUrl });
         _goLiveInFlight.set(managedStream.id, creating);
@@ -2659,6 +2661,7 @@ router.post('/', requireAuth, async (req, res) => {
         }
     } catch (err) {
         console.error('[Streams] Create error:', err.message);
+        if (err.status === 503) return res.status(503).json({ error: err.message });
         res.status(500).json({ error: 'Failed to create stream' });
     }
 });
@@ -2674,6 +2677,9 @@ async function createGoLive(req, managedStream, { title, description, category, 
     const streamProtocol = protocol || cleanProtocol(managedStream.protocol) || cleanProtocol(channel.protocol) || 'webrtc';
     const awaitOpenrePublication = openreAuthority.authorityOf(managedStream) === 'openre';
     const streamCategory = category || cleanText(managedStream.category, { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(channel.category, { maxLength: MAX_CATEGORY_LENGTH }) || null;   // null → the AI classifies the stream from what it shows
+
+    // The relay's ports first: with none free there must be no live stream that nothing can be sent to.
+    if (streamProtocol === 'jsmpeg') await jsmpegRelay.createChannel(managedStream.stream_key);
 
     const result = await db.createStream({
         user_id: req.user.id,
@@ -2704,7 +2710,7 @@ async function createGoLive(req, managedStream, { title, description, category, 
         await callsAuthority.createStreamChannel(streamId, callMode, req.user.id);
     }
 
-    const endpoint = goLiveEndpoint({ id: streamId, protocol: streamProtocol }, managedStream);
+    const endpoint = await goLiveEndpoint({ id: streamId, protocol: streamProtocol }, managedStream);
 
     await db.run(
         `INSERT INTO cameras (stream_id, camera_index, label, protocol) VALUES (?, 0, 'Main', ?)`,
@@ -2722,8 +2728,14 @@ async function createGoLive(req, managedStream, { title, description, category, 
 
     // A row reserved for OpenRestream is not a publication. Its authenticated
     // start event supplies the actual clock before announcing this slot.
+    // A camera PIP is a stream of its own, but not a second go-live: when this slot is listed as a PIP of
+    // another live stream, the host already announced the channel. Create and record the camera stream,
+    // but do not send another cross-site go-live toast or chat link.
     if (!awaitOpenrePublication) {
-        try { require('./live-events').announceGoLive(stream, req.user); } catch { /* */ }
+        const liveEvents = require('./live-events');
+        if (await require('./announce-gate').shouldAnnounceGoLive(stream, req.user)) {
+            try { liveEvents.announceGoLive(stream, req.user); } catch { /* */ }
+        }
     }
 
     return { status: 201, body: { stream, endpoint } };
@@ -2876,16 +2888,8 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
         }
 
         if (stream.protocol === 'jsmpeg') {
-            endpoint = jsmpegRelay.getChannelInfo(msKey) || jsmpegRelay.createChannel(msKey);
-
-            // Start server-side VOD recording for JSMPEG (taps the relay WebSocket, zero delay to live)
-            const recMode = await db.resolveStreamRecordingMode(stream);
-            if (stream.is_live && recMode !== 'none' && !recorder.isRecording(stream.id)) {
-                recorder.startRecording(stream.id, 'jsmpeg', {
-                    streamKey: msKey,
-                    videoPort: endpoint.videoPort,
-                }, { mode: recMode });
-            }
+            // The recording starts at the publisher's first media (recorder.startOnJsmpegMedia), not here.
+            endpoint = jsmpegRelay.getChannelInfo(msKey) || await jsmpegRelay.createChannel(msKey);
 
             const jsmpegOrigin = new URL(config.jsmpeg.publicUrl || `http://${hostname}`);
             const videoUrl = new URL(`${msKey}/640/480/`, jsmpegOrigin);
@@ -2894,6 +2898,8 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
             urlHD.port = endpoint.videoPort;
             const audioUrl = new URL(`${msKey}/`, jsmpegOrigin);
             audioUrl.port = endpoint.audioPort;
+            endpoint.videoServer = videoUrl.origin;
+            endpoint.audioServer = audioUrl.origin;
             const lowLatencyFlags = '-fflags nobuffer -flags low_delay -probesize 32 -analyzeduration 0 -muxdelay 0.001 -flush_packets 1';
             endpoint.ffmpegCommand = `ffmpeg ${lowLatencyFlags} -thread_queue_size 512 -f v4l2 -framerate 24 -i /dev/video0 -thread_queue_size 512 -f alsa -i default -f mpegts -codec:v mpeg1video -s 640x480 -b:v 350k -maxrate 350k -bufsize 700k -g 12 -bf 0 -codec:a mp2 -b:a 96k -ar 44100 -ac 1 ${videoUrl}`;
             endpoint.ffmpegVideoOnly = `ffmpeg ${lowLatencyFlags} -thread_queue_size 512 -f v4l2 -framerate 24 -i /dev/video0 -f mpegts -codec:v mpeg1video -s 640x480 -b:v 350k -maxrate 350k -bufsize 700k -g 12 -bf 0 ${videoUrl}`;
@@ -2926,6 +2932,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
         res.json({ endpoint, stream_key: msKey });
     } catch (err) {
         console.error('[Streaming]', err.message);
+        if (err.status === 503) return res.status(503).json({ error: err.message });
         res.status(500).json({ error: 'Failed to get endpoint' });
     }
 });
@@ -2994,9 +3001,53 @@ router.post('/diag-log', optionalAuth, (req, res) => {
 // reconnect changes here; forwarded to OpenVibe.Chat's timeline ingress (chat_timeline_events,
 // scope 'stream') and rate-limited to one card a minute per kind per stream. The last device is
 // persisted by logical broadcast so a fresh studio on another device emits the switch card.
+/** The durable broadcast key for a stream; a lookup failure must never fall back to a different key for writes. */
+async function broadcastKeyFor(stream, { onlyCurrent = false, persist = true } = {}) {
+    if (!stream) return null;
+    const key = broadcastEvents.broadcastKey(stream);
+    if (stream.broadcast_id == null) {
+        const id = await db.resolveStreamBroadcastId(stream, { onlyCurrent, persist });
+        if (id == null) {
+            if (!persist) return key;
+            const err = new Error(onlyCurrent ? 'Stream is no longer the active part' : 'Broadcast identity unresolved');
+            err.status = onlyCurrent ? 409 : 500;
+            throw err;
+        }
+        if (!persist) return broadcastEvents.broadcastKey({ ...stream, broadcast_id: id }) || key;
+        stream.broadcast_id = id;
+    }
+    return broadcastEvents.broadcastKey(stream) || key;
+}
 async function attachBroadcastDevice(stream) {
     if (!stream) return stream;
-    stream.broadcast_device = await db.getBroadcastDevice(broadcastEvents.broadcastKey(stream)).catch(() => null);
+    const legacyKey = broadcastEvents.broadcastKey({ id: stream.id });
+    let key = null;
+    stream.broadcast_device_pending = false;
+    try {
+        if (stream.broadcast_id != null) {
+            key = broadcastEvents.broadcastKey(stream);
+        } else {
+            const id = await db.resolveStreamBroadcastId(stream, { persist: false });
+            if (id != null) {
+                key = broadcastEvents.broadcastKey({ ...stream, broadcast_id: id }) || legacyKey;
+            } else {
+                // The durable chain is still waiting for an OpenRestream predecessor's terminal proof. Its remembered
+                // device cannot be chosen yet: a deliberate End would make this a fresh show. The studio waits for
+                // the announcement wake, then refreshes this baseline and emits any cross-resume switch.
+                const proof = await db.streamBroadcastProof(stream.id).catch(() => null);
+                if (proof && proof.awaiting) {
+                    stream.broadcast_device_pending = true;
+                } else if (proof) {
+                    // Terminal proof can commit between the identity read and the proof read: resolve again so this
+                    // snapshot carries the predecessor's remembered device instead of an empty legacy baseline.
+                    const resolved = await db.resolveStreamBroadcastId(stream, { persist: false });
+                    if (resolved != null) key = broadcastEvents.broadcastKey({ ...stream, broadcast_id: resolved }) || legacyKey;
+                }
+            }
+        }
+    } catch { /* read the legacy device without inventing a write key */ }
+    const device = stream.broadcast_device_pending ? null : await db.getBroadcastDevice(key || legacyKey, key ? legacyKey : null).catch(() => null);
+    stream.broadcast_device = device;
     return stream;
 }
 router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
@@ -3007,9 +3058,15 @@ router.post('/:id/broadcast-device', requireAuth, async (req, res) => {
         if (!stream.is_live) return res.status(400).json({ error: 'Stream is not live' });
         const device = req.body && req.body.device;
         if (!broadcastEvents.DEVICES.has(device)) return res.status(400).json({ error: 'Invalid device' });
-        await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), device);
+        const saved = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            await db.setBroadcastDevice(broadcastKey, device);
+            return true;
+        });
+        if (!saved) return res.status(409).json({ error: 'Stream is no longer the active part' });
         res.json({ ok: true, device });
     } catch (err) {
+        if (err && err.status === 409) return res.status(409).json({ error: 'Stream is no longer the active part' });
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not save broadcast device' });
     }
@@ -3027,10 +3084,15 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         const ownerName = owner && (owner.display_name || owner.username);
         if (ownerName) event.name = String(ownerName).replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 80);
         else delete event.name;
-        if (event.kind === 'device' && event.device) {
-            await db.setBroadcastDevice(broadcastEvents.broadcastKey(stream), event.device).catch(() => {});
-        }
-        if (!broadcastEvents.allow(stream.id, event.kind)) return res.json({ ok: true, rate_limited: true });
+        // Ownership, state write and bucket claim run in one transaction under the broadcast lifecycle lock, so an
+        // ending or superseded part can never pass the check and then overwrite or spend the successor's state.
+        const outcome = await db.withActiveBroadcastPart(stream.id, stream.user_id, async () => {
+            const broadcastKey = await broadcastKeyFor(stream, { onlyCurrent: true });
+            if (event.kind === 'device') await db.setBroadcastDevice(broadcastKey, event.device);
+            return { broadcastKey, allowed: broadcastEvents.allow(broadcastKey, event.kind) };
+        });
+        if (!outcome) return res.status(409).json({ error: 'Stream is no longer the active part' });
+        if (!outcome.allowed) return res.json({ ok: true, rate_limited: true });
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
@@ -3041,6 +3103,7 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         });
         res.json({ ok: true, sent: !!sent });
     } catch (err) {
+        if (err && err.status === 409) return res.status(409).json({ error: 'Stream is no longer the active part' });
         console.error('[Streaming]', err.message);
         res.status(500).json({ error: 'Could not record broadcast event' });
     }
@@ -3192,5 +3255,7 @@ router.get('/rtmp-proxy/:streamId.flv', async (req, res) => {
         if (!res.headersSent) res.status(500).end();
     }
 });
+
+router._attachBroadcastDevice = attachBroadcastDevice;
 
 module.exports = router;
