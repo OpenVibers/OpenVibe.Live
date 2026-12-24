@@ -75,6 +75,8 @@ const db = require('../server/db/database');
     const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
     const get = async (p) => { const r = await fetch(`http://127.0.0.1:${server.address().port}${p}`); return { status: r.status, text: await r.text(), cache: r.headers.get('cache-control') }; };
 
+    // A hidden stream's transcript is an empty answer, the shape every page asks for (main's contract, #1865), not a 404.
+    const said = async (sid) => { const t = await get(`/api/chat-ai/transcript/${sid}`); assert.strictEqual(t.status, 200, `transcript ${sid}`); return t.text.includes('WORDS'); };
     const SHOWN = ['open', 'joined', 'never', 'live'], HIDDEN = ['closed', 'link', 'people', 'gone', 'taken', 'mixed', 'early'];
     assert.deepStrictEqual([...(await hidden.forUser(61)).hidden].sort((a, b) => a - b), HIDDEN.map((k) => ids[k]).sort((a, b) => a - b), 'private, link, people, deleted, taken down, one private part, from before the history');
 
@@ -85,14 +87,15 @@ const db = require('../server/db/database');
     for (const name of ['CLOSED', 'LINK ONLY', 'FOR PEOPLE', 'DELETED', 'TAKEN DOWN', 'TWO PARTS', 'BEFORE HISTORY']) assert.ok(!card.text.includes(name) && !JSON.stringify(timeline).includes(name), name);
     for (const key of HIDDEN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
-        assert.deepStrictEqual([t.status, p.status, t.text.includes('WORDS'), t.cache, p.cache], [404, 404, false, 'no-store', 'no-store'], key);
+        assert.deepStrictEqual([JSON.parse(t.text), p.status, t.cache, p.cache], [{ streamId: ids[key], vodId: null, parts: [], segments: [], events: [], coverageSec: 0 }, 404, 'no-store', 'no-store'], key);
     }
     for (const key of SHOWN) {
         const t = await get(`/api/chat-ai/transcript/${ids[key]}`), p = await get(`/data/ai-moments/${ids[key]}/20.jpg`);
         assert.deepStrictEqual([t.status, p.status, t.text.includes('WORDS')], [200, 200, true], key);
         assert.ok(/max-age=300\b/.test(p.cache) && !/immutable/.test(p.cache), 'no cache keeps a picture for a month');
     }
-    assert.strictEqual((await get('/api/chat-ai/transcript/999999')).status, 404, 'an unknown stream');
+    const unknown = await get('/api/chat-ai/transcript/999999');
+    assert.deepStrictEqual([unknown.status, JSON.parse(unknown.text).segments], [200, []], 'an unknown stream');
 
     // The path as sent, not as fetch() would clean it: the static server resolves `..` inside its root, so a public
     // stream's number in front must not open a private stream's picture (review of 22208d40, point 1).
@@ -161,18 +164,18 @@ const db = require('../server/db/database');
     down = true;
     hidden._reset();
     assert.deepStrictEqual(JSON.parse((await get('/api/chat-ai/timeline/erin')).text).sessions, []);
-    assert.strictEqual((await get(`/api/chat-ai/transcript/${ids.never}`)).status, 404);
+    assert.strictEqual(await said(ids.never), false);
     down = false;
-    assert.strictEqual((await get(`/api/chat-ai/transcript/${ids.never}`)).status, 200, 'and back when Media answers');
+    assert.strictEqual(await said(ids.never), true, 'and back when Media answers');
 
     // A refresh Media does not answer is not the old answer again: a recording may have gone private since (point 1).
     hidden._reset();
-    assert.strictEqual((await get(`/api/chat-ai/transcript/${ids.never}`)).status, 200);
+    assert.strictEqual(await said(ids.never), true);
     down = true;
     const realNow = Date.now;
     Date.now = () => realNow() + 61_000;   // the minute's answer is due again
     try {
-        assert.strictEqual((await get(`/api/chat-ai/transcript/${ids.never}`)).status, 404, 'a failed refresh shows nothing');
+        assert.strictEqual(await said(ids.never), false, 'a failed refresh shows nothing');
         assert.deepStrictEqual(JSON.parse((await get('/api/chat-ai/timeline/erin')).text).sessions, []);
     } finally { Date.now = realNow; down = false; }
 
@@ -194,10 +197,10 @@ const db = require('../server/db/database');
     gale[10_000].id = 40_000;
     hidden._reset();
     assert.ok(!(await hidden.forUser(62)).hidden.has(lastOne), 'the 10,001st public recording is not hidden');
-    assert.strictEqual((await get(`/api/chat-ai/transcript/${lastOne}`)).status, 200);
+    assert.strictEqual(await said(lastOne), true);
     gale[10_000] = { ...gale[10_000], visibility: 'private', is_public: false };
     hidden._reset();
-    assert.strictEqual((await get(`/api/chat-ai/transcript/${lastOne}`)).status, 404, 'and hidden once it is private');
+    assert.strictEqual(await said(lastOne), false, 'and hidden once it is private');
 
     // A streamer with nothing public is not due on every tick: their overview is emptied and stamped (point 5).
     const onlyPrivate = await otherStream(63, 50_000, 'HALE SECRET');

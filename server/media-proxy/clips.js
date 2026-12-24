@@ -18,6 +18,7 @@ const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('./source-revision');
+const { spreadPage } = require('./clip-spread');
 
 const router = express.Router();
 
@@ -283,7 +284,10 @@ router.get('/', async (req, res) => {
             const u = await db.getUserByUsername(username);
             q.channel_user_id = u ? u.id : -1;
         }
-        const out = await media.listClips(q);
+        // ?spread=recording (the home's Recent Clips): no more than two clips of one recording in the first eight (./clip-spread.js).
+        const spread = q.spread === 'recording';
+        delete q.spread;
+        const out = spread ? await spreadPage((query) => media.listClips(query), q, q.offset, q.limit) : await media.listClips(q);
         const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).map(withUserFields))).map((c) => takeViews(c));
         res.json({
             clips,
