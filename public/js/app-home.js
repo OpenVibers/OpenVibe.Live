@@ -2759,8 +2759,9 @@ async function loadHomeClips(opts) {
             homeRailLoaded(rail, offset, clips.length, data.total);
             renderHomePagination('home-clips-pagination', rail);
         };
-        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail).
-        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0`, render, { ttl: 180000 });
+        // People's clips; the AI's auto-clips have their own place (/moments, the AI Moments rail). spread=recording: at
+        // most two clips of one recording in the first eight, the same order on every page (server/media-proxy/clip-spread.js).
+        await apiSWR(`/clips?limit=${limit}&offset=${offset}&auto_generated=0&spread=recording`, render, { ttl: 180000 });
     } catch { rail.filling = false; }
 }
 
