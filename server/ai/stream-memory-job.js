@@ -11,6 +11,7 @@ const db = require('../db/database');
 const ai = require('./ai-analysis');
 const contentLabels = require('../labels');
 const titleSources = require('../streaming/auto-title-sources');
+const frameVis = require('./frame-visibility');
 
 let vision = null;
 try { vision = require('./stream-vision'); } catch { /* optional */ }
@@ -187,8 +188,12 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     if (!await allowed()) return false;
     if (!image) return false;
 
-    if (!await allowed()) return false;
-    const r = await ai.analyzeStreamFrame(image, { guard: allowed });
+    // The picture goes only while Media says this stream's recording is everybody's (a private, link-only or unreadable
+    // one sends none: frame-visibility.js), asked here and again right before the request leaves.
+    const look = async () => await allowed() && await frameVis.streamNow(stream) === 'public';
+    if (!await look()) return false;
+    // Checked again inside the run, right before the request leaves (after the frame's conversion).
+    const r = await ai.analyzeStreamFrame(image, { guard: look });
     if (!await allowed()) return false;
     if (!r || !r.description) return false;
 

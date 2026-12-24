@@ -281,6 +281,9 @@ console.warn = () => {};
         const realJpeg = llm.toVisionJpeg; const realHeaders = principal.serviceHeaders; const realFetch = global.fetch;
         const realLastOf = registry.lastOfKind; const realUsed = registry.usedReason; const realRecord = registry.record;
         const realCreatePaste = pastes.createPaste; const realDerive = db.isAiDerivationEnabled;
+        // Media says the stream's recording is public now: its live frames may go (server/ai/frame-visibility.js).
+        const mediaClient = require('../server/media-client'); const realListVods = mediaClient.listVods;
+        mediaClient.listVods = async () => ({ vods: [{ id: 1, visibility: 'public' }] });
         ai.streamMemoryEnabled = async () => true;
         ai.transcriptionEnabled = async () => true;
         require('../server/ai/timeline-job').timelineEnabled = async () => false;
@@ -395,7 +398,7 @@ console.warn = () => {};
             db.addStreamMemory = realAdd; db.getStreamMemories = realMems; db.inferStreamContentLabels = realLabels; db.updateStreamAiOverview = realOverview;
             llm.toVisionJpeg = realJpeg; principal.serviceHeaders = realHeaders; global.fetch = realFetch;
             registry.lastOfKind = realLastOf; registry.usedReason = realUsed; registry.record = realRecord;
-            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive;
+            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; mediaClient.listVods = realListVods;
         }
     }
 

@@ -21,6 +21,7 @@ const ai = require('./ai-analysis');
 const aiService = require('./ai-service');
 const media = require('../media-client');
 const frames = require('./moment-frames');
+const frameVis = require('./frame-visibility');
 const registry = require('./moment-registry');
 const clipPolicy = require('./clip-policy');
 const dedupe = require('./clip-dedupe');
@@ -527,6 +528,9 @@ async function tick(opts = {}) {
 
             // Hero moments are still derived from the recording; automatic Pastes are off.
             // Extract and verify the frame so the visible highlights/clip picker retain their checks.
+            // Made private (or unreadable) since the pool was listed: no frame of it goes to the vision run, and no moment.
+            const see = async () => await frameVis.itemNow('vod', v.vod_id) === 'public';
+            if (!await see()) { console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: not public now`); continue; }
             let screenshotPath = null;
             let scratch = null;
             const cleanup = () => { if (scratch) try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* temporary frame */ } };
@@ -547,7 +551,7 @@ async function tick(opts = {}) {
                         // tags, and it confirms we didn't grab a black/loading screen.
                         if (await _aiOn() && ai.analyzeImagePaste) {
                             try {
-                                const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame');
+                                const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame', { guard: see });
                                 if (vis && explicit.isExplicit(vis.description, (vis.tags || []).join(' '))) sexual = true;
                                 if (vis && vis.description && vis.description.length > 25) {
                                     desc = _cleanText(vis.description, 500);
@@ -563,6 +567,11 @@ async function tick(opts = {}) {
             // A hero highlight should still be grounded in an available frame, not a missing VOD.
             if (!screenshotPath) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — could not extract moment frame (no local file).`);
+                cleanup();
+                continue;
+            }
+            if (!await see()) {   // made private while its frame was looked at: nothing of it is promoted
+                console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: made private on the way`);
                 cleanup();
                 continue;
             }
