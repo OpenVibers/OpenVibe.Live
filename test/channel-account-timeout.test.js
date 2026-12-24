@@ -11,6 +11,8 @@
  *     banned account whose read failed never shows its feed or sections;
  *   - a channel slot page (/@alice/<slot>, the SPA fallback): the same 503 in time; its canonical read hanging costs
  *     only the canonical;
+ *   - with LIVE_AI_TRAINING_SIGNALS on, the owner's Network subject read (#1878) hanging: the page, its twin and a slot
+ *     page answer in time and say noai, as a failed read does;
  *   - a late answer after the 503 changes nothing and is not cached; a working database, and a channel that does
  *     not exist, answer as before (200 page, 404).
  *
@@ -205,6 +207,36 @@ async function check(name, fn) {
             assert.doesNotMatch(r.body, /rel="canonical"/);
             await late();
             assert.match((await get('/@alice/main')).body, /<link rel="canonical" href="[^"]*\/@alice">/);
+        });
+
+        await check("the AI training switch on: its owner read hangs, the page, its twin and a slot page answer in time and say no", async () => {
+            // main's #1878 reads the owner's Network subject (linked_accounts) after the account; that read is a database
+            // read too. One that does not answer in ACCOUNT_WAIT_MS counts as failed: the page answers and says noai.
+            const sync = require('../server/auth/identity-sync');
+            const real = sync.subjectOf;
+            sync.subjectOf = async () => answer('subject', 'usr_01HZZZZZZZZZZZZZZZZZZZZZZZ');
+            process.env.LIVE_AI_TRAINING_SIGNALS = 'on';
+            try {
+                stall = 'subject';
+                const page = await get('/@alice');
+                assert.strictEqual(page.status, 200, `/@alice: status ${page.status}`);
+                assert(page.ms < 2500, `/@alice: answered in ${page.ms} ms`);
+                assert.match(page.body, /Paints live/);
+                assert.match(page.body, /<meta name="robots" content="[^"]*noai, noimageai/);
+                assert.match(page.headers.get('x-robots-tag') || '', /noai/);
+                pages._clearCache();
+                const twin = await get('/@alice.md');
+                assert.strictEqual(twin.status, 200, `/@alice.md: status ${twin.status}`);
+                assert(twin.ms < 2500, `/@alice.md: answered in ${twin.ms} ms`);
+                const slot = await get('/@alice/main');
+                assert.strictEqual(slot.status, 200, `/@alice/main: status ${slot.status}`);
+                assert(slot.ms < 2500, `/@alice/main: answered in ${slot.ms} ms`);
+                assert.match(slot.body, /<link rel="canonical" href="[^"]*\/@alice">/);
+                assert.match(slot.body, /noai, noimageai/);
+            } finally {
+                delete process.env.LIVE_AI_TRAINING_SIGNALS;
+                sync.subjectOf = real;
+            }
         });
 
         await check('a channel that does not exist is still a 404', async () => {
