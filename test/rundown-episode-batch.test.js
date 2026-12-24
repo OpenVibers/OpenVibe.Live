@@ -429,11 +429,52 @@ const ai = http.createServer((req, res) => {
         assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 1, calls: 0 });
         assert.strictEqual((await episode(pv)).title, 'Only mine', 'written for its streamer');
         assert.strictEqual(linesFor(pv).length, 0, 'but not announced: global chat gets only Everyone\'s episodes');
+
+        // ── 19. The stream's slot goes unlisted while its write-up waits (main's #1884: no AI on an unlisted stream, told
+        // to nobody): the batch run is cancelled at AI, its words blanked, nothing is sent, written or announced; listed
+        // again, the desk writes it up anew ──
+        const slotId = Number((await db.run('INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ov_now(), ov_now()) RETURNING id',
+            [user.id, 'quiet', 'quiet', 'rtmp', `${user.id}quiet`.padEnd(40, 'q')])).lastInsertRowid);
+        const ul = await stream('Went unlisted');
+        await db.run('UPDATE streams SET managed_stream_id = ? WHERE id = ?', [slotId, ul]);
+        restart();
+        await desk.writeEpisode(await streamRow(ul), await userRow());
+        row = await job(ul);
+        assert.strictEqual(row.status, 'pending');
+        await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slotId]);
+        before = runPosts().length;
+        restart();
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 });
+        assert.strictEqual(runs.get(row.run_id).status, 'cancelled', 'the batch run of a stream gone unlisted is cancelled at AI');
+        assert.deepStrictEqual([(await job(ul)).input, (await job(ul)).context], [{}, {}], 'an unlisted stream\'s words are not kept');
+        assert.strictEqual(runPosts().length, before, 'nothing sent for an unlisted stream');
+        assert.strictEqual(await episode(ul), undefined);
+        assert.strictEqual(linesFor(ul).length, 0, 'an unlisted stream is announced to nobody');
+        assert.strictEqual(await progress(ul), 0, 'not finished: listed again, it is written up anew');
+        // Listed again: asked anew. The slot goes unlisted while that answer is being applied (after its checks, before
+        // its write): nothing is written, pictured or announced.
+        await db.run('UPDATE managed_streams SET unlisted = false WHERE id = ?', [slotId]);
+        await db.run("UPDATE rundown_ai_jobs SET status = 'failed' WHERE kind = 'episode' AND item_id = ?", [ul]);
+        restart();
+        await desk.writeEpisode(await streamRow(ul), await userRow());
+        row = await job(ul);
+        assert.strictEqual(row.status, 'pending', 'listed again: asked anew');
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { title: 'Unlisted after all', logline: 'x', recap: 'x' }, provenance: { model: 'm-batch-ep' }, usage: { cost_usd: 0.001 } });
+        let unlisted = false;
+        db.get = async (sql, params) => {
+            if (!unlisted && /^SELECT 1 FROM rundown_episodes WHERE stream_id = \?$/.test(String(sql).trim())) { unlisted = true; await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slotId]); }
+            return await realGet(sql, params);
+        };
+        try { assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 0, calls: 0 }); } finally { db.get = realGet; }
+        assert.ok(unlisted, 'the slot went unlisted mid-apply');
+        assert.strictEqual(await episode(ul), undefined, 'an answer for a stream gone unlisted mid-apply is not written');
+        assert.strictEqual(await picture(ul), undefined, 'nor pictured');
+        assert.strictEqual(linesFor(ul).length, 0, 'nor announced');
     } finally {
         delete process.env.RUNDOWN_EPISODE_BATCH;
         network.close();
         ai.close();
     }
-    console.log('rundown-episode-batch: off by default; queued with its run id kept; nothing shows and nothing is asked again while it waits; the answer brings the episode, picture and one announcement together, metered once; one fallback on expiry; late answers not announced; deletes, hides and opt-outs cancel kept work; no send after a take is taken down: passed');
+    console.log('rundown-episode-batch: off by default; queued with its run id kept; nothing shows and nothing is asked again while it waits; the answer brings the episode, picture and one announcement together, metered once; one fallback on expiry; late answers not announced; deletes, hides, opt-outs and unlisting cancel kept work; no send after a take is taken down: passed');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

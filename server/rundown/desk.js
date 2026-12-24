@@ -218,7 +218,7 @@ async function candidates() {
     return await db.all(`SELECT s.id, s.user_id, s.title, s.category, s.is_live, s.started_at, s.ended_at, s.peak_viewers, s.duration_seconds,
             COALESCE(p.read_to_sec, -1) AS read_to_sec
         FROM streams s LEFT JOIN rundown_progress p ON p.stream_id = s.id
-        WHERE COALESCE(p.done, 0) = 0 AND (s.is_live = 1 OR s.ended_at >= ? OR s.started_at >= ?)
+        WHERE COALESCE(p.done, 0) = 0 AND (s.is_live = 1 OR s.ended_at >= ? OR s.started_at >= ?) AND ${db.listedSql('s')}
           AND s.id NOT IN (SELECT stream_id FROM rundown_deleted)
           AND NOT EXISTS (SELECT 1 FROM rundown_ai_jobs j WHERE j.kind = 'episode' AND j.item_id = s.id AND j.status IN ('pending', 'fallback', 'cancelled'))
           AND EXISTS (SELECT 1 FROM stream_timeline_events e WHERE e.stream_id = s.id AND e.kind = 'speech')
@@ -468,8 +468,9 @@ async function applyEpisode(streamId, ctx, out) {
     // They kept themselves out while the AI wrote: nothing is kept or announced, and the desk is done with the stream
     // (as readStretch and the tick do).
     if (await optedOut(user.id)) { await setProgress(stream.id, ctx.read_to_sec, 1); return { called: true, failed: true }; }
-    // The write-up deleted, or a take it was written from deleted or taken down since: dropped. The stream stays
-    // unfinished unless deleted, so the desk writes it again from what is left.
+    // The write-up deleted, a take it was written from deleted or taken down since, or its slot unlisted since:
+    // dropped. The stream stays unfinished unless deleted, so the desk writes it again from what is left (an unlisted
+    // one once it is listed again).
     if (!await episodeKept(streamId, ctx)) return { called: true, failed: true };
     if (!out || !out.title || !out.recap) return { called: true, failed: true };
     const source = ctx.source;
@@ -479,7 +480,7 @@ async function applyEpisode(streamId, ctx, out) {
     const chapters = (out.chapters || []).map((c) => ctx.sentIds[c.index] ? { sec: ctx.secs[c.index], title: clean(c.title, 60), segment_id: ctx.sentIds[c.index] } : null).filter((c) => c && c.title);
     const rewrite = !!await db.get('SELECT 1 FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
     // The checks above and the write are one statement: a delete (its takes, the write-up, the account), a take taken
-    // down or an opt-out landing while the answer is applied leaves nothing behind, and nothing is pictured or announced.
+    // down, an opt-out or the slot going unlisted while the answer is applied leaves nothing behind, and nothing is pictured or announced.
     // An opt-out that lands after this insert marks the row 'out' (read.setOptOut), and only a row stored 'live' is
     // announced.
     const sent = ctx.sentIds.map(Number);
@@ -487,11 +488,12 @@ async function applyEpisode(streamId, ctx, out) {
         SELECT ?::bigint, ?::bigint, ?::text, ?::text, ?::text, ?::text, ?::bigint, ?::integer, ?::text
         WHERE NOT EXISTS (SELECT 1 FROM rundown_deleted WHERE stream_id = ?::bigint)
           AND NOT EXISTS (SELECT 1 FROM arena_opt_outs WHERE user_id = ?::bigint)
+          AND EXISTS (SELECT 1 FROM streams st WHERE st.id = ?::bigint AND ${db.listedSql('st')})
           AND (SELECT COUNT(*) FROM rundown_segments WHERE id = ANY(?::bigint[]) AND status = 'live') = ?::integer
         ON CONFLICT (stream_id) DO UPDATE SET title = excluded.title, logline = excluded.logline, recap = excluded.recap,
         chapters_json = excluded.chapters_json, vod_id = excluded.vod_id, minutes = excluded.minutes RETURNING status`,
     [stream.id, user.id, title, clean(out.logline, 220), recap ? recap.replace(/ ¶ /g, '\n\n') : null, JSON.stringify(chapters), ctx.vod, ctx.minutes, ctx.aired_at,
-        stream.id, user.id, sent, sent.length]);
+        stream.id, user.id, stream.id, sent, sent.length]);
     if (!stored) return { called: true, failed: true };
     await setProgress(stream.id, ctx.read_to_sec, 1);
     if (stored.status === 'out') return { called: true, failed: true };   // kept out: no picture, no notice
@@ -608,7 +610,8 @@ async function takesKept(ctx) {
 
 /**
  * Every take an episode write-up was written from is still live and kept (read.js KEPT: its streamer not keeping
- * themself out, its episode not hidden by staff), and the write-up was not deleted. An episode is its streamer's own
+ * themself out, its episode not hidden by staff), the write-up was not deleted, and its stream's slot is not unlisted
+ * (migration 0078: no AI on an unlisted stream, even one that went unlisted while its write-up waited). An episode is its streamer's own
  * page, shown with its own audience, so unlike a topic page it is written from takes that are not Everyone too; a take
  * deleted, hidden or put away by an opt-out is not written up or sent to AI again. Asked before applying an answer,
  * before a fallback, and (as the run's guard) right before each run POST and its retry.
@@ -617,7 +620,8 @@ async function episodeKept(streamId, ctx) {
     const sent = ((ctx && ctx.sentIds) || []).map(Number);
     if (!sent.length) return false;
     const row = await db.get(`SELECT COUNT(*) AS n FROM rundown_segments s WHERE s.id = ANY(?) AND s.stream_id = ? AND s.status = 'live' AND ${KEPT('s')}
-        AND NOT EXISTS (SELECT 1 FROM rundown_deleted d WHERE d.stream_id = s.stream_id)`, [sent, Number(streamId)]);
+        AND NOT EXISTS (SELECT 1 FROM rundown_deleted d WHERE d.stream_id = s.stream_id)
+        AND EXISTS (SELECT 1 FROM streams st WHERE st.id = s.stream_id AND ${db.listedSql('st')})`, [sent, Number(streamId)]);
     return Number(row && row.n) === sent.length;
 }
 
@@ -763,13 +767,14 @@ async function collectBatches(maxCalls) {
     await db.run(`DELETE FROM rundown_ai_jobs WHERE status IN ('done', 'failed')
         AND ((kind = 'topic' AND NOT EXISTS (SELECT 1 FROM rundown_topics t WHERE t.id = rundown_ai_jobs.item_id))
           OR (kind = 'episode' AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.id = rundown_ai_jobs.item_id)))`);
-    // An episode still waiting for a stream that is gone (an erased account), a streamer who opted out since, or a
-    // write-up deleted since is cancelled like a deleted one: its words are blanked now and never sent again (no
-    // fallback), and AI is asked to cancel the run below.
+    // An episode still waiting for a stream that is gone (an erased account), a streamer who opted out since, a
+    // write-up deleted since, or a stream whose slot went unlisted since (migration 0078: no AI on it, told to nobody)
+    // is cancelled like a deleted one: its words are blanked now and never sent again (no fallback), and AI is asked to
+    // cancel the run below. An unlisted stream is not finished: listed again, it is a candidate and is written up anew.
     const unwanted = await db.all(`SELECT j.item_id FROM rundown_ai_jobs j LEFT JOIN streams s ON s.id = j.item_id
         WHERE j.kind = 'episode' AND j.status IN ('pending', 'fallback')
           AND (s.id IS NULL OR EXISTS (SELECT 1 FROM arena_opt_outs o WHERE o.user_id = s.user_id)
-            OR EXISTS (SELECT 1 FROM rundown_deleted d WHERE d.stream_id = j.item_id))`);
+            OR EXISTS (SELECT 1 FROM rundown_deleted d WHERE d.stream_id = j.item_id) OR NOT ${db.listedSql('s')})`);
     if (unwanted.length) await require('./delete').cancelEpisodeJobs(unwanted.map((u) => u.item_id));
     const rows = await db.all("SELECT * FROM rundown_ai_jobs WHERE status IN ('pending', 'fallback', 'cancelled') ORDER BY created_at ASC LIMIT ?", [BATCH_COLLECT]);
     // A finished row keeps no input: the takes' words are not held past their answer.
@@ -883,4 +888,4 @@ function start() {
 }
 function stop() { if (typeof _job === 'function') _job(); _job = null; }
 
-module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); _unanswered = new Map(); } } };
+module.exports = { start, stop, tick, candidates, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); _unanswered = new Map(); } } };

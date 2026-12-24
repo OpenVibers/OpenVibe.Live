@@ -83,7 +83,11 @@ the takes still shown. As for a topic page, the takes are asked about again righ
 its one retry), so a take hidden or an opt-out while a batch ask awaited its refusal is not sent by the ordinary call.
 An episode is its streamer's own page, shown with its own audience, so it is written from takes whose episode or
 recording is not Everyone too (only an Everyone episode is announced). An opt-out while AI writes the episode keeps
-nothing, and the desk is done with that stream. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
+nothing, and the desk is done with that stream. An unlisted stream gets no AI and is announced to nobody (migration
+`0078`). So when a stream's slot goes unlisted while its write-up waits, the write-up is cancelled the same way: the
+words are blanked, nothing is sent, written or announced, and AI is asked to cancel the run. That holds even when the
+slot goes unlisted while the answer is being written. The stream is not finished, so if it is listed again the desk
+writes it up anew. Turn it on only once a rollback past the release that added it is ruled out: the release before reads every
 open row as a topic.
 
 ## What is kept, and what never is
