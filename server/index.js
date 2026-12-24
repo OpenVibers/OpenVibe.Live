@@ -712,6 +712,10 @@ console.log(`[Server] /shared: serving ${SHARED_BROWSER_FILES.length} browser fi
         res.setHeader('Cache-Control', cache.assetHeaders(req.originalUrl, { hashed }));
         if (hashed) res.setHeader('CDN-Cache-Control', cache.IMMUTABLE);
         res.setHeader('Content-Type', type);
+        const urlPath = '/shared/' + fileName;
+        if (assets.servedSmall(urlPath)) {
+            return assets.sendSmall(res, () => res.status(503).type('text/plain').send('Unavailable'), filePath, urlPath, hashed ? req.query.v : null);
+        }
         res.sendFile(filePath, (err) => {
             // A listed file that cannot be read is this server's fault, and passing: never a cacheable answer
             // (its headers above said immutable; Cloudflare kept a 404 navbar through a deploy on 2026-10-17).
@@ -762,6 +766,8 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+// Pages that moved to another OpenVibe site (/how-it-works, /how-openvibe-works, /feed → OpenVibe.Network).
+require('./web/moved-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
@@ -810,9 +816,10 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js)
-app.use('/data/ai-moments', express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
-    maxAge: '30d', immutable: true, index: false, dotfiles: 'deny',
+// AI moment frames (one small JPEG per stream memory, see server/ai/stream-memory-job.js). They leave with their
+// recording (media-proxy/hidden-streams.js), so no cache may keep one for a month: five minutes, then it asks again.
+app.use('/data/ai-moments', require('./media-proxy/hidden-streams').pictureGate, express.static(paths.dir('AI_MOMENTS_PATH', 'ai-moments'), {
+    maxAge: '5m', index: false, dotfiles: 'deny',
 }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
@@ -969,6 +976,7 @@ app.use('/api/admin/openre', require('./openre/routes'));
 app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
+app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
 app.use('/api/robotstreamer', robotStreamerRoutes);
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so
