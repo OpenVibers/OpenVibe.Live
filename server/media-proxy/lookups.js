@@ -451,10 +451,14 @@ async function publicPastesForAi(user, limit = 30, { unchecked, pages = 8 } = {}
     // A total that changes between pages means the list moved under the reads: a paste deleted on page one slides the next
     // one onto it, the offset skips it, and the paste read before the delete still counts (review of 2bf40656, point 2).
     // That read is not complete either, whatever the counts say.
+    // A delete and another paste made public between two pages leave the total as it was and still skip one (review of
+    // a8f6c8c1, point 3): no single read of several pages can tell. `unchecked.pages` and `unchecked.read` (each paste as
+    // read, in order, with whether it has a summary) let a caller about to clear read again and compare (sameRead).
     const seen = new Map();
-    let total = 0, firstTotal = null, moved = false;
+    let total = 0, firstTotal = null, moved = false, asked = 0;
     try {
         for (let page = 0, offset = 0; page < Math.max(1, pages); page++) {
+            asked++;
             const got = await _listUserPastes(user, { limit, offset });
             total = got.total;
             if (firstTotal === null) firstTotal = total;
@@ -466,6 +470,7 @@ async function publicPastesForAi(user, limit = 30, { unchecked, pages = 8 } = {}
     } catch { return null; }
     if ((moved || seen.size < total) && unchecked) unchecked.partial = true;
     const pastes = [...seen.values()];
+    if (unchecked) { unchecked.pages = asked; unchecked.read = pastes.map((p) => `${p.id}:${p.visibility}:${p.ai_summary ? 1 : 0}`); }
     return pastes.filter((p) => p && p.visibility === 'public').map((p) => {
         let m = p.metadata;
         if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
@@ -477,6 +482,12 @@ async function publicPastesForAi(user, limit = 30, { unchecked, pages = 8 } = {}
             stream_id: Number(p.stream_id || m.stream_id) || null, vod_id: Number(m.vod_id || (vodLink && vodLink[1])) || null,
         };
     });
+}
+
+/** Two reads of publicPastesForAi (their `unchecked` states) found the same pastes in the same order, each as summarized. */
+function sameRead(a, b) {
+    const x = a && a.read, y = b && b.read;
+    return Array.isArray(x) && Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
 }
 
 /** The person's avatar uploads: their screenshot pastes tagged metadata.kind = 'avatar'. */
@@ -553,7 +564,7 @@ module.exports = {
     isPublic,
     publicPartsForStreams, publicVodsForStreams, attachPublicVods, publicVodIdsByStream, vodsForManagedStream, userVods, vodCounts,
     userClips, countClipsTaken, streamClips, clipStartTimes, refreshStreamClipCount, topContentRanges,
-    userPastes, countUserPastes, userPastesForAi, publicPastesForAi, avatarPastes,
+    userPastes, countUserPastes, userPastesForAi, publicPastesForAi, sameRead, avatarPastes,
     siteMediaStats, sitePasteStats, withArchiveStats,
     _resetCaches,
 };

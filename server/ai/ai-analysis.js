@@ -134,7 +134,14 @@ async function generateStreamerOverview(userId) {
     // Only when every source answered: a Community or Media timeout is not "nothing public", and the saved overview stays
     // (2026-12-23 review: a timeout emptied the overview of a streamer whose only public source was a paste).
     if (!memLines.length && !vods.length && !summarized.length) {
-        const allAnswered = vodsRead !== null && pastesRead !== null && !unknownVods.size && !pasteState.partial;
+        let allAnswered = vodsRead !== null && pastesRead !== null && !unknownVods.size && !pasteState.partial;
+        // Read over several pages, the list may have moved under the reads with the total unchanged (a delete and an older
+        // paste made public: one is skipped). Cleared only when a second read finds the very same pastes (review of a8f6c8c1, point 3).
+        if (shown.hidden.size && allAnswered && pasteState.pages > 1) {
+            const again = {};
+            const reread = await lookups.publicPastesForAi(user, 25, { unchecked: again });
+            allAnswered = reread !== null && !again.partial && lookups.sameRead(pasteState, again);
+        }
         if (shown.hidden.size && allAnswered) await db.clearStreamerOverview(userId, shown.hidden).catch((e) => console.warn('[AI] overview clear failed:', e.message));
         return null;
     }

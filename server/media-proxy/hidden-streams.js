@@ -7,7 +7,7 @@
  * 2026-12-23 a private stream's whole transcript, its moments and their pictures still answered anybody who asked with
  * its number, and the channel's AI Timeline listed the numbers. Every public reader of those rows asks here first.
  *
- *   forUser(userId)     → { hidden: Set<stream id>, audiences: Map<stream id, audience>, complete }   complete is false when
+ *   forUser(userId, { fresh }) → { hidden: Set<stream id>, audiences: Map<stream id, audience>, complete }   complete is false when
  *                         Media did not answer: show nothing. `audiences` is what Media says each stream's recordings are
  *                         now (the strictest of its parts), for readers Live lets in by link or by name.
  *   overviewFor(userId) → the stored AI overview of the person, or null while it may still tell of a stream that is hidden now
@@ -15,7 +15,7 @@
  *
  * Hidden: its slot is unlisted (migration 0078), live or over; the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
  * is gone. A stream that never had a recording is as public as it was, and one that is live now is being watched.
- * Answers are kept 60 s per person. When Media does not answer, the person's streams tell nothing until it does: an
+ * Answers are kept 60 s per person (not for a `fresh` ask: a reader let in by link or by name). When Media does not answer, the person's streams tell nothing until it does: an
  * older answer is not served again, since a recording may have gone private since (2026-12-23 review).
  */
 const db = require('../db/database');
@@ -69,9 +69,22 @@ async function read(userId) {
     return { hidden, audiences };
 }
 
-async function forUser(userId) {
+/**
+ * `fresh`: Media is asked now, neither a kept answer nor one already on its way is used (that ask began before this one).
+ * For a reader let in by link or by name: a kept answer is up to 60 s old, and the recording may have gone Only me in
+ * between (review of a8f6c8c1, point 5). The answer it gets is kept for the others.
+ */
+async function forUser(userId, { fresh = false } = {}) {
     const uid = idOf(userId);
     if (!uid) return { hidden: new Set(), audiences: new Map(), complete: false };
+    if (fresh) {
+        const startedAt = Date.now();
+        let got;
+        try { got = await read(uid); } catch { return { hidden: new Set(), audiences: new Map(), complete: false }; }
+        const entry = kept.get(uid);
+        if (entry && entry.at <= startedAt) { entry.value = got.hidden; entry.audiences = got.audiences; entry.at = startedAt; }
+        return { hidden: got.hidden, audiences: got.audiences, complete: true };
+    }
     let entry = kept.get(uid);
     if (entry && entry.value && Date.now() - entry.at < KEEP_MS) return { hidden: entry.value, audiences: entry.audiences, complete: true };
     if (!entry) {

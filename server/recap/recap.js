@@ -342,7 +342,8 @@ async function notStricterAtMedia(streamId, audience) {
     try {
         const { chain, complete: allParts } = await broadcastChain(streamId);
         if (!allParts || !chain.length) return false;
-        const { audiences, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
+        // Asked now, not from the 60 s kept answer: Link changed to Only me at Media a moment ago is Only me now.
+        const { audiences, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id, { fresh: true });
         if (!complete) return false;
         const visibility = require('../rundown/visibility');
         return chain.every((part) => { const at = audiences.get(Number(part.id)); return !at || visibility.stricter(audience, at) === audience; });

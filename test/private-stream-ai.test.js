@@ -248,7 +248,7 @@ const db = require('../server/db/database');
         { id: 7, slug: 'p-private', title: 'A PRIVATE PASTE', visibility: 'private', ai_summary: 'only for me' },
         { id: 8, slug: 'p-unlisted', title: 'AN UNLISTED PASTE', visibility: 'unlisted', ai_summary: 'only for the link' },
     ] };
-    let communityDown = false, pageTwoEmpty = false, dropAfterPageOne = null;
+    let communityDown = false, pageTwoEmpty = false, dropAfterPageOne = null, afterPageOne = null;
     const pasteAsks = [];
     const realPasteRequest = require('../server/pastes-client').request;
     require('../server/pastes-client').request = async (method, p, { query = {} } = {}) => {
@@ -263,6 +263,7 @@ const db = require('../server/db/database');
             PASTES[query.username] = PASTES[query.username].filter((x) => x.id !== dropAfterPageOne);
             dropAfterPageOne = null;
         }
+        if (afterPageOne && !(Number(query.offset) > 0)) { const change = afterPageOne; afterPageOne = null; change(PASTES[query.username]); }
         return answer;
     };
     // The overview everybody reads is written from public pastes only, and none of a hidden stream or recording.
@@ -392,9 +393,28 @@ const db = require('../server/db/database');
     try { await analysis.generateStreamerOverview(64); } finally { require('../server/ai/ai-service').structured = structured; }
     assert.deepStrictEqual(irisInput.pastes.map((x) => x.title), ['IRIS PASTE 26'], 'the surviving summary is written from');
     assert.strictEqual(await irisText(), 'Iris wrote one note that counts.');
+    // The same total, and still one skipped (review of a8f6c8c1, point 3): between the pages paste 1 is deleted and an
+    // older, unsummarized paste is made public. The 26th slides to place 25, offset 25 answers the older one, and 26
+    // distinct pastes were seen against a total of 26. A second read finds a different list, so both saved texts stay.
+    PASTES.iris = [...many(26), { id: 126, slug: 'i-old', title: 'IRIS OLD PASTE', visibility: 'private', ai_summary: null }];
+    await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    pasteAsks.length = 0;
+    afterPageOne = (list) => { list.splice(0, 1); list.find((x) => x.id === 126).visibility = 'public'; };
+    let swapCalls = 0;
+    require('../server/ai/ai-service').structured = async () => { swapCalls++; return { overview: 'Iris wrote one note that counts.', line: 'Iris notes.' }; };
+    try { assert.strictEqual(await analysis.generateStreamerOverview(64), null); } finally { require('../server/ai/ai-service').structured = structured; afterPageOne = null; }
+    assert.strictEqual(swapCalls, 0, 'the torn read held nothing to write from');
+    assert.deepStrictEqual(pasteAsks.map((a) => a.offset), [0, 25, 0, 25], 'the list was read again before clearing');
+    assert.strictEqual(await irisText(), SAVED, 'an unchanged total over a moved list keeps the saved overview');
+    assert.ok((await db.getStreamerOverview(64)).overview_short, 'and the card line');
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    require('../server/ai/ai-service').structured = async (kind, input) => { irisInput = input; return { overview: 'Iris wrote one note that counts.', line: 'Iris notes.' }; };
+    try { await analysis.generateStreamerOverview(64); } finally { require('../server/ai/ai-service').structured = structured; }
+    assert.deepStrictEqual(irisInput.pastes.map((x) => x.title), ['IRIS PASTE 26'], 'the next run writes from the 26th');
     PASTES.iris = many(26).map((x) => ({ ...x, ai_summary: null }));
     await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
-    // All pages read and none summarized: nothing public, emptied.
+    // All pages read and none summarized, twice alike: nothing public, emptied.
     hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
     assert.strictEqual(await analysis.generateStreamerOverview(64), null);
     assert.strictEqual(await irisText(), '', 'every page read, none summarized: emptied');

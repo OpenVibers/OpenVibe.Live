@@ -346,7 +346,8 @@ const db = require('../server/db/database');
         linkedVod.visibility = 'link'; if (!VODS.includes(linkedVod)) VODS.push(linkedVod);
         hidden._reset();
         assert.strictEqual((await read(`/api/recap/${linked}`)).status, 200, `${what}: before`);
-        change(); hidden._reset();
+        // No reset of the kept answer: the "before" read is in it, and is under 60 s old (review of a8f6c8c1, point 5).
+        change();
         const stale = await read(`/api/recap/${linked}`);
         assert.deepStrictEqual([stale.status, stale.cache, stale.text.includes('LINKED')], [404, 'no-store', false], `Media made it ${what}: a link holder is told nothing`);
         const own = await read(`/api/recap/${linked}`, 81);
