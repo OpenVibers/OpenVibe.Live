@@ -3,7 +3,8 @@
 // a pause yet is held, not written; turning hearing off forgets it (never decoded later); a stream that ends gets
 // its held sound decoded and written at its stream time; with the switch off each segment is decoded as before. A
 // write that failed is tried again with the same lines (never pushed into the cutter twice, never lost at the end),
-// and a hearing setting that could not be read keeps the held sound.
+// and a hearing setting that could not be read keeps the held sound (a readiness check that throws fails the tick, as
+// before, and keeps it too).
 // The database, the capture and the other neighbours are stubs; transcribe.js is real, with a fake parakeet-cli.
 //   node test/timeline-pieces.test.js
 const assert = require('assert');
@@ -20,13 +21,13 @@ Object.assign(process.env, { PARAKEET_BIN: bin, PARAKEET_MODEL: path.join(dir, '
 for (const k of ['ASR_RUN_URL', 'ASR_RUN_SUBJECT', 'ASR_RUN_PROJECT']) delete process.env[k];
 
 const stub = (rel, exports) => { const p = require.resolve(rel); require.cache[p] = { id: p, filename: p, loaded: true, exports }; };
-const state = { hearing: 'true', live: [], spooled: [], pending: [], written: [], discarded: [], purged: [], failWrite: 0, failSetting: 0 };
+const state = { hearing: 'true', live: [], spooled: [], pending: [], written: [], discarded: [], purged: [], failWrite: 0, failSetting: 0, failReady: 0 };
 stub('../server/db/database', {
     getSetting: async () => { if (state.failSetting) { state.failSetting--; throw new Error('pool timeout'); } return state.hearing; },
     getLiveStreams: async () => state.live, getTimelineVodId: async () => null,
     addTimelineEvents: async (events) => { if (state.failWrite) { state.failWrite--; throw new Error('database down'); } state.written.push(...events); },
 });
-stub('../server/ai/ai-analysis', { transcriptionEnabled: async () => true });
+stub('../server/ai/ai-analysis', { transcriptionEnabled: async () => { if (state.failReady) { state.failReady--; throw new Error('readiness failed'); } return true; } });
 stub('../server/ai/stream-audio', {
     isCapturing: () => true, startContinuousCapture: async () => true, stopContinuousCapture: () => true,
     spooledStreamIds: () => state.spooled, pendingSegments: () => state.pending.splice(0),
@@ -110,6 +111,10 @@ function seg10(index) {
     state.failSetting = 1;
     await job.tick();
     assert.strictEqual(pieces.has(6), true, 'held sound kept over a settings read that failed');
+    // A readiness check that throws fails the tick, as before this switch, and forgets nothing held either.
+    state.failReady = 1;
+    await assert.rejects(() => job.tick(), /readiness failed/);
+    assert.strictEqual(pieces.has(6), true, 'held sound kept over a readiness check that threw');
     // The stream ends and the write of its held sound fails: the spool stays, and the next tick writes the same lines.
     state.live = []; state.spooled = [6]; state.failWrite = 1;
     await job.tick();

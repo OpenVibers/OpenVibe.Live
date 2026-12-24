@@ -175,9 +175,12 @@ async function tick() {
         // stream ending must not strand a failed resolve with no trigger left.
         try { require('../streaming/audio-health').drainPendingSettles(); } catch { /* next tick */ }
         // Hearing turned off: sound a stream's pieces still hold is forgotten, never decoded later. A setting that could
-        // not be read is not "off": nothing is decoded this tick, and the held sound waits for the next one.
-        let hearing;
-        try { hearing = await _timelineSetting() && !!ai.transcriptionEnabled && await ai.transcriptionEnabled(); } catch { return; }
+        // not be read is not "off": nothing is decoded this tick, and the held sound waits for the next one. A readiness
+        // check that throws still fails the tick, as it always has (the finally below frees the next one), and forgets
+        // nothing either.
+        let timeline;
+        try { timeline = await _timelineSetting(); } catch { return; }
+        const hearing = timeline && !!ai.transcriptionEnabled && await ai.transcriptionEnabled();
         if (!hearing) { require('./live-pieces').live().dropAll(); return; }
 
         try {
