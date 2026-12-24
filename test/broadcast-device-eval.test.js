@@ -69,6 +69,23 @@ const early = analyzeDeviceRows({
 assert.strictEqual(early.ok, false, 'device recorded before its part started fails');
 assert.strictEqual(early.anomalies[0].type, 'device-before-part-start');
 
+// A reserved (OpenRestream slot) go-live, as the real path writes it: createStream stamps created_at
+// and started_at, the studio saves its device when signaling opens, then the first RTP packet
+// moves started_at to media_seen_at (confirmOpenrePublication, native). That is a normal part,
+// known at start: not an anomaly, and its sample counts as 0.
+const reserved = analyzeDeviceRows({
+    streams: [{ id: 701, broadcast_id: null, created_at: '2026-12-23 07:13:05', started_at: '2026-12-23 07:13:07' }],
+    devices: [{ broadcast_key: 's:701', device: 'phone', updated_at: '2026-12-23 07:13:06' }],
+});
+assert.strictEqual(reserved.ok, true, `device saved before first media is clean (${JSON.stringify(reserved.anomalies)})`);
+assert.strictEqual(reserved.shows[0].parts[0].lastSeenLagMs, 0, 'known at start');
+assert.deepStrictEqual(reserved.timing, { samples: 1, medianMs: 0, maxMs: 0 }, 'the sample is kept, not dropped');
+const beforeRow = analyzeDeviceRows({
+    streams: [{ id: 702, broadcast_id: null, created_at: '2026-12-23 07:13:05', started_at: '2026-12-23 07:13:07' }],
+    devices: [{ broadcast_key: 's:702', device: 'phone', updated_at: '2026-12-23 07:13:04' }],
+});
+assert.deepStrictEqual(beforeRow.anomalies.map((a) => a.type), ['device-before-part-start'], 'a device older than its row still fails');
+
 // Review round on #1645: rows hold the LAST observation (studios re-report), even-sample median,
 // repeat/mid-part semantics, and window-flagged ancestors excluded from stats and switch pairs.
 const even = analyzeDeviceRows({
