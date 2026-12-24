@@ -710,7 +710,28 @@ const TOKEN_PRESET_DEFINITIONS = Object.freeze([
     },
 ]);
 
+// Scopes that are no longer offered for new tokens. An older token that holds one keeps working: no route checks these,
+// so (by apiTokenAllows) they let it read (GET/HEAD) like any scope and write nothing.
+const BOT_API_DOCS_URL = 'https://openvibe.bot/docs';
+const RETIRED_TOKEN_SCOPE_DEFINITIONS = Object.freeze([
+    {
+        id: 'control',
+        label: 'control',
+        title: 'Retired: robots are on OpenVibe.Bot',
+        description: 'Retired on 2026-10-13, when robots moved to OpenVibe.Bot. It lets a token read, nothing more. To drive a robot, use OpenVibe.Bot\'s own API.',
+        docs_url: BOT_API_DOCS_URL,
+    },
+    {
+        id: 'vibe_coding_publish',
+        label: 'vibe_coding_publish',
+        title: 'Retired: feeds are on OpenVibe.Chat',
+        description: 'Retired on 2026-10-24, when vibe coding feeds moved to OpenVibe.Chat. It lets a token read, nothing more.',
+        docs_url: 'https://openvibe.chat/feeds',
+    },
+]);
+
 const VALID_TOKEN_SCOPES = TOKEN_SCOPE_DEFINITIONS.map((scope) => scope.id);
+const RETIRED_TOKEN_SCOPES = RETIRED_TOKEN_SCOPE_DEFINITIONS.map((scope) => scope.id);
 const MAX_ACTIVE_API_TOKENS = 10;
 
 function parseApiTokenScopes(rawScopes) {
@@ -721,10 +742,15 @@ function parseApiTokenScopes(rawScopes) {
         ? rawScopes
         : ['chat', 'read'];
     const scopes = [...new Set(requestedScopes.filter(scope => VALID_TOKEN_SCOPES.includes(scope)))];
+    const retired = [...new Set(requestedScopes.filter(scope => RETIRED_TOKEN_SCOPES.includes(scope)))];
     if (!scopes.length) {
+        if (retired.includes('control')) {
+            return { error: `The control scope is retired: robots have their own API on OpenVibe.Bot (${BOT_API_DOCS_URL})` };
+        }
+        if (retired.length) return { error: `The ${retired[0]} scope is retired` };
         return { error: 'At least one valid scope is required' };
     }
-    return { scopes };
+    return { scopes, ignoredScopes: retired };
 }
 
 function parseApiTokenExpiry(rawExpiresAt) {
@@ -795,6 +821,8 @@ router.post('/tokens', requireAuth, async (req, res) => {
             created_at: result.created_at,
             expires_at: expiryResult.expiresAt,
             scopes: scopeResult.scopes,
+            // Retired scopes asked for are left off the token, and named here so the caller can tell.
+            ...(scopeResult.ignoredScopes.length ? { ignored_scopes: scopeResult.ignoredScopes } : {}),
             max_active_tokens: MAX_ACTIVE_API_TOKENS,
         });
     } catch (e) {
@@ -814,6 +842,7 @@ router.get('/tokens', requireAuth, async (req, res) => {
             valid_scopes: VALID_TOKEN_SCOPES,
             scope_definitions: TOKEN_SCOPE_DEFINITIONS,
             token_presets: TOKEN_PRESET_DEFINITIONS,
+            retired_scopes: RETIRED_TOKEN_SCOPE_DEFINITIONS,
             max_active_tokens: MAX_ACTIVE_API_TOKENS,
             active_token_count: tokens.filter(token => token.is_active).length,
         });

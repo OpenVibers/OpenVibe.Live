@@ -46,12 +46,30 @@ Response:
 | `chat` | Send and receive chat messages via WebSocket |
 | `read` | Read streams, VODs, user info |
 | `stream` | Start/stop streams, update stream info |
-| `control` | Hardware control bridge access |
+
+Any scope lets a token read (`GET`). A write needs the scope of its area (`chat` or `stream`), and money, staff and
+token routes refuse API tokens.
+
+### Retired scopes
+
+| Scope | What it does today |
+|-------|--------------------|
+| `control` | Retired on 2026-10-13, when robots moved to [OpenVibe.Bot](https://openvibe.bot/docs). No route checks it, so it lets a token read, nothing more. |
+| `vibe_coding_publish` | Retired on 2026-10-24, when vibe coding feeds moved to OpenVibe.Chat (see below). It lets a token read, nothing more. |
+
+New tokens cannot get them. A request that asks only for `control` is refused with a message that names OpenVibe.Bot. A
+request that asks for it beside other scopes gets the token without it, and the reply names it in `ignored_scopes`.
+Older tokens that have one keep working, and the dashboard marks the scope "retired". `GET /api/auth/tokens` lists them
+as `retired_scopes`.
+
+**Robots:** to drive a robot from code, use [OpenVibe.Bot's own API](https://openvibe.bot/docs), with its own sign-in.
+On OpenVibe.Live, chat's `!forward`, `!say` and the rest reach the channel's robot through Bot, as the viewer who typed
+them.
 
 ## Recommended Presets
 
 - `Chat Bot` → `chat`, `read`
-- `Stream Controller` → `read`, `stream`, `control`
+- `Stream Controller` → `read`, `stream`
 
 ## Using a Token
 

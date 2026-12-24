@@ -1271,6 +1271,36 @@ const DASH_TOKEN_PRESET_FALLBACKS = Object.freeze([
     },
 ]);
 
+// Scopes no longer offered (server/auth/routes.js RETIRED_TOKEN_SCOPE_DEFINITIONS): an older token that has one still
+// works, and the list says what that scope does today.
+const DASH_TOKEN_RETIRED_SCOPE_FALLBACKS = Object.freeze([
+    { id: 'control', description: 'Retired on 2026-10-13, when robots moved to OpenVibe.Bot. It lets a token read, nothing more. To drive a robot, use OpenVibe.Bot\'s own API.', docs_url: 'https://openvibe.bot/docs' },
+    { id: 'vibe_coding_publish', description: 'Retired on 2026-10-24, when vibe coding feeds moved to OpenVibe.Chat. It lets a token read, nothing more.', docs_url: 'https://openvibe.chat/feeds' },
+]);
+let dashTokenRetiredScopes = DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+
+function normalizeDashTokenRetiredScopes(definitions) {
+    const source = Array.isArray(definitions) && definitions.length ? definitions : DASH_TOKEN_RETIRED_SCOPE_FALLBACKS;
+    return source.map((definition) => ({
+        id: String(definition?.id || '').trim(),
+        description: String(definition?.description || '').trim(),
+        docs_url: /^https:\/\//.test(String(definition?.docs_url || '')) ? String(definition.docs_url) : '',
+    })).filter((definition) => definition.id);
+}
+
+// One token's scopes as the list shows them ("control (retired), read"), and the notes for the retired ones it holds.
+function dashTokenScopeSummary(scopes) {
+    const list = Array.isArray(scopes) ? scopes : [];
+    const retired = list.map((scope) => (dashTokenRetiredScopes || []).find((entry) => entry.id === scope)).filter(Boolean);
+    const text = list.map((scope) => retired.some((entry) => entry.id === scope) ? `${scope} (retired)` : scope).join(', ') || 'None';
+    return { text, retired };
+}
+
+function renderDashTokenRetiredNotes(retired) {
+    if (!retired.length) return '';
+    return retired.map((entry) => `<p class="muted" style="font-size:0.78rem;margin:8px 0 0"><strong>${esc(entry.id)}</strong>: ${esc(entry.description)}${entry.docs_url ? ` <a href="${esc(entry.docs_url)}" target="_blank" rel="noopener">${entry.id === 'control' ? 'OpenVibe.Bot API' : 'Read more'}</a>` : ''}</p>`).join('');
+}
+
 let dashTokenScopeDefinitions = DASH_TOKEN_SCOPE_FALLBACKS.map((definition) => ({ ...definition }));
 let dashTokenPresets = DASH_TOKEN_PRESET_FALLBACKS.map((preset) => ({ ...preset, scopes: [...preset.scopes] }));
 
@@ -1372,6 +1402,7 @@ async function loadDashTokens() {
         const data = await api('/auth/tokens');
         dashTokenScopeDefinitions = normalizeDashTokenScopeDefinitions(data.scope_definitions);
         dashTokenPresets = normalizeDashTokenPresets(data.token_presets);
+        dashTokenRetiredScopes = normalizeDashTokenRetiredScopes(data.retired_scopes);
         const tokens = Array.isArray(data.tokens) ? data.tokens : [];
         const maxActiveTokens = Number.isInteger(data.max_active_tokens)
             ? data.max_active_tokens
@@ -1393,8 +1424,11 @@ async function loadDashTokens() {
             list.innerHTML = '<p class="muted" style="font-size:0.82rem">No API tokens yet. Create one to connect bots or integrations.</p>';
             return;
         }
+        const retiredHeld = new Map();
         list.innerHTML = `<div style="display:flex;flex-direction:column;gap:6px">${tokens.map(t => {
-            const scopes = (t.scopes || []).join(', ') || 'None';
+            const scopeInfo = dashTokenScopeSummary(t.scopes);
+            if (t.is_active) scopeInfo.retired.forEach((entry) => retiredHeld.set(entry.id, entry));
+            const scopes = scopeInfo.text;
             const created = t.created_at ? new Date(t.created_at).toLocaleDateString() : 'Unknown';
             const lastUsed = t.last_used_at ? new Date(t.last_used_at).toLocaleDateString() : 'Never';
             const expires = t.expires_at ? new Date(t.expires_at).toLocaleDateString() : 'Never';
@@ -1407,7 +1441,7 @@ async function loadDashTokens() {
                 </div>
                 ${t.is_active ? `<button class="btn btn-small btn-danger" onclick="revokeDashToken(${t.id})" title="Revoke"><i class="fa-solid fa-ban"></i></button>` : ''}
             </div>`;
-        }).join('')}</div>`;
+        }).join('')}</div>${renderDashTokenRetiredNotes([...retiredHeld.values()])}`;
     } catch (e) {
         if (summary) summary.textContent = 'Failed to load tokens';
         if (createButton) {
