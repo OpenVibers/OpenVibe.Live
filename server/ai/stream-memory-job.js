@@ -67,6 +67,7 @@ function _publicationGuard(stream) {
  * including the periodic job, needs current publication regardless of its optional guard.
  */
 async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', guard = null, authorize = null, signal = null } = {}) {
+    if (stream && stream.unlisted) return false;   // nobody pays for looking at an unlisted stream (migration 0078)
     if (!stream || !stream.id) return false;
     const gated = guard != null || authorize != null;
     const g = typeof guard === 'function' ? guard : (typeof authorize === 'function' ? authorize : (guard != null ? guard : authorize));
@@ -338,7 +339,7 @@ const _captures = require('../utils/limit')('stream-memory-capture', 2);
 async function tick() {
     if (!await ai.streamMemoryEnabled()) return;
     let streams = [];
-    try { streams = await db.getLiveStreams() || []; } catch { return; }
+    try { streams = await db.getListedStreams() || []; } catch { return; }
     const intervalMs = await ai.captureIntervalSec() * 1000;
     const now = Date.now();
     for (const stream of streams) {
