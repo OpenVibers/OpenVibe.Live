@@ -269,7 +269,9 @@ function updateRsRestreamSlotUI() {
     // Status + action buttons
     html += '<div class="bc-rs-status-row">';
     if (isLive) {
-        html += `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
+        html += rsNoSound(rsSrv)
+            ? `<span class="bc-rs-status bc-rs-connecting"><i class="fa-solid fa-volume-xmark"></i> Live on RobotStreamer, no sound</span>`
+            : `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
         html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="stopRsRestream()"><i class="fa-solid fa-stop"></i> Stop</button>`;
     } else if (isStarting) {
         html += `<span class="bc-rs-status bc-rs-connecting"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Connecting…</span>`;
@@ -1318,6 +1320,8 @@ async function loadExistingStreams(excludeStreamId) {
         _bcLoadHealthSummary(healthStream ? healthStream.id : null).catch(() => {});
         window._bcMyLive = live;
         window._bcMyLoaded = true;
+        // Live on any slot from any device: the Go live AI card is for someone who has never streamed.
+        if (typeof _glAiIntroGone === 'function') _glAiIntroGone();
         _updateBroadcastTopTabs(live.length, live);
         // The slot row marks the live ones from this list (any device), so it redraws when the list changes.
         if (typeof _wsRenderSidebar === 'function') _wsRenderSidebar();
@@ -4637,7 +4641,9 @@ function rsDetailLine(rs) {
     const now = Date.now();
     if (rs.state === 'live') {
         bits.push(`live for ${fmtUptime(rs.uptime_ms || 0)}`);
-        if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
+        // 11-30: silence or a dead audio leg is not healthy because the video is (rs-audio-watch.js writes the note).
+        if (rsNoSound(rs) && rs.audio.note) bits.push(`<span class="bc-restream-warn">${esc(rs.audio.note)}</span>`);
+        else if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
         if (rs.rs) {
             if (rs.rs.rtt_ms != null) bits.push(`${rs.rs.rtt_ms} ms delay`);
             if (rs.rs.loss_pct != null && rs.rs.loss_pct >= 1) bits.push(`<span class="bc-restream-warn">${rs.rs.loss_pct}% loss</span>`);
@@ -4655,9 +4661,13 @@ function rsDetailLine(rs) {
     return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
 }
 
+/** Live on RobotStreamer, but the server's audio watch says no sound gets there (silent, stalled or failing). */
+function rsNoSound(rs) { return !!(rs && rs.state === 'live' && rs.audio && rs.audio.ok === false); }
+
 /** Badge class/icon/text for a server-side RS passthrough state. */
 function rsBadgeFor(rs, clientFallback) {
     if (rs) {
+        if (rsNoSound(rs)) return { cls: 'bc-restream-status-starting', icon: 'fa-solid fa-volume-xmark', text: 'Live, no sound', active: true };
         if (rs.state === 'live') return { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
         if (rs.state === 'starting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Starting…', active: true };
         if (rs.state === 'restarting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Reconnecting…', active: true };

@@ -1860,6 +1860,9 @@ async function start() {
     },
         { initialDelayMs: 3 * 60 * 1000, jitterMs: 60 * 1000 });
 
+    // Who said no to AI training, read once for everybody right after a start (server/auth/ai-training.js warm).
+    require('./utils/jobs').every('ai-training-warm', 6 * 60 * 60 * 1000, () => require('./auth/ai-training').warm(), { initialDelayMs: 500, jitterMs: 0 });
+
     // 8b2. Raw analytics retention (ADR-021): events older than 30 days go, bot events older than 7, in bounded
     // batches; hourly/daily rollups stay. Nightly, first run a few minutes after boot.
     require('./utils/jobs').every('analytics-prune', 24 * 60 * 60 * 1000, async () => {

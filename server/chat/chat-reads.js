@@ -528,6 +528,29 @@ function channelMessages(channelUserId, limit = 40, scope = null) {
     if (!id) return Promise.resolve([]);
     return load(channelMessagesKey(id, limit, scope), async () => await readChannelMessages(id, limit, scope), () => []);
 }
+/** A bounded sample of Chat's visible replay for exactly one stream's playable window. */
+async function streamMessagesInWindow(streamId, fromMs, toMs, limit = 8) {
+    const id = Number(streamId);
+    if (!Number.isSafeInteger(id) || id <= 0 || !(toMs > fromMs)) return [];
+    const end = Math.min(toMs, fromMs + 60_000);
+    const timestamp = (value) => {
+        const t = String(value || '').replace(' ', 'T');
+        return Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/i.test(t) ? t : t + 'Z');
+    };
+    try {
+        const out = await client.readClipReplay(id, fromMs, end);
+        if (!Array.isArray(out?.messages)) return [];
+        return out.messages.map((r) => ({ r, ts: timestamp(r?.timestamp), id: Number(r?.id) }))
+            .filter(({ r, ts, id: messageId }) => Number(r?.stream_id) === id && Number.isSafeInteger(messageId) && messageId > 0 &&
+                ts >= fromMs && ts < end && !Number(r.is_deleted) && !Number(r.is_filtered) &&
+                (r.auto_delete_at == null || timestamp(r.auto_delete_at) > Date.now()))
+            .sort((x, y) => x.ts - y.ts || x.id - y.id)
+            .slice(0, Math.min(8, Math.max(1, Number(limit) || 8))).map(({ r }) => r);
+    } catch { return []; }
+}
+
+/** The sync peek twin is not offered for windowed reads (paging is inherently async). */
+
 function channelMessagesPeek(channelUserId, limit = 40, scope = null) {
     const id = Number(channelUserId) || 0;
     if (!id) return [];
@@ -893,7 +916,7 @@ function _cacheMax(n) { if (n != null && Number(n) > 0) cacheMax = Number(n); re
 module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
-    moderationMessageScope, channelMessages, channelMessagesPeek, userHistory, relayHistory, channelSamples, searchMessages,
+    moderationMessageScope, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
     liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,
