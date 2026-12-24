@@ -27,7 +27,11 @@ async function run() {
         let mode = 'hang';
         const stub = (name, found) => async (...args) => {
             calls[name] += 1;
-            if (mode === 'hang') return hang();
+            if (mode === 'hang') {
+                // A hide or opt-out that lands while this read hangs (server/seo/pages.js invalidateRundown).
+                if (args[0] === 'withdrawn') pages.invalidateRundown();
+                return hang();
+            }
             if (mode === 'fail') throw new Error('connection terminated');
             if (mode === 'none') return null;
             return found(...args);
@@ -95,6 +99,11 @@ async function run() {
         for (const [path, , what, heading] of routes) await unavailable(path, what, heading, 'hung');
         for (const name of Object.keys(calls)) assert.equal(calls[name], 1, `the hung ${name} read is still the only one`);
 
+        // A withdrawal that lands while a Rundown read hangs: main reads a raced page again, but a page whose read hung
+        // carries no words to withdraw, so it is not read and waited for a second time.
+        await unavailable('/rundown/t/withdrawn', 'this topic', 'The Rundown', 'withdrawn while hung');
+        assert.equal(calls.topic, 2, 'the hung topic read raced by a withdrawal made one read of its own');
+
         // A read that fails is unavailable, not "not found".
         mode = 'fail';
         for (const k of Object.keys(calls)) calls[k] = 0;
@@ -107,10 +116,12 @@ async function run() {
         for (const k of Object.keys(calls)) calls[k] = 0;
         const topic = await server.request('GET', '/rundown/t/fridges3', { timeoutMs: 6000 });
         assert.equal(topic.status, 200);
+        assert.match(topic.headers['cache-control'] || '', /^private, max-age=\d+, must-revalidate$/, 'a found Rundown page is kept by no shared cache');
         assert.match(topic.text, /<title>Fridges — The Rundown \| OpenVibe\.Live<\/title>/);
         const report = await server.request('GET', '/recap/4243', { timeoutMs: 6000 });
         assert.equal(report.status, 200);
         assert.match(report.text, /After-show report: Fridge stream/);
+        assert.match(report.headers['cache-control'] || '', /^public, max-age=\d+, must-revalidate$/, 'a found report is still a public page');
         const episode = await server.request('GET', '/rundown/e/4243', { timeoutMs: 6000 });
         assert.equal(episode.status, 200);
         assert.match(episode.text, /<title>Night of fridges — Goosely \| The Rundown<\/title>/);
