@@ -120,13 +120,35 @@ async function generateStreamerOverview(userId) {
     const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60, { without: shown.hidden }) : []) || [];
     const memLines = memories.slice(0, 40).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
 
-    // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community (any visibility:
-    // this overview is for site staff), both through media-proxy/lookups.js.
+    // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community, both through media-proxy/lookups.js.
+    // Pastes too only as everybody may read them: public ones, and no AI note of a hidden stream or of a recording that is
+    // not public now (the staff's AI explorer reads every paste; this overview is shown to everybody).
     const lookups = require('../media-proxy/lookups');
-    const [vods, pastes] = await Promise.all([lookups.userVods(userId, { limit: 20 }), lookups.userPastesForAi(user, 25)]);
-    const summarized = pastes.filter(p => p.ai_summary);
+    // A lookup that did not answer reads as nothing from it (as on main), and is remembered: see the clearing below.
+    // Community lists them by page: a page not read leaves `pasteState.partial`, and then "nothing public" is not known.
+    const pasteState = {};
+    const [vodsRead, pastesRead] = await Promise.all([lookups.userVods(userId, { limit: 20, orNull: true }), lookups.publicPastesForAi(user, 25, { unchecked: pasteState })]);
+    const vods = vodsRead || [], pastes = pastesRead || [];
+    const fromVods = pastes.filter(p => p.ai_summary && p.vod_id).map(p => p.vod_id);
+    const unknownVods = new Set();
+    const openVods = fromVods.length ? await require('../media-proxy/recording-shown').vodsShown(fromVods, { unknown: unknownVods }) : new Set();
+    const summarized = pastes.filter(p => p.ai_summary && !(p.stream_id && shown.hidden.has(p.stream_id)) && !(p.vod_id && !openVods.has(p.vod_id))).slice(0, 25);
 
-    if (!memLines.length && !vods.length && !summarized.length) return null;
+    // Nothing public to write from: the row is emptied and stamped, or this streamer stays due and is taken first on every tick.
+    // Only when every source answered: a Community or Media timeout is not "nothing public", and the saved overview stays
+    // (2026-12-23 review: a timeout emptied the overview of a streamer whose only public source was a paste).
+    if (!memLines.length && !vods.length && !summarized.length) {
+        let allAnswered = vodsRead !== null && pastesRead !== null && !unknownVods.size && !pasteState.partial;
+        // Read over several pages, the list may have moved under the reads with the total unchanged (a delete and an older
+        // paste made public: one is skipped). Cleared only when a second read finds the very same pastes (review of a8f6c8c1, point 3).
+        if (shown.hidden.size && allAnswered && pasteState.pages > 1) {
+            const again = {};
+            const reread = await lookups.publicPastesForAi(user, 25, { unchecked: again });
+            allAnswered = reread !== null && !again.partial && lookups.sameRead(pasteState, again);
+        }
+        if (shown.hidden.size && allAnswered) await db.clearStreamerOverview(userId, shown.hidden).catch((e) => console.warn('[AI] overview clear failed:', e.message));
+        return null;
+    }
 
     const o = await aiService.structured('live.streamer.overview', {
         streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: shownCategory(channel).category || undefined, category_inferred: shownCategory(channel).inferred },
@@ -153,7 +175,7 @@ async function generateStreamerOverview(userId) {
             // The card's own line (OpenVibe.AI #466); kept only when it passes channel-line.js humanLine.
             line: o && typeof o.line === 'string' ? o.line.slice(0, 140) : null,
             model: 'openvibe-ai',
-            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, without: [...shown.hidden] }),
+            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, public_pastes: true, without: [...shown.hidden] }),
         });
     } catch (e) { console.warn('[AI] overview store failed:', e.message); }
     return overview;
