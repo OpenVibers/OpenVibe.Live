@@ -13,7 +13,7 @@
  *   overviewFor(userId) → the stored AI overview of the person, or null while it may still tell of a stream that is hidden now
  *   isHidden(streamId)  → true when nothing of that stream may be shown to everybody (also when it cannot be known)
  *
- * Hidden: the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
+ * Hidden: its slot is unlisted (migration 0078), live or over; the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
  * is gone. A stream that never had a recording is as public as it was, and one that is live now is being watched.
  * Answers are kept 60 s per person. When Media does not answer, the person's streams tell nothing until it does: an
  * older answer is not served again, since a recording may have gone private since (2026-12-23 review).
@@ -65,6 +65,7 @@ async function read(userId) {
         if (row.replay_removed_at || !open.has(Number(row.vod_id))) narrow(Number(row.id), 'private');
     }
     for (const row of await db.all('SELECT id FROM streams WHERE user_id = ? AND is_live = 1', [userId])) { hidden.delete(Number(row.id)); audiences.delete(Number(row.id)); }
+    for (const row of await db.all('SELECT s.id FROM streams s JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND ms.unlisted', [userId])) hidden.add(Number(row.id));
     return { hidden, audiences };
 }
 
@@ -135,4 +136,7 @@ async function pictureGate(req, res, next) {
     return res.status(404).end();
 }
 
-module.exports = { forUser, isHidden, overviewFor, pictureGate, _reset: () => { kept.clear(); askedAgain.clear(); } };
+/** A person's streams changed who may see them (the unlisted switch): the next reader asks again. */
+const forget = (userId) => { kept.delete(Number(userId)); };
+
+module.exports = { forUser, isHidden, overviewFor, pictureGate, forget, _reset: () => { kept.clear(); askedAgain.clear(); } };

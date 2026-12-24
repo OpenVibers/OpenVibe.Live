@@ -225,7 +225,7 @@ router.get('/live-captions/:username', async (req, res) => {
         let whisperOk = false, multi = false;
         try { whisperOk = transcribe.available(); multi = !!transcribe.multilingualModel(); } catch { /* */ }
         const available = timelineOn && whisperOk && (code === 'en' || multi);
-        const live = (await db.getLiveStreamsByUserId(user.id) || [])[0] || null;
+        const live = (await db.getChannelLiveStreams(user.id, { slot: req.query.slot }))[0] || null;
         const after = Math.max(0, parseInt(req.query.after, 10) || 0);
         const shape = (l) => ({
             id: l.id, t: l.start_sec, text: l.text, text_en: l.text_en || null, lang: l.lang || 'en', at: l.created_at,

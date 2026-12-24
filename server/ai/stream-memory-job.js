@@ -29,6 +29,7 @@ const _inflight = new Map(); // streamId → Promise
  * throwaway vision call — the result is cached for every consumer.
  */
 async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual' } = {}) {
+    if (stream && stream.unlisted) return;   // nobody pays for looking at an unlisted stream (migration 0078)
     if (!stream || !stream.id) return Promise.resolve(false);
     if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
     const existing = _inflight.get(stream.id);
@@ -234,7 +235,7 @@ const _captures = require('../utils/limit')('stream-memory-capture', 2);
 async function tick() {
     if (!await ai.streamMemoryEnabled()) return;
     let streams = [];
-    try { streams = await db.getLiveStreams() || []; } catch { return; }
+    try { streams = await db.getListedStreams() || []; } catch { return; }
     const intervalMs = await ai.captureIntervalSec() * 1000;
     const now = Date.now();
     for (const stream of streams) {
