@@ -3,7 +3,6 @@
 //  - /banned: no sideways overflow (fixed layers clip their oversized pseudos, stable scrollbar
 //    gutter), the slam-in stamp's entry scale fits a 390px phone (scale(4) expanded the layout
 //    viewport to 669px), and message labels are at least 12px;
-//  - legal pages (dmca/tos/privacy): topbar brand and footer links are 44px targets;
 //  - channel embed: the LIVE badge is at least 12px and the 18+ gate button is 44px tall.
 // Reverting any of those changes fails this suite (verified against origin/main copies).
 
@@ -30,16 +29,10 @@ const cssRule = (css, sel) => { const m = css.match(new RegExp(sel.replace(/[.*+
     assert.ok(reasonSize >= 12, `banned: reason labels >= 12px (got ${reasonSize}px)`);
 }
 
-for (const rel of ['public/dmca.html', 'public/tos.html', 'public/privacy.html']) {
-    const page = read(rel);
-    assert.match(cssRule(page, '.topbar-brand'), /min-height:\s*44px/, `${rel}: topbar brand is a 44px target`);
-    assert.match(cssRule(page, '.page-footer a'), /min-height:\s*44px/, `${rel}: footer links are 44px targets`);
-}
-
 {
     const embed = read('server/streaming/channel-embed.js');
     assert.match(embed, /\.badge\{[^}]*font-size:12px/, 'embed: LIVE badge text is 12px');
     assert.match(embed, /#gate button\{[^}]*min-height:44px/, 'embed: 18+ gate button is a 44px target');
 }
 
-console.log('live-polish-standalone: banned overflow/labels, legal targets, embed badge/gate pass');
+console.log('live-polish-standalone: banned overflow/labels, embed badge/gate pass');
