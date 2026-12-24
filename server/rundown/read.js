@@ -473,6 +473,10 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
     } else {
         eff = await visibility.effective(id);
     }
+    // What the parts that answered said counts on this request too, whatever was kept (06:26 floor): a part that
+    // says Specific people while another cannot be asked, or past the parts Media is asked about, or whose note
+    // failed to save, keeps a reader the parts did not name out, on the fresh path and the ordinary one alike.
+    if (recheck && recheck.floor) eff = visibility.narrow(eff, recheck.floor);
     const ownerUserId = e ? e.user_id : stream.user_id;
     if (!sharing.maySee(eff, { ownerUserId, viewer: v })) return null;
     const mine = v.userId != null && Number(v.userId) === Number(ownerUserId);

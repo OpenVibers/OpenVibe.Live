@@ -128,7 +128,7 @@ async function effective(streamId) {
  * Record what the recording decides. Called in the same request as a visibility change made through Live's own pages
  * (server/media-proxy/vods.js) and when Media's own event arrives (server/media-proxy/outcomes.js).
  */
-async function noteVodVisibility(streamId, mediaVisibility, members = null) {
+async function noteVodVisibility(streamId, mediaVisibility, members = null, { recheck: fromRecheck = false } = {}) {
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
     const audience = mediaAudience(mediaVisibility);
@@ -136,7 +136,8 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null) {
     const list = audience === 'people'
         ? (Array.isArray(members) ? members : []).map((m) => ({ id: String(m && m.id ? m.id : m) })).filter((m) => m.id)
         : [];
-    wrote(id);
+    // Only a re-check's own complete answer is signed (overtakenSince): every other write overtakes a re-check.
+    wrote(id, fromRecheck ? `recheck:${answerSig(audience, list)}` : null);
     await db.run(`INSERT INTO rundown_visibility (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
         ON CONFLICT (stream_id) DO UPDATE SET vod_audience = excluded.vod_audience, vod_members = excluded.vod_members,
             updated_at = excluded.updated_at`, [id, audience, JSON.stringify(list)]);
@@ -167,10 +168,31 @@ async function seedVodVisibility(streamId, mediaVisibility, members = null) {
     return row ? row.vod_audience : null;
 }
 
-/** Each write of what the recording decides, counted per stream: a re-check that began before one never overwrites it. */
-const _writes = new Map();         // stream id → writes so far
-function wrote(streamId) { _writes.set(streamId, (_writes.get(streamId) || 0) + 1); }
-function writesOf(streamId) { return _writes.get(streamId) || 0; }
+/**
+ * Each write of what the recording decides, counted per stream: a re-check that began before one never overwrites it.
+ * The last few are kept with what they wrote, so a re-check overtaken only by another re-check that noted the very same
+ * complete answer (two readers opening the episode at once) still proves it: nothing changed in between. Any other
+ * write (an owner's change, Media's event, a seed, a tightening), or one no longer in the log, overtakes it.
+ */
+const WRITE_LOG = 20;
+const _writes = new Map();         // stream id → { n: writes so far, log: [{ n, sig }] }
+function wrote(streamId, sig = null) {
+    const w = _writes.get(streamId) || { n: 0, log: [] };
+    w.n += 1;
+    w.log.push({ n: w.n, sig });
+    if (w.log.length > WRITE_LOG) w.log.shift();
+    _writes.set(streamId, w);
+}
+function writesOf(streamId) { const w = _writes.get(streamId); return w ? w.n : 0; }
+const answerSig = (audience, members) => `${audience}:${(members || []).map((m) => String(m && m.id ? m.id : m)).sort().join(',')}`;
+function overtakenSince(streamId, before, audience, members) {
+    const w = _writes.get(streamId);
+    if (!w || w.n === before) return false;
+    const since = w.log.filter((x) => x.n > before);
+    if (since.length !== w.n - before) return true;   // some fell out of the log: unknown, so overtaken
+    const mine = audience ? answerSig(audience, members) : null;
+    return since.some((x) => !mine || x.sig !== `recheck:${mine}`);
+}
 
 const STRICTNESS_SQL = (col) => `(CASE ${col} WHEN 'private' THEN 0 WHEN 'people' THEN 1 WHEN 'link' THEN 2 ELSE 3 END)`;
 
@@ -278,7 +300,7 @@ async function recheck(streamId, { fresh = false } = {}) {
     // the bypass path -- a warmed public answer must not outlive a revocation. The
     // answer still refreshes the cache and the noted visibility below.
     const hit = _rechecked.get(id);
-    if (!fresh && hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null, members: hit.members || [] };
+    if (!fresh && hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null, members: hit.members || [], floor: hit.floor || null };
     // Every part, not only the first: the takes (and so the episode's words) come from all of them, and one part
     // the owner made private must not be read as the stream's audience being Everyone. The strictest part decides;
     // a part Media does not answer for leaves the audience unknown, unless another is already Only me.
@@ -286,7 +308,10 @@ async function recheck(streamId, { fresh = false } = {}) {
     if (!parts.length) return null;
     const before = writesOf(id);
     const media = require('../media-client');
-    const answers = parts.length > MAX_PARTS ? [{ audience: null, members: null, watchId: null }] : await Promise.all(parts.map(async (vodId) => {
+    // More parts than Media is asked about at once: the first MAX_PARTS are still asked (the episode's own recording
+    // first), and the rest count as unanswered, so the audience stays unknown but what was heard still narrows it.
+    const asked = parts.length > MAX_PARTS ? parts.slice(0, MAX_PARTS) : parts;
+    const answers = await Promise.all(asked.map(async (vodId) => {
         try {
             const vod = await media.getVod(vodId, fresh ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
             // Media's `audience` is the share.v1 answer (people included); `visibility` keeps old servers working.
@@ -297,6 +322,7 @@ async function recheck(streamId, { fresh = false } = {}) {
             return { audience: said, members: list, watchId: watch };
         } catch { return { audience: null, members: null, watchId: null }; }   // Media unreachable: the last thing we heard stays
     }));
+    if (parts.length > MAX_PARTS) answers.push({ audience: null, members: null, watchId: null });
     let audience = null, members = null;
     const said = answers.filter((a) => a.audience);
     const strictest = said.length ? said.reduce((acc, a) => stricter(acc, a.audience), DEFAULT_AUDIENCE) : null;
@@ -309,21 +335,48 @@ async function recheck(streamId, { fresh = false } = {}) {
     }
     // Another write landed while Media was asked (an owner's change, Media's event): this answer may be older than
     // it, so it only tightens what is kept and proves nothing to the caller.
-    const overtaken = writesOf(id) !== before;
+    const overtaken = overtakenSince(id, before, audience, members);
     if (audience && overtaken) audience = null;
     const watchId = answers[0].watchId;
+    // What the parts that answered said, for this request itself (read.js narrow): the stricter of it and what is
+    // kept decides who reads the episode now, so a part that says Specific people or Only me is honoured even when
+    // the write below fails, the audience is unknown (a part unanswered, too many parts) or another write overtook.
+    let floor = null;
+    if (strictest && strictest !== 'public') {
+        floor = { audience: strictest, members: strictest === 'people'
+            ? lists.reduce((acc, l) => acc.filter((x) => l.includes(x))).map((x) => ({ id: x })) : [] };
+    }
     try {
         // A part Media did not answer for leaves the audience unknown, but the parts that did answer still count:
         // they may only make what is kept stricter (a stored Everyone never outlives a part that says Specific people).
-        if (audience) await noteVodVisibility(id, audience, members);
+        if (audience) await noteVodVisibility(id, audience, members, { recheck: true });
         else if (strictest) await tighten(id, strictest, lists);
     } catch (err) { console.warn('[Rundown] noting the recording audience failed:', err.message); }
-    if (!audience && !watchId) return null;
-    _rechecked.set(id, { at: Date.now(), audience, watchId, members: members || [] });
+    if (!audience && !watchId && !floor) return null;
+    _rechecked.set(id, { at: Date.now(), audience, watchId, members: members || [], floor });
     // The validated snapshot (06:36): audience AND membership from this one Media
     // answer, so a fresh access decision never pairs one read's audience with
     // another read's member list.
-    return { audience, watchId, members: members || [] };
+    return { audience, watchId, members: members || [], floor };
+}
+
+/**
+ * An access decision narrowed by what a re-check heard (its floor): the stricter audience wins, and when both name
+ * people only the people on both lists stay. Never wider than either side.
+ */
+function narrow(eff, floor) {
+    if (!eff || !floor || !floor.audience) return eff;
+    const audience = stricter(eff.audience, floor.audience);
+    if (audience === eff.audience && audience !== 'people') return eff;
+    const ids = (l) => (l || []).map((m) => String(m && m.id ? m.id : m)).filter(Boolean);
+    let members = [];
+    if (audience === 'people') {
+        const mine = eff.audience === 'people' ? ids(eff.members) : null;
+        const heard = floor.audience === 'people' ? ids(floor.members) : null;
+        members = mine && heard ? mine.filter((x) => heard.includes(x)) : (heard || mine || []);
+    }
+    return { ...eff, audience, members, member_count: members.length,
+        following_vod: eff.following_vod || audience !== eff.audience, vod: stricter(eff.vod || DEFAULT_AUDIENCE, floor.audience) };
 }
 
 /** Forget the cached re-check (a visibility change Live applied itself). */
@@ -333,5 +386,5 @@ module.exports = {
     AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
     stricter, mediaAudience, mediaWord, label,
     ownAudience, vodAudience, vodMembers, memberSubjects, effective,
-    noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, recheck, forget,
+    noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, recheck, narrow, forget,
 };

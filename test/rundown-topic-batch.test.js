@@ -1025,6 +1025,86 @@ const ai = http.createServer((req, res) => {
             const late = await slowRecheck;
             assert.strictEqual(late && late.audience, null, 'the overtaken answer proves nothing');
             assert.deepStrictEqual(await keptPeople(), ['people', ['usr_b']], 'and the late answer does not give the removed person access back');
+
+            // Partial reads: kept as Everyone, part one says Specific people, part two cannot be asked, and saving
+            // that restriction fails. The request itself still honours part one, on the fresh path and the ordinary
+            // one, so no anonymous reader gets the episode from the stored Everyone.
+            mediaClient.getVod = async () => ({ visibility: 'public' });
+            assert.strictEqual(await visibilityMod.noteVodVisibility(partsRow.id, 'public'), 'public');
+            visibilityMod.forget(partsRow.id);
+            assert.strictEqual(await opens(null, true), true, 'kept as Everyone, both parts public: an anonymous reader opens it');
+            mediaClient.getVod = async (id) => {
+                if (Number(id) === 990012) throw new Error('Media unreachable');
+                return { visibility: 'people', members: [{ id: 'usr_a' }] };
+            };
+            const realDbGet = db.get;
+            db.get = async (sql, ...rest) => {
+                if (/INSERT INTO rundown_visibility/.test(String(sql))) throw new Error('could not save');
+                return realDbGet(sql, ...rest);
+            };
+            try {
+                visibilityMod.forget(partsRow.id);
+                assert.strictEqual(await read.episode(partsRow.id, { viewer: null, fresh: true }), null,
+                    'part one Specific people, part two unavailable, the save failed: no anonymous reader gets the episode');
+                assert.deepStrictEqual(await keptPeople(), ['public', []], 'the save failed: Everyone is still what is kept');
+                assert.strictEqual(await opens(null), false, 'nor on the ordinary path, from the kept re-check');
+                assert.strictEqual(await opens('usr_z'), false, 'nor a reader part one does not name');
+                const named = await read.episode(partsRow.id, { viewer: asViewer('usr_a'), fresh: true });
+                assert.ok(named, 'a reader part one names opens it');
+                assert.strictEqual(named._freshProof, false, 'and a partial answer is still no fresh proof');
+            } finally { db.get = realDbGet; }
+
+            // 51 parts: Media is asked about the first fifty (the episode's own recording first), the rest count as
+            // unanswered. Part one private, kept as Everyone: no anonymous reader gets the episode before the event.
+            mediaClient.getVod = async () => ({ visibility: 'public' });
+            const manyRow = await freshEpisode('Kettle in fifty-one parts');
+            await writeWith(manyRow, async () => {});
+            await db.run('UPDATE rundown_segments SET vod_id = 991000 WHERE stream_id = ?', [manyRow.id]);
+            for (let i = 1; i <= 50; i++) {
+                await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+                    VALUES (?, ?, NULL, ?, ?, 'Kettle part', 'deskrace talked about kettles.', NULL, 4, '[]', ?, '2026-12-21 10:30:00', 'live')`, [manyRow.id, epUser.id, 100 + i, 101 + i, 991000 + i]);
+            }
+            const manyParts = await visibilityMod.vodIdsFor(manyRow.id);
+            assert.strictEqual(manyParts.length, 51, 'the stream has 51 parts');
+            assert.strictEqual(await visibilityMod.noteVodVisibility(manyRow.id, 'public'), 'public');
+            const manyAsks = [];
+            mediaClient.getVod = async (id) => { manyAsks.push(Number(id)); return { visibility: Number(id) === manyParts[0] ? 'private' : 'public' }; };
+            visibilityMod.forget(manyRow.id);
+            assert.strictEqual(await read.episode(manyRow.id, { viewer: null }), null, '51 parts, part one private: no anonymous reader gets the episode');
+            assert.strictEqual(manyAsks.length, 50, 'Media is asked about fifty parts');
+            assert.ok(manyAsks.includes(manyParts[0]), 'part one among them');
+            assert.strictEqual((await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = ?', [manyRow.id])).vod_audience, 'private', 'and what is kept follows part one');
+            visibilityMod.forget(manyRow.id);
+            assert.strictEqual(await visibilityMod.noteVodVisibility(manyRow.id, 'public'), 'public');
+            const manyFresh = await visibilityMod.recheck(manyRow.id, { fresh: true });
+            assert.strictEqual(manyFresh && manyFresh.audience, 'private', 'the fifty-first part unasked, part one Only me: Only me decides');
+            assert.strictEqual(await read.episode(manyRow.id, { viewer: null, fresh: true }), null, 'nor on the fresh path');
+
+            // Two public reads at once: both prove it (one re-check noting the same answer does not overtake the
+            // other), so the announcement is not lost to a reader opening the episode at the same moment.
+            assert.strictEqual(await visibilityMod.noteVodVisibility(partsRow.id, 'public'), 'public');
+            let releasePair, pairAsked = 0, pairBoth;
+            const pairAsking = new Promise((r) => { pairBoth = r; });
+            const pairGate = new Promise((r) => { releasePair = r; });
+            mediaClient.getVod = async () => { if (++pairAsked === 4) pairBoth(); await pairGate; return { visibility: 'public' }; };
+            const pairOne = visibilityMod.recheck(partsRow.id, { fresh: true });
+            const pairTwo = visibilityMod.recheck(partsRow.id, { fresh: true });
+            await pairAsking;
+            releasePair();
+            const pair = await Promise.all([pairOne, pairTwo]);
+            assert.deepStrictEqual(pair.map((h) => h && h.audience), ['public', 'public'], 'two overlapping public reads: both are proof');
+            // But one whose answer differs from the write that overtook it still proves nothing.
+            let releaseSplit, splitAsked = 0, splitBoth;
+            const splitAsking = new Promise((r) => { splitBoth = r; });
+            const splitGate = new Promise((r) => { releaseSplit = r; });
+            mediaClient.getVod = async () => { const n = ++splitAsked; if (n === 4) splitBoth(); await splitGate; return { visibility: n <= 2 ? 'private' : 'public' }; };
+            const splitOne = visibilityMod.recheck(partsRow.id, { fresh: true });
+            const splitTwo = visibilityMod.recheck(partsRow.id, { fresh: true });
+            await splitAsking;
+            releaseSplit();
+            const split = await Promise.all([splitOne, splitTwo]);
+            assert.deepStrictEqual(split.map((h) => h && h.audience), ['private', null], 'an overlapping read that heard otherwise is overtaken');
+            assert.strictEqual(await recorded(), 'private', 'and the stricter answer is kept');
         } finally { mediaClient.getVod = realGetVod; await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [epUser.id]); }
 
         // ── 8t. A Rundown page read while its words were withdrawn is never kept after the withdrawal, and no shared
