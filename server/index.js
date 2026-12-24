@@ -766,7 +766,7 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
-// Pages that moved to another OpenVibe site (/how-it-works, /how-openvibe-works, /feed → OpenVibe.Network).
+// Moved and guessed pages: /how-it-works, /how-openvibe-works, /feed → OpenVibe.Network; /videos, /recordings → /content.
 require('./web/moved-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
