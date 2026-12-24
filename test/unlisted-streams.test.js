@@ -68,7 +68,7 @@ const db = require('../server/db/database');
         const lately = (await get('/api/streams/recently-online?limit=10')).streamers.map((s) => s.username);
         assert.deepStrictEqual(lately, ['bobby'], 'who streamed lately');
         assert.ok(!(await menu()).includes('annie') && !(await menu()).includes('Holiday'), 'the site menu');
-        const { newestPerson, ...streamsOfPulse } = await db.getHomePulse(), pulse = JSON.stringify(streamsOfPulse);   // a new account is news of its own
+        const { newPeople, ...streamsOfPulse } = await db.getHomePulse(), pulse = JSON.stringify(streamsOfPulse);   // a new account is news of its own
         assert.ok(pulse.includes('bobby') && !pulse.includes('annie'), 'the home pulse: who is live, who streamed most');
         const air = JSON.stringify(await require('../server/rundown/read').onAir());
         assert.ok(air.includes('A real show') && !air.includes('Holiday'), 'the Rundown, on air');
