@@ -622,7 +622,7 @@ router.get('/:id/context', optionalAuth, async (req, res) => {
         try { const r = stream ? await require('../recap/recap').getRecap(stream.id) : null; if (r) recap = { stream_id: stream.id, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null }; } catch { recap = null; }
         const data = {
             vod: { id: vod.id, title: vod.title, thumbnail_url: vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null, duration_seconds: vod.duration_seconds || vod.duration || 0, view_count: viewTotal(vod), created_at: vod.created_at, visibility: vod.visibility || 'public', is_recording: !!vod.is_recording },
-            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: stream.ai_category || stream.category || null, protocol: stream.protocol, is_live: !!stream.is_live } : null,
+            stream: stream ? { id: stream.id, title: stream.title, started_at: stream.started_at, ended_at: stream.ended_at, category: require('../streaming/category').shownCategory(stream).category, protocol: stream.protocol, is_live: !!stream.is_live } : null,
             streamer: streamer ? { id: streamer.id, username: streamer.username, display_name: streamer.display_name || streamer.username, avatar_url: streamer.avatar_url || null, profile_color: streamer.profile_color || null } : null,
             stats, clips, recap,
         };
@@ -702,8 +702,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
             if (stream) {
                 vod.stream_started_at = stream.started_at;
                 vod.stream_ended_at = stream.ended_at;
-                vod.stream_category = stream.ai_category || stream.category;
-                vod.stream_category_inferred = !!stream.ai_category;   // shown as "inferred" (roadmap 33.4)
+                const cat = require('../streaming/category').shownCategory(stream);   // the streamer's pick first
+                vod.stream_category = cat.category;
+                vod.stream_category_inferred = cat.inferred;   // shown as "inferred" (roadmap 33.4)
                 vod.stream_peak_viewers = stream.peak_viewers;
             }
         }
