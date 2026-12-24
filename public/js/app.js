@@ -1735,7 +1735,7 @@ function routeFromURL() {
         window.location.replace('/dmca');
         return;
     } else if (segments[0] === 'tos' || segments[0] === 'terms') {
-        window.location.replace('/tos');
+        window.location.replace('/terms');
         return;
     } else if (segments[0] === 'privacy') {
         window.location.replace('/privacy');
@@ -1783,9 +1783,9 @@ function routeFromURL() {
         }
     } else {
         // No such page here. Reached by an in-app move (a link, Back), the server has not seen this address: ask it
-        // once, as a page load. It knows the pages that moved to another site (server/web/moved-pages.js: /feed,
-        // /how-it-works …) and 301s there; anything else comes back as its 404 with this same shell, and this tab
-        // then shows the page below; so does a tab that is broadcasting, in a call or playing the small player, which a
+        // once, as a page load. It knows the pages that moved and the guessed ones (server/web/moved-pages.js: /feed,
+        // /how-it-works, /videos …) and 301s there; anything else comes back as its 404 with this same shell, and this
+        // tab then shows the page below; so does a tab that is broadcasting, in a call or playing the small player, which a
         // page load would cut off. The server's list of routes is server/web/page-status.js: keep the two in step.
         if (path !== OV_DOC_PATH && !_ovHoldsMedia()) { OV_DOC_PATH = path; location.replace(`${path}${location.search}${location.hash}`); return; }
         showNotFound();

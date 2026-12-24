@@ -353,7 +353,7 @@ async function _channelMeta(username, page = 1, identity) {
     let followers = 0;
     try { followers = (await require('../social/network-follows').followerCount(acct.userId)) || 0; } catch { /* */ }
     let live = [];
-    try { live = acct.banned ? [] : (await db.getLiveStreamsByUserId(acct.userId) || []); } catch { live = []; }
+    try { live = acct.banned ? [] : await db.getChannelLiveStreams(acct.userId); } catch { live = []; }
     const bio = clean(acct.bio || '', 300);
     const aiShort = clean((ov && (ov.overview_short || ov.overview)) || '', 220);
 
@@ -620,13 +620,19 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
     return null;
 }
 
+// A head built from a stream's words is kept no longer than hidden-streams.js keeps its answer.
+const HIDDEN_CHECK_MS = 60_000;
+
 // After-show report: /recap/:streamId
 // The AI-written report is an AI Moment: labelled, attributed to no person (the streamer did not
 // write it), noindex,follow and canonical to the stream's VOD when there is one. A template report
 // (stats only, no model) is not AI writing and keeps its own indexable page; it has no Person
 // author either, since the streamer did not write that one.
 async function _recapMeta(streamId) {
-    let r; try { r = await require('../recap/recap').getRecap(streamId); } catch { r = null; }
+    // A report a stranger may not read tells nothing in the page head either (recap.shownToEveryone).
+    const recap = require('../recap/recap');
+    // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
+    let r; try { r = await recap.getRecap(streamId); if (r && !(r.stream && await recap.shownToEveryone(r.stream.id, { exact: true }))) r = null; } catch { r = null; }
     if (!r) return null;
     const ai = r.ai === true || Number(r.ai) === 1;
     const name = r.streamer.display_name || r.streamer.username;
@@ -650,7 +656,7 @@ async function _recapMeta(streamId) {
     return {
         title: `${title} — ${ai ? 'AI recap of ' : ''}${name}'s stream${ai ? '' : ' report'} | ${SITE_NAME}`, description: desc,
         canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article',
-        robots: ai ? AI_ROBOTS : 'index,follow',
+        robots: ai ? AI_ROBOTS : 'index,follow', cacheTtlMs: HIDDEN_CHECK_MS,
         ...(aiTraining.enabled() ? _owner(await aiTraining.subjectOf(r.streamer.id)) : {}),
         jsonLd: [article, _breadcrumb([{ name: 'Home', url: '/' }, { name, url: `/@${r.streamer.username}` }, { name: ai ? 'AI recap' : 'Report', url: selfPath }])],
         snapshot,
@@ -697,7 +703,7 @@ async function _homeMeta() {
     };
     // Pull the actual live content so the source has real, crawlable text. The home page is the owner's clean
     // page (L1): a stream labelled 18+ is never listed here, whatever a viewer's prefs say.
-    const liveRead = settle((async () => require('../streaming/media-seen').withMedia(await db.getLiveStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12))());
+    const liveRead = settle((async () => require('../streaming/media-seen').withMedia(await db.getListedStreams() || []).filter((s) => !(require('../labels').labelsOf(s).labels.includes('18+'))).slice(0, 12))());
     // VODs, clips and pastes are counted by the services that hold them (Media, Community), not Live's frozen tables.
     // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
     const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
@@ -965,8 +971,12 @@ async function _aiPasteMeta(p, slug) {
     // The source: the VOD link the job recorded, else the VOD of the stream it was caught on.
     let source = null;
     const link = typeof meta.vod_link === 'string' ? meta.vod_link.match(VOD_MOMENT_RE) : null;
-    if (link) source = await _sourceMoment(link[1], link[2]);
-    else if (streamId) {
+    // A note from a stream or a recording strangers may not watch tells nothing (media-proxy/hidden-streams.js).
+    if (streamId && await require('../media-proxy/hidden-streams').isHidden(streamId).catch(() => true)) return null;
+    if (link) {
+        source = await _sourceMoment(link[1], link[2]);
+        if (!source) return null;   // its recording is not everyone's (or Media cannot say)
+    } else if (streamId) {
         let v = null;
         try { v = await _vodOfStream(Number(streamId)); } catch { v = null; }
         if (v) source = await _sourceMoment(v.id, meta.offset);
@@ -997,7 +1007,7 @@ async function _aiPasteMeta(p, slug) {
     });
     return {
         title: `${title} — AI note from ${from} | ${SITE_NAME}`, description: desc,
-        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS,
+        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS, cacheTtlMs: HIDDEN_CHECK_MS,
         jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'AI Moments', url: '/moments' }, { name: title, url: selfPath }])],
         snapshot,
     };

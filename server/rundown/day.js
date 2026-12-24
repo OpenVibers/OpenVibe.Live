@@ -35,9 +35,10 @@ const AUDIENCE_JOINS = `LEFT JOIN shares sh ON sh.service='live' AND sh.kind='ru
 // No share row yet (its registration failed): the streamer's default audience, as every Rundown page reads it.
 const PUBLIC_AUDIENCE = `COALESCE(sh.audience,${require('./visibility').DEFAULT_SQL('st.user_id')},'public')='public' AND COALESCE(vis.vod_audience,'public')='public'`;
 const LIVE_ON_DATE = "s.status='live' AND DATE(s.said_at)=?";
-// A take of an episode staff hid (or its streamer opted out of) is not on the day either: the episode's page is gone,
-// and so are its takes, for everyone (read.js hide, setOptOut). A take with no episode row yet is the desk's, and stays.
-const EPISODE_LIVE = "NOT EXISTS (SELECT 1 FROM rundown_episodes he WHERE he.stream_id = s.stream_id AND he.status <> 'live')";
+// Staff hiding an episode (read.hide) changes only rundown_episodes.status; its takes stay 'live'. The day timeline, its AI
+// summary and the Today card's source list leave them out, for the streamer too, as highlightCredits does: a take with no
+// episode row yet (one still being written up) is shown.
+const EPISODE_SHOWN = "COALESCE(e.status, 'live')='live'";
 
 /** One row per take that still exists; username is null when it is no longer public on that day (the card is withheld). */
 async function highlightCredits(date, ids) {
@@ -46,7 +47,7 @@ async function highlightCredits(date, ids) {
         ${AUDIENCE_JOINS}
         LEFT JOIN rundown_episodes e ON e.stream_id=st.id
         LEFT JOIN users u ON u.id=s.user_id AND ${LIVE_ON_DATE} AND ${PUBLIC_AUDIENCE}
-            AND COALESCE(e.status, 'live')='live'
+            AND ${EPISODE_SHOWN}
         WHERE s.id = ANY(?)`, [date, ids]);
 }
 
@@ -60,9 +61,9 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
         FROM rundown_segments s JOIN streams st ON st.id = s.stream_id
         JOIN users u ON u.id = s.user_id LEFT JOIN channels c ON c.user_id = st.user_id
         LEFT JOIN rundown_topics t ON t.id = s.topic_id
-        LEFT JOIN rundown_episodes e ON e.stream_id = st.id AND e.status = 'live'
+        LEFT JOIN rundown_episodes e ON e.stream_id = st.id
         ${AUDIENCE_JOINS}
-        WHERE ${LIVE_ON_DATE} AND ${EPISODE_LIVE} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))
+        WHERE ${LIVE_ON_DATE} AND ${EPISODE_SHOWN} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))
         ORDER BY s.said_at ASC, s.id ASC LIMIT ? OFFSET ?`, [date, v.userId || -1, Math.min(100, limit), Math.max(0, offset)]);
     const history = require('../streaming/stream-history');
     const offsets = await history.vodOffsets(query.map((r) => r.vod_id));
@@ -73,8 +74,9 @@ async function dayData(date, { offset = 0, limit = 50, viewer = null } = {}) {
         // The recording's own page on OpenVibe.Video, not Live's /vod/ address that only redirects there (plan-crawl-1206 item 7).
         vod: r.vod_id == null ? null : { id: Number(r.vod_id), sec, url: require('../web/video-url').videoUrl('vod', r.vod_id, sec, watch.get(Number(r.vod_id))) || `/vod/${Number(r.vod_id)}?t=${sec}` } }; });
     const countRow = await db.get(`SELECT COUNT(*) AS n FROM rundown_segments s JOIN streams st ON st.id=s.stream_id
+        LEFT JOIN rundown_episodes e ON e.stream_id = st.id
         ${AUDIENCE_JOINS}
-        WHERE ${LIVE_ON_DATE} AND ${EPISODE_LIVE} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))`, [date, v.userId || -1]);
+        WHERE ${LIVE_ON_DATE} AND ${EPISODE_SHOWN} AND (s.user_id=? OR (${PUBLIC_AUDIENCE}))`, [date, v.userId || -1]);
     return { all, total: Number(countRow.n || 0) };
 }
 
@@ -93,11 +95,12 @@ async function sources(ids) {
     const want = [...new Set((Array.isArray(ids) ? ids : []).map(Number))];
     if (!want.length || want.some((id) => !Number.isSafeInteger(id) || id <= 0)) return { exist: false, public: false };
     const row = await db.get(`SELECT COUNT(DISTINCT s.id) AS n,
-            COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'live' AND st.id IS NOT NULL AND u.id IS NOT NULL AND ${EPISODE_LIVE}
+            COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'live' AND st.id IS NOT NULL AND u.id IS NOT NULL AND ${EPISODE_SHOWN}
                 AND COALESCE(sh.audience, 'public') = 'public' AND COALESCE(vis.vod_audience, 'public') = 'public') AS pub
         FROM rundown_segments s LEFT JOIN streams st ON st.id = s.stream_id LEFT JOIN users u ON u.id = s.user_id
         LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(s.stream_id AS text)
         LEFT JOIN rundown_visibility vis ON vis.stream_id = s.stream_id
+        LEFT JOIN rundown_episodes e ON e.stream_id = s.stream_id
         WHERE s.id = ANY(?)`, [want]);
     return { exist: Number(row && row.n) === want.length, public: Number(row && row.pub) === want.length };
 }

@@ -766,8 +766,11 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
-// Pages that moved to another OpenVibe site (/how-it-works, /how-openvibe-works, /feed → OpenVibe.Network).
+// Moved and guessed pages: /how-it-works, /how-openvibe-works, /feed → OpenVibe.Network; /videos, /recordings → /content.
 require('./web/moved-pages').register(app);
+// Terms, Privacy and DMCA from openvibe-shared/legal (profile streaming); the old addresses of Live's own pages 301 to
+// /terms, /privacy and /dmca. Before the standalone .html pages, the static files and the SPA fallback.
+require('./web/legal-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
@@ -1246,20 +1249,6 @@ app.get(/^\/replay\/(\d{1,12})\/?$/, require('./streaming/replay-link').handler)
 // The Arena became The Rundown (2026-10-19): a fighter's page is the streamer's Rundown page; every other Arena page
 // (drama stories, beefs, the ears) is gone, so it lands on the Rundown.
 app.get(/^\/arena(?:\/.*)?$/, (req, res) => res.redirect(301, require('./rundown/routes').arenaRedirect(req.path)));
-
-// ── Legal Pages ───────────────────────────────────────────────
-app.get('/dmca', (req, res) => {
-    sendDocument(res, 'dmca.html');
-});
-app.get('/tos', (req, res) => {
-    sendDocument(res, 'tos.html');
-});
-app.get('/terms', (req, res) => {
-    res.redirect(302, '/tos');
-});
-app.get('/privacy', (req, res) => {
-    sendDocument(res, 'privacy.html');
-});
 
 // ── WHIP Endpoint (WebRTC-HTTP Ingestion Protocol) ───────────
 // OBS and other WHIP-compatible encoders send WebRTC media via HTTP POST.
@@ -1861,6 +1850,9 @@ async function start() {
         return sync.backfillSubjects();
     },
         { initialDelayMs: 3 * 60 * 1000, jitterMs: 60 * 1000 });
+
+    // Who said no to AI training, read once for everybody right after a start (server/auth/ai-training.js warm).
+    require('./utils/jobs').every('ai-training-warm', 6 * 60 * 60 * 1000, () => require('./auth/ai-training').warm(), { initialDelayMs: 500, jitterMs: 0 });
 
     // 8b2. Raw analytics retention (ADR-021): events older than 30 days go, bot events older than 7, in bounded
     // batches; hourly/daily rollups stay. Nightly, first run a few minutes after boot.
