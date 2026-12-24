@@ -12,10 +12,10 @@ jobs:
     with:
       syntax-dirs: server scripts public/js
       contracts-service: live
-      # This mounted regression must run rather than skip missing tools.
+      # ffmpeg before npm test, not in `extra` (which runs after it): private-frames-stay.test.js
+      # cuts its video with real ffmpeg, and the mounted regressions below must run rather than skip.
+      apt-packages: ffmpeg
       extra: |
-        sudo apt-get update -qq
-        sudo apt-get install -y -qq --no-install-recommends ffmpeg
         OV_REQUIRE_DVR_BROWSER=1 node test/controls-wake-chrome.test.js
         OV_DVR_WAKE_ONLY=1 OV_REQUIRE_DVR_BROWSER=1 node test/dvr-seek-chrome.test.js
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
