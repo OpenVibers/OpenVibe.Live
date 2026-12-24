@@ -168,15 +168,37 @@ async function seedVodVisibility(streamId, mediaVisibility, members = null) {
 /**
  * A recording changed its visibility: the write-up of that stream follows at once. Called from Live's own pages
  * (server/media-proxy/vods.js) and from Media's event (server/media-proxy/outcomes.js).
+ *
+ * A stream recorded in parts has one audience here for all of them, and its takes come from every part: it is the
+ * strictest of the parts (as Media's own access rule closes a recording when any part is not public). So one part's
+ * change may tighten it at once, but never widen it on its own word: another part may still be stricter. A widening
+ * keeps the stricter audience and asks Media about every part (recheck), once the change is readable.
  */
 async function noteVodChange(vodId, streamId, mediaVisibility, members = null) {
     let sid = Number(streamId);
     if (!Number.isSafeInteger(sid) || sid <= 0) {
-        const row = await db.get('SELECT stream_id FROM rundown_episodes WHERE vod_id = ?', [Number(vodId)]);
+        // A later part is no episode's vod_id: its takes name it.
+        const row = await db.get('SELECT stream_id FROM rundown_episodes WHERE vod_id = ?', [Number(vodId)])
+            || await db.get('SELECT stream_id FROM rundown_segments WHERE vod_id = ? LIMIT 1', [Number(vodId)]);
         sid = row ? Number(row.stream_id) : null;
     }
     if (!Number.isSafeInteger(sid) || sid <= 0) return null;
     forget(sid);
+    const audience = mediaAudience(mediaVisibility);
+    if (audience) {
+        const others = (await vodIdsFor(sid)).filter((id) => id !== Number(vodId));
+        const known = others.length ? await vodAudience(sid) : null;
+        // Wider than what is kept, or a second people list (only the people on both may keep access): the other
+        // parts decide too.
+        if (known && known !== 'public' && (STRICTNESS[audience] > STRICTNESS[known] || (audience === 'people' && known === 'people'))) {
+            const reconcile = () => recheck(sid, { fresh: true }).catch(() => null);
+            let handle = null;
+            try { handle = db.getDb(); } catch { handle = null; }
+            if (handle && typeof handle.inTransaction === 'function' && handle.inTransaction()) { handle.afterCommit(() => { reconcile(); }); return known; }
+            const heard = await reconcile();
+            return heard && heard.audience ? heard.audience : known;
+        }
+    }
     return await noteVodVisibility(sid, mediaVisibility, members);
 }
 
@@ -185,6 +207,15 @@ async function vodIdFor(streamId) {
     const row = await db.get('SELECT vod_id FROM rundown_episodes WHERE stream_id = ? AND vod_id IS NOT NULL', [Number(streamId)])
         || await db.get('SELECT vod_id FROM rundown_segments WHERE stream_id = ? AND vod_id IS NOT NULL LIMIT 1', [Number(streamId)]);
     return row && row.vod_id ? Number(row.vod_id) : null;
+}
+
+/** Every part a stream's write-up was made from: the episode's recording first, then each part a take names. */
+const MAX_PARTS = 50;
+async function vodIdsFor(streamId) {
+    const first = await vodIdFor(streamId);
+    const rows = await db.all('SELECT DISTINCT vod_id FROM rundown_segments WHERE stream_id = ? AND vod_id IS NOT NULL ORDER BY vod_id LIMIT ?', [Number(streamId), MAX_PARTS + 1]);
+    const ids = rows.map((r) => Number(r.vod_id)).filter((id) => id !== first);
+    return first ? [first, ...ids] : ids;
 }
 
 const RECHECK_MS = 60 * 1000;
@@ -202,18 +233,36 @@ async function recheck(streamId, { fresh = false } = {}) {
     // answer still refreshes the cache and the noted visibility below.
     const hit = _rechecked.get(id);
     if (!fresh && hit && Date.now() - hit.at < RECHECK_MS) return { audience: hit.audience, watchId: hit.watchId || null, members: hit.members || [] };
-    const vodId = await vodIdFor(id);
-    if (!vodId) return null;
-    let audience = null, members = null, watchId = null;
-    try {
-        const vod = await require('../media-client').getVod(vodId, fresh ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
-        // Media's `audience` is the share.v1 answer (people included); `visibility` keeps old servers working.
-        if (vod && (vod.audience || vod.visibility)) audience = mediaAudience(vod.audience || vod.visibility);
-        if (vod && Array.isArray(vod.members)) members = vod.members;
-        else if (vod && Array.isArray(vod.share_members)) members = vod.share_members;
-        // The same row carries the id openvibe.video addresses the watch page by; the episode hands it to Report.
-        if (vod && /^[A-Za-z0-9_-]{11}$/.test(String(vod.watch_id || ''))) watchId = String(vod.watch_id);
-    } catch { /* Media unreachable: the last thing we heard stays */ }
+    // Every part, not only the first: the takes (and so the episode's words) come from all of them, and one part
+    // the owner made private must not be read as the stream's audience being Everyone. The strictest part decides;
+    // a part Media does not answer for leaves the audience unknown, unless another is already Only me.
+    const parts = await vodIdsFor(id);
+    if (!parts.length) return null;
+    const media = require('../media-client');
+    const answers = parts.length > MAX_PARTS ? [{ audience: null, members: null, watchId: null }] : await Promise.all(parts.map(async (vodId) => {
+        try {
+            const vod = await media.getVod(vodId, fresh ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
+            // Media's `audience` is the share.v1 answer (people included); `visibility` keeps old servers working.
+            const said = vod && (vod.audience || vod.visibility) ? mediaAudience(vod.audience || vod.visibility) : null;
+            const list = vod && Array.isArray(vod.members) ? vod.members : (vod && Array.isArray(vod.share_members) ? vod.share_members : null);
+            // The same row carries the id openvibe.video addresses the watch page by; the episode hands it to Report.
+            const watch = vod && /^[A-Za-z0-9_-]{11}$/.test(String(vod.watch_id || '')) ? String(vod.watch_id) : null;
+            return { audience: said, members: list, watchId: watch };
+        } catch { return { audience: null, members: null, watchId: null }; }   // Media unreachable: the last thing we heard stays
+    }));
+    let audience = null, members = null;
+    const said = answers.filter((a) => a.audience);
+    if (said.length) {
+        const strictest = said.reduce((acc, a) => stricter(acc, a.audience), DEFAULT_AUDIENCE);
+        if (said.length === answers.length || strictest === 'private') audience = strictest;
+    }
+    if (audience === 'people') {
+        // Specific people on more than one part: only the people on every list.
+        const lists = said.filter((a) => a.audience === 'people').map((a) => (a.members || []).map((m) => String(m && m.id ? m.id : m)).filter(Boolean));
+        const ids = lists.reduce((acc, l) => acc.filter((x) => l.includes(x)));
+        members = ids.map((x) => ({ id: x }));
+    }
+    const watchId = answers[0].watchId;
     if (!audience && !watchId) return null;
     _rechecked.set(id, { at: Date.now(), audience, watchId, members: members || [] });
     if (audience) { try { await noteVodVisibility(id, audience, members); } catch (err) { console.warn('[Rundown] noting the recording audience failed:', err.message); } }
@@ -230,5 +279,5 @@ module.exports = {
     AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
     stricter, mediaAudience, mediaWord, label,
     ownAudience, vodAudience, vodMembers, memberSubjects, effective,
-    noteVodVisibility, seedVodVisibility, noteVodChange, vodIdFor, recheck, forget,
+    noteVodVisibility, seedVodVisibility, noteVodChange, vodIdFor, vodIdsFor, recheck, forget,
 };

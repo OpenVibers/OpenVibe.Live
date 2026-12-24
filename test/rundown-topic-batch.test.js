@@ -910,6 +910,37 @@ const ai = http.createServer((req, res) => {
             mediaClient.getVod = async () => ({ visibility: 'public' });
             await writeWith(await heardPublic('Kettle still public at Media', 990006), async () => {});
             assert.strictEqual(announcedLines.length, 1, 'heard public and Media still says public: announced');
+            // A stream recorded in parts: its title is written from the takes of every part, so every part is asked,
+            // and one the owner made private keeps the stream's recorded audience private (never overwritten with the
+            // first part's Everyone), the title off global chat.
+            const partsRow = await freshEpisode('Kettle in two parts');
+            await db.run('UPDATE rundown_segments SET vod_id = 990011 WHERE stream_id = ?', [partsRow.id]);
+            await db.run(`INSERT INTO rundown_segments (stream_id, user_id, topic_id, start_sec, end_sec, title, what, take, score, quotes_json, vod_id, said_at, status)
+                VALUES (?, ?, NULL, 60, 110, 'Kettle part two', 'deskrace talked about kettles again.', 'A private take.', 4, '[]', 990012, '2026-12-21 10:31:00', 'live')`, [partsRow.id, epUser.id]);
+            assert.strictEqual(await visibilityMod.noteVodVisibility(partsRow.id, 'public'), 'public');
+            const partAudience = { 990011: 'public', 990012: 'private' };
+            const partAsks = [];
+            mediaClient.getVod = async (id) => { partAsks.push(Number(id)); return { visibility: partAudience[Number(id)] }; };
+            assert.strictEqual(await visibilityMod.noteVodChange(990012, partsRow.id, 'private'), 'private', 'the owner makes the later part private');
+            const recorded = async () => (await db.get('SELECT vod_audience FROM rundown_visibility WHERE stream_id = ?', [partsRow.id])).vod_audience;
+            await writeWith(partsRow, async () => {});
+            assert.deepStrictEqual(partAsks.sort(), [990011, 990012], 'Media is asked about both parts');
+            assert.strictEqual(announcedLines.length, 0, 'a later part private: the title is not announced');
+            assert.strictEqual(await recorded(), 'private', 'and the stream\'s recorded audience stays private');
+            // The first part's own change (made public again, or Media's event for it) never widens past the other part.
+            assert.strictEqual(await visibilityMod.noteVodChange(990011, partsRow.id, 'public'), 'private', 'the first part made public: the private part still decides');
+            assert.strictEqual(await recorded(), 'private');
+            mediaClient.getVod = async () => { throw new Error('Media unreachable'); };
+            assert.strictEqual(await visibilityMod.noteVodChange(990012, partsRow.id, 'public'), 'private', 'a widening Media cannot confirm keeps the stricter audience');
+            assert.strictEqual(await recorded(), 'private');
+            partAudience[990012] = 'public';
+            mediaClient.getVod = async (id) => ({ visibility: partAudience[Number(id)] });
+            assert.strictEqual(await visibilityMod.noteVodChange(990012, partsRow.id, 'public'), 'public', 'both parts public again: Everyone');
+            assert.strictEqual(await recorded(), 'public');
+            // Specific people on two parts: only the people on both lists.
+            mediaClient.getVod = async (id) => ({ visibility: 'people', members: Number(id) === 990011 ? [{ id: 'usr_a' }, { id: 'usr_b' }] : [{ id: 'usr_b' }, { id: 'usr_c' }] });
+            const both = await visibilityMod.recheck(partsRow.id, { fresh: true });
+            assert.deepStrictEqual([both.audience, both.members.map((m) => m.id)], ['people', ['usr_b']], 'two people lists: the people on both');
         } finally { mediaClient.getVod = realGetVod; await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [epUser.id]); }
 
         // ── 8t. A Rundown page read while its words were withdrawn is never kept after the withdrawal, and no shared
@@ -1015,6 +1046,22 @@ const ai = http.createServer((req, res) => {
             const setQuietDefault = async (audience) => db.run(`INSERT INTO rundown_prefs (user_id, default_audience, updated_at) VALUES (?, ?, ov_now())
                 ON CONFLICT (user_id) DO UPDATE SET default_audience = excluded.default_audience`, [quiet.id, audience]);
             try {
+                // A page rendered for anonymous readers while the default was Everyone is kept five minutes: the
+                // streamer's change of default (with no share row, it is the episode's audience) drops it.
+                pages._clearCache();
+                const defaultApp = express();
+                defaultApp.use(pages.middleware);
+                defaultApp.use((req, res) => res.status(404).end('fallback'));
+                const defaultServer = await new Promise((r) => { const sv = defaultApp.listen(0, '127.0.0.1', () => r(sv)); });
+                const defaultGet = async () => {
+                    const html = await (await fetch(`http://127.0.0.1:${defaultServer.address().port}/rundown/t/default-only-me`)).text();
+                    return (/<meta\s+name="description"\s+content="([^"]*)"/.exec(html) || [])[1] || '';
+                };
+                try {
+                    assert.ok((await defaultGet()).includes('2 takes on default only me.'), 'the page is rendered with the summary and kept');
+                    await require('../server/rundown/settings').setDefaultAudience(quiet.id, 'private');
+                    assert.ok(!(await defaultGet()).includes('2 takes on default only me.'), 'the default made Only me: the kept page is not served again');
+                } finally { defaultServer.close(); pages._clearCache(); }
                 await setQuietDefault('private');
                 const anon = await read.topic('default-only-me');
                 assert.strictEqual(anon.topic.summary, null, 'Only me by default: the page written from that take is not shown');

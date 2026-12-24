@@ -469,8 +469,9 @@ async function announce(stream, user, title) {
     // (server/rundown/visibility.js), and what Live last heard about it is not enough: the owner may have made the
     // recording private a moment ago, with Media's event still on its way. So a recording is asked of Media itself,
     // fresh, every time; one Media does not say is Everyone (private, unknown, or Media unreachable) is not announced.
-    const ep = await db.get('SELECT vod_id FROM rundown_episodes WHERE stream_id = ?', [stream.id]);
-    if (ep && ep.vod_id) {
+    // A stream recorded in parts is asked about every part its takes came from (the title is written from all of
+    // them), and the strictest decides.
+    if ((await require('./visibility').vodIdsFor(stream.id)).length) {
         let heard = null;
         try { heard = await require('./visibility').recheck(stream.id, { fresh: true }); } catch { heard = null; }
         if (!heard || heard.audience !== 'public') return false;

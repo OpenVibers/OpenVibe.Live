@@ -165,6 +165,7 @@ An episode is the write-up of one stream, and its VOD is that same stream. They 
   - Live's own VOD pages apply it in the same request (`server/media-proxy/vods.js`, including bulk);
   - a change made elsewhere (MediaHub, openvibe.video) arrives as Media's `media.object.visibility_changed` event (`server/media-proxy/outcomes.js`);
   - until that event lands, the episode page re-checks through `media-client` when it is opened, cached 60 s.
+- **A stream recorded in parts** has one VOD audience, the strictest of the parts its takes came from (as Media closes a recording when any part is not public). A re-check asks Media about every part; one part's change tightens it at once but never widens it alone: a widening keeps the stricter audience and asks Media about every part.
 - **Media's words** map onto the four: `public` → Everyone, `unlisted` → Anyone with the link, `private` → Only me. Media has no Specific people, so a VOD's people list is Live's own, and the two lists are intersected.
 - **Segments with no VOD** (nothing was recorded) follow the episode alone. **A deleted VOD** removes its write-ups (Live #605, unchanged).
 
