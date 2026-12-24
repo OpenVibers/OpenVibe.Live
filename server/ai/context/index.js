@@ -65,13 +65,18 @@ async function streamerBlock(userId) {
     } catch { /* */ }
     return parts.join('\n');
 }
-function sessionBlock(stream) {
+// senses false: "Nothing leaves this computer" rests hearing and seeing (viewers/local-only.js). The session's AI title,
+// overview and inferred category are the site's rollup of its frame descriptions and speech (stream-memory-job seeds
+// the overview with the latest frame description), so only the streamer's own title and pick stay.
+function sessionBlock(stream, { senses = true } = {}) {
     if (!stream) return '';
     const parts = [];
-    const title = stream.ai_title || stream.title;
-    const { category: cat, inferred } = require('../../streaming/category').shownCategory(stream);   // the streamer's pick first
+    const title = (senses && stream.ai_title) || stream.title;
+    const shown = require('../../streaming/category').shownCategory(stream);   // the streamer's pick first
+    const cat = senses || !shown.inferred ? shown.category : null;
+    const inferred = shown.inferred;
     if (title) parts.push(`Stream title: "${clip(title, 140)}"${cat ? ` (category: ${clip(cat, 40)}${inferred ? ', judged from the stream itself' : ', self-selected'})` : ''}`);
-    if (stream.ai_overview) parts.push(`What this session has been about so far: ${clip(stream.ai_overview, 500)}`);
+    if (senses && stream.ai_overview) parts.push(`What this session has been about so far: ${clip(stream.ai_overview, 500)}`);
     return parts.join('\n');
 }
 function rosterBlock(bots, settings, allowedMemories = null) {
@@ -178,9 +183,10 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const checked = await memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs);
     const memories = checked.value;
     const safeSettings = memories.channelAllowed ? settings : { ...settings, channel_memory: '' };
+    const senses = !stream || (await localOnly.allowsNow(stream.user_id, 'hear') && await localOnly.allowsNow(stream.user_id, 'see'));
     const text = [
         await streamerBlock(userId),
-        sessionBlock(stream),
+        sessionBlock(stream, { senses }),
         `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings, memories.allowedBots)}`,
         rulesBlock(safeSettings),
         await runningBitsBlock(userId),

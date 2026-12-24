@@ -5,7 +5,8 @@
  * STEPS is every step of an AI viewer job that reaches a server. Each gate reads it right before its send:
  *   think      viewers/ai-run.js viewerRun (director plan, fast reply, memory fold, clone brief), budget.budgetStatus
  *   hear       context.heardBlock (the live transcript and sounds put in the context)
- *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision)
+ *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision);
+ *              with hear, context.stablePrefix (the session's AI title, overview and inferred category)
  *   voice      poster.post (Chat speaks the line)
  *   powerchat  poster.forwardToPowerChat
  * and the dashboard's words are made from the same table (describe), so the panel cannot name a step the gates

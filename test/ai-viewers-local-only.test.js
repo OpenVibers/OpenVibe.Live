@@ -86,6 +86,12 @@ console.warn = () => {};
     assert.strictEqual(await context.wantFreshFrame(stream, { maxAgeSec: 0 }), true);
     await post();
     assert.ok(delivered[0].tts, 'switch off: Chat speaks the line'); assert.deepStrictEqual(forwarded, ['hello']);
+    // The session's AI title, overview and inferred category are the site's rollup of its frames and speech
+    // (stream-memory-job seeds the overview with the latest frame description): the stable prefix carries them too.
+    const seenStream = { ...stream, ai_title: 'The passport reveal', ai_overview: 'a desk with a passport on it', ai_category: 'Travel' };
+    const prefix = async () => (await context.stablePrefix({ userId: U, stream: seenStream, bots: [], settings: allOn })).text;
+    let pre = await prefix();
+    assert.ok(pre.includes('a desk with a passport on it') && pre.includes('The passport reveal') && pre.includes('judged from the stream itself'), 'switch off: the session overview is in the prefix as before');
 
     // ── The words come from the routing table: every step in use is named; turned-off senses are not.
     const d0 = localOnly.describe({ use_shared_key: 0, settings_json: JSON.stringify({ byo: NODE }) }, allOn);
@@ -112,6 +118,9 @@ console.warn = () => {};
     assert.ok(!t.text.includes('my secret plans') && !t.text.includes('passport'), 'no speech to text or picture in the context');
     assert.ok(!t.text.includes('Heard on stream'), 'no empty hearing line either');
     assert.strictEqual(t.delta.memoryId, null); assert.ok(!t.delta.latestSound);
+    pre = await prefix();
+    assert.ok(!pre.includes('passport') && !pre.includes('Travel'), `no frame or speech rollup in the stable prefix either: ${pre}`);
+    assert.ok(pre.includes('Stream title: "test"'), 'the streamer\'s own title stays');
     captures.length = 0;
     assert.strictEqual(await context.wantFreshFrame(stream, { maxAgeSec: 0 }), false);
     assert.deepStrictEqual(captures, [], 'no frame goes to the site vision');
