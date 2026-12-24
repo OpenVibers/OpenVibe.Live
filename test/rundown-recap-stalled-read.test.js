@@ -40,6 +40,10 @@ async function run() {
         read.episode = stub('episode', (id) => ({ episode: { title: 'Night of fridges', logline: 'A long talk about fridges.' }, stream: { id: Number(id), user: { username: 'goosely', display_name: 'Goosely' } }, segments: [], more: [] }));
         read.streamer = stub('streamer', (name) => ({ user: { username: name, display_name: 'Goosely' }, opted_out: false, topics: [{ title: 'Fridges' }] }));
         recap.getRecap = stub('recap', (id) => ({ ai: false, streamer: { username: 'goosely', display_name: 'Goosely' }, stream: { id, title: 'Fridge stream', duration_seconds: 3600, ended_at: '2026-12-20 10:00:00' }, write: { headline: 'A cold night', summary: 'Fridges, all night.', grade: 'A' }, vod: null }));
+        // Main's rule (#1866): the report's head names it only when a stranger may read it (recap.shownToEveryone).
+        let shown = 'yes';
+        let shownCalls = 0;
+        recap.shownToEveryone = async () => { shownCalls += 1; return shown === 'hang' ? hang() : shown === 'yes'; };
 
         const routes = [
             ['/rundown/t/fridges', 'topic', 'this topic', 'The Rundown'],
@@ -122,6 +126,21 @@ async function run() {
         assert.equal(report.status, 200);
         assert.match(report.text, /After-show report: Fridge stream/);
         assert.match(report.headers['cache-control'] || '', /^public, max-age=\d+, must-revalidate$/, 'a found report is still a public page');
+        // A report strangers may not read tells nothing, as on main; its twin neither.
+        shown = 'no';
+        const hidden = await server.request('GET', '/recap/4244', { timeoutMs: 6000 });
+        assert.doesNotMatch(hidden.text, /A cold night|Fridge stream|Fridges, all night/, 'a report a stranger may not read names nothing');
+        assert.notEqual(hidden.status, 503, 'a report a stranger may not read is not "could not load"');
+        const hiddenTwin = await server.request('GET', '/recap/4244.md', { timeoutMs: 6000 });
+        assert.doesNotMatch(hiddenTwin.text, /A cold night|Fridge stream|Fridges, all night/, 'its twin names nothing either');
+        // The check is part of the page's one bounded read: when it hangs the page is the 503 that names nobody, fast.
+        shown = 'hang';
+        shownCalls = 0;
+        await unavailable('/recap/4245', 'this report', 'After-show report', 'check hung');
+        const stalled = await server.request('GET', '/recap/4245', { timeoutMs: 6000 });
+        assert.doesNotMatch(stalled.text, /A cold night|Fridge stream|Fridges, all night/, 'a report whose check hung names nothing');
+        assert.equal(shownCalls, 1, 'the hung check is shared by the page, its twins and its HEAD');
+        shown = 'yes';
         const episode = await server.request('GET', '/rundown/e/4243', { timeoutMs: 6000 });
         assert.equal(episode.status, 200);
         assert.match(episode.text, /<title>Night of fridges — Goosely \| The Rundown<\/title>/);

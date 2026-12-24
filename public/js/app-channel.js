@@ -1059,6 +1059,12 @@ function _channelRecordKey(username) {
     return sid ? 'by-subject/' + encodeURIComponent(sid) : username;
 }
 
+/** The slot this page's address names (/@name/slot): a read that says it also finds an unlisted stream. */
+function _slotAsk(lead) {
+    const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname);
+    return m ? `${lead}slot=${m[1]}` : '';
+}
+
 function _channelSlotAddress(username, slot) {
     const sid = _profileSubject(username);
     return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
@@ -1124,7 +1130,11 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         // further down (the live branch's name link and its URL fixes); a local of that name made every live channel
         // stop at "d is not a function" before its player started (11-19 to 11-20).
         const channelKey = _channelRecordKey(username);
-        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}`;
+        // The slot this visit is for, also when it is not a fresh visit (/@name to /@name/slot inside the site, and the
+        // polls' and the player's reloads, which pass no slot): an unlisted stream is there only for a read that names
+        // its slot. A fresh visit names it already (initialVodExtra), and its address stays the one the page's head asked.
+        const slotAsk = initialVodExtra ? '' : (managedStreamRef ? `&slot=${encodeURIComponent(managedStreamRef)}` : _slotAsk('&'));
+        const channelApi = `/streams/channel/${channelKey}?vodLimit=${CHANNEL_VODS_PAGE_SIZE}&vodOffset=${channelVodOffset}&clipLimit=${CHANNEL_CLIPS_PAGE_SIZE}&clipOffset=${channelClipOffset}${initialVodExtra}${slotAsk}`;
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
         if (currentChannelUsername !== username || channelKey !== _channelRecordKey(username)) return;
@@ -2156,7 +2166,7 @@ function switchToLiveStream(username, streamId, btn) {
     if (typeof destroyPlayer === 'function') destroyPlayer();
 
     // Fetch the full stream data (with endpoint info) from the /channel API
-    api(`/streams/channel/${_channelRecordKey(username)}`).then(data => {
+    api(`/streams/channel/${_channelRecordKey(username)}${_slotAsk('?')}`).then(data => {
         // A newer switch superseded this one — drop the stale result.
         if (myToken !== _streamSwitchToken) return;
         const streams = data.streams || [];
@@ -4731,7 +4741,7 @@ function startStreamStatusPoll(stream) {
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
-            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1`);
+            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}`);
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -4806,7 +4816,7 @@ function startOfflineStatusPoll(username) {
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
-            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1` : `/streams/channel/${username}/live`);
+            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}` : `/streams/channel/${username}/live${_slotAsk('?')}`);
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();
