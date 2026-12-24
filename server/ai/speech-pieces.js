@@ -14,8 +14,10 @@
  *   voiced(pcm) → is there enough sound above -45 dBFS to be worth a decoder?
  *   createJoiner({ overlapSec }).take(words, piece) → the words to keep; .miss() after a piece that failed
  *     Inside an overlap the earlier piece keeps the words whose middle lies before the overlap's middle and the later
- *     one the rest, less the one word that stands for each kept one: the nearest that covers the same time or repeats
- *     its text there (a word said twice stays twice).
+ *     one the rest. Each word the later piece heard there is paired with at most one word the earlier piece heard
+ *     there, kept or not: one covering the same time first, else the nearest repeating its text. A paired word stays
+ *     where its partner was not kept, an unpaired one by the middle rule; so a word said twice stays twice even when
+ *     the later piece missed the first of them.
  */
 const RATE = 16000;
 const FRAME = 320;                 // 20 ms
@@ -124,31 +126,35 @@ const norm = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}']+/gu, '
 const mid = (w) => (w.t0 + w.t1) / 2;
 
 function createJoiner({ overlapSec = 0.5 } = {}) {
-    let tail = [];          // the kept words of the last piece that reach into its overlap
+    let tail = [];          // [{ w, kept }]: every word the last piece heard in its overlap, and whether it kept it
     let lap = null;         // { from, split } of the overlap the next piece starts with
     function take(words, piece) {
         let keep = (words || []).filter((w) => Number.isFinite(w.t0) && Number.isFinite(w.t1));
         if (lap && piece.overlapSec > 0) {
-            // Each kept word of the earlier piece stands for one word of this one, its nearest same word (by time or by
-            // text), wherever this piece put it: a word said twice ("no, no") is two words, and only the one the earlier
-            // piece already has goes.
-            const same = (p, w) => {
-                const shared = Math.min(p.t1, w.t1) - Math.max(p.t0, w.t0);
-                return shared > 0.5 * Math.min(p.t1 - p.t0, w.t1 - w.t0) || (norm(p.text) === norm(w.text) && Math.abs(mid(p) - mid(w)) < 0.3);
-            };
-            const had = new Set();
+            // One to one: each word of this piece stands for at most one word the earlier piece heard in the overlap,
+            // a word sharing most of its time first, else the nearest with the same text. The earlier piece's own
+            // words past the middle (heard, not kept) take part too: in "no, no" heard by the earlier piece and only
+            // the second "no" by this one, this "no" is the earlier piece's second (same time), not its first (the
+            // same text 0.23 s away), and stays.
+            const pairs = [];
             for (const p of tail) {
-                let best = null;
-                for (const w of keep) if (!had.has(w) && same(p, w) && (!best || Math.abs(mid(p) - mid(w)) < Math.abs(mid(p) - mid(best)))) best = w;
-                if (best) had.add(best);
+                for (const w of keep) {
+                    const shared = Math.min(p.w.t1, w.t1) - Math.max(p.w.t0, w.t0);
+                    const timed = shared > 0.5 * Math.min(p.w.t1 - p.w.t0, w.t1 - w.t0);
+                    const d = Math.abs(mid(p.w) - mid(w));
+                    if (timed || (norm(p.w.text) === norm(w.text) && d < 0.3)) pairs.push({ p, w, timed, d });
+                }
             }
-            keep = keep.filter((w) => mid(w) >= lap.split && !had.has(w));
+            pairs.sort((x, y) => (y.timed - x.timed) || (x.d - y.d));
+            const partner = new Map(), used = new Set();
+            for (const { p, w } of pairs) if (!used.has(p) && !partner.has(w)) { used.add(p); partner.set(w, p); }
+            keep = keep.filter((w) => (partner.has(w) ? !partner.get(w).kept : mid(w) >= lap.split));
         }
         if (!piece.atPause) {
             const from = piece.endSec - overlapSec, split = piece.endSec - overlapSec / 2;
-            keep = keep.filter((w) => mid(w) < split);
             lap = { from, split };
-            tail = keep.filter((w) => w.t1 > from);
+            tail = keep.filter((w) => w.t1 > from).map((w) => ({ w, kept: mid(w) < split }));
+            keep = keep.filter((w) => mid(w) < split);
         } else { lap = null; tail = []; }
         return keep;
     }

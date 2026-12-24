@@ -195,6 +195,17 @@ function fakeTranscribe({ failAt = -1, lasts }) {
     const n1 = twice.take([{ t0: 10.2, t1: 10.8, text: 'oh' }, ...nos], { endSec: 11.5, atPause: false, overlapSec: 0 });
     const n2 = twice.take([{ t0: 11.05, t1: 11.16, text: 'No,' }, nos[1], { t0: 11.6, t1: 11.9, text: 'way' }], { endSec: 18, atPause: true, overlapSec: 0.5 });
     assert.deepStrictEqual([...n1, ...n2].map((x) => [x.text, x.t0]), [['oh', 10.2], ['no', 11.04], ['no', 11.27], ['way', 11.6]], 'a repeated word is kept twice');
+    // The later piece missed the first "no" (cut at its start) and heard only the second: that one is the earlier
+    // piece's second "no" (the same time), not its first (the same text 0.23 s before), and stays.
+    const missed = createJoiner();
+    const m1 = missed.take([{ t0: 10.2, t1: 10.8, text: 'oh' }, ...nos], { endSec: 11.5, atPause: false, overlapSec: 0 });
+    const m2 = missed.take([nos[1], { t0: 11.6, t1: 11.9, text: 'way' }], { endSec: 18, atPause: true, overlapSec: 0.5 });
+    assert.deepStrictEqual([...m1, ...m2].map((x) => [x.text, x.t0]), [['oh', 10.2], ['no', 11.04], ['no', 11.27], ['way', 11.6]], 'the second "no" stays when only the later piece heard it alone');
+    // A word the earlier piece heard past the middle (not kept) and the later piece timed just before it is kept once.
+    const early = createJoiner();
+    const e1 = early.take([{ t0: 11.2, t1: 11.4, text: 'yes' }], { endSec: 11.5, atPause: false, overlapSec: 0 });
+    const e2 = early.take([{ t0: 11.1, t1: 11.35, text: 'yes' }], { endSec: 18, atPause: true, overlapSec: 0.5 });
+    assert.deepStrictEqual([...e1, ...e2].map((x) => x.text), ['yes'], 'a word across the middle is never lost');
     // The same word timed across the middle by the two pieces is still kept once.
     const across = createJoiner();
     const h1 = across.take([{ t0: 11.1, t1: 11.35, text: 'hello' }], { endSec: 11.5, atPause: false, overlapSec: 0 });

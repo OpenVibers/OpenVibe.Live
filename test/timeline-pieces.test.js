@@ -21,10 +21,10 @@ Object.assign(process.env, { PARAKEET_BIN: bin, PARAKEET_MODEL: path.join(dir, '
 for (const k of ['ASR_RUN_URL', 'ASR_RUN_SUBJECT', 'ASR_RUN_PROJECT']) delete process.env[k];
 
 const stub = (rel, exports) => { const p = require.resolve(rel); require.cache[p] = { id: p, filename: p, loaded: true, exports }; };
-const state = { hearing: 'true', live: [], spooled: [], pending: [], written: [], discarded: [], purged: [], failWrite: 0, failSetting: 0, failReady: 0 };
+const state = { hearing: 'true', live: [], spooled: [], pending: [], written: [], discarded: [], purged: [], unlisted: [], failWrite: 0, failSetting: 0, failReady: 0 };
 stub('../server/db/database', {
     getSetting: async () => { if (state.failSetting) { state.failSetting--; throw new Error('pool timeout'); } return state.hearing; },
-    getListedStreams: async () => state.live, isStreamUnlisted: async () => false, getTimelineVodId: async () => null,
+    getListedStreams: async () => state.live, isStreamUnlisted: async (id) => state.unlisted.includes(id), getTimelineVodId: async () => null,
     // As database.js does: a transaction that rolled back answers 0 rows, it does not throw.
     addTimelineEvents: async (events) => { if (state.failWrite) { state.failWrite--; return 0; } state.written.push(...events); return events.length; },
 });
@@ -123,6 +123,27 @@ function seg10(index) {
     await job.tick();
     assert.deepStrictEqual(starts(), [12, 1, 23], 'every second once, at its stream time');
     assert.deepStrictEqual([state.purged, pieces.has(6)], [[6], false]);
+
+    // Unlisted on air: the spool is purged and the held sound goes with it. Relisted, the same stream's capture numbers
+    // from 0 again: those segments are fresh sound, decoded and written at their own time, never answered with the
+    // lines the old segments 0 and 1 had (stream 7 wrote 1 s before; its fresh sound starts at 200 s).
+    const s7 = { id: 7, user_id: 9, is_live: 1 };
+    Object.assign(state, { written: [], spooled: [], purged: [], discarded: [], live: [s7] });
+    state.pending = [seg10(0)];
+    await job.tick();
+    state.pending = [seg10(1)];
+    await job.tick();
+    assert.deepStrictEqual(starts(), [1]);
+    state.live = []; state.spooled = [7]; state.unlisted = [7];
+    await job.tick();
+    assert.deepStrictEqual([state.purged, pieces.has(7)], [[7], false], 'unlisting forgets the held sound');
+    state.spooled = []; state.unlisted = []; state.live = [s7];
+    state.pending = [Object.assign(seg10(0), { offsetSec: 200 })];
+    await job.tick();
+    state.pending = [Object.assign(seg10(1), { offsetSec: 210 })];
+    await job.tick();
+    assert.deepStrictEqual(starts(), [1, 201], 'relisted: fresh sound gets its own lines');
+    pieces.drop(7);
 
     // Switch off: each segment is decoded as it comes, as before.
     delete process.env.LIVE_ASR_CUT;

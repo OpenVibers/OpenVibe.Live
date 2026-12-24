@@ -216,6 +216,9 @@ async function tick() {
                     _known.delete(id);
                     try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
                     audio.purgeSpool(id);
+                    // Its held sound goes too: relisted, the same stream's capture numbers its segments from 0 again,
+                    // and pieces kept by the old numbers would answer fresh sound with old lines, or with none.
+                    require('./live-pieces').live().drop(id);
                     continue;
                 }
                 const leftovers = audio.pendingSegments(id, { includeLast: true });
