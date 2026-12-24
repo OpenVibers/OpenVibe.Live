@@ -12,12 +12,13 @@ jobs:
     with:
       syntax-dirs: server scripts public/js
       contracts-service: live
-      # This mounted regression must run rather than skip missing tools.
+      # These must run rather than skip missing tools.
       extra: |
         sudo apt-get update -qq
         sudo apt-get install -y -qq --no-install-recommends ffmpeg
         OV_REQUIRE_DVR_BROWSER=1 node test/controls-wake-chrome.test.js
         OV_DVR_WAKE_ONLY=1 OV_REQUIRE_DVR_BROWSER=1 node test/dvr-seek-chrome.test.js
+        OV_REQUIRE_FFMPEG=1 node test/private-frames-stay.test.js
   # Secret scan (gitleaks) and dependency audit, shared by every OpenVibers repo (Track Q).
   security:
     uses: OpenVibers/OpenVibe.Shared/.github/workflows/security.yml@0584043496d2b737dc667380b1bf2f700aaafcda
