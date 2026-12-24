@@ -67,21 +67,27 @@ function mount(app) {
         descriptor: require('./agent-descriptor'),
         render: createAgentPages(parseQuery).renderPublicPage,
     });
+    // A page whose read did not answer reaches here through the agent layer's next(error), its twin and a HEAD of the
+    // page alike: a channel whose account the database did not answer in time (pages.ChannelAccountTimeout), or a
+    // Rundown or after-show page whose one read hung or failed (UNAVAILABLE). Each gets a 503, not a 500, and one
+    // Markdown answer for every twin.
     app.use((err, req, res, next) => {
-        if (!err || !err[UNAVAILABLE] || res.headersSent) return next(err);
+        const channel = err instanceof pages.ChannelAccountTimeout;
+        if (!err || !(channel || err[UNAVAILABLE]) || res.headersSent) return next(err);
+        const url = new URL(req.originalUrl || req.url, 'https://agent.invalid');
+        const twin = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
+        if (channel && !twin) return pages.sendChannelUnavailable(req, res, req.path).catch(next);
         res.status(503).set({ 'Retry-After': '30', 'Cache-Control': 'no-store', Vary: 'Accept' });
         // The layer renders the HTML page too when the SEO middleware passed it on (every HEAD does): that one stays the
         // HTML page, with the headers its GET has (text/html, X-Robots-Tag), not a Markdown answer.
-        const url = new URL(req.originalUrl || req.url, 'https://agent.invalid');
-        const twin = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
-        const html = twin ? null : pages.render(err[UNAVAILABLE].meta, err[UNAVAILABLE].path);
+        const html = twin || channel ? null : pages.render(err[UNAVAILABLE].meta, err[UNAVAILABLE].path);
         if (html) {
             setRobotsHeader(res, html);
             res.set('Content-Type', 'text/html; charset=utf-8');
             return res.end(req.method === 'HEAD' ? undefined : html);
         }
         res.set('Content-Type', 'text/markdown; charset=utf-8');
-        return res.end(req.method === 'HEAD' ? undefined : '# Could not load this page just now\n\nAsk again in half a minute.\n');
+        return res.end(req.method === 'HEAD' ? undefined : '# Try again in a moment\n\nThis page could not be loaded just now.\n');
     });
 }
 

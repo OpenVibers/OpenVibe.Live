@@ -74,7 +74,7 @@ async function run() {
                 assert.equal(t.status, 503, `${label}: ${twin} is a 503, not a twin kept 300 s or "Not found"`);
                 assert.equal(t.headers['cache-control'], 'no-store', `${label}: ${twin} is kept nowhere`);
                 assert.equal(t.headers['retry-after'], '30', `${label}: ${twin} Retry-After`);
-                assert.match(t.text, /^# Could not load this page just now/, `${label}: ${twin} says so`);
+                assert.match(t.text, /^# Try again in a moment\n\nThis page could not be loaded just now\./, `${label}: ${twin} says so, in the words of a channel twin`);
             }
             // A HEAD is never rendered by the SEO middleware: the agent layer renders it, and it must carry the headers its GET
             // has (the HTML page, noindex), not the Markdown twin's.
@@ -159,7 +159,7 @@ async function run() {
         assert.doesNotMatch(goneTopic.text, /We could not load/, 'a topic that is not there is not "could not load"');
         const goneTwin = await server.request('GET', '/rundown/t/fridges3.md', { timeoutMs: 6000 });
         assert.notEqual(goneTwin.status, 503, 'a missing topic is not "could not load" in its twin either');
-        assert.doesNotMatch(goneTwin.text, /Could not load/);
+        assert.doesNotMatch(goneTwin.text, /Try again in a moment|could not be loaded/);
         assert.ok(calls.episode >= 2 && calls.topic >= 2 && calls.recap >= 2, 'each request read again');
         console.log('Rundown and recap pages with a stalled read: checks passed');
     } finally {
