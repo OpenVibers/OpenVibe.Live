@@ -46,7 +46,7 @@ async function check(name, fn) {
             const locs = [...r.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
             // 12-15: the Rundown's topic list, Go live and the policy and update pages are listed too.
             for (const u of ['https://openvibe.live/', 'https://openvibe.live/content', 'https://openvibe.live/moments', 'https://openvibe.live/docs/whip',
-                'https://openvibe.live/rundown/topics', 'https://openvibe.live/glossary', 'https://openvibe.live/broadcast', 'https://openvibe.live/updates', 'https://openvibe.live/tos', 'https://openvibe.live/privacy', 'https://openvibe.live/dmca']) {
+                'https://openvibe.live/rundown/topics', 'https://openvibe.live/glossary', 'https://openvibe.live/broadcast', 'https://openvibe.live/updates', 'https://openvibe.live/terms', 'https://openvibe.live/privacy', 'https://openvibe.live/dmca']) {
                 assert.ok(locs.includes(u), `missing ${u}`);
             }
             assert.ok(locs.every((u) => u.startsWith('https://openvibe.live/')), locs.join(' '));
