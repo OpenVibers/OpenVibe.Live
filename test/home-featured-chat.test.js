@@ -211,6 +211,11 @@ const chatStub = http.createServer((req, res) => {
         await db.run("INSERT INTO shares (service, kind, resource_id, owner_subject, audience) VALUES ('live', 'rundown-episode', ?, '{}'::jsonb, 'private')", [String(sid)]);
         assert.strictEqual((await get('/api/home/featured')).body.now, null, 'a private Rundown episode is not public');
         await db.run("DELETE FROM shares WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(sid)]);
+        // No share row yet (its registration failed): the streamer's default audience decides, as on every Rundown page.
+        await db.run("INSERT INTO rundown_prefs (user_id, default_audience, updated_at) VALUES (?, 'private', ov_now())", [streamerId]);
+        assert.strictEqual((await get('/api/home/featured')).body.now, null, 'no share row and an Only me default: not public');
+        await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [streamerId]);
+        assert.deepStrictEqual((await get('/api/home/featured')).body.now, { kind: 'topic', text: 'Robot arms' }, 'no default chosen: Everyone');
         await db.run("UPDATE rundown_topics SET status = 'hidden' WHERE id = ?", [topicId]);
         assert.strictEqual((await get('/api/home/featured')).body.now, null, 'a hidden topic is not public');
 

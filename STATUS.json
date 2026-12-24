@@ -6,7 +6,7 @@
   "port": 3000,
   "domain": "openvibe.live (www, ingest, whip)",
   "contracts": "openvibe-contracts v0.493.0",
-  "sdk": "openvibe-sdk v0.240.0",
+  "sdk": "openvibe-sdk v0.242.0",
   "shared": "openvibe-shared v4.500.0",
   "capabilities": [
     "live.chat_context.read",
