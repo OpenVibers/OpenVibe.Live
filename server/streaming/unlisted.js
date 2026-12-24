@@ -22,6 +22,8 @@ async function changed(slot) {
     const live = await db.all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1', [slot.id]);
     if (!live.length) return;
     if (slot.unlisted) {
+        // Part of this session was hidden: never in a public dataset, not even when it is listed again before it ends.
+        await db.run('UPDATE stream_dataset_eligibility SET public_whole_session = false WHERE stream_id = ANY(?)', [live.map((r) => Number(r.id))]);
         for (const row of live) {
             try { await require('../events/stream-events').leave(row.id); } catch (e) { console.warn('[Unlisted] leave event:', e.message); }
         }

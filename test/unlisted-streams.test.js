@@ -129,6 +129,13 @@ const db = require('../server/db/database');
         }
         await db.run("INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, text, created_at) VALUES (?, ?, 'speech', 1, 4, 'said before', ov_now()), (?, ?, 'speech', 1, 4, 'said on the show', ov_now())", [screensaver, ann, show, bob]);
         assert.deepStrictEqual((await require('../server/rundown/desk').candidates()).map((s) => Number(s.id)), [show], 'the Rundown writer');
+        // Its recordings and clips enter no AI queue; another stream's do.
+        {
+            const outcomes = require('../server/media-proxy/outcomes');
+            await outcomes.apply('vod.ready', { id: 9001, stream_id: screensaver }); await outcomes.apply('clip.ready', { id: 9101, stream_id: screensaver });
+            await outcomes.apply('vod.ready', { id: 9002, stream_id: show }); await outcomes.apply('clip.ready', { id: 9102, stream_id: show });
+            assert.deepStrictEqual([(await db.getVodsNeedingTranscript(9)).map((r) => Number(r.id)), (await db.getMediaNeedingAiAnalysis('clip', 9)).filter((r) => r.transcript_status === 'pending').map((r) => Number(r.id))], [[9002], [9102]], 'the AI queues');
+        }
         // Sound still waiting when the switch is pressed is thrown away, never transcribed.
         {
             const audio = require('../server/ai/stream-audio'), said = [];
@@ -149,6 +156,7 @@ const db = require('../server/db/database');
         assert.deepStrictEqual(titles((await get('/api/streams')).streams).sort(), ['A real show', 'Holiday screensaver']);
         assert.deepStrictEqual(titles((await get('/api/streams/channel/annie/live')).streams), ['Holiday screensaver']);
         assert.deepStrictEqual(await global(), { posted: true });
+        assert.strictEqual((await events.envelopeFor('ended', screensaver)).payload.dataset_eligible, false, 'hidden for a while: in no public dataset, listed again or not');
         quiet('unlisted-streams: on no list, only at its own address, told to nobody, no AI; and back when listed again');
         process.exit(0);
     } finally { server.close(); }
