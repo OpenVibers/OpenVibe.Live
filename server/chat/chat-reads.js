@@ -276,11 +276,18 @@ async function homeCounts(now = Date.now()) {
         ['weeklyActive', 'home:' + windowKey(week), { since: week.since }, 'chatters'],
         ['prevWeeklyActive', 'home:' + windowKey(previous), { since: previous.since, until: previous.until }, 'chatters'],
     ];
-    if (!remote()) return Object.fromEntries(reads.map(([name]) => [name, null]));
+    const counts = Object.fromEntries(reads.map(([name]) => [name, null]));
+    const chatCountOutages = [];
+    if (!remote()) return { ...counts, chatCountOutages };
     let timer;
     try {
         const pending = reads.map(([, key, query, field]) => load(key, async () => {
-            const value = (await client.readStats({ kind: 'site', ...query }))?.[field];
+            const result = await client.readStats({ kind: 'site', ...query });
+            if (!result || typeof result !== 'object' || Array.isArray(result) || !Object.hasOwn(result, field)) {
+                throw unavailable(key);
+            }
+            const value = result[field];
+            if (value === null) return null;
             if (!Number.isSafeInteger(value) || value < 0) throw unavailable(key);
             return value;
         }, () => null));
@@ -288,7 +295,12 @@ async function homeCounts(now = Date.now()) {
             Promise.allSettled(pending),
             new Promise(resolve => { timer = setTimeout(resolve, 250); }),
         ]);
-        return Object.fromEntries(reads.map(([name, key]) => [name, fresh(key)?.value ?? null]));
+        for (const [name, key] of reads) {
+            const confirmed = fresh(key);
+            if (confirmed) counts[name] = confirmed.value;
+            else chatCountOutages.push(name);
+        }
+        return { ...counts, chatCountOutages };
     } finally {
         clearTimeout(timer);
     }
