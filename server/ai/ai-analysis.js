@@ -115,11 +115,14 @@ async function generateStreamerOverview(userId) {
     const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60, { without: shown.hidden }) : []) || [];
     const memLines = memories.slice(0, 40).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
 
-    // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community (any visibility:
-    // this overview is for site staff), both through media-proxy/lookups.js.
+    // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community, both through media-proxy/lookups.js.
+    // Pastes too only as everybody may read them: public ones, and no AI note of a hidden stream or of a recording that is
+    // not public now (the staff's AI explorer reads every paste; this overview is shown to everybody).
     const lookups = require('../media-proxy/lookups');
-    const [vods, pastes] = await Promise.all([lookups.userVods(userId, { limit: 20 }), lookups.userPastesForAi(user, 25)]);
-    const summarized = pastes.filter(p => p.ai_summary);
+    const [vods, pastes] = await Promise.all([lookups.userVods(userId, { limit: 20 }), lookups.publicPastesForAi(user, 25)]);
+    const fromVods = pastes.filter(p => p.ai_summary && p.vod_id).map(p => p.vod_id);
+    const openVods = fromVods.length ? await require('../media-proxy/recording-shown').vodsShown(fromVods) : new Set();
+    const summarized = pastes.filter(p => p.ai_summary && !(p.stream_id && shown.hidden.has(p.stream_id)) && !(p.vod_id && !openVods.has(p.vod_id)));
 
     // Nothing public to write from: the row is emptied and stamped, or this streamer stays due and is taken first on every tick.
     if (!memLines.length && !vods.length && !summarized.length) {
@@ -152,7 +155,7 @@ async function generateStreamerOverview(userId) {
             // The card's own line (OpenVibe.AI #466); kept only when it passes channel-line.js humanLine.
             line: o && typeof o.line === 'string' ? o.line.slice(0, 140) : null,
             model: 'openvibe-ai',
-            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, without: [...shown.hidden] }),
+            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, public_pastes: true, without: [...shown.hidden] }),
         });
     } catch (e) { console.warn('[AI] overview store failed:', e.message); }
     return overview;

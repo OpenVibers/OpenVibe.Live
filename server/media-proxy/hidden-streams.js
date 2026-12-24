@@ -78,6 +78,8 @@ async function isHidden(streamId) {
 /**
  * The overview everybody reads is written from what everybody may watch (ai/ai-analysis.js keeps in `sources.without` which
  * streams it left out). One written before a stream was hidden is withheld and asked for again: the job takes it next.
+ * So is one written from pastes before only public ones were used (`sources.public_pastes`): it may tell of a private
+ * paste or of a hidden stream's AI note, and `without` lists only the memories it left out (2026-12-23 review).
  */
 const askedAgain = new Map();   // user id → when
 async function overviewFor(userId) {
@@ -85,11 +87,17 @@ async function overviewFor(userId) {
     if (!row) return null;
     const { hidden, complete } = await forUser(userId);
     if (!complete) return null;
-    if (!hidden.size) return row;
-    let left = null;
-    try { left = JSON.parse(row.sources || '{}').without; } catch { /* an old row */ }
-    if (Array.isArray(left)) { const out = new Set(left.map(Number)); if ([...hidden].every((id) => out.has(id))) return row; }
-    if (Date.now() - (askedAgain.get(Number(userId)) || 0) > ASK_AGAIN_MS) {
+    let src = null;
+    try { src = JSON.parse(row.sources || '{}'); } catch { /* an old row */ }
+    if (!src || typeof src !== 'object') src = {};
+    // Written from public pastes only, or from none (a row the floor refused keeps an older text of unknown pastes).
+    if (src.public_pastes === true || (src.pastes != null && Number(src.pastes) === 0)) {
+        if (!hidden.size) return row;
+        const left = src.without;
+        if (Array.isArray(left)) { const out = new Set(left.map(Number)); if ([...hidden].every((id) => out.has(id))) return row; }
+    }
+    // A refused one is not asked for again here: the floor would refuse the same input every ten minutes (its day's wait).
+    if (!src.refused && Date.now() - (askedAgain.get(Number(userId)) || 0) > ASK_AGAIN_MS) {
         askedAgain.set(Number(userId), Date.now());
         if (askedAgain.size > MAX_KEPT) askedAgain.delete(askedAgain.keys().next().value);
         await db.run("UPDATE streamer_overviews SET generated_at = '2000-01-01 00:00:00' WHERE user_id = ?", [userId]).catch(() => { /* the 12 h pass takes it */ });
@@ -97,9 +105,14 @@ async function overviewFor(userId) {
     return null;
 }
 
-/** Express: a picture under /data/ai-moments/<stream>/… leaves with its stream. */
+/**
+ * Express: a picture under /data/ai-moments/<stream>/<offset>.jpg leaves with its stream. Only that exact shape passes:
+ * the static server after it decodes the path and resolves `..` inside its root, so `/71/../72/20.jpg` (or `%2e%2e`,
+ * `%2f`) would be checked as stream 71 and serve stream 72's picture (2026-12-23 review). Every frame is named so
+ * (ai/stream-memory-job.js), so nothing else is ever served here.
+ */
 async function pictureGate(req, res, next) {
-    const m = /^\/(\d+)\//.exec(req.path);
+    const m = /^\/(\d+)\/\d+\.jpg$/.exec(req.path);
     if (m && !(await isHidden(m[1]).catch(() => true))) return next();
     res.set('Cache-Control', 'no-store');
     return res.status(404).end();

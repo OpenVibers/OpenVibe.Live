@@ -94,6 +94,21 @@ const db = require('../server/db/database');
     }
     assert.strictEqual((await get('/api/chat-ai/transcript/999999')).status, 404, 'an unknown stream');
 
+    // The path as sent, not as fetch() would clean it: the static server resolves `..` inside its root, so a public
+    // stream's number in front must not open a private stream's picture (review of 22208d40, point 1).
+    const rawGet = (p) => new Promise((resolve, reject) => {
+        http.get({ host: '127.0.0.1', port: server.address().port, path: p }, (r) => {
+            let body = ''; r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, text: body, cache: r.headers['cache-control'] }));
+        }).on('error', reject);
+    });
+    assert.strictEqual((await rawGet(`/data/ai-moments/${ids.open}/20.jpg`)).status, 200, 'the plain path still serves');
+    for (const p of [`${ids.open}/../${ids.closed}/20.jpg`, `${ids.open}/%2e%2e/${ids.closed}/20.jpg`, `${ids.open}/%2E%2E/${ids.closed}/20.jpg`,
+        `${ids.open}/..%2f${ids.closed}%2f20.jpg`, `${ids.open}/./../${ids.closed}/20.jpg`, `${ids.open}/x/../../${ids.closed}/20.jpg`,
+        `${ids.open}%2f..%2f${ids.closed}/20.jpg`, `${ids.open}/20.jpg/../../${ids.closed}/20.jpg`, `${ids.open}/../${ids.live}/../${ids.closed}/20.jpg`]) {
+        const r = await rawGet(`/data/ai-moments/${p}`);
+        assert.deepStrictEqual([r.status, r.text, r.cache], [404, '', 'no-store'], p);
+    }
+
     // The public overview is written from what everybody may watch.
     const seen = (await db.getStreamMemoriesByUser(61, 4, { without: (await hidden.forUser(61)).hidden })).map((m) => m.stream_id).sort((a, b) => a - b);
     assert.deepStrictEqual(seen, SHOWN.map((k) => ids[k]).sort((a, b) => a - b), 'private ones do not use up the limit');
@@ -106,17 +121,29 @@ const db = require('../server/db/database');
     assert.ok(String((await db.getStreamerOverview(61)).generated_at).startsWith('2000-01-01'), 'the job takes it next');
     assert.ok(!(await get('/api/chat-ai/user/61')).text.includes('CLOSED things') && !(await get('/api/chat-ai/timeline/erin')).text.includes('CLOSED things'));
     const left = [...(await hidden.forUser(61)).hidden];
-    await db.upsertStreamerOverview(61, { overview: 'Erin plays games with friends.', sources: JSON.stringify({ without: left }) });
+    await db.upsertStreamerOverview(61, { overview: 'Erin plays games with friends.', sources: JSON.stringify({ pastes: 1, public_pastes: true, without: left }) });
     assert.ok((await hidden.overviewFor(61)).overview.includes('plays games') && (await get('/api/chat-ai/user/61')).text.includes('plays games'));
-    await db.upsertStreamerOverview(61, { overview: 'Erin plays games with friends.', sources: JSON.stringify({ without: left.slice(1) }) });
+    await db.upsertStreamerOverview(61, { overview: 'Erin plays games with friends.', sources: JSON.stringify({ pastes: 1, public_pastes: true, without: left.slice(1) }) });
     assert.strictEqual(await hidden.overviewFor(61), null, 'one more is hidden than it left out');
+    // Written from pastes before only public ones were used: it may tell of a private paste or a hidden stream's AI note,
+    // which `without` does not list (review of 22208d40, point 3). Withheld and asked for again; a refused one waits.
+    await db.upsertStreamerOverview(61, { overview: 'Erin wrote PRIVATE PASTE things.', sources: JSON.stringify({ memories: 4, pastes: 2, without: left }) });
+    hidden._reset();
+    assert.strictEqual(await hidden.overviewFor(61), null, 'pastes of any visibility');
+    assert.ok(String((await db.getStreamerOverview(61)).generated_at).startsWith('2000-01-01'), 'the job writes it again');
+    await db.markStreamerOverviewRefused(61, 'floor');
+    hidden._reset();
+    assert.strictEqual(await hidden.overviewFor(61), null, 'a refused one keeps the old text: still withheld');
+    assert.ok(!String((await db.getStreamerOverview(61)).generated_at).startsWith('2000-01-01'), 'and the floor\'s day is kept');
+    await db.upsertStreamerOverview(61, { overview: 'Erin plays games with friends.', sources: JSON.stringify({ memories: 4, pastes: 0, without: left }) });
+    assert.ok((await hidden.overviewFor(61)).overview.includes('plays games'), 'one written from no pastes is shown');
 
     // The AI Timeline answers the overview it checked, not the copy in its 15-minute cache: an overview withdrawn and
     // written again is not shown again (review of b6c55981, point 3).
     await db.clearAiTimelineCache(61);
-    await db.upsertStreamerOverview(61, { overview: 'Erin WITHDRAWN once told of a private night.', sources: JSON.stringify({ without: left }) });
+    await db.upsertStreamerOverview(61, { overview: 'Erin WITHDRAWN once told of a private night.', sources: JSON.stringify({ pastes: 1, public_pastes: true, without: left }) });
     assert.ok((await get('/api/chat-ai/timeline/erin')).text.includes('WITHDRAWN'), 'the timeline is kept with this one');
-    await db.upsertStreamerOverview(61, { overview: 'Erin builds things.', sources: JSON.stringify({ without: left }) });
+    await db.upsertStreamerOverview(61, { overview: 'Erin builds things.', sources: JSON.stringify({ pastes: 1, public_pastes: true, without: left }) });
     const again = await get('/api/chat-ai/timeline/erin');
     assert.ok(!again.text.includes('WITHDRAWN'), 'the withdrawn overview is not served from the kept timeline');
     assert.strictEqual(JSON.parse(again.text).overview.overview, 'Erin builds things.');
@@ -180,8 +207,30 @@ const db = require('../server/db/database');
     require('../server/ai/llm').isEnabled = async () => true;
     const analysis = require('../server/ai/ai-analysis');
     analysis.withinBudget = async () => true;
-    require('../server/ai/ai-service').structured = async () => { throw new Error('nothing public: no AI call'); };
-    require('../server/media-proxy/lookups').userPastesForAi = async () => [];
+    // OpenVibe.Community: what it lists of each person, public or not (Live asks for the hidden ones as staff).
+    const PASTES = { erin: [
+        { id: 1, slug: 'p-open', title: 'NOTE OF RECONNECTED', visibility: 'public', stream_id: ids.joined, ai_summary: 'an open note', metadata: JSON.stringify({ ai_moment: true, live: true, stream_id: ids.joined }) },
+        { id: 2, slug: 'p-plain', title: 'A PLAIN PASTE', visibility: 'public', ai_summary: 'a plain one' },
+        { id: 3, slug: 'p-vod', title: 'NOTE OF VOD 80', visibility: 'public', ai_summary: 'from a public recording', metadata: JSON.stringify({ ai_moment: true, vod_id: 80, vod_link: '/vod/80?t=20' }) },
+        { id: 4, slug: 'p-closed', title: 'NOTE OF CLOSED', visibility: 'public', stream_id: ids.closed, ai_summary: 'a private stream' },
+        { id: 5, slug: 'p-meta', title: 'NOTE OF TAKEN DOWN', visibility: 'public', ai_summary: 'a taken-down replay', metadata: JSON.stringify({ ai_moment: true, live: true, stream_id: ids.taken }) },
+        { id: 6, slug: 'p-link', title: 'NOTE OF VOD 72', visibility: 'public', ai_summary: 'a private recording', metadata: JSON.stringify({ ai_moment: true, vod_link: '/vod/72?t=5' }) },
+        { id: 7, slug: 'p-private', title: 'A PRIVATE PASTE', visibility: 'private', ai_summary: 'only for me' },
+        { id: 8, slug: 'p-unlisted', title: 'AN UNLISTED PASTE', visibility: 'unlisted', ai_summary: 'only for the link' },
+    ] };
+    require('../server/pastes-client').request = async (method, p, { query = {} } = {}) => {
+        const list = (PASTES[query.username] || []).filter((x) => query.include_unlisted || x.visibility === 'public');
+        return { pastes: list.map((x) => ({ ...x })), total: list.length };
+    };
+    // The overview everybody reads is written from public pastes only, and none of a hidden stream or recording.
+    let wrote = null;
+    require('../server/ai/ai-service').structured = async (kind, input) => { if (input.streamer && input.streamer.username === 'erin') { wrote = input; return { overview: 'Erin plays games and writes notes.' }; } throw new Error('nothing public: no AI call'); };
+    hidden._reset();
+    await analysis.generateStreamerOverview(61);
+    assert.deepStrictEqual(wrote.pastes.map((x) => x.title).sort(), ['A PLAIN PASTE', 'NOTE OF RECONNECTED', 'NOTE OF VOD 80'], 'public pastes of streams and recordings everybody may watch');
+    const written = await db.getStreamerOverview(61);
+    assert.strictEqual(JSON.parse(written.sources).public_pastes, true);
+    assert.ok((await hidden.overviewFor(61)).overview.includes('writes notes'), 'and shown');
     assert.ok((await db.getStreamersNeedingOverview({ limit: 50 })).some((r) => Number(r.user_id) === 63), 'due before');
     assert.strictEqual(await analysis.generateStreamerOverview(63), null);
     assert.ok(!(await db.getStreamersNeedingOverview({ limit: 50 })).some((r) => Number(r.user_id) === 63), 'not due again at once');

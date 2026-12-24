@@ -432,6 +432,25 @@ async function userPastesForAi(user, limit = 30) {
     }));
 }
 
+/**
+ * A streamer's public pastes with their AI fields and the stream or recording each came from (an AI note names its
+ * stream, or its recording in metadata.vod_id): what the overview everybody reads may be written from.
+ */
+async function publicPastesForAi(user, limit = 30) {
+    const { pastes } = await userPastes(user, { limit });
+    return pastes.filter((p) => p && p.visibility === 'public').map((p) => {
+        let m = p.metadata;
+        if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
+        if (!m || typeof m !== 'object') m = {};
+        const vodLink = /(?:^|\/)vod\/(\d+)/.exec(String(m.vod_link || ''));
+        return {
+            id: p.id, slug: p.slug, type: p.type, title: p.title,
+            ai_summary: p.ai_summary || null, ai_tags: p.ai_tags || null, created_at: p.created_at,
+            stream_id: Number(p.stream_id || m.stream_id) || null, vod_id: Number(m.vod_id || (vodLink && vodLink[1])) || null,
+        };
+    });
+}
+
 /** The person's avatar uploads: their screenshot pastes tagged metadata.kind = 'avatar'. */
 async function avatarPastes(user, limit = 60) {
     const { pastes } = await userPastes(user, { type: 'screenshot', hidden: 'owner', limit: 200 });
@@ -506,7 +525,7 @@ module.exports = {
     isPublic,
     publicPartsForStreams, publicVodsForStreams, attachPublicVods, publicVodIdsByStream, vodsForManagedStream, userVods, vodCounts,
     userClips, countClipsTaken, streamClips, clipStartTimes, refreshStreamClipCount, topContentRanges,
-    userPastes, countUserPastes, userPastesForAi, avatarPastes,
+    userPastes, countUserPastes, userPastesForAi, publicPastesForAi, avatarPastes,
     siteMediaStats, sitePasteStats, withArchiveStats,
     _resetCaches,
 };

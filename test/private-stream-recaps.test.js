@@ -25,6 +25,8 @@ const db = require('../server/db/database');
     await db.initDb();
     require('../server/chat/chat-reads').windowStatsPeek = async () => ({ messages: 0 });
     require('../server/chat/chat-reads').windowStats = async () => ({ messages: 0 });
+    require('../server/chat/chat-reads').streamStats = async () => ({ messages: 0, chatters: 0, sounds: 0 });
+    require('../server/chat/chat-reads').topChatters = async () => [];
     require('../server/home/daily-quest').readDailyQuest = async () => null;
     await db.getDb().prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
         VALUES (81, 'fern', 'Fern', 'fern@x', 'x', 'streamer', '2025-01-01 00:00:00')`).run();
@@ -90,6 +92,7 @@ const db = require('../server/db/database');
     app.use((req, res, next) => { if (req.headers['x-as']) req.user = { id: Number(req.headers['x-as']) }; next(); });
     app.use('/api/recap', require('../server/recap/routes'));
     app.use('/api/home', require('../server/home/routes'));
+    app.use('/api/vods', require('../server/media-proxy/vods'));
     const content = require('../server/content/routes');
     app.use('/api/content', content);
     const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
@@ -164,6 +167,18 @@ const db = require('../server/db/database');
     assert.deepStrictEqual([theirs.status, theirs.cache, theirs.text.includes('SECRET')], [404, 'no-store', false], 'a stranger is told nothing, and nothing is kept');
     assert.strictEqual((await read(`/api/recap/${ids.open}`, 81)).cache, 'public, max-age=120', 'a report everybody may read is still cached');
 
+    // A recording's page carries the report's grade and headline: a public part of a broadcast with a private part, or of a
+    // stream with a private recording Live never heard of, shows strangers none of it (review of 22208d40, point 2).
+    for (const [vodId, as, want, cached] of [[95, null, null, 'public, max-age=60'], [95, 81, 'SECRET headline', 'private'], [95, null, null, 'public, max-age=60'],
+        [97, null, null, 'public, max-age=60'], [97, 81, 'SECRET headline', 'private'], [91, null, 'OPEN headline', 'public, max-age=60']]) {
+        const r = await read(`/api/vods/${vodId}/context`, as);
+        assert.strictEqual(r.status, 200, `context ${vodId}`);
+        const body = JSON.parse(r.text);
+        assert.strictEqual(body.recap ? body.recap.headline : null, want, `context ${vodId} as ${as || 'a stranger'}`);
+        if (!as) assert.ok(!r.text.includes('SECRET'), `context ${vodId}`);
+        assert.ok(String(r.cache).startsWith(cached), `context ${vodId} as ${as || 'a stranger'}: ${r.cache}`);
+    }
+
     // Channel chat is read by anybody: a hidden report is not announced there with its title and headline (point 7).
     const recap = require('../server/recap/recap');
     const told = [];
@@ -173,6 +188,18 @@ const db = require('../server/db/database');
     assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), true);
     assert.deepStrictEqual(told.length, 1);
     assert.ok(told[0].includes('OPEN headline') && !told.some((m) => m.includes('SECRET')), 'only the open report is told in chat');
+
+    // Media silent when the job built the reports: chat is told once it answers, not never (review of 22208d40, point 4).
+    await db.run('UPDATE stream_recaps SET announced_at = NULL');
+    told.length = 0;
+    down = true; hidden._reset();
+    await recap.tick();
+    assert.deepStrictEqual(told, [], 'nothing told while it cannot be checked');
+    down = false; hidden._reset();
+    await recap.tick();
+    assert.deepStrictEqual(told.map((m) => /grade A: (\w+) headline/.exec(m)[1]).sort(), ['NEVER', 'OPEN'], 'told once Media answers; hidden ones never');
+    await recap.tick();
+    assert.strictEqual(told.length, 2, 'and told once');
 
     server.close();
     say('private stream recaps: lists, reports, Discover, the digest, Moments and page heads tell nothing of a hidden stream');

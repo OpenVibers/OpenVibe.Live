@@ -366,6 +366,18 @@ async function pending() {
         ORDER BY s.ended_at ASC LIMIT 6`, [`-${LOOKBACK_HOURS} hours`, `-${SETTLE_SEC} seconds`, MIN_DURATION_SEC, '-30 minutes']) || [];
 }
 
+/**
+ * Reports built in the lookback that chat was not told of: the job's own when shownToEveryone could not be answered (Media
+ * silent at that tick; 2026-12-23 review: pending() skips a built report, so its announcement was lost for good) and one
+ * a reader's visit built first. Asked again every tick until told or out of the lookback; chat hears of a hidden one only
+ * once strangers may read it.
+ */
+async function unannounced() {
+    return await db.all(`SELECT r.stream_id, r.json FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+        WHERE r.announced_at IS NULL AND s.is_live = 0 AND s.ended_at >= datetime('now', ?)
+        ORDER BY r.created_at DESC LIMIT 50`, [`-${LOOKBACK_HOURS} hours`]) || [];
+}
+
 /** Tells the channel's chat that the report is in, with its title and headline: only for a report everybody may read
  *  (shownToEveryone), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not announced. */
 async function announce(recap) {
@@ -391,6 +403,11 @@ async function tick() {
                 if (recap) { await announce(recap); console.log(`[Recap] stream ${row.id} (${recap.streamer.username}): grade ${recap.write.grade}${recap.ai ? '' : ' (template)'} — ${recap.write.headline}`); }
             } catch (e) { console.warn(`[Recap] stream ${row.id}:`, e.message); }
         }
+        for (const row of await unannounced()) {
+            let recap = null;
+            try { recap = JSON.parse(row.json); } catch { continue; }
+            if (recap && recap.stream && recap.write && recap.streamer) await announce(recap);
+        }
     } finally { _busy = false; }
 }
 function start() {
@@ -401,5 +418,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, everyoneOnly, lookAt, pending, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };
