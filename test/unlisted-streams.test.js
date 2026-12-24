@@ -33,6 +33,9 @@ const db = require('../server/db/database');
         VALUES (?, ?, ?, 'webrtc', 1, 2, ov_now(), ov_now(), ov_now()) RETURNING id`, [uid, ms, title])).lastInsertRowid);
     const screensaver = await live(ann, saver, 'Holiday screensaver'), show = await live(bob, main, 'A real show');
 
+    // Everything a public dataset asks for is in order: only the switch may keep it out.
+    await db.run(`UPDATE streams SET content_labels = '{"labels":[],"suggested":[]}', is_nsfw = 0`);
+    await db.run("INSERT INTO linked_accounts (user_id, service, service_user_id, service_username, subject_id) VALUES (?, 'network', '77', 'annie', 'usr_01KZZZZZZZZZZZZZZZZZZZZZZZ')", [ann]);
     await db.run("UPDATE streams SET tags = '[\"annies-tag\"]' WHERE id = ?", [screensaver]);
 
     require('../server/media-proxy/lookups').publicVodsForStreams = async () => new Map();
@@ -56,6 +59,7 @@ const db = require('../server/db/database');
         assert.deepStrictEqual(titles((await get('/api/streams')).streams).sort(), ['A real show', 'Holiday screensaver']);
         assert.deepStrictEqual(titles((await get('/api/streams/channel/annie/live')).streams), ['Holiday screensaver']);
         assert.strictEqual((await events.envelopeFor('started', screensaver)).event_type, 'live.stream.started');
+        assert.strictEqual((await events.envelopeFor('ended', screensaver)).payload.dataset_eligible, true, 'listed: it may be in a public dataset');
         assert.strictEqual((await doc()).facets.live, true);
 
         await db.updateManagedStream(saver, ann, { unlisted: true });

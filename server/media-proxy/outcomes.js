@@ -151,8 +151,10 @@ async function apply(event, data) {
                     // No picture of its own? A recording made from a live stream takes that stream's last frame
                     // (media-proxy/live-picture-fallback.js), still on disk for an hour after the stream ended.
                     try { await require('./live-picture-fallback').adoptForVod(vodId, data); } catch { /* best effort */ }
-                    // Kick the on-finalize AI pass right away (both budget-gated).
-                    try {
+                    // Kick the on-finalize AI pass right away (both budget-gated). Not for an unlisted slot's recording
+                    // (migration 0078): no AI, and no line that says it is there.
+                    const unlisted = data.stream_id != null && await db.isStreamUnlisted(data.stream_id).catch(() => false);
+                    if (!unlisted) try {
                         const ai = require('../ai/ai-analysis');
                         const vodMeta = { id: vodId, ...data };
                         const remote = require('../ai/ai-media-analyze');
@@ -163,7 +165,7 @@ async function apply(event, data) {
                         }
                     } catch { /* backfill poller will pick it up */ }
                     // A public recording of a Live stream is said in its channel's chat and in global chat (vod-notify.js).
-                    try { await require('./vod-notify').announce({ ...data, id: vodId }); } catch (e) { console.warn('[MediaOutcome] VOD line failed:', e.message); }
+                    if (!unlisted) try { await require('./vod-notify').announce({ ...data, id: vodId }); } catch (e) { console.warn('[MediaOutcome] VOD line failed:', e.message); }
                     console.log(`[MediaOutcome] VOD ${vodId} ready (${data.duration || data.duration_seconds || '?'}s)`);
                 },
             };

@@ -17,6 +17,8 @@ const db = require('../db/database');
  *  start. Going unlisted on air says "ended" to the sites that heard "started", and AI viewers leave. */
 async function changed(slot) {
     require('../media-proxy/hidden-streams').forget(slot.user_id);
+    // Search hears it now, not at the next scan: it still said "live", with the title.
+    try { await require('../events/search-documents').publish(slot.user_id); } catch (e) { console.warn('[Unlisted] search:', e.message); }
     const live = await db.all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1', [slot.id]);
     if (!live.length) return;
     if (slot.unlisted) {

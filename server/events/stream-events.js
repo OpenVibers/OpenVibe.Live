@@ -40,6 +40,7 @@ const validLabelList = (v) => Array.isArray(v) && v.every((l) => typeof l === 's
 /** Whether Live's own authoritative facts allow this ended stream into public open datasets. Unknown is never affirmative. */
 function datasetEligible(s, subjectId) {
     if (!subjectId || !SUBJECT_RE.test(String(subjectId))) return false;
+    if (s.unlisted) return false;   // hidden on air too: what it was before is not worth a public dataset (migration 0078)
     if (s.managed_kind !== 'normal' && s.managed_kind !== 'agent') return false;
     if (s.managed_kind === 'agent' && s.agent_visibility !== 'public') return false;
     if (!zeroFlag(s.is_nsfw) || !zeroFlag(s.channel_force_nsfw) || !zeroFlag(s.channel_nsfw)) return false;
