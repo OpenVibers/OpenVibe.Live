@@ -48,7 +48,8 @@ Response:
 | `stream` | Start/stop streams, update stream info |
 
 Any scope lets a token read (`GET`). A write needs the scope of its area (`chat` or `stream`), and money, staff and
-token routes refuse API tokens.
+token routes refuse API tokens. The same holds on Live's publishing sockets: broadcasting on `/ws/broadcast` and
+`/ws/robotstreamer-publish` with a token needs `stream`, and watching needs none.
 
 ### Retired scopes
 
