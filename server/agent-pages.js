@@ -26,8 +26,10 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         const page = pages._pageParam(p, params);
         const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
         if (!meta) return null;
-        const html = pages.render(meta, p);
-        return html ? { html, title: meta.title, updated: null } : null;
+        // A channel or stream report whose owner said no to AI training: the twin says ai-train=no (as its page does).
+        const train = pages._train(meta);
+        const html = pages.render(train === undefined ? meta : { ...meta, train }, p);
+        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train }) } : null;
     }
 
     return { renderPublicPage };
@@ -59,6 +61,15 @@ function mount(app) {
     require('openvibe-shared/agent-layer').mount(app, {
         descriptor: require('./agent-descriptor'),
         render: createAgentPages(parseQuery).renderPublicPage,
+    });
+    // A channel whose account the database did not answer in time (pages.ChannelAccountTimeout) reaches here through
+    // the agent layer's next(error): its twin, and a HEAD of the page, get the same 503 as the page, not a 500.
+    app.use((err, req, res, next) => {
+        if (!(err instanceof pages.ChannelAccountTimeout) || res.headersSent) return next(err);
+        const twin = req.path.endsWith('.md') || req.query.format === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
+        if (!twin) return pages.sendChannelUnavailable(req, res, req.path).catch(next);
+        res.status(503).set('Retry-After', '30').set('Cache-Control', 'no-store').type('text/markdown; charset=utf-8');
+        return res.send('# Try again in a moment\n\nThis page could not be loaded just now.\n');
     });
 }
 

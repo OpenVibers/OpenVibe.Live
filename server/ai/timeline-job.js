@@ -185,7 +185,7 @@ async function tick() {
 
         try {
             let live = [];
-            try { live = await db.getLiveStreams() || []; } catch { return; }
+            try { live = await db.getListedStreams() || [];   /* no transcript of an unlisted stream */ } catch { return; }
             const liveIds = new Set(live.map(s => s.id));
 
             // Start capture for newly live streams.
@@ -206,6 +206,13 @@ async function tick() {
             for (const id of audio.spooledStreamIds()) {
                 if (liveIds.has(id)) continue;
                 audio.stopContinuousCapture(id);
+                // Unlisted on air (migration 0078): what was still waiting is thrown away, not transcribed.
+                if (await db.isStreamUnlisted(id)) {
+                    _known.delete(id);
+                    try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
+                    audio.purgeSpool(id);
+                    continue;
+                }
                 const leftovers = audio.pendingSegments(id, { includeLast: true });
                 if (!leftovers.length) {
                     // Sound held for the next pause (LIVE_ASR_CUT=silence) is decoded now that nothing follows it. Its
