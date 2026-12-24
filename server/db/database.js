@@ -9,6 +9,10 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { createDb } = require('openvibe-sdk/db');
+const categoryRule = require('../streaming/category');
+// A listing's category: the streamer's pick first, the AI's read when nothing was picked (server/streaming/category.js).
+const SHOWN_CATEGORY_SQL = categoryRule.categorySql('s', { stream: true });
+const CATEGORY_INFERRED_SQL = categoryRule.inferredSql('s', { stream: true });
 
 const MIGRATIONS = path.join(__dirname, '..', '..', 'migrations');
 
@@ -264,7 +268,7 @@ async function getOrCreateAnonGameUser(anonId) {
 async function getLiveStreams() {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
                ms.browser_mode, ms.streaming_method,
@@ -297,7 +301,7 @@ async function getStreamTagUsage() {
 async function getRecentStreams(limit = 20) {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM streams s
         JOIN (
             SELECT user_id, MAX(ended_at) AS latest_ended_at
@@ -315,7 +319,7 @@ async function getRecentStreams(limit = 20) {
 async function getStreamById(id) {
     return await get(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol
         FROM streams s
@@ -355,7 +359,7 @@ function publicStream(row) {
 async function getLiveStreamsByUserId(userId) {
     return await all(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
-                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+                   WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach
         FROM streams s
@@ -416,7 +420,7 @@ async function getDestinationPeaks(streamIds) {
 
 async function getStreamsByUserId(userId, limit = 50) {
     return await all(`
-        SELECT s.*, COALESCE(NULLIF(s.ai_category, ''), s.category) AS category, s.category AS chosen_category, u.username, u.display_name, u.avatar_url, u.profile_color,
+        SELECT s.*, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.id AS managed_stream_ref_id
         FROM streams s
@@ -1001,8 +1005,8 @@ async function setStreamAiCategory(streamId, category, tags) {
     if (cat) { const s = await get('SELECT user_id FROM streams WHERE id = ?', [streamId]); if (s) await run('UPDATE channels SET ai_category = ? WHERE user_id = ?', [cat, s.user_id]); }
     return r;
 }
-/** What to call a stream's category: the AI's read of the stream beats the self-selected default. */
-function effectiveCategory(row) { if (!row) return null; return row.ai_category || row.category || null; }
+/** What to call a stream's category: the streamer's pick, else the AI's read of the stream. */
+function effectiveCategory(row) { return categoryRule.shownCategory(row).category; }
 // AI overview/transcript state lives in vod_ai_state / clip_ai_state (Live-owned,
 // keyed by the Media vod/clip id) — the moved vods/clips tables are never written.
 async function _ensureVodAiState(vodId) {
@@ -1413,12 +1417,14 @@ async function getAiUsageSummary(days = 30) {
 }
 
 // Memories across ALL of a streamer's streams (for the per-streamer AI overview + explorer).
-async function getStreamMemoriesByUser(userId, limit = 60) {
-    return await all('SELECT * FROM stream_memories WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]);
+/** Newest first. `without`: stream ids to leave out (media-proxy/hidden-streams.js), so private streams never use up the limit. */
+const _notIn = (without) => { const ids = [...without].map(Number).filter(Number.isSafeInteger); return ids.length ? ` AND stream_id NOT IN (${ids.join(',')})` : ''; };
+async function getStreamMemoriesByUser(userId, limit = 60, { without = [] } = {}) {
+    return await all(`SELECT * FROM stream_memories WHERE user_id = ?${_notIn(without)} ORDER BY created_at DESC LIMIT ?`, [userId, limit]);
 }
 // Total AI "events" (captured memory moments) for a user — powers the AI Timeline tab badge.
-async function countStreamMemoriesByUser(userId) {
-    try { return (await get('SELECT COUNT(*) AS count FROM stream_memories WHERE user_id = ?', [userId]))?.count || 0; }
+async function countStreamMemoriesByUser(userId, { without = [] } = {}) {
+    try { return (await get(`SELECT COUNT(*) AS count FROM stream_memories WHERE user_id = ?${_notIn(without)}`, [userId]))?.count || 0; }
     catch { return 0; }
 }
 

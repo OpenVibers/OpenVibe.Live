@@ -18,6 +18,7 @@ const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('./source-revision');
+const { spreadPage } = require('./clip-spread');
 
 const router = express.Router();
 
@@ -283,7 +284,10 @@ router.get('/', async (req, res) => {
             const u = await db.getUserByUsername(username);
             q.channel_user_id = u ? u.id : -1;
         }
-        const out = await media.listClips(q);
+        // ?spread=recording (the home's Recent Clips): no more than two clips of one recording in the first eight (./clip-spread.js).
+        const spread = q.spread === 'recording';
+        delete q.spread;
+        const out = spread ? await spreadPage((query) => media.listClips(query), q, q.offset, q.limit) : await media.listClips(q);
         const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).map(withUserFields))).map((c) => takeViews(c));
         res.json({
             clips,
@@ -421,8 +425,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 clip.stream_started_at = stream.started_at;
                 clip.stream_ended_at = stream.ended_at;
                 clip.stream_title = stream.title;
-                clip.stream_category = stream.ai_category || stream.category;
-                clip.stream_category_inferred = !!stream.ai_category;   // shown as "inferred" (roadmap 33.4)
+                const cat = require('../streaming/category').shownCategory(stream);   // the streamer's pick first
+                clip.stream_category = cat.category;
+                clip.stream_category_inferred = cat.inferred;   // shown as "inferred" (roadmap 33.4)
                 clip.stream_peak_viewers = stream.peak_viewers;
                 clip.stream_protocol = stream.protocol;
             }
