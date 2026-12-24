@@ -14,8 +14,17 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const http = require('http');
+
+// It needs a real ffmpeg. npm test's runner has none, so there it is listed as skipped; ci.yml's extra step installs
+// ffmpeg and runs it again with OV_REQUIRE_FFMPEG=1, where no ffmpeg is a failure, not a skip (12-24: CI had no ffmpeg
+// and this file failed main and every pull request on spawnSync ENOENT).
+if (spawnSync('ffmpeg', ['-version']).status !== 0) {
+    if (process.env.OV_REQUIRE_FFMPEG === '1') { console.error('private-frames-stay: required ffmpeg is not installed'); process.exit(1); }
+    console.log('private-frames-stay: skipped (no ffmpeg)');
+    process.exit(0);
+}
 
 process.env.NODE_ENV = 'test';
 delete process.env.LIVE_MEDIA_ANALYSIS;   // the local pass, which takes the frames itself
