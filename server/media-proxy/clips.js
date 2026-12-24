@@ -425,8 +425,9 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 clip.stream_started_at = stream.started_at;
                 clip.stream_ended_at = stream.ended_at;
                 clip.stream_title = stream.title;
-                clip.stream_category = stream.ai_category || stream.category;
-                clip.stream_category_inferred = !!stream.ai_category;   // shown as "inferred" (roadmap 33.4)
+                const cat = require('../streaming/category').shownCategory(stream);   // the streamer's pick first
+                clip.stream_category = cat.category;
+                clip.stream_category_inferred = cat.inferred;   // shown as "inferred" (roadmap 33.4)
                 clip.stream_peak_viewers = stream.peak_viewers;
                 clip.stream_protocol = stream.protocol;
             }
