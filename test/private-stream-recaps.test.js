@@ -182,7 +182,9 @@ const db = require('../server/db/database');
     // Channel chat is read by anybody: a hidden report is not announced there with its title and headline (point 7).
     const recap = require('../server/recap/recap');
     const told = [];
-    require('../server/chat/chat-delivery').event = async (to, frame) => { told.push(frame.message); };
+    // Chat takes each event, as its ingress answers ({ ok, status, data } with outcome: true); `chatSays` can change that.
+    let chatSays = () => ({ ok: true, status: 200, data: { ok: true, id: 1 } });
+    require('../server/chat/chat-delivery').event = async (to, frame) => { const out = chatSays(); if (out.ok) told.push(frame.message); return out; };
     const asBuilt = (id, word) => ({ stream: { id, title: `${word} stream` }, write: { grade: 'A', headline: `${word} headline` }, streamer: { id: 81 } });
     for (const k of ['closed', 'gone', 'early', 'last', 'own', 'extra']) assert.strictEqual(await recap.announce(asBuilt(ids[k], 'SECRET')), false, k);
     assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), true);
@@ -200,6 +202,26 @@ const db = require('../server/db/database');
     assert.deepStrictEqual(told.map((m) => /grade A: (\w+) headline/.exec(m)[1]).sort(), ['NEVER', 'OPEN'], 'told once Media answers; hidden ones never');
     await recap.tick();
     assert.strictEqual(told.length, 2, 'and told once');
+
+    // Chat cannot take the event: the report is not marked told, and the next try tells it (review of 6f340e3e, point 5).
+    const announcedAt = async (id) => (await db.get('SELECT announced_at FROM stream_recaps WHERE stream_id = ?', [id])).announced_at;
+    await db.run('UPDATE stream_recaps SET announced_at = NULL WHERE stream_id = ?', [ids.open]);
+    told.length = 0;
+    chatSays = () => ({ ok: false, status: 503, data: null, terminal: false, reason: 'answered 503' });
+    assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), false, 'Chat down: not told');
+    assert.strictEqual(await announcedAt(ids.open), null, 'and not marked told');
+    chatSays = () => ({ ok: false, status: 0, data: null, terminal: false, reason: 'no-url' });
+    await recap.tick();
+    assert.strictEqual(await announcedAt(ids.open), null, 'Chat unreachable at the next tick: still waiting');
+    chatSays = () => ({ ok: true, status: 200, data: { ok: true, id: 2 } });
+    await recap.tick();
+    assert.ok(await announcedAt(ids.open), 'told once Chat takes it');
+    assert.strictEqual(told.filter((m) => m.includes('OPEN headline')).length, 1);
+    await db.run('UPDATE stream_recaps SET announced_at = NULL WHERE stream_id = ?', [ids.open]);
+    chatSays = () => ({ ok: false, status: 400, data: { ok: false, error: 'bad frame' }, terminal: true, reason: 'answered 400' });
+    assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), false, 'a refusal is not a telling');
+    assert.ok(await announcedAt(ids.open), 'but Chat will refuse it again, so the tries end');
+    chatSays = () => ({ ok: true, status: 200, data: { ok: true, id: 3 } });
 
     // The other parts of a broadcast cannot be read: its public last part alone does not decide (review of d913a079,
     // point 2: the private first part went unchecked and the headline reached channel chat, the retry included).
@@ -245,6 +267,41 @@ const db = require('../server/db/database');
     assert.deepStrictEqual(onlyMe(), [], 'the resumed public part does not publish the old report');
     assert.strictEqual(await recap.announce(asBuilt(solo, 'ONLYME')), false, 'a superseded report is never announced');
     assert.deepStrictEqual((await recap.unannounced()).map((r) => Number(r.stream_id)).filter((id) => id === solo), [], 'nor asked again');
+
+    // Nor does a stranger read the superseded Only me report in the channel's list or a report's "more" (review of
+    // 6f340e3e, point 2: each stored row answers for itself, and one the broadcast resumed past is not listed).
+    hidden._reset();
+    const after = { list: await get('/api/recap/channel/fern'), more: await get(`/api/recap/${ids.open}`), discover: await get(`/api/home/discover?channel=nobody${discover++}`),
+        moments: await get('/api/content/moments?limit=30') };
+    for (const [where, r] of Object.entries(after)) {
+        assert.ok(!r.text.includes('ONLYME'), `${where} names the superseded Only me report`);
+        assert.ok(!new RegExp(`"stream_id":${solo}\\b|/recap/${solo}\\b|recap:${solo}\\b`).test(r.text), `${where} points at the superseded report`);
+    }
+    assert.deepStrictEqual(JSON.parse(after.list.text).recaps.map((r) => r.stream_id), [ids.open, ids.never], 'the list keeps what strangers may read');
+    assert.deepStrictEqual(JSON.parse(after.more.text).more.map((r) => r.stream_id), [ids.never], 'and so does "more"');
+    assert.ok((await read('/api/recap/channel/fern?limit=12', 81)).text.includes('ONLYME headline'), 'the streamer still sees all of their reports');
+
+    // The broadcast resumes with a public part between two reads of one announcement: the parts are read once, so the new
+    // part's audience never approves the Only me report it was not written under (review of 6f340e3e, point 1).
+    const racy = await stream('Night');
+    await visibility.noteVodVisibility(racy, 'private');
+    await report(racy, 'RACE', null);
+    let resumesOnce = true;
+    db.all = async (sql, params) => {
+        const rows = await realAll(sql, params);
+        if (resumesOnce && /FROM streams WHERE user_id = \? AND \(id = \? OR broadcast_id = \?\)/.test(sql) && Number(params[1]) === racy) {
+            resumesOnce = false;
+            const next = Number((await db.createStream({ user_id: 81, channel_id: channel.id, title: 'Night', protocol: 'rtmp' })).lastInsertRowid);
+            await db.run('UPDATE streams SET broadcast_id = ?, is_live = 1 WHERE id = ?', [racy, next]);
+            await visibility.noteVodVisibility(next, 'public');
+        }
+        return rows;
+    };
+    told.length = 0; hidden._reset();
+    try { assert.strictEqual(await recap.announce(asBuilt(racy, 'RACE')), false, 'a resume mid-announcement does not approve the old report'); } finally { db.all = realAll; }
+    assert.ok(!resumesOnce, 'the broadcast resumed during the announcement');
+    assert.deepStrictEqual(told.filter((m) => m.includes('RACE')), [], 'chat never hears the Only me headline');
+    assert.strictEqual(await announcedAt(racy), null);
 
     server.close();
     say('private stream recaps: lists, reports, Discover, the digest, Moments and page heads tell nothing of a hidden stream');

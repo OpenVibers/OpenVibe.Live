@@ -14,7 +14,7 @@ const db = require('../server/db/database');
     const recap = require('../server/recap/recap');
     // The report itself is not under test: a stand-in answers for any stream the gate lets through.
     const served = [];
-    recap.getRecap = async (id) => { served.push(id); return { stream_id: id, streamer: { id: 0 }, headline: 'x' }; };
+    recap.getRecap = async (id) => { served.push(id); return { stream_id: id, stream: { id }, streamer: { id: 0 }, headline: 'x' }; };
     recap.listRecaps = async () => [{ stream_id: privateId }, { stream_id: publicId }];
 
     await db.createUser({ username: 'recapper', email: 'recapper@x', password_hash: 'x', display_name: 'recapper', stream_key: 'recapper'.padEnd(32, '0') });

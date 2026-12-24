@@ -232,7 +232,7 @@ async function recapItem(r) {
     // The write-up and its frame come from the stream's recording: shown while all of it is public.
     if (!await shownNow.streamShown(r.stream_id, j.vod && j.vod.id != null ? [j.vod.id] : [])) return null;
     // And every part of the broadcast, and the report's own Rundown audience, as the recap pages decide it.
-    if (!await require('../recap/recap').shownToEveryone(r.stream_id)) return null;
+    if (!await require('../recap/recap').shownToEveryone(r.stream_id, { exact: true })) return null;
     const owner = await userById(r.user_id);
     if (!owner || banned(owner)) return null;
     return {

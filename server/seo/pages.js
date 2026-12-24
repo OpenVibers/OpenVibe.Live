@@ -622,7 +622,8 @@ const HIDDEN_CHECK_MS = 60_000;
 async function _recapMeta(streamId) {
     // A report a stranger may not read tells nothing in the page head either (recap.shownToEveryone).
     const recap = require('../recap/recap');
-    let r; try { r = await recap.shownToEveryone(streamId) ? await recap.getRecap(streamId) : null; } catch { r = null; }
+    // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
+    let r; try { r = await recap.getRecap(streamId); if (r && !(r.stream && await recap.shownToEveryone(r.stream.id, { exact: true }))) r = null; } catch { r = null; }
     if (!r) return null;
     const ai = r.ai === true || Number(r.ai) === 1;
     const name = r.streamer.display_name || r.streamer.username;

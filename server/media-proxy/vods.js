@@ -574,7 +574,8 @@ async function contextRecap(req, data) {
         const r = await recaps.getRecap(sid);
         if (!r || !r.write) return { recap: null, own: false };
         const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
-        if (await recaps.shownToEveryone(sid)) return { recap: view, own: false };
+        // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
+        if (await recaps.shownToEveryone(r.stream && r.stream.id != null ? r.stream.id : sid, { exact: true })) return { recap: view, own: false };
         const owner = r.streamer && r.streamer.id != null ? r.streamer.id : (data.streamer && data.streamer.id);
         return req.user && req.user.id != null && Number(req.user.id) === Number(owner) ? { recap: view, own: true } : { recap: null, own: false };
     } catch { return { recap: null, own: false }; }

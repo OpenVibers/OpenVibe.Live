@@ -312,22 +312,29 @@ async function ensureRecap(streamId) { return await getRecap(streamId) || await 
  * the streamer's hidden streams (server/media-proxy/hidden-streams.js: a recording made private, link-only, people-only
  * or deleted, or a replay taken down). The report is written from every part, so one hidden part hides it. Anything
  * that cannot be known (a failed read of the parts, Media silent) answers no.
+ * `exact`: `streamId` names a stored report (a stream_recaps row, recap.stream.id), and the answer is for that report
+ * alone: one the broadcast resumed past is superseded (its successor part's audience says nothing of it) and answers
+ * no. The parts are read once, so the terminal check, the hidden parts and the audience all come from the same chain
+ * (2026-12-23 review of 6f340e3e: a resume between two reads let the new public part approve an Only me report).
  */
-async function shownToEveryone(streamId) {
+async function shownToEveryone(streamId, { exact = false } = {}) {
     try {
         const { chain, complete: allParts } = await broadcastChain(streamId);
         if (!allParts || !chain.length) return false;
+        const terminal = Number(chain[chain.length - 1].id);
+        if (exact && terminal !== Number(streamId)) return false;
         const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
         if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
-        return (await require('../rundown/visibility').effective(Number(chain[chain.length - 1].id))).audience === 'public';
+        return (await require('../rundown/visibility').effective(terminal)).audience === 'public';
     } catch { return false; }
 }
 
-/** The first `limit` of `rows` (each with a stream_id) a stranger may see; hidden ones do not use up the limit. Asked
- *  all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one wait, not one per row. */
+/** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
+ *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
+ *  wait, not one per row. */
 async function everyoneOnly(rows, limit) {
     const list = Array.isArray(rows) ? rows : [];
-    const shown = await Promise.all(list.map((r) => shownToEveryone(r.stream_id)));
+    const shown = await Promise.all(list.map((r) => shownToEveryone(r.stream_id, { exact: true })));
     return list.filter((r, i) => shown[i]).slice(0, limit);
 }
 /** How many rows to read to find `limit` a stranger may see. */
@@ -386,21 +393,22 @@ async function unannounced() {
 }
 
 /** Tells the channel's chat that the report is in, with its title and headline: only for a report everybody may read
- *  (shownToEveryone), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not announced.
- *  Nor is a superseded one: once the broadcast resumed, shownToEveryone answers for the new terminal part, whose
- *  audience says nothing of this older report (2026-12-23 review of a56a9488: an Only me headline reached chat after a
- *  public resume). The report written when the whole broadcast ends is the one announced. */
+ *  (shownToEveryone, exact), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not
+ *  announced. Nor is a superseded one: once the broadcast resumed, the report written when the whole broadcast ends is
+ *  the one announced. It is marked told only when Chat took the event; an outage or a busy Chat leaves it for the next
+ *  tick (the same key, so Chat shows it once), and a refusal Chat will repeat ends the tries (2026-12-23 review). */
 async function announce(recap) {
     try {
-        const { chain, complete } = await broadcastChain(recap.stream.id);
-        if (!complete || !chain.length || Number(chain[chain.length - 1].id) !== Number(recap.stream.id)) return false;
-        if (!(await shownToEveryone(recap.stream.id))) return false;
+        if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
-        await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}` });
+        const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true });
+        const taken = Boolean(out && out.ok === true);
+        if (!taken && !(out && out.terminal === true)) return false;
+        if (!taken) console.warn(`[Recap] announce ${recap.stream.id}: Chat refused it (${out.reason || out.status}); not retried`);
         await db.run('UPDATE stream_recaps SET announced_at = ov_now() WHERE stream_id = ?', [recap.stream.id]);
-        return true;
+        return taken;
     } catch (e) { console.warn('[Recap] announce:', e.message); return false; }
 }
 
