@@ -45,7 +45,7 @@ OpenVibe.Live automatically records your streams as VODs (Video on Demand).
 |----------|-----------------|--------|
 | **WebRTC (Browser, WHIP)** | Server-side: the SFU forwards the broadcaster's video and audio as RTP to OpenVibe.Media, which copies them | WebM (VP8 + Opus), MP4 (H.264 + AAC) from phones |
 | **RTMP** | Server-side: OpenVibe.Media pulls the local RTMP endpoint and copies it | MP4 (H.264 + AAC) |
-| **JSMPEG** | Server-side: from the publisher's first picture or sound, OpenVibe.Media pulls the relay's MPEG-TS from 127.0.0.1 and encodes it (MPEG-1 cannot be copied into something a browser plays) | MP4 (H.264 + AAC) |
+| **JSMPEG** | Server-side: from the publisher's first picture or sound, OpenVibe.Media pulls the relay's MPEG-TS from 127.0.0.1 (the relay keeps the first 10 s of each publish for it while recording is on, so the replay starts with the stream; turned on mid-stream, the replay starts from then) and encodes it (MPEG-1 cannot be copied into something a browser plays) | MP4 (H.264 + AAC) |
 
 A browser produces its audio a moment after its video. The recorder waits up to 5 s for it (`VOD_AUDIO_WAIT_MS`):
 VOD 5986 (2026-10-25) was recorded silent because the recorder asked for the audio in the same instant the video
