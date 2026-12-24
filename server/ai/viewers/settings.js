@@ -16,6 +16,8 @@ const SCHEMA = {
     roster_size:           { def: 3,         type: 'int',    min: 0, max: 12, help: 'How many ambient AI viewers hang out in chat' },
     // Viewer number
     count_ai_viewers:      { def: true,      type: 'bool',   help: 'Count AI viewers in your viewer number (the AI share stays shown beside it)' },
+    // Privacy: "Nothing leaves this computer" (local-only.js); the streamer's own choice, never an admin default
+    local_only:            { def: false,     type: 'bool',   help: 'Skip every AI viewer job that cannot run on your own computer' },
     // Activity
     activity:              { def: 'normal',  type: 'enum',   values: ['quiet', 'normal', 'lively', 'chaos', 'custom'], help: 'Preset for how chatty the bots are' },
     lines_per_min:         { def: 3,         type: 'num',    min: 0.5, max: 12, help: 'Max bot lines per minute (admin ceiling applies)' },
@@ -133,6 +135,7 @@ async function getSettings(userId, cfgRow = null) {
     const admin = sanitize(await adminDefaults(), limits);
     const row = sanitize(_parseJson(cfg.settings_json), limits);
     const s = { ...base, ...admin, ...row };
+    s.local_only = row.local_only === true;
     // Legacy column fallbacks (rows that predate settings_json).
     if (row.roster_size == null && cfg.num_ambient_bots != null) s.roster_size = Math.min(limits.maxRoster, Math.max(0, cfg.num_ambient_bots));
     if (row.channel_personality == null && cfg.persona) s.channel_personality = String(cfg.persona).slice(0, 4000);
