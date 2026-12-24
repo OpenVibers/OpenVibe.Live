@@ -5,6 +5,7 @@
  * made private) only in the database; the worker keeps the copy it loaded when the stream started. Before this, the
  * next prompt checked the now-empty saved sources, found nothing to withhold, and sent the worker's old copy: the
  * withdrawn stream was back in the AI viewers' prompt. A newer memory the fold saved reaches the prompt the same way.
+ * A channel without its own channel memory inherits the admin's site-wide default; an explicitly cleared one does not.
  */
 const assert = require('assert');
 
@@ -57,6 +58,31 @@ const assert = require('assert');
         await db.mergeChannelAiConfigSettings(9811, (current) => ({ ...current, channel_memory: 'lunch bits', past_stream_ids: [] }));
         const newer = await context.stablePrefix({ userId: 9811, stream, bots: [await db.getChannelAiBot(bot.id)], settings: workerSettings });
         assert.ok(newer.text.includes('Shared running bits in this chat: lunch bits'), 'the saved channel memory reaches the prompt');
+
+        // The admin saves a site-wide channel memory default. A channel with its own key (even an explicitly cleared
+        // one) keeps it; a channel without one inherits the default, as its resolved settings show it.
+        await db.setSetting('ai_viewers_default_settings_json', JSON.stringify({ channel_memory: 'site bits' }));
+        const settingsMod = require('../server/ai/viewers/settings');
+        await db.mergeChannelAiConfigSettings(9811, (current) => ({ ...current, channel_memory: '', past_stream_ids: [] }));
+        const cleared = await context.stablePrefix({ userId: 9811, stream, bots: [await db.getChannelAiBot(bot.id)], settings: await settingsMod.getSettings(9811) });
+        assert.ok(!cleared.text.includes('Shared running bits in this chat'), 'an explicitly cleared channel memory stays empty');
+        assert.ok(!cleared.text.includes('site bits'), 'an explicitly cleared channel memory does not inherit the site default');
+
+        await raw.prepare(`INSERT INTO users (id, username, display_name, stream_key) OVERRIDING SYSTEM VALUE
+            VALUES (9812, 'sitemem', 'Site Memory', ?)`).run('e'.repeat(32));
+        await db.ensureChannel(9812);
+        const ch2 = await db.getChannelByUserId(9812);
+        await raw.prepare(`INSERT INTO streams (id, user_id, channel_id, title, category, protocol, is_live, started_at, created_at)
+            OVERRIDING SYSTEM VALUE VALUES (20103, 9812, ?, 'Inherits', 'irl', 'rtmp', 1, '2026-12-19 20:00:00', '2026-12-19 20:00:00')`).run(ch2.id);
+        const stream2 = await db.getStreamById(20103);
+        const inheritSettings = await settingsMod.getSettings(9812);
+        assert.strictEqual(inheritSettings.channel_memory, 'site bits', 'the resolved settings carry the site default');
+        const noRow = await context.stablePrefix({ userId: 9812, stream: stream2, bots: [], settings: inheritSettings });
+        assert.ok(noRow.text.includes('Shared running bits in this chat: site bits'), 'a channel with no settings row sends the site default');
+        // An override row that does not set the channel memory still inherits it.
+        await db.mergeChannelAiConfigSettings(9812, (current) => ({ ...current, tone: 'calm', past_stream_ids: [20101] }));
+        const rowNoKey = await context.stablePrefix({ userId: 9812, stream: stream2, bots: [], settings: await settingsMod.getSettings(9812) });
+        assert.ok(rowNoKey.text.includes('Shared running bits in this chat: site bits'), 'an override row without the key sends the site default');
     } finally {
         lookups.publicPartsForStreams = origParts;
         aiRun.viewerRun = origRun;

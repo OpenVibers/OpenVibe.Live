@@ -96,7 +96,8 @@ function rosterBlock(bots, settings, allowedMemories = null) {
  * opt-out), and a source that cannot be settled keeps its memory out of the prompt too. A local check (no Media
  * call); the fold re-verifies fresh with Media. The channel memory itself is read here, from the saved settings, not
  * from the worker's copy: the fold clears a withdrawn one (and its sources) only in the database, so the worker's copy
- * would bring it back. An unreadable row sends no channel memory.
+ * would bring it back. A channel without its own key inherits the admin's site-wide default (as getSettings resolves
+ * it); an explicitly cleared one stays empty. An unreadable row sends no channel memory.
  * → { allowedBots: Set(bot id) | null, channelAllowed, channelMemory, settled }
  */
 async function trustedMemories(userId, bots, settings) {
@@ -115,8 +116,10 @@ async function trustedMemories(userId, bots, settings) {
     try {
         const cfg = await db.getChannelAiConfig(userId);
         const raw = JSON.parse((cfg && cfg.settings_json) || '{}') || {};
-        channelMemory = typeof raw.channel_memory === 'string' ? raw.channel_memory : '';
-        channelIds = channelMemory ? ps.sourceIds(raw.past_stream_ids) : [];
+        const saved = await require('../viewers/settings').savedChannelMemory(raw);
+        channelMemory = saved.memory;
+        // The site-wide default is the admin's text, not built from this channel's past streams: no sources to check.
+        channelIds = channelMemory && saved.own ? ps.sourceIds(raw.past_stream_ids) : [];
         for (const id of channelIds) wanted.add(id);
     } catch { channelIds = []; channelMemory = ''; settled = false; }
     if (!wanted.size) return { allowedBots: null, channelAllowed: true, channelMemory, settled };
