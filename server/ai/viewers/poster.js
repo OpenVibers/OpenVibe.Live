@@ -55,9 +55,17 @@ async function post(worker, bot, message, { threadId = null, replyToId = null } 
         metadata: { bot: 1, bot_id: bot.id, source: bot.source, thread_id: threadId || undefined },
         mirror: true, frame: { role: 'user', profile_color: color, is_ai: true, filtered: false },
         tts: ttsOn ? { identity_key: `aibot:${bot.username.toLowerCase()}` } : undefined,
-    }), async (id) => await forwardToPowerChat(worker, bot, message, id));
+    }, ttsOn ? { prepare: async (body) => await speakStill(worker, body) } : {}), async (id) => await forwardToPowerChat(worker, bot, message, id));
     try { await db.touchChannelAiBot(bot.id); } catch { /* */ }
     return null;
+}
+
+// Chat retries a line it could not take (5xx, unreachable) for minutes with the same key: each attempt asks the switch
+// again right before it leaves, and one sent after "Nothing leaves this computer" went on carries no voice.
+async function speakStill(worker, body) {
+    if (!body || !body.tts || await localOnly.allowsNow(worker.userId, 'voice')) return body;
+    const { tts, ...rest } = body;
+    return rest;
 }
 
 async function forwardToPowerChat(worker, bot, message, id) {

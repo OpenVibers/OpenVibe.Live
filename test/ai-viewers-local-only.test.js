@@ -268,38 +268,78 @@ console.warn = () => {};
         const realMemOn = ai.streamMemoryEnabled; const realTx = ai.transcriptionEnabled;
         const realTimeline = require('../server/ai/timeline-job').timelineEnabled;
         const realAdd = db.addStreamMemory; const realMems = db.getStreamMemories; const realLabels = db.inferStreamContentLabels; const realOverview = db.updateStreamAiOverview;
-        const seenCalls = []; const heardCalls = []; const stored = []; const rolled = [];
-        let onGrab = null; let onLook = null;
+        const seenCalls = []; const heardCalls = []; const stored = []; const rolled = []; const pasted = [];
+        let onGrab = null; let onLook = null; let onConvert = null; let onDedupe = null;
+        // The real frame analysis and OpenVibe.AI client: only the conversion, the service token and fetch are stubbed,
+        // so a frame counts as sent when its run POST leaves (seenCalls), after the conversion awaited.
+        const principal = require('../server/net/network-principal');
+        const registry = require('../server/ai/moment-registry');
+        const pastes = require('../server/pastes-client');
+        const realJpeg = llm.toVisionJpeg; const realHeaders = principal.serviceHeaders; const realFetch = global.fetch;
+        const realLastOf = registry.lastOfKind; const realUsed = registry.usedReason; const realRecord = registry.record;
+        const realCreatePaste = pastes.createPaste; const realDerive = db.isAiDerivationEnabled;
         ai.streamMemoryEnabled = async () => true;
         ai.transcriptionEnabled = async () => true;
         require('../server/ai/timeline-job').timelineEnabled = async () => false;
-        vision.captureFrame = async () => { if (onGrab) await onGrab(); return Buffer.from('frame'); };
-        ai.analyzeStreamFrame = async (img) => { seenCalls.push(img); if (onLook) await onLook(); return { description: 'a passport on the desk', tags: [] }; };
+        vision.captureFrame = async () => { if (onGrab) await onGrab(); return Buffer.alloc(4096, 7); };
+        llm.toVisionJpeg = async () => { if (onConvert) await onConvert(); return 'data:image/jpeg;base64,AAAA'; };
+        principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+        global.fetch = async (url, o) => {
+            const body = o && o.body ? JSON.parse(o.body) : {};
+            const output = body.workflow === 'live.stream.describe_frame' ? { description: 'a passport on the desk', tags: [], worthy: true, title: 'The passport' } : { overview: 'x' };
+            if (body.workflow === 'live.stream.describe_frame') { seenCalls.push(body.input.image); if (onLook) await onLook(); }
+            if (body.workflow === 'live.stream.summarize') rolled.push('sent');
+            return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ run: { id: 'run_1', status: 'succeeded', output } }) };
+        };
         audio.captureAudioChunk = async () => { heardCalls.push(1); return null; };
         ai.summarizeStreamMemories = async () => { rolled.push(1); return null; };
         db.addStreamMemory = async (m) => { stored.push(m); return { changes: 1, lastInsertRowid: 1 }; };
         db.getStreamMemories = async () => [{ id: 1 }, { id: 2 }];
         db.inferStreamContentLabels = async () => {};
         db.updateStreamAiOverview = async () => {};
-        const grab = async () => { seenCalls.length = 0; heardCalls.length = 0; stored.length = 0; rolled.length = 0; return context.wantFreshFrame({ ...stream, id: stream.id + 1 }, { maxAgeSec: 0 }); };
+        db.isAiDerivationEnabled = async () => true;
+        registry.lastOfKind = async () => null;
+        registry.usedReason = async () => { if (onDedupe) await onDedupe(); return null; };
+        registry.record = async () => {};
+        pastes.createPaste = async (p) => { pasted.push(p); return { id: 1 }; };
+        const grab = async () => { seenCalls.length = 0; heardCalls.length = 0; stored.length = 0; rolled.length = 0; pasted.length = 0; return context.wantFreshFrame({ ...stream, id: stream.id + 1 }, { maxAgeSec: 0 }); };
         try {
             await setCfg({ enabled: 1, use_shared_key: 1, byo_in_ai: 0 }, {});
             assert.strictEqual(await grab(), true);
             assert.strictEqual(seenCalls.length, 1, 'unchanged: the frame goes to the site vision');
             assert.strictEqual(heardCalls.length, 1, 'unchanged: the speech is folded in');
             assert.strictEqual(stored.length, 1, 'unchanged: the memory is stored'); assert.strictEqual(rolled.length, 1, 'and rolled up');
+            assert.strictEqual(pasted.length, 1, 'unchanged: the screenshot-worthy frame is posted as a live paste');
             for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
                 await setCfg({}, {});
                 onGrab = async () => setCfg({}, change);
                 await grab(); onGrab = null;
                 assert.strictEqual(seenCalls.length, 0, `${label} while the frame is grabbed: the site vision never gets it`);
-                assert.strictEqual(heardCalls.length + stored.length + rolled.length, 0, `${label}: nothing else is sent or stored`);
+                assert.strictEqual(heardCalls.length + stored.length + rolled.length + pasted.length, 0, `${label}: nothing else is sent or stored`);
+                // Changed while the frame is converted for the vision run: the run's request is not sent.
+                await setCfg({}, {});
+                onConvert = async () => setCfg({}, change);
+                await grab(); onConvert = null;
+                assert.strictEqual(seenCalls.length, 0, `${label} while the frame is converted: OpenVibe.AI never gets it`);
+                assert.strictEqual(heardCalls.length + stored.length + rolled.length + pasted.length, 0, `${label} during the conversion: nothing else is sent or stored`);
                 await setCfg({}, {});
                 onLook = async () => setCfg({}, change);
                 await grab(); onLook = null;
                 assert.strictEqual(seenCalls.length, 1, 'the frame had left before the change');
-                assert.strictEqual(heardCalls.length + stored.length + rolled.length, 0, `${label} while the vision answers: no hearing, store, rollup or paste after it`);
+                assert.strictEqual(heardCalls.length + stored.length + rolled.length + pasted.length, 0, `${label} while the vision answers: no hearing, store, rollup or paste after it`);
+                // Changed while the live paste is deduplicated: the screenshot is not published.
+                await setCfg({}, {});
+                onDedupe = async () => setCfg({}, change);
+                await grab(); onDedupe = null;
+                assert.strictEqual(stored.length, 1, 'the memory was stored before the change');
+                assert.strictEqual(pasted.length, 0, `${label} during the paste's dedupe: the screenshot is not posted`);
             }
+            // The rollup's own run: withdrawn after its timeline reads, it is not sent.
+            rolled.length = 0;
+            assert.strictEqual(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, { guard: async () => false }), null);
+            assert.deepStrictEqual(rolled, [], 'a withdrawn rollup does not reach OpenVibe.AI');
+            assert.ok(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, { guard: async () => true }));
+            assert.deepStrictEqual(rolled, ['sent'], 'a standing one does');
             // Hearing turned off while the frame is looked at: the frame is kept, no speech is taken for it.
             await setCfg({}, {});
             onLook = async () => setCfg({}, { hear_enabled: false });
@@ -317,6 +357,90 @@ console.warn = () => {};
             vision.captureFrame = realFrame; audio.captureAudioChunk = realAudio; ai.analyzeStreamFrame = realAnalyze; ai.summarizeStreamMemories = realSummary;
             ai.streamMemoryEnabled = realMemOn; ai.transcriptionEnabled = realTx; require('../server/ai/timeline-job').timelineEnabled = realTimeline;
             db.addStreamMemory = realAdd; db.getStreamMemories = realMems; db.inferStreamContentLabels = realLabels; db.updateStreamAiOverview = realOverview;
+            llm.toVisionJpeg = realJpeg; principal.serviceHeaders = realHeaders; global.fetch = realFetch;
+            registry.lastOfKind = realLastOf; registry.usedReason = realUsed; registry.record = realRecord;
+            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive;
+        }
+    }
+
+    // ── Changed while the settings resolved: "Never", hearing off or the switch saved during the admin defaults' read
+    // (the last await of the run's own check) refuses the frame-bearing prompt; the same for a frame's own check.
+    {
+        const realSetting = db.getSetting;
+        let onAdmin = null;
+        db.getSetting = async (k) => { if (k === 'ai_viewers_default_settings_json' && onAdmin) { const f = onAdmin; onAdmin = null; await f(); } return realSetting(k); };
+        try {
+            for (const [label, change] of [['vision Never', { vision_policy: 'off' }], ['the switch on', { local_only: true }]]) {
+                await setCfg({ enabled: 1, use_shared_key: 1, byo_in_ai: 0 }, {});
+                runs.length = 0; await plan(null, ['see']);
+                assert.strictEqual(runs.length, 1, 'unchanged: the prompt with frame text goes to the site AI');
+                // Armed for the last check, the one right before the request leaves (OpenVibe.AI's client asks it then).
+                await setCfg({}, {});
+                duringRun = async () => { duringRun = null; onAdmin = async () => setCfg({}, change); };
+                runs.length = 0;
+                try { await plan(null, ['see']); } finally { duringRun = null; }
+                assert.strictEqual(runs.length, 0, `${label} saved while the admin defaults were read: the frame-bearing prompt does not leave`);
+                // And for the first check, before the budget and token awaits.
+                await setCfg({}, {});
+                onAdmin = async () => setCfg({}, change);
+                runs.length = 0; await plan(null, ['see']);
+                assert.strictEqual(runs.length, 0, `${label} saved during the first check: refused`);
+                await setCfg({}, {});
+                onAdmin = async () => setCfg({}, change);
+                assert.strictEqual(await localOnly.senseNow(U, 'see'), false, `${label} saved while a frame's check resolved its settings: refused`);
+                await setCfg({}, {});
+                assert.strictEqual(await localOnly.senseNow(U, 'see'), true, 'and unchanged it is allowed');
+            }
+        } finally { db.getSetting = realSetting; }
+    }
+
+    // ── Chat's retries: the voice is asked again before each attempt leaves, so a line Chat could not take before the
+    // switch went on is spoken by none of its retries. Only fetch and the service token are stubbed.
+    {
+        // A fresh Chat client pointed at a stub address (the preload leaves Chat unset), the shared modules kept as they are.
+        const clientPath = require.resolve('../server/chat/chat-client'); const deliveryPath = require.resolve('../server/chat/chat-delivery');
+        const keptClient = require.cache[clientPath]; const keptDelivery = require.cache[deliveryPath];
+        const keptUrl = process.env.OV_CHAT_INTERNAL_URL;
+        delete require.cache[clientPath]; delete require.cache[deliveryPath];
+        process.env.OV_CHAT_INTERNAL_URL = 'http://chat.test';
+        const realDelivery = require('../server/chat/chat-delivery');
+        const chatClient = require('../server/chat/chat-client');
+        process.env.OV_CHAT_INTERNAL_URL = keptUrl;
+        require.cache[clientPath] = keptClient; require.cache[deliveryPath] = keptDelivery;
+        const principal = require('../server/net/network-principal');
+        const realHeaders = principal.serviceHeaders; const realConfigured = principal.configured; const realFetch = global.fetch;
+        const realMessage = delivery.message;
+        const bodies = [];
+        let answer = null;
+        principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+        principal.configured = () => true;
+        chatClient._setRetryMs([0, 0, 0]);
+        global.fetch = async (url, o) => {
+            if (/\/internal\/chat\/messages$/.test(url)) bodies.push(JSON.parse(o.body));
+            const status = answer ? await answer() : 200;
+            return { status, json: async () => ({ id: 9 }) };
+        };
+        delivery.message = (m, opts) => realDelivery.message(m, opts);
+        // Chat's backoff timer is unref'd: this handle keeps the process alive while a retry waits (it never fires work).
+        const keepAlive = setInterval(() => {}, 60000);
+        try {
+            await setCfg({ enabled: 1, use_shared_key: 1, byo_in_ai: 0 }, {});
+            bodies.length = 0; let done = null; delivery.after = (v, fn) => { done = v; };
+            await poster.post({ streamId: stream.id, userId: U, settings: allOn }, bot, 'spoken'); await done;
+            assert.strictEqual(bodies.length, 1); assert.ok(bodies[0].tts, 'unchanged: Chat speaks the line');
+            // Chat is down for the first attempt; the switch goes on before the retry.
+            bodies.length = 0;
+            answer = async () => { answer = null; await setCfg({}, { local_only: true }); return 503; };
+            await poster.post({ streamId: stream.id, userId: U, settings: allOn }, bot, 'retried'); await done;
+            assert.strictEqual(bodies.length, 2, 'the line is retried');
+            assert.ok(bodies[0].tts, 'the first attempt left before the switch');
+            assert.strictEqual(bodies[1].tts, undefined, 'the retry after the switch went on carries no voice');
+            assert.strictEqual(bodies[1].message, 'retried', 'the line itself still reaches chat');
+        } finally {
+            answer = null; clearInterval(keepAlive);
+            delivery.message = realMessage; delivery.after = (v, fn) => fn(v);
+            principal.serviceHeaders = realHeaders; principal.configured = realConfigured; global.fetch = realFetch;
+            chatClient._setRetryMs(null);
         }
     }
 

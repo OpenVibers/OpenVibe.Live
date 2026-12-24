@@ -8,10 +8,10 @@
  *              switch is on, even on the person's own computer: it was built while those senses were allowed
  *   hear       context.heardBlock (the live transcript and sounds put in the context)
  *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision; its
- *              guard, senseNow, runs again in stream-memory-job before the vision call, the hearing, the store, the
- *              overview rollup and the live paste);
+ *              guard, senseNow, runs again in stream-memory-job before the vision call and inside its request after
+ *              the frame's conversion, the hearing, the store, the overview rollup and right before the live paste);
  *              with hear, context.stablePrefix (the session's AI title, overview and inferred category)
- *   voice      poster.post (Chat speaks the line)
+ *   voice      poster.post (Chat speaks the line; asked again right before each attempt of Chat's ingress, retries too)
  *   powerchat  poster.forwardToPowerChat (checked again inside powerchat-oauth.apiRequest right before each POST)
  * A sense the streamer turned off (hear_enabled false, vision_policy 'off') is out of use (inUse): the context leaves its
  * text out, so the words below can leave it unnamed.
@@ -83,6 +83,18 @@ async function _settings(userId, cfg) {
 }
 
 /**
+ * The settings resolved on cfg, and the config read once more after they resolved (getSettings awaits the admin
+ * defaults and limits): a "Never", hearing off or the switch saved during those awaits is in the second read, so the
+ * answer is the settings only while both reads are the same row; a changed row or a failed read is null (refuse).
+ */
+async function _settingsStill(userId, cfg) {
+    const settings = await _settings(userId, cfg);
+    if (!settings) return null;
+    const again = await _read(userId);
+    return again && JSON.stringify(again) === JSON.stringify(cfg) ? settings : null;
+}
+
+/**
  * A model run: with the switch on, only on the person's own credential while their AI source is their computer, and
  * only when the prompt carries no step that may not leave (carries: the step keys whose data is in the input). With
  * the switch on or off, a sense the streamer has turned off since the prompt was built (vision Never, hearing off) is
@@ -99,7 +111,7 @@ async function allowsRunNow(userId, ownCredential, carries = null) {
         if (!keys.every((key) => allows(key, cfg))) return false;
     }
     if (!keys.length) return true;
-    const settings = await _settings(userId, cfg);
+    const settings = await _settingsStill(userId, cfg);
     return !!settings && keys.every((key) => inUse(key, settings));
 }
 
@@ -111,7 +123,7 @@ async function senseNow(userId, key) {
     if (userId == null) return true;
     const cfg = await _read(userId);
     if (!allows(key, cfg)) return false;
-    const settings = await _settings(userId, cfg);
+    const settings = await _settingsStill(userId, cfg);
     return !!settings && inUse(key, settings);
 }
 

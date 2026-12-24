@@ -98,7 +98,8 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     if (!image) return;
 
     if (!await may('see')) return;
-    const r = await ai.analyzeStreamFrame(image);
+    // Checked again inside the run, right before the request leaves (after the frame's conversion).
+    const r = await ai.analyzeStreamFrame(image, guard ? { guard: () => may('see') } : {});
     if (!r || !r.description) return;
 
     const startedMs = stream.started_at ? new Date(String(stream.started_at).replace(' ', 'T') + 'Z').getTime() : Date.now();
@@ -185,7 +186,7 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
             const stale = (now - last.at) >= SUMMARY_MAX_AGE_MS;
             if (memories.length > 1 && (!last.at || grew || stale)) {
                 if (!await may('see')) return;
-                const summary = await ai.summarizeStreamMemories(memories, stream.id);
+                const summary = await ai.summarizeStreamMemories(memories, stream.id, guard ? { guard: () => may('see') } : {});
                 if (summary && summary.overview) {
                     await db.updateStreamAiOverview(stream.id, summary.overview);
                     if (summary.category) await db.setStreamAiCategory(stream.id, summary.category, summary.tags);
@@ -201,11 +202,13 @@ async function _analyzeOne(stream, { allowFfmpeg = true, reason = 'periodic', gu
     // Live paste: when the vision model flags THIS frame as screenshot-worthy, post it as an image
     // paste right now (no extra AI call — the caption came with the memory). Rate-limited per stream
     // and deduped through the shared moment registry so the paste job / clip job never re-use it.
-    try { if (await may('see')) await _maybeLivePaste(stream, image, r, offset); } catch (e) { console.warn('[AI] live paste:', e.message); }
+    try { if (await may('see')) await _maybeLivePaste(stream, image, r, offset, { may }); } catch (e) { console.warn('[AI] live paste:', e.message); }
 }
 
 const LIVE_PASTE_MIN_GAP_MS = 90 * 60 * 1000;
-async function _maybeLivePaste(stream, image, r, offset) {
+// may(step): the capture's guard; asked again right before the paste is published (the dedupe, darkness and name
+// lookups await first), so a frame withdrawn while they ran is never posted.
+async function _maybeLivePaste(stream, image, r, offset, { may = null } = {}) {
     if (!r || !r.worthy || !r.title || !image) return;
     try { if (String(await db.getSetting('ai_live_pastes_enabled') ?? 'true') === 'false') return; } catch { /* default on */ }
     // A channel that turned AI Moments off (channels.ai_derivation_enabled) gets no "caught live" pastes.
@@ -225,6 +228,7 @@ async function _maybeLivePaste(stream, image, r, offset) {
     const desc = r.description;
     const title = moments.publicTitle ? moments.publicTitle(r.title, { title: stream.title, username }, offset, desc) : r.title.slice(0, 80);
     let base = 'https://openvibe.live'; try { const c = require('../config'); base = String(c.baseUrl || c.publicUrl || base).replace(/\/$/, ''); } catch { /* */ }
+    if (may && !await may('see')) return;
     // AI output is never filed under a person (roadmap 33): origin 'ai', the stream rides along as its source.
     const paste = await require('../pastes-client').createPaste({
         slug: moments.makeSlug ? moments.makeSlug() : undefined, user_id: stream.user_id,
