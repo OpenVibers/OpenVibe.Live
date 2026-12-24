@@ -18,6 +18,7 @@ const { commentCount } = require('./comments');
 const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('./source-revision');
+const { spreadPage } = require('./clip-spread');
 
 const router = express.Router();
 
@@ -28,11 +29,26 @@ function clipNotFound(res) {
 
 /**
  * A refusal on a clip the caller may not act on: 403 when they can see it anyway, the
- * missing-clip 404 when it is private to them (a 403 would confirm that it exists).
+ * missing-clip 404 when it is private to them (a 403 would confirm that it exists). `unknown`: whose channel the clip is
+ * from could not be read (Media or a record of ours is away), so neither yes nor no is known: nothing is done, and it says so.
  */
-async function refuse(req, res, clip, message) {
+async function refuse(req, res, clip, message, unknown = false) {
     if (!await access.canView(req.user, clip)) return clipNotFound(res);
+    if (unknown) return res.status(409).json({ error: 'Whose channel this clip is from could not be checked just now. Nothing was changed: try again in a moment.', code: 'channel_unknown' });
     return res.status(403).json({ error: message });
+}
+
+/**
+ * The clip editor's Save and Delete, and its title-only prompt, name the account that pressed Clip
+ * (X-OV-Expected-Account, public/js/clip-editor.js): when the request now signs in as another one (accounts switched
+ * in another tab, or a token refresh brought another), it is refused before anything is read or written. A caller
+ * that does not send the header (an API client) is unchanged.
+ */
+function otherAccount(req, res) {
+    const expected = req.get('X-OV-Expected-Account');
+    if (expected === undefined || String(req.user.id) === expected) return false;
+    res.status(409).json({ error: 'You changed accounts since opening this clip: nothing was changed', code: 'account_changed' });
+    return true;
 }
 
 /** An auto-clip: cut by Live's auto-clip job (Media's auto_generated), not by a person. */
@@ -114,12 +130,30 @@ async function signedPlayback(clip) {
 // The clipped channel's owner (Live user id), from the canonical resolver (server/lineage): the
 // clip's stream, else its VOD's lineage; null when neither answers or Media is down. Kept to those
 // two links as before, so the channel Media recorded on the clip (legacy_metadata) does not decide
-// here; the clipper (clip.user_id) and display names never do.
-async function clipChannelOwnerId(clip) {
-    if (!clip || clip.id == null) return null;
+// here; the clipper (clip.user_id) and display names never do. `unknown`: the lookup itself failed (Media down, records that
+// disagree), which is not "no channel": what only the clip of nobody's channel allows must not follow from it.
+async function clipChannel(clip) {
+    if (!clip || clip.id == null) return { ownerId: null, unknown: false };
     const r = await lineage.resolveOwner({ clip_id: String(clip.id) }, { records: { clip }, rules: ['stream_lookup', 'vod_parent'] });
     if (r.status !== 'resolved') await require('../lineage/unresolved').record({ clip_id: String(clip.id) }, r, 'live:clip-owner');
-    return r.status === 'resolved' ? r.userId : null;
+    return r.status === 'resolved' ? { ownerId: r.userId, unknown: false } : { ownerId: null, unknown: r.reason !== 'not_found' };
+}
+async function clipChannelOwnerId(clip) { return (await clipChannel(clip)).ownerId; }
+
+/**
+ * What a clip's maker may do on their own say when no stream or recording names its channel any more. A clip of nobody's
+ * channel is its maker's. But the channel Media wrote on the clip when it was made still stands when its recording is
+ * deleted: it gives nobody a right here, and its rule for makers goes on (clips_allow_creator_delete; never the visibility).
+ */
+async function recordedChannel(clip) {
+    const id = parseInt(clip.channel_user_id, 10);
+    return id && id !== Number(clip.user_id) ? await db.getChannelByUserId(id) : null;
+}
+
+/** Whose channel the clip is of, for what staff may not touch (an owner's): also when only Media's own record names it. */
+async function channelPerson(clip, ownerId) {
+    const id = ownerId || parseInt(clip.channel_user_id, 10);
+    return id ? await db.getUserById(id) : null;
 }
 
 async function canActorModerateClip(actor, clip) {
@@ -129,25 +163,54 @@ async function canActorModerateClip(actor, clip) {
     if (ownerId && actor.id === ownerId) return true;
     if (ownerId) { const ch = await db.getChannelByUserId(ownerId); if (ch && await permissions.isChannelMod(actor, ch.id)) return true; }
     const clipOwner = clip.user_id ? await db.getUserById(clip.user_id) : null;
-    const streamOwner = ownerId ? await db.getUserById(ownerId) : null;
+    const streamOwner = await channelPerson(clip, ownerId);
     return permissions.canModerateContentOwner(actor, clipOwner) &&
            permissions.canModerateContentOwner(actor, streamOwner);
 }
 
-async function canActorDeleteClip(actor, clip) {
-    if (!actor || !clip) return false;
-    const ownerId = await clipChannelOwnerId(clip);
+/**
+ * Whether `actor` may delete the clip, cut footage from it or cut it again: 'yes', 'no', or 'unknown' when the clip's channel
+ * could not be read. A clip's maker may on a channel that lets makers delete their clips, and when the clip has no channel;
+ * a failed lookup must not pass for the second (review of #1709, 12-23), nor hide from staff that it is an owner's channel.
+ */
+async function deleteRight(actor, clip) {
+    if (!actor || !clip) return 'no';
+    const { ownerId, unknown } = await clipChannel(clip);
+    if (unknown && !permissions.isOwner(actor)) return 'unknown';
+    return await mayDelete(actor, clip, ownerId) ? 'yes' : 'no';
+}
+async function canActorDeleteClip(actor, clip) { return await deleteRight(actor, clip) === 'yes'; }
+
+async function mayDelete(actor, clip, ownerId) {
     if (ownerId && actor.id === ownerId) return true;
-    if (!ownerId && actor.id === clip.user_id) return true;
+    if (!ownerId && actor.id === clip.user_id) { const ch = await recordedChannel(clip); if (!ch || ch.clips_allow_creator_delete) return true; }
     if (ownerId) {
         const ch = await db.getChannelByUserId(ownerId);
         if (ch && await permissions.isChannelMod(actor, ch.id)) return true;
         if (actor.id === clip.user_id && ch && ch.clips_allow_creator_delete) return true;
     }
     const clipOwner = clip.user_id ? await db.getUserById(clip.user_id) : null;
-    const streamOwner = ownerId ? await db.getUserById(ownerId) : null;
+    const streamOwner = await channelPerson(clip, ownerId);
     return permissions.canModerateContentOwner(actor, clipOwner) &&
            permissions.canModerateContentOwner(actor, streamOwner);
+}
+
+/**
+ * Who may set the clip's visibility: the channel's owner and mods, staff. Not the clipper: a viewer's clip inherits the
+ * channel's default visibility, and whoever made it must not override the streamer's choice, unless it is of no channel.
+ * 'yes', 'no', or 'unknown' like deleteRight.
+ */
+async function visibilityRight(actor, clip) {
+    if (!actor || !clip) return 'no';
+    const { ownerId, unknown } = await clipChannel(clip);
+    if (unknown && !permissions.isOwner(actor)) return 'unknown';
+    if (ownerId) {
+        if (actor.id === ownerId) return 'yes';
+        const ch = await db.getChannelByUserId(ownerId);
+        if (ch && await permissions.isChannelMod(actor, ch.id)) return 'yes';
+    }
+    if (actor.id !== clip.user_id) return await canActorModerateClip(actor, clip) ? 'yes' : 'no';
+    return !ownerId && !await recordedChannel(clip) ? 'yes' : 'no';
 }
 
 // ── My clips / my streams' clips ─────────────────────────────
@@ -221,7 +284,10 @@ router.get('/', async (req, res) => {
             const u = await db.getUserByUsername(username);
             q.channel_user_id = u ? u.id : -1;
         }
-        const out = await media.listClips(q);
+        // ?spread=recording (the home's Recent Clips): no more than two clips of one recording in the first eight (./clip-spread.js).
+        const spread = q.spread === 'recording';
+        delete q.spread;
+        const out = spread ? await spreadPage((query) => media.listClips(query), q, q.offset, q.limit) : await media.listClips(q);
         const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).map(withUserFields))).map((c) => takeViews(c));
         res.json({
             clips,
@@ -455,6 +521,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
 // ── Title / visibility / bulk / delete ───────────────────────
 router.put('/:id/title', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
     try {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
@@ -495,17 +562,8 @@ router.put('/:id/visibility', requireAuth, async (req, res) => {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
         if (!clip) return res.status(404).json({ error: 'Clip not found' });
-        // Not the clipper: a viewer's clip inherits the channel's default visibility, and whoever made it
-        // must not be able to override the streamer's choice. Channel owner, channel mods, staff.
-        const ownerId = await clipChannelOwnerId(clip);
-        let canByChannel = false;
-        if (ownerId) {
-            if (req.user.id === ownerId) canByChannel = true;
-            else { const ch = await db.getChannelByUserId(ownerId); if (ch) canByChannel = await permissions.isChannelMod(req.user, ch.id); }
-        }
-        const canByStaff = !canByChannel && req.user.id !== clip.user_id && await canActorModerateClip(req.user, clip);
-        const ownClipNoChannel = !ownerId && req.user.id === clip.user_id;
-        if (!(canByChannel || canByStaff || ownClipNoChannel)) return await refuse(req, res, clip, 'Only the streamer can change clip visibility');
+        const right = await visibilityRight(req.user, clip);
+        if (right !== 'yes') return await refuse(req, res, clip, 'Only the streamer can change clip visibility', right === 'unknown');
         if (req.body.visibility !== undefined) {
             await media.updateClip(clip.id, { visibility: req.body.visibility });
             return res.json({ message: `Clip is now ${req.body.visibility}`, visibility: req.body.visibility, is_public: req.body.visibility === 'public' ? 1 : 0 });
@@ -529,7 +587,7 @@ router.post('/bulk', requireAuth, async (req, res) => {
             if (!id) { skipped++; continue; }
             let clip = null;
             try { clip = await media.getClip(id); } catch { /* */ }
-            const allowed = clip && (action === 'delete' ? await canActorDeleteClip(req.user, clip) : await canActorModerateClip(req.user, clip));
+            const allowed = clip && await (action === 'delete' ? deleteRight : visibilityRight)(req.user, clip) === 'yes';
             if (!allowed) { skipped++; continue; }
             try {
                 if (action === 'delete') { await media.deleteClip(id); await purge.afterDelete('clip', id); }
@@ -544,11 +602,13 @@ router.post('/bulk', requireAuth, async (req, res) => {
 });
 
 router.delete('/:id', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
     try {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
         if (!clip) return res.status(404).json({ error: 'Clip not found' });
-        if (!(await canActorDeleteClip(req.user, clip))) return await refuse(req, res, clip, 'Not authorized to delete this clip');
+        const right = await deleteRight(req.user, clip);
+        if (right !== 'yes') return await refuse(req, res, clip, 'Not authorized to delete this clip', right === 'unknown');
         await media.deleteClip(clip.id);
         await purge.afterDelete('clip', clip.id);
         res.json({ message: 'Clip deleted' });
@@ -558,16 +618,18 @@ router.delete('/:id', requireAuth, async (req, res) => {
 });
 
 /**
- * The clip editor's Save (trim & name a clip just made): the title, then, when the kept part is not the whole clip,
- * Media narrows the clip in place and cuts it again from its source (Media's POST /clips/:id/trim): the same id, so
- * its links, comments and chat announcement stay. Saving the title (the whole clip kept) is the title's rule: whoever
+ * The clip editor's Save (trim & name a clip just made): when the kept part is not the whole clip, Media narrows the clip
+ * in place and cuts it again from its source (Media's POST /clips/:id/trim): the same id, so its links, comments and chat
+ * announcement stay. Then the title: a trim Media refuses leaves the clip as it was, title included, and one it took is
+ * answered as taken even when the title could not be written (title_saved: false, or null when that is not known). Saving the title (the whole clip kept) is the title's rule: whoever
  * made the clip, the channel's streamer and mods, staff. Cutting footage away is the delete rule: a clip's maker on a
  * channel that does not let makers delete their clips (clips_allow_creator_delete) cannot trim it down to a second
  * either, and is refused before anything is written.
- *   body { start, end, title? }, seconds into the clip → { id, title, unchanged, status, job_id }; a job_id is the cut
+ *   body { start, end, title? }, seconds into the clip → { id, title, title_saved, unchanged, status, job_id }; a job_id is the cut
  *   the editor follows (GET /api/clips/:id/job).
  */
 router.post('/:id/trim', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
     try {
         if (!/^\d+$/.test(req.params.id)) return clipNotFound(res);
         let clip;
@@ -582,16 +644,25 @@ router.post('/:id/trim', requireAuth, async (req, res) => {
         const len = Number(clip.duration_seconds ?? clip.duration) || 0;
         const whole = start < 0.05 && Math.min(end, len) > len - 0.05;
         if (!whole) {
-            if (!(await canActorDeleteClip(req.user, clip))) return await refuse(req, res, clip, 'This channel does not let clip makers cut footage from their clips');
+            const right = await deleteRight(req.user, clip);
+            if (right !== 'yes') return await refuse(req, res, clip, 'This channel does not let clip makers cut footage from their clips', right === 'unknown');
             // A clip older than clip_ai_state.ai_window gets its current window recorded now, so the trimmed clip's
             // clip.ready is told apart from it and its old overview and transcript go (outcomes.js).
             try { await db.setClipAiWindow(clip.id, db.clipAiWindow(clip), { seedOnly: true }); } catch { /* best effort */ }
         }
-        if (title && title !== clip.title) await media.updateClip(clip.id, { title });
         const out = await media.trimClip(clip.id, { start_s: start, end_s: end });
+        let named = true;
+        if (title && title !== clip.title) {
+            try { await media.updateClip(clip.id, { title }); }
+            catch (err) {
+                if (whole) throw err;
+                // The answer may be what was lost, not the title: Media is asked what the clip is called now (null: nobody knows).
+                try { named = (await media.getClip(clip.id)).title === title; } catch { named = null; }
+            }
+        }
         // A pending chat announcement goes out now with the title (after the cut, when there is one).
-        if (title) { try { await require('./clip-notify').bumpClipNotifyNow(clip.id); } catch { /* */ } }
-        res.json({ id: clip.id, title: title || clip.title, unchanged: !!out?.unchanged, status: out?.status || 'ready', job_id: out?.job_id || null });
+        if (title && named) { try { await require('./clip-notify').bumpClipNotifyNow(clip.id); } catch { /* */ } }
+        res.json({ id: clip.id, title: (named && title) || clip.title, title_saved: named, unchanged: !!out?.unchanged, status: out?.status || 'ready', job_id: out?.job_id || null });
     } catch (err) {
         mediaErr(res, err, 'Failed to save clip');
     }
@@ -607,7 +678,8 @@ router.post('/:id/recut', requireAuth, async (req, res) => {
         let clip;
         try { clip = await media.getClip(req.params.id); } catch (err) { return mediaErr(res, err, 'Clip not found'); }
         if (!clip) return res.status(404).json({ error: 'Clip not found' });
-        if (!(await canActorDeleteClip(req.user, clip))) return await refuse(req, res, clip, 'Not authorized to re-cut this clip');
+        const right = await deleteRight(req.user, clip);
+        if (right !== 'yes') return await refuse(req, res, clip, 'Not authorized to re-cut this clip', right === 'unknown');
         const out = await media.recutClip(clip.id);
         res.json({ message: 'Re-cutting clip', status: out?.status || 'processing', job_id: out?.job_id || null });
     } catch (err) {
@@ -645,3 +717,4 @@ router.get('/:id/job', requireAuth, async (req, res) => {
 
 module.exports = router;
 module.exports._internals = { clipChannelOwnerId };
+module.exports.rights = { deleteRight, visibilityRight };   // the bulk routes of a person's own media (vods.js) ask the same
