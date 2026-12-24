@@ -395,7 +395,7 @@ router.get('/featured', async (req, res) => {
                 LEFT JOIN shares sh ON sh.service = 'live' AND sh.kind = 'rundown-episode' AND sh.resource_id = CAST(g.stream_id AS text)
                 LEFT JOIN rundown_visibility v ON v.stream_id = g.stream_id
                 WHERE g.stream_id = ? AND g.status = 'live' AND t.status = 'live'
-                  AND COALESCE(sh.audience, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
+                  AND COALESCE(sh.audience, ${require('../rundown/visibility').DEFAULT_SQL('g.user_id')}, 'public') = 'public' AND COALESCE(v.vod_audience, 'public') = 'public'
                 ORDER BY g.start_sec DESC, g.id DESC LIMIT 1`, [pick.id]);
             if (t && t.title) topic = { slug: t.slug || null, title: String(t.title).slice(0, 160) };
         } catch { /* no Rundown topic is fine */ }
