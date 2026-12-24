@@ -414,6 +414,30 @@ const waitFor = async (pred, what, ms = 3000) => {
         assert.strictEqual(Number(pageRows.find((r) => r.id === streamId).broadcast_id), broadcastRoot, 'paged stream projection also carries broadcast_id');
         const active = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows;
         assert.ok(active.some((r) => r.id === streamId && r.is_live === 1 && Number(r.broadcast_id) === broadcastRoot));
+        // Unlisted (OpenVibe.Live#1884): every stream is still answered (rooms, relays and read aloud need it), and each
+        // row says whether its slot is unlisted, so Chat's public places can leave it out. A stream on no slot is listed.
+        {
+            assert.strictEqual(s.stream.unlisted, 0, 'a stream on no slot is listed');
+            const hider = await mkUser('hider', 'streamer');
+            const slot = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'quiet', 'Quiet', 'sk_quiet') RETURNING id", [hider])).lastInsertRowid);
+            const hidden = Number((await db.createStream({ user_id: hider, managed_stream_id: slot, title: 'By link only' })).lastInsertRowid);
+            const read = async () => {
+                const one = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+                const page = (await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0];
+                const live = (await call('GET', '/internal/chat-context/streams/active', { token: READ })).body.rows.find((r) => r.id === hidden);
+                const ms = (await call('GET', `/internal/chat-context/managed-streams?after_id=${slot - 1}&limit=1`, { token: READ })).body.rows[0];
+                assert.ok(live, 'an unlisted stream stays in the live rows: its room and relays keep working');
+                assert.ok(!('stream_key' in ms), 'the slot projection carries no stream key');
+                return [one.stream.unlisted, one.managed_stream.unlisted, page.unlisted, live.unlisted, ms.unlisted];
+            };
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'a listed slot reads 0 everywhere');
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [1, 1, 1, 1, 1], 'the slot switched to unlisted reads 1 at once, on the stream it already runs too');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${streamId}`, { token: READ })).body.stream.unlisted, 0, 'another slot is untouched');
+            await db.run('UPDATE managed_streams SET unlisted = false WHERE id = ?', [slot]);
+            assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'switched back, it is listed again');
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [hidden]);
+        }
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them
         // locally; Live answers only the channel row and the language it owns.
