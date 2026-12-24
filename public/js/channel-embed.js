@@ -79,7 +79,7 @@
     const load = async () => {
         const n = ++asked;
         try {
-            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1`);
+            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1${wantSource || wantSlot ? `&slot=${encodeURIComponent(wantSource || wantSlot)}` : ''}`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
             if (n < shown) return;

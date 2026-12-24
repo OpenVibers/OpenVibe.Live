@@ -32,6 +32,7 @@ const _inflight = new Map(); // streamId → Promise
  * site's AI under their daily cap or on their own key, not the site's stream-memory budget).
  */
 async function captureMemoryNow(stream, { allowFfmpeg = true, reason = 'manual', meter = null } = {}) {
+    if (stream && stream.unlisted) return false;   // nobody pays for looking at an unlisted stream (migration 0078)
     if (!stream || !stream.id) return Promise.resolve(false);
     if (!await ai.streamMemoryEnabled()) return Promise.resolve(false);
     // A payer's guard is its admission (12-21: a look the AI viewers asked for went on after Pause, Stop or Kill): it
@@ -289,7 +290,7 @@ const _captures = require('../utils/limit')('stream-memory-capture', 2);
 async function tick() {
     if (!await ai.streamMemoryEnabled()) return;
     let streams = [];
-    try { streams = await db.getLiveStreams() || []; } catch { return; }
+    try { streams = await db.getListedStreams() || []; } catch { return; }
     const intervalMs = await ai.captureIntervalSec() * 1000;
     const now = Date.now();
     for (const stream of streams) {

@@ -6200,7 +6200,7 @@ function _stopViewerPlacesPoll() {
 async function _pollViewerPlaces() {
     if (!currentUser || document.hidden) return;
     try {
-        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1`);
+        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1&mine=1`);
         const live = (data.streams || []).filter((s) => s && s.is_live);
         // The streams this page sends; a stream from OBS (or another device) is not in it, and then all of yours count.
         const here = live.filter((s) => broadcastState.streams.has(s.id));

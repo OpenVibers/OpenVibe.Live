@@ -129,7 +129,7 @@ async function buildSitemap(liveStreams = []) {
     return seo.sitemapXml(urls);
 }
 async function sitemapHandler(req, res) {
-    const liveStreams = await db.getLiveStreams();
+    const liveStreams = await db.getListedStreams();
     const liveSignature = liveStreams.filter(s => s && s.is_live && !s.is_nsfw).map(s => `${s.id}:${s.started_at}`).sort().join('|');
     const liveChanged = liveSignature !== _sitemapLiveSignature;
     if (!_sitemap || (Date.now() - _sitemapAt) > SITEMAP_TTL_MS || liveChanged) {
