@@ -40,6 +40,8 @@ async function main() {
     };
     if (mode !== 'threads') {
         const app = express();
+        // Frames also leave with a hidden recording (media-proxy/hidden-streams.js): this owner has none in Media.
+        require('../server/media-client').listVods = async () => ({ vods: [] });
         app.use('/data/ai-moments', require('../server/ai/moment-frames').createRoutes({db, media:{}}));
         server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
         const request = (url, options) => fetch('http://127.0.0.1:' + server.address().port + url, options);

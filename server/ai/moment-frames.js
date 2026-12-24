@@ -61,7 +61,9 @@ async function currentHeroFrame({ db, media }, url, vodId, { read = false, timeo
     } catch { return null; }
 }
 
-function createRoutes({ db, media }) {
+// hidden: media-proxy/hidden-streams.js. A stream's frames leave with its recording (private, deleted, taken down),
+// and when that cannot be known now (Media silent) nothing is shown.
+function createRoutes({ db, media, hidden = require('../media-proxy/hidden-streams') }) {
     const router = express.Router();
     // No general static mount. Even a prepared JPEG with a known name is invisible
     // until its exact committed pointer exists, and after that pointer retires.
@@ -79,6 +81,7 @@ function createRoutes({ db, media }) {
             }
             const bytes = await fs.promises.readFile(path.join(frameRoot(), group, file));
             if (!await db.canReadStreamMemoryFrame(id, url)) return missing();
+            if (await hidden.isHidden(id).catch(() => true)) return missing();
             return res.type('image/jpeg').send(bytes);
         } catch { return missing(); }
     });

@@ -766,6 +766,8 @@ app.use('/fragments', assets.versionedStatic('/fragments'), express.static(path.
 // /clip/<id> 301 there, mounted before SEO so crawlers and people get the same redirect and one canonical page.
 require('./web/paste-handover').register(app);
 require('./web/video-handover').register(app);
+// Pages that moved to another OpenVibe site (/how-it-works, /how-openvibe-works, /feed → OpenVibe.Network).
+require('./web/moved-pages').register(app);
 app.use(require('./auth/usernames').channelGuard);
 try { require('./seo').register(app); } catch (e) { console.warn('[SEO] not registered:', e.message); }
 // The menu's network cards (frame.menu-card@1): the "Live now" rail every site's Frame can show. Public, CORS *,
@@ -814,7 +816,8 @@ app.use('/media', express.static(paths.data('media'), {
     setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
 }));
 
-// AI moment frames are eligible only while their exact thumbnail is published.
+// AI moment frames are eligible only while their exact thumbnail is published, and a stream's frames leave with its
+// recording (media-proxy/hidden-streams.js). Every answer is private, no-store: no cache keeps one after it goes.
 app.use('/data/ai-moments', require('./ai/moment-frames').createRoutes({ db, media: require('./media-client') }));
 
 // OpenVibe.Media → Live outcomes (vod.ready / clip.ready …): the OpenVibe.Events delivery of
