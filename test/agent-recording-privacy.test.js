@@ -94,6 +94,29 @@ async function check(name, fn) {
             assert.strictEqual(await db.resolveStreamClipVisibility({ user_id: 1, managed_stream_id: slot.lastInsertRowid }), 'private');
         } finally { await db.run('ALTER TABLE agent_streams_away RENAME TO agent_streams'); }
     });
+    await check('strict (the AI frame gate): a failed lookup throws, and a private agent stream still answers private', async () => {
+        // ai/frame-visibility.js asks with { strict: true } and sends no picture when it throws; the agent rule must
+        // not swallow that throw into an answer, and must answer private there as everywhere else.
+        const agent = await agentOf('private');
+        const stream = { user_id: 1, managed_stream_id: agent.managed_stream_id };
+        assert.strictEqual(await db.resolveStreamVodVisibility(stream, { strict: true }), 'private');
+        await db.run('ALTER TABLE agent_streams RENAME TO agent_streams_away');
+        try {
+            await assert.rejects(() => db.resolveStreamVodVisibility(stream, { strict: true }), 'strict throws on a failed lookup');
+            assert.strictEqual(await db.resolveStreamVodVisibility(stream), 'private', 'not strict: private, not public');
+        } finally { await db.run('ALTER TABLE agent_streams_away RENAME TO agent_streams'); }
+        // The live frame gate, before any recording exists: what it will be made as decides.
+        const frames = require('../server/ai/frame-visibility');
+        const listVods = media.listVods;
+        media.listVods = async () => [];
+        try {
+            const live = { ...stream, id: await sessionOf(agent) };
+            assert.strictEqual(await frames.streamNow(live), 'hidden', 'no frame of a private agent stream goes');
+            await db.run('ALTER TABLE agent_streams RENAME TO agent_streams_away');
+            try { assert.strictEqual(await frames.streamNow(live), 'unknown', 'an unreadable stream is no answer'); }
+            finally { await db.run('ALTER TABLE agent_streams_away RENAME TO agent_streams'); }
+        } finally { media.listVods = listVods; }
+    });
 
     quiet('agent recording privacy: the owner turns a public stream private');
     await check('every part, the part recording now and the card\'s recording go private; public again widens nothing', async () => {
@@ -257,6 +280,9 @@ async function check(name, fn) {
         const held = [];
         media.updateVod = (id, fields) => new Promise((ok) => held.push(() => { changes.push([String(id), fields.visibility]); ok({}); }));
         privacy._setWaitMs(0);
+        // The switch's wait timer is unref'd (it never holds a process up), and Media's calls are held here: with no
+        // server listening, nothing would keep this process alive until that 0 ms timer fires. Production's server does.
+        const alive = setInterval(() => {}, 60000);
         try {
             const next = await service.setVisibility(await service.getByManagedStreamId(agent.managed_stream_id), 'private');
             assert.strictEqual(next.visibility, 'private');
@@ -265,7 +291,7 @@ async function check(name, fn) {
             let finished = false;
             privacy._settled().then(() => { finished = true; });
             while (!finished) { if (held.length) held.shift()(); await new Promise((ok) => setImmediate(ok)); }
-        } finally { media.updateVod = updateVod; privacy._setWaitMs(null); }
+        } finally { clearInterval(alive); media.updateVod = updateVod; privacy._setWaitMs(null); }
         assert.deepStrictEqual(changes.map((c) => c[0]).sort(), ['990', '991', '992']);
         assert.ok(!await privacy.isPending(agent.managed_stream_id));
     });
