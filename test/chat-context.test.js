@@ -437,6 +437,18 @@ const waitFor = async (pred, what, ms = 3000) => {
             await db.run('UPDATE managed_streams SET unlisted = false WHERE id = ?', [slot]);
             assert.deepStrictEqual(await read(), [0, 0, 0, 0, 0], 'switched back, it is listed again');
             await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [hidden]);
+            // The slot deleted while unlisted (migration 0079): its past session stays unlisted, it does not come back as
+            // listed; a listed slot deleted leaves its session listed.
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]);
+            const open = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (?, 'open', 'Open', 'sk_open') RETURNING id", [hider])).lastInsertRowid);
+            const shown = Number((await db.createStream({ user_id: hider, managed_stream_id: open, title: 'For all' })).lastInsertRowid);
+            await db.run("UPDATE streams SET is_live = 0, ended_at = datetime('now', '-1 hour') WHERE id = ?", [shown]);
+            await db.deleteManagedStream(slot, hider); await db.deleteManagedStream(open, hider);
+            const gone = (await call('GET', `/internal/chat-context/streams/${hidden}`, { token: READ })).body;
+            assert.deepStrictEqual([gone.stream.managed_stream_id, gone.managed_stream], [null, null], 'the slot is gone');
+            assert.strictEqual(gone.stream.unlisted, 1, 'a deleted unlisted slot leaves its session unlisted');
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams?after_id=${hidden - 1}&limit=1`, { token: READ })).body.rows[0].unlisted, 1);
+            assert.strictEqual((await call('GET', `/internal/chat-context/streams/${shown}`, { token: READ })).body.stream.unlisted, 0, 'a deleted listed slot leaves its session listed');
         }
         const policy = (await call('GET', `/internal/chat-context/channels/${channel.id}/policy`, { token: READ })).body;
         // OpenVibe.Chat owns channel_moderation_settings/channel_moderators (roadmap T3) and reads them

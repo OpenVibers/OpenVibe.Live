@@ -271,7 +271,7 @@ async function getLiveStreams() {
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
-               ms.browser_mode, ms.streaming_method, COALESCE(ms.unlisted, false) AS unlisted,
+               ms.browser_mode, ms.streaming_method, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
                EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live') AS openre_live
         FROM streams s
         JOIN users u ON s.user_id = u.id
@@ -287,9 +287,9 @@ async function getLiveStreams() {
  * getListedStreams(). listedSql is the same rule for a query of its own: `alias` is the streams table's alias there.
  */
 async function getListedStreams() { return (await module.exports.getLiveStreams()).filter((s) => !s.unlisted); }
-const listedSql = (alias) => `NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted)`;
+const listedSql = (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted))`;
 async function isStreamUnlisted(streamId) {
-    return Boolean(await get('SELECT 1 FROM streams s JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND ms.unlisted', [streamId]));
+    return Boolean(await get('SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [streamId]));
 }
 /**
  * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
@@ -342,7 +342,7 @@ async function getStreamById(id) {
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.protocol AS managed_stream_protocol,
-               COALESCE(ms.unlisted, false) AS unlisted
+               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -383,7 +383,7 @@ async function getLiveStreamsByUserId(userId) {
                    WHERE l.service = 'network' AND l.user_id = s.user_id HAVING count(*) = 1) AS creator_subject_id, ${SHOWN_CATEGORY_SQL} AS category, s.category AS chosen_category, ${CATEGORY_INFERRED_SQL} AS category_inferred, u.username, u.display_name, u.avatar_url, u.profile_color,
                ms.slug AS managed_stream_slug, ms.stream_key AS managed_stream_key,
                ms.title AS managed_stream_title, ms.bot_attach AS managed_stream_bot_attach,
-               COALESCE(ms.unlisted, false) AS unlisted
+               (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted
         FROM streams s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN managed_streams ms ON s.managed_stream_id = ms.id
@@ -2114,8 +2114,10 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 }
 
 async function deleteManagedStream(managedStreamId, userId) {
-    // Unlink sessions first (don't delete them — they're historical)
-    await run('UPDATE streams SET managed_stream_id = NULL WHERE managed_stream_id = ?', [managedStreamId]);
+    // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
+    // (migration 0079): without the slot they would read as listed and come back onto the lists.
+    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ms.unlisted FROM managed_streams ms WHERE ms.id = ?), false),
+        managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
     return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
 }
 

@@ -55,8 +55,9 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
 // broadcast_id joins resumed stream parts into one broadcast; Chat's event chain needs it.
-// unlisted (1/0, migration 0078) is the slot's switch, read fresh on every row: the rooms, relays and read aloud keep
-// every stream, and Chat's public places (the count, the cards, the room list, its page, llms.txt) leave out a 1.
+// unlisted (1/0, migration 0078) is the slot's switch, read fresh on every row, and kept on its sessions when an unlisted
+// slot is deleted (0079): the rooms, relays and read aloud keep every stream, and Chat's public places (the count, the
+// cards, the room list, its page, llms.txt) leave out a 1.
 const STREAM_SQL = `SELECT id, user_id, channel_id, managed_stream_id, broadcast_id, title, is_live, started_at, ended_at, created_at,
         CASE WHEN ${db.listedSql('streams')} THEN 0 ELSE 1 END AS unlisted FROM streams`;
 const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at, CASE WHEN unlisted THEN 1 ELSE 0 END AS unlisted FROM managed_streams';
