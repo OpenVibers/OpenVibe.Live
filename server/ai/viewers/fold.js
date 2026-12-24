@@ -108,7 +108,7 @@ async function foldAll(worker, { provider = null, guard = null } = {}) {
             memory: pastStreams.memoryWithHistory(e.state.trustedMemory, past),
             lines: e.lines.map(l => clip(l, 400)).slice(-20),
         })),
-    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: allowed });
+    }, { provider, ownerUserId: worker.userId, kind: 'ai_viewers_fold', role: 'summary', guard: allowed, carries: [] });
     if (!r || !await allowed()) return null;
     const out = r.output;
     if (!out || !Array.isArray(out.memories)) return null;

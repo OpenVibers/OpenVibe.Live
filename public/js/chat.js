@@ -7918,7 +7918,7 @@ function _getChatPopoutContainers(mode) {
     ].filter(Boolean);
 }
 
-function popoutChat(mode = 'global', streamId = null, username = null) {
+function popoutChat(mode = 'global', streamId = null, username = null, slot = null) {
     // Key by channel, not stream id: the popout follows the channel's live state, so
     // re-clicking the button after a stream swap should focus the same window.
     const key = mode === 'stream' ? `chan-${(username || streamId)}` : 'global';
@@ -7939,7 +7939,8 @@ function popoutChat(mode = 'global', streamId = null, username = null) {
     // page. Legacy query form only when no username is known.
     let url;
     if (mode === 'stream' && username) {
-        url = `/popout/${encodeURIComponent(username)}${streamId ? '/' + streamId : ''}`;
+        // ?slot=: the slot's name, so the pop-out finds a named unlisted stream (never found by its number alone).
+        url = `/popout/${encodeURIComponent(username)}${streamId ? '/' + streamId : ''}${slot ? `?slot=${encodeURIComponent(slot)}` : ''}`;
     } else if (mode === 'stream' && streamId) {
         url = `/popout-chat.html?popout=1&mode=stream&stream=${encodeURIComponent(streamId)}`; // popout resolves + upgrades
     } else {
@@ -7982,7 +7983,11 @@ function popoutStreamChat() {
         toast('Not in a channel chat', 'error');
         return;
     }
-    popoutChat('stream', chatStreamId || null, username);
+    // The slot of the page's own address (/@name/<slot>), as the channel page asks with it (_slotAsk).
+    const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname);
+    let slot = null;
+    try { slot = m ? decodeURIComponent(m[1]) : null; } catch { slot = m ? m[1] : null; }
+    popoutChat('stream', chatStreamId || null, username, slot);
 }
 
 /* ── Chat Users List ──────────────────────────────────────────── */

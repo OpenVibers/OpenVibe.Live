@@ -115,7 +115,11 @@ function _payer(payer, gate = null) {
     };
 }
 
-/** Analyze a live-stream frame → { description, tags }. `payer`, `guard`: see _payer (default: the site's stream memory). */
+/**
+ * Analyze a live-stream frame → { description, tags }. `payer`, `guard`: see _payer (default: the site's stream memory).
+ * guard is the requester's check (stream-memory-job's 'see'), awaited by the run right before its request leaves, after
+ * the frame's conversion and the service token: a frame withdrawn while it was converted never reaches OpenVibe.AI.
+ */
 async function analyzeStreamFrame(image, payer = null, { guard = null } = {}) {
     // One vision run does three jobs: the memory description, the tags, and a screenshot-worthiness
     // verdict + caption (so live pastes need no extra call).
@@ -130,7 +134,7 @@ async function analyzeStreamFrame(image, payer = null, { guard = null } = {}) {
 const CATEGORIES = ['outdoors', 'travel', 'building', 'music', 'gaming', 'robot', 'desktop', 'irl', 'other'];
 function normalizeCategory(c) { const t = String(c || '').toLowerCase().trim(); if (!t) return null; if (CATEGORIES.includes(t)) return t; const map = { 'just chatting': 'irl', chatting: 'irl', talk: 'irl', coding: 'desktop', programming: 'desktop', software: 'desktop', tech: 'desktop', art: 'building', craft: 'building', diy: 'building', cooking: 'irl', hiking: 'outdoors', driving: 'travel', 'road trip': 'travel', robotics: 'robot', game: 'gaming', games: 'gaming', dj: 'music' }; return map[t] || null; }
 
-/** Condense a stream's memories into a one-line "AI Overview" for the home card. */
+/** Condense a stream's memories into a one-line "AI Overview" for the home card. payer, guard: as analyzeStreamFrame's. */
 async function summarizeStreamMemories(memories, streamId = null, payer = null, { guard = null } = {}) {
     // Use observations from across the whole session (capped for token budget) so the
     // overview reflects the entire stream since it started, not just the latest frame.
