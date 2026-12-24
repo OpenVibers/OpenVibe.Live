@@ -35,6 +35,7 @@ let providerOutput;
 let db;
 let timelineReads = 0;
 let rundownReads = 0;
+let aiConfig = {};   // the channel's AI viewer config row ("Nothing leaves this computer" is its settings_json.local_only)
 function standIn(path, exports) { require.cache[require.resolve(path)] = { id: path, loaded: true, exports }; }
 standIn('../server/db/database', {
     getTimeline: async (_stream, q) => {
@@ -50,6 +51,9 @@ standIn('../server/db/database', {
         ];
     },
     getLatestStreamMemory: async () => ({ id: 3, description: 'PRIVATE_SCREEN_TEXT' }),
+    getChannelAiConfig: async () => { if (aiConfig instanceof Error) throw aiConfig; return aiConfig; },
+    // server/db/database.js listedSql (main #1884, unlisted streams), the same rule.
+    listedSql: (alias) => `(NOT ${alias}.kept_unlisted AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = ${alias}.managed_stream_id AND unl.unlisted))`,
     getOpenAiViewerThreads: async () => [{ stream_id: 11, awaiting: 'PRIVATE_AWAITING_NAME', last_line: 'PRIVATE_THREAD_TEXT' }],
     all: async (sql, params) => {
         rundownReads++;
@@ -70,9 +74,9 @@ const director = require('../server/ai/viewers/director');
     db = new PGlite();
     try {
         await db.exec(`
-            CREATE TABLE streams (id int, user_id int, is_live int, is_nsfw int, managed_stream_id int);
+            CREATE TABLE streams (id int, user_id int, is_live int, is_nsfw int, managed_stream_id int, kept_unlisted boolean NOT NULL DEFAULT false);
             CREATE TABLE channels (user_id int, force_nsfw int, default_vod_visibility text);
-            CREATE TABLE managed_streams (id int, default_vod_visibility text);
+            CREATE TABLE managed_streams (id int, default_vod_visibility text, unlisted boolean NOT NULL DEFAULT false);
             CREATE TABLE rundown_segments (id int, stream_id int, user_id int, topic_id int, take text, score int, status text, end_sec int, vod_id int, quotes_json text);
             CREATE TABLE rundown_topics (id int, title text, status text);
             CREATE TABLE rundown_episodes (stream_id int, user_id int, status text, vod_id int);
@@ -89,7 +93,9 @@ const director = require('../server/ai/viewers/director');
             INSERT INTO linked_accounts VALUES (7,'network','owner-test');
         `);
         const args = { userId: 7, stream, settings: levels, bots, sinceChatId: 0, now, intents: [{ kind: 'viewer', text: 'PRIVATE_INTENT_TEXT' }] };
-        const stable = context.viewerPlanPrefix({ bots, settings: levels }).text;
+        const stablePrefix = context.viewerPlanPrefix({ bots, settings: levels });
+        const stable = stablePrefix.text;
+        assert.deepEqual(stablePrefix.carries, [], 'the planner prefix carries no sense (no session rollup in it)');
         assert.ok(stable.includes('little compiler') && stable.includes('likes colours') && !stable.includes('PRIVATE_OLD_MEMORY'));
         assert.ok(stable.includes('owner-written: paints'), "an ambient bot's own identity text stays");
         assert.ok(stable.includes('"bot":"twin"') && !stable.includes('PRIVATE_CLONE'), "a clone plans with no copied identity");
@@ -106,6 +112,8 @@ const director = require('../server/ai/viewers/director');
         assert.equal(tail.delta.memoryId, 3, 'the engine still has a local scene-change signal');
         assert.deepEqual(tail.threads, [{ awaiting: true }], 'thread activity only, never its data');
         assert.doesNotMatch(JSON.stringify(envelope), /PRIVATE|HUMAN|human_\d|someperson|WRONG_STREAM|STALE_TRANSCRIPT|FUTURE_TRANSCRIPT/);
+        assert.deepEqual(tail.carries, ['hear', 'see'], 'speech, a sound and the frame memory went into this tail: it says so');
+        assert.deepEqual(tail.senses, { hear: true, see: true });
         // The recording job stamps the VOD id on takes while the stream is still live (timeline-job.js, desk.js).
         const takes = async () => (await context.viewerPlanTail(args)).data.rundown.map((r) => r.take);
         const kept = ['The small change worked'];
@@ -129,6 +137,31 @@ const director = require('../server/ai/viewers/director');
         assert.deepEqual(await takes(), [], 'with the audience row gone and every default public, a linked take stays out');
         await db.exec("UPDATE channels SET default_vod_visibility='private'; DELETE FROM rundown_episodes; UPDATE rundown_segments SET vod_id = NULL");
         assert.deepEqual(await takes(), kept, 'an unrecorded take does not depend on the recording default');
+        // Unlisted (main #1884): no AI listens to an unlisted stream, and the Rundown leaves it out; nor does the planner.
+        await db.exec("UPDATE managed_streams SET unlisted = true");
+        assert.deepEqual(await takes(), [], "an unlisted slot's takes stay out");
+        await db.exec("UPDATE managed_streams SET unlisted = false; UPDATE streams SET kept_unlisted = true WHERE id = 11");
+        assert.deepEqual(await takes(), [], 'a session kept unlisted stays out');
+        await db.exec("UPDATE streams SET kept_unlisted = false");
+        assert.deepEqual(await takes(), kept);
+        // "Nothing leaves this computer" (main #1882): the site's speech to text and vision rest, so no transcript,
+        // sound, speech-derived Rundown take or frame memory enters, and nothing of them is read.
+        {
+            aiConfig = { use_shared_key: 0, settings_json: JSON.stringify({ local_only: true, byo: { provider: 'node' } }) };
+            const reads = [timelineReads, rundownReads];
+            const rest = await context.viewerPlanTail(args);
+            assert.deepEqual(rest.data.transcript_last_minute, [], 'the switch on: no transcript');
+            assert.deepEqual(rest.data.rundown, [], 'no Rundown take');
+            assert.equal(rest.data.recent_sound, null, 'no sound');
+            assert.equal(rest.delta.memoryId, null, 'no frame memory, not even its id');
+            assert.deepEqual(rest.carries, [], 'and the tail carries no sense');
+            assert.deepEqual(rest.senses, { hear: false, see: false });
+            assert.deepEqual([timelineReads, rundownReads], reads, 'nothing of them is read');
+            aiConfig = new Error('config down');   // a config that cannot be read counts as the switch on
+            assert.deepEqual((await context.viewerPlanTail(args)).data.transcript_last_minute, [], 'an unreadable config rests the senses too');
+            aiConfig = {};
+            assert.deepEqual(await takes(), kept, 'the switch off again: the take is back');
+        }
         await db.exec("DELETE FROM channels; DELETE FROM managed_streams; UPDATE streams SET managed_stream_id=NULL");
         await db.exec("UPDATE shares SET audience='only_me' WHERE resource_id='11'");
         assert.deepEqual((await context.viewerPlanTail(args)).data.rundown, []);
@@ -157,6 +190,9 @@ const director = require('../server/ai/viewers/director');
         assert.equal(call.workflow, 'live.viewers.plan');
         assert.match(call.input.volatile, /"moment":\{"source":"highlight","kind":"salient","salience":0\.86\}/);
         assert.match(call.input.volatile, /"highlight_salience":0\.86/);
+        assert.equal(call.opts.carries, null, 'a caller that does not say what it carries passes null (the fence counts both)');
+        await director.plan({ ...planInput, carries: ['hear'] });
+        assert.deepEqual(calls[calls.length - 1].opts.carries, ['hear'], "the plan's carries reach the run's fence");
         const { plannerEvidence } = require('../server/ai/context/viewer-plan');
         assert.deepEqual(plannerEvidence({ source: 'manual', kind: 'nudge', score: 96, text: 'PRIVATE_COMMAND' }).moment,
             { source: 'manual', kind: 'nudge', salience: 0.96 });

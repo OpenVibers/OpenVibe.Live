@@ -46,13 +46,14 @@ function ints(o) {
     return o;
 }
 
-function message(body) {
+// opts.prepare(body) → the body each attempt sends, awaited right before it leaves (chat-client request()).
+function message(body, opts = {}) {
     const b = ints(defined(body));
     if (b.key) b.key = client.key('messages', b.key);
     if (b.is_global != null) b.is_global = !!b.is_global;
     if (b.frame) b.frame = defined(b.frame);
     if (b.tts) b.tts = defined(b.tts);
-    return client.message(b).then((r) => (r && r.id != null ? Number(r.id) : null));
+    return client.message(b, opts.prepare ? { prepare: opts.prepare } : {}).then((r) => (r && r.id != null ? Number(r.id) : null));
 }
 
 // Pushes with no Chat ingress target: logged once per name, never synthesised.

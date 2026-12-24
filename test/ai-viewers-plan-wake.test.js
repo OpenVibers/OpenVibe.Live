@@ -31,8 +31,8 @@ const dbFns = {
 };
 standIn('../server/db/database', new Proxy(dbFns, { get: (o, k) => (k in o ? o[k] : async () => null) }));
 standIn('../server/chat/chat-reads', { channelMessagesPeek: () => [], channelMaxIdPeek: () => 0, channelMaxId: async () => 0 });
-standIn('../server/ai/viewers/ai-run', { viewerRun: async (workflow, input) => {
-    calls.push({ workflow, input, volatile: JSON.parse(input.volatile) });
+standIn('../server/ai/viewers/ai-run', { viewerRun: async (workflow, input, opts = {}) => {
+    calls.push({ workflow, input, volatile: JSON.parse(input.volatile), carries: opts.carries });
     return { output: { skip: true, lines: [] }, usage: { input: 0, output: 0, cached: 0 }, cost: 0, model: 'fixture' };
 } });
 
@@ -124,19 +124,34 @@ const lastVolatile = () => calls[calls.length - 1].volatile;
         // ── A kept auto-clip moment wakes the next pass with its salience ──
         assert.equal(engine.noteHighlight({ id: 11 }, { verdict: 'skip', score: 0.9 }), null, 'a skipped moment is not a highlight');
         assert.ok(engine.noteHighlight({ id: 11 }, { verdict: 'public', score: 0.82 }));
+        // A highlight is rated on the site's speech and frames (main's "Nothing leaves this computer", #1882): with
+        // hearing and vision off it does not wake the pass, and the plan says it carries neither sense.
+        await engine.preview(7);
+        assert.deepEqual(lastVolatile().moment, { source: 'manual', kind: 'nudge', salience: null }, 'a highlight waits while hearing and vision are off');
+        assert.equal(lastVolatile().highlight_salience, null);
+        assert.deepEqual(calls[calls.length - 1].carries, [], 'a plan with no sense in it carries none');
+        Object.assign(settings, { hear_enabled: true, vision_policy: 'when_addressed' });
+        engine._maybeVision = async () => {};   // no frame capture in this test
+        // With the switch on, the senses rest, and so does the highlight made from them.
+        dbFns.getChannelAiConfig = async () => ({ use_shared_key: 1, settings_json: JSON.stringify({ local_only: true }) });
+        await engine.preview(7);
+        assert.deepEqual(lastVolatile().moment, { source: 'manual', kind: 'nudge', salience: null }, 'with "Nothing leaves this computer" on, a highlight does not wake the pass');
+        delete dbFns.getChannelAiConfig;
         await engine.preview(7);
         assert.deepEqual(lastVolatile().moment, { source: 'highlight', kind: 'salient', salience: 0.82 });
         assert.equal(lastVolatile().highlight_salience, 0.82, 'Preview supplies highlight salience');
+        assert.deepEqual(calls[calls.length - 1].carries, ['hear', 'see'], 'a highlight plan carries both senses it was rated on');
 
+        const before = calls.length;
         await engine._tick(w);
-        assert.equal(calls.length, 3, 'the live tick planned');
+        assert.equal(calls.length, before + 1, 'the live tick planned');
         assert.equal(lastVolatile().highlight_salience, 0.82, 'the live tick supplies highlight salience');
         assert.deepEqual(lastVolatile().moment, { source: 'highlight', kind: 'salient', salience: 0.82 });
         assert.deepEqual(lastVolatile().banned_topics, ['compiler'], 'the live tick supplies banned topics');
 
         w.intents = [{ kind: 'mention', text: 'someone addressed byte', bots: ['byte'], at: Date.now(), replyTo: 'someone' }];
         await engine._tick(w);
-        assert.equal(calls.length, 4);
+        assert.equal(calls.length, before + 2);
         assert.deepEqual(lastVolatile().moment, { source: 'chat', kind: 'mention', salience: null }, 'a used highlight does not wake the next pass again');
         assert.equal(lastVolatile().highlight_salience, null);
         assert.doesNotMatch(JSON.stringify(lastVolatile()), /someone/, 'the moment carries no names or text');

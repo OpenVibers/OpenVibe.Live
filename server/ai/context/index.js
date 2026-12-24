@@ -26,6 +26,7 @@ const chatReads = require('../../chat/chat-reads');
 const insightClient = require('../../chat/insight-client');
 const soundCaptions = require('../sound-captions');
 const viewerPlan = require('./viewer-plan');
+const localOnly = require('../viewers/local-only');
 
 function clip(str, n) { return (str == null ? '' : String(str)).replace(/\s+/g, ' ').trim().slice(0, n); }
 function clipWords(str, n) { const t = clip(str, n * 8); return t.length > n ? t.slice(0, n).replace(/\s+\S*$/, '') + '…' : t; }
@@ -65,13 +66,18 @@ async function streamerBlock(userId) {
     } catch { /* */ }
     return parts.join('\n');
 }
-function sessionBlock(stream) {
+// senses false: "Nothing leaves this computer" rests hearing and seeing (viewers/local-only.js). The session's AI title,
+// overview and inferred category are the site's rollup of its frame descriptions and speech (stream-memory-job seeds
+// the overview with the latest frame description), so only the streamer's own title and pick stay.
+function sessionBlock(stream, { senses = true } = {}) {
     if (!stream) return '';
     const parts = [];
-    const title = stream.ai_title || stream.title;
-    const cat = stream.ai_category || stream.category;
-    if (title) parts.push(`Stream title: "${clip(title, 140)}"${cat ? ` (category: ${clip(cat, 40)}${stream.ai_category ? ', judged from the stream itself' : ', self-selected'})` : ''}`);
-    if (stream.ai_overview) parts.push(`What this session has been about so far: ${clip(stream.ai_overview, 500)}`);
+    const title = (senses && stream.ai_title) || stream.title;
+    const shown = require('../../streaming/category').shownCategory(stream);   // the streamer's pick first
+    const cat = senses || !shown.inferred ? shown.category : null;
+    const inferred = shown.inferred;
+    if (title) parts.push(`Stream title: "${clip(title, 140)}"${cat ? ` (category: ${clip(cat, 40)}${inferred ? ', judged from the stream itself' : ', self-selected'})` : ''}`);
+    if (senses && stream.ai_overview) parts.push(`What this session has been about so far: ${clip(stream.ai_overview, 500)}`);
     return parts.join('\n');
 }
 function rosterBlock(bots, settings, allowedMemories = null) {
@@ -178,9 +184,15 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const checked = await memoriesFor(userId, bots, settings, cacheHolder, maxAgeMs);
     const memories = checked.value;
     const safeSettings = memories.channelAllowed ? settings : { ...settings, channel_memory: '' };
+    // The session's AI title, overview and inferred category are a rollup of frame descriptions and speech: they enter
+    // only while both senses are in use (a sense set to off/Never is not named as sent) and allowed now.
+    const senses = !stream || (localOnly.inUse('hear', settings) && localOnly.inUse('see', settings)
+        && await localOnly.allowsNow(stream.user_id, 'hear') && await localOnly.allowsNow(stream.user_id, 'see'));
+    const session = sessionBlock(stream, { senses });
+    const rollup = senses && !!stream && session !== sessionBlock(stream, { senses: false });
     const text = [
         await streamerBlock(userId),
-        sessionBlock(stream),
+        session,
         `The AI viewers in this chat (${bots.length}):\n${rosterBlock(bots, settings, memories.allowedBots)}`,
         rulesBlock(safeSettings),
         await runningBitsBlock(userId),
@@ -189,9 +201,10 @@ async function stablePrefix({ userId, stream, bots, settings, cacheHolder = null
     const keep = checked.cacheable === false ? null : checked;
     if (cacheHolder && cacheHolder.stable && cacheHolder.stable.hash === h && Date.now() - cacheHolder.stable.at < maxAgeMs) {
         cacheHolder.stable.memories = keep;
+        cacheHolder.stable.carries = rollup ? ['hear', 'see'] : [];
         return cacheHolder.stable;
     }
-    const out = { text, hash: h, at: Date.now(), memories: keep };
+    const out = { text, hash: h, at: Date.now(), memories: keep, carries: rollup ? ['hear', 'see'] : [] };
     if (cacheHolder) cacheHolder.stable = out;
     return out;
 }
@@ -202,8 +215,11 @@ function streamOffsetSec(stream) {
     return started ? Math.max(0, Math.round((Date.now() - started) / 1000)) : 0;
 }
 
+// The site's speech to text and vision are not the streamer's computer: with "Nothing leaves this computer" on, their
+// words and pictures stay out of the context (viewers/local-only.js), checked on the config read now.
 async function heardBlock(stream, settings) {
     if (!settings.hear_enabled || !stream) return { text: '', ageMs: null, count: 0, sounds: [] };
+    if (!await localOnly.allowsNow(stream.user_id, 'hear')) return { text: '', ageMs: null, count: 0, sounds: [], resting: true };
     const off = streamOffsetSec(stream);
     const from = Math.max(0, off - (settings.hear_window_sec || 90));
     let rows = [];
@@ -223,8 +239,12 @@ async function heardBlock(stream, settings) {
     return { text, ageMs, count: speech.length, sounds: uniqSounds, latestSound: heardSounds.length ? heardSounds[heardSounds.length - 1] : null };
 }
 
-async function seenBlock(stream) {
+// settings: the channel's AI viewer settings; with vision_policy 'off' ("Never") no frame description enters, so the
+// panel's words (local-only.describe) can leave pictures unnamed. Without settings (wantFreshFrame) only the switch applies.
+async function seenBlock(stream, settings = null) {
     if (!stream) return { text: '', ageMs: null, memoryId: null, tags: [] };
+    if (settings && !localOnly.inUse('see', settings)) return { text: '', ageMs: null, memoryId: null, tags: [], off: true };
+    if (!await localOnly.allowsNow(stream.user_id, 'see')) return { text: '', ageMs: null, memoryId: null, tags: [], resting: true };
     let m = null;
     try { m = await db.getLatestStreamMemory(stream.id); } catch { m = null; }
     if (!m) return { text: '', ageMs: null, memoryId: null, tags: [] };
@@ -308,7 +328,7 @@ function viewerCountOf(stream) {
  */
 async function volatileTail({ userId, stream, settings, sinceChatId = 0, botNames = new Set(), intents = [], mode = 'normal', linesAllowed = 3, botShare = null }) {
     const heard = await heardBlock(stream, settings);
-    const seen = await seenBlock(stream);
+    const seen = await seenBlock(stream, settings);
     const chat = await chatDelta(userId, sinceChatId, { botNames });
     const mood = moodBlock();
     const threads = await threadsBlock(userId, settings.max_open_threads || 3);
@@ -325,7 +345,7 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
     const parts = [];
     parts.push(`Now: ${mmss(streamOffsetSec(stream))} into the stream${vc != null ? `, ${vc} viewers` : ''}${stream && stream.title ? `, title "${clip(stream.title, 100)}"` : ''}.`);
     if (heard.text) parts.push(`Heard on stream (last ${settings.hear_window_sec || 90}s, latest speech ${ago(heard.ageMs)}):\n${heard.text}`);
-    else if (settings.hear_enabled) parts.push('Heard on stream: (no speech in the last window)');
+    else if (settings.hear_enabled && !heard.resting) parts.push('Heard on stream: (no speech in the last window)');
     if (heard.sounds.length) parts.push(`Sounds detected: ${heard.sounds.join(', ')}`);
     if (seen.text) parts.push(`On screen (${ago(seen.ageMs)}): ${seen.text}${seen.tags.length ? ` [${seen.tags.join(', ')}]` : ''}`);
     if (mood) parts.push(`Site-wide chat mood: ${mood}`);
@@ -341,6 +361,8 @@ async function volatileTail({ userId, stream, settings, sinceChatId = 0, botName
         delta: { newChat: chat.lines.filter(l => !l.isBot).length, newChatAll: chat.lines.length, speechLines: heard.count, memoryId: seen.memoryId, latestSound: heard.latestSound },
         sources: { heardAgeMs: heard.ageMs, seenAgeMs: seen.ageMs, seenMemoryId: seen.memoryId, chatLines: chat.lines.length, people: people.length, threads: threads.rows.length, mood: !!mood },
         chatLines: chat.lines, threads: threads.rows,
+        // The senses whose text is in this tail: the run's "Nothing leaves this computer" fence refuses it once on.
+        carries: carriedBy(heard, seen),
     };
 }
 
@@ -349,14 +371,17 @@ function viewerPlanPrefix({ bots, settings, cacheHolder = null }) {
     const text = viewerPlan.prefix({ bots, settings });
     const key = hash(text);
     if (cacheHolder?.viewerPlanStable?.hash === key) return cacheHolder.viewerPlanStable;
-    const out = { text, hash: key, at: Date.now() };
+    // carries: no session rollup, transcript or frame text is in it ("Nothing leaves this computer", local-only.js).
+    const out = { text, hash: key, at: Date.now(), carries: [] };
     if (cacheHolder) cacheHolder.viewerPlanStable = out;
     return out;
 }
 
-async function viewerPlanAudio(stream, settings, off) {
+// hearOk: hearing is in use and allowed now ("Nothing leaves this computer" rests the site's speech to text and its
+// sounds, viewers/local-only.js); without it neither the transcript nor the Rundown's takes (written from it) enter.
+async function viewerPlanAudio(stream, settings, off, hearOk = false) {
     const empty = { transcript: [], lastSpeech: null, latestSound: null };
-    if (!stream?.id || settings.hear_enabled !== true || !Number.isFinite(off)) return empty;
+    if (!hearOk || !stream?.id || settings.hear_enabled !== true || !Number.isFinite(off)) return empty;
     const windowSec = Math.min(60, Number.isFinite(settings.hear_window_sec) && settings.hear_window_sec > 0 ? settings.hear_window_sec : 60);
     const from = Math.max(0, off - windowSec);
     const rows = await db.getTimeline(stream.id, { from, to: off, limit: 80 }).catch(() => []);
@@ -378,8 +403,8 @@ async function viewerPlanAudio(stream, settings, off) {
     return { transcript: transcript.slice(-6), lastSpeech, latestSound: latest ? { label: latest.label, at: latest.start_sec, confidence: latest.confidence } : null };
 }
 
-async function viewerPlanRundown(userId, stream, settings, off) {
-    if (!stream?.id || !userId || settings.hear_enabled !== true || !Number.isFinite(off)) return [];
+async function viewerPlanRundown(userId, stream, settings, off, hearOk = false) {
+    if (!hearOk || !stream?.id || !userId || settings.hear_enabled !== true || !Number.isFinite(off)) return [];
     // Public changes immediately: use the current owner/share join, never the
     // guest fallback. The recording job stamps its VOD id on takes while the stream
     // is still live, so a linked take stays in only when Live has recorded that the
@@ -391,7 +416,7 @@ async function viewerPlanRundown(userId, stream, settings, off) {
         SELECT rt.title AS topic, rs.take, rs.score
         FROM rundown_segments rs
         JOIN streams st ON st.id = rs.stream_id AND st.user_id = rs.user_id
-            AND st.is_live = 1 AND COALESCE(st.is_nsfw, 0) = 0
+            AND st.is_live = 1 AND COALESCE(st.is_nsfw, 0) = 0 AND ${db.listedSql('st')}
         JOIN rundown_topics rt ON rt.id = rs.topic_id AND rt.status = 'live'
         LEFT JOIN channels ch ON ch.user_id = st.user_id
         LEFT JOIN rundown_episodes re ON re.stream_id = st.id
@@ -425,10 +450,15 @@ async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId
     const rows = Array.isArray(peek) ? peek : [];
     const chat = viewerPlan.chatEvidence({ bots, rows, streamId: stream?.id, userId, started, now });
     const openLimit = settings.max_open_threads ?? 3;
+    // Each sense on the channel's config read now (main's gates, local-only.js): a sense that rests or is off adds
+    // nothing, not even the frame memory's id that marks a scene change.
+    const owner = stream?.user_id ?? userId;
+    const hearOk = settings.hear_enabled === true && localOnly.inUse('hear', settings) && await localOnly.allowsNow(owner, 'hear');
+    const seeOk = localOnly.inUse('see', settings) && await localOnly.allowsNow(owner, 'see');
     const [audio, rundown, seen, open] = await Promise.all([
-        viewerPlanAudio(stream, settings, off),
-        viewerPlanRundown(userId, stream, settings, off),
-        settings.vision_policy !== 'off' && stream?.id ? db.getLatestStreamMemory(stream.id).catch(() => null) : null,
+        viewerPlanAudio(stream, settings, off, hearOk),
+        viewerPlanRundown(userId, stream, settings, off, hearOk),
+        seeOk && stream?.id ? db.getLatestStreamMemory(stream.id).catch(() => null) : null,
         openLimit > 0 ? db.getOpenAiViewerThreads(userId, openLimit).catch(() => []) : [],
     ]);
     const fresh = rows.filter((row) => row && Number(row.id) > sinceChatId && stream?.id != null && String(row.stream_id) === String(stream.id));
@@ -446,7 +476,22 @@ async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId
             speechLines: audio.transcript.length, memoryId: seen?.id ?? null, latestSound: audio.latestSound },
         sources: { heardAgeMs: audio.lastSpeech == null ? null : Math.max(0, (off - audio.lastSpeech) * 1000),
             chatStyle: chat.human_style != null, rundown: rundown.length, botHistories: chat.bot_prior_lines.length },
+        // What the senses allowed when this was built (a highlight, rated on speech and frames, needs both), and what
+        // of them is in it: the run's fence refuses it if the switch goes on or a sense goes off before it leaves.
+        senses: { hear: hearOk, see: seeOk },
+        carries: [
+            ...(audio.transcript.length || audio.latestSound || rundown.length ? ['hear'] : []),
+            ...(seen ? ['see'] : []),
+        ],
     };
+}
+
+/** The senses a heardBlock / seenBlock pair put in a prompt (ai-run.js refuses them once the switch is on). */
+function carriedBy(heard, seen) {
+    const out = [];
+    if (heard && (heard.text || (heard.sounds && heard.sounds.length) || heard.latestSound)) out.push('hear');
+    if (seen && seen.text) out.push('see');
+    return out;
 }
 
 /**
@@ -457,13 +502,18 @@ async function viewerPlanTail({ userId, stream, settings, bots = [], sinceChatId
 async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = {}) {
     if (!stream) return false;
     const seen = await seenBlock(stream);
-    if (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000) return false;
+    if (seen.resting || (seen.ageMs != null && seen.ageMs < maxAgeSec * 1000)) return false;
     try {
         const job = require('../stream-memory-job');
         if (typeof job.captureMemoryNow !== 'function') return false;
-        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers' });
+        // The switch and vision Never, read now and again right before each send of the capture (the switch turned on,
+        // or Never chosen, while the frame is grabbed stops it before the site's vision sees it).
+        // (Named senseStill, not guard: the contracts check reads guard('<id>') as a service capability.)
+        const senseStill = (key) => localOnly.senseNow(stream.user_id, key);
+        if (!await senseStill('see')) return false;
+        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard: senseStill });
         return true;
     } catch { return false; }
 }
 
-module.exports = { stablePrefix, volatileTail, viewerPlanPrefix, viewerPlanTail, wantFreshFrame, heardBlock, seenBlock, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
+module.exports = { stablePrefix, volatileTail, viewerPlanPrefix, viewerPlanTail, wantFreshFrame, heardBlock, seenBlock, carriedBy, chatDelta, scrubSpeech, clip, clipWords, ago, mmss, hash, streamOffsetSec };
