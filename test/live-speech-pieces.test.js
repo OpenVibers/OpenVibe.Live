@@ -188,6 +188,18 @@ function fakeTranscribe({ failAt = -1, lasts }) {
     const a = j.take([{ t0: 12, t1: 12.8, text: 'a' }, { t0: 13.1, t1: 14, text: 'hello' }], { endSec: 14, atPause: false, overlapSec: 0 });
     const b = j.take([{ t0: 13.5, t1: 14.1, text: 'hello' }, { t0: 14.2, t1: 14.5, text: 'there' }], { endSec: 20, atPause: true, overlapSec: 0.5 });
     assert.deepStrictEqual([...a, ...b].map((x) => x.text), ['a', 'hello', 'there']);
+    // A word said twice inside the overlap ("no, no", 0.23 s apart) is two words: the earlier piece keeps the first,
+    // the later piece's own copy of it goes, and its second stays. Both pieces heard both.
+    const twice = createJoiner();
+    const nos = [{ t0: 11.04, t1: 11.15, text: 'no' }, { t0: 11.27, t1: 11.38, text: 'no' }];
+    const n1 = twice.take([{ t0: 10.2, t1: 10.8, text: 'oh' }, ...nos], { endSec: 11.5, atPause: false, overlapSec: 0 });
+    const n2 = twice.take([{ t0: 11.05, t1: 11.16, text: 'No,' }, nos[1], { t0: 11.6, t1: 11.9, text: 'way' }], { endSec: 18, atPause: true, overlapSec: 0.5 });
+    assert.deepStrictEqual([...n1, ...n2].map((x) => [x.text, x.t0]), [['oh', 10.2], ['no', 11.04], ['no', 11.27], ['way', 11.6]], 'a repeated word is kept twice');
+    // The same word timed across the middle by the two pieces is still kept once.
+    const across = createJoiner();
+    const h1 = across.take([{ t0: 11.1, t1: 11.35, text: 'hello' }], { endSec: 11.5, atPause: false, overlapSec: 0 });
+    const h2 = across.take([{ t0: 11.15, t1: 11.4, text: 'hello' }, { t0: 11.6, t1: 11.9, text: 'there' }], { endSec: 18, atPause: true, overlapSec: 0.5 });
+    assert.deepStrictEqual([...h1, ...h2].map((x) => x.text), ['hello', 'there']);
     const c = createCutter();
     const loud = Buffer.alloc(8 * RATE * 2);
     for (let i = 0; i < loud.length / 2; i++) loud.writeInt16LE(i % 2 ? 5000 : -5000, i * 2);

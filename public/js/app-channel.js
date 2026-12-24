@@ -3907,7 +3907,9 @@ async function _fillBioTranslation() {
    `language` comes from /api/streams/channel/:username ({ code, name, flag, translate }).
    Non-English channels get a chip ("🇯🇵 Japanese stream · chat auto-translated") and,
    while live, a captions panel under the player fed by /api/chat-ai/live-captions. */
-let _chLang = null, _captionsTimer = null, _captionsAfter = 0;
+// _captionsRun names the panel's current run: a reply that comes back after the viewer left for another channel (or
+// the captions stopped, or the same channel started again) belongs to a run that is over and touches nothing.
+let _chLang = null, _captionsTimer = null, _captionsAfter = 0, _captionsRun = 0;
 function _applyChannelLanguage(language, ch, isLive) {
     _chLang = language || null;
     // One chip in the live info bar, one in the offline header — whichever is showing.
@@ -3941,11 +3943,19 @@ function _startCaptions(username, displayName, isLive) {
         </div>
         <div class="ch-captions-lines" id="ch-captions-lines"><div class="ch-captions-wait">Listening… lines land a few seconds behind live.</div></div>`;
     panel.style.display = 'none'; // revealed once the server says captions are available
+    const run = _captionsRun;
+    let asking = false;
     const tick = async () => {
+        if (run !== _captionsRun) return;
         const onPage = document.getElementById('page-channel')?.classList.contains('active');
         if (!onPage || currentChannelUsername !== username) { _stopCaptions(); return; }
+        if (asking) return;     // one question at a time: a slow reply and the next tick would both add its lines
+        asking = true;
         let d = null;
-        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { return; }
+        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { d = undefined; } finally { asking = false; }
+        // Checked again after the wait: the viewer may be on another channel by now, whose panel this is.
+        if (run !== _captionsRun || currentChannelUsername !== username || !document.getElementById('page-channel')?.classList.contains('active')) return;
+        if (d === undefined) return;
         if (!d || !d.available || !d.live) { panel.style.display = 'none'; return; }
         panel.style.display = '';
         const lines = d.lines || [];
@@ -3979,7 +3989,7 @@ function _startCaptions(username, displayName, isLive) {
     void tick();
     _captionsTimer = setInterval(tick, 6000);
 }
-function _stopCaptions() { if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
+function _stopCaptions() { _captionsRun++; if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
 function toggleCaptionsPanel() { document.getElementById('ch-captions')?.classList.toggle('collapsed'); }
 
 // An image-only panel link needs a name for screen readers: the panel's title, else where it goes.

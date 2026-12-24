@@ -24,8 +24,9 @@ const stub = (rel, exports) => { const p = require.resolve(rel); require.cache[p
 const state = { hearing: 'true', live: [], spooled: [], pending: [], written: [], discarded: [], purged: [], failWrite: 0, failSetting: 0, failReady: 0 };
 stub('../server/db/database', {
     getSetting: async () => { if (state.failSetting) { state.failSetting--; throw new Error('pool timeout'); } return state.hearing; },
-    getLiveStreams: async () => state.live, getTimelineVodId: async () => null,
-    addTimelineEvents: async (events) => { if (state.failWrite) { state.failWrite--; throw new Error('database down'); } state.written.push(...events); },
+    getListedStreams: async () => state.live, isStreamUnlisted: async () => false, getTimelineVodId: async () => null,
+    // As database.js does: a transaction that rolled back answers 0 rows, it does not throw.
+    addTimelineEvents: async (events) => { if (state.failWrite) { state.failWrite--; return 0; } state.written.push(...events); return events.length; },
 });
 stub('../server/ai/ai-analysis', { transcriptionEnabled: async () => { if (state.failReady) { state.failReady--; throw new Error('readiness failed'); } return true; } });
 stub('../server/ai/stream-audio', {

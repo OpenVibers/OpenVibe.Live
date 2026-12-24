@@ -140,12 +140,17 @@ async function _processSegment(stream, seg) {
     if (events.length) {
         // Only this live writer has the capture run's real observation time. Recovered/ended
         // spool tails and unanchored segments are not fresh auto-title evidence.
+        let written;
         if (titleSources.enabled() && Number(stream.is_live) === 1 && Number(stream.is_nsfw) !== 1 && Number.isSafeInteger(seg.endedAtMs) &&
             seg.endedAtMs > 0 && events.some((e) => e.kind === 'sound')) {
-            await db.addTimelineEvents(events, { onCommitted: (rows) => titleSources.sounds({
+            written = await db.addTimelineEvents(events, { onCommitted: (rows) => titleSources.sounds({
                 streamId: stream.id, observedAtMs: seg.endedAtMs, rows,
             }) });
-        } else await db.addTimelineEvents(events);
+        } else written = await db.addTimelineEvents(events);
+        // addTimelineEvents answers 0 when its transaction rolled back (database.js): that is a failed write, not an
+        // empty one. Thrown, the segment stays on disk and a stream's held last lines stay held, and the next tick
+        // writes them again.
+        if (!written) throw new Error('timeline write failed');
     }
     if (!seg.finish) audio.discardSegment(stream.id, seg.name);
     // Vibe on stream: the streamer's call word in these phrases wakes Vibe (clip the moment, or answer in chat). Off
