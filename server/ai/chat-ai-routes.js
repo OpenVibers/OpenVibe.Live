@@ -15,6 +15,7 @@
 'use strict';
 
 const express = require('express');
+const hiddenStreams = require('../media-proxy/hidden-streams');
 const router = express.Router();
 const db = require('../db/database');
 const insights = require('../chat/insight-client');
@@ -39,7 +40,8 @@ router.get('/user/:id', async (req, res) => {
                 // the "memories don't include everything" complaint. Allow a caller to ask
                 // for more, and default high enough to read as a real timeline.
                 const memLimit = Math.min(200, Math.max(1, parseInt(req.query.memories, 10) || 40));
-                const mems = (await db.getStreamMemoriesByUser(uid, memLimit) || []).map(m => ({
+                const shown = await hiddenStreams.forUser(uid);
+                const mems = (shown.complete ? await db.getStreamMemoriesByUser(uid, memLimit, { without: shown.hidden }) : []).map(m => ({
                     description: db.publicMemoryText(m.description),
                     created_at: m.created_at,
                     stream_id: m.stream_id,
@@ -141,7 +143,9 @@ router.get('/timeline/:username', async (req, res) => {
             const vods = await require('../media-proxy/lookups').publicVodIdsByStream(user.id);
             timeline = await db.buildStreamerAiTimeline(user.id, vods.byStream, { store: vods.complete });
         }
-        const allSessions = timeline.sessions || [];
+        // The kept timeline may be older than a recording's going private: what is hidden now leaves on every read.
+        const shown = await hiddenStreams.forUser(user.id);
+        const allSessions = shown.complete ? (timeline.sessions || []).filter((s) => !shown.hidden.has(Number(s.id))) : [];
         const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
         const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 12));
         const page = allSessions.slice(offset, offset + limit);
@@ -174,8 +178,8 @@ router.get('/timeline/:username', async (req, res) => {
             chatMemory,
             channelInsight,
             combinedOverview,
-            sessionCount: timeline.sessionCount,
-            momentCount: timeline.momentCount,
+            sessionCount: allSessions.length,
+            momentCount: allSessions.reduce((n, s) => n + (Array.isArray(s.memories) ? s.memories.length : 0), 0),
             generatedAt: timeline.generatedAt,
             index,
             sessions: page,
@@ -355,6 +359,7 @@ router.get('/transcript/:streamId', async (req, res) => {
     try {
         const sid = parseInt(req.params.streamId, 10);
         if (!Number.isFinite(sid)) return res.status(400).json({ error: 'Invalid stream id' });
+        if (await hiddenStreams.isHidden(sid)) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No public transcript for this stream' }); }
         const segments = await db.getStreamTranscriptSegments(sid) || [];
         let vodId = null;
         try {

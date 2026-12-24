@@ -109,7 +109,10 @@ async function generateStreamerOverview(userId) {
     if (!user) return null;
     const channel = (typeof db.getChannelByUserId === 'function') ? await db.getChannelByUserId(userId) : null;
 
-    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60) : []) || [];
+    // Everybody reads this overview, so it is written from what everybody may watch. Media silent: not now, the job comes back.
+    const shown = await require('../media-proxy/hidden-streams').forUser(userId);
+    if (!shown.complete) return null;
+    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60, { without: shown.hidden }) : []) || [];
     const memLines = memories.slice(0, 40).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
 
     // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community (any visibility:
