@@ -4,7 +4,7 @@
  * When a page's render throws, or its upstream stalls past config.seoStale.afterMs, a signed-out visitor gets the
  * last copy this process rendered for that page, marked stale (a <meta name="ov-stale">, a short note at the top of
  * the no-JS body, Cache-Control: no-store and an Age header), instead of the empty app page or an endless wait.
- * Checked on /recap/<id>, whose one upstream read (recap.getRecap) is stubbed here:
+ * Checked on a Rundown topic page, /rundown/t/<slug>, whose one upstream read (rundown/read.js topic) is stubbed here:
  *   - warm cache, upstream stalled → the copy, with its heading, body text and the site's links, in about afterMs;
  *   - the stalled render, once it finishes, refills the cache: the next visitor gets the fresh page;
  *   - warm cache, render throws → the copy;
@@ -39,7 +39,13 @@
  *   - train-changed-copy-not-sent: a page about a person whose AI training answer changed since its copy was
  *     rendered (they turned it off) is not sent as that copy, as main never sends such a kept page;
  *   - train-off-copy-says-noai: a copy rendered while the answer was already no is sent, and still says noai in its
- *     robots meta and X-Robots-Tag.
+ *     robots meta and X-Robots-Tag (on Carol's channel page, whose owner's answer the page reads).
+ Merge of main's channel 503 (#1832) and private stream heads (#1866, #1884):
+ *   - channel-account-failure-503: a channel whose account read fails answers main's 503 "Try again", never the
+ *     copy (it would say the account is there and not banned) and never the app page, even when its copy aged out
+ *     during the wait;
+ *   - recap-copy-not-sent: an after-show report's head is kept only a minute (it is built from a stream that may have
+ *     gone private), so a stalled or failed render never sends its copy.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -56,14 +62,23 @@ const recap = require('../server/recap/recap');
 const assets = require('../server/web/assets');
 const pages = require('../server/seo/pages');
 
-const report = (headline) => ({
+// A Rundown topic, its summary the page's description (rundown/read.js topic; null is "not found").
+const rundownRead = require('../server/rundown/read');
+const report = (headline) => ({ topic: { title: 'Desks', summary: `${headline}. Alice built a desk and chat picked the wood.`, headline: null, streamers: 1 } });
+let upstream = async () => report('Alice builds a desk');
+let topicRead = null;   // the Rundown section's own topic, /rundown/t/desks
+rundownRead.topic = (slug) => (slug === 'desks' ? topicRead() : Promise.resolve(upstream(slug)).then((d) => d && { topic: { ...d.topic, slug } }));
+
+// An after-show report, /recap/<id> (recap.getRecap), that strangers may read (recap.shownToEveryone, main's #1866).
+const recapReport = (headline) => ({
     ai: false, vod: null,
-    streamer: { username: 'alice', display_name: 'Alice', avatar_url: null },
-    stream: { title: 'Build night', ended_at: '2026-12-01 20:00:00', duration_seconds: 3600 },
+    streamer: { id: 1, username: 'alice', display_name: 'Alice', avatar_url: null },
+    stream: { id: 30, title: 'Build night', ended_at: '2026-12-01 20:00:00', duration_seconds: 3600 },
     write: { headline, summary: 'Alice built a desk and chat picked the wood.', grade: 'A' },
 });
-let upstream = async () => report('Alice builds a desk');
-recap.getRecap = (id) => upstream(id);
+let recapUpstream = async () => recapReport('Alice builds a recap desk');
+recap.getRecap = (id) => recapUpstream(id);
+recap.shownToEveryone = async () => true;
 
 // A channel, /@carol (her account 5; the signed-in visitor below is account 3, someone else), and the home's live list.
 const db = require('../server/db/database');
@@ -73,14 +88,15 @@ const carol = { id: 5, username: 'carol', display_name: 'Carol', bio: 'Builds de
 const dave = { id: 3, username: 'dave', display_name: 'Dave', is_banned: 0 };
 let carolLive = [];
 let homeLive = [];
-db.getChannelByUsername = async (name) => (name.toLowerCase() === 'carol' ? { user_id: 5, username: 'carol', display_name: 'Carol', bio: carol.bio } : null);
+const carolChannel = async (name) => (name.toLowerCase() === 'carol' ? { user_id: 5, username: 'carol', display_name: 'Carol', bio: carol.bio } : null);
+db.getChannelByUsername = carolChannel;
 db.getPublicChannelByUserId = async () => null;
 db.getUserById = async (id) => (id === 5 ? carol : id === 3 ? dave : null);
 db.getUserByUsername = async (name) => (name.toLowerCase() === 'carol' ? carol : null);
 db.all = async () => [];
 db.getStreamerOverview = async () => null;
-db.getLiveStreamsByUserId = async () => carolLive;
-db.getLiveStreams = async () => homeLive;
+db.getChannelLiveStreams = async () => carolLive;
+db.getListedStreams = async () => homeLive;
 follows.followerCount = async () => 0;
 media.listVods = async () => ({ vods: Array.from({ length: 12 }, (_, i) => ({ id: 500 + i, title: `Desk video ${i}`, is_public: 1 })), total: 40 });
 media.listClips = async () => ({ clips: [] });
@@ -122,29 +138,29 @@ const settle = () => new Promise((r) => setImmediate(r));
     // Cold cache: nothing to fall back on, so a failure still reaches the app page.
     const realRoute = assets.renderRoute;
     assets.renderRoute = () => { throw new Error('render broke'); };
-    let r = await get(port, '/recap/7');
+    let r = await get(port, '/rundown/t/desk-7');
     assert.ok(r.body.includes('EMPTY APP PAGE'), 'cold cache: a failed render still reaches the app page');
     assets.renderRoute = realRoute;
 
     // A good render fills the cache.
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.strictEqual(r.status, 200);
-    assert.ok(r.body.includes('Alice builds a desk'), 'the fresh page has its heading');
+    assert.ok(r.body.includes('Alice builds a desk'), 'the fresh page has its summary');
     assert.ok(!r.body.includes('ov-stale') && !r.body.includes('data-ov-stale'), 'a fresh page is not marked stale');
-    assert.match(r.headers['cache-control'], /^public, max-age=\d+/);
+    assert.match(r.headers['cache-control'], /^private, max-age=\d+/);
 
     // Six minutes on, the five-minute cache has run out. The upstream stalls: the copy comes in about afterMs.
     shift = 6 * MIN;
     let release;
     upstream = () => new Promise((resolve) => { release = () => resolve(report('Alice builds a second desk')); });
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.ok(!r.timedOut, 'a stalled upstream does not hold the page when a copy exists');
     assert.ok(r.ms >= AFTER - 20 && r.ms < AFTER + 1500, `the copy is sent after about afterMs (took ${r.ms} ms)`);
     assert.strictEqual(r.status, 200);
     assert.ok(!r.body.includes('EMPTY APP PAGE'), 'not the empty app page');
-    assert.ok(r.body.includes('Alice builds a desk'), 'the copy has the page heading');
+    assert.ok(r.body.includes('Alice builds a desk'), 'the copy has the page summary');
     assert.ok(r.body.includes('Alice built a desk and chat picked the wood.'), 'the copy has the body text');
-    assert.ok(r.body.includes('<a href="/content">Content</a>') && r.body.includes('<a href="/moments">AI Moments</a>'), 'the copy has the site links');
+    assert.ok(/<title>Desks — The Rundown \| OpenVibe\.Live<\/title>/.test(r.body) && /<link rel="canonical" href="[^"]*\/rundown\/t\/desk-7">/.test(r.body), 'the copy has the page title and its canonical link');
     assert.match(r.body, /<meta name="ov-stale" content="\d{4}-\d\d-\d\dT[^"]+">/, 'the head says it is stale');
     assert.match(r.body, /<p role="status" data-ov-stale>This is a saved copy from \d{4}-\d\d-\d\d \d\d:\d\d UTC\. Some parts may be out of date\.<\/p>/, 'a no-JS reader is told');
     assert.strictEqual(r.headers['cache-control'], 'no-store', 'a stale copy is never cached downstream');
@@ -154,7 +170,7 @@ const settle = () => new Promise((r) => setImmediate(r));
     release();
     await settle();
     upstream = hang;
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.ok(!r.timedOut && r.body.includes('Alice builds a second desk'), 'the late render refilled the cache');
     assert.ok(!r.body.includes('data-ov-stale'), 'and it is not marked stale');
 
@@ -162,42 +178,42 @@ const settle = () => new Promise((r) => setImmediate(r));
     shift += 6 * MIN;
     upstream = async () => report('unused');
     assets.renderRoute = () => { throw new Error('render broke'); };
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.ok(r.body.includes('Alice builds a second desk') && r.body.includes('data-ov-stale'), 'a failed render gets the copy');
 
     // Signed-in visitors are unchanged: no shared copy, the app page as before.
-    r = await get(port, '/recap/7', { 'x-test-signed-in': '1' });
+    r = await get(port, '/rundown/t/desk-7', { 'x-test-signed-in': '1' });
     assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('data-ov-stale'), 'signed in: no stale copy');
 
     // The switch off: unchanged.
     config.seoStale = { enabled: false, afterMs: AFTER, maxAgeMs: 60 * MIN };
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.ok(r.body.includes('EMPTY APP PAGE'), 'switch off: the app page, as before');
     config.seoStale = { enabled: true, afterMs: AFTER, maxAgeMs: 60 * MIN };
 
     // A copy older than maxAgeMs is not sent.
     shift += 61 * MIN;
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.ok(r.body.includes('EMPTY APP PAGE'), 'a copy past maxAgeMs is not sent');
     assets.renderRoute = realRoute;
 
     // A page whose upstream now says "not found" is not replaced by its copy.
     upstream = async () => report('Alice builds a third desk');
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.ok(r.body.includes('Alice builds a third desk'), 'fresh again');
     shift += 6 * MIN;
     upstream = async () => null;
-    r = await get(port, '/recap/7');
+    r = await get(port, '/rundown/t/desk-7');
     assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('third desk'), 'not found stays not found');
 
     // ::age-crossed-while-waiting: the copy is 59 minutes old when the request comes in, and the clock passes the
     // 60-minute bound while the render runs and fails. The over-age copy is not sent.
     upstream = async () => report('Alice builds a fourth desk');
-    r = await get(port, '/recap/8');
+    r = await get(port, '/rundown/t/desk-8');
     assert.ok(r.body.includes('fourth desk') && !r.body.includes('data-ov-stale'), 'age-crossed: warm');
     shift += 59 * MIN;
     assets.renderRoute = () => { shift += 2 * MIN; throw new Error('render broke'); };
-    r = await get(port, '/recap/8');
+    r = await get(port, '/rundown/t/desk-8');
     assets.renderRoute = realRoute;
     assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('fourth desk') && !r.body.includes('data-ov-stale'),
         'age-crossed-while-waiting: a copy that passed maxAgeMs during the wait is not sent');
@@ -212,13 +228,13 @@ const settle = () => new Promise((r) => setImmediate(r));
     ]) {
         config.seoStale = { enabled: true, afterMs: AFTER, maxAgeMs: 60 * MIN };
         upstream = async () => report('Alice builds a sixth desk');
-        r = await get(port, '/recap/9');
+        r = await get(port, '/rundown/t/desk-9');
         assert.ok(r.body.includes('sixth desk'), `invalid-age-bound (${label}): warm`);
         shift += 6 * MIN;
         config.seoStale = { enabled: true, afterMs: AFTER, maxAgeMs: 60 * MIN, ...bad };
         if (label.startsWith('maxAgeMs')) shift += 24 * 60 * MIN;
         assets.renderRoute = () => { throw new Error('render broke'); };
-        r = await get(port, '/recap/9');
+        r = await get(port, '/rundown/t/desk-9');
         assets.renderRoute = realRoute;
         assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('data-ov-stale'), `invalid-age-bound (${label}): the switch is off`);
     }
@@ -242,20 +258,20 @@ const settle = () => new Promise((r) => setImmediate(r));
     // ::late-result-never-replaces-newer-copy: request A's render stalls (A gets the copy); request B renders the
     // newest page, which is cached; then A's render finishes with what it read before B. The cache keeps B's page.
     upstream = async () => report('Alice builds a seventh desk');
-    r = await get(port, '/recap/10');
+    r = await get(port, '/rundown/t/desk-10');
     assert.ok(r.body.includes('seventh desk'), 'late result: warm');
     shift += 6 * MIN;
     let releaseA;
     upstream = () => new Promise((resolve) => { releaseA = () => resolve(report('Alice builds an older desk')); });
-    r = await get(port, '/recap/10');
+    r = await get(port, '/rundown/t/desk-10');
     assert.ok(r.body.includes('seventh desk') && r.body.includes('data-ov-stale'), 'late result: A gets the copy');
     upstream = async () => report('Alice builds the newest desk');
-    r = await get(port, '/recap/10');
+    r = await get(port, '/rundown/t/desk-10');
     assert.ok(r.body.includes('newest desk') && !r.body.includes('data-ov-stale'), 'late result: B renders the newest page');
     releaseA();
     await settle();
     upstream = hang;
-    r = await get(port, '/recap/10');
+    r = await get(port, '/rundown/t/desk-10');
     assert.ok(!r.timedOut && r.body.includes('newest desk') && !r.body.includes('older desk'),
         'late-result-never-replaces-newer-copy: the newest page stays in the cache');
 
@@ -263,37 +279,37 @@ const settle = () => new Promise((r) => setImmediate(r));
     // any more. Its old copy is not sent when the upstream later stalls or the render fails, whether the "not found"
     // came in time or from a render that finished after its request had been sent the copy.
     upstream = async () => report('Alice builds a withdrawn desk');
-    r = await get(port, '/recap/11');
+    r = await get(port, '/rundown/t/desk-11');
     assert.ok(r.body.includes('withdrawn desk'), 'withdrawn: warm');
     shift += 6 * MIN;
     upstream = async () => null;
-    r = await get(port, '/recap/11');
+    r = await get(port, '/rundown/t/desk-11');
     assert.ok(r.body.includes('EMPTY APP PAGE'), 'withdrawn: the page says not found');
     let releaseW;
     upstream = () => new Promise((resolve) => { releaseW = resolve; });
-    r = await get(port, '/recap/11', {}, AFTER + 700);
+    r = await get(port, '/rundown/t/desk-11', {}, AFTER + 700);
     assert.ok(r.timedOut || !r.body.includes('withdrawn desk'), 'withdrawn-page-never-comes-back: a stall after "not found" does not send the old copy');
     releaseW(null);
     await settle();
     assets.renderRoute = () => { throw new Error('render broke'); };
     upstream = async () => report('Alice builds a withdrawn desk');
-    r = await get(port, '/recap/11');
+    r = await get(port, '/rundown/t/desk-11');
     assets.renderRoute = realRoute;
     assert.ok(!r.body.includes('data-ov-stale'), 'withdrawn-page-never-comes-back: a failed render after "not found" does not send the old copy');
     // The "not found" arrives late: the first stalled request got the copy (nothing said otherwise yet), its render
     // then answers "not found", and the next stalled request gets no copy.
     upstream = async () => report('Alice builds a late-withdrawn desk');
-    r = await get(port, '/recap/12');
+    r = await get(port, '/rundown/t/desk-12');
     assert.ok(r.body.includes('late-withdrawn desk'), 'late withdrawn: warm');
     shift += 6 * MIN;
     let releaseL;
     upstream = () => new Promise((resolve) => { releaseL = resolve; });
-    r = await get(port, '/recap/12');
+    r = await get(port, '/rundown/t/desk-12');
     assert.ok(r.body.includes('late-withdrawn desk') && r.body.includes('data-ov-stale'), 'late withdrawn: the first stall gets the copy');
     releaseL(null);
     await settle();
     upstream = () => new Promise((resolve) => { releaseL = resolve; });
-    r = await get(port, '/recap/12', {}, AFTER + 700);
+    r = await get(port, '/rundown/t/desk-12', {}, AFTER + 700);
     assert.ok(r.timedOut || !r.body.includes('late-withdrawn desk'), 'withdrawn-page-never-comes-back: a late "not found" drops the copy');
     releaseL(null);
     await settle();
@@ -302,30 +318,30 @@ const settle = () => new Promise((r) => setImmediate(r));
     // render answers "not found". Then A's render finishes with the page it read before the deletion: it must not
     // come back, neither as a fresh page nor later as the stale copy.
     upstream = async () => report('Alice builds a deleted desk');
-    r = await get(port, '/recap/13');
+    r = await get(port, '/rundown/t/desk-13');
     assert.ok(r.body.includes('deleted desk'), 'late after not found: warm');
     shift += 6 * MIN;
     let releaseD;
     upstream = () => new Promise((resolve) => { releaseD = () => resolve(report('Alice builds a deleted desk')); });
-    r = await get(port, '/recap/13');
+    r = await get(port, '/rundown/t/desk-13');
     assert.ok(r.body.includes('deleted desk') && r.body.includes('data-ov-stale'), 'late after not found: A gets the copy');
     upstream = async () => null;
-    r = await get(port, '/recap/13');
+    r = await get(port, '/rundown/t/desk-13');
     assert.ok(r.body.includes('EMPTY APP PAGE'), 'late after not found: B says not found');
     releaseD();
     await settle();
-    r = await get(port, '/recap/13');
+    r = await get(port, '/rundown/t/desk-13');
     assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('deleted desk'),
         'late-render-after-not-found: the late render does not bring the deleted page back');
     upstream = () => new Promise(() => {});
-    r = await get(port, '/recap/13', {}, AFTER + 700);
+    r = await get(port, '/rundown/t/desk-13', {}, AFTER + 700);
     assert.ok(r.timedOut || !r.body.includes('deleted desk'), 'late-render-after-not-found: nor as the stale copy');
     // A render that starts after the "not found" (the recap is back) is cached again.
     upstream = async () => report('Alice builds a restored desk');
-    r = await get(port, '/recap/13');
+    r = await get(port, '/rundown/t/desk-13');
     shift += 1000;
     upstream = hang;
-    r = await get(port, '/recap/13');
+    r = await get(port, '/rundown/t/desk-13');
     assert.ok(!r.timedOut && r.body.includes('restored desk') && !r.body.includes('data-ov-stale'), 'a later render is cached as before');
 
     // ::copy-that-says-live: Carol is live when her channel's second page is rendered (its byline and description say
@@ -373,10 +389,8 @@ const settle = () => new Promise((r) => setImmediate(r));
 
     // ::rundown-withdrawal-drops-copy / ::rundown-late-render-after-withdrawal: a Rundown topic page, whose summary is
     // its description. A withdrawal (invalidateRundown) drops its copy, and a render that read before one is never kept.
-    const rundownRead = require('../server/rundown/read');
     const topic = (summary) => ({ topic: { slug: 'desks', title: 'Desks', summary, headline: null, streamers: 1 } });
-    let topicRead = async () => topic('Alice says oak beats pine.');
-    rundownRead.topic = () => topicRead();
+    topicRead = async () => topic('Alice says oak beats pine.');
     shift += 2 * MIN;
     r = await get(port, '/rundown/t/desks');
     assert.ok(r.body.includes('oak beats pine') && !r.body.includes('data-ov-stale'), 'rundown: warm');
@@ -411,39 +425,79 @@ const settle = () => new Promise((r) => setImmediate(r));
     assert.ok(r.body.includes('pine is fine') && !r.body.includes('oak beats pine'),
         'rundown-late-render-after-withdrawal: the late render read before the withdrawal is not kept');
 
-    // ::train-changed-copy-not-sent / ::train-off-copy-says-noai: the recap is about Alice, whose Network switch
-    // (server/auth/ai-training.js, stubbed here) is read on every request, the kept page and its copy included.
+    // ::train-changed-copy-not-sent / ::train-off-copy-says-noai: Carol's channel page reads her Network switch
+    // (server/auth/ai-training.js, stubbed here) on every request, the kept page and its copy included.
     const aiTraining = require('../server/auth/ai-training');
     const realTraining = { enabled: aiTraining.enabled, subjectOf: aiTraining.subjectOf, trainNow: aiTraining.trainNow };
-    let aliceTrains = true;
+    let carolTrains = true;
     aiTraining.enabled = () => true;
-    aiTraining.subjectOf = async () => 'usr_01JALICE000000000000000000';
-    aiTraining.trainNow = () => aliceTrains;
+    aiTraining.subjectOf = async () => 'usr_01JCAROL000000000000000000';
+    aiTraining.trainNow = () => carolTrains;
     const robotsMeta = (html) => [...html.slice(0, html.search(/<\/head>/i)).matchAll(/<meta name="robots" content="([^"]+)">/g)].map((m) => m[1]).join(' | ');
     shift += 2 * MIN;
-    upstream = async () => report('Alice builds a training desk');
-    r = await get(port, '/recap/20');
-    assert.ok(r.body.includes('training desk') && !/noai/.test(robotsMeta(r.body)), 'train: warm, owner on, no noai');
-    aliceTrains = false;   // Alice turns it off; the cache then runs out and the next render fails
-    shift += 6 * MIN;
+    r = await get(port, '/@carol?page=3');
+    assert.ok(r.body.includes('Desk video 0') && !r.body.includes('data-ov-stale') && !/noai/.test(robotsMeta(r.body)), 'train: warm, owner on, no noai');
+    carolTrains = false;   // Carol turns it off; the cache then runs out and the next render fails
+    shift += 2 * MIN;
     assets.renderRoute = () => { throw new Error('render broke'); };
-    r = await get(port, '/recap/20');
+    r = await get(port, '/@carol?page=3');
     assets.renderRoute = realRoute;
-    assert.ok(!r.body.includes('training desk') || /noai, noimageai/.test(robotsMeta(r.body)),
+    assert.ok(!r.body.includes('Desk video 0') || /noai, noimageai/.test(robotsMeta(r.body)),
         'train-changed-copy-not-sent: a copy that still says yes to AI training is not sent');
     assert.ok(r.body.includes('EMPTY APP PAGE'), 'train-changed-copy-not-sent: the app page, as with no copy');
     // Rendered while she is off: the copy is sent, and still says no.
-    upstream = async () => report('Alice builds a private desk');
-    r = await get(port, '/recap/21');
-    assert.ok(r.body.includes('private desk') && /noai, noimageai/.test(robotsMeta(r.body)), 'train: warm, owner off says noai');
-    shift += 6 * MIN;
+    r = await get(port, '/@carol?page=3');
+    assert.ok(r.body.includes('Desk video 0') && /noai, noimageai/.test(robotsMeta(r.body)), 'train: warm, owner off says noai');
+    shift += 2 * MIN;
     assets.renderRoute = () => { throw new Error('render broke'); };
-    r = await get(port, '/recap/21');
+    r = await get(port, '/@carol?page=3');
     assets.renderRoute = realRoute;
-    assert.ok(r.body.includes('private desk') && r.body.includes('data-ov-stale'), 'train-off-copy-says-noai: the copy is sent');
+    assert.ok(r.body.includes('Desk video 0') && r.body.includes('data-ov-stale'), 'train-off-copy-says-noai: the copy is sent');
     assert.match(robotsMeta(r.body), /noai, noimageai/, 'train-off-copy-says-noai: its robots meta says noai');
     assert.match(String(r.headers['x-robots-tag']), /noai, noimageai/, 'train-off-copy-says-noai: its X-Robots-Tag says noai');
     Object.assign(aiTraining, realTraining);
+
+    // ::channel-account-failure-503: Carol's offline channel page is kept; then its account read fails. Main's rule
+    // (#1832) is a 503 "Try again in a moment", no-store: the copy would say her account is there and not banned on a
+    // read that did not answer.
+    shift += 2 * MIN;
+    r = await get(port, '/@carol?page=4');
+    assert.ok(r.body.includes('Desk video 0') && !r.body.includes('data-ov-stale'), 'channel 503: warm');
+    shift += 2 * MIN;
+    db.getChannelByUsername = async () => { throw new Error('database down'); };
+    r = await get(port, '/@carol?page=4');
+    db.getChannelByUsername = carolChannel;
+    assert.strictEqual(r.status, 503, 'channel-account-failure-503: a failed account read is a 503, not the copy');
+    assert.ok(r.body.includes('Try again in a moment') && !r.body.includes('Desk video 0') && !r.body.includes('data-ov-stale'), 'channel-account-failure-503: the "try again" page');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'channel-account-failure-503: never cached');
+    // The copy was young enough when the request came in, and aged past maxAgeMs while the read failed: still the 503,
+    // not the app page (which says nothing about trying again).
+    r = await get(port, '/@carol?page=5');
+    assert.ok(r.body.includes('Desk video 0'), 'channel 503 aged: warm');
+    shift += 59 * MIN;
+    db.getChannelByUsername = async () => { shift += 2 * MIN; throw new Error('database down'); };
+    r = await get(port, '/@carol?page=5');
+    db.getChannelByUsername = carolChannel;
+    assert.strictEqual(r.status, 503, 'channel-account-failure-503: a copy that aged out during the failed read still leaves the 503');
+    assert.ok(!r.body.includes('EMPTY APP PAGE') && !r.body.includes('data-ov-stale'), 'channel-account-failure-503: neither the app page nor the copy');
+
+    // ::recap-copy-not-sent: an after-show report's head is kept only a minute (main's #1866: the stream may have gone
+    // private, and Media silent tells nothing), so neither a failed nor a stalled render sends its copy.
+    shift += 2 * MIN;
+    r = await get(port, '/recap/30');
+    assert.ok(r.body.includes('Alice builds a recap desk') && !r.body.includes('data-ov-stale'), 'recap: warm');
+    shift += 2 * MIN;
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/recap/30');
+    assets.renderRoute = realRoute;
+    assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('recap desk') && !r.body.includes('data-ov-stale'),
+        'recap-copy-not-sent: a failed render reaches the app page, not the report\'s copy');
+    let releaseR;
+    recapUpstream = () => new Promise((resolve) => { releaseR = () => resolve(null); });
+    r = await get(port, '/recap/30', {}, AFTER + 700);
+    assert.ok(r.timedOut || !r.body.includes('recap desk'), 'recap-copy-not-sent: a stalled render does not send the report\'s copy');
+    releaseR();
+    await settle();
 
     server.close();
     Date.now = realNow;

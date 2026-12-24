@@ -20,6 +20,7 @@ const chatReads = require('../chat/chat-reads');
 const ai = require('./ai-analysis');
 const aiService = require('./ai-service');
 const media = require('../media-client');
+const frameVis = require('./frame-visibility');
 const registry = require('./moment-registry');
 const clipPolicy = require('./clip-policy');
 const dedupe = require('./clip-dedupe');
@@ -532,6 +533,9 @@ async function tick(opts = {}) {
             // Extract the real frame at this moment so the paste is a true IMAGE paste.
             // The source is the OpenVibe.Media playback URL — ffmpeg range-seeks the remote
             // file, so cold VODs still work.
+            // Made private (or unreadable) since the pool was listed: no frame of it goes to the vision run, and no moment.
+            const see = async () => await frameVis.itemNow('vod', v.vod_id) === 'public';
+            if (!await see()) { console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: not public now`); continue; }
             let screenshotPath = null;
             let sexual = false;   // the vision pass says the frame shows sexual content (server/ai/explicit.js)
             let momentSource = null; // resolved Media URL, for clipping
@@ -552,7 +556,7 @@ async function tick(opts = {}) {
                         // tags, and it confirms we didn't grab a black/loading screen.
                         if (await _aiOn() && ai.analyzeImagePaste) {
                             try {
-                                const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame');
+                                const vis = await ai.analyzeImagePaste(outPath, title, 'moment_frame', { guard: see });
                                 if (vis && explicit.isExplicit(vis.description, (vis.tags || []).join(' '))) sexual = true;
                                 if (vis && vis.description && vis.description.length > 25) {
                                     desc = _cleanText(vis.description, 500);
@@ -570,6 +574,11 @@ async function tick(opts = {}) {
             // paste, which just clutters the pastes tab.
             if (!screenshotPath) {
                 console.log(`[AI-Moments] Skipped VOD ${v.vod_id} — could not extract moment frame (no local file).`);
+                continue;
+            }
+            if (!await see()) {   // made private while its frame was looked at: nothing of it is posted
+                try { fs.unlinkSync(screenshotPath); } catch { /* */ }
+                console.log(`[AI-Moments] Skipped VOD ${v.vod_id}: made private on the way`);
                 continue;
             }
             // Never post or clip a frame of sexual content.
