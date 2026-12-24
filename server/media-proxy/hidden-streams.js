@@ -44,7 +44,7 @@ async function read(userId) {
         WHERE s.user_id = ? AND (s.replay_removed_at IS NOT NULL OR h.vod_id IS NOT NULL)`, [userId]);
     for (const row of known) if (row.replay_removed_at || open.get(Number(row.vod_id)) !== true) hidden.add(Number(row.id));
     for (const row of await db.all('SELECT id FROM streams WHERE user_id = ? AND is_live = 1', [userId])) hidden.delete(Number(row.id));
-    for (const row of await db.all('SELECT s.id FROM streams s JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND ms.unlisted', [userId])) hidden.add(Number(row.id));
+    for (const row of await db.all('SELECT s.id FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.user_id = ? AND (s.kept_unlisted OR COALESCE(ms.unlisted, false))', [userId])) hidden.add(Number(row.id));
     return hidden;
 }
 

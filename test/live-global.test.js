@@ -122,6 +122,18 @@ const CARD_RE = /^\s*\u{1F534}\s*(.+?) is live\. Share the stream:\s*(https?:\/\
         assert.strictEqual(got[0].key, 'live:link:175:global');
     });
 
+    await check('a resumed part whose unlisted slot was deleted (migration 0079, kept_unlisted): no global card through the chain', async () => {
+        await d.prepare('INSERT INTO users (id, username, display_name, password_hash, is_banned) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, ?, 0)').run(38, 'keptquiet', null, '$sso$');
+        await stream(177, 38, { live: false, ended: new Date().toISOString() });
+        await stream(178, 38);
+        // The slot is gone (db.deleteManagedStream unlinked the parts) and its switch was copied onto them.
+        await d.prepare('UPDATE streams SET broadcast_id = 177, kept_unlisted = true WHERE id IN (177, 178)').run();
+        const got = [];
+        const gK = createLiveGlobal({ db, deliver: async (b) => { got.push(b); return 1; }, base: 'https://openvibe.live/', now: () => t + 7_200_000, log: { warn() {} } });
+        assert.deepStrictEqual(await gK.post(177, 177), { posted: false, why: 'unlisted' }, 'the live part found through the chain keeps its slot\'s unlisted switch');
+        assert.strictEqual(got.length, 0, 'nobody is told');
+    });
+
     await check('an unacknowledged Chat send is not counted and retries under the same dedupe key', async () => {
         const calls = [];
         let ack = false;
