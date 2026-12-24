@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { BUILTIN_THEMES } = require('openvibe-shared/builtin-themes');
+const { KEYS: LOOK_KEYS } = require('openvibe-shared/look-boot');
 const browser = require('openvibe-shared/browser-harness');
 const shared = require('openvibe-shared/files');
 const { document } = require('../server/web/assets');
@@ -12,6 +13,7 @@ const { localChromeArgs } = require('./helpers/chrome-ready');
 const { measureLegalTargets, assertLegalTargets } = require('./helpers/live-polish-probes');
 
 const legalPaths = ['/tos', '/privacy', '/dmca'];
+let holdLoader = false;   // the moment before the deferred theme-loader.js has arrived
 const server = http.createServer((req, res) => {
     const { pathname } = new URL(req.url, 'http://127.0.0.1');
     if (pathname === '/theme-fixture') {
@@ -23,6 +25,10 @@ const server = http.createServer((req, res) => {
         return res.end(document(pathname.slice(1) + '.html').html);
     }
     const file = path.basename(pathname);
+    if (holdLoader && file === 'theme-loader.js') {
+        res.statusCode = 404;
+        return res.end();
+    }
     if (!(pathname === '/css/legal-theme.css' || (pathname.startsWith('/shared/') && shared.isBrowserFile(file)))) {
         res.statusCode = 404;
         return res.end();
@@ -83,6 +89,30 @@ async function checkSavedThemes(chrome, base, width, themes) {
     }
 }
 
+// The look this browser last painted shows from the first paint, as on every Live page, not the dark fallback until
+// theme-loader.js arrives (recheck of #1679: the three pages had no look-boot, so a Paper person saw them flash dark).
+async function checkFirstPaint(chrome, base, width, paper) {
+    const paint = { k: LOOK_KEYS.map((key) => paper.variables[key] || ''), a: { 'data-theme': 'paper', 'data-theme-mode': 'light' }, ts: '', u: 0, at: Date.now() };
+    const context = await chrome.newContext();
+    const page = await browser.openPage(chrome, context, { width });
+    try {
+        await page.goto(base + '/tos');
+        await page.evaluate(`localStorage.setItem('ov_paint', ${JSON.stringify(JSON.stringify(paint))})`);
+        holdLoader = true;
+        for (const route of legalPaths) {
+            await page.goto(base + route);
+            const [mode, canvas] = await page.evaluate('[document.documentElement.dataset.themeMode, getComputedStyle(document.body).backgroundColor]');
+            const label = route + ' at ' + width + 'px before the theme loader';
+            assert.equal(mode, 'light', label + ' shows the kept light look');
+            assert.deepEqual(rgb(canvas), rgb(paper.variables['--bg-primary']), label + ' starts on the Paper canvas');
+        }
+    } finally {
+        holdLoader = false;
+        await page.close();
+        await context.dispose();
+    }
+}
+
 async function checkWithoutScripts(chrome, base, width) {
     const context = await chrome.newContext();
     const page = await browser.openPage(chrome, context, { width, js: false });
@@ -103,7 +133,8 @@ async function checkWithoutScripts(chrome, base, width) {
             assert.ok(fallback.fits, label + ' fits the viewport');
             assert.ok(contrast(fallback.foreground, fallback.background) >= 4.5, label + ' keeps the date readable');
             assert.equal(fallback.home, 'https://openvibe.live');
-            assert.equal(fallback.contact, 'mailto:dmca@openvibe.live');
+            // 12-23: questions go to the contact address; only copyright notices keep their own mailbox.
+            assert.equal(fallback.contact, index === 2 ? 'mailto:dmca@openvibe.live' : 'mailto:Contact@OpenVibe.Network');
             assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
         }
     } finally {
@@ -126,6 +157,7 @@ async function checkWithoutScripts(chrome, base, width) {
         for (const width of [390, 1280]) {
             await checkSavedThemes(chrome, base, width, themes);
             await checkWithoutScripts(chrome, base, width);
+            await checkFirstPaint(chrome, base, width, themes.find(({ id }) => id === 'paper'));
             const context = await chrome.newContext();
             const page = await browser.openPage(chrome, context, { width, height: 900 });
             try {
@@ -182,7 +214,7 @@ async function checkWithoutScripts(chrome, base, width) {
                 await context.dispose();
             }
         }
-        console.log('legal-links-contrast: visible 44px targets, Paper and Vibe preview and saved themes, and all three pages without JavaScript');
+        console.log('legal-links-contrast: visible 44px targets, Paper and Vibe preview and saved themes from the first paint, and all three pages without JavaScript');
     } finally {
         if (chrome) await chrome.close();
         server.close();

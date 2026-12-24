@@ -210,7 +210,7 @@ class AiViewersEngineV3 {
                 const settings = await settingsMod.getSettings(userId);
                 if (!settings) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settings.slots && settings.slots[String(full.managed_stream_id)] === false)) return null;
                 const bots = await roster.ensureRoster(userId, settings.roster_size);
                 if (!bots || !bots.length) return null;
                 const cfgAfter = await db.getChannelAiConfig(userId);
@@ -218,7 +218,7 @@ class AiViewersEngineV3 {
                 const settingsAfter = await settingsMod.getSettings(userId);
                 if (!settingsAfter) return null;
                 if (await this._killSwitch()) return null;
-                if (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false) return null;
+                if (full.unlisted || (full.managed_stream_id && settingsAfter.slots && settingsAfter.slots[String(full.managed_stream_id)] === false)) return null;
                 const botsAfter = await roster.ensureRoster(userId, settingsAfter.roster_size);
                 if (!botsAfter || !botsAfter.length) return null;
                 const cfgSame = String(cfg.enabled) === String(cfgAfter.enabled) &&
@@ -276,7 +276,7 @@ class AiViewersEngineV3 {
                 try { freshSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!freshSettings) return;
                 if (this.workers.has(stream.id)) return;
-                if (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && freshSettings.slots && freshSettings.slots[String(full.managed_stream_id)] === false)) return;
                 let freshBots;
                 try { freshBots = await roster.ensureRoster(stream.user_id, freshSettings.roster_size); } catch { return; }
                 if (!freshBots || !freshBots.length) return;
@@ -284,7 +284,7 @@ class AiViewersEngineV3 {
                 try { confirmSettings = await settingsMod.getSettings(stream.user_id); } catch { return; }
                 if (!confirmSettings) return;
                 if (this.workers.has(stream.id) || !configCurrent() || !startCurrent()) return;
-                if (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false) return;
+                if (full.unlisted || (full.managed_stream_id && confirmSettings.slots && confirmSettings.slots[String(full.managed_stream_id)] === false)) return;
                 if (Number(confirmSettings.roster_size) !== Number(freshSettings.roster_size)
                     || Number(confirmSettings.roster_size) !== Number(snap.settings.roster_size)
                     || this._rosterSig(freshBots) !== this._rosterSig(snap.bots)) continue;
@@ -403,7 +403,7 @@ class AiViewersEngineV3 {
             if (this.configGenerations.get(uid) !== generation) return;
             const killed = await this._killSwitch();
             if (this.configGenerations.get(uid) !== generation) return;
-            if (!cfg.enabled || killed || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
+            if (!cfg.enabled || killed || live.some((x) => x.unlisted && Number(x.id) === Number(sid)) || (w.stream.managed_stream_id && settings.slots && settings.slots[String(w.stream.managed_stream_id)] === false)) {
                 if (this.workers.get(sid) !== w || w.stopped) continue;   // a stale refresh never stops a newer worker
                 await this.stopForStream(sid, { expected: w, fold: !killed });
                 continue;
@@ -754,7 +754,8 @@ class AiViewersEngineV3 {
             const res = await director.plan({
                 stableText: stable.text, volatileText, maxLines: linesAllowed,
                 provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed,
-                prepareVolatile: () => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), allowed),
+                carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
+                prepareVolatile: (fence) => this._prepareDirectorText(w, volatileText, () => this._maySendFor(w), allowed, fence),
             });
             if (!await this._stillOwned(w) || !await allowed()) return;
             w.lastTickAt = Date.now();
@@ -881,7 +882,7 @@ class AiViewersEngineV3 {
         await this._maybeVision(w, true);
         const stable = await context.stablePrefix({ userId: w.userId, stream: w.stream, bots: pool, settings: s, cacheHolder: w });
         const heard = await context.heardBlock(w.stream, s);
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, s);
         const situation = [
             heard.text ? `Heard on stream recently:\n${heard.text.split('\n').slice(-6).join('\n')}` : '',
             seen.text ? `On screen (${context.ago(seen.ageMs)}): ${seen.text}` : '',
@@ -889,7 +890,8 @@ class AiViewersEngineV3 {
         const allowed = this._aiGuard(w);
         const provider = await this._providerFor(w);
         if (!await allowed()) return;
-        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed });
+        const carries = [...new Set([...(stable.carries || ['hear', 'see']), ...context.carriedBy({ text: heard.text }, seen)])];
+        const r = await director.quickReply({ stableText: stable.text, situationText: situation, bot, streamerLine: clip(line, 220), maxWords: s.max_words, provider, ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, guard: allowed, carries });
         if (!r || !r.text || !await allowed()) return;
         const text = poster.clean(r.text, s.max_words);
         const mod = text ? poster.moderate(text) : { ok: false, reason: 'empty' };
@@ -905,7 +907,7 @@ class AiViewersEngineV3 {
     async _maybeVision(w, addressed) {
         const s = w.settings;
         if (s.vision_policy === 'off') return;
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, s);
         const stale = seen.ageMs == null || seen.ageMs > (s.vision_max_age_sec || 180) * 1000;
         const periodicDue = s.vision_policy === 'periodic' && (Date.now() - w.lastPeriodicVisionAt) > (s.vision_periodic_sec || 300) * 1000 && (Date.now() - w.lastRealInputAt) < 5 * 60000;
         if (!stale && !periodicDue) return;
@@ -963,21 +965,27 @@ class AiViewersEngineV3 {
         const timelineOn = await (async () => { try { return await require('../timeline-job').timelineEnabled(); } catch { return false; } })();
         const base = { engine: 'v3', running: !!w, mode: st.mode, budget_active: st.active, budget_reason: st.reason, spent_today_usd: st.spentToday, cap_usd: st.capUsd, timeline_enabled: timelineOn, kill_switch: await this._killSwitch() };
         if (!w) return base;
-        const seen = await context.seenBlock(w.stream);
+        const seen = await context.seenBlock(w.stream, w.settings);
         const heard = await context.heardBlock(w.stream, w.settings);
         return { ...base, stream_id: w.streamId, paused: w.paused, bots: w.bots.length, stats: w.stats, last_tick_at: w.lastTickAt || null, next_tick_in_ms: w.nextTickAt ? Math.max(0, w.nextTickAt - Date.now()) : null,
             queued: w.scheduler.pending(), bot_share: w.scheduler.botShare(), lines_last_minute: w.scheduler.linesLastMinute(),
             senses: { heard_age_ms: heard.ageMs, heard_lines: heard.count, seen_age_ms: seen.ageMs, seen_text: seen.text, stable_prefix_chars: w.stable ? w.stable.text.length : null, stable_cached_since: w.stable ? w.stable.at : null } };
     }
 
-    /** Resolve real style at the final plan POST, after provider/budget/auth awaits. No raw chat escapes. */
-    async _prepareDirectorText(w, text, live, guard = null) {
+    /**
+     * Resolve real style at the final plan POST, after provider/budget/auth awaits. No raw chat escapes.
+     * fence: viewerRun's final admission (stop/Kill/Pause and "Nothing leaves this computer", local-only.js), awaited
+     * as the last step of every path that sends, so the switch is read after every read here and right before the POST.
+     */
+    async _prepareDirectorText(w, text, live, guard = null, fence = null) {
         const streamId = Number(w.streamId), broadcasterId = Number(w.userId);
+        const admit = async () => (!fence || await fence()) && live();
+        const plain = async () => (await admit() ? text : null);
         try {
             if (!live()) return null;
             const before = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
             if (!live() || !before || Number(before.id) !== streamId) return null;
-            if (before.style_allowed !== true) return text;
+            if (before.style_allowed !== true) return await plain();
             // The same broadcast as the first snapshot, still current, not private/unlisted/curtained,
             // no Kill (all one DB snapshot); anything else is no dispatch at all.
             const sameBroadcast = (row) => !!row && Number(row.id) === streamId && row.started_at === before.started_at
@@ -993,7 +1001,7 @@ class AiViewersEngineV3 {
             if (!live() || (guard && !await guard())) return null;
             const current = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
             if (!live() || !sameBroadcast(current)) return null;
-            if (current.style_allowed !== true || !retainedViewers.size) return text;
+            if (current.style_allowed !== true || !retainedViewers.size) return await plain();
             // Chat can withdraw a retained line while the Live guards are awaiting. Refresh
             // at handoff and count only the same eligible authors/rows.
             // Bound the whole confirming read and final Live checks, not only time after the response.
@@ -1003,9 +1011,11 @@ class AiViewersEngineV3 {
             if (!live() || (guard && !await guard())) return null;
             // Live's last DB snapshot follows the last Chat read: an end, replacement, private/
             // unlisted/curtain or Kill during that read sends nothing, a creator opt-out sends
-            // no style. Nothing is awaited between here and the POST.
+            // no style. After it only the final fence is awaited, and the freshness bound below
+            // counts that too: nothing is awaited between the bound and the POST.
             const final = await db.getCurrentViewerDirectorStream(streamId, broadcasterId);
             if (!live() || !sameBroadcast(final)) return null;
+            if (!await admit()) return null;
             const now = Date.now();
             // Use monotonic time for the elapsed bound. Keep the wall-clock check as well, because
             // the sample's recency and expiry depend on the wall clock at dispatch.
@@ -1040,8 +1050,9 @@ class AiViewersEngineV3 {
         const res = await director.plan({
             stableText: stable.text, volatileText: tail.text, maxLines: s.lines_per_tick, provider: await this._providerFor(w),
             ownerUserId: w.userId, cacheKey: `aiv:${w.userId}`, temperature: 0.9,
-            guard: live, prepareVolatile: async () => {
-                const prepared = await this._prepareDirectorText(w, tail.text, live);
+            carries: [...new Set([...(stable.carries || ['hear', 'see']), ...(tail.carries || ['hear', 'see'])])],
+            guard: live, prepareVolatile: async (fence) => {
+                const prepared = await this._prepareDirectorText(w, tail.text, live, null, fence);
                 volatileText = prepared ?? tail.text;
                 return prepared;
             },

@@ -26,8 +26,10 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         const page = pages._pageParam(p, params);
         const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
         if (!meta) return null;
-        const html = pages.render(meta, p);
-        return html ? { html, title: meta.title, updated: null } : null;
+        // A channel or stream report whose owner said no to AI training: the twin says ai-train=no (as its page does).
+        const train = pages._train(meta);
+        const html = pages.render(train === undefined ? meta : { ...meta, train }, p);
+        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train }) } : null;
     }
 
     return { renderPublicPage };
@@ -38,17 +40,22 @@ function mount(app) {
     app.use((req, res, next) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') return next();
         const url = new URL(req.url, 'https://agent.invalid');
-        if (!/^\/rundown\/*(?:\.md)?$/.test(url.pathname)) return next();
+        if (!/^\/rundown(?:\.md|\/[^]*)?$/.test(url.pathname)) return next();
         url.searchParams.delete('format');
-        if (pages._pageParam('/rundown', parseQuery(url.searchParams.toString())) === 1) {
-            // Shared sets max-age immediately before ending both named and negotiated responses.
-            // Apply Live's first-page policy when headers go out, including HEAD and 304.
-            const writeHead = res.writeHead;
-            res.writeHead = function (...args) {
-                this.setHeader('Cache-Control', 'no-store');
-                return writeHead.apply(this, args);
-            };
-        }
+        const first = /^\/rundown\/*(?:\.md)?$/.test(url.pathname) && pages._pageParam('/rundown', parseQuery(url.searchParams.toString())) === 1;
+        // Shared sets max-age immediately before ending both named and negotiated responses.
+        // Apply Live's policy when headers go out, including HEAD and 304: the first page is never kept, and no
+        // Rundown twin is kept by a shared cache (Shared names a twin public): a hide, an opt-out or a stricter
+        // audience withdraws its words at once, and only this server can follow that (as server/seo/pages.js).
+        const writeHead = res.writeHead;
+        res.writeHead = function (...args) {
+            if (first) this.setHeader('Cache-Control', 'no-store');
+            else {
+                const cc = String(this.getHeader('Cache-Control') || '');
+                if (/\bpublic\b/i.test(cc)) this.setHeader('Cache-Control', cc.replace(/\bpublic\b/i, 'private'));
+            }
+            return writeHead.apply(this, args);
+        };
         next();
     });
     require('openvibe-shared/agent-layer').mount(app, {

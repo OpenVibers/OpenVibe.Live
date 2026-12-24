@@ -4,7 +4,7 @@
  *
  * GET /api/streams?tag=…&tag=… narrows the live list to streams carrying ANY of the tags (at most 10, each
  * lowercased/trimmed and 1–32 letters, digits, spaces or dashes; anything else is a 400), ?category= keeps one
- * category (the effective one the API returns: AI's if set), and a request without either is the unchanged list
+ * category (the one the API shows: the streamer's pick, else the AI's), and a request without either is the unchanged list
  * in its own order. A stream's tags are its own plus the AI's (`ai_tags`), normalized and minus the stop list, so
  * an AI-only tag filters too. GET /api/streams/tags lists the tags in use with live/recent counts and where each
  * came from, most live first then most recent, capped at 30 and cached 60 s; only values that pass TAG_FILTER_RE
@@ -44,14 +44,15 @@ const { TAG_FILTER_RE, TAG_STOP_WORDS } = require('../server/streaming/tags');
 
     const alice = await mk('alice'), bob = await mk('bob'), carol = await mk('carol');
     const dave = await mk('dave'), erin = await mk('erin'), frank = await mk('frank');
-    // Alice and Bob are live and share gaming; Bob's chosen category is irl but the AI's gaming is what the API
-    // returns, so category=gaming includes him and category=irl does not. Carol is music+irl, Dave ended 2 days
+    // Alice and Bob are live and share gaming; Bob left his category at Other, so the AI's gaming is what the API
+    // returns and category=gaming includes him. Carol picked music, and her pick beats the AI's travel (12-23, the
+    // owner: your category wins). Carol is music+irl, Dave ended 2 days
     // ago (counts as recent), Erin ended 10 days ago (outside the window), Frank has been live 9 days (live only).
     // The AI adds its own tags: cozy/fortnite/nature/outdoors are useful, overlay/live/stream are stop words, and
     // c++ must never become a chip. Dave has gaming in both columns: one stream, one count, source both.
     await stream(alice, { live: true, startedAgo: 60000, viewers: 50, tags: ['Gaming', 'music'], aiTags: ['cozy', 'live'], category: 'gaming' });
-    await stream(bob, { live: true, startedAgo: 300000, viewers: 100, tags: ['gaming'], aiTags: ['fortnite', 'overlay'], category: 'irl', aiCategory: 'gaming' });
-    await stream(carol, { live: true, startedAgo: 600000, viewers: 5, tags: ['music', 'irl'], aiTags: ['nature', 'c++'], category: 'music' });
+    await stream(bob, { live: true, startedAgo: 300000, viewers: 100, tags: ['gaming'], aiTags: ['fortnite', 'overlay'], category: 'other', aiCategory: 'gaming' });
+    await stream(carol, { live: true, startedAgo: 600000, viewers: 5, tags: ['music', 'irl'], aiTags: ['nature', 'c++'], category: 'music', aiCategory: 'travel' });
     await stream(dave, { live: false, startedAgo: 2 * DAY, endedAgo: 2 * DAY - 3600000, tags: ['gaming', 'irl'], aiTags: ['cozy', 'stream', 'gaming'], category: 'music' });
     await stream(erin, { live: false, startedAgo: 10 * DAY, endedAgo: 10 * DAY - 3600000, tags: ['retro'], aiTags: ['kitchen'], category: 'music' });
     await stream(frank, { live: true, startedAgo: 9 * DAY, viewers: 2, tags: ['marathon'], aiTags: ['outdoors'], category: 'other' });
@@ -102,11 +103,12 @@ const { TAG_FILTER_RE, TAG_STOP_WORDS } = require('../server/streaming/tags');
 
         // ── Category: the effective category, case-folded ───────
         const music = await get('/api/streams?category=music');
-        assert.deepStrictEqual(music.body.streams.map((s) => s.username), ['carol'], 'one category');
+        assert.deepStrictEqual(music.body.streams.map((s) => s.username), ['carol'], 'one category: her pick, not the AI\'s travel');
+        assert.deepStrictEqual((await get('/api/streams?category=travel')).body.streams, [], 'the AI read a pick beat is not filtered on');
         const gaming = await get('/api/streams?category=GAMING');
         assert.deepStrictEqual(gaming.body.streams.map((s) => s.username), ['bob', 'alice'], 'category is case-folded');
-        const chosenIrl = await get('/api/streams?category=irl');
-        assert.deepStrictEqual(chosenIrl.body.streams, [], 'the AI category wins over the chosen one here');
+        const chosenOther = await get('/api/streams?category=other');
+        assert.deepStrictEqual(chosenOther.body.streams.map((s) => s.username), ['frank'], "Bob's untouched Other lets the AI's gaming show");
         const combined = await get('/api/streams?tag=music&category=gaming');
         assert.deepStrictEqual(combined.body.streams.map((s) => s.username), ['alice'], 'tag and category narrow together');
 

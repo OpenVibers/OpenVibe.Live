@@ -479,7 +479,7 @@ async function check(name, fn) {
         assert.strictEqual(ranges.all.vod.username, 'alice', "the streamer's name rides along");
     });
 
-    await check('AI timeline: session VOD links from Media; not cached while Media is down', async () => {
+    await check('AI timeline: session VOD links from Media; nothing shown or cached while Media is down; none of a stream with a private recording', async () => {
         await db.addStreamMemory({ stream_id: s1, user_id: 3, offset_seconds: 5, description: 'a memory', tags: '[]' });
         await raw.prepare("UPDATE streams SET ai_overview = 'what happened' WHERE id IN (?, ?)").run(s1, s2);
         const saved = media.listVods;
@@ -487,13 +487,20 @@ async function check(name, fn) {
         try {
             const r = await call('GET', '/api/chat-ai/timeline/alice');
             assert.strictEqual(r.status, 200, r.text.slice(0, 200));
-            assert.ok(r.json.sessions.every((s) => s.vod_id === null));
+            assert.deepStrictEqual(r.json.sessions, [], 'nobody can say whether the recordings are still public');
             assert.strictEqual(await db.readStreamerAiTimelineCache(3), null, 'nothing cached');
         } finally { media.listVods = saved; }
+        const hidden = require('../server/media-proxy/hidden-streams');
+        const mixed = await call('GET', '/api/chat-ai/timeline/alice');
+        assert.deepStrictEqual(mixed.json.sessions, [], '11 is private and 12 link-only: the notes do not say which recording they are from');
+        const all = VODS;
+        VODS = VODS.filter((v) => v.visibility === 'public');
+        hidden._reset();
         const r = await call('GET', '/api/chat-ai/timeline/alice');
+        VODS = all;
+        hidden._reset();
         const byId = Object.fromEntries(r.json.sessions.map((s) => [s.id, s]));
-        assert.strictEqual(byId[s1].vod_id, 10, 'the public VOD, never the private 11');
-        assert.strictEqual(byId[s2].vod_id, 13);
+        assert.deepStrictEqual([byId[s1].vod_id, byId[s2].vod_id], [10, 13]);
         assert.ok(await db.readStreamerAiTimelineCache(3), 'cached once Media answered');
     });
 

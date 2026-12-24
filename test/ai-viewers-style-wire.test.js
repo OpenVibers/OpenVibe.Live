@@ -8,6 +8,7 @@ const uid = 4001, sid = 4401, slot = 4501;
 const title = 'style fixture';
 const heading = 'Channel style (from real chat):';
 let chatRows, chatStatus, gateChat, beforeBudget, beforeHeaders, mutateFirstPost;
+let localOnlyOn = false; // "Nothing leaves this computer" (local-only.js), saved on the channel's AI config
 let aiHeaders = 0;
 const posts = [], chatQueries = [];
 const db = require('../server/db/database');
@@ -90,10 +91,12 @@ const mock = http.createServer(async (req, res) => {
         engine._pausedFor = async () => false;
         const schedules = [];
         engine._scheduleTick = (_, delay) => schedules.push(delay);
-        context.stablePrefix = async () => ({ text: 'stable viewer rules' });
+        // The fixture channel hears and sees nothing (transcribe/vision off), so the real context says it carries
+        // neither; a context that does not say counts as carrying both (local-only.js allowsRunNow) and is refused.
+        context.stablePrefix = async () => ({ text: 'stable viewer rules', carries: [] });
         context.volatileTail = async ({ intents }) => {
             const text = 'ordinary context ' + intents.map(i => i.text).join('\n');
-            return { text, hash: text, delta: { newChat: true }, threads: [], chatMaxId: 80, sources: {},
+            return { text, hash: text, delta: { newChat: true }, threads: [], chatMaxId: 80, sources: {}, carries: [],
                 // This general cached page is not an authorized source of style.
                 chatLines: [row(14, 21), row(13, 22), row(12, 23)] };
         };
@@ -116,7 +119,8 @@ const mock = http.createServer(async (req, res) => {
             await db.run('UPDATE streams SET is_live = 1, ended_at = NULL, media_seen_at = ov_now(), broadcast_id = id WHERE id = ?', [sid]);
             await db.run('DELETE FROM streams WHERE id = ?', [sid + 1]);
             await db.run('DELETE FROM agent_streams WHERE managed_stream_id = ?', [slot]);
-            await db.run("UPDATE managed_streams SET kind = 'normal' WHERE id = ?", [slot]);
+            await db.run("UPDATE managed_streams SET kind = 'normal', unlisted = false WHERE id = ?", [slot]);
+            localOnlyOn = false;
             await db.run('DELETE FROM stream_openre_reservations WHERE stream_id = ?', [sid]);
             await db.run('DELETE FROM openre_sessions WHERE stream_id = ?', [sid]);
         };
@@ -268,6 +272,7 @@ const mock = http.createServer(async (req, res) => {
                 ['creator opt-out', optOut, true], ['end', stop, false], ['replacement', supersede, false],
                 ['private', hide('private', 0), false], ['unlisted', hide('unlisted', 0), false],
                 ['curtain', hide('public', 1), false], ['global Kill', kill, false],
+                ['unlisted slot', () => db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slot]), false],
             ]) {
                 await reset();
                 gateChat = async () => { if (chatQueries.length === confirmingRead) await change(); };
@@ -338,6 +343,41 @@ const mock = http.createServer(async (req, res) => {
         };
         try { await tick(); assert.equal(posts.length, 0, 'Pause arriving during the final DB read still wins'); }
         finally { db.getCurrentViewerDirectorStream = original; }
+
+        // "Nothing leaves this computer" (main's local-only fence) is read after every read the style
+        // preparation awaits, right before the POST: turned on during the confirming Chat read, the final
+        // Live snapshot, or the first snapshot of an unstyled pass, the site's AI gets no plan at all.
+        {
+            const configNow = db.getChannelAiConfig;
+            db.getChannelAiConfig = async (...args) => localOnlyOn
+                ? { use_shared_key: true, settings_json: JSON.stringify({ local_only: true }) } : configNow(...args);
+            try {
+                for (const [name, enter] of [['Preview', preview], ['tick', tick]]) {
+                    await reset();
+                    gateChat = async () => { if (chatQueries.length === 2) localOnlyOn = true; };
+                    await enter();
+                    assert.equal(chatQueries.length, 2, `${name}: the confirming read was reached`);
+                    assert.equal(posts.length, 0, `${name}: switch on during the confirming Chat read sends nothing`);
+                    for (const [label, at, before] of [['final Live snapshot', 3, null], ['unstyled pass', 1, optOut]]) {
+                        await reset();
+                        if (before) await before();
+                        const original = db.getCurrentViewerDirectorStream;
+                        let reads = 0;
+                        db.getCurrentViewerDirectorStream = async (...args) => {
+                            const value = await original(...args);
+                            if (++reads === at) localOnlyOn = true;
+                            return value;
+                        };
+                        try { await enter(); } finally { db.getCurrentViewerDirectorStream = original; }
+                        assert.ok(reads >= at, `${name}: ${label} was reached`);
+                        assert.equal(posts.length, 0, `${name}: switch on during the ${label} sends nothing`);
+                    }
+                }
+                await reset();
+                await tick();
+                assert.ok(posts.length === 1 && posts[0].includes(heading), 'switch off: the styled plan still goes out');
+            } finally { db.getChannelAiConfig = configNow; }
+        }
 
         await reset();
         let unlock, arrived;
