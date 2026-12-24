@@ -13,55 +13,141 @@ function openvibeSubscribeModal(username) {
         </div>`;
 }
 
+const PAYMENTS_UNKNOWN = { unknown: true, title: 'We can’t check payments right now', message: 'Nothing is for sale until we can. Try again in a few minutes.' };
+/** The words in place of what sells, or null while Billing says payments are open. No answer is not a yes. */
+const _paymentsClosed = (cfg) => { const p = cfg && cfg.payments; return p && p.open === true ? null : p && p.title ? p : PAYMENTS_UNKNOWN; };
+
+/**
+ * Billing takes no payments for now (/payments/config `payments`): its own words, in place of what sells, with the
+ * ways to pay struck out and the two things a person can do meanwhile; only the words when nobody can say (`unknown`).
+ * Styles: css/features/money.css.
+ */
+function _paymentsClosedNote(p) {
+    const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text) n.textContent = text; return n; };
+    const icon = (name) => { const i = el('i'); i.dataset.ovIcon = name; i.setAttribute('aria-hidden', 'true'); return i; };
+    const box = el('section', 'payments-closed');
+    const badge = el('span', 'payments-closed-badge'); badge.append(icon(p.unknown ? 'clock' : 'hammer'));
+    if (p.unknown) { box.append(badge, el('h4', '', p.title), el('p', '', p.message)); return box; }
+    const off = el('ul', 'payments-closed-off'); off.setAttribute('aria-label', 'Switched off');
+    for (const [name, label] of [['card', 'Cards'], ['wallet', 'PayPal'], ['coin', 'Crypto']]) {
+        const li = el('li'); li.append(icon(name), el('span', '', label)); off.append(li);
+    }
+    const go = el('div', 'payments-closed-go');
+    for (const [name, label, href] of [['code', 'Read the code', 'https://github.com/OpenVibers'], ['bug', 'Report a bug', 'https://openvibe.help']]) {
+        const a = el('a'); a.href = href; a.target = '_blank'; a.rel = 'noopener'; a.append(icon(name), el('span', '', label)); go.append(a);
+    }
+    box.append(badge, el('h4', '', p.title), el('p', '', p.message), off, go);
+    if (p.note) box.append(el('small', '', p.note));
+    return box;
+}
+
+/** $5, $5.50: whole dollars without the cents. */
+const _usd = (n) => `$${Number(n).toFixed(2).replace(/\.00$/, '')}`;
+
 async function _initSubscribe() {
     const box = document.getElementById('subscribe-options');
     if (!box) return;
+    // The heading and the options belong to this dialog: both are taken before the wait, and nothing is written once
+    // the dialog was replaced (a reply for the channel opened before must not price the one open now).
+    const priceLine = document.getElementById('sub-price-line');
     const username = box.dataset.streamer;
     let cfg, info;
-    try { [cfg, info] = await Promise.all([api('/payments/config'), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
-    catch { box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
+    // The config only says what can be bought: without it a membership someone has still shows, and nothing is for sale.
+    try { [cfg, info] = await Promise.all([api('/payments/config').catch(() => ({})), api(`/payments/channel/${encodeURIComponent(username)}`)]); }
+    catch { if (box.isConnected) box.innerHTML = '<p class="muted">Subscriptions unavailable.</p>'; return; }
+    if (!box.isConnected) return;
     box.dataset.subject = info.subject_id || '';
-    const priceLine = document.getElementById('sub-price-line');
-    if (priceLine) priceLine.textContent = `$${(info.priceUsd || cfg.subPriceUsd || 4.99).toFixed(2)}/month · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
-    if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (typeof _appendTiers === 'function') _appendTiers(box, username); return; }
+    const closed = _paymentsClosed(cfg);
+    if (priceLine) priceLine.hidden = !!closed && !info.subscribed;   // no price beside "not taking your money"
+    // Only a price Billing confirmed can be bought: it is the price Billing charges. The site's fallback stays visible.
+    const confirmedCents = info.priceConfirmed && Number(info.priceCents) > 0 ? Number(info.priceCents) : 0;
+    box.dataset.priceCents = confirmedCents ? String(confirmedCents) : '';
+    // An archived tier 1 is not for sale (Billing refuses it): no price at all, rather than the fallback.
+    // A member pays their own membership's price (Billing renews at it): that one, when Billing named it. Otherwise the
+    // channel's price is only the price for new members, and a price Billing did not confirm is marked, member or not.
+    const memberCents = info.subscribed && Number(info.memberPriceCents) > 0 ? Number(info.memberPriceCents) : 0;
+    const channelPrice = `${_usd(info.priceUsd || cfg.subPriceUsd || 5)}/month`;
+    const priceText = memberCents ? `${_usd(memberCents / 100)}/month (your membership)`
+        : info.notSold ? 'Memberships not sold right now'
+            : `${channelPrice}${!confirmedCents ? ' (not confirmed)' : info.subscribed ? ' for new members' : ''}`;
+    if (priceLine) priceLine.textContent = `${priceText} · ${info.subscriberCount || 0} subscriber${info.subscriberCount === 1 ? '' : 's'}`;
+    if (info.subscribed) { box.innerHTML = '<p style="text-align:center;color:#53fc18"><i class="fa-solid fa-circle-check"></i> You’re subscribed!</p>'; if (!closed && typeof _appendTiers === 'function') _appendTiers(box, username); return; }
     const pc = info.powerchat || {};
-    const price = Number(info.priceUsd || cfg.subPriceUsd || 4.99);
+    const price = confirmedCents / 100;
     const anyPowerchat = !!(pc.direct || pc.site);
-    if (!cfg.enabled && !anyPowerchat) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
+    if (!cfg.enabled && !anyPowerchat && !closed) { box.innerHTML = '<p class="muted" style="text-align:center">Subscriptions aren’t available right now.</p>'; return; }
+    if (!closed && !confirmedCents) {
+        box.innerHTML = info.notSold
+            ? '<p class="muted" style="text-align:center">This channel doesn’t sell memberships right now.</p>'
+            : '<p class="muted" style="text-align:center">This channel’s price couldn’t be confirmed right now, so subscribing is paused. Try again in a moment.</p>';
+        if (typeof _appendTiers === 'function') _appendTiers(box, username);
+        return;
+    }
     let html = '';
     const name = (typeof esc === 'function' ? esc(username) : String(username || ''));
-    if (cfg.paymentsMaster && cfg.providers && cfg.providers.stripe) {
-        html += `<button class="btn btn-lg btn-primary" style="width:100%;margin-top:8px;justify-content:center" onclick="doSubscribe('${username}','stripe')"><i class="fa-solid fa-credit-card"></i> Subscribe with Card — $${price.toFixed(2)}/mo (auto-renews)</button>`;
+    if (!closed && cfg.paymentsMaster && cfg.providers && cfg.providers.stripe) {
+        html += `<button class="btn btn-lg btn-primary" style="width:100%;margin-top:8px;justify-content:center" onclick="doSubscribe('${username}','stripe')"><i class="fa-solid fa-credit-card"></i> Subscribe with Card — $${price.toFixed(2).replace(/\.00$/, '')}/mo (auto-renews)</button>`;
     }
     // PowerChat — the streamer's own page first (100% to them, no fee); OpenVibe's
     // account as the fallback/alternative with a small platform fee on top.
-    if (pc.direct) {
+    if (!closed && pc.direct) {
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:#8b5cf6;color:#fff;border:none" onclick="doSubscribe('${username}','powerchat')"><i class="fa-solid fa-bolt"></i> Subscribe via ${name}’s PowerChat — $${price.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px"><i class="fa-solid fa-star" style="color:#f59e0b"></i> Recommended — no fee, the money goes straight to ${name}.</div>`;
     }
-    if (pc.site) {
+    box.dataset.siteTotalCents = '';
+    if (!closed && pc.site) {
         const total = Number(pc.siteTotalUsd || price);
+        box.dataset.siteTotalCents = String(Math.round(total * 100));   // what this button says is paid, sent with it
         html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:${pc.direct ? 'var(--bg-tertiary)' : '#8b5cf6'};color:${pc.direct ? 'var(--text-primary)' : '#fff'};border:1px solid var(--border)" onclick="doSubscribe('${username}','powerchat_site')"><i class="fa-solid fa-bolt"></i> Subscribe via OpenVibe’s PowerChat — $${total.toFixed(2)}</button>
             <div class="muted" style="font-size:0.78rem;text-align:center;margin-top:4px">Includes a ${Number(pc.feePct || 0)}% platform fee${pc.direct ? ` — subscribe through ${name}’s own PowerChat above to avoid it` : ''}.</div>`;
     }
-    html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes</button>`;
+    // Payments closed: Vibes cannot be bought, so this is only for someone who has enough of them, at Billing's rate.
+    const bal = closed && currentUser ? await api('/funds/balance').catch(() => null) : null;
+    const rate = Number(cfg.vibesPerUsd) || 0, inVibes = Math.round(confirmedCents * (rate || 100) / 100);
+    box.dataset.priceUnits = rate ? String(inVibes) : '';   // what the Vibes button says, sent with it: that many leave the balance, or none
+    if (closed && !(confirmedCents && bal && Number(bal.balance) >= inVibes)) {
+        box.replaceChildren(_paymentsClosedNote(closed));   // OpenVibe.VIP's tiers are joined with the same money: not offered either
+        return;
+    }
+    if (rate) {   // the units a wallet shows (500 of them read as 5.00 Vibes), also when only this balance could say
+        await window.ovVibes.ready();
+        window.ovVibes.learn(bal && bal.scale);
+    }
+    html += `<button class="btn btn-lg" style="width:100%;margin-top:8px;justify-content:center;background:var(--accent);color:#111;border:none" onclick="doSubscribe('${username}','bucks')"><i class="fa-solid fa-coins"></i> Subscribe with Vibes: ${_usd(price)} a month${rate ? ` (${vibesText(inVibes)} Vibes)` : ''}</button>`;   // the button names what it takes: closed, no other line does
     // Non-card methods can't be re-charged by the processor, so renewal draws from the
     // Vibes balance — this toggle covers the Vibes and PowerChat buttons.
     html += `<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.85rem;cursor:pointer">
         <input type="checkbox" id="sub-auto-renew" checked style="width:16px;height:16px;cursor:pointer">
-        Auto-renew monthly from my Vibes balance (Vibes/PowerChat)
+        Auto-renew monthly from my Vibes balance${closed ? '' : ' (Vibes/PowerChat)'}
     </label>`;
     box.innerHTML = html;
-    if (typeof _appendTiers === 'function') _appendTiers(box, username);   // channel-support.js (channel pages)
+    if (closed) box.prepend(_paymentsClosedNote(closed));   // Vibes someone already has still subscribe
+    if (!closed && typeof _appendTiers === 'function') _appendTiers(box, username);   // channel-support.js (channel pages)
 }
 
 async function doSubscribe(username, provider) {
     if (!currentUser) return showModal('login');
+    // One purchase at a time: a second click while one is on its way does nothing (each would be a debit of its own).
+    if (_subscribeInFlight) return;
     const autoRenew = !!document.getElementById('sub-auto-renew')?.checked;
+    _subscribeInFlight = true;
     try {
         const box = document.getElementById('subscribe-options');
         if (box?.dataset.streamer !== username) return;
-        const data = await api('/payments/subscribe', { method: 'POST', body: { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew } });
+        // The price this dialog showed; the server refuses it unless it is still what Billing charges.
+        const priceCents = Number(box.dataset.priceCents) || 0;
+        if (!priceCents) return toast('This channel’s price couldn’t be confirmed. Try again in a moment.', 'error');
+        // And the total its button showed: the site's PowerChat adds a fee, every other way is the price itself.
+        const totalCents = provider === 'powerchat_site' ? Number(box.dataset.siteTotalCents) || 0 : priceCents;
+        if (!totalCents) return toast('This way to pay isn’t available right now.', 'error');
+        const body = { provider, streamer: username, subject_id: box.dataset.subject || undefined, auto_renew: autoRenew, price_cents: priceCents, total_cents: totalCents,
+            ...(provider === 'bucks' && Number(box.dataset.priceUnits) > 0 ? { price_units: Number(box.dataset.priceUnits) } : {}) };
+        // One Idempotency-Key per purchase: pressing again after an unanswered request sends the same key, so Billing
+        // applies it at most once; any other purchase (another channel, price or way to pay) gets a key of its own.
+        const sig = JSON.stringify(body);
+        if (!_subscribeAttempt || _subscribeAttempt.sig !== sig) _subscribeAttempt = { sig, key: _newRequestKey('subscribe') };
+        const data = await api('/payments/subscribe', { method: 'POST', headers: { 'Idempotency-Key': _subscribeAttempt.key }, body });
+        _subscribeAttempt = null;
         if (data.powerchat && data.url) {
             window.open(data.url, '_blank', 'noopener');
             toast(data.note || 'Complete your tip on PowerChat — your subscription activates automatically once it confirms.', 'success');
@@ -69,9 +155,18 @@ async function doSubscribe(username, provider) {
             return;
         }
         if (data.url) { window.location.href = data.url; return; }
-        if (data.ok) { toast('Subscribed! 🎉', 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
-    } catch (e) { toast(e.message || 'Subscription failed', 'error'); }
+        if (data.ok) { toast(data.debit_mismatch ? data.note : 'Subscribed! 🎉', data.debit_mismatch ? 'warning' : 'success'); window.OpenVibeNavbar.refreshWallet(); closeModal(); }
+    } catch (e) {
+        // A refusal ends this purchase; no answer, or a 5xx, may have charged it: keep the key for the retry.
+        if (e && e.status >= 400 && e.status < 500) _subscribeAttempt = null;
+        toast(e.message || 'Subscription failed', 'error');
+        if (e && e.data && (e.data.price_changed || e.data.not_sold || e.data.route_unavailable)) _initSubscribe();   // show what Billing sells now
+    } finally {
+        _subscribeInFlight = false;
+    }
 }
+let _subscribeInFlight = false;
+let _subscribeAttempt = null;
 
 function showSubscribeModal(username) {
     const content = document.getElementById('modal-content');
@@ -121,7 +216,7 @@ function openvibeBucksDonateModal() {
         <button class="btn btn-primary btn-lg" id="modal-donate-send" onclick="doDonate()" style="width:100%;margin-top:4px">
             <i class="fa-solid fa-coins"></i> Donate Vibes
         </button>
-        <button class="btn btn-outline" onclick="_openWalletFromDonate(this)" style="width:100%;margin-top:8px">
+        <button class="btn btn-outline" id="modal-donate-buy" onclick="_openWalletFromDonate(this)" style="display:none;width:100%;margin-top:8px">
             <i class="fa-solid fa-cart-plus"></i> Buy Vibes
         </button>
         <!-- Only shown when THIS streamer has their own PowerChat (money goes to them
@@ -146,10 +241,12 @@ async function _initDonateModal() {
     // opened again opens nothing and paints nothing (12-21 review of #1674: a late zero balance opened the Wallet over the
     // page, or wrote over a reopened Donate's newer balance)
     const shown = typeof ovDialogToken === 'function' ? ovDialogToken() : null;
-    const current = () => typeof ovDialogIsCurrent !== 'function' || ovDialogIsCurrent(shown);
+    const mine = document.getElementById('modal-donate-send'), overlay = document.getElementById('modal-overlay');
+    const current = () => (typeof ovDialogIsCurrent !== 'function' || ovDialogIsCurrent(shown))
+        && !!mine && mine.isConnected && !(overlay && !overlay.classList.contains('show'));
     window.ovVibes.ready().then(() => { if (current()) _paintDonateScale(); });
     const streamerId = _donateStreamerId();
-    const [reply, directAvailable] = await Promise.all([
+    const [reply, directAvailable, closed] = await Promise.all([
         // the scale goes in the moment the balance answers, for the Donate open now only: a typed amount is worth what the
         // balance says even while the optional PowerChat lookup is still out (12-22 review on 8327841d: boot scale 0, the
         // balance's 2, the lookup pending, a typed 5 sent 5 units where main sent 500)
@@ -157,18 +254,23 @@ async function _initDonateModal() {
         streamerId
             ? api(`/powerchat/donate-link?streamer_id=${streamerId}`).then(d => !!(d && d.mode === 'direct')).catch(() => false)
             : Promise.resolve(false),
+        api('/payments/config').catch(() => null).then(_paymentsClosed),
     ]);
     // 12-21 review on cfd201fb: the reply's scale is the page's one currency (what doDonate turns a typed amount into),
     // so a reply for a Donate that is gone changes nothing at all: checked first, then scale and balance go in together
     if (!current()) return;
     const box = document.getElementById('donate-powerchat-direct');
+    const buy = document.getElementById('modal-donate-buy');
+    if (closed && buy) buy.replaceWith(_paymentsClosedNote(closed));
+    else if (buy) buy.style.display = '';   // only once Billing said that payments are open
     if (box && directAvailable) box.style.display = '';
     if (typeof _appendSupport === 'function') _appendSupport(document.getElementById('donate-elsewhere'), _channelUsername());   // channel-support.js
     const line = document.getElementById('donate-balance-line');
     if (!reply) return; // not logged in / balance unavailable — leave the form as-is
     const bal = Math.round(reply.balance || 0);
     _paintDonateScale();
-    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 ? ' — <a href="#" onclick="_openWalletFromDonate(this);return false">buy some</a> to donate Vibes' : ''}`;
+    if (line) line.innerHTML = `Your balance: <strong>${vibesText(bal)}</strong> Vibes${bal < 1 && !closed ? ' — <a href="#" onclick="_openWalletFromDonate(this);return false">buy some</a> to donate Vibes' : ''}`;
+    if (closed) return;   // nothing to buy: the note says why, and a creator's own PowerChat stays above
     if (bal < 1 && !directAvailable) {
         // 12-21 review of #1674: the reason goes into the Wallet itself (Shared #968's note: shown at its top and read with
         // its name), not a toast or a line left behind the sheet; closed, the Wallet gives focus to "buy some" in the dialog
@@ -429,9 +531,9 @@ async function doDonate() {
 }
 let _donateInFlight = false;
 let _donateAttempt = null;
-function _newRequestKey() {
-    if (window.crypto && typeof crypto.randomUUID === 'function') return `donate-${crypto.randomUUID()}`;
-    return `donate-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+function _newRequestKey(kind = 'donate') {
+    if (window.crypto && typeof crypto.randomUUID === 'function') return `${kind}-${crypto.randomUUID()}`;
+    return `${kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
 }
 
 function _cashoutLede() {
@@ -481,8 +583,8 @@ document.addEventListener('input', (e) => {
     }
 });
 
-// Show a toast when returning from a hosted checkout, then clean the URL.
-document.addEventListener('DOMContentLoaded', () => {
+// Back from a hosted checkout: say what came of it, then clean the URL. This file loads after the page, so app.js calls it.
+function showCheckoutOutcome() {
     const q = new URLSearchParams(location.search);
     const purchase = q.get('purchase'), sub = q.get('sub');
     if (!purchase && !sub) return;
@@ -491,12 +593,16 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(() => window.OpenVibeNavbar.refreshWallet(), 1500);
     } else if (purchase === 'cancel' || sub === 'cancel') {
         toast('Checkout canceled.', 'info');
+    } else if (purchase === 'closed') {
+        toast('We’re not taking payments right now, on purpose. If your payment did go through, it is credited once the provider confirms it.', 'info');
+    } else if (purchase === 'unconfirmed') {
+        toast('PayPal hasn’t confirmed that payment yet. If it went through, your Vibes show up on their own; don’t pay again.', 'warning');
     } else if (purchase === 'error') {
-        toast('Payment could not be completed.', 'error');
+        toast('That payment didn’t go through.', 'error');
     }
     q.delete('purchase'); q.delete('sub');
     history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q.toString() : ''));
-});
+}
 
 async function doCashout() {
     if (!currentUser) return showModal('login');
