@@ -8045,11 +8045,11 @@ function renderChatUsersList(users) {
     // Build the shared list markup once, reused by on-page panels and the popout.
     let listHtml = '<div class="chat-users-list">';
     for (const u of logged) {
-        const ref = chatUserRowRefs(u);   // u.avatar_url is already the one by subject (above)
-        const avatar = ref.avatar
+        const ref = chatUserRowRefs(u);   // the link; u.avatar_url is already the picture by subject (above)
+        const avatar = u.avatar_url
             // A picture that fails twice (the resized copy, then the original) becomes the plain avatar, never the
             // browser's broken-image mark (12-10, Maticus: Alfio's row showed one for days).
-            ? `<img src="${esc(ovImgW(ref.avatar, 64))}" data-full="${esc(ref.avatar)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.outerHTML='&lt;div class=&quot;chat-users-avatar chat-users-avatar-default&quot;&gt;&lt;i class=&quot;fa-solid fa-user&quot;&gt;&lt;/i&gt;&lt;/div&gt;'">`
+            ? `<img src="${esc(ovImgW(u.avatar_url, 64))}" data-full="${esc(u.avatar_url)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.outerHTML='&lt;div class=&quot;chat-users-avatar chat-users-avatar-default&quot;&gt;&lt;i class=&quot;fa-solid fa-user&quot;&gt;&lt;/i&gt;&lt;/div&gt;'">`
             : `<div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user"></i></div>`;
         const badge = getBadgeHTML(u.role);
         // An in-app move for /u/<subject> too (the router resolves it): a page load would end a call or a browser broadcast.
