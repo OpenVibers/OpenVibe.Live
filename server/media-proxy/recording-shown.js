@@ -7,8 +7,8 @@
  * and this asks OpenVibe.Media what the recording's audience is now.
  *
  *   vodsShown(ids, { unknown }) → Set of the VOD ids that are public now; `unknown`, a Set, is given the ids Media
- *                             could not be asked about (an error or a timeout, not an answer), for a caller that may
- *                             not act on "not shown" alone
+ *                             could not be asked about (an error, a timeout or an empty answer; a 404 is an answer,
+ *                             deleted), for a caller that may not act on "not shown" alone
  *   vodShown(id)            → true when that one VOD is public now
  *   streamShown(id, extra)  → true when the stream's replay was not taken down and every recording part Live knows of
  *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now,
@@ -39,9 +39,14 @@ function ask(id) {
     const hit = kept.get(id);
     if (hit && Date.now() - hit.at < hit.ttl) return hit.promise;
     const entry = { at: Date.now(), ttl: KEEP_MS, promise: null };
+    // null: not known (vodsShown counts it not shown, and names it in `unknown`). A 200 with no recording in it (its body
+    // never came) is not known either. Media's 404 is an answer: Live's key sees every recording of its own, private ones
+    // too, so the id is gone (deleted), as final as "private" (2026-12-24 review: read as unknown, it left the overview
+    // job never stamping a streamer whose one public note pointed at a deleted recording).
+    const unknownNow = () => { entry.ttl = KEEP_ERROR_MS; return null; };
     entry.promise = media.getVod(id, { timeoutMs: LOOKUP_MS }).then(
-        (v) => !!v && vodIdOf(v.id) === id && isPublic(v),
-        () => { entry.ttl = KEEP_ERROR_MS; return null; },   // null: not known (vodsShown counts it not shown)
+        (v) => (v && vodIdOf(v.id) === id ? isPublic(v) : unknownNow()),
+        (err) => (err && (err.status === 404 || err.status === 410) ? false : unknownNow()),
     );
     kept.delete(id);
     kept.set(id, entry);

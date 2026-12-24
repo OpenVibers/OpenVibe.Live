@@ -57,6 +57,7 @@ const db = require('../server/db/database');
         if (q.include_private) asked++;
         if (down) throw new media.MediaApiError('Media unreachable', 0);
         if (publicListDown && !q.include_private) throw new media.MediaApiError('Media timed out', 0);
+        if (publicListEmpty && !q.include_private) return null;
         const other = { 62: gale, 63: hale, 64: iris }[Number(q.user_id)];
         if (other) {
             const list = other.filter((v) => q.include_private || v.visibility === 'public');
@@ -66,8 +67,16 @@ const db = require('../server/db/database');
         const list = rows.filter((v) => (q.include_parts || !v.part_of) && (q.include_private || v.visibility === 'public') && (!q.stream_id || v.stream_id === Number(q.stream_id)));
         return { vods: list.slice(Number(q.offset) || 0, (Number(q.offset) || 0) + (Number(q.limit) || 50)), total: list.length };
     };
-    let getVodDown = false;
-    media.getVod = async (id) => { if (getVodDown) throw new media.MediaApiError('Media timed out', 0); return rows.find((v) => v.id === Number(id)) || null; };
+    let getVodDown = false, getVodEmpty = false, publicListEmpty = false;
+    // Like Media: Live's key sees every recording of its own, so an id it does not know answers 404 (deleted). An empty
+    // 200 is what media-client gives when the body never came.
+    media.getVod = async (id) => {
+        if (getVodDown) throw new media.MediaApiError('Media timed out', 0);
+        if (getVodEmpty) return null;
+        const v = rows.find((r) => r.id === Number(id));
+        if (!v) throw new media.MediaApiError('VOD not found', 404, { error: 'VOD not found' });
+        return v;
+    };
 
     const hidden = require('../server/media-proxy/hidden-streams');
     const express = require('express');
@@ -240,6 +249,7 @@ const db = require('../server/db/database');
         { id: 8, slug: 'p-unlisted', title: 'AN UNLISTED PASTE', visibility: 'unlisted', ai_summary: 'only for the link' },
     ] };
     let communityDown = false;
+    const realPasteRequest = require('../server/pastes-client').request;
     require('../server/pastes-client').request = async (method, p, { query = {} } = {}) => {
         if (communityDown) throw new Error('Community timed out');
         const list = (PASTES[query.username] || []).filter((x) => query.include_unlisted || x.visibility === 'public');
@@ -284,6 +294,50 @@ const db = require('../server/db/database');
     getVodDown = true;
     try { assert.strictEqual(await analysis.generateStreamerOverview(64), null, 'the recording could not be checked'); } finally { getVodDown = false; }
     assert.strictEqual(await irisText(), SAVED, 'a failed recording check keeps the saved overview');
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    getVodEmpty = true;
+    try { assert.strictEqual(await analysis.generateStreamerOverview(64), null, 'Media answered 200 with no recording'); } finally { getVodEmpty = false; }
+    assert.strictEqual(await irisText(), SAVED, 'an empty recording answer keeps the saved overview');
+
+    // The answer came (HTTP 200) and its body did not: a timeout after the headers is a failed read, not an empty list
+    // (review of c2b1d5e0, point 3). Through the real paste client, with Community's body cut off mid-read.
+    PASTES.iris = [{ id: 20, slug: 'i-plain', title: 'IRIS PASTE', visibility: 'public', ai_summary: 'a public paste' }];
+    const pastesClient = require('../server/pastes-client'), principal = require('../server/net/network-principal');
+    const fakePaste = pastesClient.request, realHeaders = principal.serviceHeaders, realFetch = globalThis.fetch;
+    let cutOff = 0;
+    pastesClient.request = realPasteRequest;
+    principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+    globalThis.fetch = async (url, opts) => {
+        if (!String(url).includes('/api/pastes')) return realFetch(url, opts);
+        cutOff++;
+        return new Response(new ReadableStream({ start(c) {
+            c.enqueue(new TextEncoder().encode('{"pastes":[{"id":20,"slug":"i-plain"'));
+            c.error(Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }));
+        } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    try {
+        hidden._reset();
+        assert.strictEqual(await analysis.generateStreamerOverview(64), null, 'Community\'s body never came');
+    } finally { pastesClient.request = fakePaste; principal.serviceHeaders = realHeaders; globalThis.fetch = realFetch; }
+    assert.strictEqual(cutOff, 1, 'the real client asked Community');
+    assert.strictEqual(await irisText(), SAVED, 'a body read that failed after 200 keeps the saved overview');
+    // The same for Media's public list: an empty 200 is not "no recordings".
+    PASTES.iris = [];
+    hidden._reset();
+    publicListEmpty = true;
+    try { assert.strictEqual(await analysis.generateStreamerOverview(64), null, 'Media\'s list came back empty-bodied'); } finally { publicListEmpty = false; }
+    assert.strictEqual(await irisText(), SAVED, 'an empty-bodied recording list keeps the saved overview');
+
+    // Its only public paste is a note of a recording Media says is gone (404): that is an answer, so the overview is emptied
+    // and stamped like any with nothing public, not left due on every tick (review of c2b1d5e0, point 4).
+    PASTES.iris = [{ id: 22, slug: 'i-gone', title: 'IRIS NOTE OF A DELETED RECORDING', visibility: 'public', ai_summary: 'a note', metadata: JSON.stringify({ ai_moment: true, vod_id: 99 }) }];
+    await db.run("UPDATE streamer_overviews SET generated_at = '2000-01-01 00:00:00' WHERE user_id = 64");
+    assert.ok((await db.getStreamersNeedingOverview({ limit: 50 })).some((r) => Number(r.user_id) === 64), 'Iris is due');
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    assert.strictEqual(await analysis.generateStreamerOverview(64), null);
+    assert.strictEqual(await irisText(), '', 'a deleted recording is a finished check: emptied');
+    assert.ok(!(await db.getStreamersNeedingOverview({ limit: 50 })).some((r) => Number(r.user_id) === 64), 'and stamped: not due again at once');
+    await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
     // Every source answered and nothing is public: then it is emptied, as for Hale.
     PASTES.iris = [];
     hidden._reset(); require('../server/media-proxy/recording-shown')._reset();

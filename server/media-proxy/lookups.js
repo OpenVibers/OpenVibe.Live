@@ -289,9 +289,12 @@ async function vodsForManagedStream(managedStreamId) {
  * over Media's row. includePrivate is for staff tools only.
  */
 async function userVods(userId, { includePrivate = false, limit = 20, orNull = false } = {}) {
-    let rows;
-    try { rows = rowsOf(await media.listVods({ user_id: userId, include_private: includePrivate ? 1 : undefined, limit }, { timeoutMs: TIMEOUT_MS, whole: true }), 'vods'); }
+    let out;
+    try { out = await media.listVods({ user_id: userId, include_private: includePrivate ? 1 : undefined, limit }, { timeoutMs: TIMEOUT_MS, whole: true }); }
     catch { return orNull ? null : []; }   // orNull: for a caller that must tell a failed read from an empty list
+    // A 200 whose body never came (or was not a list) is a failed read too, not "no recordings" (2026-12-24 review).
+    const rows = out && Array.isArray(out.vods) ? out.vods : (Array.isArray(out) ? out : null);
+    if (!rows) return orNull ? null : [];
     const keep = rows.filter((v) => finished(v) && (includePrivate || isPublic(v)));
     return Promise.all(keep.map(async (v) => withAiState(v, await aiState(db.getVodAiState, v.id))));
 }
@@ -398,6 +401,9 @@ async function _listUserPastes(user, { limit = 30, offset = 0, type, hidden = fa
     // or staff (X-OV-Staff): Live says which, after its own check of the caller.
     const act = hidden === 'owner' ? { liveUserId: user.id } : (hidden === 'staff' ? { staff: true } : {});
     const out = await pastesClient.request('GET', '', { query: { username: user.username, include_unlisted: hidden ? 1 : undefined, type, limit, offset }, act, timeoutMs: TIMEOUT_MS });
+    // The client answers null when the body read failed after a 200 (a timeout mid-body): that is a failure, not an empty
+    // list (2026-12-24 review: it emptied the overview of a streamer whose only public source was a paste).
+    if (!(out && Array.isArray(out.pastes)) && !Array.isArray(out)) throw new Error('Community answered without a list');
     let pastes = rowsOf(out, 'pastes');
     if (!hidden) pastes = pastes.filter((p) => p && p.visibility === 'public');
     return { pastes, total: totalOf(out, pastes) };
