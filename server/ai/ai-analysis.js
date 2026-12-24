@@ -121,7 +121,11 @@ async function generateStreamerOverview(userId) {
     const [vods, pastes] = await Promise.all([lookups.userVods(userId, { limit: 20 }), lookups.userPastesForAi(user, 25)]);
     const summarized = pastes.filter(p => p.ai_summary);
 
-    if (!memLines.length && !vods.length && !summarized.length) return null;
+    // Nothing public to write from: the row is emptied and stamped, or this streamer stays due and is taken first on every tick.
+    if (!memLines.length && !vods.length && !summarized.length) {
+        if (shown.hidden.size) await db.clearStreamerOverview(userId, shown.hidden).catch((e) => console.warn('[AI] overview clear failed:', e.message));
+        return null;
+    }
 
     const o = await aiService.structured('live.streamer.overview', {
         streamer: { username: String(user.username), display_name: String(user.display_name || user.username), bio: String(channel?.bio || user.bio || '').slice(0, 2000), category: (channel?.ai_category || channel?.category) ? String(channel.ai_category || channel.category) : undefined, category_inferred: Boolean(channel?.ai_category) },

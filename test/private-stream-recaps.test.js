@@ -86,6 +86,8 @@ const db = require('../server/db/database');
 
     const express = require('express');
     const app = express();
+    // The streamer, signed in (x-as names the reader; no token, so optionalAuth keeps it).
+    app.use((req, res, next) => { if (req.headers['x-as']) req.user = { id: Number(req.headers['x-as']) }; next(); });
     app.use('/api/recap', require('../server/recap/routes'));
     app.use('/api/home', require('../server/home/routes'));
     const content = require('../server/content/routes');
@@ -153,6 +155,24 @@ const db = require('../server/db/database');
     down = false;
     hidden._reset();
     assert.strictEqual((await get(`/api/recap/${ids.open}`)).status, 200, 'and back when Media answers');
+
+    // The streamer reads their own report of a hidden stream Live still calls Everyone: never cached for others (point 2).
+    const read = async (p, as) => { const r = await fetch(`http://127.0.0.1:${server.address().port}${p}`, { headers: as ? { 'x-as': String(as) } : {} }); return { status: r.status, cache: r.headers.get('cache-control'), text: await r.text() }; };
+    const mine = await read(`/api/recap/${ids.closed}`, 81);
+    assert.deepStrictEqual([mine.status, mine.cache, mine.text.includes('SECRET headline')], [200, 'private, no-store', true], 'the owner\'s copy stays private');
+    const theirs = await read(`/api/recap/${ids.closed}`);
+    assert.deepStrictEqual([theirs.status, theirs.cache, theirs.text.includes('SECRET')], [404, 'no-store', false], 'a stranger is told nothing, and nothing is kept');
+    assert.strictEqual((await read(`/api/recap/${ids.open}`, 81)).cache, 'public, max-age=120', 'a report everybody may read is still cached');
+
+    // Channel chat is read by anybody: a hidden report is not announced there with its title and headline (point 7).
+    const recap = require('../server/recap/recap');
+    const told = [];
+    require('../server/chat/chat-delivery').event = async (to, frame) => { told.push(frame.message); };
+    const asBuilt = (id, word) => ({ stream: { id, title: `${word} stream` }, write: { grade: 'A', headline: `${word} headline` }, streamer: { id: 81 } });
+    for (const k of ['closed', 'gone', 'early', 'last', 'own', 'extra']) assert.strictEqual(await recap.announce(asBuilt(ids[k], 'SECRET')), false, k);
+    assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), true);
+    assert.deepStrictEqual(told.length, 1);
+    assert.ok(told[0].includes('OPEN headline') && !told.some((m) => m.includes('SECRET')), 'only the open report is told in chat');
 
     server.close();
     say('private stream recaps: lists, reports, Discover, the digest, Moments and page heads tell nothing of a hidden stream');

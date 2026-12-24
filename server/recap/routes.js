@@ -65,9 +65,11 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         const gate = await mayRead(reportId, reportStream.user_id, reader);
         if (!gate.ok) return res.status(404).json({ error: 'No report for this stream' });
         // Live's own record says Everyone, but a part's recording may be private or gone by now (hidden-streams.js):
-        // then the stranger is told nothing. Link and people readers were let in by the share gate above.
+        // then the stranger is told nothing. Link and people readers were let in by the share gate above. Only a report
+        // everybody may read is cached publicly: the streamer's own copy of a hidden one must never reach a shared cache.
         const owner = reader.userId != null && reader.userId === Number(reportStream.user_id);
-        if (!owner && gate.eff.audience === 'public' && !(await recap.shownToEveryone(reportId))) return res.status(404).json({ error: 'No report for this stream' });
+        const everyone = gate.eff.audience === 'public' && await recap.shownToEveryone(reportId);
+        if (!owner && gate.eff.audience === 'public' && !everyone) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
         let r = await recap.getRecap(reportId);
         if (!r) {
             const dur = await recap.broadcastDuration(reportId);
@@ -75,7 +77,7 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
             r = await recap.buildRecap(reportId);
         }
         if (!r) return res.status(404).json({ error: 'No report for this stream' });
-        res.set('Cache-Control', gate.eff.audience === 'public' ? 'public, max-age=120' : 'private, no-store');
+        res.set('Cache-Control', everyone ? 'public, max-age=120' : 'private, no-store');
         const more = await recap.everyoneOnly((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6);
         res.json({ recap: r, more });
     } catch (err) {

@@ -366,8 +366,11 @@ async function pending() {
         ORDER BY s.ended_at ASC LIMIT 6`, [`-${LOOKBACK_HOURS} hours`, `-${SETTLE_SEC} seconds`, MIN_DURATION_SEC, '-30 minutes']) || [];
 }
 
+/** Tells the channel's chat that the report is in, with its title and headline: only for a report everybody may read
+ *  (shownToEveryone), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not announced. */
 async function announce(recap) {
     try {
+        if (!(await shownToEveryone(recap.stream.id))) return false;
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };

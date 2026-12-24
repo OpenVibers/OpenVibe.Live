@@ -13,13 +13,16 @@
  *
  * Hidden: the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
  * is gone. A stream that never had a recording is as public as it was, and one that is live now is being watched.
- * Answers are kept 60 s per person; while Media is silent the last good one serves for ten minutes.
+ * Answers are kept 60 s per person. When Media does not answer, the person's streams tell nothing until it does: an
+ * older answer is not served again, since a recording may have gone private since (2026-12-23 review).
  */
 const db = require('../db/database');
 const media = require('../media-client');
 const { isPublic } = require('./lookups');
 
-const KEEP_MS = 60_000, STALE_MS = 10 * 60_000, PAGE = 500, MAX_ROWS = 10_000, MAX_KEPT = 1000;
+// MAX_ROWS only stops a Media that never ends its list: reaching it is an incomplete answer, not a complete one, so a
+// streamer with more recordings than any page count is never told that the last ones are private.
+const KEEP_MS = 60_000, ASK_AGAIN_MS = 10 * 60_000, PAGE = 500, MAX_ROWS = 200_000, MAX_KEPT = 1000;
 const kept = new Map();   // user id → { at, value, asking }
 
 const idOf = (v) => { const n = Number(v); return Number.isSafeInteger(n) && n > 0 ? n : null; };
@@ -28,7 +31,8 @@ const idOf = (v) => { const n = Number(v); return Number.isSafeInteger(n) && n >
 async function read(userId) {
     const open = new Map();   // recording id → public now
     const hidden = new Set();
-    for (let offset = 0; offset < MAX_ROWS; offset += PAGE) {
+    for (let offset = 0; ; offset += PAGE) {
+        if (offset >= MAX_ROWS) throw new Error('Media listed more recordings than can be read');
         const r = await media.listVods({ user_id: userId, include_private: 1, include_recording: 1, include_parts: 1, limit: PAGE, offset }, { timeoutMs: 5000 });
         const rows = r && Array.isArray(r.vods) ? r.vods : (Array.isArray(r) ? r : null);
         if (!rows) throw new Error('Media answered without a list');
@@ -58,8 +62,7 @@ async function forUser(userId) {
         if (kept.size > MAX_KEPT) kept.delete(kept.keys().next().value);
     }
     entry.asking = entry.asking || read(uid).then((value) => { entry.value = value; entry.at = Date.now(); return true; }, () => false).finally(() => { entry.asking = null; });
-    const ok = await entry.asking;
-    if (ok || (entry.value && Date.now() - entry.at < STALE_MS)) return { hidden: entry.value, complete: true };
+    if (await entry.asking) return { hidden: entry.value, complete: true };
     return { hidden: new Set(), complete: false };
 }
 
@@ -86,7 +89,7 @@ async function overviewFor(userId) {
     let left = null;
     try { left = JSON.parse(row.sources || '{}').without; } catch { /* an old row */ }
     if (Array.isArray(left)) { const out = new Set(left.map(Number)); if ([...hidden].every((id) => out.has(id))) return row; }
-    if (Date.now() - (askedAgain.get(Number(userId)) || 0) > STALE_MS) {
+    if (Date.now() - (askedAgain.get(Number(userId)) || 0) > ASK_AGAIN_MS) {
         askedAgain.set(Number(userId), Date.now());
         if (askedAgain.size > MAX_KEPT) askedAgain.delete(askedAgain.keys().next().value);
         await db.run("UPDATE streamer_overviews SET generated_at = '2000-01-01 00:00:00' WHERE user_id = ?", [userId]).catch(() => { /* the 12 h pass takes it */ });

@@ -164,7 +164,10 @@ router.get('/timeline/:username', async (req, res) => {
         // insight is the same one shape every Chat room answers (Chat's /api/v1/rooms/channel:<id>/insight).
         let chatInsight, combinedOverview, channelInsight, chatMemory, overview = null;
         if (first) {
-            overview = (await hiddenStreams.overviewFor(user.id)) ? timeline.overview : null;
+            // The row overviewFor checked, not the timeline's copy: that is kept 15 minutes and may hold an overview
+            // written again since, because it told of a stream that is hidden now.
+            const ov = await hiddenStreams.overviewFor(user.id);
+            overview = ov ? { overview: ov.overview, overview_short: ov.overview_short, generated_at: ov.generated_at } : null;
             chatInsight = await insights.getUser(user.id);
             channelInsight = await insights.getChannel(user.id);
             chatMemory = await insights.getPersonMemory(user.username);
