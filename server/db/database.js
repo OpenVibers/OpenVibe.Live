@@ -1209,6 +1209,8 @@ async function getStreamMemoriesInRange(streamId, startSec, endSec) {
     return await all('SELECT * FROM stream_memories WHERE stream_id = ? AND offset_seconds BETWEEN ? AND ? ORDER BY offset_seconds ASC', [streamId, startSec, endSec]);
 }
 // Backfill queues (items still lacking AI output).
+// A row that waits because its stream's slot is unlisted (ai/backfill-job.js) is in none of them until its time comes.
+const UNLISTED_WAIT = 'the stream is unlisted';
 async function getVodsNeedingOverview(limit = 4) {
     // Also re-queue rows whose short was truncated ('…') but whose full text was never
     // stored (older builds threw it away) — once regenerated, ai_overview is set and the
@@ -1216,6 +1218,7 @@ async function getVodsNeedingOverview(limit = 4) {
     return await all(`SELECT vod_id AS id, s.* FROM vod_ai_state s
         WHERE (ai_overview IS NULL OR ai_overview = '')
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
+          AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY vod_id DESC LIMIT ?`, [limit]);
 }
 // Finished VODs whose AI timeline has fewer than 2 points — used to backfill the
@@ -1232,6 +1235,7 @@ async function getClipsNeedingOverview(limit = 4) {
     return await all(`SELECT clip_id AS id, s.* FROM clip_ai_state s
         WHERE (ai_overview IS NULL OR ai_overview = '')
           AND (ai_overview_short IS NULL OR ai_overview_short = '' OR ai_overview_short ILIKE '%…')
+          AND NOT (transcript_error IS NOT DISTINCT FROM '${UNLISTED_WAIT}' AND COALESCE(transcript_next_at, '') > ov_now())
         ORDER BY clip_id DESC LIMIT ?`, [limit]);
 }
 // Transcript backfill queues — driven by transcript_status (see the migration above).
@@ -4837,7 +4841,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,

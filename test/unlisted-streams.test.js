@@ -132,9 +132,19 @@ const db = require('../server/db/database');
         // Its recordings and clips enter no AI queue; another stream's do.
         {
             const outcomes = require('../server/media-proxy/outcomes');
-            await outcomes.apply('vod.ready', { id: 9001, stream_id: screensaver }); await outcomes.apply('clip.ready', { id: 9101, stream_id: screensaver });
+            await outcomes.apply('vod.ready', { id: 9001, stream_id: screensaver }); await outcomes.apply('clip.ready', { id: 9104, stream_id: screensaver, start_time: 5, end_time: 20, duration_seconds: 15 });
             await outcomes.apply('vod.ready', { id: 9002, stream_id: show }); await outcomes.apply('clip.ready', { id: 9102, stream_id: show });
             assert.deepStrictEqual([(await db.getVodsNeedingTranscript(9)).map((r) => Number(r.id)), (await db.getMediaNeedingAiAnalysis('clip', 9)).filter((r) => r.transcript_status === 'pending').map((r) => Number(r.id))], [[9002], [9102]], 'the AI queues');
+            // A row that got in all the same (a trimmed clip, a slot unlisted later) is never handed to the AI, and steps aside.
+            await db.setVodTranscriptStatus(9003, 'pending'); await db.setClipTranscriptStatus(9103, 'pending');
+            const of = { 9001: screensaver, 9002: show, 9003: screensaver, 9104: screensaver, 9102: show, 9103: screensaver };
+            media.getVod = async (id) => ({ id, stream_id: of[id], status: 'ready' }); media.getClip = async (id) => ({ id, stream_id: of[id], status: 'ready' });
+            const remote = require('../server/ai/ai-media-analyze'), given = [], kept = { enabled: remote.enabled, analyze: remote.analyze };
+            remote.enabled = () => true; remote.analyze = async (kind, item) => { given.push(`${kind} ${item.id}`); };
+            await require('../server/ai/backfill-job').tick();
+            Object.assign(remote, kept);
+            assert.deepStrictEqual(given.sort(), ['clip 9102', 'vod 9002'], 'the backfill job');
+            for (const q of [db.getVodsNeedingOverview, db.getClipsNeedingOverview, db.getVodsNeedingTranscript, db.getClipsNeedingTranscript]) assert.ok(!(await q(9)).some((r) => Number(of[r.id]) === screensaver), 'out of every queue for a day');
         }
         // Sound still waiting when the switch is pressed is thrown away, never transcribed.
         {
