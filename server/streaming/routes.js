@@ -576,6 +576,8 @@ async function channelPage(req, res) {
         // Whether the weather widget is on (without leaking the zip) — used by the
         // client to decide if the About tab should show.
         publicChannel.weather_enabled = !!(channel.weather_zip && channel.weather_detail && channel.weather_detail !== 'off');
+        // The channel's category pill: the streamer's pick first, the AI's read when nothing was picked.
+        { const shown = require('./category').shownCategory(channel); publicChannel.shown_category = shown.category; publicChannel.category_inferred = shown.inferred; }
         // About-tab edit permission: the owner always can; channel mods can only when
         // the streamer has opted in (mods_can_edit_about). Surfaced so the client can
         // show the pencil edit button to the right people.
@@ -2677,7 +2679,10 @@ async function createGoLive(req, managedStream, { title, description, category, 
     // Use managed stream's settings as defaults, allow per-session overrides
     const streamProtocol = protocol || cleanProtocol(managedStream.protocol) || cleanProtocol(channel.protocol) || 'webrtc';
     const awaitOpenrePublication = openreAuthority.authorityOf(managedStream) === 'openre';
-    const streamCategory = category || cleanText(managedStream.category, { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(channel.category, { maxLength: MAX_CATEGORY_LENGTH }) || null;   // null → the AI classifies the stream from what it shows
+    // The slot's or channel's pick carries over; an untouched one (Auto, Other, the old 'irl' default) does not,
+    // so the AI's read can show (server/streaming/category.js). null → the AI classifies the stream from what it shows.
+    const { pickedCategory } = require('./category');
+    const streamCategory = category || cleanText(pickedCategory(managedStream), { maxLength: MAX_CATEGORY_LENGTH }) || cleanText(pickedCategory(channel), { maxLength: MAX_CATEGORY_LENGTH }) || null;
 
     // The relay's ports first: with none free there must be no live stream that nothing can be sent to.
     if (streamProtocol === 'jsmpeg') await jsmpegRelay.createChannel(managedStream.stream_key);

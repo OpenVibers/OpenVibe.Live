@@ -415,7 +415,7 @@ async function _channelMeta(username, page = 1, identity) {
     let body = `<article><h1>${esc(`${name} (${handle})`)}</h1>`;
     const facts = [followers ? `${followers} follower${followers === 1 ? '' : 's'} on ${SITE_NAME}` : null];
     if (live.length) {
-        const category = clean(live[0].ai_category || live[0].category || '', 40);
+        const category = clean(require('../streaming/category').shownCategory(live[0]).category || '', 40);
         facts.push(`Live now: ${clean(live[0].title || 'streaming', 100)}${category ? ` · ${category}` : ''}`);
     }
     if (facts.filter(Boolean).length) body += `<p class="byline">${esc(facts.filter(Boolean).join(' · '))}</p>`;
@@ -1502,7 +1502,11 @@ async function middleware(req, res, next) {
     const key = keyQuery ? p + '?' + keyQuery : p;
     // This renderer and the SPA fallback's status check share one wait on upstreams (page-status.js).
     req.ovLookupDeadlineAt = Date.now() + pageStatus.LOOKUP_DEADLINE_MS;
-    const noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
+    let noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
+    // A Rundown page stops being Everyone's the moment a hide, an opt-out or a stricter audience lands
+    // (invalidateRundown): only this server can drop its copy then, so no shared cache (Cloudflare, a proxy) is
+    // allowed to keep one; the reader's own browser may, for the same few minutes.
+    const rundownPage = p === '/rundown' || p.startsWith('/rundown/');
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
@@ -1529,7 +1533,7 @@ async function middleware(req, res, next) {
         if (now >= registryExpiresAt) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
-        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `${rundownPage ? 'private' : 'public'}, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
         res.set('Link', link);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', csp);
@@ -1545,16 +1549,26 @@ async function middleware(req, res, next) {
             if (!cached.html.includes('"isLiveBroadcast":true') && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
-        const meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
-        if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
-        const html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
-        if (!html) return next();
+        // A Rundown page whose words were withdrawn while it was read (invalidateRundown ran in between) may carry
+        // them: it is read again, once, and one still raced is sent to this reader alone and never kept.
+        let meta, html, generation, raced = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            generation = _rundownGeneration;
+            meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
+            if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
+            html = render(p === '/' ? { ...meta, homeStats: null } : meta, p);
+            if (!html) return next();
+            raced = rundownPage && generation !== _rundownGeneration;
+            if (!raced) break;
+        }
+        if (raced) noStore = true;
         const at = Date.now();
         const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
         const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt };
+        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation };
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
-            if (!noStore && ttl > 0) _cacheSet(key, entry);
+            // Asked again as it is kept (send may wait): a withdrawal that landed after the read is not undone.
+            if (!noStore && ttl > 0 && !(rundownPage && _rundownGeneration !== entry.generation)) _cacheSet(key, entry);
             return;
         }
         // Only glossary metadata carries a hard deadline. If it expired during
@@ -1572,4 +1586,11 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+// The Rundown's pages (/rundown, its topics, episodes and streamers): staff hid something or a streamer kept
+// themself out (server/rundown/read.js), so a kept page may still carry the words in its description.
+let _rundownGeneration = 0;   // counts withdrawals: a render that started before one is not kept after it
+function invalidateRundown() {
+    _rundownGeneration++;
+    for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
+}
+module.exports = { invalidateChannels, invalidateRundown, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
