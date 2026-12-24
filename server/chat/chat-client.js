@@ -77,14 +77,22 @@ function key(family, natural) {
     return `live:${family}:${tail}`.replace(KEY_RE, '_').slice(0, 160);
 }
 
-async function request(method, path, body, retried = false) {
+// prepare(body): the caller's last word on what this attempt sends, awaited after the service token and right before
+// the request leaves (the first try, the 401 retry and each backoff retry); its answer is the body sent. One that throws
+// sends nothing: the call rejects with err.withdrawn.
+async function request(method, path, body, retried = false, prepare = null) {
+    const auth = await principal.serviceHeaders(AUDIENCE);
+    let sent = body;
+    if (prepare) {
+        try { sent = await prepare(body); } catch (e) { const err = new Error(`withdrawn before it was sent: ${e.message}`); err.withdrawn = true; throw err; }
+    }
     const res = await fetch(`${CHAT_URL}${path}`, {
         method,
-        headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}), ...(await principal.serviceHeaders(AUDIENCE)) },
-        body: body ? JSON.stringify(body) : undefined,
+        headers: { Accept: 'application/json', ...(sent ? { 'Content-Type': 'application/json' } : {}), ...auth },
+        body: sent ? JSON.stringify(sent) : undefined,
         signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    if (res.status === 401 && !retried) { principal.invalidate(AUDIENCE); return await request(method, path, body, true); }
+    if (res.status === 401 && !retried) { principal.invalidate(AUDIENCE); return await request(method, path, body, true, prepare); }
     let data = null;
     try { data = await res.json(); } catch { /* not JSON */ }
     return { status: res.status, data };
@@ -97,7 +105,7 @@ const sleep = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, m
  * detailed=true returns { ok, status, data, terminal } so a caller can tell a final 4xx refusal from
  * a retryable transport/5xx failure instead of seeing only null.
  */
-async function send(family, body, path = `/internal/chat/${family}`, detailed = false, maxAttempts = null) {
+async function send(family, body, path = `/internal/chat/${family}`, detailed = false, maxAttempts = null, { prepare = null } = {}) {
     const result = (ok, status, data, extra = {}) => detailed
         ? { ok, status, data, terminal: Boolean(extra.terminal), reason: extra.reason || null }
         : (ok ? (data || { ok: true }) : null);
@@ -114,9 +122,12 @@ async function send(family, body, path = `/internal/chat/${family}`, detailed = 
             let data = null;
             let why;
             try {
-                ({ status, data } = await request('POST', path, payload));
+                ({ status, data } = await request('POST', path, payload, false, prepare));
                 why = `answered ${status}${data && data.error ? ` (${data.error})` : ''}`;
-            } catch (err) { why = err.message; }
+            } catch (err) {
+                if (err && err.withdrawn) { count(family, 'dropped'); note(`${family} ${payload.key}: ${err.message}`); return result(false, 0, null, { terminal: true, reason: 'withdrawn' }); }
+                why = err.message;
+            }
             if (status >= 200 && status < 300) { count(family, 'sent'); lastLog = null; return result(true, status, data || { ok: true }); }
             if (status >= 400 && status < 500) {
                 count(family, 'refused');
@@ -294,9 +305,10 @@ module.exports = {
     AUDIENCE,
     key,
     stats,
-    message: async (body) => await send('messages', body),
+    /** opts.prepare: see request(); the AI viewers re-check Chat's voice there before every attempt. */
+    message: async (body, opts = {}) => await send('messages', body, '/internal/chat/messages', false, null, opts),
     /** { ok, status, data, terminal }: lets a caller tell Chat's acknowledged id from a final refusal or a retryable failure. */
-    messageOutcome: async (body) => await send('messages', body, '/internal/chat/messages', true),
+    messageOutcome: async (body, opts = {}) => await send('messages', body, '/internal/chat/messages', true, null, opts),
     event: async (body) => await send('events', body),
     eventOutcome: async (body) => await send('events', body, '/internal/chat/events', true),
     /** One bounded attempt (no retry/backoff loop) for a durable queue that owns its own scheduling. */

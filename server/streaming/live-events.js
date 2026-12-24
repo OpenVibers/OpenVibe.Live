@@ -99,6 +99,38 @@ function emitLive(stream, streamer, repeat, broadcastId = null) {
     });
 }
 
+/**
+ * A stream ended (M7-PIP, 12-20): viewers of OTHER streams that carry this one as a picture-in-picture must
+ * learn it now, not on their next 30 s poll — the poll then draws the box away, and when the slot goes live
+ * again `stream-live` (managed_id) brings it back. Ids only: nothing personal rides this feed.
+ * An unlisted stream (migration 0078) is told to nobody, its end neither, and a failed read tells nothing either:
+ * its viewers' 30 s poll still settles the box. Resolves once sent or skipped; never rejects.
+ */
+async function emitStreamEnded(stream) {
+    const streamId = positiveId(stream && stream.id);
+    if (!streamId) return false;
+    const listed = await require('../db/database').isStreamUnlisted(streamId).then((unlisted) => !unlisted, () => false);
+    if (!listed) return false;
+    broadcast('stream-ended', {
+        stream_id: streamId,
+        managed_id: positiveId(stream && stream.managed_stream_id),
+        at: Date.now(),
+    });
+    return true;
+}
+
+/** A slot's picture-in-picture list changed on the Go Live page (M7-PIP): open viewers re-read their list now. An
+ *  unlisted slot's edit is told to nobody (its viewers' poll picks it up); a failed read tells nothing. Never rejects. */
+async function emitPipsChanged(managedId) {
+    const id = positiveId(managedId);
+    if (!id) return false;
+    const listed = await require('../db/database').get('SELECT 1 FROM managed_streams WHERE id = ? AND NOT COALESCE(unlisted, false)', [id])
+        .then(Boolean, () => false);
+    if (!listed) return false;
+    broadcast('pips-changed', { managed_id: id, at: Date.now() });
+    return true;
+}
+
 async function startAnnounce(job) {
     const db = require('../db/database');
     let recovering = false, stream = null;
@@ -375,4 +407,4 @@ function closeAll() {
     clients.clear();
 }
 
-module.exports = { subscribe, broadcast, announceGoLive, postLiveLink, postResumeCard, retryPendingResumeCards, start, closeAll, clientCount: () => clients.size };
+module.exports = { subscribe, broadcast, announceGoLive, emitStreamEnded, emitPipsChanged, postLiveLink, postResumeCard, retryPendingResumeCards, start, closeAll, clientCount: () => clients.size };

@@ -59,8 +59,36 @@
         if (budgetWrap) budgetWrap.style.display = mode === 'shared' ? '' : 'none';
         // Any of their computers: no id to type.
         const machine = $('aiv-node-machine'); if (machine) machine.disabled = !!$('aiv-node-any')?.checked;
+        // What still leaves and the switch: under the computer choice, and wherever the switch is on.
+        const local = $('aiv-local'); if (local) local.hidden = !(mode === 'computer' || (_cfg && _cfg.local_ai && _cfg.local_ai.on));
     }
     window._aivToggleKeyMode = _aivToggleKeyMode;
+
+    // The words are the server's (viewers/local-only.js builds them from the routing the jobs use).
+    function renderLocal() {
+        const la = _cfg && _cfg.local_ai; if (!la) return;
+        const sends = $('aiv-local-sends'); if (sends) sends.textContent = la.sentence || '';
+        const box = $('aiv-local-only'); if (box) { box.checked = !!la.on; box.indeterminate = false; }
+        const rests = $('aiv-local-rests'); if (rests) { rests.textContent = la.resting_sentence || ''; rests.hidden = !la.resting_sentence; }
+        _aivToggleKeyMode();
+    }
+    window.aivSetLocalOnly = async function aivSetLocalOnly(box) {
+        const on = !!box.checked;
+        box.disabled = true;
+        try {
+            const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings: { local_only: on } } });
+            _cfg = { ..._cfg, ...data };
+            renderLocal(); renderStatus(data.status, data.budget);
+            toast(on ? 'Nothing leaves this computer: jobs it cannot do are skipped' : 'AI viewer jobs may use the site again', 'success');
+        } catch (e) {
+            // The answer got lost, the save may not have: say what the server holds now, and when that cannot be read
+            // either, say so. A privacy switch never shows a guess.
+            toast(e.message || 'Save failed', 'error');
+            try { _cfg = { ..._cfg, ...await api('/ai-viewers/config') }; renderLocal(); }
+            catch { box.indeterminate = true; const s = $('aiv-local-sends'); if (s) s.textContent = 'Not known right now whether this is on. Reload the page to see it.'; }
+        }
+        finally { box.disabled = false; }
+    };
 
     // ── status / meter ─────────────────────────────────────────
     function renderStatus(st, b) {
@@ -149,7 +177,8 @@
             const data = await api('/ai-viewers/config', { method: 'PUT', body: { settings } });
             _cfg = { ..._cfg, ...data };
             const st = $('aiv-save-state'); if (st) { st.textContent = 'Saved ✓'; setTimeout(() => { if (st.textContent === 'Saved ✓') st.textContent = ''; }, 2500); }
-            renderStatus(data.status, data.budget);
+            // The words follow the senses, the voice and PowerChat: a setting saved here changes what still leaves.
+            renderStatus(data.status, data.budget); renderLocal();
             if (settings.activity && settings.activity !== 'custom' && data.settings) { const el = $('aivs-lines_per_min'); if (el) { el.value = data.settings.lines_per_min; const v = $('aivs-lines_per_min-val'); if (v) v.textContent = data.settings.lines_per_min; } }
         } catch (e) { toast(e.message || 'Save failed', 'error'); }
     }
@@ -208,6 +237,7 @@
             const keyStatus = $('aiv-byo-key-status'); if (keyStatus) keyStatus.textContent = c.has_byo_key ? 'A key is saved. Leave blank to keep it.' : '';
             const keyEl = $('aiv-byo-key'); if (keyEl) keyEl.value = '';
             _aivToggleKeyMode();
+            renderLocal();
             if (_rosterLoaded) loadAivRoster();
             if ($('aiv-panel-activity')?.classList.contains('active')) startActivity();
         } catch (e) { /* card may not be visible */ }
@@ -239,7 +269,7 @@
         try {
             const data = await api('/ai-viewers/config', { method: 'PUT', body });
             _cfg = { ..._cfg, ...data };
-            toast('Saved', 'success'); renderStatus(data.status, data.budget);
+            toast('Saved', 'success'); renderStatus(data.status, data.budget); renderLocal();
             const keyEl = val('aiv-byo-key'); if (keyEl) keyEl.value = '';
             const keyStatus = $('aiv-byo-key-status'); if (keyStatus && data.config) keyStatus.textContent = data.config.has_byo_key ? 'A key is saved. Leave blank to keep it.' : '';
         } catch (e) { toast(e.message || 'Save failed', 'error'); }

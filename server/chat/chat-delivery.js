@@ -56,17 +56,19 @@ function messageBody(body) {
     return b;
 }
 
-function message(body) {
-    return client.message(messageBody(body)).then((r) => (r && r.id != null ? Number(r.id) : null));
+// opts.prepare(body) → the body each attempt sends, awaited right before it leaves (chat-client request()).
+function message(body, opts = {}) {
+    return client.message(messageBody(body), opts.prepare ? { prepare: opts.prepare } : {}).then((r) => (r && r.id != null ? Number(r.id) : null));
 }
 
 /** A chat line with Chat's whole answer: { ok, status, id, terminal } (id: the persisted message, only when Chat
  *  acknowledged it; terminal: a final refusal, never retried; 409 means the key already holds another line). */
-async function messageOutcome(body) {
+async function messageOutcome(body, opts = {}) {
     const b = messageBody(body);
+    const o = opts.prepare ? { prepare: opts.prepare } : {};
     const r = typeof client.messageOutcome === 'function'
-        ? await client.messageOutcome(b)
-        : await client.message(b).then((d) => (d ? { ok: true, status: 200, data: d } : { ok: false, status: 0, data: null, terminal: false }));
+        ? await client.messageOutcome(b, o)
+        : await client.message(b, o).then((d) => (d ? { ok: true, status: 200, data: d } : { ok: false, status: 0, data: null, terminal: false }));
     const data = r && r.data && typeof r.data === 'object' ? r.data : null;
     const id = r && r.ok && data && data.ok !== false && data.id != null ? Number(data.id) : null;
     return { ok: id != null, status: Number(r && r.status) || 0, id, terminal: Boolean(r && !r.ok && r.terminal) };
