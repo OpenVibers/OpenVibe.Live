@@ -3079,7 +3079,8 @@ function _wsOpenPopoutChat() {
     // right window before going live too (never global chat).
     const liveSessionId = _wsGetLiveSessionId(ms.id) || null;
     const username = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) || null;
-    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username); return; }
+    // An unlisted slot's name goes along: the pop-out finds a named unlisted stream by it, never by its number.
+    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username, ms.unlisted ? (ms.slug || null) : null); return; }
     if (!username) return;
     window.open(`/popout/${encodeURIComponent(username)}`, `openvibe_chat_chan-${username}`, 'width=400,height=600,menubar=no,toolbar=no,resizable=yes');
 }

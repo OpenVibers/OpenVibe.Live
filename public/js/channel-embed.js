@@ -79,7 +79,9 @@
     const load = async () => {
         const n = ++asked;
         try {
-            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1${wantSource || wantSlot ? `&slot=${encodeURIComponent(wantSource || wantSlot)}` : ''}`);
+            // The slot's name first: a named unlisted slot opens by its name, never by its number (the picture-in-picture
+            // pop-out sends both; a listed slot's stream is there either way).
+            const r = await fetch(`/api/streams/channel/${encodeURIComponent(user)}?pollOnly=1${wantSlot || wantSource ? `&slot=${encodeURIComponent(wantSlot || wantSource)}` : ''}`);
             if (!r.ok) throw new Error('offline');
             const data = await r.json();
             if (n < shown) return;
