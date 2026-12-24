@@ -288,10 +288,10 @@ async function vodsForManagedStream(managedStreamId) {
  * A streamer's finished VODs, newest first, with Live's AI text (ai_overview, ai_transcript) laid
  * over Media's row. includePrivate is for staff tools only.
  */
-async function userVods(userId, { includePrivate = false, limit = 20 } = {}) {
+async function userVods(userId, { includePrivate = false, limit = 20, orNull = false } = {}) {
     let rows;
     try { rows = rowsOf(await media.listVods({ user_id: userId, include_private: includePrivate ? 1 : undefined, limit }, { timeoutMs: TIMEOUT_MS, whole: true }), 'vods'); }
-    catch { return []; }
+    catch { return orNull ? null : []; }   // orNull: for a caller that must tell a failed read from an empty list
     const keep = rows.filter((v) => finished(v) && (includePrivate || isPublic(v)));
     return Promise.all(keep.map(async (v) => withAiState(v, await aiState(db.getVodAiState, v.id))));
 }
@@ -434,10 +434,13 @@ async function userPastesForAi(user, limit = 30) {
 
 /**
  * A streamer's public pastes with their AI fields and the stream or recording each came from (an AI note names its
- * stream, or its recording in metadata.vod_id): what the overview everybody reads may be written from.
+ * stream, or its recording in metadata.vod_id): what the overview everybody reads may be written from. null when
+ * Community did not answer (a timeout is not "no pastes": the overview job must not clear a saved overview on it).
  */
 async function publicPastesForAi(user, limit = 30) {
-    const { pastes } = await userPastes(user, { limit });
+    if (!user || !user.id || !user.username) return [];
+    let pastes;
+    try { ({ pastes } = await _listUserPastes(user, { limit })); } catch { return null; }
     return pastes.filter((p) => p && p.visibility === 'public').map((p) => {
         let m = p.metadata;
         if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }

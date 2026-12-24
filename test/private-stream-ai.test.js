@@ -52,11 +52,12 @@ const db = require('../server/db/database');
     let rows = [vod(71, ids.open, 'public'), vod(72, ids.closed, 'private'), vod(73, ids.link, 'unlisted'), vod(74, ids.people, 'public', { audience: 'people' }), vod(76, ids.taken, 'public'),
         vod(77, ids.mixed, 'public'), vod(78, ids.mixed, 'private', { part_of: 77 }), vod(80, ids.joined, 'public'), vod(81, ids.joined, 'public', { part_of: 80 }), vod(70, ids.early, 'private'), vod(79, ids.live, 'private', { is_recording: true })];
     let down = false, asked = 0;
-    let gale = [], hale = [];   // the recordings of two more streamers, below
+    let gale = [], hale = [], iris = [], publicListDown = false;   // the recordings of three more streamers, below
     media.listVods = async (q = {}) => {
         if (q.include_private) asked++;
         if (down) throw new media.MediaApiError('Media unreachable', 0);
-        const other = { 62: gale, 63: hale }[Number(q.user_id)];
+        if (publicListDown && !q.include_private) throw new media.MediaApiError('Media timed out', 0);
+        const other = { 62: gale, 63: hale, 64: iris }[Number(q.user_id)];
         if (other) {
             const list = other.filter((v) => q.include_private || v.visibility === 'public');
             return { vods: list.slice(Number(q.offset) || 0, (Number(q.offset) || 0) + (Number(q.limit) || 50)), total: list.length };
@@ -65,7 +66,8 @@ const db = require('../server/db/database');
         const list = rows.filter((v) => (q.include_parts || !v.part_of) && (q.include_private || v.visibility === 'public') && (!q.stream_id || v.stream_id === Number(q.stream_id)));
         return { vods: list.slice(Number(q.offset) || 0, (Number(q.offset) || 0) + (Number(q.limit) || 50)), total: list.length };
     };
-    media.getVod = async (id) => rows.find((v) => v.id === Number(id)) || null;
+    let getVodDown = false;
+    media.getVod = async (id) => { if (getVodDown) throw new media.MediaApiError('Media timed out', 0); return rows.find((v) => v.id === Number(id)) || null; };
 
     const hidden = require('../server/media-proxy/hidden-streams');
     const express = require('express');
@@ -237,7 +239,9 @@ const db = require('../server/db/database');
         { id: 7, slug: 'p-private', title: 'A PRIVATE PASTE', visibility: 'private', ai_summary: 'only for me' },
         { id: 8, slug: 'p-unlisted', title: 'AN UNLISTED PASTE', visibility: 'unlisted', ai_summary: 'only for the link' },
     ] };
+    let communityDown = false;
     require('../server/pastes-client').request = async (method, p, { query = {} } = {}) => {
+        if (communityDown) throw new Error('Community timed out');
         const list = (PASTES[query.username] || []).filter((x) => query.include_unlisted || x.visibility === 'public');
         return { pastes: list.map((x) => ({ ...x })), total: list.length };
     };
@@ -255,6 +259,36 @@ const db = require('../server/db/database');
     assert.ok(!(await db.getStreamersNeedingOverview({ limit: 50 })).some((r) => Number(r.user_id) === 63), 'not due again at once');
     const emptied = await db.getStreamerOverview(63);
     assert.deepStrictEqual([emptied.overview, emptied.overview_short], ['', null], 'the old text is gone, not kept');
+
+    // Only a paste is public and the stream memories are hidden: a source that did not answer is not "nothing public", so
+    // the saved overview stays (review of 851d681d, point 3: a Community timeout emptied it).
+    await db.getDb().prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
+        VALUES (64, 'iris', 'Iris', 'iris@x', 'x', 'streamer', '2025-01-01 00:00:00')`).run();
+    const irisPrivate = await otherStream(64, 60_000, 'IRIS SECRET');
+    iris = [{ id: 60_000, user_id: 64, stream_id: irisPrivate, visibility: 'private', is_public: false, status: 'ready' }];
+    PASTES.iris = [{ id: 20, slug: 'i-plain', title: 'IRIS PASTE', visibility: 'public', ai_summary: 'a public paste' }];
+    const SAVED = 'Iris writes long public pastes.';
+    await db.upsertStreamerOverview(64, { overview: SAVED, line: 'Iris writes.', sources: JSON.stringify({ pastes: 1 }) });
+    const irisText = async () => (await db.getStreamerOverview(64)).overview;
+    for (const [what, set] of [['Community timed out', (v) => { communityDown = v; }], ['Media\'s public list timed out', (v) => { publicListDown = v; }]]) {
+        hidden._reset();
+        set(true);
+        if (what.startsWith('Media')) PASTES.iris = [];   // nothing else to write from either
+        try { assert.strictEqual(await analysis.generateStreamerOverview(64), null, what); } finally { set(false); }
+        assert.strictEqual(await irisText(), SAVED, `${what}: the saved overview stays`);
+        PASTES.iris = [{ id: 20, slug: 'i-plain', title: 'IRIS PASTE', visibility: 'public', ai_summary: 'a public paste' }];
+    }
+    // Its only public paste is a note of a recording Media could not be asked about: not known, so not cleared either.
+    PASTES.iris = [{ id: 21, slug: 'i-vod', title: 'IRIS NOTE', visibility: 'public', ai_summary: 'a note', metadata: JSON.stringify({ ai_moment: true, vod_id: 71 }) }];
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    getVodDown = true;
+    try { assert.strictEqual(await analysis.generateStreamerOverview(64), null, 'the recording could not be checked'); } finally { getVodDown = false; }
+    assert.strictEqual(await irisText(), SAVED, 'a failed recording check keeps the saved overview');
+    // Every source answered and nothing is public: then it is emptied, as for Hale.
+    PASTES.iris = [];
+    hidden._reset(); require('../server/media-proxy/recording-shown')._reset();
+    assert.strictEqual(await analysis.generateStreamerOverview(64), null);
+    assert.strictEqual(await irisText(), '', 'emptied once every source answered');
 
     server.close();
     fs.rmSync(pictures, { recursive: true, force: true });

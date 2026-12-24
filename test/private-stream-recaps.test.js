@@ -184,12 +184,17 @@ const db = require('../server/db/database');
     const told = [];
     // Chat takes each event, as its ingress answers ({ ok, status, data } with outcome: true); `chatSays` can change that.
     let chatSays = () => ({ ok: true, status: 200, data: { ok: true, id: 1 } });
-    require('../server/chat/chat-delivery').event = async (to, frame) => { const out = chatSays(); if (out.ok) told.push(frame.message); return out; };
+    const delivery = require('../server/chat/chat-delivery');
+    const realEvent = delivery.event;
+    let asks = [];
+    delivery.event = async (to, frame, opts) => { asks.push(opts); const out = chatSays(); if (out.ok) told.push(frame.message); return out; };
     const asBuilt = (id, word) => ({ stream: { id, title: `${word} stream` }, write: { grade: 'A', headline: `${word} headline` }, streamer: { id: 81 } });
     for (const k of ['closed', 'gone', 'early', 'last', 'own', 'extra']) assert.strictEqual(await recap.announce(asBuilt(ids[k], 'SECRET')), false, k);
     assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), true);
     assert.deepStrictEqual(told.length, 1);
     assert.ok(told[0].includes('OPEN headline') && !told.some((m) => m.includes('SECRET')), 'only the open report is told in chat');
+    // One bounded try, the stable key: the job's next tick is the retry (review of 851d681d, point 2).
+    assert.deepStrictEqual(asks, [{ key: `recap:${ids.open}`, outcome: true, once: true }], 'asked once, without chat-client\'s backoff');
 
     // Media silent when the job built the reports: chat is told once it answers, not never (review of 22208d40, point 4).
     await db.run('UPDATE stream_recaps SET announced_at = NULL');
@@ -217,6 +222,29 @@ const db = require('../server/db/database');
     await recap.tick();
     assert.ok(await announcedAt(ids.open), 'told once Chat takes it');
     assert.strictEqual(told.filter((m) => m.includes('OPEN headline')).length, 1);
+    // Chat down: a tick makes one bounded call, not one 516-second backoff per report (review of 851d681d, point 2). The
+    // real delivery path is taken: chat-client's single-attempt call, never its retrying one.
+    const client = require('../server/chat/chat-client');
+    const [realOutcome, realOnce] = [client.eventOutcome, client.eventOutcomeOnce];
+    let backoffs = 0, singles = 0;
+    client.eventOutcome = async () => { backoffs++; return { ok: false, status: 503, data: null, terminal: false, reason: 'answered 503' }; };
+    client.eventOutcomeOnce = async () => { singles++; return { ok: false, status: 503, data: null, terminal: false, reason: 'answered 503' }; };
+    delivery.event = realEvent;
+    try {
+        await db.run('UPDATE stream_recaps SET announced_at = NULL WHERE stream_id IN (?, ?)', [ids.open, ids.never]);
+        hidden._reset();
+        assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), false, 'Chat down: not told');
+        assert.deepStrictEqual([backoffs, singles], [0, 1], 'one attempt, no backoff loop');
+        singles = 0;
+        await recap.tick();
+        assert.deepStrictEqual([backoffs, singles], [0, 1], 'two reports waiting, Chat down: the tick asks Chat once and stops');
+        assert.deepStrictEqual([await announcedAt(ids.open), await announcedAt(ids.never)], [null, null], 'both wait for the next tick');
+    } finally { client.eventOutcome = realOutcome; client.eventOutcomeOnce = realOnce; }
+    delivery.event = async (to, frame, opts) => { asks.push(opts); const out = chatSays(); if (out.ok) told.push(frame.message); return out; };
+    asks = []; told.length = 0;
+    await recap.tick();
+    assert.ok(await announcedAt(ids.open) && await announcedAt(ids.never), 'Chat back: the next tick tells both');
+    assert.ok(asks.every((o) => o.once === true) && asks.length === 2);
     await db.run('UPDATE stream_recaps SET announced_at = NULL WHERE stream_id = ?', [ids.open]);
     chatSays = () => ({ ok: false, status: 400, data: { ok: false, error: 'bad frame' }, terminal: true, reason: 'answered 400' });
     assert.strictEqual(await recap.announce(asBuilt(ids.open, 'OPEN')), false, 'a refusal is not a telling');

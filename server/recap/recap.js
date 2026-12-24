@@ -399,16 +399,21 @@ async function unannounced() {
  *  (shownToEveryone, exact), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not
  *  announced. Nor is a superseded one: once the broadcast resumed, the report written when the whole broadcast ends is
  *  the one announced. It is marked told only when Chat took the event; an outage or a busy Chat leaves it for the next
- *  tick (the same key, so Chat shows it once), and a refusal Chat will repeat ends the tries (2026-12-23 review). */
-async function announce(recap) {
+ *  tick (the same key, so Chat shows it once), and a refusal Chat will repeat ends the tries (2026-12-23 review).
+ *  One bounded try (`once`): the job's next tick is the retry, and it checks the audience again first. chat-client's own
+ *  backoff would hold the job up to 516 s per report while Chat is down, and every later tick skips a busy job, so
+ *  unrelated reports waited for hours (review of 851d681d, point 2). `tickState`, the job's: once Chat failed in this
+ *  tick, the rest of the tick does not ask it again. */
+async function announce(recap, tickState = null) {
     try {
+        if (tickState && tickState.chatDown) return false;
         if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
-        const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true });
+        const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true, once: true });
         const taken = Boolean(out && out.ok === true);
-        if (!taken && !(out && out.terminal === true)) return false;
+        if (!taken && !(out && out.terminal === true)) { if (tickState) tickState.chatDown = true; return false; }
         if (!taken) console.warn(`[Recap] announce ${recap.stream.id}: Chat refused it (${out.reason || out.status}); not retried`);
         await db.run('UPDATE stream_recaps SET announced_at = ov_now() WHERE stream_id = ?', [recap.stream.id]);
         return taken;
@@ -419,17 +424,19 @@ let _timer = null, _busy = false;
 async function tick() {
     if (_busy) return;
     _busy = true;
+    const state = { chatDown: false };   // a report built while Chat is down is told by unannounced() at a later tick
     try {
         for (const row of await pending()) {
             try {
                 const recap = await buildRecap(row.id);
-                if (recap) { await announce(recap); console.log(`[Recap] stream ${row.id} (${recap.streamer.username}): grade ${recap.write.grade}${recap.ai ? '' : ' (template)'} — ${recap.write.headline}`); }
+                if (recap) { await announce(recap, state); console.log(`[Recap] stream ${row.id} (${recap.streamer.username}): grade ${recap.write.grade}${recap.ai ? '' : ' (template)'} — ${recap.write.headline}`); }
             } catch (e) { console.warn(`[Recap] stream ${row.id}:`, e.message); }
         }
         for (const row of await unannounced()) {
             let recap = null;
             try { recap = JSON.parse(row.json); } catch { continue; }
-            if (recap && recap.stream && recap.write && recap.streamer) await announce(recap);
+            if (state.chatDown) break;
+            if (recap && recap.stream && recap.write && recap.streamer) await announce(recap, state);
         }
     } finally { _busy = false; }
 }

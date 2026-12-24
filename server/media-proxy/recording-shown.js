@@ -6,7 +6,9 @@
  * when the row was written. The recording can turn private later. So each place that shows such a row asks here,
  * and this asks OpenVibe.Media what the recording's audience is now.
  *
- *   vodsShown(ids)          → Set of the VOD ids that are public now
+ *   vodsShown(ids, { unknown }) → Set of the VOD ids that are public now; `unknown`, a Set, is given the ids Media
+ *                             could not be asked about (an error or a timeout, not an answer), for a caller that may
+ *                             not act on "not shown" alone
  *   vodShown(id)            → true when that one VOD is public now
  *   streamShown(id, extra)  → true when the stream's replay was not taken down and every recording part Live knows of
  *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now,
@@ -39,7 +41,7 @@ function ask(id) {
     const entry = { at: Date.now(), ttl: KEEP_MS, promise: null };
     entry.promise = media.getVod(id, { timeoutMs: LOOKUP_MS }).then(
         (v) => !!v && vodIdOf(v.id) === id && isPublic(v),
-        () => { entry.ttl = KEEP_ERROR_MS; return false; },
+        () => { entry.ttl = KEEP_ERROR_MS; return null; },   // null: not known (vodsShown counts it not shown)
     );
     kept.delete(id);
     kept.set(id, entry);
@@ -47,7 +49,7 @@ function ask(id) {
     return entry.promise;
 }
 
-async function vodsShown(ids) {
+async function vodsShown(ids, { unknown = null } = {}) {
     const list = [...new Set((Array.isArray(ids) ? ids : []).map(vodIdOf))];
     const shown = new Set();
     if (list.includes(null)) list.splice(list.indexOf(null), 1);
@@ -55,7 +57,9 @@ async function vodsShown(ids) {
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, list.length) }, async () => {
         while (next < list.length) {
             const id = list[next++];
-            if (await ask(id)) shown.add(id);
+            const answer = await ask(id);
+            if (answer) shown.add(id);
+            else if (answer === null && unknown) unknown.add(id);
         }
     }));
     return shown;
