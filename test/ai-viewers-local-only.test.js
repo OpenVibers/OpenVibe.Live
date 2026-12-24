@@ -24,7 +24,8 @@ console.warn = () => {};
     const U = 9811;
     const SUBJECT = { credentialSubject: 'usr_01JLOCALA1000000000000000' };
     const NODE = { provider: 'node', machine: 'any' };
-    const setCfg = async (fields, settings) => db.upsertChannelAiConfig(U, { ...fields, settings_json: JSON.stringify(settings) });
+    // The senses are on unless a case says otherwise (a row without them falls back to the legacy columns, which are off).
+    const setCfg = async (fields, settings) => db.upsertChannelAiConfig(U, { ...fields, settings_json: JSON.stringify({ hear_enabled: true, vision_policy: 'when_addressed', ...settings }) });
 
     const localOnly = require('../server/ai/viewers/local-only');
     const settingsMod = require('../server/ai/viewers/settings');
@@ -54,6 +55,8 @@ console.warn = () => {};
     db.getTimeline = async () => [{ kind: 'speech', text: 'my secret plans for tomorrow', start_sec: 1, end_sec: 3 }];
     db.getLatestStreamMemory = async () => ({ id: 77, description: 'a desk with a passport on it', tags: '[]', offset_seconds: 1 });
     const captures = [];
+    const memJob = require('../server/ai/stream-memory-job');
+    const realCapture = memJob.captureMemoryNow;
     require('../server/ai/stream-memory-job').captureMemoryNow = async (stream, o) => { captures.push(o.reason); return true; };
     const chatReads = require('../server/chat/chat-reads');
     chatReads.channelMessagesPeek = () => [{ id: 5, username: 'pal', message: 'hi there' }];
@@ -63,6 +66,7 @@ console.warn = () => {};
     delivery.message = (m) => { delivered.push(m); return 501; };
     delivery.after = (v, fn) => fn(v);
     const pc = require('../server/integrations/powerchat-platform');
+    const realForward = pc.forwardChat;
     pc.channelRelayEnabled = async () => true;
     pc.forwardChat = async (uid, m) => { forwarded.push(m.message); };
     db.touchChannelAiBot = async () => {};
@@ -211,6 +215,156 @@ console.warn = () => {};
         runs.length = 0; await run();
         assert.strictEqual(runs.length, 1, `${name}: switch on, their computer still answers`);
         assert.ok(!/passport|secret plans/.test(JSON.stringify(runs[0].input)), `${name}: and the prompt has no sense text`);
+    }
+
+    // ── Changed while it waited, switch off: vision Never or hearing off chosen after the prompt took in that sense's
+    // text keeps it from OpenVibe.AI, on the site's AI and on their own computer alike (every path).
+    for (const [sense, offNow] of [['see', { vision_policy: 'off' }], ['hear', { hear_enabled: false }]]) {
+        for (const provider of [null, SUBJECT]) {
+            engine._providerFor = async () => provider;
+            for (const [name, run] of Object.entries(paths)) {
+                await setCfg({ enabled: 1, use_shared_key: provider ? 0 : 1, byo_in_ai: provider ? 1 : 0 }, SEE);
+                runs.length = 0; await run();
+                assert.strictEqual(runs.length, 1, `${name}/${sense}: unchanged, the run goes out`);
+                const realPlan = director.plan; const realReply = director.quickReply;
+                const flip = async () => setCfg({}, { ...SEE, ...offNow });
+                director.plan = async (a) => { assert.ok(a.carries.includes(sense), `${name}: the prompt carries ${sense}`); await flip(); return realPlan(a); };
+                director.quickReply = async (a) => { assert.ok(a.carries.includes(sense), `${name}: the prompt carries ${sense}`); await flip(); return realReply(a); };
+                await setCfg({}, SEE);
+                runs.length = 0;
+                try { await run(); } finally { director.plan = realPlan; director.quickReply = realReply; }
+                assert.strictEqual(runs.length, 0, `${name}: ${sense} turned off after the prompt was built (${provider ? 'their computer' : 'the site AI'}), it does not leave`);
+                // And while the request waited for its slot.
+                await setCfg({}, SEE);
+                duringRun = flip;
+                runs.length = 0;
+                try { await run(); } finally { duringRun = null; }
+                assert.strictEqual(runs.length, 0, `${name}: ${sense} turned off while the run waited, it does not leave`);
+            }
+        }
+    }
+    engine._providerFor = async () => SUBJECT;
+    // A prompt that carries no sense still runs with both turned off; settings that cannot be read refuse one that does.
+    await setCfg({ enabled: 1, use_shared_key: 1, byo_in_ai: 0 }, { vision_policy: 'off', hear_enabled: false });
+    runs.length = 0; await plan(null, []);
+    assert.strictEqual(runs.length, 1, 'no sense carried: the run goes out');
+    {
+        const realGetSettings = settingsMod.getSettings;
+        await setCfg({}, {});
+        settingsMod.getSettings = async () => { throw new Error('settings down'); };
+        runs.length = 0;
+        try { await plan(null, ['see']); } finally { settingsMod.getSettings = realGetSettings; }
+        assert.strictEqual(runs.length, 0, 'settings that cannot be read are not "in use"');
+    }
+
+    // ── Changed while it waited: the frame an AI viewer asked for, through the real capture pipeline. The switch turned
+    // on (or Never chosen) while the frame is grabbed or while the site's vision answers stops every later send.
+    {
+        memJob.captureMemoryNow = realCapture;
+        const vision = require('../server/ai/stream-vision');
+        const audio = require('../server/ai/stream-audio');
+        const realFrame = vision.captureFrame; const realAudio = audio.captureAudioChunk;
+        const realAnalyze = ai.analyzeStreamFrame; const realSummary = ai.summarizeStreamMemories;
+        const realMemOn = ai.streamMemoryEnabled; const realTx = ai.transcriptionEnabled;
+        const realTimeline = require('../server/ai/timeline-job').timelineEnabled;
+        const realAdd = db.addStreamMemory; const realMems = db.getStreamMemories; const realLabels = db.inferStreamContentLabels; const realOverview = db.updateStreamAiOverview;
+        const seenCalls = []; const heardCalls = []; const stored = []; const rolled = [];
+        let onGrab = null; let onLook = null;
+        ai.streamMemoryEnabled = async () => true;
+        ai.transcriptionEnabled = async () => true;
+        require('../server/ai/timeline-job').timelineEnabled = async () => false;
+        vision.captureFrame = async () => { if (onGrab) await onGrab(); return Buffer.from('frame'); };
+        ai.analyzeStreamFrame = async (img) => { seenCalls.push(img); if (onLook) await onLook(); return { description: 'a passport on the desk', tags: [] }; };
+        audio.captureAudioChunk = async () => { heardCalls.push(1); return null; };
+        ai.summarizeStreamMemories = async () => { rolled.push(1); return null; };
+        db.addStreamMemory = async (m) => { stored.push(m); return { changes: 1, lastInsertRowid: 1 }; };
+        db.getStreamMemories = async () => [{ id: 1 }, { id: 2 }];
+        db.inferStreamContentLabels = async () => {};
+        db.updateStreamAiOverview = async () => {};
+        const grab = async () => { seenCalls.length = 0; heardCalls.length = 0; stored.length = 0; rolled.length = 0; return context.wantFreshFrame({ ...stream, id: stream.id + 1 }, { maxAgeSec: 0 }); };
+        try {
+            await setCfg({ enabled: 1, use_shared_key: 1, byo_in_ai: 0 }, {});
+            assert.strictEqual(await grab(), true);
+            assert.strictEqual(seenCalls.length, 1, 'unchanged: the frame goes to the site vision');
+            assert.strictEqual(heardCalls.length, 1, 'unchanged: the speech is folded in');
+            assert.strictEqual(stored.length, 1, 'unchanged: the memory is stored'); assert.strictEqual(rolled.length, 1, 'and rolled up');
+            for (const [label, change] of [['the switch on', { local_only: true }], ['vision Never', { vision_policy: 'off' }]]) {
+                await setCfg({}, {});
+                onGrab = async () => setCfg({}, change);
+                await grab(); onGrab = null;
+                assert.strictEqual(seenCalls.length, 0, `${label} while the frame is grabbed: the site vision never gets it`);
+                assert.strictEqual(heardCalls.length + stored.length + rolled.length, 0, `${label}: nothing else is sent or stored`);
+                await setCfg({}, {});
+                onLook = async () => setCfg({}, change);
+                await grab(); onLook = null;
+                assert.strictEqual(seenCalls.length, 1, 'the frame had left before the change');
+                assert.strictEqual(heardCalls.length + stored.length + rolled.length, 0, `${label} while the vision answers: no hearing, store, rollup or paste after it`);
+            }
+            // Hearing turned off while the frame is looked at: the frame is kept, no speech is taken for it.
+            await setCfg({}, {});
+            onLook = async () => setCfg({}, { hear_enabled: false });
+            await grab(); onLook = null;
+            assert.strictEqual(heardCalls.length, 0, 'hearing off: no speech capture for the frame');
+            assert.strictEqual(stored.length, 1); assert.ok(!/heard:/.test(stored[0].description));
+            // A config that cannot be read mid-capture refuses.
+            await setCfg({}, {});
+            const realGet = db.getChannelAiConfig;
+            onGrab = async () => { db.getChannelAiConfig = async () => { throw new Error('db down'); }; };
+            try { await grab(); } finally { db.getChannelAiConfig = realGet; onGrab = null; }
+            assert.strictEqual(seenCalls.length, 0, 'a failed read mid-capture sends no frame');
+        } finally {
+            memJob.captureMemoryNow = async (st, o) => { captures.push(o.reason); return true; };
+            vision.captureFrame = realFrame; audio.captureAudioChunk = realAudio; ai.analyzeStreamFrame = realAnalyze; ai.summarizeStreamMemories = realSummary;
+            ai.streamMemoryEnabled = realMemOn; ai.transcriptionEnabled = realTx; require('../server/ai/timeline-job').timelineEnabled = realTimeline;
+            db.addStreamMemory = realAdd; db.getStreamMemories = realMems; db.inferStreamContentLabels = realLabels; db.updateStreamAiOverview = realOverview;
+        }
+    }
+
+    // ── Changed while it waited: the PowerChat forward, through the real relay and API client with only fetch stubbed.
+    // The switch turned on during the relay lookup, the connection lookup or before a retry keeps the line off PowerChat.
+    {
+        const oauth = require('../server/integrations/powerchat-oauth');
+        const realConfig = oauth.getConfig; const realConn = db.getPowerchatConnection; const realFetch = global.fetch;
+        const posts = [];
+        let onConn = null; let onPost = null;
+        oauth.getConfig = async () => ({ ...(await realConfig()), enabled: true });
+        db.getPowerchatConnection = async () => { if (onConn) await onConn(); return { access_token: 'tok', refresh_token: 'ref', token_expires_at: Date.now() + 3600000, scope: 'chat:write', powerchat_username: 'localai' }; };
+        global.fetch = async (url, o) => {
+            if (o && o.method === 'POST' && /\/chat$/.test(url)) posts.push(JSON.parse(o.body).message);
+            const status = onPost ? await onPost() : 202;
+            return { ok: status < 300, status, json: async () => ({ accepted: true }), headers: { get: () => '0' } };
+        };
+        pc.forwardChat = realForward;
+        const send = async () => { posts.length = 0; await poster.post({ streamId: stream.id, userId: U, settings: allOn }, bot, 'overlay line'); await new Promise((r) => setImmediate(r)); };
+        try {
+            await setCfg({ enabled: 1, use_shared_key: 1, byo_in_ai: 0 }, {});
+            pc.channelRelayEnabled = async () => true;
+            await send();
+            assert.deepStrictEqual(posts, ['overlay line'], 'unchanged: PowerChat gets the line');
+            pc.channelRelayEnabled = async () => { await setCfg({}, { local_only: true }); return true; };
+            await send();
+            assert.deepStrictEqual(posts, [], 'switched on during the relay lookup: the line is not forwarded');
+            pc.channelRelayEnabled = async () => true;
+            await setCfg({}, {});
+            let n = 0;
+            onConn = async () => { if (++n === 2) await setCfg({}, { local_only: true }); };
+            await send(); onConn = null;
+            assert.deepStrictEqual(posts, [], 'switched on during the connection lookup: the line is not forwarded');
+            // Rate limited, then a retry: switched on while it waited, the retry is not sent.
+            await setCfg({}, {});
+            onPost = async () => { onPost = null; await setCfg({}, { local_only: true }); return 429; };
+            await send();
+            assert.deepStrictEqual(posts, ['overlay line'], 'the first attempt left before the switch, the retry did not');
+            // A refusal is not a relay failure.
+            posts.length = 0;
+            assert.strictEqual(await realForward(U, { chatterName: 'botty', message: 'x', guard: async () => false }), 'refused');
+            assert.deepStrictEqual(posts, []);
+        } finally {
+            onPost = null; onConn = null;
+            pc.forwardChat = async (uid, m) => { forwarded.push(m.message); };
+            pc.channelRelayEnabled = async () => true;
+            oauth.getConfig = realConfig; db.getPowerchatConnection = realConn; global.fetch = realFetch;
+        }
     }
 
     // ── A sense set to off is not named, and none of its text reaches a prompt (switch off, every path).

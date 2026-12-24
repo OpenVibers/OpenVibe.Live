@@ -7,10 +7,12 @@
  *              a prompt that carries speech or frame text says so (carries: ['hear', 'see']) and is refused once the
  *              switch is on, even on the person's own computer: it was built while those senses were allowed
  *   hear       context.heardBlock (the live transcript and sounds put in the context)
- *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision);
+ *   see        context.seenBlock (the frame description), context.wantFreshFrame (a new frame for the site's vision; its
+ *              guard, senseNow, runs again in stream-memory-job before the vision call, the hearing, the store, the
+ *              overview rollup and the live paste);
  *              with hear, context.stablePrefix (the session's AI title, overview and inferred category)
  *   voice      poster.post (Chat speaks the line)
- *   powerchat  poster.forwardToPowerChat
+ *   powerchat  poster.forwardToPowerChat (checked again inside powerchat-oauth.apiRequest right before each POST)
  * A sense the streamer turned off (hear_enabled false, vision_policy 'off') is out of use (inUse): the context leaves its
  * text out, so the words below can leave it unnamed.
  * The dashboard's words are made from the same table (describe), so the panel cannot name a step the gates
@@ -73,16 +75,41 @@ function inUse(key, settings) {
     return !step || !!step.inUse(settings || {});
 }
 
+/** The channel's settings on this config (null when they cannot be read: an error is never "in use" nor "off"). */
+async function _settings(userId, cfg) {
+    if (!cfg) return null;
+    try { return await require('./settings').getSettings(userId, cfg); } catch { return null; }
+}
+
 /**
  * A model run: with the switch on, only on the person's own credential while their AI source is their computer, and
- * only when the prompt carries no step that may not leave (carries: the step keys whose data is in the input).
+ * only when the prompt carries no step that may not leave (carries: the step keys whose data is in the input). With
+ * the switch on or off, a sense the streamer has turned off since the prompt was built (vision Never, hearing off) is
+ * refused too: its text was taken in while it was allowed and must not leave now. Settings that cannot be read refuse.
  */
 async function allowsRunNow(userId, ownCredential, carries = []) {
     if (userId == null) return true;
     const cfg = await _read(userId);
-    if (!switchOn(cfg)) return true;
-    if (!ownCredential || !allows('think', cfg)) return false;
-    return (carries || []).every((key) => allows(key, cfg));
+    const keys = carries || [];
+    if (switchOn(cfg)) {
+        if (!ownCredential || !allows('think', cfg)) return false;
+        if (!keys.every((key) => allows(key, cfg))) return false;
+    }
+    if (!keys.length) return true;
+    const settings = await _settings(userId, cfg);
+    return !!settings && keys.every((key) => inUse(key, settings));
+}
+
+/**
+ * May a sense step leave now: allowed by the switch and still in use under the channel's settings, both read now
+ * (the frame capture an AI viewer asked for checks it right before each of its sends). A failed read refuses.
+ */
+async function senseNow(userId, key) {
+    if (userId == null) return true;
+    const cfg = await _read(userId);
+    if (!allows(key, cfg)) return false;
+    const settings = await _settings(userId, cfg);
+    return !!settings && inUse(key, settings);
 }
 
 function _list(parts) {
@@ -109,4 +136,4 @@ function describe(cfg, settings = {}) {
     return { on, source, still_sent: stillSent, resting, sentence, resting_sentence: restingSentence };
 }
 
-module.exports = { STEPS, sourceOf, switchOn, allows, inUse, allowsNow, allowsRunNow, describe };
+module.exports = { STEPS, sourceOf, switchOn, allows, inUse, allowsNow, allowsRunNow, senseNow, describe };

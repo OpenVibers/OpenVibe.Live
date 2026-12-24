@@ -385,8 +385,11 @@ async function wantFreshFrame(stream, { maxAgeSec = 180, allowFfmpeg = true } = 
     try {
         const job = require('../stream-memory-job');
         if (typeof job.captureMemoryNow !== 'function') return false;
-        if (!await localOnly.allowsNow(stream.user_id, 'see')) return false;
-        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers' });
+        // The switch and vision Never, read now and again right before each send of the capture (the switch turned on,
+        // or Never chosen, while the frame is grabbed stops it before the site's vision sees it).
+        const guard = (key) => localOnly.senseNow(stream.user_id, key);
+        if (!await guard('see')) return false;
+        await job.captureMemoryNow(stream, { allowFfmpeg, reason: 'ai-viewers', guard });
         return true;
     } catch { return false; }
 }

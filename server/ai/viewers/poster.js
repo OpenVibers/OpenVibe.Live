@@ -64,10 +64,15 @@ async function forwardToPowerChat(worker, bot, message, id) {
     const streamId = worker.streamId;
     if (worker.settings.powerchat_forward !== false) {
         try {
-            if (!await localOnly.allowsNow(worker.userId, 'powerchat')) return;
+            // Read now, and again right before the POST leaves (after the relay and connection lookups and on every
+            // retry): the switch turned on while they waited keeps the line off PowerChat.
+            const guard = () => localOnly.allowsNow(worker.userId, 'powerchat');
+            if (!await guard()) return;
             const pc = require('../../integrations/powerchat-platform');
             if (worker.userId && await pc.channelRelayEnabled(worker.userId, streamId)) {
+                if (!await guard()) return;
                 await pc.forwardChat(worker.userId, {
+                    guard,
                     chatterName: bot.username,
                     externalChatterId: `ai:${bot.username.toLowerCase()}`,
                     message,
