@@ -421,6 +421,16 @@ async function authenticateWs(token) {
 }
 
 /**
+ * A socket write (publishing a picture) by a user from authenticateWs: a person's sign-in may, an hbt_ API token only
+ * with the scope of that area, as apiTokenAllows asks of a REST write. Without this an old control-only token, or a
+ * chat bot's `chat, read` token, could take over its owner's live picture.
+ */
+function wsTokenAllows(user, scope) {
+    if (!user || user._authSource !== 'api_token') return true;
+    return Array.isArray(user.scopes) && user.scopes.includes(scope);
+}
+
+/**
  * Reload the openvibe.network public key (e.g., after key rotation)
  */
 function reloadNetworkKey() {
@@ -429,6 +439,7 @@ function reloadNetworkKey() {
 
 module.exports = {
     apiTokenAllows,
+    wsTokenAllows,
     verifyToken,
     verifyTokenWithReason,
     getNetworkIssuer,

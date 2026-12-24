@@ -466,7 +466,7 @@ assert.ok(read('public/js/stream-player.js').includes("new CustomEvent('ov-live:
         throw new Error('unbalanced ' + name);
     };
     // The player's own attach path and history read run in the recap's context, on the same dvrState.
-    for (const name of ['switchToDVR', '_dvrGave', '_playDvrFile', '_playDvrHls', '_destroyDvrHls', '_dvrPartEnded', '_pollDvrParts', '_dvrPartEnd']) {
+    for (const name of ['switchToDVR', '_dvrArmLanding', '_dvrGave', '_playDvrFile', '_playDvrHls', '_destroyDvrHls', '_dvrPartEnded', '_pollDvrParts', '_dvrPartEnd']) {
         vm.runInContext(extract(name), ctx);
     }
     // A video element: a new src drops what it had (no frame yet) until the test says the source has loaded.
