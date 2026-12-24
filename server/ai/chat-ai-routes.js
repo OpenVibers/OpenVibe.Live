@@ -15,6 +15,7 @@
 'use strict';
 
 const express = require('express');
+const hiddenStreams = require('../media-proxy/hidden-streams');
 const router = express.Router();
 const db = require('../db/database');
 const insights = require('../chat/insight-client');
@@ -33,13 +34,14 @@ router.get('/user/:id', async (req, res) => {
         // before the chat-behavior insight.
         let streamer = null;
         try {
-            const ov = await db.getStreamerOverview(uid);
+            const ov = await hiddenStreams.overviewFor(uid);
             if (ov && (ov.overview || ov.overview_short)) {
                 // 8 was hardcoded, and duplicates meant a viewer saw ~4 distinct moments —
                 // the "memories don't include everything" complaint. Allow a caller to ask
                 // for more, and default high enough to read as a real timeline.
                 const memLimit = Math.min(200, Math.max(1, parseInt(req.query.memories, 10) || 40));
-                const mems = (await db.getStreamMemoriesByUser(uid, memLimit) || []).map(m => ({
+                const shown = await hiddenStreams.forUser(uid);
+                const mems = (shown.complete ? await db.getStreamMemoriesByUser(uid, memLimit, { without: shown.hidden }) : []).map(m => ({
                     description: db.publicMemoryText(m.description),
                     created_at: m.created_at,
                     stream_id: m.stream_id,
@@ -78,10 +80,10 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
 
     const key = `ai_whole_overview_${userId}`;
     const srcLen = sOv.length + '|' + cOv.length; // cheap change-detector
-    let cachedText = null, fresh = false;
+    let cachedText = null, fresh = false, same = false;
     try {
         const raw = await db.getState(key);
-        if (raw) { const j = JSON.parse(raw); cachedText = j.text ? String(j.text).replace(/^\s*(combined\s+overview|overview)\s*[:\-–]\s*/i, '').trim() : null; fresh = j.src === srcLen && (Date.now() - (j.generated_at || 0) < 24 * 60 * 60 * 1000); }
+        if (raw) { const j = JSON.parse(raw); cachedText = j.text ? String(j.text).replace(/^\s*(combined\s+overview|overview)\s*[:\-–]\s*/i, '').trim() : null; same = j.src === srcLen; fresh = same && (Date.now() - (j.generated_at || 0) < 24 * 60 * 60 * 1000); }
     } catch { /* rebuild */ }
     if (cachedText && fresh) return cachedText;
 
@@ -95,8 +97,9 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
             .catch(() => { })
             .finally(() => _combinedBusy.delete(userId));
     }
-    // Return whatever we have now: last synthesis (even if stale) or a simple stitch.
-    return cachedText || `${sOv}\n\n${cOv}`;
+    // The last synthesis while it was made from these same two texts, else a simple stitch: one made from an overview
+    // that was withdrawn since is not shown again.
+    return (same && cachedText) || `${sOv}\n\n${cOv}`;
 }
 
 // Background: give sessions SHORT, catchy AI titles (streamers reuse literal stream titles,
@@ -141,7 +144,9 @@ router.get('/timeline/:username', async (req, res) => {
             const vods = await require('../media-proxy/lookups').publicVodIdsByStream(user.id);
             timeline = await db.buildStreamerAiTimeline(user.id, vods.byStream, { store: vods.complete });
         }
-        const allSessions = timeline.sessions || [];
+        // The kept timeline may be older than a recording's going private: what is hidden now leaves on every read.
+        const shown = await hiddenStreams.forUser(user.id);
+        const allSessions = shown.complete ? (timeline.sessions || []).filter((s) => !shown.hidden.has(Number(s.id))) : [];
         const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
         const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 12));
         const page = allSessions.slice(offset, offset + limit);
@@ -157,25 +162,26 @@ router.get('/timeline/:username', async (req, res) => {
         // First page also carries the CHATTER side (how they behave in chat) + a combined
         // "whole person" overview fusing streamer + chatter. Both are best-effort. The channel's chat
         // insight is the same one shape every Chat room answers (Chat's /api/v1/rooms/channel:<id>/insight).
-        let chatInsight, combinedOverview, channelInsight, chatMemory;
+        let chatInsight, combinedOverview, channelInsight, chatMemory, overview = null;
         if (first) {
+            overview = (await hiddenStreams.overviewFor(user.id)) ? timeline.overview : null;
             chatInsight = await insights.getUser(user.id);
             channelInsight = await insights.getChannel(user.id);
             chatMemory = await insights.getPersonMemory(user.username);
-            try { combinedOverview = await _combinedOverview(user.id, timeline.overview, chatInsight); } catch { combinedOverview = null; }
+            try { combinedOverview = await _combinedOverview(user.id, overview, chatInsight); } catch { combinedOverview = null; }
             try { await _ensureSessionTitles(user.id); } catch { /* background titling is best-effort */ }
         }
 
         res.json({
             username: user.username,
             display_name: user.display_name || user.username,
-            overview: first ? timeline.overview : undefined,
+            overview: first ? overview : undefined,
             chatInsight,
             chatMemory,
             channelInsight,
             combinedOverview,
-            sessionCount: timeline.sessionCount,
-            momentCount: timeline.momentCount,
+            sessionCount: allSessions.length,
+            momentCount: allSessions.reduce((n, s) => n + (Array.isArray(s.memories) ? s.memories.length : 0), 0),
             generatedAt: timeline.generatedAt,
             index,
             sessions: page,
@@ -355,6 +361,8 @@ router.get('/transcript/:streamId', async (req, res) => {
     try {
         const sid = parseInt(req.params.streamId, 10);
         if (!Number.isFinite(sid)) return res.status(400).json({ error: 'Invalid stream id' });
+        // A stream that is not everyone's reads as one without a word (an answer, not a 404: pages opened before this ask for it too).
+        if (await hiddenStreams.isHidden(sid)) { res.set('Cache-Control', 'no-store'); return res.json({ streamId: sid, vodId: null, parts: [], segments: [], events: [], coverageSec: 0 }); }
         const segments = await db.getStreamTranscriptSegments(sid) || [];
         let vodId = null;
         try {

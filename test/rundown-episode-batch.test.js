@@ -38,11 +38,12 @@ let created = 0;
 let loseBatchReply = 0;   // the next N batch asks: AI makes the run, the reply is lost (a 502 from the proxy)
 let refuseBatch = false;  // AI refuses the batch class (429)
 let downBatch = 0;        // the next N batch asks: a 503 before anything is made
+let onPost = null;        // runs while AI "works" on a POSTed run: a hide or an opt-out in the middle of a call
 const answer = (body) => ({ title: `Episode of ${body.input.title}`, logline: 'A night of takes.', recap: `${body.input.segments.length} takes.\n\nThen more.`, chapters: [{ index: 0, title: 'Opening' }] });
 const ai = http.createServer((req, res) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
-    req.on('end', () => {
+    req.on('end', async () => {
         const reply = (status, body) => { res.statusCode = status; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(body)); };
         if (req.method === 'GET') {
             const r = runs.get(decodeURIComponent(req.url.split('/').pop()));
@@ -59,6 +60,7 @@ const ai = http.createServer((req, res) => {
         }
         const body = JSON.parse(raw);
         posts.push({ url: req.url, body });
+        if (onPost) await onPost(body);
         if (body.idempotency_key && byKey.has(body.idempotency_key)) return reply(200, { run: runs.get(byKey.get(body.idempotency_key)) });
         const batch = body.options && body.options.latency === 'batch';
         if (batch && refuseBatch) return reply(429, { code: 'quota.exceeded', detail: 'no batch today' });
@@ -356,11 +358,82 @@ const ai = http.createServer((req, res) => {
         refuseBatch = true;
         try { assert.deepStrictEqual(await desk.writeEpisode(await streamRow(nope), await userRow()), { called: true, episode: true }); } finally { refuseBatch = false; }
         assert.strictEqual(await job(nope), undefined);
+
+        // ── 15. A hide or an opt-out cancels the kept write-up at once, as a delete does (main's rule for topic pages,
+        // #1785): its words are blanked now, not kept until the next pass ──
+        const hs = await stream('Hidden take, kept');
+        restart();
+        await desk.writeEpisode(await streamRow(hs), await userRow());
+        assert.strictEqual((await job(hs)).status, 'pending');
+        await read.hide('segment', (await db.get('SELECT id FROM rundown_segments WHERE stream_id = ? ORDER BY start_sec LIMIT 1', [hs])).id);
+        assert.strictEqual((await job(hs)).status, 'cancelled', 'hiding a take cancels the kept write-up');
+        assert.deepStrictEqual([(await job(hs)).input, (await job(hs)).context], [{}, {}], 'the hidden take\'s words are blanked at once');
+        const he = await stream('Hidden episode, kept');
+        restart();
+        await desk.writeEpisode(await streamRow(he), await userRow());
+        await db.run("INSERT INTO rundown_episodes (stream_id, user_id, title, aired_at, status) VALUES (?, ?, 'Hidden one', ov_now(), 'live')", [he, user.id]);
+        await read.hide('episode', he);
+        assert.strictEqual((await job(he)).status, 'cancelled', 'hiding the episode cancels its kept write-up');
+        assert.deepStrictEqual((await job(he)).input, {});
+        const ot = await stream('Opted out, kept');
+        restart();
+        await desk.writeEpisode(await streamRow(ot), await userRow());
+        await read.setOptOut(user.id, true);
+        assert.strictEqual((await job(ot)).status, 'cancelled', 'an opt-out cancels the kept write-up at once');
+        assert.deepStrictEqual([(await job(ot)).input, (await job(ot)).context], [{}, {}], 'the opted-out streamer\'s words are blanked at once');
+        await read.setOptOut(user.id, false);
+
+        // ── 16. A take taken down while the batch POST awaits its refusal: the ordinary call is not sent with it ──
+        const rh = await stream('Refused then hidden');
+        const rhTake = (await db.get('SELECT id FROM rundown_segments WHERE stream_id = ? ORDER BY start_sec LIMIT 1', [rh])).id;
+        restart();
+        refuseBatch = true;
+        onPost = async (body) => { if (body.options && body.input.title === 'Refused then hidden') await read.hide('segment', rhTake); };
+        before = runPosts().length;
+        try { assert.deepStrictEqual(await desk.writeEpisode(await streamRow(rh), await userRow()), { called: true, failed: true }); } finally { onPost = null; refuseBatch = false; }
+        assert.strictEqual(runPosts().length, before + 1, 'only the refused batch ask: no ordinary run with the hidden take');
+        assert.strictEqual(await episode(rh), undefined);
+        // ...nor with the switch off: the ordinary call asks again right before its POST.
+        delete process.env.RUNDOWN_EPISODE_BATCH;
+        const ro = await stream('Out before the ordinary call');
+        const ai2 = require('../server/ai/ai-service');
+        const realStructured = ai2.structured;
+        // The opt-out lands after the desk read the takes, before the run is POSTed.
+        ai2.structured = async (w, i, o) => { if (w === 'live.rundown.episode' && i.title === 'Out before the ordinary call') await read.setOptOut(user.id, true); return await realStructured(w, i, o); };
+        before = runPosts().length;
+        try { await desk.writeEpisode(await streamRow(ro), await userRow()); } finally { ai2.structured = realStructured; }
+        assert.strictEqual(runPosts().length, before, 'an opt-out before the ordinary POST: nothing sent');
+        assert.strictEqual(await episode(ro), undefined);
+        await read.setOptOut(user.id, false);
+
+        // ── 17. An opt-out while AI writes the episode: nothing kept, and the desk is done with the stream (main's rule) ──
+        const ow = await stream('Out while written');
+        restart();
+        onPost = async (body) => { if (body.input && body.input.title === 'Out while written') await read.setOptOut(user.id, true); };
+        try { assert.deepStrictEqual(await desk.writeEpisode(await streamRow(ow), await userRow()), { called: true, failed: true }); } finally { onPost = null; }
+        assert.strictEqual(await episode(ow), undefined, 'no episode from a streamer who opted out mid-call');
+        assert.strictEqual(linesFor(ow).length, 0, 'not announced');
+        assert.strictEqual(await progress(ow), 1, 'the desk is done with the stream, as readStretch and the tick are');
+        await read.setOptOut(user.id, false);
+        process.env.RUNDOWN_EPISODE_BATCH = 'on';
+
+        // ── 18. An episode is its streamer's own page: a recording that is not Everyone is still written up when its
+        // batch answer lands (main's stricter topic-page rule, TAKE_SHOWN, is not applied to episodes) ──
+        const pv = await stream('Private recording');
+        await db.run("INSERT INTO rundown_visibility (stream_id, vod_audience) VALUES (?, 'private')", [pv]);
+        restart();
+        await desk.writeEpisode(await streamRow(pv), await userRow());
+        row = await job(pv);
+        assert.strictEqual(row.status, 'pending');
+        Object.assign(runs.get(row.run_id), { status: 'succeeded', output: { title: 'Only mine', logline: 'x', recap: 'x' }, provenance: { model: 'm-batch-ep' }, usage: { cost_usd: 0.001 } });
+        assert.deepStrictEqual(await desk.collectBatches(4), { topics: 0, episodes: 1, calls: 0 });
+        assert.strictEqual((await episode(pv)).title, 'Only mine', 'written for its streamer');
+        assert.strictEqual(linesFor(pv).length, 0, 'but not announced: global chat gets only Everyone\'s episodes');
     } finally {
         delete process.env.RUNDOWN_EPISODE_BATCH;
         network.close();
         ai.close();
     }
-    console.log('rundown-episode-batch: off by default; queued with its run id kept; nothing shows and nothing is asked again while it waits; the answer brings the episode, picture and one announcement together, metered once; one fallback on expiry; late answers not announced; deletes cancel kept work: passed');
+    console.log('rundown-episode-batch: off by default; queued with its run id kept; nothing shows and nothing is asked again while it waits; the answer brings the episode, picture and one announcement together, metered once; one fallback on expiry; late answers not announced; deletes, hides and opt-outs cancel kept work; no send after a take is taken down: passed');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

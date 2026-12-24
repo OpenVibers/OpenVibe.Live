@@ -213,7 +213,9 @@ async function apply(event, data) {
             const vodId = vodIdOf(data);
             if (!vodId) return { outcome: 'ignored' };
             await require('../rundown/visibility').noteVodChange(vodId, data.stream_id || null, data.audience || data.visibility, data.members);
-            return { outcome: 'object_visibility_changed' };
+            // Once committed, the Rundown pages rendered for anonymous readers go again: one rendered while this
+            // delivery was applied may still carry the words of a take that is not Everyone any more.
+            return { outcome: 'object_visibility_changed', after: () => require('../rundown/read').forgetRenderedPages() };
         }
         case 'storage.alert':
         case 'storage.recovered':

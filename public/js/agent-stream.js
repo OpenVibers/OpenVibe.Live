@@ -106,7 +106,7 @@
             stateEl.textContent = 'Connecting…';
             player = AgentPlayer.create({
                 streamId: wanted,
-                viewTicket: ticket || '',
+                viewTicket: () => ticket || '', // renewed while the page is open; a reconnect joins with the current one
                 video,
                 state: stateEl,
                 curtain: $('agent-curtain'),
