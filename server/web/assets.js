@@ -355,7 +355,7 @@ function rewriteHtml(html) {
     });
     // The network's icons, drawn here rather than swapped in the browser (plan L49; server/web/glyphs-html.js).
     out = glyphHtml.render(out);
-    if (out.includes('</head>') && out.includes(' ovg" data-ovg=') && !out.includes('id="ov-glyphs-first"')) out = out.replace('</head>', () => `<style id="ov-glyphs-first">${glyphHtml.STYLE}</style>\n</head>`);
+    if (out.includes('</head>') && /\bovg" data-ovg=/.test(out) && !out.includes('id="ov-glyphs-first"')) out = out.replace('</head>', () => `<style id="ov-glyphs-first">${glyphHtml.STYLE}</style>\n</head>`);
     if (out.includes(LOOK_BOOT_MARK)) out = out.replace(LOOK_BOOT_MARK, () => `<script>${LOOK_BOOT}</script>`);
     if (out.includes(MANIFEST_MARK)) {
         const reg = features();
