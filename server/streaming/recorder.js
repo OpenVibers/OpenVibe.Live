@@ -807,25 +807,48 @@ class StreamRecorder {
      * The JSMPEG relay saw the first picture or sound of a publisher request (first-media.jsmpegRequestNotifier): record
      * the key's live stream from now, in its slot's recording mode. Before, only opening the endpoint page started it.
      * Waits JSMPEG_SETTLE_MS first, so sound sent to the audio port alongside the picture is in the recording. Never rejects.
+     * Every answer about the mode goes to the relay (recordingObserved), which keeps bytes for the recording only while
+     * it is on; the mode is asked again after the wait, so turning recording off meanwhile starts nothing.
      */
     async startOnJsmpegMedia(streamKey) {
         if (!streamKey || this._jsmpegStarts.has(streamKey)) return;
         this._jsmpegStarts.add(streamKey);
         try {
+            const relay = require('./jsmpeg-relay');
             const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
             if (!id || this.activeRecordings.has(id) || this._startClaims.has(id)) return;
-            const stream = await db.getStreamById(id);
-            if (!stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg') return;
-            const mode = await db.resolveStreamRecordingMode(stream);
-            if (mode === 'none') return;
+            const modeNow = async () => {
+                const askedAt = Date.now();
+                const stream = await db.getStreamById(id);
+                const mode = !stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg' ? null : await db.resolveStreamRecordingMode(stream);
+                relay.recordingObserved(streamKey, mode != null && mode !== 'none', askedAt);
+                return mode;
+            };
+            if ((await modeNow() || 'none') === 'none') return;
             await new Promise((resolve) => { const t = setTimeout(resolve, StreamRecorder.JSMPEG_SETTLE_MS); if (t.unref) t.unref(); });
             if (this.activeRecordings.has(id)) return;
-            const relay = require('./jsmpeg-relay');
+            const mode = await modeNow();
+            if (!mode || mode === 'none' || this.activeRecordings.has(id)) return;
             await this.startRecording(id, 'jsmpeg', { streamKey }, { mode, stillWanted: () => !!relay.recordingSources(streamKey) });
         } catch (e) {
             console.warn('[VOD] JSMPEG start on first media failed:', e.message);
         } finally {
             this._jsmpegStarts.delete(streamKey);
+        }
+    }
+
+    /**
+     * Whether the key's live JSMPEG stream records now (its recording mode is not 'none'): the relay asks at each
+     * publisher request, before reading its first byte. False when there is no such stream or it cannot be read.
+     */
+    async jsmpegRecordingWanted(streamKey) {
+        try {
+            const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
+            const stream = id ? await db.getStreamById(id) : null;
+            if (!stream || Number(stream.is_live) !== 1 || stream.protocol !== 'jsmpeg') return false;
+            return await db.resolveStreamRecordingMode(stream) !== 'none';
+        } catch {
+            return false;
         }
     }
 
@@ -904,6 +927,7 @@ class StreamRecorder {
             if (this.isActivelyRecording(sid) || this._produceStarts.has(sid)) continue;
 
             let mode = 'none';
+            const modeAskedAt = Date.now();
             try { mode = await db.resolveStreamRecordingMode(stream); } catch { /* */ }
             if (mode === 'none') continue;
             if (now - (this._healAttempts.get(sid) || 0) < 60000) continue;
@@ -939,6 +963,7 @@ class StreamRecorder {
                 let streamKey = stream.managed_stream_key;
                 if (!streamKey) { try { streamKey = (await db.getUserById(stream.user_id))?.stream_key; } catch { /* */ } }
                 if (!streamKey || !relay.recordingSources(streamKey)) continue;   // no publisher sending right now
+                relay.recordingObserved(streamKey, true, modeAskedAt);
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing JSMPEG recording for live stream ${sid} (mode: ${mode})`);
                 try { await this.startRecording(sid, 'jsmpeg', { streamKey }, { mode, stillWanted: () => !!relay.recordingSources(streamKey) }); }

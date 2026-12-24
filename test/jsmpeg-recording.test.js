@@ -158,7 +158,8 @@ const openChannel = async (relay, key) => {
         assert.strictEqual(soundSrc.from, null, 'a publisher request that ended keeps no head');
 
         // The recording comes ~2 s after the first byte: the start of the publisher's request is kept for it, so the VOD
-        // starts with the stream, and readerStartedAt gives its time 0.
+        // starts with the stream, and readerStartedAt gives its time 0. (Recording is on for this key.)
+        tap.recordingWantedFor = async () => true;
         const headKey = fixtureKey('head');
         const headPorts = await openChannel(tap, headKey);
         const open = http.request({ host: '127.0.0.1', port: headPorts.video, path: `/${headKey}/640/480/`, method: 'POST', agent: false });
@@ -189,6 +190,39 @@ const openChannel = async (relay, key) => {
         assert.ok(await waitFor(() => headCh.heads.video === null), 'a head past HEAD_BYTES is dropped, not grown');
         open.end();
         tap.destroyChannel(headKey);
+
+        // Recording off when the publisher's request starts: nothing of it is kept, so a recording turned on later
+        // never gets what came before. On, and the head keeps from then; off again, and it is emptied.
+        tap.recordingWantedFor = async () => false;
+        const offKey = fixtureKey('off');
+        const offPorts = await openChannel(tap, offKey);
+        const offPub = http.request({ host: '127.0.0.1', port: offPorts.video, path: `/${offKey}/640/480/`, method: 'POST', agent: false });
+        offPub.on('error', () => {});
+        const offCh = tap.channels.get(offKey);
+        let offRead = 0;
+        tap.registerDataTap(offKey, (kind, c) => { if (kind === 'video') offRead += c.length; });
+        const one = fixture('mixed');
+        for (let i = 0; i < 3; i++) offPub.write(one);
+        assert.ok(await waitFor(() => offRead === 3 * one.length), 'the relay read what was sent');
+        assert.strictEqual(offCh.heads.video.bytes, 0, 'nothing is kept while recording is off');
+        assert.strictEqual(tap.recordingSources(offKey).from, null, 'no head is offered');
+        const offReader = await get(offPorts.video, `/${offKey}/`);
+        offPub.write(one);
+        assert.ok(await waitFor(() => offRead === 4 * one.length && offReader.bytes === one.length), 'a reader gets only what comes after it');
+        offReader.res.destroy();
+        const onAsked = Date.now();
+        tap.recordingObserved(offKey, true, onAsked);
+        offPub.write(one);
+        offPub.write(one);
+        assert.ok(await waitFor(() => offCh.heads.video.bytes === 2 * one.length), 'once recording is on, the head keeps from then');
+        tap.recordingObserved(offKey, false, onAsked - 1);
+        assert.strictEqual(offCh.heads.video.bytes, 2 * one.length, 'an older answer that comes late changes nothing');
+        tap.recordingObserved(offKey, false);
+        assert.ok(offCh.heads.video.bytes === 0 && offCh.heads.video.chunks.length === 0 && !offCh.keep.from, 'off again: the head is emptied');
+        offPub.write(one);
+        assert.ok(await waitFor(() => offRead === 7 * one.length) && offCh.heads.video.bytes === 0, 'and keeps nothing more');
+        offPub.end();
+        tap.destroyChannel(offKey);
 
         // A reader that stops reading is dropped at 8 MB; the publisher and a reader that keeps up are not.
         const slow = net.connect(ports.video, '127.0.0.1');
@@ -238,7 +272,7 @@ const openChannel = async (relay, key) => {
         `INSERT INTO streams (user_id, managed_stream_id, title, protocol, is_live, viewer_count, started_at, created_at)
          VALUES (?, ?, 'jsmpeg rec', 'jsmpeg', 1, 0, ov_now(), ov_now()) RETURNING id`, [uid, ms])).lastInsertRowid);
     const modes = new Map();
-    db.resolveStreamRecordingMode = async (stream) => modes.get(Number(stream.id)) || 'vod';
+    db.resolveStreamRecordingMode = async (stream) => { const m = modes.get(Number(stream.id)); return (typeof m === 'function' ? m() : m) || 'vod'; };
     const uid = await mkUser('jsrec');
     const vodFor = (sid) => [...media.vods.values()].find((v) => v.body.stream_id === sid);
 
@@ -301,6 +335,46 @@ const openChannel = async (relay, key) => {
     assert.ok(!recorder.getActiveRecording(c) && !vodFor(c), 'mode none records nothing');
     relay.destroyChannel(keyC);
 
+    // f) VOD and clips off when the picture starts, VOD on a moment later, then sound arrives on the audio port: the
+    //    sound's request starts the recording, and Media gets only picture bytes read after recording was turned on.
+    const keyF = fixtureKey('slot-f');
+    const f = await liveStream(uid, await slot(uid, 'jsf', keyF));
+    modes.set(f, 'none');
+    const portsF = await openChannel(relay, keyF);
+    let readF = 0;
+    relay.registerDataTap(keyF, (kind, c) => { if (kind === 'video') readF += c.length; });
+    const pubF = feed(portsF.video, keyF, 60);
+    const fedF = 60 * fixture('mixed').length;
+    assert.ok(await waitFor(() => readF >= 10 * fixture('mixed').length && !recorder._jsmpegStarts.has(keyF)), 'the picture is sent and its start declined');
+    assert.ok(!recorder.getActiveRecording(f) && !vodFor(f), 'recording off: nothing started');
+    assert.strictEqual(relay.channels.get(keyF).heads.video.bytes, 0, 'and nothing of the picture is kept');
+    modes.set(f, 'vod');
+    const readBeforeOn = readF;
+    const pubFa = post(portsF.audio, keyF, Array.from({ length: 40 }, () => fixture('audio')), 30);
+    assert.ok(await waitFor(() => recorder.getActiveRecording(f)?.mediaStartedAt), 'the sound starts the recording');
+    const vodF = vodFor(f);
+    assert.strictEqual(vodF.ingest.url, `http://127.0.0.1:${portsF.video}/${keyF}/`);
+    await Promise.all([pubF, pubFa]);
+    recorder.stopRecording(f);
+    relay.destroyChannel(keyF);
+    assert.ok(await waitFor(() => vodF.pulls.length && vodF.pulls.every((p) => p.ended)), "Media's pulls end");
+    assert.strictEqual(readF, fedF);
+    assert.ok(vodF.pulls[0].bytes > 0, 'Media gets the picture');
+    assert.ok(vodF.pulls[0].bytes <= fedF - readBeforeOn, `the replay holds no picture from before recording was on (${vodF.pulls[0].bytes} of ${fedF - readBeforeOn} bytes after)`);
+
+    // g) Recording on at the first media and off before the settle wait ends: nothing is recorded or kept.
+    const keyG = fixtureKey('slot-g');
+    const g = await liveStream(uid, await slot(uid, 'jsg', keyG));
+    let askedG = 0;
+    modes.set(g, () => (++askedG <= 2 ? 'vod' : 'none'));   // the request's own question, the first media, then after the wait
+    const portsG = await openChannel(relay, keyG);
+    const pubG = feed(portsG.video, keyG, 20);
+    assert.ok(await waitFor(() => askedG >= 3 && !recorder._jsmpegStarts.has(keyG)), 'the mode is asked again after the wait');
+    assert.ok(!recorder.getActiveRecording(g) && !vodFor(g), 'turned off meanwhile: nothing is recorded');
+    assert.ok(relay.channels.get(keyG).heads.video.bytes === 0 && !relay.channels.get(keyG).keep.from, 'and nothing is kept');
+    await pubG;
+    relay.destroyChannel(keyG);
+
     // e) The stream ends while the recorder waits for Media's pull to learn time 0: the part is not announced.
     media.pullDelayMs = 800;
     const keyE = fixtureKey('slot-e');
@@ -336,7 +410,7 @@ const openChannel = async (relay, key) => {
     relay.destroyChannel(keyD);
 
     // The stream keys are in the pull URLs and never in a log line.
-    for (const key of [keyA, keyB, keyC, keyD, keyE]) assert.ok(!logged.some((l) => l.includes(key)), 'no log line holds a stream key');
+    for (const key of [keyA, keyB, keyC, keyD, keyE, keyF, keyG]) assert.ok(!logged.some((l) => l.includes(key)), 'no log line holds a stream key');
 
     relay.closeAll();
     fakeMedia.close();
