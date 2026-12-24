@@ -3048,7 +3048,8 @@ async function resolveStreamRecordingMode(stream) {
     return clipsEnabled ? 'clips' : 'none';
 }
 // Effective VOD/clip visibility for a stream: per-slot setting first, else channel, else public.
-async function resolveStreamVodVisibility(stream) {
+// strict: a read that fails throws instead of answering 'public' (ai/frame-visibility.js sends no picture on it).
+async function resolveStreamVodVisibility(stream, { strict = false } = {}) {
     try {
         if (stream && stream.managed_stream_id) {
             const ms = await get('SELECT default_vod_visibility FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
@@ -3056,7 +3057,7 @@ async function resolveStreamVodVisibility(stream) {
         }
         const ch = stream && await getChannelByUserId(stream.user_id);
         if (ch && ch.default_vod_visibility) return ch.default_vod_visibility;
-    } catch { /* fall through */ }
+    } catch (e) { if (strict) throw e; }
     return 'public';
 }
 async function resolveStreamClipVisibility(stream) {
