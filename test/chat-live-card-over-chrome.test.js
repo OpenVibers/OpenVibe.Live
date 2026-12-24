@@ -7,7 +7,9 @@
  *   - a line of a stream that is over loses Watch and says "stream ended", with Replay to its recording when there
  *     is one; the same for a line loaded from history; a live one keeps Watch;
  *   - a failed read leaves Watch; an answer that lands after the card moved on to a newer stream changes nothing;
- *     many cards of the same stream are one read.
+ *     many cards of the same stream are one read;
+ *   - a read that never answers (Live slow) does not keep Watch hidden: past the time limit it counts as failed,
+ *     Watch shows, and the stream is asked again.
  *   node test/chat-live-card-over-chrome.test.js        (OV_SHOTS=<dir> also saves the widths as pictures)
  */
 const assert = require('node:assert/strict');
@@ -26,7 +28,9 @@ const start = src.indexOf('const _CHAT_EV_LIVE_RE');
 const end = src.indexOf('function _deployCss()');
 assert.ok(start > 0 && end > start, 'the event-card code is in chat.js');
 const parseSlice = src.slice(src.indexOf('function _parseMsgTime('), src.indexOf('function _parseMsgTime(') + 400);
-const slice = parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3) + src.slice(start, end);
+// The real code, with only its read time limit made short so the test need not wait it out.
+const READ_LIMIT = /const _CHAT_EV_READ_MS = \d+;/;
+const slice = (parseSlice.slice(0, parseSlice.indexOf('\n}\n') + 3) + src.slice(start, end)).replace(READ_LIMIT, 'const _CHAT_EV_READ_MS = 700;');
 const theme = (process.env.OV_THEME || 'dark') === 'light'
     ? ':root{--bg:#f6f8fb;--text-primary:#0f172a;--text-secondary:#334155;--text-muted:#5b6b82;--border:#d5dde8;--bg-card:#fff;--accent:#2563eb;--live:#dc2626}'
     : ':root{--bg:#0b1220;--text-primary:#e6edf7;--text-secondary:#96a7c2;--text-muted:#7386a3;--border:#1f2d47;--bg-card:#111a2c;--accent:#3b82f6;--live:#ef4444}';
@@ -72,13 +76,15 @@ window.sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 </body></html>`;
 
 // Live's answers: 101 over with recording 55, 103 over with none, 107 over with recording 77, 102 and 106 live,
-// 104 a failed read, 105 over but answered late.
+// 104 a failed read, 105 over but answered late, 108 live but never answered (held open).
 const asked = [];
+const held = [];
 const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     if (u.pathname === '/api/streams/states') {
         const ids = u.searchParams.get('ids').split(',').map(Number);
         asked.push(ids);
+        if (ids.includes(108)) { held.push(res); return; }
         if (ids.includes(104)) { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end('{"error":"down"}'); return; }
         const table = { 101: { live: false, vod_id: 55, settled: true }, 103: { live: false, vod_id: null, settled: true }, 107: { live: false, vod_id: 77, settled: true },
             102: { live: true }, 106: { live: true }, 105: { live: false, vod_id: 9, settled: true } };
@@ -171,9 +177,30 @@ const server = http.createServer((req, res) => {
         assert.deepEqual([out.late.stream, out.late.over, out.late.watch], ['106', false, true], 'the late "over" of the first stream does not hide Watch of the newer one');
         assert.ok(asked.some((ids) => ids.includes(105)) && asked.some((ids) => ids.includes(106)));
         await page.close();
-        console.log('chat-live-card-over-chrome: names first at 240/300/400 px and a phone; over loses Watch, history too; failed and late reads change nothing');
+
+        // ── A read that never answers: Watch shows once the time limit passes, and the stream is asked again ──
+        asked.length = 0;
+        const slow = await harness.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+        await slow.goto(base + '/');
+        const hung = await slow.evaluate(`(async () => {
+            col('300px');
+            const el = card('stalled', 108);
+            await sleep(400);
+            const during = view(el);
+            await sleep(1000);
+            const after = view(el);
+            window._chatEvAskNow();
+            await sleep(300);
+            return { during, after };
+        })()`);
+        assert.equal(hung.during.watch, false, 'while the read is out, Watch waits (no flash of Watch then "over")');
+        assert.deepEqual([hung.after.over, hung.after.watch, hung.after.what], [false, true, 'is live'], 'a read past its time limit leaves Watch, as a failed one does');
+        assert.equal(asked.filter((ids) => ids.includes(108)).length, 2, 'the stream is asked again after the read that timed out');
+        await slow.close();
+        console.log('chat-live-card-over-chrome: names first at 240/300/400 px and a phone; over loses Watch, history too; failed, late and stalled reads change nothing');
     } finally {
         await browser.close().catch(() => {});
+        for (const res of held) res.destroy();
         server.close();
     }
 })().catch((err) => { console.error(err); process.exit(1); });

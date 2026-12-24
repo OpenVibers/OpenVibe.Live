@@ -3505,6 +3505,9 @@ const _chatEvStates = new Map();   // stream id → { live, vod_id, settled }
 const _chatEvAskedAt = new Map();  // stream id → when it was last asked
 const _chatEvAsking = new Set();   // stream ids in flight
 const _CHAT_EV_RECHECK_MS = 2 * 60 * 1000;
+// A read slower than this counts as failed: the card stops waiting (Watch shows) and the stream is asked again. Without
+// it a Live that was slow to answer kept a live stream's Watch hidden for as long as the request stayed open.
+const _CHAT_EV_READ_MS = 6000;
 let _chatEvAskT = null, _chatEvRecheckT = null;
 function _chatEvApply(el, st) {
     const over = !!st && st.live === false;
@@ -3567,10 +3570,12 @@ function _chatEvAskNow() {
 async function _chatEvRead(ids) {
     for (const sid of ids) { _chatEvAsking.add(sid); _chatEvAskedAt.set(sid, Date.now()); }
     let got = null;
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const limit = ctl ? setTimeout(() => ctl.abort(), _CHAT_EV_READ_MS) : null;
     try {
-        const r = await fetch(`/api/streams/states?ids=${ids.join(',')}`, { credentials: 'same-origin' });
+        const r = await fetch(`/api/streams/states?ids=${ids.join(',')}`, { credentials: 'same-origin', ...(ctl ? { signal: ctl.signal } : {}) });
         if (r.ok) { const d = await r.json(); if (d && d.streams && typeof d.streams === 'object') got = d.streams; }
-    } catch { /* not known this time */ }
+    } catch { /* not known this time (failed, or past the time limit) */ } finally { clearTimeout(limit); }
     for (const sid of ids) {
         _chatEvAsking.delete(sid);
         // A stream the site does not know is left as it was, and not asked about again.

@@ -274,7 +274,8 @@ A go-live card names its stream (the `first-<stream id>.jpg` picture, else the r
 `GET /api/streams/states?ids=…` (24 at most, one read for every card on the page, history included) whether that
 broadcast is still on: the stream itself or a newer part of the same broadcast. Over, the card loses Watch, says
 "stream ended" and offers Replay to the public recording when there is one. Until the answer is settled (30 minutes
-after the end with a recording, three hours without) it is asked again every two minutes; a failed read leaves Watch.
+after the end with a recording, three hours without) it is asked again every two minutes; a failed read, or one with
+no answer in six seconds, leaves Watch and is asked again.
 The streamer's name has its own line, so a narrow column cuts the picture, never the name.
 
 ## The overlay alert feed (2026-10-31)
