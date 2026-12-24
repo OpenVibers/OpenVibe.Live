@@ -12,35 +12,37 @@
 // next boot tries again.
 //
 // Library bumps are not news (the owner, 12-24: "openvibe-sdk v0.243.0 (was v0.242.0)" got a rocket in Global chat):
-// a commit whose title is only "<package> vX (was vY)" (openvibe-shared shipped.js isHousekeeping, the rule the home
-// page's list and its "Shipped" card use) or that the pin bot wrote ("Opened by scripts/pin-bump.js" in its message)
-// is left out of the line. A deploy of only those posts no line at all; it is still recorded as announced, so it is
-// never told later. /updates and GitHub keep every commit.
+// a commit whose whole title is a pin bot's title (BUMP_TITLE, the same rule as the home page's list) is left out of
+// the line. A title that goes on past the bump ("openvibe-shared v4.15.0 (was v4.14.0), and a channel's footer …", #387)
+// is a real change, and so is a squash whose message only quotes a bot commit it took in (#741 "Signed-in pages stop
+// throwing: …" carries "Opened by scripts/pin-bump.js"). A deploy of only bumps posts no line at all; it is still
+// recorded as announced, so it is never told later. /updates and GitHub keep every commit.
 // ═══════════════════════════════════════════════════════════════
 const { execFile } = require('child_process');
 const path = require('path');
-const { isHousekeeping } = require('openvibe-shared/shipped');
 
 const REPO_DIR = path.join(__dirname, '..', '..');
 const SETTING = 'deploy_last_announced';
 const MAX_COMMITS = 40;
 
-const PIN_BOT = /^Opened by `?scripts\/pin-bump\.js`?/m;
+// scripts/pin-bump.js (OpenVibe.Shared) titles: "<library> <tag> (was <versions or commit <sha>>)" and "CI: pin the
+// OpenVibe.Shared security workflow at <sha>", with the PR number GitHub adds. Nothing may follow them.
+const BUMP_TITLE = /^(?:openvibe-[a-z][a-z0-9-]* v\d+\.\d+\.\d+[0-9A-Za-z.+-]* \(was [^()]+\)|CI: pin the OpenVibe\.Shared security workflow at [0-9a-f]{7,40})(?: \(#\d+\))?$/;
+const isBumpTitle = (subject) => BUMP_TITLE.test(String(subject || '').trim());
 
 const gitIn = (args, timeout = 5000, cwd = REPO_DIR) => new Promise((resolve) => {
     // -c safe.directory=*: the release layout's worktrees are root-owned and the service user only reads them.
     execFile('git', ['-c', 'safe.directory=*', ...args], { cwd, encoding: 'utf8', timeout, maxBuffer: 1024 * 1024 }, (err, out) => resolve(err ? '' : String(out || '')));
 });
 
-// One record per commit (FMT): hash, short, date, subject and body, split by \x1f, records ended by \x1e.
-const FMT = '--pretty=format:%H%x1f%h%x1f%aI%x1f%s%x1f%b%x1e';
-const parseLog = (raw) => String(raw || '').split('\x1e').map((r) => r.trim()).filter(Boolean).map((rec) => {
-    const [hash, short, date, subject = '', ...body] = rec.split('\x1f');
-    return { hash, short, date, subject: subject.trim().slice(0, 200), bot: PIN_BOT.test(body.join('\n')) };
+const FMT = '--pretty=format:%H%x1f%h%x1f%aI%x1f%s';
+const parseLog = (raw) => raw.trim().split('\n').filter(Boolean).map((line) => {
+    const [hash, short, date, ...rest] = line.split('\x1f');
+    return { hash, short, date, subject: rest.join(' ').trim().slice(0, 200) };
 }).filter(c => /^[0-9a-f]{40}$/.test(c.hash || ''));
 
-/** A change a visitor would care about: not a library bump, not the pin bot's. */
-const isNews = (c) => Boolean(c && !c.bot && !isHousekeeping({ subject: c.subject }));
+/** A change a visitor would care about: anything but a pin bot's library bump. */
+const isNews = (c) => Boolean(c && c.subject && !isBumpTitle(c.subject));
 
 /** Commits on HEAD that have not been announced yet (newest first). */
 async function newCommits(db, dir = REPO_DIR) {
@@ -98,4 +100,4 @@ async function announce({ db, log = console, dir = REPO_DIR }) {
     return { announced: commits.length, event_id: eventId };
 }
 
-module.exports = { announce, newCommits, parseLog, isNews, SETTING };
+module.exports = { announce, newCommits, parseLog, isNews, isBumpTitle, BUMP_TITLE, SETTING };

@@ -18,31 +18,38 @@ const BOT_BODY = 'Opened by scripts/pin-bump.js in OpenVibers/OpenVibe.Shared af
 // pin-bump.js names a pin that was a commit as "(was commit <sha>)": only its message says the bot wrote it.
 const BOT_ONLY = 'openvibe-shared v4.501.0 (was commit 0123456789abcdef0123456789abcdef01234567) (#1878)';
 const REAL = 'Home: Recent Changes leaves out library bumps (#1880)';
+// Real changes that look like bumps (both are on main): a title that goes on past the bump (#387), and a squash whose
+// message quotes a pin bot commit it took in (#741). Neither may be left out.
+const PAST_BUMP = "openvibe-shared v4.15.0 (was v4.14.0), and a channel's footer is compact only while it is live (#387)";
+const TOOK_IN = 'Signed-in pages stop throwing: openvibe-shared v4.172.0 (from 4.168) and a guard (#741)';
+const TOOK_IN_BODY = `* openvibe-shared v4.172.0 (was v4.168.0)\n\n${BOT_BODY}\n\n* Signed-in pages: a guard`;
 
 // ── 1. The home list (public/js/app-home.js loadHomeChangelog) ──────────────
 async function homeList(entries, { ok = true } = {}) {
     const src = fs.readFileSync(path.join(__dirname, '..', 'public/js/app-home.js'), 'utf8');
     const fn = /async function loadHomeChangelog\(\) \{[\s\S]*?\n\}\n/.exec(src);
     assert.ok(fn, 'loadHomeChangelog found');
+    const rule = /^const HOME_BUMP_TITLE = [^\n]+\n/m.exec(src);   // checked against the chat line's rule at the end
     const container = { innerHTML: '', textContent: '', classList: { add() {} } };
     let drawn = null, asked = null;
     const real = require('openvibe-shared/shipped');
     const shipped = { API: real.API, isHousekeeping: real.isHousekeeping, scan() {}, appendDays(box, list) { drawn = list; } };
+    const json = typeof entries === 'function' ? entries : async () => ({ entries });
     const ctx = {
         document: { getElementById: (id) => (id === 'home-changelog' ? container : null) },
         loadShipped: async () => shipped,
-        fetch: async (url) => { asked = url; return { ok, status: ok ? 200 : 503, json: async () => ({ entries }) }; },
+        fetch: async (url) => { asked = url; return { ok, status: ok ? 200 : 503, json }; },
     };
     vm.createContext(ctx);
-    vm.runInContext(`${fn[0]};globalThis.run = loadHomeChangelog;`, ctx);
+    vm.runInContext(`${rule ? rule[0] : ''}${fn[0]};globalThis.run = loadHomeChangelog;globalThis.rule = typeof HOME_BUMP_TITLE === 'undefined' ? null : HOME_BUMP_TITLE;`, ctx);
     await ctx.run();
-    return { drawn, html: container.innerHTML, asked };
+    return { drawn, html: container.innerHTML, asked, rule: ctx.rule };
 }
 const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i).padStart(7, '0'), deployed_at: new Date(Date.UTC(2026, 11, 24, 12, 0, 60 - i)).toISOString(), ...extra });
 
 (async () => {
-    // Only bumps: nothing to list.
-    let r = await homeList([entry(BUMP, 1), entry('openvibe-contracts v0.494.0 (was v0.493.0) (#1875)', 2), entry('Internal tidy', 3, { kind: 'internal' })]);
+    // Only bumps: nothing to list (the bot's "(was commit <sha>)" title too, which the shared rule misses).
+    let r = await homeList([entry(BUMP, 1), entry('openvibe-contracts v0.494.0 (was v0.493.0) (#1875)', 2), entry('Internal tidy', 3, { kind: 'internal' }), entry(BOT_ONLY, 4)]);
     assert.strictEqual(r.drawn, null, 'a release of only bumps lists nothing');
     assert.match(r.html, /No recent changes/);
     // A bump and a real change: the real one alone.
@@ -51,6 +58,10 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     // One real change.
     r = await homeList([entry(REAL, 1)]);
     assert.deepStrictEqual(r.drawn.map((e) => e.subject), [REAL]);
+    // Real changes that start like a bump stay on the list.
+    r = await homeList([entry(PAST_BUMP, 1), entry(TOOK_IN, 2), entry(BUMP, 3)]);
+    assert.deepStrictEqual(r.drawn.map((e) => e.subject), [PAST_BUMP, TOOK_IN], 'a title that goes on past the bump is a real change');
+    const homeRule = r.rule;
     // Bumps do not shorten the list: it asks for more and still shows fifteen real changes.
     const many = [];
     for (let i = 0; i < 30; i++) many.push(entry(i % 2 ? `Change ${i} (#${i})` : `openvibe-shared v4.${i + 1}.0 (was v4.${i}.0) (#${i})`, i));
@@ -62,12 +73,16 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     r = await homeList([entry(REAL, 1)], { ok: false });
     assert.strictEqual(r.drawn, null);
     assert.match(r.html, /not available/);
+    // A 200 that is not JSON (a proxy's page) is not available either.
+    r = await homeList(async () => { throw new SyntaxError('Unexpected token <'); });
+    assert.strictEqual(r.drawn, null);
+    assert.match(r.html, /not available/);
 
     // The deploy card's one-line summary (server/chat/deploy-summary.js): a card Chat stored before this change may still
     // list a bump; its summary is written from the real changes only.
-    const stubLog = async () => [`${'a'.repeat(40)}\x1f${BUMP}`, `${'b'.repeat(40)}\x1f${REAL}`].join('\n');
-    assert.deepStrictEqual(await require('../server/chat/deploy-summary').subjectsOf(['aaaaaaa', 'bbbbbbb'], { gitRun: stubLog }),
-        ['Home: Recent Changes leaves out library bumps'], 'the summary leaves the bump out');
+    const stubLog = async () => [`${'a'.repeat(40)}\x1f${BUMP}`, `${'b'.repeat(40)}\x1f${REAL}`, `${'c'.repeat(40)}\x1f${PAST_BUMP}`, `${'d'.repeat(40)}\x1f${BOT_ONLY}`].join('\n');
+    assert.deepStrictEqual(await require('../server/chat/deploy-summary').subjectsOf(['aaaaaaa', 'bbbbbbb', 'ccccccc', 'ddddddd'], { gitRun: stubLog }),
+        ['Home: Recent Changes leaves out library bumps', "openvibe-shared v4.15.0 (was v4.14.0), and a channel's footer is compact only while it is live"], 'the summary leaves the bumps out, not the real changes');
 
     // ── 2. The chat deploy line (server/chat/deploy-notice.js → live.release.deployed) ──
     const published = [];
@@ -138,6 +153,21 @@ const entry = (subject, i, extra) => ({ service: 'live', subject, sha: String(i)
     last = all[all.length - 1];
     assert.deepStrictEqual(last.payload.commits.map((c) => c.subject), ['Chat: the deploy line skips bumps (#1882)']);
     assert.strictEqual(await db.getSetting(dn.SETTING), head);
+
+    // Real changes that look like bumps are announced: a title that goes on past the bump, and a squash that took a
+    // pin bot commit in (its message carries the bot's "Opened by" line).
+    commit(PAST_BUMP);
+    head = commit(TOOK_IN, TOOK_IN_BODY);
+    r = await dn.announce({ db, log: quiet, dir: repo });
+    assert.strictEqual(r.announced, 2, 'both real changes are announced');
+    all = await rows();
+    last = all[all.length - 1];
+    assert.deepStrictEqual(last.payload.commits.map((c) => c.subject), [TOOK_IN, PAST_BUMP]);
+    assert.strictEqual(await db.getSetting(dn.SETTING), head);
+
+    // The home list and the chat line decide with one rule.
+    assert.ok(homeRule && dn.BUMP_TITLE, 'both rules exported');
+    assert.strictEqual(homeRule.source, dn.BUMP_TITLE.source, 'app-home.js HOME_BUMP_TITLE is deploy-notice.js BUMP_TITLE');
 
     // The same boot again: nothing new.
     r = await dn.announce({ db, log: quiet, dir: repo });
