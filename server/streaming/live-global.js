@@ -26,7 +26,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
 
     /** The stream as it is now: live, 18+, banned, an agent slot. */
     async function current(streamId) {
-        return await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, COALESCE(ms.kind, 'normal') AS slot_kind,
+        return await db.get(`SELECT s.id, s.user_id, s.is_live, s.ended_at, s.is_nsfw, s.thumbnail_url, s.title, COALESCE(ms.kind, 'normal') AS slot_kind, COALESCE(ms.unlisted, false) AS unlisted,
                 u.username, u.display_name, u.is_banned, COALESCE(c.force_nsfw, 0) AS force_nsfw,
                 (SELECT min(la.subject_id) FROM linked_accounts la WHERE la.service = 'network' AND la.user_id = u.id HAVING count(*) = 1) AS subject_id
             FROM streams s
@@ -46,6 +46,7 @@ function createLiveGlobal({ db, deliver, base = 'https://openvibe.live', now = (
         if (Number(s.is_nsfw) || Number(s.force_nsfw)) return { posted: false, why: '18+' };
         if (Number(s.is_banned)) return { posted: false, why: 'banned' };
         if (s.slot_kind === 'agent') return { posted: false, why: 'an agent stream' };
+        if (s.unlisted) return { posted: false, why: 'unlisted' };
         if (!s.username) return { posted: false, why: 'no name' };
         const t = now();
         times = times.filter((x) => t - x < 3600_000);

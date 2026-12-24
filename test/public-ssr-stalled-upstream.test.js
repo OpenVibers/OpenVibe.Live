@@ -149,6 +149,14 @@ async function run() {
             assert.equal(offline.liveStatus, 'offline', 'unconfirmed-live-is-not-offline: a confirmed "not live" is offline');
             assert.equal(offline.heroImage, '/data/offline/stallcaster.webp', 'unconfirmed-live-is-not-offline: an offline channel keeps its picture');
             assert.doesNotMatch(offline.snapshot, /Live status unknown/);
+            // The bounded live read keeps main's unlisted rule (#1884): a stream on an unlisted slot is shown only at
+            // its own address, so the channel page counts it as offline and never names it.
+            db.getLiveStreamsByUserId = async () => [{ id: 91, user_id: seeded.id, username: 'stallcaster', title: 'Robot feed only', managed_stream_id: 7, managed_stream_slug: 'robot', unlisted: true }];
+            pages._clearCache();
+            const unlisted = await pages._pageMeta('/@stallcaster', {});
+            assert.equal(unlisted.liveStatus, 'offline', 'unlisted-live-stays-off-the-channel-page: an unlisted stream is not the channel\'s live state');
+            assert.doesNotMatch(unlisted.snapshot, /Robot feed only|Live now/, 'unlisted-live-stays-off-the-channel-page: the snapshot does not name it');
+            assert.equal(unlisted.heroImage, '/data/offline/stallcaster.webp', 'unlisted-live-stays-off-the-channel-page: the offline picture shows');
             db.getLiveStreamsByUserId = hang;
         }
 

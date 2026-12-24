@@ -214,7 +214,7 @@ async function candidates() {
     return await db.all(`SELECT s.id, s.user_id, s.title, s.category, s.is_live, s.started_at, s.ended_at, s.peak_viewers, s.duration_seconds,
             COALESCE(p.read_to_sec, -1) AS read_to_sec
         FROM streams s LEFT JOIN rundown_progress p ON p.stream_id = s.id
-        WHERE COALESCE(p.done, 0) = 0 AND (s.is_live = 1 OR s.ended_at >= ? OR s.started_at >= ?)
+        WHERE COALESCE(p.done, 0) = 0 AND (s.is_live = 1 OR s.ended_at >= ? OR s.started_at >= ?) AND ${db.listedSql('s')}
           AND s.id NOT IN (SELECT stream_id FROM rundown_deleted)
           AND EXISTS (SELECT 1 FROM stream_timeline_events e WHERE e.stream_id = s.id AND e.kind = 'speech')
         ORDER BY s.is_live DESC, COALESCE(s.ended_at, s.started_at) DESC
@@ -781,4 +781,4 @@ function start() {
 }
 function stop() { if (typeof _job === 'function') _job(); _job = null; }
 
-module.exports = { start, stop, tick, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); } } };
+module.exports = { start, stop, tick, candidates, readStretch, writeEpisode, refreshTopic, collectBatches, keepSegments, topicFor, nextStretch, ready, optedOut, forgetVod, ensureShare, knownTopics, staleTopics, MAX_LINES, KNOWN_TOPICS, TOPIC_REFRESH_MS, TOPIC_REFRESH_TAKES, _test: { reset() { _calls = []; _announced = []; _fails = new Map(); _repeated = { at: 0, set: new Set() }; _langs = new Map(); _people = { at: 0, entries: [] }; _chat = new Map(); } } };

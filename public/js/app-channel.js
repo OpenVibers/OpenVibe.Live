@@ -1059,6 +1059,12 @@ function _channelRecordKey(username) {
     return sid ? 'by-subject/' + encodeURIComponent(sid) : username;
 }
 
+/** The slot this page's address names (/@name/slot): a read that says it also finds an unlisted stream. */
+function _slotAsk(lead) {
+    const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname);
+    return m ? `${lead}slot=${m[1]}` : '';
+}
+
 function _channelSlotAddress(username, slot) {
     const sid = _profileSubject(username);
     return channelPath(username, slot) + (sid ? '?ov_subject=' + encodeURIComponent(sid) : '');
@@ -2156,7 +2162,7 @@ function switchToLiveStream(username, streamId, btn) {
     if (typeof destroyPlayer === 'function') destroyPlayer();
 
     // Fetch the full stream data (with endpoint info) from the /channel API
-    api(`/streams/channel/${_channelRecordKey(username)}`).then(data => {
+    api(`/streams/channel/${_channelRecordKey(username)}${_slotAsk('?')}`).then(data => {
         // A newer switch superseded this one — drop the stale result.
         if (myToken !== _streamSwitchToken) return;
         const streams = data.streams || [];
@@ -4731,7 +4737,7 @@ function startStreamStatusPoll(stream) {
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
-            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1`);
+            const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}`);
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -4806,7 +4812,7 @@ function startOfflineStatusPoll(username) {
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
-            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1` : `/streams/channel/${username}/live`);
+            const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}` : `/streams/channel/${username}/live${_slotAsk('?')}`);
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();
