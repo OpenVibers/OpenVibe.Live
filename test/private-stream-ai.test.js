@@ -151,6 +151,22 @@ const db = require('../server/db/database');
     assert.ok(!again.text.includes('WITHDRAWN'), 'the withdrawn overview is not served from the kept timeline');
     assert.strictEqual(JSON.parse(again.text).overview.overview, 'Erin builds things.');
 
+    // The whole-person synthesis is matched to what it was made from by content, not by two lengths: one made from a
+    // withdrawn overview of the same length is not shown again (review of d913a079, point 7).
+    const insightClient = require('../server/chat/insight-client'), realGetUser = insightClient.getUser;
+    insightClient.getUser = async () => ({ overview_alltime: 'Chats kindly.' });
+    try {
+        const withdrawn = 'Erin SECRET things.', current = 'Erin builds things.';
+        assert.strictEqual(withdrawn.length, current.length);
+        await db.setState('ai_whole_overview_61', JSON.stringify({ text: 'SYNTH: Erin SECRET things, chats kindly.', generated_at: Date.now(), src: `${withdrawn.length}|${'Chats kindly.'.length}` }));
+        const whole = JSON.parse((await get('/api/chat-ai/timeline/erin')).text).combinedOverview;
+        assert.ok(!String(whole).includes('SECRET'), 'an equal-length rewrite does not bring the old synthesis back');
+        assert.strictEqual(whole, `${current}\n\nChats kindly.`, 'the plain stitch of what is shown now');
+        const src = 'sha256:' + require('crypto').createHash('sha256').update(current).update('\0').update('Chats kindly.').digest('hex');
+        await db.setState('ai_whole_overview_61', JSON.stringify({ text: 'SYNTH: Erin builds and chats.', generated_at: Date.now(), src }));
+        assert.strictEqual(JSON.parse((await get('/api/chat-ai/timeline/erin')).text).combinedOverview, 'SYNTH: Erin builds and chats.', 'one made from these texts is shown');
+    } finally { insightClient.getUser = realGetUser; }
+
     // Going private takes effect though the timeline itself is kept 15 minutes; one minute's answers cost one question.
     asked = 0;
     await Promise.all([get('/api/chat-ai/timeline/erin'), get(`/data/ai-moments/${ids.open}/20.jpg`), get(`/api/chat-ai/transcript/${ids.open}`)]);

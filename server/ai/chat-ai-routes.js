@@ -79,7 +79,9 @@ async function _combinedOverview(userId, streamerOv, chatIns) {
     if (!sOv || !cOv) return sOv || cOv;
 
     const key = `ai_whole_overview_${userId}`;
-    const srcLen = sOv.length + '|' + cOv.length; // cheap change-detector
+    // What the synthesis was made from, by content: two lengths matched an equal-length rewrite, and the synthesis of a
+    // withdrawn overview was shown again (2026-12-23 review). A row keyed the old way never matches, so it is made again.
+    const srcLen = 'sha256:' + require('crypto').createHash('sha256').update(sOv).update('\0').update(cOv).digest('hex');
     let cachedText = null, fresh = false, same = false;
     try {
         const raw = await db.getState(key);

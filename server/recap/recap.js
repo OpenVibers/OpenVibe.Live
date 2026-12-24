@@ -40,15 +40,18 @@ function partDuration(s) {
  * The streams that are one broadcast: a resumed part carries streams.broadcast_id of the first stream (continuity
  * plan; db.resolveStreamBroadcastId). A row with no broadcast_id is its own single-part broadcast. Ordered earliest
  * first, so the last row is the broadcast's current/terminal part.
+ * `complete` is false when the other parts could not be read: the chain then holds only the asked-for stream, which
+ * serves the owner's own reads but may never decide what strangers see (a private first part would go unchecked;
+ * 2026-12-23 review: the headline went to channel chat that way).
  */
 async function broadcastChain(streamId) {
     const stream = await db.getStreamById(Number(streamId));
-    if (!stream) return { stream: null, chain: [] };
+    if (!stream) return { stream: null, chain: [], complete: false };
     const root = stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id)) ? Number(stream.broadcast_id) : Number(stream.id);
-    let rows = [];
+    let rows = [], complete = true;
     try {
         rows = await db.all(`SELECT * FROM streams WHERE user_id = ? AND (id = ? OR broadcast_id = ?)`, [stream.user_id, root, root]);
-    } catch { rows = []; }
+    } catch { rows = []; complete = false; }
     const chain = (Array.isArray(rows) ? rows : []).filter(s => s && Number(s.user_id) === Number(stream.user_id));
     if (!chain.some(s => Number(s.id) === Number(stream.id))) chain.push(stream);
     chain.sort((a, b) => {
@@ -56,7 +59,7 @@ async function broadcastChain(streamId) {
         if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
         return Number(a.id) - Number(b.id);
     });
-    return { stream, chain };
+    return { stream, chain, complete };
 }
 
 /** The stream id a recap for this stream is stored under: the broadcast's terminal part. */
@@ -75,8 +78,9 @@ async function broadcastDuration(streamId) {
 
 /** Everything we know about one finished stream (or its whole resumed broadcast). */
 async function gather(streamId) {
-    const { stream: requested, chain } = await broadcastChain(streamId);
-    if (!requested || !chain.length) return null;
+    const { stream: requested, chain, complete } = await broadcastChain(streamId);
+    // Parts unknown: no report now (one written from a single part would be stored as the whole broadcast's).
+    if (!requested || !chain.length || !complete) return null;
     // A broadcast with any live part is still going: no report yet.
     if (chain.some(s => Number(s.is_live) === 1)) return null;
     const stream = chain[chain.length - 1];
@@ -307,12 +311,12 @@ async function ensureRecap(streamId) { return await getRecap(streamId) || await 
  * May a stranger see this broadcast's report? Its Rundown audience is Everyone, and no part of the broadcast is one of
  * the streamer's hidden streams (server/media-proxy/hidden-streams.js: a recording made private, link-only, people-only
  * or deleted, or a replay taken down). The report is written from every part, so one hidden part hides it. Anything
- * that cannot be known (a failed read, Media silent) answers no.
+ * that cannot be known (a failed read of the parts, Media silent) answers no.
  */
 async function shownToEveryone(streamId) {
     try {
-        const { chain } = await broadcastChain(streamId);
-        if (!chain.length) return false;
+        const { chain, complete: allParts } = await broadcastChain(streamId);
+        if (!allParts || !chain.length) return false;
         const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
         if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
         return (await require('../rundown/visibility').effective(Number(chain[chain.length - 1].id))).audience === 'public';

@@ -201,6 +201,26 @@ const db = require('../server/db/database');
     await recap.tick();
     assert.strictEqual(told.length, 2, 'and told once');
 
+    // The other parts of a broadcast cannot be read: its public last part alone does not decide (review of d913a079,
+    // point 2: the private first part went unchecked and the headline reached channel chat, the retry included).
+    const realAll = db.all;
+    const partsFail = (on) => { db.all = on ? async (sql, params) => { if (/FROM streams WHERE user_id = \? AND \(id = \? OR broadcast_id = \?\)/.test(sql)) throw new Error('db down'); return realAll(sql, params); } : realAll; };
+    await db.run('UPDATE stream_recaps SET announced_at = NULL');
+    told.length = 0; hidden._reset();
+    partsFail(true);
+    try {
+        assert.strictEqual(await recap.shownToEveryone(ids.last), false, 'parts unknown: not shown');
+        assert.strictEqual(await recap.announce(asBuilt(ids.last, 'SECRET')), false, 'nor announced');
+        await recap.tick();
+        assert.ok(!told.some((m) => m.includes('SECRET')), 'the retry tells nothing of it either');
+        const stranger = await read(`/api/recap/${ids.last}`);
+        assert.deepStrictEqual([stranger.status, stranger.text.includes('SECRET')], [404, false], 'the report is not read by a stranger');
+        const ctx = await read('/api/vods/95/context');
+        assert.ok(!ctx.text.includes('SECRET') && !JSON.parse(ctx.text).recap, 'nor on the public part\'s page');
+        assert.strictEqual(await recap.buildRecap(ids.last), null, 'and no one-part report is written for the broadcast');
+    } finally { partsFail(false); }
+    assert.strictEqual(await recap.shownToEveryone(ids.open), true, 'back when the parts are read');
+
     server.close();
     say('private stream recaps: lists, reports, Discover, the digest, Moments and page heads tell nothing of a hidden stream');
     process.exit(0);
