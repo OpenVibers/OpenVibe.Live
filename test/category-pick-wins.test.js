@@ -80,6 +80,33 @@ process.env.NODE_ENV = 'test';
         "a new slot's 'irl' is a pick, whatever the old channel says");
     await db.run('UPDATE channels SET category = NULL, created_at = ov_now() WHERE id = ?', [ch.id]);
 
+    // The stream report reads the same answer: a finished stream with an old slot's copied 'irl' reports the AI's
+    // read, as the lists do, and not the copied default (its raw streams row knows nothing of the slot).
+    {
+        const recap = require('../server/recap/recap');
+        const chatReads = require('../server/chat/chat-reads');
+        chatReads.streamStats = async () => ({ messages: 0, chatters: 0, sounds: 0 });
+        chatReads.topChatters = async () => [];
+        const media = require('../server/media-client');
+        media.listVods = async () => ({ vods: [] });
+        media.listClips = async () => ({ clips: [] });
+        const slot = await db.createManagedStream({ user_id: 9301, channel_id: ch.id, title: 'Old', category: 'irl', protocol: 'webrtc', stream_key: 'r'.repeat(32) });
+        const slotId = Number(slot.lastInsertRowid || slot.id);
+        await db.run("UPDATE managed_streams SET created_at = '2026-06-01 00:00:00' WHERE id = ?", [slotId]);
+        const ended = Number((await db.createStream({ user_id: 9301, channel_id: ch.id, managed_stream_id: slotId, title: 'S', category: 'irl', protocol: 'webrtc' })).lastInsertRowid);
+        await db.setStreamAiCategory(ended, 'robot', []);
+        await db.run("UPDATE streams SET is_live = 0, ended_at = ov_now(), duration_seconds = 600 WHERE id = ?", [ended]);
+        assert.deepStrictEqual(await shown(ended), ['robot', true]);
+        assert.strictEqual((await recap.gather(ended)).stream.category, 'robot', "the report of a stream with an old slot's copied 'irl' shows the AI's read, as the lists do");
+        // A resumed broadcast reports its terminal part, which is a raw row of the chain: the same rule holds.
+        const resumed = Number((await db.createStream({ user_id: 9301, channel_id: ch.id, managed_stream_id: slotId, title: 'S', category: 'irl', protocol: 'webrtc' })).lastInsertRowid);
+        await db.setStreamAiCategory(resumed, 'music', []);
+        await db.run("UPDATE streams SET is_live = 0, broadcast_id = ?, started_at = datetime('now', '+1 second'), ended_at = datetime('now', '+2 seconds'), duration_seconds = 1 WHERE id = ?", [ended, resumed]);
+        assert.strictEqual((await recap.gather(ended)).stream.category, 'music', "the terminal part's report follows the rule too");
+        await db.run('UPDATE streams SET category = ? WHERE id = ?', ['building', resumed]);
+        assert.strictEqual((await recap.gather(ended)).stream.category, 'building', "a pick on the terminal part wins in the report");
+    }
+
     // The go-live paths copy a slot's or channel's pick into the new stream, and never an untouched one.
     assert.strictEqual(rule.pickedCategory({ category: 'music', created_at: '2026-12-01 00:00:00' }), 'music');
     assert.strictEqual(rule.pickedCategory({ category: 'irl', created_at: '2026-06-01 00:00:00' }), null, 'an old slot\'s default is not copied');
