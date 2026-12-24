@@ -605,7 +605,7 @@ async function channelPage(req, res) {
         // Streamer AI overview for the top of the About tab (unless the streamer hid it).
         // `hide_ai_overview` rides along on the channel row spread above.
         try {
-            const _ov = pollOnly ? null : await db.getStreamerOverview(channel.user_id);
+            const _ov = pollOnly ? null : await require('../media-proxy/hidden-streams').overviewFor(channel.user_id);
             // A row stored as the AI's JSON before the write path unwrapped it reads as its prose (12-12).
             const _ovText = (_ov && (_ov.overview || _ov.overview_short)) || null;
             publicChannel.ai_overview = _ovText ? (db.aiTextFromJson(_ovText).text || null) : null;
@@ -636,7 +636,8 @@ async function channelPage(req, res) {
                 lookups.countClipsTaken(channel.user_id, { includePrivate: canSeeHidden }),
             ]);
         }
-        try { aiEventTotal = pollOnly ? 0 : await db.countStreamMemoriesByUser(channel.user_id); } catch { /* */ }
+        try { const shown = pollOnly ? null : await require('../media-proxy/hidden-streams').forUser(channel.user_id);
+            aiEventTotal = shown && shown.complete ? await db.countStreamMemoriesByUser(channel.user_id, { without: shown.hidden }) : 0; } catch { /* */ }
 
         // Tab-hide flags: when a streamer defaults ALL their slots' VODs (or clips) to private,
         // and there's no public content to show, hide that tab on the public channel page.
