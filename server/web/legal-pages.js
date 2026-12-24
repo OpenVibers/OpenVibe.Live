@@ -3,7 +3,8 @@
  * Terms, Privacy and DMCA (and Refunds, Contact and the open numbers) come from openvibe-shared/legal with the
  * `streaming` profile, the same text every OpenVibe site serves (OpenVibe.Chat and OpenVibe.Network mount it the same
  * way). Live's three hand-written pages (public/tos.html, privacy.html, dmca.html) are gone since 12-24; what only they
- * said was carried into openvibe-shared first (v4.507.0 "What's generally fine", v4.511.0 privacy, #1151).
+ * said was carried into openvibe-shared first (v4.507.0 "What's generally fine", v4.511.0 privacy, #1151,
+ * v4.512.0 the rest, #1154: what the code really does, checked line by line).
  *
  * The old addresses move for good: /tos, /tos.html, /privacy.html and /dmca.html answer 301 to /terms, /privacy and
  * /dmca, the query kept. /how-it-works never reaches the shared handler here: server/web/moved-pages.js sends it to
