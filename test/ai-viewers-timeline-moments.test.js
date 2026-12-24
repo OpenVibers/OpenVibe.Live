@@ -875,6 +875,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
                 return controller.liveStreams;
             },
             async getTimelineVodId() { return null; },
+            async isStreamUnlisted() { return false; },
             addTimelineEvents(rows, opts) { return controller.store.addTimelineEvents(rows, opts); },
         });
         installStub(stubPaths.ai, {

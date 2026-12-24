@@ -941,7 +941,7 @@ router.get('/discover', optionalAuth, async (req, res) => {
                     (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id) AS followers,
                     (SELECT ${categorySql('ch')} FROM channels ch WHERE ch.user_id = u.id) AS category
                 FROM streams s JOIN users u ON u.id = s.user_id
-                WHERE s.started_at >= datetime('now', ?) AND COALESCE(u.is_banned, 0) = 0 AND u.id != COALESCE(?::bigint, -1)
+                WHERE s.started_at >= datetime('now', ?) AND ${db.listedSql('s')} AND COALESCE(u.is_banned, 0) = 0 AND u.id != COALESCE(?::bigint, -1)
                 GROUP BY u.id
                 ) sub WHERE sub.hours >= 0.25 OR sub.sessions >= 2
                 ORDER BY sub.last_live_at DESC LIMIT 40`, [`-${days} days`, exclude]) || []);

@@ -6,14 +6,17 @@
  * An unlisted slot (managed_streams.unlisted) streams, chats, records and restreams like any other. What changes:
  *   seen      only at its own address /@name/slot; on no list, not on the channel page, in no count, map or search
  *   told      nobody: no live.stream.* event, no "is live" toast, no line in chat
- *   AI        rests: no frame descriptions, transcript, moments, auto clips or AI viewers
+ *   AI        rests: no frame descriptions, transcript, moments, auto clips or AI viewers; sound still waiting for the
+ *             transcriber is thrown away, and what it wrote before leaves the public pages (media-proxy/hidden-streams.js)
  * The rules live where each thing is read: db.getListedStreams / listedSql / getChannelLiveStreams, live-events.js,
  * live-global.js, events/stream-events.js, and the AI jobs. This file is the moment the switch is pressed on air.
  */
 const db = require('../db/database');
 
-/** The slot's switch changed. Going unlisted on air says "ended" to the sites that heard "started", and AI viewers leave. */
+/** The slot's switch changed. Listed again on air it is on the lists at once, and the notice goes out with its next
+ *  start. Going unlisted on air says "ended" to the sites that heard "started", and AI viewers leave. */
 async function changed(slot) {
+    require('../media-proxy/hidden-streams').forget(slot.user_id);
     const live = await db.all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1', [slot.id]);
     if (!live.length) return;
     if (slot.unlisted) {

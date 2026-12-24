@@ -33,6 +33,8 @@ const db = require('../server/db/database');
         VALUES (?, ?, ?, 'webrtc', 1, 2, ov_now(), ov_now(), ov_now()) RETURNING id`, [uid, ms, title])).lastInsertRowid);
     const screensaver = await live(ann, saver, 'Holiday screensaver'), show = await live(bob, main, 'A real show');
 
+    await db.run("UPDATE streams SET tags = '[\"annies-tag\"]' WHERE id = ?", [screensaver]);
+
     require('../server/media-proxy/lookups').publicVodsForStreams = async () => new Map();
     require('../server/media-proxy/lookups').publicPartsForStreams = async () => new Map();
     const media = require('../server/media-client');
@@ -66,6 +68,13 @@ const db = require('../server/db/database');
         const lately = (await get('/api/streams/recently-online?limit=10')).streamers.map((s) => s.username);
         assert.deepStrictEqual(lately, ['bobby'], 'who streamed lately');
         assert.ok(!(await menu()).includes('annie') && !(await menu()).includes('Holiday'), 'the site menu');
+        const { newestPerson, ...streamsOfPulse } = await db.getHomePulse(), pulse = JSON.stringify(streamsOfPulse);   // a new account is news of its own
+        assert.ok(pulse.includes('bobby') && !pulse.includes('annie'), 'the home pulse: who is live, who streamed most');
+        const air = JSON.stringify(await require('../server/rundown/read').onAir());
+        assert.ok(air.includes('A real show') && !air.includes('Holiday'), 'the Rundown, on air');
+        assert.ok(!(await db.getStreamTagUsage()).some((r) => String(r.tags).includes('annies-tag')), 'tags in use');
+        assert.strictEqual(await require('../server/media-proxy/hidden-streams').isHidden(screensaver), true, 'what the AI wrote before leaves the public pages');
+        assert.strictEqual(await require('../server/media-proxy/hidden-streams').isHidden(show), false);
         assert.deepStrictEqual((await db.getListedStreams()).map((s) => Number(s.id)), [show]);
         assert.deepStrictEqual((await db.getLiveStreams()).map((s) => Number(s.id)).sort(), [screensaver, show].sort(), 'the machinery still has it: recorder, restreams, chat relays');
 
@@ -97,6 +106,21 @@ const db = require('../server/db/database');
         for (const f of ['stream-memory-job', 'timeline-job', 'auto-clip-job']) {
             const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'ai', `${f}.js`), 'utf8');
             assert.ok(src.includes('db.getListedStreams()') && !src.includes('db.getLiveStreams()'), f);
+        }
+        await db.run("INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, text, created_at) VALUES (?, ?, 'speech', 1, 4, 'said before', ov_now()), (?, ?, 'speech', 1, 4, 'said on the show', ov_now())", [screensaver, ann, show, bob]);
+        assert.deepStrictEqual((await require('../server/rundown/desk').candidates()).map((s) => Number(s.id)), [show], 'the Rundown writer');
+        // Sound still waiting when the switch is pressed is thrown away, never transcribed.
+        {
+            const audio = require('../server/ai/stream-audio'), said = [];
+            const real = { ...audio };
+            Object.assign(audio, { spooledStreamIds: () => [screensaver], stopContinuousCapture: () => {}, pendingSegments: (id) => (Number(id) === screensaver ? [{ path: '/nope', offsetSec: 0 }] : []), purgeSpool: (id) => said.push(Number(id)), isCapturing: () => true, startContinuousCapture: async () => {} });
+            const transcribe = require('../server/ai/transcribe'); const heard = [];
+            for (const k of Object.keys(transcribe)) if (/^transcribe/.test(k) && typeof transcribe[k] === 'function') transcribe[k] = async (...x) => { heard.push(x); return null; };
+            const ai = require('../server/ai/ai-analysis'); ai.transcriptionEnabled = async () => true;
+            await db.setSetting('ai_timeline_enabled', 'true');
+            await require('../server/ai/timeline-job').tick();
+            assert.deepStrictEqual([said, heard.length], [[screensaver], 0], 'purged, not heard');
+            Object.assign(audio, real);
         }
         assert.ok(!await require('../server/ai/stream-memory-job').captureMemoryNow(await db.getStreamById(screensaver)));
 

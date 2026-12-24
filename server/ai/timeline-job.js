@@ -191,6 +191,13 @@ async function tick() {
             for (const id of audio.spooledStreamIds()) {
                 if (liveIds.has(id)) continue;
                 audio.stopContinuousCapture(id);
+                // Unlisted on air (migration 0078): what was still waiting is thrown away, not transcribed.
+                if (await db.isStreamUnlisted(id)) {
+                    _known.delete(id);
+                    try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
+                    audio.purgeSpool(id);
+                    continue;
+                }
                 const leftovers = audio.pendingSegments(id, { includeLast: true });
                 if (!leftovers.length) {
                     _known.delete(id);

@@ -311,8 +311,8 @@ async function getStreamTagUsage() {
     return await all(`
         SELECT tags, ai_tags, is_live,
                CASE WHEN started_at >= datetime('now', '-7 days') THEN 1 ELSE 0 END AS recent
-        FROM streams
-        WHERE is_live = 1 OR started_at >= datetime('now', '-7 days')
+        FROM streams s
+        WHERE (is_live = 1 OR started_at >= datetime('now', '-7 days')) AND ${listedSql('s')}
     `);
 }
 
@@ -2355,7 +2355,7 @@ async function getHomePulse() {
     const safe = async (fn, fallback = null) => { try { return await fn() || fallback; } catch { return fallback; } };
     const liveChannels = await safe(() => all(`SELECT s.id AS stream_id, s.viewer_count, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM streams s JOIN users u ON u.id=s.user_id
-        WHERE s.is_live=1 AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0
+        WHERE s.is_live=1 AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND ${listedSql('s')}
         ORDER BY s.viewer_count DESC LIMIT 8`), []);
     const topStreamer = await safe(() => get(`SELECT u.username,u.display_name,u.avatar_url,u.profile_color,
         ROUND(SUM(CASE WHEN s.duration_seconds>0 THEN s.duration_seconds
@@ -2363,7 +2363,7 @@ async function getHomePulse() {
             ELSE (julianday('now')-julianday(s.started_at))*86400 END)/3600.0,1) AS hours,
         MAX(s.peak_viewers) AS peak_viewers
         FROM streams s JOIN users u ON u.id=s.user_id
-        WHERE s.started_at >= datetime('now','-7 days') AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0
+        WHERE s.started_at >= datetime('now','-7 days') AND COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND ${listedSql('s')}
         GROUP BY u.id ORDER BY hours DESC LIMIT 1`));
     const topFan = await safe(() => get(`SELECT u.username,u.display_name,u.avatar_url,u.profile_color,
         SUM(p.delta) AS points FROM channel_points_log p JOIN users u ON u.id=p.user_id
@@ -2407,7 +2407,7 @@ async function getHomePulse() {
     const secs = `CASE WHEN s.duration_seconds>0 THEN s.duration_seconds
             WHEN s.ended_at IS NOT NULL THEN (julianday(s.ended_at)-julianday(s.started_at))*86400
             ELSE (julianday('now')-julianday(s.started_at))*86400 END`;
-    const shown = 'COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0';
+    const shown = `COALESCE(s.is_nsfw,0)=0 AND COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0 AND ${listedSql('s')}`;
     const [streamsDay, justWrapped, followsDay, newChannels] = await Promise.all([
         safe(() => get(`SELECT COUNT(*) AS streams, COUNT(DISTINCT s.user_id) AS channels, ROUND(SUM(${secs})/3600.0,1) AS hours
             FROM streams s JOIN users u ON u.id=s.user_id

@@ -1425,7 +1425,7 @@ router.get('/following', requireAuth, async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {
         const rows = await db.all(`SELECT DISTINCT s.user_id FROM streams s JOIN follows f ON f.streamer_id = s.user_id
-            WHERE f.follower_id = ? AND s.is_live = 1`, [req.user.id]);
+            WHERE f.follower_id = ? AND s.is_live = 1 AND ${db.listedSql('s')}`, [req.user.id]);
         res.json({ user_ids: rows.map((r) => Number(r.user_id)) });
     } catch (err) {
         console.error('[Streams] Following error:', err.message);
@@ -1663,7 +1663,7 @@ router.get('/recently-online', async (req, res) => {
             const rows = await db.all(`SELECT * FROM (
                 SELECT id,user_id,title,started_at,ended_at,duration_seconds,thumbnail_url,managed_stream_id,is_live,replay_removed_by,media_seen_at,
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY started_at DESC) AS history_rank
-                FROM streams WHERE user_id IN (${ids.map(() => '?').join(',')}) AND started_at IS NOT NULL AND COALESCE(is_nsfw,0)=0
+                FROM streams s WHERE user_id IN (${ids.map(() => '?').join(',')}) AND started_at IS NOT NULL AND COALESCE(is_nsfw,0)=0 AND ${db.listedSql('s')}
             ) history WHERE history_rank <= 40`, ids);
             const summarize = require('../home/recent-facts').summarizeHistory;
             const history = new Map();
