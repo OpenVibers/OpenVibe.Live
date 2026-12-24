@@ -2253,9 +2253,8 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             return ['unlisted', 'private'].includes(vis) ? vis : 'public';
         };
         if (hasOwn(req.body, 'unlisted')) fields.unlisted = !!cleanBooleanFlag(req.body.unlisted);
-        const willBeUnlisted = fields.unlisted !== undefined ? fields.unlisted : !!ms.unlisted;
-        // An unlisted slot keeps its name: without one its link is its number, and numbers count up (anyone can guess).
-        if (willBeUnlisted && fields.slug === null && ms.slug) delete fields.slug;
+        // An unlisted slot keeps its name, and one with none is named, in the write itself (db.updateManagedStream): a
+        // check here would read the slot as it was before a save running beside this one named it.
         if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);
         if (hasOwn(req.body, 'default_clip_visibility')) fields.default_clip_visibility = slotVisibility(req.body.default_clip_visibility);
         if (hasOwn(req.body, 'slot_vod_recording_enabled')) {
@@ -2314,9 +2313,6 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             try { d = fields.pip_defaults ? JSON.parse(fields.pip_defaults) : {}; } catch { d = {}; }
             await db.setPipsForManagedStream(msId, fields.pip_source_msid ? [{ source_msid: fields.pip_source_msid, ...d }] : []);
         }
-        // No name yet: one nobody can guess. Failed, the slot stays without one: the studio offers no link to copy, and
-        // the next save tries again.
-        if (willBeUnlisted) await require('./unlisted').nameIt(msId).catch((err) => console.warn('[Unlisted] naming:', err.message));
         const updated = await db.getManagedStreamById(msId);
         if (fields.content_labels) await db.setLiveStreamsContentLabels(msId, contentLabels.labelsOf(updated).labels);
         if (fields.unlisted !== undefined && fields.unlisted !== !!ms.unlisted) await require('./unlisted').changed(updated).catch((err) => console.warn('[Unlisted] after the save:', err.message));
@@ -2377,6 +2373,8 @@ router.put('/managed/:id/pips', requireAuth, async (req, res) => {
             if (!slot) return res.status(404).json({ error: 'That stream slot does not exist' });
             const owner = slot.user_id === ms.user_id ? null : await db.getUserById(slot.user_id);
             if (owner && owner.is_banned) return res.status(404).json({ error: 'That stream slot does not exist' });
+            // Another account's unlisted slot (migration 0078): its number counts up, so it is as if there were none.
+            if (owner && slot.unlisted) return res.status(404).json({ error: 'That stream slot does not exist' });
             if (Number(slot.is_nsfw) && !Number(ms.is_nsfw)) return res.status(400).json({ error: 'An 18+ stream can only be shown over another 18+ stream' });
             p.source_msid = src;
         }
@@ -2391,7 +2389,8 @@ router.get('/pip-sources', requireAuth, async (req, res) => {
     const name = String(req.query.username || '').trim().replace(/^@/, '').slice(0, 64);
     const user = name ? await db.getUserByUsername(name) : req.user;
     if (!user || user.is_banned) return res.status(404).json({ error: 'No such streamer' });
-    res.json({ username: user.username, slots: await db.getPipSourceSlots(user.id) });
+    // Somebody else's slots leave the unlisted ones out: the picker would tell their names (migration 0078).
+    res.json({ username: user.username, slots: await db.getPipSourceSlots(user.id, { own: Number(user.id) === Number(req.user.id) }) });
 });
 
 // Delete a managed stream

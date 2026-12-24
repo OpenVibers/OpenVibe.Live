@@ -293,8 +293,9 @@ async function isStreamUnlisted(streamId) {
 }
 /**
  * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`). A slot with a name
- * opens by that name only: its number counts up, so anyone could guess it (an unlisted slot is named when it is saved,
- * streaming/unlisted.js). One with no name yet (made unlisted before that, or its naming failed) has only its number.
+ * opens by that name only: its number counts up, so anyone could guess it (an unlisted slot is named in the write that
+ * saves it, updateManagedStream). One with no name yet (made unlisted before that, and not saved since) has only its
+ * number.
  * `byNumber`: the streamer's own read, which may use the number anyway.
  */
 function unlistedSlotOpens(slot, ref, { byNumber = false } = {}) {
@@ -1950,17 +1951,39 @@ async function updateManagedStream(managedStreamId, userId, fields) {
     const updates = [];
     const params = [];
     for (const [key, val] of Object.entries(fields)) {
-        if (val !== undefined && allowed.has(key)) {
+        if (val !== undefined && allowed.has(key) && key !== 'slug') {
             updates.push(`${key} = ?`);
             params.push(['tags', 'pip_defaults', 'content_labels'].includes(key)
                 ? (typeof val === 'string' ? val : JSON.stringify(val))
                 : val);
         }
     }
+    // The name of a slot that is unlisted after this write (migration 0078) is decided in this same statement, on the
+    // row as it is now, not as the caller read it: its name is its only link (its number counts up, anyone can guess
+    // it), so an empty slug keeps the name it has, and a slot with none gets one nobody can guess. A second save that
+    // read the slot before the first named it cannot clear that name, and a name that cannot be written fails the
+    // whole save instead of leaving an unlisted slot that opens by its number.
+    const unlistedAfter = fields.unlisted !== undefined ? '?::boolean' : 'COALESCE(unlisted, false)';
+    const unlistedParam = fields.unlisted !== undefined ? [!!fields.unlisted] : [];
+    if (fields.slug !== undefined || updates.length > 0) {
+        const given = fields.slug !== undefined && fields.slug !== null && String(fields.slug).trim() !== '';
+        const slugAfter = fields.slug === undefined ? ['slug', []]
+            : given ? ['?', [fields.slug]]
+                : [`CASE WHEN ${unlistedAfter} THEN NULLIF(slug, '') END`, unlistedParam];
+        updates.push(`slug = CASE WHEN ${unlistedAfter} THEN COALESCE(NULLIF(${slugAfter[0]}, ''), ?) ELSE ${slugAfter[0]} END`);
+        params.push(...unlistedParam, ...slugAfter[1], unlistedSlotName(), ...slugAfter[1]);
+    }
     if (updates.length === 0) return;
     updates.push('updated_at = ov_now()');
     params.push(managedStreamId, userId);
     return await run(`UPDATE managed_streams SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`, params);
+}
+
+// 32 letters and digits, no 0/o/1/l: 15 of them are 75 random bits. The name starts with a letter, as a slot's must.
+const UNLISTED_NAME_LETTERS = 'abcdefghijkmnpqrstuvwxyz23456789';
+/** A name for an unlisted slot that nobody can guess (updateManagedStream). */
+function unlistedSlotName() {
+    return 'u' + [...require('crypto').randomBytes(15)].map((b) => UNLISTED_NAME_LETTERS[b & 31]).join('');
 }
 
 // ── Content labels (migration 0023, L1 labels and choices) ───
@@ -2030,11 +2053,12 @@ const pipNum = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinit
 
 /**
  * The PIPs of a slot, in its order, each with what a player needs: the source slot, its owner, and its live stream
- * (null while it is offline). A source marked NSFW never shows over a slot that is not.
+ * (null while it is offline). A source marked NSFW never shows over a slot that is not, and another account's unlisted
+ * slot never shows (picked before it was unlisted): its name and its stream are told to nobody.
  */
 async function getPipsForManagedStream(managedStreamId) {
     try {
-        const host = await get('SELECT id, is_nsfw FROM managed_streams WHERE id = ?', [managedStreamId]);
+        const host = await get('SELECT id, user_id, is_nsfw FROM managed_streams WHERE id = ?', [managedStreamId]);
         if (!host) return [];
         const rows = await all(`SELECT p.id, p.source_msid, p.position, p.x, p.y, p.w, p.muted,
                    m.title, m.slug, m.is_nsfw, m.protocol AS slot_protocol, u.username, u.display_name,
@@ -2042,7 +2066,8 @@ async function getPipsForManagedStream(managedStreamId) {
                    (SELECT s.protocol FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1 ORDER BY s.started_at DESC LIMIT 1) AS protocol
             FROM stream_pips p JOIN managed_streams m ON m.id = p.source_msid JOIN users u ON u.id = m.user_id
             WHERE p.managed_stream_id = ? AND (u.is_banned IS NULL OR u.is_banned = 0)
-            ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId]);
+              AND (m.user_id = ? OR NOT COALESCE(m.unlisted, false))
+            ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId, host.user_id]);
         return rows.filter((r) => !Number(r.is_nsfw) || Number(host.is_nsfw)).map((r) => ({
             id: Number(r.id),
             source_msid: Number(r.source_msid),
@@ -2112,12 +2137,16 @@ async function isLivePipOfSameOwner(stream, userId) {
     } catch { return false; }
 }
 
-/** A person's slots, as PIP sources: id, title, slug, and whether each is live now. */
-async function getPipSourceSlots(userId) {
+/**
+ * A person's slots, as PIP sources: id, title, slug, and whether each is live now. `own`: the person asks for their
+ * own; anybody else gets no unlisted slot (migration 0078): its name is the only key to it, so it is told to nobody.
+ */
+async function getPipSourceSlots(userId, { own = false } = {}) {
     try {
         const rows = await all(`SELECT m.id, m.title, m.slug, m.is_nsfw,
                    EXISTS (SELECT 1 FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1) AS live
-            FROM managed_streams m WHERE m.user_id = ? ORDER BY m.sort_order ASC, m.id ASC LIMIT 50`, [userId]);
+            FROM managed_streams m WHERE m.user_id = ? AND (?::boolean OR NOT COALESCE(m.unlisted, false))
+            ORDER BY m.sort_order ASC, m.id ASC LIMIT 50`, [userId, !!own]);
         return rows.map((r) => ({ id: Number(r.id), title: r.title || null, slug: r.slug || null, nsfw: !!Number(r.is_nsfw), live: !!r.live }));
     } catch { return []; }
 }
@@ -4859,7 +4888,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, getCurrentBroadcastAnnounceStream, getCurrentPublishedStyleBroadcast, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,

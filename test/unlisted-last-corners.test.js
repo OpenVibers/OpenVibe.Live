@@ -196,7 +196,7 @@ const db = require('../server/db/database');
             // Listed, nothing is named for it.
             const open = await slot(ann, null, 'Open');
             assert.strictEqual((await call('PUT', `/streams/managed/${open}`, { as: ann, body: { title: 'Open one' } })).body.managed_stream.slug, null);
-            const { secretName } = require('../server/streaming/unlisted');
+            const secretName = db.unlistedSlotName;
             assert.strictEqual(new Set(Array.from({ length: 200 }, secretName)).size, 200, 'never the same name twice');
 
             // The studio: under the switch the named link and its copy button, never the number.
