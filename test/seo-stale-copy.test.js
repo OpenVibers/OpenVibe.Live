@@ -29,6 +29,12 @@
  *     channel's byline on ?page=2) is never sent, as the live JSON-LD never is;
  *   - signed-in-render-keeps-public-copy: a signed-in visitor's render (another's channel is not found to them) does
  *     not drop the public copy the next signed-out visitor falls back on.
+ Merge of main's Rundown withdrawals (invalidateRundown, #1785):
+ *   - rundown-withdrawal-drops-copy: a hide, an opt-out or a stricter audience drops a Rundown page's last good copy
+ *     too, so a failed render after it reaches the app page, not the withdrawn words;
+ *   - rundown-late-render-after-withdrawal: a stalled Rundown render that read before a withdrawal and finishes after
+ *     it is not put back in the cache by the late refill (nor sent later as a fresh page or as the copy);
+ *   - a fresh Rundown page stays Cache-Control private (main's rule); its stale copy is no-store.
  *
  *   node test/seo-stale-copy.test.js
  */
@@ -359,6 +365,46 @@ const settle = () => new Promise((r) => setImmediate(r));
     r = await get(port, '/@carol?page=2');
     assets.renderRoute = realRoute;
     assert.ok(r.body.includes('Desk video 0') && r.body.includes('data-ov-stale'), 'signed-in-render-keeps-public-copy: the public copy is still sent');
+
+    // ::rundown-withdrawal-drops-copy / ::rundown-late-render-after-withdrawal: a Rundown topic page, whose summary is
+    // its description. A withdrawal (invalidateRundown) drops its copy, and a render that read before one is never kept.
+    const rundownRead = require('../server/rundown/read');
+    const topic = (summary) => ({ topic: { slug: 'desks', title: 'Desks', summary, headline: null, streamers: 1 } });
+    let topicRead = async () => topic('Alice says oak beats pine.');
+    rundownRead.topic = () => topicRead();
+    shift += 2 * MIN;
+    r = await get(port, '/rundown/t/desks');
+    assert.ok(r.body.includes('oak beats pine') && !r.body.includes('data-ov-stale'), 'rundown: warm');
+    assert.ok(/^private,/.test(r.headers['cache-control']), 'rundown: a fresh page stays private: ' + r.headers['cache-control']);
+    shift += 6 * MIN;
+    pages.invalidateRundown();
+    assets.renderRoute = () => { throw new Error('render broke'); };
+    r = await get(port, '/rundown/t/desks');
+    assets.renderRoute = realRoute;
+    assert.ok(r.body.includes('EMPTY APP PAGE') && !r.body.includes('oak beats pine'), 'rundown-withdrawal-drops-copy: the withdrawn copy is not sent');
+
+    topicRead = async () => topic('Alice says oak beats pine.');
+    r = await get(port, '/rundown/t/desks');
+    assert.ok(r.body.includes('oak beats pine'), 'rundown late: warm again');
+    shift += 6 * MIN;
+    // The render's read stalls and a withdrawal lands during it, so the render reads again (main's rule); a second
+    // withdrawal lands during that read too, so its page is raced: the late refill must not keep it.
+    const reads = [];
+    topicRead = () => new Promise((resolve) => { reads.push(() => resolve(topic('Alice says oak beats pine.'))); });
+    r = await get(port, '/rundown/t/desks');
+    assert.ok(r.body.includes('oak beats pine') && r.body.includes('data-ov-stale'), 'rundown late: the stalled render gets the copy');
+    assert.strictEqual(r.headers['cache-control'], 'no-store', 'rundown late: the copy is no-store');
+    pages.invalidateRundown();   // Alice's take is hidden while the render is out
+    reads.shift()();
+    await settle();
+    assert.strictEqual(reads.length, 1, 'rundown late: a read raced by a withdrawal is read again');
+    pages.invalidateRundown();   // and her streamer opts out during the second read
+    reads.shift()();
+    await settle();
+    topicRead = async () => topic('Bob says pine is fine.');
+    r = await get(port, '/rundown/t/desks');
+    assert.ok(r.body.includes('pine is fine') && !r.body.includes('oak beats pine'),
+        'rundown-late-render-after-withdrawal: the late render read before the withdrawal is not kept');
 
     server.close();
     Date.now = realNow;
