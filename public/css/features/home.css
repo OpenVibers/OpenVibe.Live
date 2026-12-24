@@ -1960,10 +1960,11 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 }
 .hb-stream small { font-size: .8125rem; font-weight: 550; }
 .hb-stream:hover { filter: brightness(1.06); }
-/* Five across at the default text size; larger text (Display text size) wraps the row instead of cutting a name.
+/* Five across at the default text size, down to a 360 px phone (3.5rem: five 56 px columns and their gaps fit 336 px);
+   larger text (Display text size) wraps the row instead of cutting a name.
    The hero sizes its text in rem so TV mode (plan 178) and Display text size reach it; icons keep px. */
 .hero-methods {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 4rem), 1fr)); gap: 8px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 3.5rem), 1fr)); gap: 8px;
     width: min(100%, 32rem); margin: 4px auto 0;
 }
 .hero-methods a {
