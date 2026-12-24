@@ -6,6 +6,7 @@
  *
  *   buildRecap(streamId)     gather + (optionally) AI → { …recap } and store it
  *   getRecap(streamId)       stored recap or null
+ *   shownToEveryone(id)      may a stranger see it (its audience, and hidden-streams.js for every part)
  *   ensureRecap(streamId)    stored or freshly built
  *   start()                  job: recap + chat announcement for streams that ended recently
  *
@@ -302,19 +303,45 @@ async function getRecap(streamId) {
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
-/** Latest recaps for a channel (for the channel page / "more nights like this"). */
+/**
+ * May a stranger see this broadcast's report? Its Rundown audience is Everyone, and no part of the broadcast is one of
+ * the streamer's hidden streams (server/media-proxy/hidden-streams.js: a recording made private, link-only, people-only
+ * or deleted, or a replay taken down). The report is written from every part, so one hidden part hides it. Anything
+ * that cannot be known (a failed read, Media silent) answers no.
+ */
+async function shownToEveryone(streamId) {
+    try {
+        const { chain } = await broadcastChain(streamId);
+        if (!chain.length) return false;
+        const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
+        if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
+        return (await require('../rundown/visibility').effective(Number(chain[chain.length - 1].id))).audience === 'public';
+    } catch { return false; }
+}
+
+/** The first `limit` of `rows` (each with a stream_id) a stranger may see; hidden ones do not use up the limit. Asked
+ *  all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one wait, not one per row. */
+async function everyoneOnly(rows, limit) {
+    const list = Array.isArray(rows) ? rows : [];
+    const shown = await Promise.all(list.map((r) => shownToEveryone(r.stream_id)));
+    return list.filter((r, i) => shown[i]).slice(0, limit);
+}
+/** How many rows to read to find `limit` a stranger may see. */
+const lookAt = (limit) => Math.min(60, limit * 4 + 12);
+
+/** Latest recaps for a channel (for the channel page / "more nights like this"), for the streamer: see everyoneOnly. */
 async function listRecaps(userId, limit = 6) {
     return (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || []).map(r => {
         try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
     }).filter(Boolean);
 }
 
-/** Latest recaps site-wide (for discovery surfaces). */
+/** Latest recaps site-wide (for discovery surfaces): only those strangers may see. */
 async function listRecentRecaps(limit = 6, excludeUserId = null) {
     const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
-        ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, limit]) || [];
-    return rows.map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
+        ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
+    return (await everyoneOnly(rows, limit)).map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
 }
 
 /** Streams that ended recently, ran long enough, and have no recap yet. */
@@ -371,5 +398,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, pending, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, everyoneOnly, lookAt, pending, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

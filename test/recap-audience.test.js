@@ -32,6 +32,11 @@ const db = require('../server/db/database');
     var publicId = await mkStream('Public one');
     await visibility.noteVodVisibility(privateId, 'private');
     await visibility.noteVodVisibility(publicId, 'public');
+    // OpenVibe.Media agrees (server/media-proxy/hidden-streams.js asks it too).
+    require('../server/media-client').listVods = async () => ({ vods: [
+        { id: privateId + 9000, user_id: owner, stream_id: privateId, visibility: 'private', status: 'ready' },
+        { id: publicId + 9000, user_id: owner, stream_id: publicId, visibility: 'public', status: 'ready' },
+    ] });
 
     const app = express();
     app.use('/api/recap', require('../server/recap/routes'));

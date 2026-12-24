@@ -1,0 +1,160 @@
+/**
+ * After-show reports and AI notes of a stream strangers may not watch tell nothing (recap.shownToEveryone, which asks
+ * server/media-proxy/hidden-streams.js for every part of the broadcast). Live's own record of each recording still says
+ * Everyone, as it does when Live never heard of the change: only Media knows. Asked as a stranger, over HTTP where there
+ * is a route and through the page-head builder for the server-rendered pages:
+ *   the channel's report list, one report and its "more", the Discover panel, the home digest's report link, AI Moments,
+ *   the /recap/<id> page head and an AI note's /p/<slug> page head.
+ *
+ *   node --import ./test/helpers/pg-preload.mjs test/private-stream-recaps.test.js
+ */
+'use strict';
+const assert = require('assert');
+const http = require('http');
+
+process.env.NODE_ENV = 'test';
+process.env.OV_NETWORK_INTERNAL_URL = 'http://127.0.0.1:9';
+const say = console.log;
+console.log = (...a) => { if (!/^\[/.test(String(a[0]))) say(...a); };
+console.warn = () => {};
+console.error = () => {};
+
+const db = require('../server/db/database');
+
+(async () => {
+    await db.initDb();
+    require('../server/chat/chat-reads').windowStatsPeek = async () => ({ messages: 0 });
+    require('../server/chat/chat-reads').windowStats = async () => ({ messages: 0 });
+    require('../server/home/daily-quest').readDailyQuest = async () => null;
+    await db.getDb().prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
+        VALUES (81, 'fern', 'Fern', 'fern@x', 'x', 'streamer', '2025-01-01 00:00:00')`).run();
+    await db.ensureChannel(81);
+    const channel = await db.getChannelByUserId(81);
+    const visibility = require('../server/rundown/visibility');
+    let minutes = 0;
+    const stream = async (title, vodId) => {
+        const id = Number((await db.createStream({ user_id: 81, channel_id: channel.id, title, protocol: 'rtmp' })).lastInsertRowid);
+        await db.endStream(id);
+        await db.run("UPDATE streams SET started_at = datetime('now', '-3 hours'), duration_seconds = 3600 WHERE id = ?", [id]);
+        if (vodId) await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 3600, ?)", [id, vodId]);
+        await visibility.noteVodVisibility(id, 'public');   // what Live last heard: Everyone
+        return id;
+    };
+    const report = async (id, word, vodId) => {
+        const json = { stream: { id, title: `${word} stream`, duration_seconds: 3600, peak_viewers: 4, ended_at: '2026-12-20 10:00:00' },
+            write: { headline: `${word} headline`, summary: `${word} summary`, grade: 'A' }, chat: { messages: 3 },
+            vod: vodId ? { id: vodId, thumbnail_url: `/t/${vodId}.jpg` } : null, streamer: { id: 81, username: 'fern', display_name: 'Fern' } };
+        minutes += 1;
+        await db.run(`INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, 81, ?, 1, datetime('now', ?))`, [id, JSON.stringify(json), `-${minutes} minutes`]);
+    };
+    const ids = { open: await stream('Night', 91), never: await stream('Night'), closed: await stream('Night', 92), gone: await stream('Night', 93),
+        early: await stream('Night'), first: await stream('Night', 94), last: await stream('Night', 95), own: await stream('Night', 96), extra: await stream('Night', 97) };
+    await db.run('UPDATE streams SET broadcast_id = ? WHERE id = ?', [ids.first, ids.last]);   // one broadcast, two parts
+    await visibility.noteVodVisibility(ids.own, 'private');   // the report's own audience: Only me
+    // The newest report is a hidden one: lists and links fall back to the newest one strangers may read.
+    for (const k of ['closed', 'gone', 'early', 'last', 'own', 'extra']) await report(ids[k], 'SECRET', { closed: 92, gone: 93, early: 90, last: 95, own: 96, extra: 97 }[k]);
+    await report(ids.open, 'OPEN', 91); await report(ids.never, 'NEVER', null);
+
+    // OpenVibe.Media, as the recordings are now: 92 private, 93 deleted, 90 private from before the history, 94 (the
+    // first part) private, 95 public, and 98 a private part of the 'extra' stream Live's history never wrote down (97 is
+    // public). The public lists and the one-recording reads never show a private one.
+    const media = require('../server/media-client');
+    const vod = (id, streamId, vis) => ({ id, user_id: 81, stream_id: streamId, visibility: vis, is_public: vis === 'public', status: 'ready', duration_seconds: 3600, title: vis === 'public' ? 'OPEN vod' : 'SECRET vod' });
+    const VODS = [vod(91, ids.open, 'public'), vod(92, ids.closed, 'private'), vod(90, ids.early, 'private'), vod(94, ids.first, 'private'), vod(95, ids.last, 'public'), vod(96, ids.own, 'public'), vod(82, ids.closed, 'private'),
+        vod(97, ids.extra, 'public'), vod(98, ids.extra, 'private')];
+    let down = false, asked = 0;
+    media.listVods = async (q = {}) => {
+        if (q.include_private) { asked++; if (down) throw new media.MediaApiError('Media unreachable', 0); }
+        const list = VODS.filter((v) => (q.include_private || v.is_public) && (!q.stream_id || v.stream_id === Number(q.stream_id)));
+        return { vods: list.slice(Number(q.offset) || 0, (Number(q.offset) || 0) + (Number(q.limit) || 50)), total: list.length };
+    };
+    media.getVod = async (id) => { const v = VODS.find((x) => x.id === Number(id)); if (!v) throw new media.MediaApiError('Not found', 404); return { ...v }; };
+    media.listClips = async () => ({ clips: [], total: 0 });
+
+    // OpenVibe.Community: AI notes, one from each kind of stream.
+    const pastes = require('../server/pastes-client');
+    const note = (slug, word, streamId, vodLink = null) => ({ slug, origin: 'ai', type: 'screenshot', title: `${word} note`, content: 'x', visibility: 'public', stream_id: streamId,
+        screenshot_url: `https://media.test/s/${slug}.jpg`, ai_summary: `${word} words`, metadata: JSON.stringify({ ai_moment: true, offset: 30, vod_link: vodLink }) });
+    const NOTES = { 'n-open': note('n-open', 'OPEN', ids.open, '/vod/91?t=30'), 'n-closed': note('n-closed', 'SECRET', ids.closed), 'n-part': note('n-part', 'SECRET', ids.first),
+        'n-link': note('n-link', 'SECRET', null, '/vod/82?t=5'), 'n-early': note('n-early', 'SECRET', ids.early), 'n-extra': note('n-extra', 'SECRET', ids.extra),
+        'n-extra-vod': note('n-extra-vod', 'SECRET', ids.extra, '/vod/97?t=8') };
+    pastes.getPaste = async (slug) => (NOTES[slug] ? { ...NOTES[slug] } : null);
+    pastes.request = async (method, p, { query = {} } = {}) => (query.origin === 'ai' && !Number(query.offset)
+        ? { pastes: Object.values(NOTES).map((n, i) => ({ ...n, id: i + 1, burn_after_read: false, views: 0, likes: 0, created_at: '2026-12-20 10:00:00' })), total: Object.keys(NOTES).length }
+        : { pastes: [], total: 0 });
+    pastes.listPastes = async () => ({ pastes: [] });
+
+    const express = require('express');
+    const app = express();
+    app.use('/api/recap', require('../server/recap/routes'));
+    app.use('/api/home', require('../server/home/routes'));
+    const content = require('../server/content/routes');
+    app.use('/api/content', content);
+    const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
+    const get = async (p) => { content._kept.clear(); const r = await fetch(`http://127.0.0.1:${server.address().port}${p}`); return { status: r.status, text: await r.text() }; };
+    const seo = require('../server/seo/pages');
+    const head = async (p) => { seo._clearCache(); return JSON.stringify(await seo._pageMeta(p)); };
+    const hidden = require('../server/media-proxy/hidden-streams');
+    let discover = 0;
+
+    // Every address a stranger can reach; SECRET is in no answer.
+    const walk = async () => {
+        const out = {
+            list: await get('/api/recap/channel/fern'), discover: await get(`/api/home/discover?channel=nobody${discover++}`),
+            digest: await get('/api/home/digest'), moments: await get('/api/content/moments?limit=30'),
+        };
+        for (const k of Object.keys(ids)) {
+            out[`report ${k}`] = await get(`/api/recap/${ids[k]}`);
+            out[`head /recap/${k}`] = { status: 0, text: await head(`/recap/${ids[k]}`) };
+        }
+        for (const slug of Object.keys(NOTES)) out[`head /p/${slug}`] = { status: 0, text: await head(`/p/${slug}`) };
+        return out;
+    };
+    const SECRET_STREAMS = ['closed', 'gone', 'early', 'last', 'own', 'extra'].map((k) => ids[k]);
+    let seen = await walk();
+    for (const [where, r] of Object.entries(seen)) {
+        assert.ok(!r.text.includes('SECRET'), `${where} names a private stream`);
+        for (const id of SECRET_STREAMS) assert.ok(!new RegExp(`"(stream_id|recap_stream_id)":${id}\\b|/recap/${id}\\b|recap:${id}\\b`).test(r.text), `${where} points at report ${id}`);
+    }
+    // ...and what everybody may see is still there.
+    assert.deepStrictEqual(JSON.parse(seen.list.text).recaps.map((r) => r.stream_id), [ids.open, ids.never], 'the channel list: hidden ones do not use up the limit');
+    assert.deepStrictEqual(JSON.parse(seen.discover.text).recaps.map((r) => r.stream_id), [ids.open, ids.never]);
+    assert.strictEqual(JSON.parse(seen.digest.text).streamed.find((r) => r.username === 'fern').recap_stream_id, ids.open, 'the digest links the newest report strangers may read');
+    assert.ok(seen.moments.text.includes(`recap:${ids.open}`), 'Moments keeps the open AI recap');
+    assert.strictEqual(seen['report open'].status, 200);
+    assert.deepStrictEqual(JSON.parse(seen['report open'].text).more.map((r) => r.stream_id), [ids.never]);
+    for (const k of ['closed', 'gone', 'early', 'first', 'last', 'own', 'extra']) assert.strictEqual(seen[`report ${k}`].status, 404, k);
+    for (const k of ['closed', 'gone', 'early', 'first', 'last', 'own', 'extra']) assert.strictEqual(seen[`head /recap/${k}`].text, 'null', `head /recap/${k}`);
+    for (const slug of Object.keys(NOTES).filter((n) => n !== 'n-open')) assert.strictEqual(seen[`head /p/${slug}`].text, 'null', slug);
+    assert.ok(seen.moments.text.includes('paste:n-open'), 'Moments keeps the open AI note');
+    assert.ok(seen['head /recap/open'].text.includes('OPEN headline') && seen['head /recap/never'].text.includes('NEVER headline') && seen['head /p/n-open'].text.includes('OPEN note'));
+    assert.ok(/"cacheTtlMs":60000/.test(seen['head /recap/open'].text), 'a page head is kept no longer than the answer it came from');
+
+    // Two lists at once ask Media once; the answer is kept a minute.
+    hidden._reset(); asked = 0;
+    await Promise.all([get('/api/recap/channel/fern'), get('/api/recap/channel/fern'), get(`/api/recap/${ids.open}`)]);
+    assert.strictEqual(asked, 1, 'one question for three readers');
+
+    // The open one is made private in Media (Live heard nothing): gone from every list and head once the answer renews.
+    VODS[0] = vod(91, ids.open, 'private');
+    hidden._reset();
+    seen = await walk();
+    for (const [where, r] of Object.entries(seen)) assert.ok(!r.text.includes('OPEN headline') && !r.text.includes('OPEN note'), `${where} after going private`);
+    VODS[0] = vod(91, ids.open, 'public');
+
+    // Media silent and nothing kept: nothing is shown, not everything.
+    down = true;
+    hidden._reset();
+    seen = await walk();
+    assert.deepStrictEqual(JSON.parse(seen.list.text).recaps, []);
+    assert.strictEqual(seen['report open'].status, 404);
+    assert.strictEqual(seen['head /recap/never'].text, 'null');
+    for (const [where, r] of Object.entries(seen)) assert.ok(!r.text.includes('SECRET'), `${where} with Media silent`);
+    down = false;
+    hidden._reset();
+    assert.strictEqual((await get(`/api/recap/${ids.open}`)).status, 200, 'and back when Media answers');
+
+    server.close();
+    say('private stream recaps: lists, reports, Discover, the digest, Moments and page heads tell nothing of a hidden stream');
+    process.exit(0);
+})().catch((err) => { say(err); process.exit(1); });

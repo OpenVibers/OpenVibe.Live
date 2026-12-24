@@ -40,13 +40,10 @@ async function channelRecap(req, res) {
         : await db.get('SELECT id, username FROM users WHERE lower(username) = lower(?)', [String(req.params.username || '')]);
     if (!user) return res.status(404).json({ error: 'Channel not found' });
     const reader = await readerOf(req);
-    const all = await recap.listRecaps(user.id, Math.min(12, parseInt(req.query.limit || '6', 10) || 6));
-    // A list shows Everyone reports only, plus the streamer's own.
-    const shown = [];
-    for (const r of all) {
-        const eff = await visibility.effective(r.stream_id);
-        if (eff.audience === 'public' || (reader.userId != null && reader.userId === Number(user.id))) shown.push(r);
-    }
+    // A list shows the streamer all of their reports, anybody else only what strangers may see (recap.shownToEveryone).
+    const own = reader.userId != null && reader.userId === Number(user.id);
+    const limit = Math.min(12, parseInt(req.query.limit || '6', 10) || 6);
+    const shown = own ? await recap.listRecaps(user.id, limit) : await recap.everyoneOnly(await recap.listRecaps(user.id, recap.lookAt(limit)), limit);
     const verified = await require('../auth/identity-sync').subjectOf(user.id);
     if (subject && verified !== subject) return res.status(404).json({ error: 'Channel not found' });
     res.set('Cache-Control', strict || reader.userId ? 'private, no-store' : 'public, max-age=60');
@@ -67,6 +64,10 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         const reader = await readerOf(req);
         const gate = await mayRead(reportId, reportStream.user_id, reader);
         if (!gate.ok) return res.status(404).json({ error: 'No report for this stream' });
+        // Live's own record says Everyone, but a part's recording may be private or gone by now (hidden-streams.js):
+        // then the stranger is told nothing. Link and people readers were let in by the share gate above.
+        const owner = reader.userId != null && reader.userId === Number(reportStream.user_id);
+        if (!owner && gate.eff.audience === 'public' && !(await recap.shownToEveryone(reportId))) return res.status(404).json({ error: 'No report for this stream' });
         let r = await recap.getRecap(reportId);
         if (!r) {
             const dur = await recap.broadcastDuration(reportId);
@@ -75,10 +76,7 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         }
         if (!r) return res.status(404).json({ error: 'No report for this stream' });
         res.set('Cache-Control', gate.eff.audience === 'public' ? 'public, max-age=120' : 'private, no-store');
-        const more = [];
-        for (const x of (await recap.listRecaps(r.streamer.id, 6)).filter((y) => y.stream_id !== reportId)) {
-            if ((await visibility.effective(x.stream_id)).audience === 'public') more.push(x);
-        }
+        const more = await recap.everyoneOnly((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6);
         res.json({ recap: r, more });
     } catch (err) {
         console.error('[Recap] route:', err.message);

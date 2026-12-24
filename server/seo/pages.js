@@ -608,13 +608,18 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
     return null;
 }
 
+// A head built from a stream's words is kept no longer than hidden-streams.js keeps its answer.
+const HIDDEN_CHECK_MS = 60_000;
+
 // After-show report: /recap/:streamId
 // The AI-written report is an AI Moment: labelled, attributed to no person (the streamer did not
 // write it), noindex,follow and canonical to the stream's VOD when there is one. A template report
 // (stats only, no model) is not AI writing and keeps its own indexable page; it has no Person
 // author either, since the streamer did not write that one.
 async function _recapMeta(streamId) {
-    let r; try { r = await require('../recap/recap').getRecap(streamId); } catch { r = null; }
+    // A report a stranger may not read tells nothing in the page head either (recap.shownToEveryone).
+    const recap = require('../recap/recap');
+    let r; try { r = await recap.shownToEveryone(streamId) ? await recap.getRecap(streamId) : null; } catch { r = null; }
     if (!r) return null;
     const ai = r.ai === true || Number(r.ai) === 1;
     const name = r.streamer.display_name || r.streamer.username;
@@ -638,7 +643,7 @@ async function _recapMeta(streamId) {
     return {
         title: `${title} — ${ai ? 'AI recap of ' : ''}${name}'s stream${ai ? '' : ' report'} | ${SITE_NAME}`, description: desc,
         canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article',
-        robots: ai ? AI_ROBOTS : 'index,follow',
+        robots: ai ? AI_ROBOTS : 'index,follow', cacheTtlMs: HIDDEN_CHECK_MS,
         jsonLd: [article, _breadcrumb([{ name: 'Home', url: '/' }, { name, url: `/@${r.streamer.username}` }, { name: ai ? 'AI recap' : 'Report', url: selfPath }])],
         snapshot,
     };
@@ -952,8 +957,12 @@ async function _aiPasteMeta(p, slug) {
     // The source: the VOD link the job recorded, else the VOD of the stream it was caught on.
     let source = null;
     const link = typeof meta.vod_link === 'string' ? meta.vod_link.match(VOD_MOMENT_RE) : null;
-    if (link) source = await _sourceMoment(link[1], link[2]);
-    else if (streamId) {
+    // A note from a stream or a recording strangers may not watch tells nothing (media-proxy/hidden-streams.js).
+    if (streamId && await require('../media-proxy/hidden-streams').isHidden(streamId).catch(() => true)) return null;
+    if (link) {
+        source = await _sourceMoment(link[1], link[2]);
+        if (!source) return null;   // its recording is not everyone's (or Media cannot say)
+    } else if (streamId) {
         let v = null;
         try { v = await _vodOfStream(Number(streamId)); } catch { v = null; }
         if (v) source = await _sourceMoment(v.id, meta.offset);
@@ -984,7 +993,7 @@ async function _aiPasteMeta(p, slug) {
     });
     return {
         title: `${title} — AI note from ${from} | ${SITE_NAME}`, description: desc,
-        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS,
+        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS, cacheTtlMs: HIDDEN_CHECK_MS,
         jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'AI Moments', url: '/moments' }, { name: title, url: selfPath }])],
         snapshot,
     };

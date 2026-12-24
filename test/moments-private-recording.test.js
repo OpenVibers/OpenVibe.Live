@@ -54,7 +54,13 @@ media.getVod = async (id) => {
 };
 const clip = { id: 31, user_id: 51, channel_user_id: 51, vod_id: 21, title: 'SECRET AUTO CLIP', visibility: 'public', is_public: true, status: 'ready', auto_generated: true, duration_seconds: 20, view_count: 0, created_at: at(5), thumbnail_url: '/t/clip-31.jpg' };
 media.listClips = async (q = {}) => ({ clips: Number(q.auto_generated) === 1 && !q.offset ? [{ ...clip }] : [], total: 1 });
-media.listVods = async () => ({ vods: [], total: 0 });
+// A streamer's recordings as they are now, private ones too: what server/media-proxy/hidden-streams.js asks.
+media.listVods = async (q = {}) => {
+    if (!q.include_private || Number(q.user_id) !== 51 || Number(q.offset)) return { vods: [], total: 0 };
+    if (mediaDown) throw new media.MediaApiError('Media unreachable', 0);
+    const vods = Object.entries(NOW).map(([id, v]) => ({ id: Number(id), user_id: 51, stream_id: Number(id) === 22 ? removed : streamId, status: 'ready', is_public: v.visibility === 'public', ...v }));
+    return { vods, total: vods.length };
+};
 
 // ── OpenVibe.Community: the AI's frames, public as written ──
 const pastesClient = require('../server/pastes-client');

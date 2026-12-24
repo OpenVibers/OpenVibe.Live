@@ -9,7 +9,8 @@
  *   vodsShown(ids)          → Set of the VOD ids that are public now
  *   vodShown(id)            → true when that one VOD is public now
  *   streamShown(id, extra)  → true when the stream's replay was not taken down and every recording part Live knows of
- *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now
+ *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now,
+ *                             and hidden-streams.js does not count it among the streamer's hidden streams
  *
  * Closed when unknown: private, link-only, people-only, deleted, an error, a timeout or a stream with no known
  * recording all answer "not shown". Each answer is kept 60 s (an error 10 s), and the same lookup made twice at
@@ -77,7 +78,8 @@ async function streamShown(streamId, extra = []) {
     } catch { return false; }
     if (!ids.length) return false;
     const shown = await vodsShown(ids);
-    return ids.every((n) => shown.has(n));
+    // Media may know a recording of this stream that Live's history does not (hidden-streams.js asks it for all of them).
+    return ids.every((n) => shown.has(n)) && !(await require('./hidden-streams').isHidden(sid).catch(() => true));
 }
 
 function _reset() { kept.clear(); }
