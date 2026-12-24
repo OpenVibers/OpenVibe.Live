@@ -312,9 +312,10 @@ console.warn = () => {};
     app.use(express.json());
     app.use('/api/clips', require('../server/media-proxy/clips'));
     const server = await new Promise((ok) => { const s = app.listen(0, '127.0.0.1', () => ok(s)); });
-    const send = (viewer) => new Promise((resolve, reject) => {
+    const send = (viewer, expected) => new Promise((resolve, reject) => {
+        const headers = { 'content-type': 'application/json', 'x-test-viewer': viewer, ...(expected == null ? {} : { 'x-ov-expected-account': expected }) };
         const req = http.request({ method: 'POST', host: '127.0.0.1', port: server.address().port,
-            path: '/api/clips/77/title-assist', headers: { 'content-type': 'application/json', 'x-test-viewer': viewer } }, (res) => {
+            path: '/api/clips/77/title-assist', headers }, (res) => {
             res.resume(); res.on('end', () => resolve(res.statusCode));
         });
         req.on('error', reject);
@@ -327,7 +328,12 @@ console.warn = () => {};
         media.getClip = async () => row;
         media.getVod = async () => vod;
         assert.strictEqual(await send(8), 200, 'known stream owner');
+        assert.strictEqual(await send(8, '8'), 200, 'the account that pressed Clip, named, is served');
         const meter = calls.length;
+        // The clip editor names the account that pressed Clip (main's rule for Save and Delete): a request that now
+        // signs in as another one is refused before anything is read or the AI runs.
+        assert.strictEqual(await send(8, '7'), 409, 'another account than the one that opened the editor');
+        assert.strictEqual(calls.length, meter, 'an account switch never runs AI');
         assert.strictEqual(await send(55), 403, 'recorded VOD owner cannot override the stream owner');
         assert.strictEqual(await send(56), 403, 'slot owner cannot override the stream owner');
         assert.strictEqual(calls.length, meter, 'refusal never runs AI');

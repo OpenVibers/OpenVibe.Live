@@ -1,10 +1,12 @@
 'use strict';
 /**
- * The clip dialog's AI title button (stream-player.js `_buildClipTrimModal`), in real Chrome at 1280 and 390 px:
+ * The clip dialog's AI title button (clip-editor.js `_buildClipTrimModal`), in real Chrome at 1280 and 390 px:
  *  - the sparkle sits inside the title field as a >=44 px target at both widths;
  *  - clicking it shows the busy mark while the assist runs, then the improved title lands editable;
  *  - Escape restores the person's own words; a second Escape closes the dialog;
- *  - a refused assist (503) leaves the typed title untouched and toasts the server's reason.
+ *  - a refused assist (503) leaves the typed title untouched and toasts the server's reason;
+ *  - it asks as the account that pressed Clip (X-OV-Expected-Account, like Save): under another account it sends
+ *    nothing, and an account switch while it runs closes the dialog and drops the reply.
  * Assist and Save responses are held in the page: no network writes or AI calls.
  *
  *   node test/clip-title-assist-chrome.test.js
@@ -24,13 +26,11 @@ if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
 const root = path.join(__dirname, '..');
 const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Clip trim</title>'
     + '<link rel="stylesheet" href="/css/style.css"></head><body>'
-    + '<script src="/js/stream-player.js"></script></body></html>';
+    + '<script>var currentUser = { id: 7 }; var _clipTrimHandlers = {};</script>'
+    + '<script src="/js/clip-editor.js"></script></body></html>';
 const files = {
     '/css/style.css': 'public/css/style.css',
-    '/js/stream-player.js': 'public/js/stream-player.js',
-    '/js/clip-trim.js': 'public/js/clip-trim.js',
-    '/shared/ov-timeline.js': 'node_modules/openvibe-shared/ov-timeline.js',
-    '/shared/player-prefs.js': 'node_modules/openvibe-shared/player-prefs.js',
+    '/js/clip-editor.js': 'public/js/clip-editor.js',
 };
 const server = http.createServer((req, res) => {
     const u = req.url.split('?')[0];
@@ -52,7 +52,7 @@ const STUB = `(() => {
     window.fetch = (url, opts = {}) => {
         if (String(url).endsWith('/trim')) {
             window.__save.calls++;
-            return new Promise((resolve) => { window.__save.release = () => resolve(resp(false, 503, { error: 'Save unavailable' })); });
+            return new Promise((resolve) => { window.__save.release = () => resolve(resp(false, 422, { error: 'Save refused' })); });
         }
         if (!String(url).includes('/title-assist')) return Promise.resolve(resp(false, 404, {}));
         window.__assist.calls.push({ url: String(url), body: opts.body ? JSON.parse(opts.body) : null, headers: opts.headers || {} });
@@ -86,7 +86,7 @@ const until = async (p, expr, what) => {
                 '; for (const [k,v] of Object.entries(' + JSON.stringify(palette) + ')) el.style.setProperty(k, v); })()');
             await p.evaluate(STUB);
             await p.evaluate(`localStorage.setItem('token', 'tok-123')`);
-            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '', '7')`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'my rough clip'`);
 
             const geo = await p.evaluate(`(() => {
@@ -107,6 +107,7 @@ const until = async (p, expr, what) => {
             assert.strictEqual(sent.body.title, 'my rough clip', `${width}: the typed draft is sent`);
             assert.strictEqual(typeof sent.body.start, 'number');
             assert.strictEqual(sent.headers.Authorization, 'Bearer tok-123', `${width}: the assist sends the bearer like preview/save`);
+            assert.strictEqual(sent.headers['X-OV-Expected-Account'], '7', `${width}: the assist names the account that pressed Clip`);
             await p.evaluate(`window.__assist.release()`);
             await until(p, `document.getElementById('clip-trim-title').value === 'Desk Cat Chaos'`, `${width}: improved title lands`);
             // (the late-reply guard has its own pass below, on a fresh dialog)
@@ -119,7 +120,7 @@ const until = async (p, expr, what) => {
 
             // A late reply never overwrites words typed while it was in flight.
             await p.evaluate(`window.__assist.mode = 'hold'`);
-            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '', '7')`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'first draft'`);
             await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'changed my mind'`);
@@ -131,7 +132,7 @@ const until = async (p, expr, what) => {
             assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: Escape on the Assist button closes`);
 
             await p.evaluate(`window.__assist.mode = 'err'`);
-            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '', '7')`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'keep mine'`);
             await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
             await until(p, `window.__toasts.includes('The AI is resting.')`, `${width}: refusal toasts the server reason`);
@@ -141,7 +142,7 @@ const until = async (p, expr, what) => {
             await p.evaluate(`document.getElementById('clip-trim-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
             assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: dialog closed before the busy pass`);
             await p.evaluate(`window.__assist.mode = 'hold'`);
-            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '', '7')`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'busy draft'`);
             await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
             await until(p, `document.getElementById('clip-trim-ai').disabled === true`, `${width}: assist busy`);
@@ -150,7 +151,7 @@ const until = async (p, expr, what) => {
 
             // An error reply for a draft the person has since edited never toasts.
             await p.evaluate(`window.__toasts.length = 0; window.__assist.mode = 'hold-err'`);
-            await p.evaluate(`_buildClipTrimModal(42, 60, '')`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '', '7')`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'draft one'`);
             await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
             await p.evaluate(`document.getElementById('clip-trim-title').value = 'edited since'`);
@@ -159,8 +160,8 @@ const until = async (p, expr, what) => {
             assert.ok(!(await p.evaluate(`window.__toasts.join(' | ')`)).includes('resting'), `${width}: obsolete error toast suppressed after editing`);
             assert.strictEqual(await p.evaluate(`document.getElementById('clip-trim-title').value`), 'edited since');
 
-            // Save invalidates the old assist, blocks new sends while pending, then
-            // allows a deliberate new request even if the old transport ignores abort.
+            // Save invalidates the old assist, blocks new sends while pending, then (refused: the clip is unchanged, so
+            // the dialog stays, clip-editor.js _clipOutcome) allows a deliberate new request even if the old transport ignores abort.
             await p.evaluate("window.__assist.mode = 'hold'; document.getElementById('clip-trim-title').value = 'draft two'");
             await p.evaluate("document.getElementById('clip-trim-ai').click(); window.__oldAssist = window.__assist.release");
             const before = await p.evaluate('window.__assist.calls.length');
@@ -177,9 +178,29 @@ const until = async (p, expr, what) => {
             assert.strictEqual(await p.evaluate("document.getElementById('clip-trim-ai').disabled"), true, 'old completion cannot unlock the new request');
             await p.evaluate('window.__assist.release()');
             await until(p, "document.getElementById('clip-trim-title').value === 'Desk Cat Chaos'", width + ':' + theme + ': fresh suggestion applies');
+            await p.evaluate(`document.getElementById('clip-trim-skip').click()`);
+
+            // Another account than the one that pressed Clip: the sparkle sends nothing and the dialog goes.
+            await p.evaluate(`window.__assist.mode = 'hold'; window.__assist.calls.length = 0; window.__toasts.length = 0`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '', '7')`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'switch draft'; currentUser = { id: 8 }`);
+            await p.evaluate(`document.getElementById('clip-trim-ai').click()`);
+            assert.strictEqual(await p.evaluate('window.__assist.calls.length'), 0, `${width}: no assist for another account`);
+            assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: the dialog closes for another account`);
+            // An account switch while the assist runs closes the dialog, and its reply lands nowhere and toasts nothing.
+            await p.evaluate(`currentUser = { id: 7 }`);
+            await p.evaluate(`_buildClipTrimModal(42, 60, '', '7')`);
+            await p.evaluate(`document.getElementById('clip-trim-title').value = 'switch draft'; document.getElementById('clip-trim-ai').click()`);
+            assert.strictEqual(await p.evaluate('window.__assist.calls.length'), 1, `${width}: the initiator's assist is sent`);
+            await p.evaluate(`currentUser = { id: 8 }; window.dispatchEvent(new CustomEvent('openvibe-auth-changed'))`);
+            assert.strictEqual(await p.evaluate(`!!document.getElementById('clip-trim-title')`), false, `${width}: an account switch closes the dialog`);
+            await p.evaluate('window.__assist.release()');
+            await p.evaluate('new Promise((r) => requestAnimationFrame(() => r()))');
+            assert.deepStrictEqual(await p.evaluate('window.__toasts'), [], `${width}: the dropped reply says nothing`);
+            await p.evaluate(`currentUser = { id: 7 }`);
             await p.close();
         }
-        console.log('clip-title-assist-chrome: 44px inside-field button, busy-improved, Escape restores then closes, failed save allows fresh assist (1280 + 390, dark + light)');
+        console.log('clip-title-assist-chrome: 44px inside-field button, busy-improved, Escape restores then closes, failed save allows fresh assist, initiator only (1280 + 390, dark + light)');
     } finally {
         await browser.close().catch(() => {});
         server.close();

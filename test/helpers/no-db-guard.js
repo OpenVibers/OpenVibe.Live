@@ -10,4 +10,14 @@ if (process.env.OV_LIVE_TEST_NO_DB === '1') {
         };
         Object.defineProperty(globalThis, key, { get: refuse, set: refuse });
     }
+    // Nor load what opens one: without the preload, server/db would make a database of its own under DATA_DIR.
+    const Module = require('node:module');
+    const load = Module._load;
+    Module._load = function (request, parent, isMain) {
+        if (/(^|\/)openvibe-sdk\/db(\/|$)|(^|\/)db\/database(\.js)?$|^(pg|@electric-sql\/pglite)(\/|$)/.test(request)) {
+            process.exitCode = 1;
+            throw new Error(`No-DB test loaded ${request}; rerun without --fast and re-audit the test`);
+        }
+        return load.call(this, request, parent, isMain);
+    };
 }
