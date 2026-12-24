@@ -117,6 +117,8 @@ async function checkWithoutScripts(chrome, base, width) {
     const context = await chrome.newContext();
     const page = await browser.openPage(chrome, context, { width, js: false });
     const headings = ['Terms of Service', 'Privacy Policy', 'DMCA & Copyright Policy'];
+    // Terms and privacy questions go to the network's contact address, copyright notices to the DMCA agent (#1873).
+    const contacts = ['mailto:Contact@OpenVibe.Network', 'mailto:Contact@OpenVibe.Network', 'mailto:dmca@openvibe.live'];
     try {
         for (const [index, route] of legalPaths.entries()) {
             await page.goto(base + route);
@@ -133,7 +135,7 @@ async function checkWithoutScripts(chrome, base, width) {
             assert.ok(fallback.fits, label + ' fits the viewport');
             assert.ok(contrast(fallback.foreground, fallback.background) >= 4.5, label + ' keeps the date readable');
             assert.equal(fallback.home, 'https://openvibe.live');
-            assert.equal(fallback.contact, 'mailto:dmca@openvibe.live');
+            assert.equal(fallback.contact, contacts[index], label + ' names its contact address');
             assertLegalTargets(label, route, await page.evaluate(`(${measureLegalTargets})()`));
         }
     } finally {
