@@ -12,11 +12,17 @@ const embed = fs.readFileSync(path.join(shared, 'ov-chat-embed.js'), 'utf8');
 const style = fs.readFileSync(path.join(root, 'public/css/features/chatpage.css'), 'utf8');
 
 function el(tag) {
+    const events = new Map();
     const n = {
         tagName: tag.toUpperCase(), children: [], parentElement: null, attrs: {}, hidden: false, isConnected: false,
         classList: { values: new Set(), add(c) { this.values.add(c); }, remove(c) { this.values.delete(c); }, contains(c) { return this.values.has(c); } },
         setAttribute(k, v) { this.attrs[k] = String(v); },
         getAttribute(k) { return this.attrs[k] || null; },
+        removeAttribute(k) { delete this.attrs[k]; },
+        contains(node) { return node === this || this.children.some(child => child.contains(node)); },
+        addEventListener(type, fn) { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(fn); },
+        removeEventListener(type, fn) { events.get(type)?.delete(fn); },
+        dispatchEvent(event) { for (const fn of events.get(event.type) || []) fn.call(this, event); return !event.defaultPrevented; },
         append(...kids) { for (const k of kids) this.appendChild(k); },
         appendChild(k) { k.parentElement = this; k.isConnected = this.isConnected; this.children.push(k); return k; },
         insertBefore(k, ref) { k.parentElement = this; k.isConnected = this.isConnected; this.children.splice(this.children.indexOf(ref), 0, k); },
