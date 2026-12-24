@@ -136,6 +136,7 @@ async function noteVodVisibility(streamId, mediaVisibility, members = null) {
     const list = audience === 'people'
         ? (Array.isArray(members) ? members : []).map((m) => ({ id: String(m && m.id ? m.id : m) })).filter((m) => m.id)
         : [];
+    wrote(id);
     await db.run(`INSERT INTO rundown_visibility (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
         ON CONFLICT (stream_id) DO UPDATE SET vod_audience = excluded.vod_audience, vod_members = excluded.vod_members,
             updated_at = excluded.updated_at`, [id, audience, JSON.stringify(list)]);
@@ -158,10 +159,52 @@ async function seedVodVisibility(streamId, mediaVisibility, members = null) {
     const list = audience === 'people'
         ? (Array.isArray(members) ? members : []).map((m) => ({ id: String(m && m.id ? m.id : m) })).filter((m) => m.id)
         : [];
+    wrote(id);
     const row = await db.get(`INSERT INTO rundown_visibility (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
         ON CONFLICT (stream_id) DO NOTHING RETURNING vod_audience`, [id, audience, JSON.stringify(list)]);
     // No row read as Everyone until now: a recording seeded stricter takes its stream's takes off the kept pages too.
     if (row && row.vod_audience !== 'public') require('./read').forgetRenderedPages();
+    return row ? row.vod_audience : null;
+}
+
+/** Each write of what the recording decides, counted per stream: a re-check that began before one never overwrites it. */
+const _writes = new Map();         // stream id → writes so far
+function wrote(streamId) { _writes.set(streamId, (_writes.get(streamId) || 0) + 1); }
+function writesOf(streamId) { return _writes.get(streamId) || 0; }
+
+const STRICTNESS_SQL = (col) => `(CASE ${col} WHEN 'private' THEN 0 WHEN 'people' THEN 1 WHEN 'link' THEN 2 ELSE 3 END)`;
+
+/**
+ * Tighten what Live keeps about a recording with what some of its parts say, never widen it: the stricter audience
+ * wins, and when both name people, only the people on both lists stay (so a person removed from any part loses
+ * access at once, and one added waits until every part has said so, recheck). Used when not every part has answered
+ * (a part Media does not answer for may be stricter still), for one part's own change (noteVodChange), and for a
+ * re-check that another write overtook. One statement, so a concurrent write is never undone by it.
+ */
+async function tighten(streamId, mediaVisibility, lists = []) {
+    const id = Number(streamId);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const audience = mediaAudience(mediaVisibility);
+    if (!audience || audience === 'public') return null;   // nothing narrower than Everyone to apply
+    let list = [];
+    if (audience === 'people') {
+        const ids = (lists.length ? lists : [[]]).map((l) => (Array.isArray(l) ? l : []).map((m) => String(m && m.id ? m.id : m)).filter(Boolean));
+        list = ids.reduce((acc, l) => acc.filter((x) => l.includes(x))).map((x) => ({ id: x }));
+    }
+    wrote(id);
+    const kept = STRICTNESS_SQL('rv.vod_audience'), heard = STRICTNESS_SQL('excluded.vod_audience');
+    const row = await db.get(`INSERT INTO rundown_visibility AS rv (stream_id, vod_audience, vod_members, updated_at) VALUES (?, ?, ?::jsonb, ov_now())
+        ON CONFLICT (stream_id) DO UPDATE SET
+            vod_audience = CASE WHEN ${kept} <= ${heard} THEN rv.vod_audience ELSE excluded.vod_audience END,
+            vod_members = CASE
+                WHEN rv.vod_audience = 'people' AND excluded.vod_audience = 'people' THEN (SELECT COALESCE(jsonb_agg(m), '[]'::jsonb)
+                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(rv.vod_members) = 'array' THEN rv.vod_members ELSE '[]'::jsonb END) m
+                    WHERE COALESCE(m->>'id', m #>> '{}') IN (SELECT e->>'id' FROM jsonb_array_elements(excluded.vod_members) e))
+                WHEN ${kept} <= ${heard} THEN rv.vod_members ELSE excluded.vod_members END,
+            updated_at = excluded.updated_at
+        RETURNING vod_audience`, [id, audience, JSON.stringify(list)]);
+    // The Rundown pages rendered for anonymous readers follow at once.
+    require('./read').forgetRenderedPages();
     return row ? row.vod_audience : null;
 }
 
@@ -191,6 +234,9 @@ async function noteVodChange(vodId, streamId, mediaVisibility, members = null) {
         // Wider than what is kept, or a second people list (only the people on both may keep access): the other
         // parts decide too.
         if (known && known !== 'public' && (STRICTNESS[audience] > STRICTNESS[known] || (audience === 'people' && known === 'people'))) {
+            // What this part's word takes away applies now (a person removed from it loses access even when Media
+            // cannot be asked about the others); only what it would add waits for every part.
+            await tighten(sid, audience, [members]);
             const reconcile = () => recheck(sid, { fresh: true }).catch(() => null);
             let handle = null;
             try { handle = db.getDb(); } catch { handle = null; }
@@ -238,6 +284,7 @@ async function recheck(streamId, { fresh = false } = {}) {
     // a part Media does not answer for leaves the audience unknown, unless another is already Only me.
     const parts = await vodIdsFor(id);
     if (!parts.length) return null;
+    const before = writesOf(id);
     const media = require('../media-client');
     const answers = parts.length > MAX_PARTS ? [{ audience: null, members: null, watchId: null }] : await Promise.all(parts.map(async (vodId) => {
         try {
@@ -252,20 +299,27 @@ async function recheck(streamId, { fresh = false } = {}) {
     }));
     let audience = null, members = null;
     const said = answers.filter((a) => a.audience);
-    if (said.length) {
-        const strictest = said.reduce((acc, a) => stricter(acc, a.audience), DEFAULT_AUDIENCE);
-        if (said.length === answers.length || strictest === 'private') audience = strictest;
-    }
+    const strictest = said.length ? said.reduce((acc, a) => stricter(acc, a.audience), DEFAULT_AUDIENCE) : null;
+    const lists = said.filter((a) => a.audience === 'people').map((a) => (a.members || []).map((m) => String(m && m.id ? m.id : m)).filter(Boolean));
+    if (strictest && (said.length === answers.length || strictest === 'private')) audience = strictest;
     if (audience === 'people') {
         // Specific people on more than one part: only the people on every list.
-        const lists = said.filter((a) => a.audience === 'people').map((a) => (a.members || []).map((m) => String(m && m.id ? m.id : m)).filter(Boolean));
         const ids = lists.reduce((acc, l) => acc.filter((x) => l.includes(x)));
         members = ids.map((x) => ({ id: x }));
     }
+    // Another write landed while Media was asked (an owner's change, Media's event): this answer may be older than
+    // it, so it only tightens what is kept and proves nothing to the caller.
+    const overtaken = writesOf(id) !== before;
+    if (audience && overtaken) audience = null;
     const watchId = answers[0].watchId;
+    try {
+        // A part Media did not answer for leaves the audience unknown, but the parts that did answer still count:
+        // they may only make what is kept stricter (a stored Everyone never outlives a part that says Specific people).
+        if (audience) await noteVodVisibility(id, audience, members);
+        else if (strictest) await tighten(id, strictest, lists);
+    } catch (err) { console.warn('[Rundown] noting the recording audience failed:', err.message); }
     if (!audience && !watchId) return null;
     _rechecked.set(id, { at: Date.now(), audience, watchId, members: members || [] });
-    if (audience) { try { await noteVodVisibility(id, audience, members); } catch (err) { console.warn('[Rundown] noting the recording audience failed:', err.message); } }
     // The validated snapshot (06:36): audience AND membership from this one Media
     // answer, so a fresh access decision never pairs one read's audience with
     // another read's member list.
@@ -279,5 +333,5 @@ module.exports = {
     AUDIENCES, DEFAULT_AUDIENCE, LABELS, DEFAULT_SQL, OWN_AUDIENCE_SQL,
     stricter, mediaAudience, mediaWord, label,
     ownAudience, vodAudience, vodMembers, memberSubjects, effective,
-    noteVodVisibility, seedVodVisibility, noteVodChange, vodIdFor, vodIdsFor, recheck, forget,
+    noteVodVisibility, seedVodVisibility, tighten, noteVodChange, vodIdFor, vodIdsFor, recheck, forget,
 };

@@ -941,6 +941,90 @@ const ai = http.createServer((req, res) => {
             mediaClient.getVod = async (id) => ({ visibility: 'people', members: Number(id) === 990011 ? [{ id: 'usr_a' }, { id: 'usr_b' }] : [{ id: 'usr_b' }, { id: 'usr_c' }] });
             const both = await visibilityMod.recheck(partsRow.id, { fresh: true });
             assert.deepStrictEqual([both.audience, both.members.map((m) => m.id)], ['people', ['usr_b']], 'two people lists: the people on both');
+            // Kept as Everyone, then Media says the first part is Specific people and cannot say about the second: the
+            // part that answered still counts. It only tightens what is kept, and proves nothing on the fresh path.
+            const asViewer = (subject) => (subject ? { userId: 987654, key: `k_${subject}`, subject } : null);
+            const opens = async (subject, fresh = false) => !!(await read.episode(partsRow.id, { viewer: asViewer(subject), fresh }));
+            const keptPeople = async () => {
+                const r = await db.get('SELECT vod_audience, vod_members FROM rundown_visibility WHERE stream_id = ?', [partsRow.id]);
+                return [r.vod_audience, (r.vod_members || []).map((m) => m.id).sort()];
+            };
+            mediaClient.getVod = async () => ({ visibility: 'public' });
+            assert.strictEqual(await visibilityMod.noteVodVisibility(partsRow.id, 'public'), 'public');
+            visibilityMod.forget(partsRow.id);
+            assert.strictEqual(await opens(null), true, 'kept as Everyone, both parts public: an anonymous reader opens it');
+            mediaClient.getVod = async (id) => {
+                if (Number(id) === 990012) throw new Error('Media unreachable');
+                return { visibility: 'people', members: [{ id: 'usr_a' }] };
+            };
+            visibilityMod.forget(partsRow.id);
+            const partial = await read.episode(partsRow.id, { viewer: null, fresh: true });
+            assert.strictEqual(partial, null, 'the first part says Specific people, the second cannot be asked: no anonymous reader gets the episode');
+            assert.deepStrictEqual(await keptPeople(), ['people', ['usr_a']], 'and what is kept follows the part that answered');
+            visibilityMod.forget(partsRow.id);
+            assert.strictEqual(await opens(null), false, 'nor on the ordinary path');
+            assert.strictEqual(await opens('usr_z'), false, 'nor a reader on no list');
+            visibilityMod.forget(partsRow.id);
+            const onList = await read.episode(partsRow.id, { viewer: asViewer('usr_a'), fresh: true });
+            assert.ok(onList, 'a reader on the answered list opens it');
+            assert.strictEqual(onList._freshProof, false, 'but a partial answer is no fresh proof');
+            const heardPartial = await visibilityMod.recheck(partsRow.id, { fresh: true });
+            assert.strictEqual(heardPartial && heardPartial.audience, null, 'the recheck reports the audience as unknown');
+            // And a partial answer never widens: kept as Only me, the answering part's Specific people changes nothing.
+            assert.strictEqual(await visibilityMod.noteVodVisibility(partsRow.id, 'private'), 'private');
+            await visibilityMod.recheck(partsRow.id, { fresh: true });
+            assert.deepStrictEqual(await keptPeople(), ['private', []], 'a partial answer never widens what is kept');
+
+            // Specific people on both parts, then the owner takes a person off the first part. Media's event carries
+            // the new list; Media cannot be asked about the other part. The removal applies at once (the event, inside
+            // its delivery's transaction); an addition waits until every part says so.
+            const outcomes = require('../server/media-proxy/outcomes');
+            const lists = { 990011: ['usr_a', 'usr_b', 'usr_c'], 990012: ['usr_b', 'usr_c'] };
+            let mediaUp = true;
+            mediaClient.getVod = async (id) => {
+                if (!mediaUp) throw new Error('Media unreachable');
+                return { visibility: 'people', members: lists[Number(id)].map((x) => ({ id: x })) };
+            };
+            await visibilityMod.recheck(partsRow.id, { fresh: true });
+            assert.deepStrictEqual(await keptPeople(), ['people', ['usr_b', 'usr_c']], 'two parts with people: the people on both');
+            assert.strictEqual(await opens('usr_c'), true, 'usr_c may read it');
+            mediaUp = false;
+            lists[990011] = ['usr_a', 'usr_b'];
+            const removal = await outcomes.handle({ event: 'object.visibility_changed', eventId: 'evt_01HQZX9K3M5N7P8R9T0V1W2RM1',
+                data: { kind: 'vod', object_id: 990011, stream_id: partsRow.id, audience: 'people', members: [{ id: 'usr_a' }, { id: 'usr_b' }] } });
+            assert.deepStrictEqual([removal.applied, removal.outcome], [true, 'object_visibility_changed']);
+            assert.deepStrictEqual(await keptPeople(), ['people', ['usr_b']], 'the removed person is off the kept list at once, Media down');
+            visibilityMod.forget(partsRow.id);
+            assert.strictEqual(await opens('usr_c'), false, 'the person removed from the first part can no longer read it');
+            assert.strictEqual(await opens('usr_b'), true, 'a person still on both lists still can');
+            // Put back on the first part, with Media still down: nothing is added on one part's word.
+            lists[990011] = ['usr_a', 'usr_b', 'usr_c'];
+            await visibilityMod.noteVodChange(990011, partsRow.id, 'people', [{ id: 'usr_a' }, { id: 'usr_b' }, { id: 'usr_c' }]);
+            assert.deepStrictEqual(await keptPeople(), ['people', ['usr_b']], 'an addition Media cannot confirm for every part waits');
+            mediaUp = true;
+            await visibilityMod.noteVodChange(990011, partsRow.id, 'people', [{ id: 'usr_a' }, { id: 'usr_b' }, { id: 'usr_c' }]);
+            assert.deepStrictEqual(await keptPeople(), ['people', ['usr_b', 'usr_c']], 'confirmed by every part: added back');
+
+            // A re-check that asked Media before the owner's removal and answers after it never puts the person back.
+            let release, asked2 = 0, bothAsked;
+            const asking = new Promise((r) => { bothAsked = r; });
+            const gate = new Promise((r) => { release = r; });
+            const stale = { 990011: ['usr_a', 'usr_b', 'usr_c'], 990012: ['usr_b', 'usr_c'] };
+            mediaClient.getVod = async (id) => {
+                const answer = { visibility: 'people', members: stale[Number(id)].map((x) => ({ id: x })) };
+                if (++asked2 === 2) bothAsked();
+                await gate;
+                return answer;
+            };
+            const slowRecheck = visibilityMod.recheck(partsRow.id, { fresh: true });
+            await asking;
+            mediaClient.getVod = async () => { throw new Error('Media unreachable'); };
+            await visibilityMod.noteVodChange(990011, partsRow.id, 'people', [{ id: 'usr_a' }, { id: 'usr_b' }]);
+            assert.deepStrictEqual(await keptPeople(), ['people', ['usr_b']]);
+            release();
+            const late = await slowRecheck;
+            assert.strictEqual(late && late.audience, null, 'the overtaken answer proves nothing');
+            assert.deepStrictEqual(await keptPeople(), ['people', ['usr_b']], 'and the late answer does not give the removed person access back');
         } finally { mediaClient.getVod = realGetVod; await db.run('DELETE FROM rundown_prefs WHERE user_id = ?', [epUser.id]); }
 
         // ── 8t. A Rundown page read while its words were withdrawn is never kept after the withdrawal, and no shared
