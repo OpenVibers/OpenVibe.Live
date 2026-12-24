@@ -19,6 +19,7 @@ const lineage = require('../lineage/resolver');
 const cache = require('openvibe-shared/cache-policy');
 const { clipPlanOf, clipObjectBinding, verifiedClipSourceRevision } = require('./source-revision');
 const { spreadPage } = require('./clip-spread');
+const removal = require('./ai-clip-removal');
 
 const router = express.Router();
 
@@ -246,6 +247,40 @@ router.get('/my-stream', requireAuth, async (req, res) => {
         res.json({ clips, total: out?.total ?? clips.length, limit: out?.limit ?? clips.length, offset: out?.offset ?? 0 });
     } catch (err) {
         mediaErr(res, err, 'Failed to list stream clips');
+    }
+});
+
+/**
+ * "Remove what's already there" beside the AI Moments switch: the AI clips of the caller's own streams, in the background
+ * (./ai-clip-removal.js). Only for a channel's owner, and only of that channel: there is no way to name another one.
+ *   GET  → { run } (the run going on or just finished, else null); ?count=1 adds { count }, how many there are now
+ *   POST → 202 { run, started } (started false: the run already going on)
+ */
+async function ownChannel(req, res) {
+    if (await db.getChannelByUserId(req.user.id)) return true;
+    res.status(403).json({ error: 'Only a channel\'s owner can remove its AI clips' });
+    return false;
+}
+router.get('/my-stream/ai-removal', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        if (!await ownChannel(req, res)) return;
+        const run = removal.current(req.user.id);
+        const out = { run: removal.view(run) };
+        if (req.query.count === '1' && !(run && run.state === 'running')) out.count = await removal.count(req.user.id);
+        res.json(out);
+    } catch (err) {
+        mediaErr(res, err, 'Could not count the AI clips just now');
+    }
+});
+router.post('/my-stream/ai-removal', requireAuth, async (req, res) => {
+    if (otherAccount(req, res)) return;
+    try {
+        if (!await ownChannel(req, res)) return;
+        const { run, started } = removal.start(req.user.id);
+        res.status(202).json({ run: removal.view(run), started });
+    } catch {
+        res.status(500).json({ error: 'Could not start removing the AI clips' });
     }
 });
 
@@ -717,5 +752,5 @@ router.get('/:id/job', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
-module.exports._internals = { clipChannelOwnerId };
+module.exports._internals = { clipChannelOwnerId, clipChannel, isAiClip };
 module.exports.rights = { deleteRight, visibilityRight };   // the bulk routes of a person's own media (vods.js) ask the same
