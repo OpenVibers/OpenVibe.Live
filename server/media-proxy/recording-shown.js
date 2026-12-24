@@ -1,0 +1,85 @@
+'use strict';
+/**
+ * recording-shown.js: may everyone see a frame, a title or words taken from a recording right now?
+ *
+ * A row Live wrote earlier (an AI moment, an auto-clip, an after-show recap) keeps the visibility its recording had
+ * when the row was written. The recording can turn private later. So each place that shows such a row asks here,
+ * and this asks OpenVibe.Media what the recording's audience is now.
+ *
+ *   vodsShown(ids)          → Set of the VOD ids that are public now
+ *   vodShown(id)            → true when that one VOD is public now
+ *   streamShown(id, extra)  → true when the stream's replay was not taken down and every recording part Live knows of
+ *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now
+ *
+ * Closed when unknown: private, link-only, people-only, deleted, an error, a timeout or a stream with no known
+ * recording all answer "not shown". Each answer is kept 60 s (an error 10 s), and the same lookup made twice at
+ * once is asked once.
+ */
+const db = require('../db/database');
+const media = require('../media-client');
+const { isPublic } = require('./lookups');
+
+const KEEP_MS = 60_000;
+const KEEP_ERROR_MS = 10_000;
+const LOOKUP_MS = 3000;
+const MAX_KEPT = 2000;
+const AT_ONCE = 6;
+
+const kept = new Map();   // vod id → { at, ttl, promise }
+
+const vodIdOf = (v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+};
+
+function ask(id) {
+    const hit = kept.get(id);
+    if (hit && Date.now() - hit.at < hit.ttl) return hit.promise;
+    const entry = { at: Date.now(), ttl: KEEP_MS, promise: null };
+    entry.promise = media.getVod(id, { timeoutMs: LOOKUP_MS }).then(
+        (v) => !!v && vodIdOf(v.id) === id && isPublic(v),
+        () => { entry.ttl = KEEP_ERROR_MS; return false; },
+    );
+    kept.delete(id);
+    kept.set(id, entry);
+    if (kept.size > MAX_KEPT) kept.delete(kept.keys().next().value);
+    return entry.promise;
+}
+
+async function vodsShown(ids) {
+    const list = [...new Set((Array.isArray(ids) ? ids : []).map(vodIdOf))];
+    const shown = new Set();
+    if (list.includes(null)) list.splice(list.indexOf(null), 1);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(AT_ONCE, list.length) }, async () => {
+        while (next < list.length) {
+            const id = list[next++];
+            if (await ask(id)) shown.add(id);
+        }
+    }));
+    return shown;
+}
+
+async function vodShown(id) {
+    const n = vodIdOf(id);
+    return n != null && (await vodsShown([n])).has(n);
+}
+
+async function streamShown(streamId, extra = []) {
+    const sid = vodIdOf(streamId);
+    if (sid == null) return false;
+    let ids;
+    try {
+        const stream = await db.get('SELECT id, replay_removed_at FROM streams WHERE id = ?', [sid]);
+        if (!stream || stream.replay_removed_at) return false;
+        const parts = await db.all("SELECT DISTINCT vod_id FROM stream_history WHERE stream_id = ? AND kind = 'part' AND vod_id IS NOT NULL", [sid]);
+        ids = [...new Set([...(parts || []).map((p) => vodIdOf(p.vod_id)), ...extra.map(vodIdOf)].filter((n) => n != null))];
+    } catch { return false; }
+    if (!ids.length) return false;
+    const shown = await vodsShown(ids);
+    return ids.every((n) => shown.has(n));
+}
+
+function _reset() { kept.clear(); }
+
+module.exports = { vodsShown, vodShown, streamShown, KEEP_MS, _reset };

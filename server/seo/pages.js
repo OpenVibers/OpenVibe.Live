@@ -129,6 +129,9 @@ async function _pasteGet(slug) {
 // most LIST_WAIT_MS, and a page rendered without one is cached briefly so it fills in soon.
 const LIST_WAIT_MS = 1500;
 const SHORT_CACHE_MS = 30_000;
+// How long the home page waits for the hero build that draws its stat board, counted from the request's arrival
+// (an object so a test can shorten it).
+const HOME_BOARD_WAIT = { ms: 250 };
 const _TIMED_OUT = Symbol('timed out');
 function _within(promise, ms) {
     let timer;
@@ -338,7 +341,7 @@ async function _channelMeta(username, page = 1, identity) {
     const handle = '@' + acct.username;
     const basePath = `/${handle}`;
     let ov = null;
-    try { ov = db.getStreamerOverview ? await db.getStreamerOverview(acct.userId) : null; } catch { /* */ }
+    try { ov = db.getStreamerOverview ? await require('../media-proxy/hidden-streams').overviewFor(acct.userId) : null; } catch { /* */ }
     let followers = 0;
     try { followers = (await require('../social/network-follows').followerCount(acct.userId)) || 0; } catch { /* */ }
     let live = [];
@@ -1142,6 +1145,91 @@ function _summary(meta) {
     return seo.pageSummary({ title: meta.title, summary: meta.description, url: abs(meta.ogUrlPath || meta.canonicalPath || '/') }).html;
 }
 
+// The home stat board as the browser draws it (public/js/app-home.js, _renderHeroStats): "Right now" with its 24-hour
+// viewers line beside the grid of totals, each with its week. The server drew the older three-row board, so every load
+// redrew it in another shape and grew it about 100 px once the browser took over. Numbers and pills match app-home.js;
+// test/home-hero-first-paint.test.js compares the two boards. Charts and tooltips come with the browser's board.
+const _statCount = (n) => { n = Number(n) || 0; return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : String(n); };
+function _statFmt(n) {
+    n = Math.max(0, Math.round(Number(n) || 0));
+    if (n >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M';
+    return n >= 100000 ? Math.round(n / 1000) + 'k' : n.toLocaleString('en-US');
+}
+const _half = (cls, html) => ({ cls, html });
+const _pair = (tip, left, right) => `<span class="hero-stat-delta hero-stat-pair" title="${esc(tip)}">${[left, right].filter(Boolean).map((h) => `<span class="hsp ${h.cls}">${h.html}</span>`).join('')}</span>`;
+function _trendHalf(w, pw) {
+    w = Number(w); pw = Number(pw);
+    if (!Number.isFinite(w) || !Number.isFinite(pw)) return null;
+    if (pw === 0) return w > 0 ? _half('is-new', 'new') : null;
+    const pct = Math.round(((w - pw) / pw) * 100);
+    return pct === 0 ? _half('is-flat', '<i></i>0%') : _half(pct > 0 ? 'is-up' : 'is-down', `<i></i>${Math.abs(pct)}%`);
+}
+function _baselinePill(now, avg, peak, shownNow = now) {
+    const n = Number(now) || 0, a = Number(avg);
+    const shown = Number.isFinite(Number(shownNow)) ? Number(shownNow) : n;
+    const fmtAvg = (v) => (v < 10 ? String(Math.round(v * 10) / 10) : _statCount(Math.round(v)));
+    const words = `${_statCount(shown)} right now${shown !== n ? ` (${_statCount(n)} with all AI viewers)` : ''}`;
+    if (!Number.isFinite(a) || a <= 0) {
+        return _pair(n > 0 ? `${words} — nothing recorded in the last 24h` : 'Nothing in the last 24h', _half('is-flat', '24 h'), _half(n > 0 ? 'is-up' : 'is-flat', n > 0 ? 'first' : 'quiet'));
+    }
+    const tip = [words, `${fmtAvg(a)} on average over the last 24h`, ...(Number.isFinite(Number(peak)) ? [`peak ${_statCount(Math.round(peak))}`] : [])].join(' · ');
+    const left = _half('is-flat', `avg ${fmtAvg(a)}`);
+    if (n === 0) return _pair(tip, left, _half('is-flat', 'quiet'));
+    const pct = Math.round(((n - a) / a) * 100);
+    return _pair(tip, left, _half(pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat', `<i></i>${Math.abs(pct)}%`));
+}
+function _windowPill(w, pw) {
+    if (w == null || pw == null || !Number.isFinite(Number(w)) || !Number.isFinite(Number(pw))) return '';
+    const trend = _trendHalf(w, pw);
+    return trend ? _pair(`${_statCount(w)} in the last 7 days, against ${_statCount(pw)} the seven days before`, _half('is-flat', '7 days'), trend) : '';
+}
+function _recentPill(rec, u = '') {
+    const w = rec?.w == null ? NaN : Number(rec.w), pw = rec?.pw == null ? NaN : Number(rec.pw);
+    if (!Number.isFinite(w) || (w === 0 && !Number.isFinite(pw))) return '';
+    const prev = Number.isFinite(pw) ? `, against ${_statCount(pw)}${u} the seven days before` : '';
+    const amount = w === 0 ? '0' : `${w > 0 ? '+' : '-'}${_statCount(Math.abs(w))}${u}`;
+    return _pair(`${_statCount(Math.abs(w))}${u} in the last 7 days${prev}`, _half(w === 0 ? 'is-flat' : w > 0 ? 'is-up' : 'is-down', `<b>${amount}</b>`), _trendHalf(w, pw));
+}
+function _homeStatBoard(stats) {
+    const R = stats.recent || {}, CC = stats.concurrency || {};
+    // A known number has the line box of the counter the browser mounts on it (ov-odometer.js, 1.25em), so nothing moves.
+    const cell = ({ key, icon, num, label, cls = '', pill, ai }) => {
+        const unknown = (key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(num);
+        const aiSpan = ai == null ? '' : ` <span class="hero-stat-ai" data-ai="${ai}"${ai > 0 ? '' : ' hidden'}>· ${ai} AI</span>`;
+        return `<div class="hero-stat ${cls}"${key ? ` data-stat="${key}"` : ''}><i class="fa-solid ${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${unknown ? ' aria-label="Unavailable"' : ' style="line-height:1.25em"'}>${unknown ? '—' : _statFmt(num)}</span><span class="hero-stat-label">${label}${aiSpan}</span></div>${unknown ? '' : pill}</div>`;
+    };
+    const total = (key, icon, label, num, rec, unit = '') => cell({ key, icon, num, label, pill: _recentPill(rec, unit) });
+    const live = (n) => (n > 0 ? 'hero-stat--live' : '');
+    const ai = Number(stats.aiViewersNow) || 0;
+    const now = [
+        cell({ key: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', cls: live(stats.liveNow), pill: _baselinePill(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) }),
+        cell({ key: 'viewersNow', icon: 'fa-user-group', num: stats.viewersNow, label: 'Watching', cls: live(stats.viewersNow), ai, pill: _baselinePill(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, stats.viewersNow) }),
+        cell({ key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', pill: _windowPill(stats.weeklyActive, stats.prevWeeklyActive) }),
+    ];
+    const trend = Array.isArray(stats.viewerTrend) ? stats.viewerTrend : [];
+    let spark = '';
+    if (trend.length >= 2 && trend.some((t) => (t.viewers || 0) > 0)) {
+        const max = Math.max(...trend.map((t) => t.viewers || 0), 1);
+        const aiNow = Math.max(0, Number(trend[trend.length - 1].ai_viewers) || 0);
+        const W = 220, H = 34;
+        const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
+        spark = `<div class="hero-stat hero-stat--spark"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="M0,${H} L${xy.map((p) => p.join(',')).join(' L')} L${W},${H} Z" class="hero-spark-area"/><polyline points="${xy.map((p) => p.join(',')).join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`;
+    }
+    // The economy cell: tips once there are any, else the coins the wallet reported, else channel points.
+    const economy = Number(stats.vibesTipped) > 0 ? total('', 'fa-hand-holding-dollar', 'Vibes tipped', stats.vibesTipped, R.vibes)
+        : stats.coinsEarned != null ? total('', 'fa-circle-dollar-to-slot', 'Coins earned', stats.coinsEarned, R.coinsEarned)
+            : stats.pointsEarned != null ? total('', 'fa-coins', 'Points earned', stats.pointsEarned, R.points) : '';
+    const grid = [
+        total('anons', 'fa-user-plus', 'Visitors', stats.anons, R.anons), total('users', 'fa-user-group', 'Accounts', stats.users, R.users),
+        total('streamers', 'fa-satellite-dish', 'Streamers', stats.streamers, R.streamers), total('', 'fa-heart', 'Follows', stats.follows, R.follows),
+        total('chatMessages', 'fa-comments', 'Messages', stats.chatMessages, R.messages), total('hoursWatched', 'fa-couch', 'Watch hrs', stats.hoursWatched, R.hoursWatched, 'h'),
+        total('liveSessions', 'fa-tower-broadcast', 'Streams', stats.liveSessions, R.sessions), total('', 'fa-film', 'VODs', stats.vods, R.vods),
+        total('', 'fa-scissors', 'Clips', stats.clips, R.clips), total('', 'fa-brain', 'AI moments', stats.aiMemories, R.aiMoments),
+        total('', 'fa-clock', 'Hours archived', stats.streamHours, R.hours, 'h'), economy,
+    ];
+    return `<div class="hero-stat-strip hsd"><section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${now.join('')}</div>${spark}</section><section class="hsd-grid" aria-label="People and all time">${grid.join('')}</section></div>`;
+}
+
 function _homeHero(html, batch, stats) {
     if (batch?.state === 'disabled') {
         html = html.replace('id="hero-tagline-static"', `id="hero-tagline-static" data-hero-observed-at="${batch.observed_at}" data-hero-withdrawn="true"`);
@@ -1152,9 +1240,11 @@ function _homeHero(html, batch, stats) {
         const audience = batch.audiences[0];
         const quip = batch.quips[0];
         if (audience) {
+            const activity = homeCopy.activity(batch.activities, audience);
+            const compact = homeCopy.compactActivity(activity) ? ' data-compact' : '';
             html = html.replace('id="hero-tagline-static"', 'id="hero-tagline-static" class="is-standby" aria-hidden="true"')
                 .replace('id="hero-tagline-generated" hidden', 'id="hero-tagline-generated"')
-                .replace('id="hero-activity">Live streaming<', () => `id="hero-activity">${esc(homeCopy.activity(batch.activities, audience))}<`)
+                .replace('id="hero-activity">Live streaming<', () => `id="hero-activity"${compact}>${esc(activity)}<`)
                 .replace('<span class="hero-rotate" id="hero-rotate"></span>', () =>
                     `<span class="hero-rotate" id="hero-rotate">${esc(audience)}</span>`);
         }
@@ -1176,20 +1266,8 @@ function _homeHero(html, batch, stats) {
         }
     }
     if (stats) {
-        const groups = [
-            ['Right now', [['liveNow', 'Live', 'circle-dot'], ['viewersNow', 'Watching', 'eye'], ['weeklyActive', 'Chatted', 'fire']]],
-            ['People', [['anons', 'Visitors', 'user-plus'], ['users', 'Accounts', 'user-group'], ['streamers', 'Streamers', 'satellite-dish']]],
-            ['All time', [['liveSessions', 'Streams', 'tower-broadcast'], ['chatMessages', 'Messages', 'comments'], ['hoursWatched', 'Watch hrs', 'couch']]],
-        ];
-        const strip = groups.map(([title, fields]) => `<section class="hero-stat-group" aria-label="${title}"><h3>${title}</h3><div class="hero-stat-row">${fields.map(([key, label, icon]) => {
-            const unknown = (key === 'chatMessages' || key === 'weeklyActive') && !Number.isFinite(stats[key]);
-            const num = Math.max(0, Math.round(Number(stats[key]) || 0));
-            const formatted = unknown ? '—' : num >= 1000000 ? (num / 1000000).toFixed(num >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M'
-                : num >= 100000 ? Math.round(num / 1000) + 'k' : num.toLocaleString('en-US');
-            return `<div class="hero-stat" data-stat="${key}"><i class="fa-solid fa-${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${unknown ? ' aria-label="Unavailable"' : ''}>${formatted}</span><span class="hero-stat-label">${label}</span></div></div>`;
-        }).join('')}</div></section>`).join('');
         html = html.replace('<div class="hero-stats" id="hero-stats" aria-label="Site stats"></div>',
-            `<div class="hero-stats" id="hero-stats" aria-label="Site stats"><div class="hero-stat-strip">${strip}</div></div>`);
+            `<div class="hero-stats" id="hero-stats" aria-label="Site stats">${_homeStatBoard(stats)}</div>`);
     }
     return html;
 }
@@ -1415,12 +1493,21 @@ async function middleware(req, res, next) {
     const noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
     const homeCopy = p === '/' ? _within(require('../home/routes').heroSlogans(), LIST_WAIT_MS) : null;
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
+    // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
+    // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready. The wait
+    // ends HOME_BOARD_WAIT.ms after the request arrived, but a build that lands later, while the page is still being
+    // rendered, still draws the board: the deadline used to throw it away and draw the page's stats.
+    let homeBuilt = null;
+    const homeBuild = homeCopy ? Promise.resolve().then(() => require('../home/routes').heroPayload()).then((built) => { homeBuilt = built; return built; }, () => null) : null;
+    const homeBoard = homeCopy ? _within(homeBuild, HOME_BOARD_WAIT.ms) : null;
     const send = async ({ html, ttl, homeStats, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
         if (homeCopy) {
-            const batch = await homeCopy;
-            const stats = homeStats ? { ...homeStats, ...await homeCounts } : null;
+            const [batch, waited] = await Promise.all([homeCopy, homeBoard]);
+            const board = homeBuilt || waited;
+            const built = board?.payload?.stats || homeStats;
+            const stats = built ? { ...built, ...await homeCounts } : null;
             html = _homeHero(html, batch, stats);
         }
         const csp = assets.cspReportOnly(html);
@@ -1473,4 +1560,4 @@ async function middleware(req, res, next) {
 function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
-module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { invalidateChannels, CHANNEL_EARLY, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _homeBoardWait: HOME_BOARD_WAIT, render, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
