@@ -63,7 +63,8 @@ async function page(req, res) {
     const origins = await frameSites();
     res.set('Content-Security-Policy', `default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors ${origins.join(' ')}; base-uri 'none'; form-action 'none'`);
     applyStandaloneCsp(res, 'embed');
-    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html').send(html(origins));
+    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex');
+    res.type('html').send(await require('../auth/ai-training').signal(res, html(origins), channel.user_id || channel.id));
 }
 /**
  * A stream's popout (12-02, the owner: "a popout version of the stream … not include any of the chat or page javascript
@@ -139,8 +140,9 @@ async function popout(req, res) {
     }
     res.set('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' blob:; connect-src 'self' wss:; frame-ancestors *; base-uri 'none'; form-action 'none'");
     applyStandaloneCsp(res, 'popout');
-    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex').type('html')
-        .send(popoutHtml({ username: user.username, slot, title: slot ? slot.title : (user.display_name || user.username), ...presentation(req.query) }));
+    res.set('Cache-Control', 'no-store').set('X-Robots-Tag', 'noindex');
+    const body = popoutHtml({ username: user.username, slot, title: slot ? slot.title : (user.display_name || user.username), ...presentation(req.query) });
+    res.type('html').send(await require('../auth/ai-training').signal(res, body, user.id));
 }
 
 module.exports = { LOADER_CSS, page, popout, popoutHtml, presentation, frameSites, html, FALLBACK_SITES };
