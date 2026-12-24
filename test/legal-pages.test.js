@@ -25,7 +25,17 @@ const ROOT = path.join(__dirname, '..');
     const check = async (name, fn) => { try { await fn(); console.log(`  ✓ ${name}`); } catch (err) { failures++; console.log(`  ✗ ${name}\n    ${err.stack}`); } };
 
     let holdLoader = false;   // the moment before the deferred theme-loader.js has arrived
+    let previousRelease = false;   // after deploy.sh --rollback: the release before 12-24 answers these two itself
+    let heldADay = false;          // the copy of /terms a browser has is a day old (as an edge cache's Age says)
     const app = express();
+    app.use((req, res, next) => {
+        if (heldADay && /^\/terms\/?$/.test(req.path)) res.set('Age', String(2 * 86400));
+        if (!previousRelease) return next();
+        // What it answered (server/index.js before 12-24): /terms a 302 to /tos, /tos its own page.
+        if (/^\/terms\/?$/i.test(req.path)) return res.redirect(302, '/tos');
+        if (/^\/tos\/?$/i.test(req.path)) return res.type('html').send('<!doctype html><title>Previous terms</title><h1>Previous release terms</h1>');
+        return next();
+    });
     require('../server/web/moved-pages').register(app);
     require('../server/web/legal-pages').register(app);
     const shared = require('openvibe-shared/files');
@@ -41,7 +51,7 @@ const ROOT = path.join(__dirname, '..');
     const get = (p, method = 'GET') => new Promise((resolve, reject) => {
         const req = http.request(`${base}${p}`, { method, headers: { accept: 'text/html' } }, (res) => {
             let body = ''; res.on('data', (c) => { body += c; });
-            res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location || null, type: res.headers['content-type'] || '', body }));
+            res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location || null, type: res.headers['content-type'] || '', cache: res.headers['cache-control'] || '', body }));
         });
         req.on('error', reject); req.end();
     });
@@ -90,11 +100,26 @@ const ROOT = path.join(__dirname, '..');
             assert.deepStrictEqual(await get(from, 'HEAD').then((r) => [r.status, r.location]), [301, to], `HEAD ${from}`);
             assert.deepStrictEqual(await get(from.toUpperCase()).then((r) => [r.status, r.location]), [301, to], from.toUpperCase());
         }
+        for (const from of Object.keys(want)) assert.strictEqual((await get(from)).cache, 'no-cache', `${from}: a browser asks again before it follows the 301`);
         const odd = await get('/tos?next=//evil.example/x');
         assert.strictEqual(new URL(odd.location, 'https://openvibe.live').host, 'openvibe.live', 'a redirect never leaves the site');
         for (const p of ['/tosx', '/tos/more', '/terms.html', '/x/tos', '/privacy.htm']) assert.strictEqual((await get(p)).status, 404, `${p} is not an old address`);
         assert.strictEqual((await get('/how-it-works')).status, 301, '/how-it-works still goes to OpenVibe.Network');
         for (const f of ['tos.html', 'privacy.html', 'dmca.html', 'css/legal-theme.css']) assert.ok(!fs.existsSync(path.join(ROOT, 'public', f)), `public/${f} is gone`);
+    });
+
+    await check('the short addresses in another case 301 to the lowercase one (Live\'s own routes took any case before)', async () => {
+        const want = { '/Terms': '/terms', '/TERMS/': '/terms', '/Privacy': '/privacy', '/PRIVACY/': '/privacy', '/Dmca': '/dmca', '/DMCA': '/dmca',
+            '/Refunds': '/refunds', '/Contact/': '/contact', '/Stats': '/stats' };
+        for (const [from, to] of Object.entries(want)) {
+            assert.deepStrictEqual(await get(from).then((r) => [r.status, r.location]), [301, to], from);
+            assert.deepStrictEqual(await get(from, 'HEAD').then((r) => [r.status, r.location]), [301, to], `HEAD ${from}`);
+        }
+        assert.deepStrictEqual(await get('/Privacy?ref=mail&x=1').then((r) => [r.status, r.location]), [301, '/privacy?ref=mail&x=1'], 'the query goes along');
+        assert.deepStrictEqual(await get('/Terms?next=//evil.example/x').then((r) => new URL(r.location, 'https://openvibe.live').host), 'openvibe.live', 'never off-site');
+        for (const p of ['/terms', '/privacy/', '/dmca', '/refunds', '/contact']) assert.strictEqual((await get(p)).status, 200, `${p} is served as it is`);
+        assert.ok(/^https?:\/\/[^/]+\/how-it-works$/.test((await get('/How-It-Works')).location), '/How-It-Works is still the Network\'s');
+        for (const p of ['/Termsx', '/Privacy/more', '/x/Terms']) assert.strictEqual((await get(p)).status, 404, `${p} is no address`);
     });
 
     await check('no link to an old address anywhere: pages, menus, scripts, sitemap, llms.txt, emails, docs, and the documents served', async () => {
@@ -202,6 +227,28 @@ const ROOT = path.join(__dirname, '..');
                     }
                 }
             } finally {
+                await chrome.close();
+            }
+        });
+
+        await check('in Chrome, after a rollback to the release before: the Terms link opens a page, no redirect loop', async () => {
+            const { localChromeArgs } = require('./helpers/chrome-ready');
+            const chrome = await browser.launch({ args: localChromeArgs });
+            const context = await chrome.newContext();
+            const page = await browser.openPage(chrome, context, { width: 390, height: 900 });
+            try {
+                heldADay = true;   // past the page's max-age and stale-while-revalidate: the browser asks for /terms again
+                await page.goto(`${base}/tos`);   // the shared footer still links /tos: this release 301s it to /terms
+                assert.strictEqual(await page.evaluate('location.pathname'), '/terms', 'this release: /tos → /terms');
+                previousRelease = true;
+                await page.goto(`${base}/tos`);
+                assert.strictEqual((page.state.doc && page.state.doc.error) || null, null, 'the rolled-back /tos opens (no ERR_TOO_MANY_REDIRECTS)');
+                assert.deepStrictEqual(await page.evaluate('[location.pathname, document.title]'), ['/tos', 'Previous terms'], 'the previous release\'s Terms');
+            } finally {
+                previousRelease = false;
+                heldADay = false;
+                await page.close();
+                await context.dispose();
                 await chrome.close();
             }
         });
