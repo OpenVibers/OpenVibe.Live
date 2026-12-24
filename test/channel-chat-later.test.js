@@ -23,13 +23,17 @@ for (const p of ['^/@', '^/stream/']) {
 }
 const chatUI = reg.features.chatUI;
 for (const s of ['initChat', 'setChatLimitsContext', 'applyChatLimits', 'sendChat', 'toggleMobileChat']) assert.ok(chatUI.stubs.includes(s), `${s} loads chat on first use`);
-for (const c of chatUI.css) assert.ok(reg.features.channel.css.includes(c), `the channel carries chat's stylesheet ${c} from the first paint`);
+// The shared box's look styles only the box chat's scripts mount, and they wait for it (Ask 23): it is prefetched below,
+// not linked, so it never holds up the channel's first paint. Every other chat stylesheet comes with the channel.
+const BOX_ONLY = ['/shared/ov-composer.css'];
+for (const c of chatUI.css.filter((x) => !BOX_ONLY.includes(x))) assert.ok(reg.features.channel.css.includes(c), `the channel carries chat's stylesheet ${c} from the first paint`);
+for (const c of BOX_ONLY) assert.ok(chatUI.css.includes(c) && !reg.features.channel.css.includes(c), `${c} is chat's, not the channel's first paint`);
 assert.ok(reg.features.channel.css.indexOf(chatUI.css[0]) < reg.features.channel.css.indexOf('/css/features/channel.css'), "chat's stylesheets keep their place before the channel's");
 
 // The first response: no chat script runs; each is prefetched by its hash; the manifest gives the runtime the same hashes.
 const assets = require('../server/web/assets');
 assets.setSharedDir(require('openvibe-shared/files').dir);   // as server/index.js does: Shared files get their hashes
-const { js } = assets.routeAssets('/@alex');
+const { js, css } = assets.routeAssets('/@alex');
 for (const j of chatUI.js) assert.ok(!js.includes(j), `${j} is not among the scripts the channel runs first`);
 assert.deepStrictEqual(assets.soonScripts('/@alex', js), chatUI.js, 'the soon list is chat, in order');
 assert.deepStrictEqual(assets.soonScripts('/broadcast', assets.routeAssets('/broadcast').js), [], 'a route without soon prefetches nothing');
@@ -39,8 +43,15 @@ for (const j of chatUI.js) {
     assert.ok(html.includes(`<link rel="prefetch" as="script" href="${v}" data-ov-soon>`), `${j} prefetched by its hash`);
     assert.ok(!html.includes(`<script src="${v}" defer`), `${j} not run by the first response`);
 }
+assert.deepStrictEqual(assets.soonStyles('/@alex', css), BOX_ONLY, "the stylesheets chat needs and the channel does not link");
+for (const c of BOX_ONLY) {
+    const v = assets.versioned(c);
+    assert.ok(html.includes(`<link rel="prefetch" as="style" href="${v}" data-ov-soon>`), `${c} prefetched by its hash`);
+    assert.ok(!html.includes(`<link rel="stylesheet" href="${v}"`), `${c} does not block the channel's first paint`);
+}
+assert.deepStrictEqual(assets.soonStyles('/broadcast', assets.routeAssets('/broadcast').css), [], 'a route without soon prefetches no stylesheet');
 const m = assets.manifest();
-for (const j of chatUI.js.filter((x) => x.startsWith('/shared/'))) {
+for (const j of [...chatUI.js, ...BOX_ONLY].filter((x) => x.startsWith('/shared/'))) {
     assert.ok(m[j] && assets.versioned(j) === `${j}?v=${m[j]}`, `the runtime loads ${j} by the hash it was prefetched with (it was fetched bare, twice)`);
 }
 

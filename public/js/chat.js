@@ -3362,7 +3362,11 @@ function _chatEventOf(m) {
         const streamerUsername = meta && typeof meta.username === 'string' && meta.username ? meta.username : null;
         const name = (live && live[1]) || (meta && meta.name) || streamerUsername || 'Someone';
         const key = subject ? `live-subj:${subject}` : streamerUsername ? `live-user:${streamerUsername.toLowerCase()}` : `live-row:${m.id}`;
-        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb: _chatEvThumb(meta && meta.thumb) };
+        const thumb = _chatEvThumb(meta && meta.thumb);
+        // The stream it announced (12-23): Live names its first frame first-<stream id>.jpg; a channel's own row also
+        // carries the stream, a global one does not. Its card asks whether that broadcast is still on.
+        const sid = Number((/\/api\/thumbnails\/first-(\d{1,12})\.jpg$/.exec(thumb || '') || [])[1]) || (!m.is_global && Number(m.stream_id)) || 0;
+        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null };
     }
     const rd = text.match(_CHAT_EV_RUNDOWN_RE);
     if ((meta && meta.rundown_episode) || rd) {
@@ -3392,6 +3396,8 @@ function _chatEvCss() {
     // streamer's picture with the live ring round it, who and what in one line with the time after it, and a small
     // Watch or Read. The whole row opens it (the button's own link is stretched over the card), so the button can be
     // small without being hard to hit; the link's own menu copies its address.
+    // 12-23 (the owner at 1280 px: names cut to "i…", "T…"): the name comes first, on its own line the card's width,
+    // with "is live" (or "stream ended") and the time small under it; the picture gives way under 380 px.
     st.textContent = `.chat-msg.system.chat-ev,.chat-msg.system.chat-ev *{font-style:normal}
 .chat-ev{--ev:var(--accent,#3b82f6);--ev-ink:var(--on-accent,#fff);container-type:inline-size;position:relative;flex-shrink:0;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:0 8px;min-height:36px;margin:6px 0;padding:3px 5px 3px 4px;border-radius:999px;border:1px solid color-mix(in srgb,var(--ev) 26%,transparent);background:linear-gradient(90deg,color-mix(in srgb,var(--ev) 13%,transparent),color-mix(in srgb,var(--ev) 3%,transparent) 75%);color:var(--text-secondary,#a8b3c4);font-size:.84rem;line-height:1.3;transition:border-color .15s ease,background-color .15s ease}
 .chat-ev:hover{border-color:color-mix(in srgb,var(--ev) 55%,transparent)}
@@ -3423,8 +3429,22 @@ html[data-ov-motion=off] .chat-ev--fresh .chat-ev-icon::after{animation:none;opa
 .chat-ev-cta i{font-size:.68rem}
 .chat-ev:hover .chat-ev-cta{filter:brightness(1.1)}.chat-ev:active .chat-ev-cta{transform:scale(.95)}
 .chat-ev-cta:focus-visible{outline:2px solid var(--ev);outline-offset:2px}
+.chat-ev-cta[hidden]{display:none}
+.chat-ev--asking .chat-ev-cta{opacity:0}
+.chat-ev--live.chat-ev--over{--ev:var(--text-muted,#7d8aa0);--ev-ink:var(--text-primary,#e6edf7)}
+.chat-ev--over .chat-ev-what{color:var(--text-muted,#7d8aa0)}
+.chat-ev-replay{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:0 11px;border-radius:999px;border:1px solid var(--border,#1f2d47);background:var(--bg-card,transparent);color:var(--text-primary,#e6edf7);font-weight:700;font-size:.75rem;text-decoration:none;white-space:nowrap}
+.chat-ev-replay::after{content:'';position:absolute;inset:-4px 0}
+.chat-ev-replay i{font-size:.68rem}
+.chat-ev-replay:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:2px}
 @container (max-width:230px){.chat-ev-cta{padding:0;width:28px;justify-content:center;font-size:0}.chat-ev-cta i{font-size:.7rem}.chat-ev-meta{display:none}.chat-ev-thumb{display:none}}
 .chat-ev--here{grid-template-columns:auto minmax(0,1fr);min-height:30px}.chat-ev--here .chat-ev-icon{width:22px;height:22px}
+.chat-ev--live .chat-ev-line{flex-wrap:wrap}.chat-ev--live .chat-ev-line b{flex:1 1 100%}
+.chat-ev--live .chat-ev-what,.chat-ev--live .chat-ev-meta{font-size:.72rem;line-height:1.25;color:var(--text-secondary,#a8b3c4)}
+.chat-ev--live .chat-ev-meta{display:inline;margin-left:0}.chat-ev--live .chat-ev-what+.chat-ev-meta::before{content:'· '}
+.chat-ev--over:not(:has(.chat-ev-replay)){grid-template-columns:auto minmax(0,1fr)}.chat-ev--over .chat-ev-acts:not(:has(.chat-ev-replay)){display:none}
+@container (max-width:380px){.chat-ev--live .chat-ev-thumb{display:none}}
+@container (max-width:230px){.chat-ev-replay{padding:0;width:28px;justify-content:center;font-size:0}.chat-ev-replay i{font-size:.7rem}.chat-ev--over:has(.chat-ev-replay) .chat-ev-meta{display:none}}
 
 .chat-ev--pic{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;align-items:center;margin:6px 0;padding:6px;border-radius:14px;position:relative;flex-shrink:0;min-height:0}
 .chat-ev-pic{position:relative;display:block;width:128px;aspect-ratio:16/9;border-radius:9px;overflow:hidden;background:color-mix(in srgb,var(--ev) 14%,var(--bg-tertiary,#151c28));flex:none}
@@ -3475,6 +3495,93 @@ function _chatEvFreshen(el, at) {
     clearTimeout(el._ovFresh);
     el.classList.toggle('chat-ev--fresh', left > 0);
     if (left > 0) el._ovFresh = setTimeout(() => el.classList.remove('chat-ev--fresh'), left);
+}
+/* Is the stream a go-live card announced still on (12-23, the owner on a channel's chat: lines from 10:50 and 11:52
+ * still had a red Watch hours later)? Each card names its stream; the page asks GET /api/streams/states for all of
+ * them at once, a line loaded from history the same as a new one. An ended one loses Watch, says "stream ended" and
+ * offers its public recording when there is one. A failed read changes nothing (Watch stays) and is asked again;
+ * an answer that comes late lands on whatever card names that stream then, never on one a fold moved on. */
+const _chatEvStates = new Map();   // stream id → { live, vod_id, settled }
+const _chatEvAskedAt = new Map();  // stream id → when it was last asked
+const _chatEvAsking = new Set();   // stream ids in flight
+const _CHAT_EV_RECHECK_MS = 2 * 60 * 1000;
+// A read slower than this counts as failed: the card stops waiting (Watch shows) and the stream is asked again. Without
+// it a Live that was slow to answer kept a live stream's Watch hidden for as long as the request stayed open.
+const _CHAT_EV_READ_MS = 6000;
+let _chatEvAskT = null, _chatEvRecheckT = null;
+function _chatEvApply(el, st) {
+    const over = !!st && st.live === false;
+    el.classList.remove('chat-ev--asking');
+    el.classList.toggle('chat-ev--over', over);
+    if (over) { clearTimeout(el._ovFresh); el.classList.remove('chat-ev--fresh'); }
+    const what = el.querySelector('.chat-ev-what');
+    if (what) what.textContent = over ? 'stream ended' : 'is live';
+    const cta = el.querySelector('.chat-ev-cta');
+    if (cta) cta.hidden = over;
+    let replay = el.querySelector('.chat-ev-replay');
+    const vodId = over ? Number(st.vod_id) : 0;
+    if (!(Number.isSafeInteger(vodId) && vodId > 0)) { if (replay) replay.remove(); return; }
+    if (!replay) {
+        replay = document.createElement('a');
+        replay.className = 'chat-ev-replay';
+        replay.innerHTML = '<i class="fa-solid fa-film" aria-hidden="true"></i> Replay';
+        const acts = el.querySelector('.chat-ev-acts');
+        if (acts) acts.appendChild(replay);
+    }
+    // Recordings play on OpenVibe.Video: a plain link off Live (public/js/app.js videoHref), no SPA navigation.
+    replay.href = videoHref('vod', vodId);
+    const who = el.querySelector('.chat-ev-line b');
+    replay.setAttribute('aria-label', who && who.textContent ? `Watch the replay of ${who.textContent}'s stream` : 'Watch the replay');
+}
+/** Point a card at its stream (or at none) and ask about it. */
+function _chatEvTrack(el, sid) {
+    if (!sid) { delete el.dataset.evStream; _chatEvApply(el, null); return; }
+    el.dataset.evStream = String(sid);
+    const st = _chatEvStates.get(sid);
+    _chatEvApply(el, st || null);
+    if (!st) el.classList.add('chat-ev--asking');
+    if (!st || !st.settled) _chatEvAsk(250);
+}
+function _chatEvAsk(wait) {
+    if (_chatEvAskT) return;
+    _chatEvAskT = setTimeout(_chatEvAskNow, wait);
+}
+function _chatEvAskNow() {
+    _chatEvAskT = null;
+    clearTimeout(_chatEvRecheckT); _chatEvRecheckT = null;
+    const now = Date.now();
+    const want = new Set(), open = new Set();
+    for (const el of document.querySelectorAll('.chat-ev--live[data-ev-stream]')) {
+        const sid = Number(el.dataset.evStream);
+        const st = _chatEvStates.get(sid);
+        if (st && st.settled) continue;
+        open.add(sid);
+        if (_chatEvAsking.has(sid)) continue;
+        // Known once: asked again every two minutes until settled, and not while the tab is hidden.
+        if (st && (document.hidden || now - (_chatEvAskedAt.get(sid) || 0) < _CHAT_EV_RECHECK_MS - 1000)) continue;
+        want.add(sid);
+    }
+    if (open.size) _chatEvRecheckT = setTimeout(() => _chatEvAsk(0), _CHAT_EV_RECHECK_MS);
+    const ids = [...want];
+    for (let i = 0; i < ids.length; i += 24) _chatEvRead(ids.slice(i, i + 24));
+}
+async function _chatEvRead(ids) {
+    for (const sid of ids) { _chatEvAsking.add(sid); _chatEvAskedAt.set(sid, Date.now()); }
+    let got = null;
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const limit = ctl ? setTimeout(() => ctl.abort(), _CHAT_EV_READ_MS) : null;
+    try {
+        const r = await fetch(`/api/streams/states?ids=${ids.join(',')}`, { credentials: 'same-origin', ...(ctl ? { signal: ctl.signal } : {}) });
+        if (r.ok) { const d = await r.json(); if (d && d.streams && typeof d.streams === 'object') got = d.streams; }
+    } catch { /* not known this time (failed, or past the time limit) */ } finally { clearTimeout(limit); }
+    for (const sid of ids) {
+        _chatEvAsking.delete(sid);
+        // A stream the site does not know is left as it was, and not asked about again.
+        const one = got && got[sid];
+        const st = !got ? null : one ? { live: one.live !== false, vod_id: one.vod_id || null, settled: one.live === false && !!one.settled } : { live: true, vod_id: null, settled: true };
+        if (st) _chatEvStates.set(sid, st);
+        for (const el of document.querySelectorAll(`.chat-ev--live[data-ev-stream="${sid}"]`)) _chatEvApply(el, st || _chatEvStates.get(sid) || null);
+    }
 }
 /* A saved broadcast as a picture card (12-15, the owner: "add thumbnails to these and other info maybe", "the design/
    styling of these is messed up … could be sized better and maybe full width even which would allow a bit bigger
@@ -3651,6 +3758,8 @@ function renderChatEventCard(ev, opts = {}) {
             }
             const faceEl = recent.querySelector('.chat-ev-face');
             if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
+            // The newer announcement's stream is the one the card is about now (an ended first one must not hide Watch).
+            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId);
             }
             return;
         }
@@ -3755,6 +3864,7 @@ function renderChatEventCard(ev, opts = {}) {
     if (here) el.append(icon, body);
     else el.append(icon, body, acts);
     container.appendChild(el);
+    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId);
     if (!_loadingHistory) {
         if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
         if (typeof queueFullscreenChatEntry === 'function') {
@@ -6391,11 +6501,10 @@ function updateTabViewerCount(streamId, count) {
     if (!streamId) return;
     const tab = document.querySelector(`.live-tab[data-stream-id="${streamId}"]`);
     if (!tab) return;
-    const badge = tab.querySelector('.live-tab-viewers');
-    if (badge) {
-        // Update just the number, keep the icon
-        badge.innerHTML = `<i class="fa-solid fa-user-group"></i> ${count}`;
-    }
+    // Chat counts OpenVibe's people only; the tab's number also has the restreams and the counted AI viewers
+    // (data-rest, app-channel.js), and its "· N AI" note stays.
+    const n = tab.querySelector('.live-tab-viewers .live-tab-n');
+    if (n) n.textContent = String(Math.max(0, Number(count) || 0) + (Number(tab.dataset.rest) || 0));
 }
 
 function viewProfile(username) {

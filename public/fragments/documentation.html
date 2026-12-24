@@ -541,14 +541,14 @@ while True:
 </table>
 
 <h3>Buying Vibes &amp; subscriptions &mdash; <code>/api/payments</code></h3>
-<p>Real-money purchases via <strong>Stripe, PayPal, crypto (NOWPayments) or PowerChat</strong>. Off by default (<code>payments_enabled</code>). Since 2026-10-17 <strong>OpenVibe.Billing</strong> (<code>billing.openvibe.network</code>) is the ledger: these endpoints create the purchase or subscription there, the provider's webhook settles it there, once, and Live keeps no money record of its own.</p>
+<p>Real-money purchases via <strong>Stripe, PayPal, crypto (NOWPayments) or PowerChat</strong>. Off by default (<code>payments_enabled</code>). Since 2026-10-17 <strong>OpenVibe.Billing</strong> (<code>billing.openvibe.network</code>) is the ledger: these endpoints create the purchase or subscription there, the provider's webhook settles it there, once, and Live keeps no money record of its own. While Billing takes no payments (<code>payments.open</code> is <code>false</code> in <code>/api/payments/config</code>), every request here that would take money answers <code>409 payments_closed</code> with the reason in <code>payments</code>. Spending Vibes still works.</p>
 <table class="doc-table" tabindex="0">
 <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td>GET</td><td>/api/payments/config</td><td>No</td><td>Live providers + pricing: <code>packages</code>, <code>cashoutBucksPerUsd</code> (100), <code>minPurchaseBucks</code>, <code>subPriceUsd</code></td></tr>
 <tr><td>POST</td><td>/api/payments/bucks/checkout</td><td>Yes</td><td>Buy bucks (USD derived from volume tiers). Body: <code>provider, bucks</code> returns <code>{ url }</code> hosted checkout</td></tr>
-<tr><td>POST</td><td>/api/payments/subscribe</td><td>Yes</td><td>Subscribe to a channel. Body: <code>provider</code> (<code>stripe</code>|<code>bucks</code>), <code>streamer</code></td></tr>
-<tr><td>GET</td><td>/api/payments/subscriptions/mine &middot; /channel/:username</td><td>Yes/Opt</td><td>My subs / am-I-subscribed + count + price</td></tr>
+<tr><td>POST</td><td>/api/payments/subscribe</td><td>Yes</td><td>Subscribe to a channel. Body: <code>provider</code> (<code>stripe</code>|<code>bucks</code>), <code>streamer</code>, optional <code>price_cents</code> (the price you were shown: 409 when Billing charges another) and <code>total_cents</code> (the full amount you were shown, a site-routed PowerChat fee included: 409 when Billing's checkout asks another). With Vibes the confirmed price is the debit. <code>powerchat</code> is the channel's own PowerChat only (409 <code>route_unavailable</code> without it), <code>powerchat_site</code> OpenVibe's. 503 while Billing's price cannot be confirmed; 409 <code>not_sold</code> while the channel's tier 1 is archived</td></tr>
+<tr><td>GET</td><td>/api/payments/subscriptions/mine &middot; /channel/:username</td><td>Yes/Opt</td><td>My subs / am-I-subscribed + count + price (<code>priceConfirmed</code> false: a fallback to show, not to buy at; <code>notSold</code>: not for sale; <code>memberPriceCents</code>: a member's own price, the one Billing renews them at; <code>powerchat.feePct</code> is Billing's site-route fee when <code>feeConfirmed</code>)</td></tr>
 <tr><td>POST</td><td>/api/payments/subscriptions/:id/cancel</td><td>Yes</td><td>Cancel (Stripe at period end; bucks immediate)</td></tr>
 <tr><td>POST/ALL</td><td>/api/payments/webhook/{stripe,paypal,crypto}</td><td>No</td><td><code>410 Gone</code> with <code>webhook_url</code>: providers deliver to OpenVibe.Billing (<code>https://billing.openvibe.network/webhooks/{stripe,paypal,ccbill,nowpayments}</code>)</td></tr>
 </tbody>
@@ -847,7 +847,7 @@ https://www.101soundboards.com/sounds/12345 150p 2</code></pre>
 <!-- ═══════════════════════════════════════════════════════════ -->
 <div class="doc-tab-content" data-doc-tab="vods" style="display:none">
 <h2>7. VODS, CLIPS &amp; PASTES</h2>
-<p>Recording mode is per slot: <code>vod</code> (kept + browsable), <code>clips_only</code> (ephemeral &mdash; recorded only to source live clips, deleted on stream end), or <code>none</code>. <strong>RTMP</strong> streams record losslessly to fragmented <code>.mp4</code> (H.264/AAC); WebRTC/jsmpeg record to <code>.webm</code>. New-VOD and new-clip visibility follow the slot's <code>default_vod_visibility</code> / <code>default_clip_visibility</code>.</p>
+<p>Recording mode is per slot: <code>vod</code> (kept + browsable), <code>clips_only</code> (ephemeral &mdash; recorded only to source live clips, deleted on stream end), or <code>none</code>. <strong>RTMP</strong> streams record losslessly to fragmented <code>.mp4</code> (H.264/AAC); <strong>JSMPEG</strong> streams are encoded to the same <code>.mp4</code> from their first picture or sound; WebRTC records to <code>.webm</code>. New-VOD and new-clip visibility follow the slot's <code>default_vod_visibility</code> / <code>default_clip_visibility</code>.</p>
 <h3>VODs — <code>/api/vods</code></h3>
 <table class="doc-table" tabindex="0">
 <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Notes</th></tr></thead>

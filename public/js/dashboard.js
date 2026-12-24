@@ -102,7 +102,7 @@ window.switchDashTab = switchDashTab;
 
 // Per-tab loaders (guarded so a missing fn never breaks the tab).
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
-window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
+window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadAiRemovalStatus'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
 window._dashTabLoaders.chatai = () => { _call('loadAiViewers'); loadDashVibe(); };
 window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); };
 
@@ -612,8 +612,9 @@ function showEndpointInfo(stream) {
 
     let info = '';
     if (proto === 'jsmpeg') {
-            const vp = stream.endpoint?.videoPort || stream.endpoint?.video_port || 9710;
-        info = `Protocol: JSMPEG\n\nFFmpeg command:\nffmpeg -i <source> \\\n  -f mpegts \\\n  -codec:v mpeg1video -b:v 800k -r 24 \\\n  -codec:a mp2 -ar 44100 -ac 1 -b:a 64k \\\n  http://${host}:${vp}/stream_key`;
+        const vp = stream.endpoint?.videoPort || stream.endpoint?.video_port || 9710;
+        const server = stream.endpoint?.wsUrl ? stream.endpoint.wsUrl.replace(/^ws/, 'http') : `http://${host}:${vp}`;
+        info = `Protocol: JSMPEG\n\nFFmpeg command:\nffmpeg -i <source> \\\n  -f mpegts \\\n  -codec:v mpeg1video -b:v 800k -r 24 \\\n  -codec:a mp2 -ar 44100 -ac 1 -b:a 64k \\\n  ${server}/stream_key`;
     } else if (proto === 'webrtc') {
         info = `Protocol: WebRTC\n\nUse the browser "Start Broadcasting" feature.\nYour webcam/screen will be shared via Mediasoup SFU.`;
     } else if (proto === 'rtmp') {
@@ -1047,6 +1048,64 @@ async function saveAiDerivationSetting(box) {
     } catch (e) {
         box.checked = !on;
         toast(e.message || 'Save failed', 'error');
+    }
+}
+
+/* "Remove what's already there": the AI clips of my streams, through OpenVibe.Media like a normal delete
+   (/api/clips/my-stream/ai-removal). It says how many and asks once; the run goes on on the server, and coming back
+   (a reload, another tab) shows its count again. Clips a person made stay. */
+let _aiRemovalTimer = null;
+function _aiRemovalShow(run) {
+    const status = document.getElementById('dash-ai-remove-status');
+    const btn = document.getElementById('dash-ai-remove');
+    if (!status || !btn) return false;
+    const n = (k) => Number(run && run[k]) || 0;
+    const clips = (x) => `${x} AI clip${x === 1 ? '' : 's'}`;
+    const running = !!run && run.state === 'running';
+    btn.disabled = running;
+    if (!run) status.textContent = '';
+    else if (running) status.textContent = run.total == null ? 'Finding the AI clips…' : `Removing… ${n('removed') + n('kept') + n('failed')} of ${run.total}`;
+    else if (run.state === 'failed') status.textContent = `${n('removed') ? `Removed ${clips(n('removed'))}. ` : ''}${run.error || 'Stopped.'}`;
+    else status.textContent = `Removed ${clips(n('removed'))}.${n('failed') ? ` ${n('failed')} could not be removed just now: press again to try them again.` : ''}`;
+    return running;
+}
+async function loadAiRemovalStatus() {
+    clearTimeout(_aiRemovalTimer);
+    const me = currentUser && currentUser.id;
+    try {
+        const data = await api('/clips/my-stream/ai-removal');
+        if (!currentUser || currentUser.id !== me) return;
+        if (_aiRemovalShow(data && data.run)) { _aiRemovalTimer = setTimeout(loadAiRemovalStatus, 1500); return; }
+        if (data && data.run) {
+            loadDashAiMomentsCount();
+            if (document.getElementById('dash-ai-clips')?.childElementCount) loadDashAiClips();
+        }
+    } catch {
+        // A channel-less account, or the status could not be read: no status line, and the button stays usable.
+        const btn = document.getElementById('dash-ai-remove');
+        if (btn) btn.disabled = false;
+    }
+}
+async function removeAiClipsAlreadyMade(btn) {
+    if (!currentUser || btn.disabled) return;
+    const me = currentUser.id;
+    let following = false;   // the status line owns the button from here on
+    btn.disabled = true;
+    try {
+        const data = await api('/clips/my-stream/ai-removal?count=1');
+        if (data.run && data.run.state === 'running') { following = true; loadAiRemovalStatus(); return; }
+        const n = Number(data.count) || 0;
+        if (!n) { toast('There are no AI clips of your streams to remove', 'info'); return; }
+        if (!confirm(`Remove ${n} AI clip${n === 1 ? '' : 's'} cut from your streams? They go for good, with their pages. Clips people made stay.`)) return;
+        if (!currentUser || currentUser.id !== me) return;
+        const out = await api('/clips/my-stream/ai-removal', { method: 'POST', headers: { 'X-OV-Expected-Account': String(me) } });
+        following = true;
+        _aiRemovalShow(out && out.run);
+        loadAiRemovalStatus();
+    } catch (e) {
+        toast(e.message || 'Could not remove the AI clips', 'error');
+    } finally {
+        if (!following) btn.disabled = false;
     }
 }
 

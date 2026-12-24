@@ -888,6 +888,25 @@ function _wsRenderPanel() {
                     <div class="bc-ws-slot-settings-inner"><div id="bc-ws-aiv" data-ms="${ms.id}"><span class="muted">Loading…</span></div></div>
                 </details>
 
+                <!-- Who finds this stream (migration 0078) -->
+                <details class="gl-fold">
+                    <summary><i class="fa-solid fa-eye" aria-hidden="true"></i><span class="bc-sum-title">Who finds it</span><small class="bc-sum-val" id="gl-listed-sum">${_glListedSummary(ms)}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
+                    <div class="bc-ws-slot-settings-inner">
+                        <div class="bc-ws-row">
+                            <div class="form-group" style="flex:1">
+                                <label class="bc-toggle-label">
+                                    <input type="checkbox" id="bc-ws-unlisted" ${ms.unlisted ? 'checked' : ''}
+                                        onchange="_wsSlotSettingChanged()">
+                                    Unlisted
+                                </label>
+                                <p class="muted" style="font-size:0.78rem;margin:4px 0 0">
+                                    Only people with the link can watch: <strong>${esc(location.host)}/@${esc((currentUser && currentUser.username) || '')}/${esc(ms.slug || String(ms.id))}</strong>. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                </details>
+
                 <!-- VOD / Clips Settings -->
                 <details class="gl-fold">
                     <summary><i class="fa-solid fa-film" aria-hidden="true"></i><span class="bc-sum-title">Recording</span><small class="bc-sum-val" id="gl-rec-sum">${_glRecSummary(ms)}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
@@ -1062,7 +1081,7 @@ function _wsRenderOpenreRecording(ms) {
     const vis = r.visibility && !limited ? ` <span class="muted">VOD visibility: ${esc(r.visibility)}.</span>` : '';
     const protocolNote = limited
         ? '<p class="muted">JSMPEG is live-only on OpenRe.Stream. Use RTMP or WebRTC to record clips or a replay.</p>'
-        : _wsState.openreJsmpegUrl ? '<p class="muted">JSMPEG is live-only; recording applies to RTMP and WebRTC.</p>' : '';
+        : _wsState.openreJsmpegUrl ? '<p class="muted">JSMPEG is live-only on OpenRe.Stream; recording there applies to RTMP and WebRTC.</p>' : '';
     return `
                         <div class="bc-ws-row" id="bc-ws-openre-recording">
                             <div class="form-group" style="flex:1">
@@ -1104,6 +1123,8 @@ function _glRecSummary(ms) {
     return `VODs ${vis}${ms.slot_clip_recording_enabled === 0 ? ' · no clips' : ' · clips on'}`;
 }
 
+function _glListedSummary(ms) { return ms.unlisted ? 'Unlisted, link only' : 'Everybody'; }
+
 function _glWeatherSummary(ms) {
     if (ms.weather_detail === 'off') return 'Off';
     return ms.weather_zip ? esc(ms.weather_zip) : 'No place set';
@@ -1120,6 +1141,7 @@ function _glSyncSummaries() {
     const howIcon = document.querySelector('#gl-how > summary > i:first-child');
     if (howIcon) howIcon.className = `fa-solid fa-${_glMethodIcon(method, mode)}`;
     set('gl-rec-sum', _glRecSummary(ms));
+    set('gl-listed-sum', _glListedSummary(ms));
     set('gl-weather-sum', _glWeatherSummary(ms));
     const pc = document.getElementById('bc-ws-powerchat-relay');
     if (pc) set('gl-pc-sum', pc.checked ? 'Relaying chat' : 'Not relaying');
@@ -3700,6 +3722,7 @@ async function _wsSaveAll() {
             slot_vod_recording_enabled: ms.slot_vod_recording_enabled !== undefined ? ms.slot_vod_recording_enabled : 1,
             slot_clip_recording_enabled: ms.slot_clip_recording_enabled !== undefined ? ms.slot_clip_recording_enabled : 1,
             slot_clip_notify_enabled: ms.slot_clip_notify_enabled !== undefined ? ms.slot_clip_notify_enabled : 1,
+            unlisted: !!ms.unlisted,
             slot_powerchat_relay: ms.slot_powerchat_relay !== undefined ? ms.slot_powerchat_relay : 1,
             slot_powerchat_count_rs_views: ms.slot_powerchat_count_rs_views !== undefined ? ms.slot_powerchat_count_rs_views : 1,
             weather_zip: ms.weather_zip || null,
@@ -3857,6 +3880,7 @@ function _wsSlotSettingChanged() {
     { const el = document.getElementById('bc-ws-vod-recording'); if (el) ms.slot_vod_recording_enabled = el.checked ? 1 : 0; }
     { const el = document.getElementById('bc-ws-clip-recording'); if (el) ms.slot_clip_recording_enabled = el.checked ? 1 : 0; }
     ms.slot_clip_notify_enabled = document.getElementById('bc-ws-clip-notify')?.checked ? 1 : 0;
+    { const el = document.getElementById('bc-ws-unlisted'); if (el) ms.unlisted = el.checked; }
     { const pc = document.getElementById('bc-ws-powerchat-relay'); if (pc) ms.slot_powerchat_relay = pc.checked ? 1 : 0; }
     { const pv = document.getElementById('bc-ws-powerchat-rs-views'); if (pv) ms.slot_powerchat_count_rs_views = pv.checked ? 1 : 0; }
     ms.weather_zip = document.getElementById('bc-ws-weather-zip')?.value.trim() || null;

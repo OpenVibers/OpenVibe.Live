@@ -329,6 +329,12 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.ok(head(html).includes('<link rel="modulepreload" href="/js/vendor/mediasoup-client-3.18.7.min.js">'), 'a live WebRTC channel preloads its player');
         assert.ok(!head(html).includes('hls-1.7.4'), 'and not the HLS one');
         assert.match((await get('/sitemap.xml')).body, /<video:live>yes<\/video:live>/);
+        // An unlisted slot (migration 0078) is on no list: the sitemap reads the listed streams only.
+        const hiddenSlot = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, unlisted, created_at, updated_at) VALUES (6, 'quiet', 'Quiet', 'webrtc', 'seo-ssr-unlisted-key', true, ov_now(), ov_now()) RETURNING id")).lastInsertRowid);
+        await db.run('UPDATE streams SET managed_stream_id = ? WHERE user_id = 6 AND is_live = 1', [hiddenSlot]);
+        assert.ok(!(await get('/sitemap.xml')).body.includes('<video:live>'), 'an unlisted live stream is absent from the sitemap');
+        await db.run('UPDATE streams SET managed_stream_id = NULL WHERE user_id = 6');
+        await db.run('DELETE FROM managed_streams WHERE id = ?', [hiddenSlot]);
         await db.run('UPDATE streams SET is_live = 0, ended_at = ov_now() WHERE user_id = 6');
         const ended = (await get('/@carol')).body;
         assert.ok(!ldOf(ended).some((n) => n['@type'] === 'VideoObject'), 'ended stream is absent even when the live page was cached');

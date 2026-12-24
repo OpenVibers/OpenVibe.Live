@@ -171,7 +171,7 @@ function sendSitemap(res, xml) {
 }
 async function sitemapHandler(req, res) {
     for (let attempt = 0; attempt < SITEMAP_REBUILD_TRIES; attempt++) {
-        const liveStreams = await db.getLiveStreams();
+        const liveStreams = await db.getListedStreams();
         const liveSignature = liveStreams.filter(s => s && s.is_live && !s.is_nsfw).map(s => `${s.id}:${s.started_at}`).sort().join('|');
         const epoch = _sitemapEpoch;
         const cached = _sitemap && _sitemapCachedEpoch === epoch ? _sitemap : null;
