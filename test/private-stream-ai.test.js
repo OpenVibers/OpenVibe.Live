@@ -206,6 +206,46 @@ const db = require('../server/db/database');
         assert.deepStrictEqual(JSON.parse((await get('/api/chat-ai/timeline/erin')).text).sessions, []);
     } finally { Date.now = realNow; down = false; }
 
+    // A late fresh answer stays its own (review of f14598a8, point 2). A link reader's lookup (recap.js notStricterAtMedia
+    // asks fresh) reads the slot while it is listed and is held there; the owner unlists it, which forgets the kept answer;
+    // a stranger's refresh fails. The held lookup then finishes: what it read before the switch must not become the
+    // answer strangers are given for the next minute.
+    const lateSlot = Number((await db.run("INSERT INTO managed_streams (user_id, slug, title, protocol, stream_key, created_at, updated_at) VALUES (61, 'late', 'late', 'webrtc', ?, ov_now(), ov_now()) RETURNING id",
+        ['61late'.padEnd(40, 'a')])).lastInsertRowid);
+    await db.run('UPDATE streams SET managed_stream_id = ? WHERE id = ?', [lateSlot, ids.never]);
+    hidden._reset();
+    assert.strictEqual(await said(ids.never), true, 'listed: its words are shown');
+    const realAll = db.all;
+    let hold = null, reached = null;
+    const held = new Promise((r) => { reached = r; });
+    db.all = async (sql, params) => {
+        const out = await realAll(sql, params);
+        if (hold && /kept_unlisted/.test(sql)) { const wait = hold; hold = null; reached(); await wait; }
+        return out;
+    };
+    let release;
+    hold = new Promise((r) => { release = r; });
+    try {
+        const linkReader = hidden.forUser(61, { fresh: true });
+        await held;   // it has read the slot as listed
+        await db.updateManagedStream(lateSlot, 61, { unlisted: true });
+        await require('../server/streaming/unlisted').changed(await db.getManagedStreamById(lateSlot));
+        down = true;
+        assert.strictEqual(await said(ids.never), false, 'the stranger\'s refresh fails: nothing');
+        down = false;
+        release();
+        assert.strictEqual((await linkReader).hidden.has(ids.never), false, 'the held lookup answers what it read, to its own reader');
+        assert.strictEqual(await said(ids.never), false, 'the next stranger is not admitted by the late answer');
+        assert.strictEqual(await said(ids.never), false, 'nor the one after');
+        assert.strictEqual(await hidden.isHidden(ids.never), true);
+    } finally {
+        db.all = realAll; down = false; if (release) release();
+        await db.run('UPDATE streams SET managed_stream_id = NULL, kept_unlisted = false WHERE id = ?', [ids.never]);
+        await db.run('DELETE FROM managed_streams WHERE id = ?', [lateSlot]);
+        hidden._reset();
+    }
+    assert.strictEqual(await said(ids.never), true, 'listed again: shown');
+
     // More recordings than 10,000: the last one is read like the first (point 4).
     await db.getDb().prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
         VALUES (62, 'gale', 'Gale', 'gale@x', 'x', 'streamer', '2025-01-01 00:00:00'), (63, 'hale', 'Hale', 'hale@x', 'x', 'streamer', '2025-01-01 00:00:00')`).run();

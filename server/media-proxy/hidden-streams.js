@@ -15,7 +15,7 @@
  *
  * Hidden: its slot is unlisted (migration 0078), live or over; the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
  * is gone. A stream that never had a recording is as public as it was, and one that is live now is being watched.
- * Answers are kept 60 s per person (not for a `fresh` ask: a reader let in by link or by name). When Media does not answer, the person's streams tell nothing until it does: an
+ * Answers are kept 60 s per person (a `fresh` ask, for a reader let in by link or by name, neither uses nor keeps one). When Media does not answer, the person's streams tell nothing until it does: an
  * older answer is not served again, since a recording may have gone private since (2026-12-23 review).
  */
 const db = require('../db/database');
@@ -72,17 +72,16 @@ async function read(userId) {
 /**
  * `fresh`: Media is asked now, neither a kept answer nor one already on its way is used (that ask began before this one).
  * For a reader let in by link or by name: a kept answer is up to 60 s old, and the recording may have gone Only me in
- * between (review of a8f6c8c1, point 5). The answer it gets is kept for the others.
+ * between (review of a8f6c8c1, point 5). The answer it gets is its reader's alone, never kept: it may have read the slot
+ * or Media before a switch that forgot the kept answer, and written into the entry made after it, it served that
+ * stale "listed" to strangers for a minute (review of f14598a8, point 2).
  */
 async function forUser(userId, { fresh = false } = {}) {
     const uid = idOf(userId);
     if (!uid) return { hidden: new Set(), audiences: new Map(), complete: false };
     if (fresh) {
-        const startedAt = Date.now();
         let got;
         try { got = await read(uid); } catch { return { hidden: new Set(), audiences: new Map(), complete: false }; }
-        const entry = kept.get(uid);
-        if (entry && entry.at <= startedAt) { entry.value = got.hidden; entry.audiences = got.audiences; entry.at = startedAt; }
         return { hidden: got.hidden, audiences: got.audiences, complete: true };
     }
     let entry = kept.get(uid);
