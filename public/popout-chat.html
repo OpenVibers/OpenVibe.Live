@@ -234,6 +234,8 @@
     let channelName = null;       // streamer username
     let channelUserId = null;     // resolved streamer user id
     let pinnedStreamId = null;    // requested stream id (only honored while it's live)
+    // The slot's name (?slot=), from a page at /@name/<slot>: a named unlisted stream is found by it only, not by its number.
+    const pinnedSlot = String(params.get('slot') || '').slice(0, 80) || null;
     let activeStreamId = null;    // stream id the chat is currently joined to (null = channel chat)
 
     (function parseUrl() {
@@ -256,7 +258,7 @@
 
     function prettyPath() {
         if (mode !== 'channel' || !channelName) return '/popout/global';
-        return '/popout/' + encodeURIComponent(channelName) + (activeStreamId ? '/' + activeStreamId : '');
+        return '/popout/' + encodeURIComponent(channelName) + (activeStreamId ? '/' + activeStreamId : '') + (pinnedSlot ? '?slot=' + encodeURIComponent(pinnedSlot) : '');
     }
     // Keep the address bar honest without polluting history — swaps replace, they
     // don't stack, so Back still leaves the popout instead of replaying old streams.
@@ -346,7 +348,10 @@
     }
 
     async function fetchLiveState() {
-        const r = await fetch(`/api/streams/channel/${encodeURIComponent(channelName)}/live${pinnedStreamId ? `?stream=${pinnedStreamId}` : ''}`);
+        const ask = new URLSearchParams();
+        if (pinnedStreamId) ask.set('stream', String(pinnedStreamId));
+        if (pinnedSlot) ask.set('slot', pinnedSlot);
+        const r = await fetch(`/api/streams/channel/${encodeURIComponent(channelName)}/live${ask.toString() ? `?${ask}` : ''}`);
         if (!r.ok) throw new Error('channel lookup failed');
         const data = await r.json();
         if (data.channel) {
@@ -397,7 +402,7 @@
             try {
                 // Legacy ?stream=<id> URLs carry no username — resolve it from the stream.
                 if (!channelName && pinnedStreamId) {
-                    const r = await fetch(`/api/streams/${pinnedStreamId}`);
+                    const r = await fetch(`/api/streams/${pinnedStreamId}${pinnedSlot ? `?slot=${encodeURIComponent(pinnedSlot)}` : ''}`);
                     if (r.ok) {
                         const s = await r.json();
                         channelName = s.username || (s.stream && s.stream.username) || null;

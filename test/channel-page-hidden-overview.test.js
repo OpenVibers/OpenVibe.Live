@@ -50,7 +50,13 @@ const db = require('../server/db/database');
     assert.ok(!meta.description.includes('PRIVATE MATTERS'), 'nor in the description');
     assert.ok(!meta.snapshot.includes('<h2>AI overview</h2>'));
 
-    await db.upsertStreamerOverview(62, { overview: 'Fern builds furniture.', sources: JSON.stringify({ without: [sid] }) });
+    // Written from public pastes only, as server/ai/ai-analysis.js writes it now (#1866): a row without that mark may
+    // tell of a private paste, so it is withheld too, even when it left the hidden stream out.
+    await db.upsertStreamerOverview(62, { overview: 'Fern builds OLD FURNITURE.', sources: JSON.stringify({ pastes: 1, without: [sid] }) });
+    meta = await read();
+    assert.ok(!meta.snapshot.includes('OLD FURNITURE') && !meta.snapshot.includes('<h2>AI overview</h2>'), 'one not marked public pastes only is withheld');
+
+    await db.upsertStreamerOverview(62, { overview: 'Fern builds furniture.', sources: JSON.stringify({ pastes: 1, public_pastes: true, without: [sid] }) });
     meta = await read();
     assert.ok(meta.snapshot.includes('<h2>AI overview</h2>') && meta.snapshot.includes('Fern builds furniture.'), 'one written without it is shown');
 
