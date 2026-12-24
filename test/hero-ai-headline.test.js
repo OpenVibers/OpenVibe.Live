@@ -34,7 +34,7 @@ const invalid = { slogans: { ...ready.slogans, audiences: [{ bad: true }, '  '],
 const localized = '古いラジオの修理や手作りの望遠鏡で夜空を観ながら仲間と週末の小さな発見を分かち合う人たち';
 const wideAudience = (localized + localized).slice(0, 60);
 const wideQuip = (localized + '。').repeat(4).slice(0, 120);
-const wideActivity = localized.replaceAll('。', '').slice(0, 31);
+const wideActivity = (localized + localized).replaceAll('。', '').slice(0, 60);
 const chatStats = `(() => ['weeklyActive', 'chatMessages'].map(key => {
     const number = document.querySelector('#hero-stats .hero-stat-strip [data-stat="' + key + '"] .hero-stat-num');
     return [number.querySelector('.ovnum-sr')?.textContent ?? number.textContent, number.getAttribute('aria-label')];
@@ -488,12 +488,15 @@ const read = `(() => {
         await db.setSetting('ai_enabled', 'true');
         const revision = Date.now();
         const audiences = ['cedar radio makers', 'fire tower lookouts', 'velvet drum makers', 'coastal field reporters'];
-        await db.setState('home_hero_slogans', JSON.stringify({ updated_at: revision, audiences }));
+        const activities = ["Maker's radio repairs", 'Baker’s café sessions'];
+        await db.setState('home_hero_slogans', JSON.stringify({ updated_at: revision, audiences, activities }));
         await resetPage(390, 844);
         const seededPage = page;
         await openHome('light');
         const seededAudience = await seededPage.evaluate("document.getElementById('hero-rotate').textContent");
         assert.ok(audiences.includes(seededAudience), 'first paint shows the server revision');
+        assert.strictEqual(await seededPage.evaluate("document.getElementById('hero-activity').textContent"),
+            require('../public/js/home-hero-copy').activity(activities, seededAudience), 'first paint keeps the actual saved activity');
         await seededPage.evaluate('heroFixture.initial(' + JSON.stringify({ ...ready, stats: { weeklyActive: null, chatMessages: 0 } }) + ')');
         await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
         assert.deepEqual(await seededPage.evaluate("[document.getElementById('hero-rotate').textContent, _heroSloganView.updatedAt]"), [seededAudience, revision]);

@@ -648,7 +648,7 @@
         const h = host;
         const request = ++h.pollIssued;
         try {
-            const r = await fetch(`/api/streams/${encodeURIComponent(h.streamId)}/pips`, { credentials: 'same-origin' });
+            const r = await fetch(`/api/streams/${encodeURIComponent(h.streamId)}/pips${h.ref ? `?slot=${encodeURIComponent(h.ref)}` : ''}`, { credentials: 'same-origin' });
             if (!r.ok) return;
             const d = await r.json();
             if (host !== h || request < h.pollApplied) return;
@@ -670,7 +670,8 @@
         const pips = Array.isArray(stream.pip_overlays) ? stream.pip_overlays
             : (stream.pip_overlay ? [Object.assign({ source_msid: stream.pip_overlay.source_msid || 0 }, stream.pip_overlay)] : []);
         if (!pips.length) return;   // a slot with no PIPs never polls
-        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, container, overlays: new Map(), gen: ++gen, timer: null, pollIssued: 0, pollApplied: 0 };
+        // ref: the slot's name, which the poll sends (a named unlisted stream's PIPs answer only a read that names it).
+        const h = { streamId: stream.id, slot: stream.managed_stream_id || stream.id, ref: stream.managed_stream_slug || '', container, overlays: new Map(), gen: ++gen, timer: null, pollIssued: 0, pollApplied: 0 };
         host = h;
         await Promise.race([account.load(), new Promise((r) => setTimeout(r, 900))]);
         if (host !== h) return;

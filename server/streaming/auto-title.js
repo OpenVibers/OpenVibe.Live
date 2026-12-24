@@ -91,7 +91,9 @@ async function historyOf({ userId = null, msId = null, limit = 30 }) {
     const n = Math.max(1, Math.min(200, Number(limit) || 30));
     const rows = msId
         ? await db().all('SELECT title, source, created_at, stream_id FROM stream_title_history WHERE managed_stream_id = ? ORDER BY id DESC LIMIT ?', [msId, n])
-        : await db().all('SELECT title, source, created_at, stream_id FROM stream_title_history WHERE user_id = ? ORDER BY id DESC LIMIT ?', [userId, n]);
+        // The channel's titles (public): an unlisted slot's are told to nobody (migration 0078).
+        : await db().all(`SELECT title, source, created_at, stream_id FROM stream_title_history h WHERE user_id = ?
+            AND NOT EXISTS (SELECT 1 FROM managed_streams unl WHERE unl.id = h.managed_stream_id AND unl.unlisted) ORDER BY id DESC LIMIT ?`, [userId, n]);
     return rows.map((r) => ({ title: r.title, source: r.source, at: r.created_at ? `${String(r.created_at).replace(' ', 'T')}Z` : null, stream_id: r.stream_id == null ? null : Number(r.stream_id) }));
 }
 
@@ -217,6 +219,8 @@ async function runFor(stream, deps = {}) {
     const slot = await d.getManagedStreamById(stream.managed_stream_id);
     if (!slot) return 'no-slot';
     if (require('./auto-title-v2-rollout').allows(slot.user_id)) return 'v2-owner';
+    // An unlisted slot (migration 0078): no AI looks at it, and no AI writes its title either.
+    if (slot.unlisted) return 'unlisted';
     const s = await settingsOf(slot.id);
     if (!s.enabled) return 'off';
     const nowMs = Date.now();
@@ -251,6 +255,8 @@ async function runFor(stream, deps = {}) {
     const title = await titleFor({ slot, stream: base, userId: slot.user_id, instructions: s.instructions, start }, ask);
     if (require('./auto-title-v2-rollout').allows(slot.user_id)) return 'v2-owner';
     if (!title) return 'no-title';
+    // Made unlisted while the AI wrote: the title it wrote is not put on (a failed read puts nothing on either).
+    if ((await d.getManagedStreamById(slot.id) || { unlisted: true }).unlisted) return 'unlisted';
     if (!start && similar(title, base.title)) return 'same';
     // The streamer edited while the AI was writing: their title stays (and holds for two intervals from now on).
     const mineNow = await d.get(editSql, [slot.id]);
@@ -267,7 +273,7 @@ async function tick(deps = {}) {
     try {
         const rows = await db().all(`SELECT s.id, s.user_id, s.managed_stream_id, s.title, s.category, s.started_at
             FROM streams s JOIN stream_auto_title a ON a.managed_stream_id = s.managed_stream_id
-            WHERE s.is_live = 1 AND a.enabled = true`);
+            WHERE s.is_live = 1 AND a.enabled = true AND ${db().listedSql('s')}`);
         let n = 0;
         for (const stream of rows || []) {
             try { const r = await runFor(stream, deps); if (r === 'start' || r === 'auto') n++; } catch (err) { console.warn(`[AutoTitle] stream ${stream.id}: ${err.message}`); }
