@@ -1318,6 +1318,8 @@ async function loadExistingStreams(excludeStreamId) {
         _bcLoadHealthSummary(healthStream ? healthStream.id : null).catch(() => {});
         window._bcMyLive = live;
         window._bcMyLoaded = true;
+        // Live on any slot from any device: the Go live AI card is for someone who has never streamed.
+        if (typeof _glAiIntroGone === 'function') _glAiIntroGone();
         _updateBroadcastTopTabs(live.length, live);
         // The slot row marks the live ones from this list (any device), so it redraws when the list changes.
         if (typeof _wsRenderSidebar === 'function') _wsRenderSidebar();

@@ -14,7 +14,7 @@
  */
 const { EventEmitter } = require('events');
 const WebSocket = require('ws');
-const { extractWsToken, authenticateWs } = require('../auth/auth');
+const { extractWsToken, authenticateWs, wsTokenAllows } = require('../auth/auth');
 const db = require('../db/database');
 const webrtcSFU = require('./webrtc-sfu');
 // Per-address cap on viewer sockets (a household or office behind one NAT watching several tabs fits).
@@ -362,6 +362,12 @@ class BroadcastServer extends EventEmitter {
             if (!user) {
                 console.warn(`[Broadcast] Broadcaster auth failed for stream ${streamId}: no valid token (token present=${!!token})`);
                 ws.close(4002, 'Authentication required for broadcasting');
+                return;
+            }
+            // Publishing is a stream write: an API token needs its `stream` scope, as on REST (docs/api-tokens.md).
+            if (!wsTokenAllows(user, 'stream')) {
+                console.warn(`[Broadcast] Broadcaster refused for stream ${streamId}: API token of ${user.username} has no stream scope`);
+                ws.close(4003, 'This API token needs the stream scope to broadcast');
                 return;
             }
             const stream = await db.getStreamById(streamId);
