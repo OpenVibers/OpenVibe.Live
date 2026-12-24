@@ -109,7 +109,10 @@ async function generateStreamerOverview(userId) {
     if (!user) return null;
     const channel = (typeof db.getChannelByUserId === 'function') ? await db.getChannelByUserId(userId) : null;
 
-    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60) : []) || [];
+    // Everybody reads this overview, so it is written from what everybody may watch. Media silent: not now, the job comes back.
+    const shown = await require('../media-proxy/hidden-streams').forUser(userId);
+    if (!shown.complete) return null;
+    const memories = (db.getStreamMemoriesByUser ? await db.getStreamMemoriesByUser(userId, 60, { without: shown.hidden }) : []) || [];
     const memLines = memories.slice(0, 40).map(m => String(m.description || '').slice(0, 1000)).filter(Boolean);
 
     // VODs from OpenVibe.Media (public ones) and pastes from OpenVibe.Community (any visibility:
@@ -145,7 +148,7 @@ async function generateStreamerOverview(userId) {
             // The card's own line (OpenVibe.AI #466); kept only when it passes channel-line.js humanLine.
             line: o && typeof o.line === 'string' ? o.line.slice(0, 140) : null,
             model: 'openvibe-ai',
-            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length }),
+            sources: JSON.stringify({ memories: memories.length, vods: vods.length, pastes: summarized.length, without: [...shown.hidden] }),
         });
     } catch (e) { console.warn('[AI] overview store failed:', e.message); }
     return overview;
