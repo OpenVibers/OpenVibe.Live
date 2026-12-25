@@ -109,9 +109,10 @@ const liveUserOf = async (d, subject) => {
 
 // ── Export ─────────────────────────────────────────────────────
 
-// Rows a moderator or reviewer is on (banned_by, approved_by, reviewed_by) also hold the other person's address. Those
-// columns go to the person the row is about (its user_id) and to nobody else: approved_ips has no user_id, so never.
-const ADDRESS_COLS = new Map([['bans', ['ip_address', 'anon_id']], ['approved_ips', ['ip_address', 'anon_id']], ['vpn_approvals', ['ip_address', 'anon_id']]]);
+// Rows a moderator is on (bans.banned_by, approved_ips.approved_by) also hold the other person's address. Those columns
+// go to the person the row is about (its user_id) and to nobody else: approved_ips has no user_id, so never.
+// (ip_log reaches a person only by its user_id, so it already holds only their own addresses.)
+const ADDRESS_COLS = new Map([['bans', ['ip_address', 'anon_id']], ['approved_ips', ['ip_address']]]);
 function ownAddressOnly(table, row, userId) {
     const cols = ADDRESS_COLS.get(table);
     if (!cols || (row.user_id != null && String(row.user_id) === String(userId))) return row;
