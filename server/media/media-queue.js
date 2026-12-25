@@ -557,6 +557,9 @@ class MediaQueue {
     async skip(streamerId, requestId) {
         const request = await db.getMediaRequestByStreamerAndId(streamerId, requestId);
         if (!request) throw new Error('Request not found');
+        // Only a queued or playing request leaves the queue. One that already ended keeps its status and end time:
+        // the second of two Skip & refund presses at once used to turn the skipped request into "removed".
+        if (request.status !== 'pending' && request.status !== 'playing') return request;
 
         const nextStatus = request.status === 'playing' ? 'skipped' : 'removed';
         await db.updateMediaRequest(request.id, {

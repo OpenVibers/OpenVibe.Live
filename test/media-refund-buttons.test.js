@@ -7,7 +7,7 @@
  *  - Remove & refund: refunded = 1, one credit under live:media_refund:<id>, the balance is back, removed.
  *  - Skip & refund: the same for the one playing, and the next request starts (not refunded).
  *  - The page still shows one that already ended: the one playing now is not skipped.
- *  - Two presses at once: one credit, one skip.
+ *  - Two presses at once: one credit, one skip. Two managers at once: one credit, and it stays "skipped".
  *  - The wallet does not answer: nothing is refunded, so nothing is removed or skipped.
  *  - Channel points come back too. The plain Remove (DELETE) still refunds nothing.
  *
@@ -194,6 +194,38 @@ function slice(file, from, to) {
             await page.advance('skipped');
             assert.strictEqual((await row(b)).status, 'playing');
             assert.strictEqual(creditsFor(a), 1);
+        });
+
+        await check('Two managers press Skip & refund at once: one credit, and the request stays "skipped"', async () => {
+            net.balance = 100;
+            const a = await paid({ cost: 12, status: 'playing' });
+            const b = await paid({ cost: 3 });
+            const c = await paid({ cost: 4 });
+            const state = (await call('/api/media/channel/streamer')).state;
+            // Two pages of their own; both refund answers ("still playing") arrive before either page skips.
+            let refunded2;
+            const second2 = new Promise((resolve) => { refunded2 = resolve; });
+            let done1;
+            const mk = (gate) => {
+                const st = { className: '', textContent: '' };
+                const pg = { currentChannelUsername: 'streamer', _mediaState: null, st, loadChannelMedia: () => {},
+                    document: { getElementById: (id) => (id === 'ch-media-status' ? st : null) },
+                    api: async (p, opts = {}) => { await gate.before(p); const out = await call(`/api${p}`, opts); gate.after(p); return out; } };
+                vm.createContext(pg);
+                vm.runInContext(`${slice('app-channel.js', '// ── Queue management (streamer + channel mods)', '// ── Quote → confirm → charge')}
+                    this.advance = _mediaAdvance; _mediaState = ${JSON.stringify(state)};`, pg);
+                return pg;
+            };
+            const one = mk({ before: async (p) => { if (p.endsWith('/skip')) await second2; }, after: () => {} });
+            const two = mk({ before: async (p) => { if (p.endsWith('/skip')) await done1; }, after: (p) => { if (p.endsWith('/refund')) refunded2(); } });
+            done1 = one.advance('skipped');
+            await Promise.all([done1, two.advance('skipped')]);
+            assert.strictEqual(creditsFor(a), 1, 'one credit');
+            assert.strictEqual((await row(a)).status, 'skipped', 'the second skip leaves the skipped request as it is');
+            assert.strictEqual((await row(b)).status, 'playing');
+            assert.strictEqual((await row(c)).status, 'pending');
+            assert.strictEqual(net.balance, 100 - 3 - 4);
+            assert.strictEqual(one.st.textContent + two.st.textContent, '');
         });
 
         await check('The wallet does not answer: nothing is removed or skipped, and the page says so', async () => {
