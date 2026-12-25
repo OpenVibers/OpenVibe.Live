@@ -1403,6 +1403,9 @@ class RestreamManager extends EventEmitter {
 
         const destUrl = this._buildDestUrl(dest);
         if (!destUrl) return;
+        // The snapshot must name the output actually (re)started below (review, 12-20): a destination
+        // edited or re-keyed while the session was down binds by this row at restart, never the stale one.
+        session.destination = dest;
 
         // One output per destination: the run this one replaces has to be gone before the next one connects, and a
         // stop can have landed while the database answered or while that run was ending. A crash path may still hold

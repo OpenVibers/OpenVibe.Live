@@ -4784,6 +4784,27 @@ async function _clientLiveClip(by) {
     }
 }
 
+/**
+ * Where a rewound viewer is watching, in stream seconds: the Clip button clips up to there. null while live (the live
+ * edge); 'unknown' when rewound but the playing part's place in the stream is not known (the recording part without its
+ * start in the history, or an earlier part the stream no longer reports): never another part's time or the part's own.
+ */
+function _clipPlayhead() {
+    if (!dvrState.active || dvrState.isLive) return null;
+    const video = document.getElementById('video-element');
+    const local = video ? Number(video.currentTime) : NaN;
+    if (!Number.isFinite(local) || local < 0) return 'unknown';
+    const playing = dvrState.playingPart;
+    let base = null;
+    if (playing) {
+        const known = _dvrModel().all.find((p) => OVDvrTime.samePart(p.ref, playing));
+        base = known ? known.at : null;
+    } else base = dvrState.activeAt;
+    if (base == null || !Number.isFinite(Number(base))) return 'unknown';
+    const at = Number(base) + local;
+    return at >= 0 ? Math.round(at * 10) / 10 : 'unknown';
+}
+
 // Server cuts the clip from its own live recording — no client encoding/upload.
 // Returns 'ok' | 'no_recording' | 'handled'. Shows escalating progress while the cut is
 // slow, and auto-retries once when the recording is just spinning back up (e.g. after a
@@ -4797,12 +4818,13 @@ async function _serverLiveClipAttempt(isRetry, by) {
     };
     const clearSlow = () => { clearTimeout(slow1); clearTimeout(slow2); };
     startProgress(isRetry ? 'Retrying clip…' : 'Creating clip…');
+    const playhead = _clipPlayhead();
     try {
         const token = localStorage.getItem('token');
         const resp = await fetch('/api/vods/clips', {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream' }),
+            body: JSON.stringify({ stream_id: streamRef.id, live: true, duration: CLIP_BUFFER_SECONDS, title: 'Clip from stream', ...(playhead != null ? { playhead } : {}) }),
         });
         const data = await resp.json().catch(() => ({}));
         clearSlow();
@@ -4821,11 +4843,16 @@ async function _serverLiveClipAttempt(isRetry, by) {
         const clip = data.clip || {};
         const clipId = clip.id;
         const dedup = data.deduplicated || clip.deduplicated;
-        if (dedup) toast('That moment is already clipped — opening it', 'info');
-        if (clipId && clip.job_id && clip.status === 'processing' && !dedup && window.OVClipJobs) {
-            toast('Clip created — cutting it on the server…', 'success');
-            _followClipCut(clipId, clip.job_id, by);
+        // 202: Media still has to make it (a cut, or `pending`: it waits for the recording's parts). Follow that job, also
+        // for a repeat of a clip still being made, rather than open the editor on a clip that is not there yet.
+        const jobId = data.job_id || (clip.status === 'processing' ? clip.job_id : null);
+        const pending = data.pending === true || clip.pending === true;
+        if (clipId && jobId && window.OVClipJobs) {
+            if (pending) toast(dedup ? 'That moment is already clipped. It is still waiting for the recording.' : 'Clip saved. It waits for the recording to be ready, which can take a while. We will tell you when it is done.', 'info');
+            else toast(dedup ? 'That moment is already clipped — still cutting it…' : 'Clip created — cutting it on the server…', 'success');
+            _followClipCut(clipId, jobId, by, pending);
         } else {
+            if (dedup) toast('That moment is already clipped — opening it', 'info');
             if (!dedup) toast('Clip created! — Trim & title it', 'success');
             if (clipId) openClipTrimEditor(clipId, by);
         }
@@ -4849,7 +4876,7 @@ const _clipCutHandlers = {
     onFailed: (msg) => toast('The clip could not be cut: ' + msg, 'error'),
     onRetry: (job) => toast(`Still working on your clip (attempt ${job.attempts + 1} of ${job.max_attempts})…`, 'info'),
 };
-function _followClipCut(clipId, jobId, by) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by); }
+function _followClipCut(clipId, jobId, by, pending) { window.OVClipJobs.follow(clipId, jobId, _clipCutHandlers, undefined, by, { pending: !!pending }); }
 // A trim saved in the clip editor is cut again on the server: its outcome is a toast only (the editor is done), also
 // when a reload resumes it (ov-clip-jobs.js keeps its kind, 'trim').
 const _clipTrimHandlers = {
@@ -5005,7 +5032,20 @@ function _renderLiveCaption(msg) {
         if (!player._ovCaptions) return;
     }
     const span = (+msg.t1_ms || 0) - (+msg.t0_ms || 0);
-    try { player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 }); } catch { /* captions never break playback */ }
+    // The words' language (what the server decoded in) on each cue's own card, so a screen reader voices it in
+    // that language: the renderer repaints its cards untagged, so each paint is tagged from the cue it shows.
+    // No valid tag, or one text in two languages, is lang="" (unknown), never a neighbour's tag.
+    const lang = typeof msg.lang === 'string' && /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(msg.lang) ? msg.lang.toLowerCase() : '';
+    try {
+        const cap = player._ovCaptions;
+        cap.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 });
+        const cues = cap.cues();
+        cues[cues.length - 1].lang = lang;
+        const lines = cap.element.querySelector('.ovc-lines');
+        const tag = () => { for (const card of lines.children) { let l; for (const c of cap.cues()) if (c.text === card.textContent) l = l === undefined || l === c.lang ? c.lang : ''; card.lang = l || ''; } };
+        if (!cap._ovLang) (cap._ovLang = new MutationObserver(tag)).observe(lines, { childList: true });
+        tag();
+    } catch { /* captions never break playback */ }
 }
 
 function destroyPlayer() {

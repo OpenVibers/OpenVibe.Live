@@ -83,7 +83,7 @@ async function byoProvider(cfg) {
  * Today's spend of the site's AI on AI viewers across ALL channels (global viewers cap): every row but a streamer's
  * own key. Runs on OpenVibe.AI are recorded as 'openvibe-ai' (the old direct calls were 'shared'), so counting only
  * 'shared' stopped counting anything once AI_SERVICE=remote went live. A look's runs are in it from before they are
- * sent (their held ceilings, migration 0081). → USD, or null when it could not be read: a cap check treats null as no
+ * sent (their held ceilings, migration 0083). → USD, or null when it could not be read: a cap check treats null as no
  * room (12-22, review of #1612 on 819923ce: a failed read counted as $0 and opened the global cap).
  */
 async function globalViewerSpendToday() {
@@ -135,7 +135,7 @@ async function status(userId) {
 //   - each run of the look is sent with a ceiling: all the look has left (at least one run estimate), sent to
 //     OpenVibe.AI as the run's max_cost_usd, so what the look's runs may cost together never exceeds what was admitted;
 //     and never more than the caps leave at that moment (12-23: a cap lowered after the look was admitted bounds it)
-//   - before a run is sent, its ceiling is written to ai_usage (db.holdAiUsage, migration 0081) with the idempotency
+//   - before a run is sent, its ceiling is written to ai_usage (db.holdAiUsage, migration 0083) with the idempotency
 //     key the run is sent with, so every cap read counts it, in every process and after a restart; once the run is over
 //     its known cost replaces the ceiling (a paid failure's too). A run whose cost never became known (no answer, a
 //     timeout, a 5xx, still running) keeps its ceiling counted for the day.
