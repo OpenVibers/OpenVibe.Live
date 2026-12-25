@@ -10,6 +10,8 @@
  *      and a frame that rotates meanwhile keeps it (the current frame).
  *   3. The cover asks the thumbnail route for a live frame only (?live=1), and a live Kick card with no cover is
  *      cached 30 s, not five minutes, so an open card that asks again can get its cover.
+ *   4. The channel's OpenVibe card beside it is never cached anywhere (no-store, review #1624 (2)): a profile can go
+ *      private at any moment, and the Kick rules above do not reach it.
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -40,7 +42,7 @@ console.warn = () => {};
     const user = await db.get('SELECT id FROM users WHERE username = ?', ['alex']);
     const uid = Number(user.id);
     const ch = await db.ensureChannel(uid);
-    await db.run('UPDATE channels SET social_links = ? WHERE id = ?', [cleanSocialLinks({ links: [{ kind: 'kick', handle: 'alex' }] }), ch.id]);
+    await db.run('UPDATE channels SET social_links = ? WHERE id = ?', [cleanSocialLinks({ links: [{ kind: 'kick', handle: 'alex' }, { kind: 'openvibe', handle: 'alex' }] }), ch.id]);
     const slot = async (slug) => {
         await db.createManagedStream({ user_id: uid, channel_id: ch.id, slug, title: slug.toUpperCase(), stream_key: `slot-${slug}`.padEnd(32, '0') });
         return Number((await db.get('SELECT id FROM managed_streams WHERE slug = ? AND user_id = ?', [slug, uid])).id);
@@ -50,10 +52,13 @@ console.warn = () => {};
 
     const app = require('express')();
     app.use('/api/social', require('../server/social/routes').router);
+    // Network's public profile API, as the OpenVibe adapter reads it (OV_NETWORK_INTERNAL_URL), on this same server.
+    app.get('/net/api/v1/profiles/:name', (req, res) => res.json({ profile: { username: req.params.name, display_name: 'Alex', private: false, items: { count: 1, more: false }, showcase: [{ instance_id: 'inv_1', definition_id: 'itd_1', name: 'Void Crown', rarity: 'legendary', kind_name: 'Hat', art: { emoji: '🕳️' } }] } }));
     const server = http.createServer(app);
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    const ask = async () => {
-        const r = await fetch(`http://127.0.0.1:${server.address().port}/api/social/preview/alex/0`);
+    process.env.OV_NETWORK_INTERNAL_URL = `http://127.0.0.1:${server.address().port}/net`;
+    const ask = async (index = 0) => {
+        const r = await fetch(`http://127.0.0.1:${server.address().port}/api/social/preview/alex/${index}`);
         assert.strictEqual(r.status, 200);
         return { body: await r.json(), cache: r.headers.get('cache-control') };
     };
@@ -180,6 +185,15 @@ console.warn = () => {};
                 const r = await withLanding(at, async () => { await db.run('UPDATE streams SET thumbnail_url = ? WHERE id = ?', [`/api/thumbnails/stream-${S}-222.jpg`, S]); });
                 assert.strictEqual(r.body.live.thumbnail, cover(r.landed ? 222 : 111), `rotation during read ${at}`);
             }
+        });
+        await check('(4) the OpenVibe card beside a covered Kick card is no-store, and Kick keeps its own rule', async () => {
+            await fresh();
+            const kick = await ask(0);
+            assert.strictEqual(kick.cache, 'private, max-age=30', 'the Kick cover rule still applies to the Kick card');
+            const ov = await ask(1);
+            assert.strictEqual(ov.body.kind, 'openvibe');
+            assert.deepStrictEqual(ov.body.tiles.map((t) => t.name), ['Void Crown'], 'the inventory card itself renders');
+            assert.strictEqual(ov.cache, 'no-store', 'a profile that goes private stops showing at once, in browsers and at the edge too');
         });
     } finally {
         db.all = realAll;

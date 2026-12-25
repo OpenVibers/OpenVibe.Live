@@ -164,15 +164,56 @@ const ADAPTERS = {
         // '31 items' and 'on openvibe' could be compact cards that go next to their username … just show their avatar
         // there"): each item's own art from Media, its rarity for the frame, its name and kind for the tooltip; the
         // counts as chips; the rest of the inventory one tile away.
-        const showcase = (Array.isArray(p.showcase) ? p.showcase : []).slice(0, 8);
+        const showcase = Array.isArray(p.showcase) ? p.showcase : [];
+        // What they wear first, then the rest of what they own (12-20, the owner: "show more, decor
+        // included"): Network's collection carries owned items the showcase does not (unequipped decor);
+        // dedupe by instance, falling back to definition for older profile responses without instance_id.
+        // Dedupe by instance when IDs exist (review #1624 (1)): distinct owned copies of one design
+        // (same definition, different instance) all show, and repeated rows of one instance collapse
+        // to the first. Rows without instance_id (older profile responses) dedupe by definition.
+        const takenInst = new Set(); const takenDef = new Set();
+        const take = (s) => {
+            if (s.instance_id) { if (takenInst.has(s.instance_id)) return false; takenInst.add(s.instance_id); return true; }
+            if (s.definition_id) { if (takenDef.has(s.definition_id)) return false; takenDef.add(s.definition_id); return true; }
+            return true;
+        };
+        const worn = showcase.filter(take);
+        const extra = (Array.isArray(p.collection) ? p.collection : []).filter(take);
         const art = (s) => (s.art && /^med_[A-Za-z0-9]+$/.test(String(s.art.media_id || '')) ? `https://openvibe.media/o/${s.art.media_id}` : null);
-        const tiles = showcase.map((s) => ({
+        // Emoji art is cut on grapheme boundaries, never inside a ZWJ/skin-tone/flag sequence: a whole
+        // admitted glyph such as 👩🏽‍❤️‍💋‍👩🏾 survives even though it is more than 8 code points. Keep up
+        // to 8 graphemes and 64 code points, always keeping each grapheme whole.
+        const emojiArt = (s) => {
+            const raw = s && s.art && s.art.emoji;
+            if (raw == null) return null;
+            const text = String(raw);
+            if (!text) return null;
+            let graphemes = null;
+            try {
+                if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+                    graphemes = Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), (part) => part.segment);
+                }
+            } catch { graphemes = null; }
+            if (!graphemes) graphemes = [...text];
+            const out = [];
+            let points = 0;
+            for (const g of graphemes) {
+                const n = [...g].length;
+                if (out.length >= 8 || points + n > 64) break;
+                out.push(g);
+                points += n;
+            }
+            return out.length ? out.join('') : null;
+        };
+        const tileOf = (s) => ({
             name: clip(String(s.name || 'Item'), 60),
             rarity: RARITY[s.rarity] ? s.rarity : 'common',
             kind: clip(String(s.kind_name || ''), 40),
             image: art(s),
+            emoji: emojiArt(s),
             url: httpsOnly(s.url),
-        }));
+        });
+        const tiles = [...worn.map(tileOf), ...extra.map(tileOf)].slice(0, 24);
         const rest = n === null ? 0 : Math.max(0, n - tiles.length);
         return {
             title,
@@ -180,7 +221,7 @@ const ADAPTERS = {
             image: httpsOnly(p.avatar_url),
             chips: [items, since ? `since ${String(p.member_since).slice(0, 4)}` : null].filter(Boolean),
             tiles,
-            more: rest > 0 ? { count: rest, url: httpsOnly(p.inventory_url) || null } : null,
+            more: rest > 0 ? { count: rest, plus: !!(p.items && p.items.more), url: httpsOnly(p.inventory_url) || null } : null,
             items: [],
         };
     },
@@ -193,7 +234,11 @@ const ADAPTERS = {
 /** A preview for one cleaned link (server/social/links.js cleanLink). Never throws: failures give { error }. */
 async function preview(l) {
     const key = l.url;
-    const hit = cache.get(key);
+    // OpenVibe profile previews are never cached (review #1624 (2)): Network's route is no-store
+    // because visibility can flip at any moment — a newly private profile's inventory must stop
+    // showing at once, not after ten cached minutes.
+    const cacheable = l.kind !== 'openvibe';
+    const hit = cacheable ? cache.get(key) : null;
     if (hit && Date.now() - hit.at < hit.ttl) return hit.value;
     let value;
     try {
@@ -201,12 +246,12 @@ async function preview(l) {
         const needsHandle = ['bluesky', 'github', 'twitch', 'kick', 'mastodon', 'x', 'openvibe'].includes(l.kind);
         value = needsHandle && !l.handle ? await openGraph(l.url) : await fn(l);
         value = { kind: l.kind, url: l.url, items: [], ...value };
-        remember(key, value, TTL);
+        if (cacheable) remember(key, value, TTL);
     } catch (err) {
         // Platform APIs refuse sometimes: fall back to the page's own metadata, else a bare link.
-        try { value = { kind: l.kind, url: l.url, items: [], ...(await openGraph(l.url)) }; remember(key, value, TTL); } catch {
+        try { value = { kind: l.kind, url: l.url, items: [], ...(await openGraph(l.url)) }; if (cacheable) remember(key, value, TTL); } catch {
             value = { kind: l.kind, url: l.url, items: [], error: err instanceof egress.EgressDenied ? 'not allowed' : 'unavailable' };
-            remember(key, value, ERROR_TTL);
+            if (cacheable) remember(key, value, ERROR_TTL);
         }
     }
     return value;
