@@ -155,7 +155,8 @@ async function listen(router) {
     const js = fs.readFileSync(path.join(root, 'public/js/dashboard.js'), 'utf8');
     const html = fs.readFileSync(path.join(root, 'public/fragments/dashboard.html'), 'utf8');
     assert.ok(/<section class="[^"]*" id="dash-card-views-share"[^>]*\bhidden>/.test(html), 'the card starts hidden');
-    assert.ok(/home:\s*\['dash-card-views-share'/.test(js), 'the card sits on the Home tab');
+    // On Home right after the profile, which leads Home (test/dashboard-phone-layout.test.js).
+    assert.ok(/home:\s*\['dash-card-profile', 'dash-card-views-share'/.test(js), 'the card sits on the Home tab, after the profile');
     assert.ok(/_dashTabLoaders\.home = \(\) => \{ _call\('loadDashViewsCard'\)/.test(js), 'Home loads it');
     const start = js.indexOf('let _dashViewsCardRun');
     const end = js.indexOf('async function loadDashboard()');
