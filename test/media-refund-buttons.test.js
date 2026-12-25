@@ -177,6 +177,8 @@ function slice(file, from, to) {
             assert.strictEqual((await row(b)).status, 'playing', 'b was not skipped');
             assert.strictEqual(Number((await row(b)).refunded), 0);
             assert.strictEqual((await row(a)).status, 'played', 'a keeps its status');
+            assert.strictEqual(Number((await row(a)).refunded), 0, 'a played to the end: nothing is given back');
+            assert.strictEqual(creditsFor(a), 0, 'and no credit was sent');
         });
 
         await check('Two presses at once refund once and skip once', async () => {
