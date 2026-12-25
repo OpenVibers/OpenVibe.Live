@@ -49,6 +49,11 @@ console.warn = () => {};
         runs.push({ workflow, credential: opts.credentialSubject, input });
         return { output: { lines: [], text: 'ok' }, usage: {}, provenance: {} };
     };
+    // Viewer runs go through runOutcome (ai-run.js viewerAttempt, the refusal wait): the same stub, with its answer.
+    aiService.runOutcome = async (workflow, input, opts) => {
+        const r = await aiService.run(workflow, input, opts);
+        return { run: r, cancelled: !r, problem: null };
+    };
     llm.isEnabled = async () => true;
     llm.withinBudget = async () => true;
     ai.sharedKeyReady = async () => true;
@@ -625,7 +630,7 @@ console.warn = () => {};
 
     // ── A new remote step cannot be forgotten: every outbound call in the AI viewers is a gated step (or not wired).
     const root = path.join(__dirname, '..');
-    const OUTBOUND = /aiService\.run\(|viewerRun\(|captureMemoryNow\(|\btts:|forwardChat\(|\bfetch\(|llm\.(complete|testProvider)\(|new WebSocket\(|captureFrame\b|createServiceTokenClient|getTimeline\(|getLatestStreamMemory\(|require\('\.\.\/\.\.\/integrations\/|require\('\.\.\/(ai-service|llm|stream-vision|transcribe|timeline-job)'\)/g;
+    const OUTBOUND = /aiService\.run(Outcome)?\(|viewerRun\(|captureMemoryNow\(|\btts:|forwardChat\(|\bfetch\(|llm\.(complete|testProvider)\(|new WebSocket\(|captureFrame\b|createServiceTokenClient|getTimeline\(|getLatestStreamMemory\(|require\('\.\.\/\.\.\/integrations\/|require\('\.\.\/(ai-service|llm|stream-vision|transcribe|timeline-job)'\)/g;
     const KNOWN = {
         'server/ai/viewers/ai-run.js': 'think (allowsRunNow, the fence before the request)',
         'server/ai/viewers/director.js': 'think (viewerRun)',
