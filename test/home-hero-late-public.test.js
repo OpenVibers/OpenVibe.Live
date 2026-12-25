@@ -17,8 +17,10 @@ const assert = require('node:assert/strict');
     const owner = Number((await db.run('INSERT INTO users (username, display_name, stream_key) VALUES (?, ?, ?) RETURNING id', [`lateowl${tag}`, 'Late Owl', String(tag).padStart(32, 'l')])).lastInsertRowid);
     const stream = Number((await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid);
     await db.run("INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id) VALUES (?, 'part', 0, 10, ?)", [stream, vod]);
+    // Stamped by the moments job (freshUntil: until when it may be shown, well past every instant asked below).
+    const freshUntil = Date.now() + 3_600_000;
     await db.setState('home_hero_moments', JSON.stringify({ moments: [
-        { vodId: vod, title: 'Owl Moment', thumbnail: 'https://img.example/owl.jpg', userId: owner, offset: 5 },
+        { vodId: vod, title: 'Owl Moment', thumbnail: 'https://img.example/owl.jpg', userId: owner, offset: 5, freshUntil },
     ] }));
 
     // Each call to Media waits for the test to answer it.

@@ -502,11 +502,38 @@ router.get('/:id/memories', optionalAuth, async (req, res) => {
     }
 });
 
+/** The VOD's sound cues fitted between its spoken lines (`?fit=speech` below): one clock mapping moves both. */
+async function soundsFitToSpeech(vod, streamId) {
+    const vodTime = require('./vod-time');
+    const soundCaptions = require('../ai/sound-captions');
+    const unknown = { cues: [], fit: 'unknown' };
+    // Speech still being written is not known speech: a VOD still recording, or audio its stream left for the
+    // transcriber (speech and sound of one segment land together, so the next segment's lines are not there yet).
+    if (vod.is_recording || vod.status === 'recording' || require('../ai/stream-audio').hasPendingAudio(Number(streamId))) return unknown;
+    let events, mapping;
+    try {
+        events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000, strict: true }) || [];
+        mapping = await vodTime.resolveMapping(vod, { strict: true });
+    } catch { return unknown; }
+    const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
+    const cues = await inVodTime(vod, soundCaptions.cues(events, { spanSec: last }), 'start', { round: false, mapping });
+    if (!cues.length) return { cues: [], fit: 'speech' };
+    const speech = await require('../ai/descriptions').vodSpeech(vod, { mapping });
+    if (speech == null) return unknown;
+    return { cues: soundCaptions.fitToSpeech(cues, speech, vodTime.playableEnd(vod, mapping), { parts: vodTime.playableParts(vod, mapping) }), fit: 'speech' };
+}
+
 /**
  * GET /api/vods/:id/sounds — what was heard in the VOD, as caption cues in its own time: "[laughter]", "[applause]",
  * "[music]" (item 151, C15; server/ai/sound-captions.js: a short list of tags, each above its own bar, nothing written
  * by a model). OpenVibe.Video puts them in the VOD's captions between the spoken lines. Empty for a stream recorded
- * before the timeline, or with nothing worth a tag.
+ * before the timeline, or with nothing worth a tag. `?fit=speech` (a caller opts in) moves each cue into a gap between
+ * the VOD's spoken lines, as its audio description is placed, and drops one with no silence near it; the answer says
+ * `fit: "speech"`. When the speech is not known (a timeline or history read failed, a line has no timing, the clock
+ * mapping cannot place it, the VOD is still recording or its audio still waits for the transcriber) it is
+ * `{ cues: [], fit: "unknown" }`, never cues fitted as if nobody spoke: ask again, or without `fit` for the cues as
+ * heard. No fitted cue ends past the VOD's playable end (vod-time.js playableEnd), nor leaves its part of a joined
+ * recording (playableParts).
  */
 router.get('/:id/sounds', optionalAuth, async (req, res) => {
     try {
@@ -514,6 +541,11 @@ router.get('/:id/sounds', optionalAuth, async (req, res) => {
         if (!vod) return;
         const streamId = vod.stream_id || null;
         if (!streamId) return res.json({ cues: [] });
+        if (req.query.fit === 'speech') {
+            const fitted = await soundsFitToSpeech(vod, streamId);
+            if (fitted.fit === 'unknown') res.set('Cache-Control', 'no-store');
+            return res.json(fitted);
+        }
         const events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000 }) || [];
         const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
         const cues = require('../ai/sound-captions').cues(events, { spanSec: last });
@@ -909,9 +941,13 @@ async function streamPastesOf(streamId, ownerId) {
     return rows.filter((p) => p && p.slug && p.owner_subject === subject && p.stream_ref && p.stream_ref.service === 'live' && String(p.stream_ref.id) === String(streamId));
 }
 
-async function relatedOf(vod, viewerId = null) {
+async function ownerIdOf(vod) {
     let ownerId = Number(vod.user_id) || null;
     if (!ownerId && vod.stream_id) { const s = await db.getStreamById(vod.stream_id).catch(() => null); ownerId = s ? Number(s.user_id) : null; }
+    return ownerId;
+}
+async function relatedOf(vod, viewerId = null) {
+    const ownerId = await ownerIdOf(vod);
     // Made from this recording: the lookup also brings the stream's clips from its other parts, and those stay with them. A clip
     // that names no recording is this one's only when the stream has no other.
     const found = await require('./lookups').streamClips(vod.stream_id || null, vod.id).catch(() => []);
@@ -942,11 +978,44 @@ async function onlyRecording(vod) {
     } catch { return false; }
 }
 
+// Media's own preview of the delete (GET /vods/:id/deletion-preview, plan 16), behind LIVE_VOD_DELETE_PREVIEW=1 (off by
+// default): the owner and the exact UTC time it was made, that it cannot be undone, a retention hold that blocks it, a
+// recording it would stop, and the clips that would stop playing or could not finish. Media is asked as the VOD's owner,
+// so a clip someone else keeps private is not even counted. Anything Media cannot answer leaves the sheet as it was.
+const deletePreviewOn = () => process.env.LIVE_VOD_DELETE_PREVIEW === '1';
+const ONGOING = new Set(['active', 'stale', 'unknown', 'none']);
+async function deletionPreviewOf(vod, ownerId) {
+    if (!deletePreviewOn() || !ownerId) return null;
+    let p;
+    try { p = await media.vodDeletionPreview(vod.id, { actingUser: ownerId, timeoutMs: 5000 }); } catch { return null; }
+    if (!p || !p.vod || Number(p.vod.id) !== Number(vod.id)) return null;
+    const at = Date.parse(p.vod.created_at);
+    const ownerUserId = Number(p.vod.owner_user_id) || ownerId;
+    const owner = await db.getUserById(ownerUserId).catch(() => null);
+    const recording = p.ongoing && p.ongoing.recording && ONGOING.has(p.ongoing.recording.state) ? p.ongoing.recording.state : 'none';
+    const n = (v) => Math.max(0, Number(v) || 0);
+    const clips = p.clips || {};
+    return {
+        owner: { id: ownerUserId, username: owner ? owner.username : null },
+        created_at: Number.isFinite(at) ? new Date(at).toISOString() : null,
+        timezone: 'UTC',
+        irreversible: true,
+        can_delete: p.can_delete !== false,
+        held: !!(p.blocked && p.blocked.code === 'media.object.held'),
+        recording,
+        // true: deleting stops it; null: Media cannot tell; false: nothing is running.
+        stops_on_delete: p.ongoing ? (p.ongoing.stops_on_delete === null ? null : !!p.ongoing.stops_on_delete) : false,
+        clips: { total: n(clips.total), stops_playing: n(clips.stops_playing), cannot_finish: n(clips.cannot_finish), keeps_playing: n(clips.keeps_playing) },
+    };
+}
+
 router.get('/:id/related', requireAuth, async (req, res) => {
     const vod = await ownVodOrModerator(req, res);
     if (!vod) return;
     res.set('Cache-Control', 'no-store');
-    const r = await relatedOf(vod, req.user.id);
+    // Media's preview runs beside the lookups, not after them: its 5 s wait must not push the sheet's read past the
+    // browser's 20 s (app.js api()), which would lose the clips, moments and pastes it offers.
+    const [r, preview] = await Promise.all([relatedOf(vod, req.user.id), ownerIdOf(vod).then((ownerId) => deletionPreviewOf(vod, ownerId))]);
     res.json({
         title: vod.title || null,
         clips: { yours: r.mine.length, others: r.others },
@@ -954,6 +1023,7 @@ router.get('/:id/related', requireAuth, async (req, res) => {
         pastes: r.pastes.length,
         // Always removed with it (server/media-proxy/purge.js).
         goes_with_it: { comments: true, ai: r.ai, rundown: true },
+        preview,
     });
 });
 
