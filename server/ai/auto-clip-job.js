@@ -215,7 +215,10 @@ const BACKFILL_INTERVAL_MS = 6 * 60 * 60 * 1000;  // …every 6h
 
 // Each run's refusals, as counts per reason ({ at, made, rejected: { weak: 2, duplicate: 1 } }), so the clip audit
 // (scripts/diagnostics/clip-audit-live.sql) can count weak and duplicate refusals over time without reading logs.
-// Counts only, no VOD ids. Bounded: 120 runs is 30 days at one run every 6 hours.
+// Counts only, no VOD ids. Bounded: 120 runs is 30 days at one run every 6 hours. The list has a key of its own: the
+// release before this one writes auto_clip_backfill whole and would drop a list kept inside it, and each run is added
+// in one statement (db.appendStateList) so two runs that end together are both kept.
+const BACKFILL_RUNS_SETTING = 'auto_clip_backfill_runs';
 const BACKFILL_RUNS_KEPT = 120;
 const _counts = (rejected) => {
     const out = {};
@@ -225,10 +228,9 @@ const _counts = (rejected) => {
     }
     return out;
 };
-// The runs kept so far. A state written before the list existed starts it from the run that state describes
-// (its lastRejected, when it has one); a state with neither starts it empty.
+// The first entry of a list not stored yet: the run a state from before the list describes (its lastRejected, when it
+// has one); a state without one starts it empty.
 function _backfillRuns(state) {
-    if (Array.isArray(state && state.runs)) return state.runs.filter((r) => r && typeof r === 'object' && Number(r.at) > 0);
     if (state && state.lastRejected && Number(state.updated_at) > 0) return [{ at: Number(state.updated_at), made: Number(state.lastMade) || 0, rejected: _counts(state.lastRejected) }];
     return [];
 }
@@ -368,8 +370,9 @@ async function backfillVodClips({ limit = BACKFILL_PER_RUN, force = false } = {}
     try { latest = await _readBackfill(); } catch { /* the start-of-run state */ }
     const mergedSkip = [...new Set([...(latest.skip || []), ...(prev.skip || []), ...newSkip])].slice(-2000);
     const now = Date.now();
-    const runs = [..._backfillRuns(latest), { at: now, made, rejected: _counts(rejected) }].slice(-BACKFILL_RUNS_KEPT);
-    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: now, lastMade: made, lastRejected: rejected, runs, skip: mergedSkip })); } catch { /* */ }
+    try { await db.setState(BACKFILL_SETTING, JSON.stringify({ updated_at: now, lastMade: made, lastRejected: rejected, skip: mergedSkip })); } catch { /* */ }
+    try { await db.appendStateList(BACKFILL_RUNS_SETTING, { at: now, made, rejected: _counts(rejected) }, BACKFILL_RUNS_KEPT, _backfillRuns(latest)); }
+    catch (e) { console.warn('[AutoClip] backfill run not added to the run history:', e.message); }
     const why = Object.entries(rejected).map(([reason, ids]) => `${ids.length} ${reason.replace(/_/g, ' ')} (VOD ${ids.join(', ')})`).join(', ');
     if (made || newSkip.length) console.log(`[AutoClip] Historical backfill: ${made} clip(s) added, ${newSkip.length} VOD(s) skipped${why ? `: ${why}` : ''}`);
     return made;
@@ -577,7 +580,7 @@ function stop() {
     require('./clip-evaluation').stop();
 }
 
-module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, VOD_POLICY, BACKFILL_RUNS_KEPT } };
+module.exports = { start, stop, clipVodMoment, backfillVodClips, syncAutoClipFlags, _tick, _internals: { checkLiveStream: _checkLiveStream, backfillPool: _backfillPool, rateVodMoment, VOD_POLICY, BACKFILL_RUNS_KEPT, BACKFILL_RUNS_SETTING } };
 
 // CLI: force a historical backfill batch, e.g. `node server/ai/auto-clip-job.js --backfill --limit=4`
 if (require.main === module) {

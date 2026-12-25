@@ -1,11 +1,13 @@
 /**
- * Plan 316: every historical backfill run keeps its refusals as counts per reason (auto_clip_backfill.runs), and the
+ * Plan 316: every historical backfill run keeps its refusals as counts per reason (auto_clip_backfill_runs), and the
  * clip audit (scripts/diagnostics/clip-audit-live.sql, sections 7 and 8) counts weak and duplicate refusals per day
  * and per reason from them, so an operator needs no logs.
  *
  *   - A state from the release before the list (lastRejected only) starts the list with that run.
  *   - Two real runs, each with one weak and one duplicate refusal, are counted apart.
- *   - A run stored beside this one while it worked (the CLI beside the timer) is kept, and so are its skips.
+ *   - The previous release, which writes auto_clip_backfill whole and knows no list, runs beside this one: the list
+ *     and its skips are kept.
+ *   - Two runs that end together are both kept.
  *   - A state read that fails leaves the run for later: nothing is cut and nothing is overwritten.
  *   - The list keeps the last 120 runs; a broken list does not break the audit.
  *
@@ -38,6 +40,8 @@ console.warn = () => {};
     };
     const day = async (ms) => (await db.get("SELECT to_char(to_timestamp(? / 1000.0), 'YYYY-MM-DD') AS d", [Number(ms)])).d;
     const state = async () => JSON.parse(await db.getState('auto_clip_backfill'));
+    const history = async () => JSON.parse(await db.getState('auto_clip_backfill_runs') || '[]');
+    const setHistory = (list) => db.setState('auto_clip_backfill_runs', JSON.stringify(list));
 
     const HOUR = 3600_000;
     const now = Math.floor(Date.now() / 1000) * 1000;
@@ -86,44 +90,55 @@ console.warn = () => {};
     // A state the release before this one wrote: one run, its reasons by VOD id, no runs list.
     const earlier = now - 2 * 24 * HOUR;
     await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: earlier, lastMade: 0, lastRejected: { weak: [700, 701] }, skip: [700, 701] }));
+    await db.deleteState('auto_clip_backfill_runs');
 
     // Run 1: a good moment, its repeat and a weak one.
     listed = [vod(903, await mkStream()), vod(902, await mkStream()), vod(901, await mkStream())];
     assert.strictEqual(await autoClip.backfillVodClips({ limit: 3, force: true }), 1, 'run 1 cuts the good moment');
-    let s = await state();
-    assert.strictEqual(s.runs.length, 2, 'the earlier run starts the list, then run 1');
-    assert.deepStrictEqual(s.runs[0], { at: earlier, made: 0, rejected: { weak: 2 } }, 'the earlier run is kept as counts');
-    assert.strictEqual(s.runs[1].made, 1);
-    assert.deepStrictEqual(s.runs[1].rejected, { duplicate: 1, weak: 1 }, 'run 1 counts a weak and a duplicate refusal apart');
-    assert.ok(!JSON.stringify(s.runs).includes('902') && !JSON.stringify(s.runs).includes('700'), 'the list keeps counts, not VOD ids');
+    let h = await history();
+    assert.strictEqual(h.length, 2, 'the earlier run starts the list, then run 1');
+    assert.deepStrictEqual(h[0], { at: earlier, made: 0, rejected: { weak: 2 } }, 'the earlier run is kept as counts');
+    assert.strictEqual(h[1].made, 1);
+    assert.deepStrictEqual(h[1].rejected, { duplicate: 1, weak: 1 }, 'run 1 counts a weak and a duplicate refusal apart');
+    assert.ok(h.every((r) => Object.keys(r).sort().join() === 'at,made,rejected' && Object.values(r.rejected).every(Number.isInteger)),
+        'the list keeps counts, not VOD ids');
 
-    // Run 2: another weak one and another repeat, while a second run stores its own result in the middle.
-    const beside = now - 1000;
+    // Run 2: another weak one and another repeat, while the previous release (deploys keep it working beside the new
+    // one for a while, and --rollback brings it back) ends a run in the middle. It writes the state whole, exactly as
+    // main's backfillVodClips does: { updated_at, lastMade, skip }, no list.
     during = async () => {
         const mid = await state();
-        await db.setState('auto_clip_backfill', JSON.stringify({ ...mid, updated_at: beside, runs: [...mid.runs, { at: beside, made: 0, rejected: { no_moment: 1 } }], skip: [...mid.skip, 999] }));
+        await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: now - 1000, lastMade: 0, skip: [...mid.skip, 999] }));
     };
     listed = [vod(905, await mkStream()), vod(904, await mkStream())];
     assert.strictEqual(await autoClip.backfillVodClips({ limit: 3, force: true }), 0, 'run 2 cuts nothing');
-    s = await state();
-    assert.deepStrictEqual(s.runs.map((r) => r.rejected), [{ weak: 2 }, { duplicate: 1, weak: 1 }, { no_moment: 1 }, { duplicate: 1, weak: 1 }],
-        'the run stored beside it is kept');
-    assert.ok(s.skip.includes(999) && s.skip.includes(904) && s.skip.includes(905), 'and so are its skips');
+    h = await history();
+    assert.deepStrictEqual(h.map((r) => r.rejected), [{ weak: 2 }, { duplicate: 1, weak: 1 }, { duplicate: 1, weak: 1 }],
+        'a run of the previous release beside it does not drop the list');
+    const s = await state();
+    assert.ok(s.skip.includes(999) && s.skip.includes(904) && s.skip.includes(905), 'and its skips are kept');
+
+    // Runs 3 and 4 end together (the CLI beside the timer): both are counted.
+    listed = [];
+    await Promise.all([autoClip.backfillVodClips({ limit: 3, force: true }), autoClip.backfillVodClips({ limit: 3, force: true })]);
+    h = await history();
+    assert.strictEqual(h.length, 5, 'two runs that end together are both kept');
+    assert.deepStrictEqual(h.slice(3).map((r) => r.rejected), [{}, {}]);
 
     // The audit counts them per day and per reason.
-    const [today, before] = [await day(s.runs[3].at), await day(earlier)];
+    const [today, before] = [await day(h[4].at), await day(earlier)];
     const rows = await audit();
     const perDay = rows.filter((r) => r.section === 'auto_clip_backfill_runs_per_day').map((r) => ({ bucket: r.bucket, runs: Number(r.runs), clips: Number(r.clips), weak: Number(r.weak), duplicate: Number(r.duplicate), other: Number(r.other_refused) }));
-    const expectDay = today === await day(s.runs[1].at) && today === await day(beside)
-        ? [{ bucket: before, runs: 1, clips: 0, weak: 2, duplicate: 0, other: 0 }, { bucket: today, runs: 3, clips: 1, weak: 2, duplicate: 2, other: 1 }]
+    const expectDay = today === await day(h[1].at)
+        ? [{ bucket: before, runs: 1, clips: 0, weak: 2, duplicate: 0, other: 0 }, { bucket: today, runs: 4, clips: 1, weak: 2, duplicate: 2, other: 0 }]
         : null;   // the runs straddled midnight: only the totals below are checked
     if (expectDay) assert.deepStrictEqual(perDay, expectDay, 'weak and duplicate refusals per day, apart');
-    assert.deepStrictEqual(perDay.reduce((a, r) => [a[0] + r.runs, a[1] + r.weak, a[2] + r.duplicate, a[3] + r.other], [0, 0, 0, 0]), [4, 4, 2, 1]);
+    assert.deepStrictEqual(perDay.reduce((a, r) => [a[0] + r.runs, a[1] + r.weak, a[2] + r.duplicate, a[3] + r.other], [0, 0, 0, 0]), [5, 4, 2, 0]);
     const byReason = Object.fromEntries(rows.filter((r) => r.section === 'auto_clip_backfill_refusals_by_reason').map((r) => [r.reason, [Number(r.refusals), Number(r.runs)]]));
-    assert.deepStrictEqual(byReason, { duplicate: [2, 2], no_moment: [1, 1], weak: [4, 3] }, 'refusals and runs per reason');
+    assert.deepStrictEqual(byReason, { duplicate: [2, 2], weak: [4, 3] }, 'refusals and runs per reason');
 
     // A state read that fails: the run waits, nothing is cut, nothing is overwritten.
-    const kept = await db.getState('auto_clip_backfill');
+    const kept = [await db.getState('auto_clip_backfill'), await db.getState('auto_clip_backfill_runs')];
     const getState = db.getState;
     db.getState = async (k) => { if (k === 'auto_clip_backfill') throw new Error('connection reset'); return getState(k); };
     listed = [vod(906, await mkStream())];
@@ -131,25 +146,26 @@ console.warn = () => {};
     const cutBefore = cut.length;
     try { assert.strictEqual(await autoClip.backfillVodClips({ limit: 3, force: true }), 0); } finally { db.getState = getState; }
     assert.strictEqual(cut.length, cutBefore, 'no clip is cut on a state that could not be read');
-    assert.strictEqual(await db.getState('auto_clip_backfill'), kept, 'the stored runs and skips are untouched');
+    assert.deepStrictEqual([await db.getState('auto_clip_backfill'), await db.getState('auto_clip_backfill_runs')], kept, 'the stored runs and skips are untouched');
 
     // The list is bounded, and a broken list does not break the audit.
     const many = Array.from({ length: 130 }, (_, i) => ({ at: now - (130 - i) * HOUR, made: 0, rejected: { weak: 1 } }));
-    await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: now - HOUR, runs: many, skip: [] }));
+    await setHistory(many);
     listed = [];
     await autoClip.backfillVodClips({ limit: 3, force: true });
-    s = await state();
-    assert.strictEqual(s.runs.length, autoClip._internals.BACKFILL_RUNS_KEPT, 'the last 120 runs are kept');
-    assert.strictEqual(s.runs[0].at, many[11].at, 'the oldest go first');
-    assert.deepStrictEqual(s.runs[s.runs.length - 1].rejected, {}, 'a run that refused nothing is still counted as a run');
-    await db.setState('auto_clip_backfill', JSON.stringify({ runs: [{ at: 'x' }, { at: now, rejected: [1] }, { at: now, made: 'two', rejected: { weak: 'many', duplicate: 1 } }] }));
+    h = await history();
+    assert.strictEqual(h.length, autoClip._internals.BACKFILL_RUNS_KEPT, 'the last 120 runs are kept');
+    assert.strictEqual(h[0].at, many[11].at, 'the oldest go first');
+    assert.deepStrictEqual(h[h.length - 1].rejected, {}, 'a run that refused nothing is still counted as a run');
+    await setHistory([{ at: 'x' }, { at: now, rejected: [1] }, { at: now, made: 'two', rejected: { weak: 'many', duplicate: 1 } }]);
     const broken = await audit();
     const brokenDay = broken.filter((r) => r.section === 'auto_clip_backfill_runs_per_day');
     assert.deepStrictEqual(brokenDay.map((r) => [Number(r.runs), Number(r.clips), Number(r.weak), Number(r.duplicate)]), [[2, 0, 0, 1]], 'unreadable fields count as nothing');
-    await db.setState('auto_clip_backfill', JSON.stringify({ runs: 'none' }));
+    await db.setState('auto_clip_backfill_runs', JSON.stringify({ runs: 'none' }));
     assert.strictEqual((await audit()).filter((r) => /^auto_clip_backfill_/.test(r.section)).length, 0, 'a list that is not a list gives no rows');
 
-    await db.run("DELETE FROM app_state WHERE key IN ('auto_clip_backfill', 'auto_clip_log')");
+    await db.run("DELETE FROM app_state WHERE key IN ('auto_clip_backfill', 'auto_clip_backfill_runs', 'auto_clip_log')");
     registry._reset();
     console.log('backfill refusal history: all checks passed');
+    process.exit(0);   // the embedded database's own timer would hold the process open
 })().catch((e) => { console.error(e); process.exit(1); });

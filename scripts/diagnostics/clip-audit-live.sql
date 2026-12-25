@@ -71,15 +71,15 @@ SELECT 'streams_30d' AS section,
 FROM streams
 WHERE started_at::timestamptz >= now() - interval '30 days';
 
--- 7. Historical backfill runs per day (the runs list in auto_clip_backfill, last 120 runs): how many ran, the clips
+-- 7. Historical backfill runs per day (the list in auto_clip_backfill_runs, last 120 runs): how many ran, the clips
 --    they cut, and how many VODs they refused as weak (below the score bar) or as a duplicate (a repeat of a used
---    moment), apart, with every other refusal together. Counts only. A state from before the list gives no rows.
+--    moment), apart, with every other refusal together. Counts only. No list yet gives no rows.
 WITH runs AS (
     SELECT r
     FROM app_state s,
-         LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.value::jsonb -> 'runs') = 'array'
-                                           THEN s.value::jsonb -> 'runs' ELSE '[]'::jsonb END) r
-    WHERE s.key = 'auto_clip_backfill' AND jsonb_typeof(r -> 'at') = 'number'
+         LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.value::jsonb) = 'array'
+                                           THEN s.value::jsonb ELSE '[]'::jsonb END) r
+    WHERE s.key = 'auto_clip_backfill_runs' AND jsonb_typeof(r -> 'at') = 'number'
 ), refusals AS (
     SELECT to_char(to_timestamp((r->>'at')::double precision / 1000), 'YYYY-MM-DD') AS bucket, x.key AS reason,
            CASE WHEN jsonb_typeof(x.value) = 'number' THEN (x.value #>> '{}')::numeric ELSE 0 END AS n
@@ -100,10 +100,10 @@ SELECT 'auto_clip_backfill_refusals_by_reason' AS section, x.key AS reason,
        sum(CASE WHEN jsonb_typeof(x.value) = 'number' THEN (x.value #>> '{}')::numeric ELSE 0 END) AS refusals,
        count(*) AS runs
 FROM app_state s,
-     LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.value::jsonb -> 'runs') = 'array'
-                                       THEN s.value::jsonb -> 'runs' ELSE '[]'::jsonb END) r,
+     LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(s.value::jsonb) = 'array'
+                                       THEN s.value::jsonb ELSE '[]'::jsonb END) r,
      LATERAL jsonb_each(CASE WHEN jsonb_typeof(r -> 'rejected') = 'object' THEN r -> 'rejected' ELSE '{}'::jsonb END) x
-WHERE s.key = 'auto_clip_backfill'
+WHERE s.key = 'auto_clip_backfill_runs'
 GROUP BY x.key
 ORDER BY x.key;
 

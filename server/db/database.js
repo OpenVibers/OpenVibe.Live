@@ -3712,6 +3712,19 @@ async function setState(key, value) {
     return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = ov_now()`, [key, strVal]);
 }
+// Add one entry to a JSON list kept in app_state, keeping the last `keep`, in one statement: two writers at once both
+// land (a read and a later setState would lose one), and no other key is touched. `seed` starts a list not stored yet.
+async function appendStateList(key, item, keep, seed = []) {
+    const n = Math.max(1, Math.floor(Number(keep)) || 1);
+    const first = JSON.stringify([...(Array.isArray(seed) ? seed : []), item].slice(-n));
+    return await run(`INSERT INTO app_state (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET updated_at = ov_now(), value = (
+            SELECT COALESCE(jsonb_agg(t.e ORDER BY t.i), '[]'::jsonb)::text
+            FROM (SELECT x.e, x.i FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(app_state.value::jsonb) = 'array' THEN app_state.value::jsonb ELSE '[]'::jsonb END
+                      || jsonb_build_array(?::jsonb)) WITH ORDINALITY AS x(e, i)
+                  ORDER BY x.i DESC LIMIT ?) t)`, [key, first, JSON.stringify(item), n]);
+}
 async function deleteState(key) {
     return await run('DELETE FROM app_state WHERE key = ?', [key]);
 }
@@ -4995,7 +5008,7 @@ module.exports = {
     saveVodTranscriptProgress, getVodTranscriptProgress,
     createAiViewerThread, getOpenAiViewerThreads, getRecentClosedAiViewerThreads, touchAiViewerThread, closeAiViewerThread, closeStaleAiViewerThreads, closeAllAiViewerThreads,
     addAiViewerLog, getAiViewerLog, pruneAiViewerLog, getAiViewerLogStats,
-    getState, setState, deleteState,
+    getState, setState, appendStateList, deleteState,
     // Verification Keys
     createVerificationKey, getVerificationKeyByKey, getVerificationKeyByUsername,
     getAllVerificationKeys, redeemVerificationKey, revokeVerificationKey, isUsernameReserved,
