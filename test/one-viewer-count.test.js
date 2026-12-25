@@ -19,6 +19,7 @@ const path = require('path');
     restream.getExternalViewerCountsForUser = async (userId) => (userId === 1
         ? { total: 4, breakdown: [{ platform: 'twitch', count: 3 }, { platform: 'kick', count: 1 }] }
         : { total: 0, breakdown: [] });
+    rs.setRsViewerCount(2, 5, 12);                    // RobotStreamer's own answer for slot 12, just now
     rs.chatBridges = new Map([[3407, {}]]);          // stream 3407's RobotStreamer bridge is on; stream 9's is not
     rs._activePublish = new Set();
     bs.getViewerCount = (id) => (id === 3407 ? 7 : 0);
@@ -49,6 +50,19 @@ const path = require('path');
     assert.strictEqual(await vtIncomplete.liveTotal([a]), 13, 'homepage sum keeps known viewers when a count is missing');
     restream.getExternalViewerCountsForUser = originalExternal;
     delete require.cache[require.resolve('../server/streaming/viewer-totals')];
+    // one-viewer-count::rs-unknown (W3-USAGE-02 review): RobotStreamer on but no count from it in the last two minutes
+    // (its poll failing or slow, or not run yet) adds 0 to the known subtotal, and that 0 is unknown: the total is not
+    // every place counted, so Happening Now says "at least" and the digest never says "all platforms".
+    const vtRs = require('../server/streaming/viewer-totals');
+    rs._rsViewerCounts.set('1:11', { count: 2, fetchedAt: Date.now() - 5 * 60_000 });
+    assert.deepStrictEqual(await vtRs.forStream(a), { native: 7, external: 4, ai: 0, total: 11, complete: false }, 'rs-unknown: a stale RobotStreamer count is a floor');
+    rs._rsViewerCounts.delete('1:11');
+    assert.strictEqual((await vtRs.forStream(a)).complete, false, 'rs-unknown: no RobotStreamer count yet is a floor');
+    rs.setRsViewerCount(1, 0, 11);
+    assert.strictEqual((await vtRs.forStream(a)).complete, false, 'rs-unknown: a 0 with no measurement of this broadcast is a floor');
+    rs.setRsViewerCount(1, 0, 11, { streamId: a.id, sampledAt: Date.now(), count: 0, token: 'fixture', robotId: '1' });
+    assert.deepStrictEqual(await vtRs.forStream(a), { native: 7, external: 4, ai: 0, total: 11, complete: true }, 'rs-unknown: RobotStreamer answering 0 is a count');
+    rs.setRsViewerCount(1, 2, 11, { streamId: a.id, sampledAt: Date.now(), count: 2, token: 'fixture', robotId: '1' });
 
     // The five-minute sample stores the caller's count, so "Watching" is compared with a like baseline.
     const db = require('../server/db/database');
