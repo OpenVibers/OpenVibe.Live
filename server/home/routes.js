@@ -183,27 +183,61 @@ async function heroMomentPicks() {
         .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
+// Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
+// outage keeps showing a moment for at most HERO_PUBLIC_GRACE_MS after its last public answer, never longer: a recording
+// made private while Media cannot be asked still leaves the Home hero within 15 minutes. A recording never confirmed
+// public (an unknown or unbound one) is not shown at all. An answer to an older ask that lands late does not replace a
+// newer one: a slow "public" cannot bring back a moment a later ask was told is private.
+const HERO_PUBLIC_GRACE_MS = 15 * 60_000;
+const _heroAnswers = new Map();
+
+/**
+ * The stored picks that may be shown now, each with its proof: `owner` is the recording's owner when Media says it is
+ * public at this instant, or undefined when Media could not say and it was public within the grace. A recording that
+ * is private, link-only, people-only or gone (owner null) drops out at once. One proof per recording.
+ */
+async function heroShownMoments({ now = Date.now() } = {}) {
+    const list = await heroMomentPicks();
+    const ids = [...new Set(list.map((m) => Number(m.vodId)))];
+    const signal = AbortSignal.timeout(3000);
+    const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+    for (const [id, owner] of proofs) {
+        if (!owner && owner !== null) continue;   // no answer: the last one stands
+        const last = _heroAnswers.get(id);
+        if (!last || now >= last.at) _heroAnswers.set(id, { at: now, public: Boolean(owner) });
+    }
+    for (const [id, last] of _heroAnswers) {
+        if ((last.public && !proofs.has(id)) || now - last.at > HERO_PUBLIC_GRACE_MS) _heroAnswers.delete(id);
+    }
+    return list.flatMap((m) => {
+        const owner = proofs.get(Number(m.vodId));
+        const last = _heroAnswers.get(Number(m.vodId));
+        // Shown only while Media's newest answer is public: a private one from a later ask wins over this ask's own.
+        if (owner === null || !last?.public) return [];
+        // A stored owner must match the recording's: otherwise the moment shows, crediting nobody.
+        return [{ ...m, owner: owner && m.userId != null && Number(m.userId) !== owner ? undefined : owner }];
+    });
+}
+
 async function heroMoments() {
     try {
-        const list = await heroMomentPicks();
-        // One fresh proof per source, even when several moments share a recording.
-        const ids = [...new Set(list.map((m) => Number(m.vodId)))];
-        const signal = AbortSignal.timeout(3000);
-        const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
-        const owners = list.map((m) => {
-            const owner = proofs.get(Number(m.vodId));
-            if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
-            return owner;
-        });
+        const list = await heroShownMoments();
+        const owners = list.map((m) => m.owner);
         const people = await db.getPeopleByIds(owners.filter((id) => id != null)).catch(() => null);
-        return list.map((m, i) => {
-            const owner = owners[i];
+        return list.map((m) => {
+            const owner = m.owner;
             const who = people?.get(owner);
             return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
                 username: who?.username || null, display_name: who?.display_name || null,
-                ...(owner === undefined || (owner != null && !people) ? { credit_status: 'unavailable' } : {}) };
+                ...(owner === undefined || !people ? { credit_status: 'unavailable' } : {}) };
         });
     } catch { return []; }
+}
+
+/** A kept hero collage with only the AI moments shown now (heroMoments): one dropped since it was built leaves it too. */
+function _collageNow(media, moments) {
+    const shown = new Set(moments.map((m) => m.href));
+    return Array.isArray(media) ? media.filter((it) => !it || it.kind !== 'moment' || shown.has(it.href)) : media;
 }
 
 const { publicOk } = require('../ai/hero-copy');
@@ -380,10 +414,15 @@ router.get('/featured', async (req, res) => {
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
         if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
         else if (pick.protocol === 'jsmpeg') {
+            // 12-23 (#1754 review): the relay's public address, as the channel page gets it (streaming/offers.js
+            // endpointFor): the page's own host with the port is dropped behind a CDN. A stream the relay holds no channel
+            // for (a restart forgot it) has no relay to play: the card's old guess, port 9710, is another stream's.
             try {
                 const key = pick.managed_stream_key || (await db.getUserById(pick.user_id))?.stream_key;
-                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key) || {};
-                stream.endpoint = { videoPort: info.videoPort || info.video_port || info.wsPort || null };
+                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key);
+                const videoPort = Number(info && (info.videoPort || info.video_port || info.wsPort)) || 0;
+                const wsUrl = videoPort ? require('../streaming/offers').jsmpegWsUrl(require('../config').jsmpeg?.publicUrl, videoPort) : null;
+                stream.endpoint = videoPort ? { videoPort, ...(wsUrl ? { wsUrl } : {}) } : null;
             } catch { stream.endpoint = null; }
         } else stream.endpoint = null;
         let moment = null;
@@ -548,7 +587,7 @@ router.get('/hero', async (req, res) => {
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
         const stats = { ...hit.payload.stats, ...chatCounts };
-        res.json({ ...hit.payload, stats, slogans, moments });
+        res.json({ ...hit.payload, media: _collageNow(hit.payload.media, moments), stats, slogans, moments });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -628,6 +667,12 @@ router.get('/pulse', async (req, res) => {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
 });
+// A count an upstream answered (a whole number, zero included), else null: unknown is never turned into zero, and an
+// answer that is no count (negative, fractional, true or false) is no answer, as in chat-reads and media-client.
+const known = (v) => {
+    const n = v == null || v === '' || typeof v === 'boolean' ? NaN : Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
 function pulsePayload() {
     const age = Date.now() - _pulseCache.at;
     if (_pulseCache.data && age < 30_000) return _pulseCache.data;
@@ -640,6 +685,9 @@ function pulsePayload() {
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
+    // A count no place confirmed is a floor until the totals say otherwise (W3-USAGE-02 review: with the totals read
+    // failing, the stored native count was shown as the exact number).
+    for (const c of channels) c.viewer_count_complete = false;
     if (channels.length) {
         // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
         try {
@@ -659,14 +707,31 @@ async function buildPulse() {
     pulse.liveNow = channels[0] || null;
     pulse.busiestChat = null;
     if (channels.length) {
+        // Each channel's chat is a positive count, a zero or unknown, and only Chat's own answers count
+        // (knownWindowStats; W3-USAGE-02 review). Every channel is measured over one common window that Chat confirmed
+        // for all of them: the last minute when Chat answered it for every channel and one had messages, else the last
+        // hour when Chat answered that for every channel. One channel's last minute is never ranked against another's
+        // last hour, and the hour's card carries its actual count (40 messages, not a rate rounded to "1 a minute").
+        // A channel Chat did not answer for might be the busiest, so then there is no card; nor is there when every
+        // chat was quiet.
         const reads = require('../chat/chat-reads');
-        const recent = await Promise.all(channels.map(async (c) => {
-            const minute = await reads.windowStats({ since: Date.now() - 60_000, streamId: c.stream_id }).catch(() => null);
-            if (Number(minute && minute.messages) > 0) return { ...c, messages_per_minute: Number(minute.messages), window: 'now' };
-            const hour = await reads.windowStats({ since: Date.now() - 3600_000, streamId: c.stream_id }).catch(() => null);
-            return { ...c, messages_per_minute: Math.round(Number(hour && hour.messages || 0) / 60), window: 'last hour' };
-        }));
-        pulse.busiestChat = recent.sort((a, b) => b.messages_per_minute - a.messages_per_minute)[0] || null;
+        const at = Date.now();
+        const over = (ms) => Promise.all(channels.map((c) => reads.knownWindowStats({ since: at - ms, streamId: c.stream_id }).catch(() => null)));
+        const confirmed = (counts) => counts.every((x) => x && Number.isSafeInteger(x.messages) && x.messages >= 0);
+        let window = null, counts = await over(60_000);
+        if (confirmed(counts) && counts.some((x) => x.messages > 0)) window = 'now';
+        else {
+            counts = await over(3600_000);
+            if (confirmed(counts)) window = 'last hour';
+        }
+        if (window) {
+            let top = 0;
+            for (let i = 1; i < counts.length; i++) if (counts[i].messages > counts[top].messages) top = i;
+            const messages = counts[top].messages;
+            // messages_per_minute stays for a page from before `messages` (N-1): the minute's count, or the hour's rate
+            // to a tenth, never rounded to a whole minute.
+            if (messages > 0) pulse.busiestChat = { ...channels[top], messages, messages_per_minute: window === 'now' ? messages : Math.round(messages / 6) / 10, window };
+        }
     }
     delete pulse.liveChannels;
     // The last day's chat across the site (Chat's own numbers; outside chat mode they are zero and there is no card).
@@ -680,7 +745,8 @@ async function buildPulse() {
         require('../chat/chat-reads').firstChats({ since: chattersNow - 7 * 86400000, until: chattersNow }).catch(() => null),
         require('../chat/chat-reads').firstChats({ since: chattersNow - 14 * 86400000, until: chattersNow - 7 * 86400000 }).catch(() => null),
     ]);
-    pulse.firstChattersWeek = firstsWeek && firstsBefore ? { count: Number(firstsWeek.firsts) || 0, before: Number(firstsBefore.firsts) || 0 } : null;
+    // The week before unanswered keeps the card with before null: no comparison, never a zero.
+    pulse.firstChattersWeek = firstsWeek ? { count: Number(firstsWeek.firsts) || 0, before: known(firstsBefore && firstsBefore.firsts) } : null;
     // Clips made this week (12-16, the owner: "more cool metrics to this"): Media's daily clip series for this app,
     // the last seven days beside the seven before it. Media not answering is no card, never a zero (frozen tables
     // are never read; test/frozen-tables.test.js).
@@ -688,7 +754,7 @@ async function buildPulse() {
     if (!require('../drill').enabled) {
         try {
             const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
-            if (series && Number.isFinite(Number(series.total))) pulse.clipsWeek = { count: Number(series.total), before: Number(series.prev_total) || 0 };
+            if (series && known(series.total) != null) pulse.clipsWeek = { count: known(series.total), before: known(series.prev_total) };
         } catch { /* no card */ }
     }
     // Watching now (12-16, the owner: people watching now across all sites): Media's liveNow total over the last
@@ -717,8 +783,11 @@ async function buildPulse() {
             media.viewNetworkPeople({ days: 7, offsetDays: 0 }).catch(() => null),
             media.viewNetworkPeople({ days: 7, offsetDays: 7 }).catch(() => null),
         ]);
-        if (peopleWeek && peopleBefore) pulse.returningViewers = { count: peopleWeek.returning, before: peopleBefore.returning, fresh: peopleWeek.new };
+        if (peopleWeek && known(peopleWeek.returning) != null) pulse.returningViewers = { count: peopleWeek.returning, before: peopleBefore ? known(peopleBefore.returning) : null, fresh: peopleWeek.new };
     }
+    // Every `before` above is a count its source answered, or null (W3-USAGE-02 review). A pulse without this mark, built
+    // before that (a page's stored copy, a cached response), may carry an unknown as 0, so the page compares no week in it.
+    pulse.priorsVerified = true;
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
@@ -1009,10 +1078,13 @@ async function startViewerSampler() {
 module.exports = router;
 module.exports.startViewerSampler = startViewerSampler;
 module.exports.FALLBACK_AUDIENCES = FALLBACK_AUDIENCES;
+module.exports._buildPulse = buildPulse;
 module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
+module.exports.heroShownMoments = heroShownMoments;
+module.exports._heroAnswers = _heroAnswers;
 module.exports.heroPayload = heroPayload;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and

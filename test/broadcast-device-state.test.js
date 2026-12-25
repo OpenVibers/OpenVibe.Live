@@ -9,6 +9,10 @@ console.warn = () => {};
 (async () => {
     const db = require('../server/db/database');
     const events = require('../server/streaming/broadcast-events');
+    // The route test below signs in by header: the stub goes on before anything loads server/streaming/routes.js,
+    // which binds requireAuth when it is first required.
+    const auth = require('../server/auth/auth');
+    auth.requireAuth = async (req, res, next) => { const u = await db.getUserById(Number(req.headers['x-test-user'] || 0)); if (!u) return res.status(401).json({ error: 'Authentication required' }); req.user = u; next(); };
     await db.initDb();
     const raw = db.getDb();
     const uniq = require('crypto').randomBytes(4).toString('hex');
@@ -313,6 +317,56 @@ console.warn = () => {};
     assert.ok(/const CURRENT_INGEST = CURRENT_SLOT_PART;/.test(database) && /const CURRENT_ANNOUNCE = `\$\{CURRENT_SLOT_PART\}/.test(database), 'native ingest admits an eligible waiting reservation while announcements still wait for publication');
     assert.ok(/resolveStreamBroadcastId\(stream/.test(routes) && !/fall back to the stream row/.test(routes), 'a transient identity lookup does not fall back to a row key for writes');
     assert.ok(/broadcast_device_pending/.test(routes) && /proof && proof\.awaiting/.test(routes), 'attachBroadcastDevice marks an awaiting OpenRestream predecessor as a pending device baseline');
+    // The forwarded Chat event carries the durable chain key when the stream row has one resolved.
+    assert.strictEqual(events.chainIdOf({ broadcast_id: a }), a, 'the chain key is the durable broadcast_id');
+    assert.strictEqual(events.chainIdOf({ broadcast_id: null, id: b }), null, 'an unresolved stream stamps nothing');
+    assert.strictEqual(events.chainIdOf({}), null);
+    // Route level: the frame POST /:id/broadcast-event hands to chat-client.event. Chat (server/chat/stream-events.js
+    // FRAME_FIELDS) drops a frame with any other field, so the chain key goes on only behind LIVE_CHAT_EVENT_CHAIN=1.
+    const CHAT_FRAME_FIELDS = ['type', 'kind', 'name', 'device', 'from_device', 'to_device', 'orientation', 'from_source', 'to_source', 'gap_s', 'timestamp'];
+    const chat = require('../server/chat/chat-client');
+    const sentEvents = [];
+    chat.event = async (body) => { sentEvents.push(body); return { ok: true }; };
+    // Since #1573 only the active part may post (409 otherwise), so the route runs on a live part of its own; its
+    // broadcast_id names an earlier part, as a resumed broadcast's does, so the stamp is the chain, not the row.
+    const chainPart = Number((await db.createStream({ user_id: userId, channel_id: ch.id, title: 'Chain stamp part', protocol: 'webrtc' })).lastInsertRowid);
+    await raw.prepare('UPDATE streams SET is_live = 1, ended_at = NULL, broadcast_id = ? WHERE id = ?').run(beforeDrop, chainPart);
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/streams', require('../server/streaming/routes'));
+    const server = require('http').createServer(app).listen(0, '127.0.0.1');
+    await new Promise((r) => server.once('listening', r));
+    const post = (body) => fetch(`http://127.0.0.1:${server.address().port}/api/streams/${chainPart}/broadcast-event`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-test-user': String(userId) }, body: JSON.stringify(body) })
+        .then(async (r) => ({ status: r.status, body: await r.json() }));
+    const prior = process.env.LIVE_CHAT_EVENT_CHAIN;
+    try {
+        delete process.env.LIVE_CHAT_EVENT_CHAIN;
+        events._reset();
+        let r = await post({ kind: 'device', device: 'phone', from_device: 'desktop', orientation: 'portrait' });
+        assert.deepStrictEqual([r.status, r.body.sent], [200, true], JSON.stringify(r.body));
+        let frame = sentEvents.at(-1).frame;
+        assert.deepStrictEqual(Object.keys(frame).filter((k) => !CHAT_FRAME_FIELDS.includes(k)), [], 'switch off (the default): every frame field is one Chat accepts');
+        assert.strictEqual(frame.broadcast_id, undefined, 'switch off: a stream with a resolved chain key still forwards no broadcast_id');
+        assert.deepStrictEqual([frame.type, frame.kind, frame.device], ['stream-event', 'device', 'phone']);
+        process.env.LIVE_CHAT_EVENT_CHAIN = '1';
+        r = await post({ kind: 'source', from_source: 'camera', to_source: 'screen' });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        frame = sentEvents.at(-1).frame;
+        assert.strictEqual(frame.broadcast_id, beforeDrop, 'switch on: the forwarded frame carries the durable chain key');
+        // A row with no broadcast_id yet: the route resolves the chain under the active-part lock (#1573) before it
+        // forwards, so the stamp is the key the event was rate-limited and stored under (here a fresh show: its own id).
+        await raw.prepare('UPDATE streams SET broadcast_id = NULL WHERE id = ?').run(chainPart);
+        r = await post({ kind: 'orientation', orientation: 'landscape' });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.strictEqual(sentEvents.at(-1).frame.broadcast_id, chainPart, 'switch on, row not yet resolved: the chain resolved under the lock is stamped');
+        assert.strictEqual(Number((await db.getStreamById(chainPart)).broadcast_id), chainPart, 'the resolved chain key is the one persisted on the row');
+        assert.strictEqual(sentEvents.length, 3);
+    } finally {
+        if (prior === undefined) delete process.env.LIVE_CHAT_EVENT_CHAIN; else process.env.LIVE_CHAT_EVENT_CHAIN = prior;
+        server.close();
+        await db.endStream(chainPart, 'streamer');
+    }
     console.log('broadcast-device-state: device state is keyed per broadcast (durable chain), never shared across shows on one slot');
     try { await db.close(); } catch { /* */ }
     process.exit(0);

@@ -539,9 +539,8 @@ const CHAT_ROBOT_COMMANDS = {
     turn_right: { kind: 'drive', value: { steer: 0.7 } },
     lift_up: { kind: 'actuator', value: { name: 'lift', value: 1 } },
     lift_down: { kind: 'actuator', value: { name: 'lift', value: -1 } },
-    head_up: { kind: 'actuator', value: { name: 'head', value: 1 } },
-    head_down: { kind: 'actuator', value: { name: 'head', value: -1 } },
 };
+// The camera words (!headup, !lookleft, !lookcenter …) point the head at a fixed spot on any head: server/bot/chat-look.js.
 // A robot made of buttons (OpenVibe.Bot's generic relay, or a local profile: Maticus's Cozmo Hobo, 2026-10-26, "chat
 // commands do nothing on my button robot") has no drive or actuator, and Bot refuses those as bot.command_not_allowed
 // before anything is spent. The chat word is then pressed as the robot's button of the same name (forward, turn_left,
@@ -566,20 +565,8 @@ effectsRouter.post('/bench-vote', async (req, res) => {
         res.status(503).json({ ok: false, message: 'Bench could not count that vote.' });
     }
 });
-// What a refusal from Bot means, in chat words (Bot's codes, OpenVibe.Bot docs/protocol.md §2).
-const ROBOT_REFUSALS = {
-    'bot.not_an_operator': 'You cannot drive this robot. Its owner decides who may. If it takes turns, type !drive to get in line.',
-    'bot.not_your_turn': 'It is not your turn at the robot yet.',
-    'bot.turn_budget': 'You have used this turn\'s presses. You can still drive until the turn ends.',
-    'bot.robot_not_ready': 'Your turn is paused and keeps its time: the robot is not ready.',
-    'bot.not_a_queue': 'This robot does not take turns: its owner decides who drives.',
-    'bot.sign_in': 'Sign in to take a turn driving the robot.',
-    'bot.cooldown': null,
-    'bot.device_offline': 'The robot is offline.',
-    'bot.command_not_allowed': 'This robot does not do that.',
-    'bot.unknown_actuator': 'This robot does not do that.',
-    'bot.robot_not_found': 'This channel\'s robot no longer exists.',
-};
+// What a refusal from Bot means, in chat words: server/bot/robot-refusals.js (the deck's head presets say the same).
+const { ROBOT_REFUSALS, refusalWords } = require('../bot/robot-refusals');
 async function pressButton(bot, robotId, subject, name) {
     const key = `${robotId}:${name}`;
     const press = (hold) => bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, kind: 'button', value: hold ? { name, state: 'down' } : { name }, ...(hold ? { ms: CHAT_ROBOT_MS } : {}) });
@@ -613,6 +600,10 @@ function lineWords(queue, action) {
     return 'You are in line for the robot.';
 }
 
+// The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`). With
+// LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when the
+// channel's owner owns or runs that robot on Bot; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
+// or with no stream named, the channel's guess (chatRobotFor) as before.
 effectsRouter.post('/hardware', async (req, res) => {
     const command = String(req.body?.command || '');
     const lineWord = /^button:([a-z]+)$/.exec(command);
@@ -620,7 +611,7 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (lineAction) {
         const owner = await db.getUserById(int(req.body.streamer_user_id));
         const ch = owner ? await db.getChannelByUserId(owner.id) : null;
-        const lineRobot = ch ? await require('../bot/slot-robots').chatRobotFor(ch) : null;
+        const lineRobot = ch ? await require('../bot/slot-robots').streamRobotFor(ch, req.body.stream_id) : null;
         if (!lineRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
         let who = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
         if (!who && int(req.body.from_user_id)) who = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
@@ -643,12 +634,14 @@ effectsRouter.post('/hardware', async (req, res) => {
     const say = /^say:([\s\S]{1,200})$/.exec(command);
     const button = /^button:(.+)$/.exec(command);
     if (button && !BUTTON_NAME_RE.test(button[1])) return fail(res, 400, 'unknown command');
-    const mapped = say ? { kind: 'say', value: { text: say[1] } } : button ? { kind: 'button', name: button[1] } : CHAT_ROBOT_COMMANDS[command];
+    const where = require('../bot/chat-look').wordOf(command);
+    const mapped = say ? { kind: 'say', value: { text: say[1] } } : where ? { kind: 'look', where, name: button ? button[1] : command }
+        : button ? { kind: 'button', name: button[1] } : CHAT_ROBOT_COMMANDS[command];
     if (!mapped) return fail(res, 400, 'unknown command');
     const user = await db.getUserById(int(req.body.streamer_user_id));
     if (!user) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(user.id);
-    const chatRobot = channel ? await require('../bot/slot-robots').chatRobotFor(channel) : null;
+    const chatRobot = channel ? await require('../bot/slot-robots').streamRobotFor(channel, req.body.stream_id) : null;
     if (!chatRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
     let subject = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
     if (!subject && int(req.body.from_user_id)) subject = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
@@ -660,29 +653,48 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (hardwareLast.size > 5000) hardwareLast.delete(hardwareLast.keys().next().value);
     const bot = require('../bot/bot-client');
     const robotId = chatRobot;
+    const chatLook = require('../bot/chat-look');
     try {
         let out;
-        if (mapped.kind === 'button') {
+        if (mapped.kind === 'button' || (mapped.kind === 'look' && button)) {
             // The robot's stage first (12-03): !1 .. !6 or an answer's word votes in its poll, a stage button's chat word
-            // presses it. Bot answers in the viewer's words; a word that is not the stage's is the robot's own button.
-            // An unreachable stage never stops the button.
+            // presses it. Bot answers in the viewer's words; a word that is not the stage's is the robot's own button,
+            // or the camera's for a camera word (!lookleft …). An unreachable stage never stops the button.
             const stage = await bot.stageChat(robotId, subject, mapped.name, req.body.from_user).catch(() => null);
             if (stage && stage.handled) return res.json({ ok: stage.ok !== false, result: 'stage', ...(stage.message ? { message: stage.message } : {}) });
-            out = await pressButton(bot, robotId, subject, mapped.name);
         }
+        if (mapped.kind === 'button') out = await pressButton(bot, robotId, subject, mapped.name);
         else {
             try {
-                out = await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
+                out = mapped.kind === 'look' ? await chatLook.look(bot, robotId, subject, mapped.where)
+                    : await bot.command(robotId, subject, { id: `chat-${require('crypto').randomUUID()}`, ...mapped, ...(mapped.kind === 'say' ? {} : { ms: CHAT_ROBOT_MS }) });
             } catch (err) {
                 if (!(err instanceof bot.BotRefusal) || err.code !== 'bot.command_not_allowed' || mapped.kind === 'say') throw err;
+                // A look the owner's allowlist refuses this viewer is that refusal: never pressed as a button instead
+                // (review of 0b327ad8). Only a robot that takes no head commands at all presses its button of the name.
+                if (mapped.kind === 'look' && !chatLook.unsupported(err)) throw err;
                 // No drive or actuator here: its button of the same name, if it has one; else the first refusal stands.
-                out = await pressButton(bot, robotId, subject, command).catch((again) => { throw again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed' ? err : again; });
+                // A look's button refused for the person (not your turn …) is that refusal, not "does not do that".
+                out = await pressButton(bot, robotId, subject, mapped.name || command).catch((again) => {
+                    const missing = mapped.kind === 'look' ? chatLook.unsupported(again) : again instanceof bot.BotRefusal && again.code === 'bot.command_not_allowed';
+                    throw missing ? err : again;
+                });
             }
         }
-        return res.json({ ok: true, result: out.result || null });
+        // Only what the robot confirmed is a success: Bot's `nack` or `expired` is said as a failure (review of 7e651443).
+        if (!out || out.result !== 'ack') {
+            const result = (out && out.result) || null;
+            const message = out && out.code && Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, out.code) && ROBOT_REFUSALS[out.code] ? ROBOT_REFUSALS[out.code]
+                : result === 'expired' ? 'The robot did not answer in time.' : 'The robot did not do that.';
+            return res.json({ ok: false, reason: (out && out.code) || `robot_${result || 'unconfirmed'}`, result, message });
+        }
+        return res.json({ ok: true, result: out.result });
     } catch (err) {
+        // A newer camera word on the robot came first: this one is dropped, and the newer one says how it went.
+        if (err instanceof chatLook.LookSuperseded) return res.json({ ok: false, reason: err.code });
         if (err instanceof bot.BotRefusal) {
-            const message = Object.prototype.hasOwnProperty.call(ROBOT_REFUSALS, err.code) ? ROBOT_REFUSALS[err.code] : (err.message || 'The robot refused that.');
+            // A look refused to this viewer is said as theirs, not as something the robot cannot do (review of 0b327ad8).
+            const message = refusalWords(err, { look: mapped.kind === 'look' });
             return res.json({ ok: false, reason: err.code, ...(message ? { message } : {}) });
         }
         return res.json({ ok: false, reason: 'robot_unavailable', message: 'The robot service did not answer. Try again in a moment.' });

@@ -26,7 +26,7 @@ const SCHEMA = {
     idle_interval_sec:     { def: 60,        type: 'int',    min: 20, max: 300, help: 'Director cadence when nothing is happening' },
     lines_per_tick:        { def: 3,         type: 'int',    min: 1, max: 6, help: 'Max lines planned per director pass' },
     // Social
-    bot_to_bot_ratio:      { def: 0.3,       type: 'num',    min: 0, max: 0.8, help: 'Share of bot lines that are bots talking to each other' },
+    bot_to_bot_ratio:      { def: 0.1,       type: 'num',    min: 0, max: 0.8, help: 'Share of bot lines that are bots talking to each other' },
     reply_probability:     { def: 0.6,       type: 'num',    min: 0, max: 1, help: 'Chance a real viewer message gets a bot reply' },
     mention_fast_path_sec: { def: 6,         type: 'int',    min: 0, max: 30, help: 'Reply to the streamer within this many seconds even between director passes' },
     react_to_sounds:       { def: true,      type: 'bool',   help: 'React to detected sounds (laughs, music, alarms…)' },
@@ -39,14 +39,14 @@ const SCHEMA = {
     // Senses
     hear_enabled:          { def: true,      type: 'bool',   help: 'Use the live audio transcript (free, local)' },
     hear_window_sec:       { def: 90,        type: 'int',    min: 30, max: 300, help: 'How many seconds of speech the bots "hear"' },
-    vision_policy:         { def: 'when_addressed', type: 'enum', values: ['off', 'thumbnail', 'when_addressed', 'periodic'], help: 'When to look at the screen: never / cached thumbnail only / fresh frame when the streamer addresses chat / periodically' },
-    vision_max_age_sec:    { def: 180,       type: 'int',    min: 60, max: 900, help: 'Consider the last screen analysis stale after this long' },
-    vision_periodic_sec:   { def: 300,       type: 'int',    min: 120, max: 1800, help: 'Periodic screen analysis cadence (periodic policy)' },
+    vision_policy:         { def: 'periodic', type: 'enum', values: ['off', 'thumbnail', 'when_addressed', 'periodic'], help: 'When to look at the screen: never / cached thumbnail only / fresh frame when the streamer addresses chat / periodically' },
+    vision_max_age_sec:    { def: 120,       type: 'int',    min: 30, max: 900, help: 'Consider the last screen analysis stale after this long' },
+    vision_periodic_sec:   { def: 90,        type: 'int',    min: 45, max: 1800, help: 'Periodic screen analysis cadence (periodic policy)' },
     // Style
     language:              { def: 'en',      type: 'str',    max_len: 12, help: 'Language the bots chat in (ISO code or "auto")' },
     tone:                  { def: '',        type: 'str',    max_len: 300, help: 'Overall vibe of the bots (e.g. cozy, hype, sarcastic)' },
     emote_usage:           { def: 'some',    type: 'enum',   values: ['none', 'some', 'lots'], help: 'How often bots use emotes/emoji' },
-    max_words:             { def: 18,        type: 'int',    min: 4, max: 60, help: 'Longest bot line, in words' },
+    max_words:             { def: 14,        type: 'int',    min: 4, max: 60, help: 'Longest bot line, in words' },
     topics:                { def: '',        type: 'str',    max_len: 300, help: 'Things the bots like to bring up' },
     blocklist:             { def: '',        type: 'str',    max_len: 500, help: 'Topics/words the bots must avoid' },
     channel_personality:   { def: '',        type: 'str',    max_len: 4000, help: 'Free-form description of your channel for the bots' },
@@ -140,7 +140,11 @@ async function getSettings(userId, cfgRow = null) {
     if (row.roster_size == null && cfg.num_ambient_bots != null) s.roster_size = Math.min(limits.maxRoster, Math.max(0, cfg.num_ambient_bots));
     if (row.channel_personality == null && cfg.persona) s.channel_personality = String(cfg.persona).slice(0, 4000);
     if (row.hear_enabled == null && cfg.transcribe_enabled != null) s.hear_enabled = !!cfg.transcribe_enabled;
-    if (row.vision_policy == null && cfg.vision_enabled != null) s.vision_policy = cfg.vision_enabled ? 'when_addressed' : 'off';
+    // The legacy vision_enabled column: 1 is the old opt-in (a fresh frame when the streamer addresses chat) and 0 the
+    // old Off, which stays Off (12-21: a stored 0 cannot be told apart from the column's old default, and the dashboard
+    // showed both as "Never", so neither may become a paid look). NULL, a row created since migration 0085 that never
+    // set it, takes the default (admin's, else the built-in one). A saved vision_policy always wins.
+    if (row.vision_policy == null && cfg.vision_enabled != null) s.vision_policy = Number(cfg.vision_enabled) === 1 ? 'when_addressed' : 'off';
     if (s.activity !== 'custom' && ACTIVITY_PRESETS[s.activity]) s.lines_per_min = Math.min(limits.maxLinesPerMin, ACTIVITY_PRESETS[s.activity]);
     s.lines_per_min = Math.min(s.lines_per_min, limits.maxLinesPerMin);
     s.roster_size = Math.min(s.roster_size, limits.maxRoster);

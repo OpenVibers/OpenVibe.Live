@@ -182,7 +182,7 @@ function deferred() {
             [{}, null],
         ]) {
             output = { description: 'Frame observation', tags: ['legacy'], ...metadata };
-            const analyzed = await ai.analyzeStreamFrame(photo, { includeSceneTags: true });
+            const analyzed = await ai.analyzeStreamFrame(photo, null, { includeSceneTags: true });
             assert.deepEqual(analyzed.sceneTags, expected);
             assert.deepEqual(analyzed.tags, ['legacy']);
         }
