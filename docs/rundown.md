@@ -120,6 +120,10 @@ the feed; until it exists (or when it is refused) the stream's own thumbnail is 
   network yet, the job falls back once to the ordinary `ai.image` workflow; a later `AI_IMAGE_MODEL` turns it on
   without a Live deploy. The answer is resized and cropped to 1200×630 and uploaded through Live's Media client as the
   streamer's file. `GET /api/rundown/streams` carries the result as `episode.picture_url` (null until it exists).
+- **The share image.** A finished picture is also the `og:image` (and `twitter:image`) of the episode's page,
+  `/rundown/e/:id`, so a link posted in a chat or a feed shows the episode. The Rundown's generic card stays when
+  there is no finished picture, when the stream or its channel is NSFW, or when that check fails. An episode a
+  stranger may not open has no page head at all.
 
 The owner's controls are in the admin panel (OpenVibe.Network `/admin#ai`, "The Rundown's episode pictures") and in
 Live's API, owner-only:

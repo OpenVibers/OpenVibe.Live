@@ -566,6 +566,23 @@ function _rundownKey(query) {
     for (const k of ['q', 'when', 'sort', 'video', 'following', 'mentions']) if (String(q[k] || '').trim()) parts.push(k);
     return parts.join('&');
 }
+/**
+ * An episode's share image (og:image): its own finished picture (rundown_pictures, 1200×630, docs/rundown.md), as the
+ * card in a chat or a feed. The Rundown's generic card stays when there is none yet, when it was refused, when the
+ * stream or its channel is NSFW (the cards never show those either, read.js thumbnailsFor), when that check cannot be
+ * made, or when the stored address is not a web address.
+ */
+async function _episodePicture(d) {
+    const stored = d && d.episode && d.episode.picture_url;
+    if (!stored || !d.stream) return null;
+    let row;
+    try {
+        row = await db.get('SELECT s.is_nsfw, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id WHERE s.id = ?', [d.stream.id]);
+    } catch { return null; }
+    if (!row || Number(row.is_nsfw) || Number(row.channel_force_nsfw)) return null;
+    const url = media.publicUrl(String(stored));
+    return url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null;
+}
 async function _rundownMeta(p, query, page = 1, includeToday = true) {
     const read = require('../rundown/read');
     const crumbs = [{ name: 'Home', url: '/' }, { name: 'The Rundown', url: '/rundown' }];
@@ -626,7 +643,8 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
         const who = d.stream.user ? (d.stream.user.display_name || d.stream.user.username) : 'A streamer';
         const title = d.episode ? d.episode.title : `${who}'s stream`;
         const desc = clean((d.episode && (d.episode.logline || d.episode.recap)) || `What ${who} talked about on stream.`, 200);
-        return { ...base, title: `${clean(title, 80)} — ${clean(who, 40)} | The Rundown`, description: desc, canonicalPath: `/rundown/e/${d.stream.id}`, robots: 'noindex,follow',
+        const picture = await _episodePicture(d);
+        return { ...base, ...(picture ? { image: picture } : {}), title: `${clean(title, 80)} — ${clean(who, 40)} | The Rundown`, description: desc, canonicalPath: `/rundown/e/${d.stream.id}`, robots: 'noindex,follow',
             jsonLd: [_breadcrumb([...crumbs, { name: title, url: `/rundown/e/${d.stream.id}` }])] };
     }
     if ((m = p.match(/^\/rundown\/(?:s\/)?([A-Za-z0-9_.-]{1,64})$/))) {
