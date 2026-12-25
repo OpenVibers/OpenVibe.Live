@@ -9,6 +9,10 @@
  *   an episode a stranger may not open has no head at all, picture or not
  *   a kept head (the five-minute page cache) loses the picture at once when the stream or its channel is marked NSFW
  *   (the admin routes), when the owner remakes it, or when that check fails: never on the next five minutes
+ * Merge of main's last good copy (LIVE_SEO_STALE, #1748) and stalled upstreams (#1749):
+ *   - a stale copy whose picture was taken down since is never sent when the render fails; one whose picture still
+ *     stands is, as main sends any Rundown page's copy;
+ *   - a picture check that stalls holds neither a kept head nor a fresh render: the generic card, in a bounded time
  *
  *   node test/rundown-episode-share-image.test.js
  */
@@ -175,6 +179,84 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
         } finally { db.get = get; }
     } finally { server.close(); pages._clearCache(); }
     console.log('  ✓ a kept head loses the picture when it is taken down');
+}
+
+// Main's last good copy (LIVE_SEO_STALE): the copy of an episode head is asked the same as a kept head, and a stalled
+// picture check holds no page.
+{
+    const express = require('express');
+    const config = require('../server/config');
+    const read = require('../server/rundown/read');
+    const realEpisode = read.episode;
+    const realNow = Date.now;
+    let shift = 0;
+    Date.now = () => realNow() + shift;
+    const savedStale = config.seoStale;
+    config.seoStale = { enabled: true, afterMs: 200, maxAgeMs: 60 * 60_000 };
+    const warn = console.warn;
+    console.warn = () => {};
+    pages._clearCache();
+    const app = express();
+    app.use(pages.middleware);
+    app.use((req, res) => res.status(404).end('fallback'));
+    const server = await new Promise((r) => { const sv = app.listen(0, '127.0.0.1', () => r(sv)); });
+    const page = async (id) => {
+        const r = await fetch(`http://127.0.0.1:${server.address().port}/rundown/e/${id}`, { signal: AbortSignal.timeout(8000) });
+        const body = await r.text();
+        const u = ogImage(body);
+        return { body, image: u && u.endsWith(GENERIC) ? GENERIC : u };
+    };
+    let release = () => {};
+    try {
+        // A failed episode read is "not found" (no copy, main's rule); a stalled one gets the copy after afterMs. The
+        // stalled read answers "not found" once the request has decided (release), so nothing is left hanging.
+        const stall = () => { read.episode = () => new Promise((resolve) => { release = () => { read.episode = realEpisode; resolve(null); }; }); };
+        // The copy of a head whose picture still stands is sent, marked stale, when the render stalls.
+        const standing = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s1.jpg' });
+        assert.strictEqual((await page(standing)).image, 'https://openvibe.media/f/rundown-s1.jpg', 'kept with its picture');
+        shift += 6 * 60_000;
+        stall();
+        let r = await page(standing);
+        release();
+        assert.ok(r.body.includes('data-ov-stale'), 'a stalled render sends the last good copy');
+        assert.strictEqual(r.image, 'https://openvibe.media/f/rundown-s1.jpg', 'with its picture, which still stands');
+
+        // The stream is marked NSFW after its head was kept, the head ages out, the render stalls: never that copy.
+        const late = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s2.jpg' });
+        assert.strictEqual((await page(late)).image, 'https://openvibe.media/f/rundown-s2.jpg', 'kept with its picture');
+        await db.run('UPDATE streams SET is_nsfw = 1 WHERE id = ?', [late]);
+        shift += 6 * 60_000;
+        stall();
+        // The copy's picture check answers, then the stalled read does: the request is not held by the test.
+        const get0 = db.get;
+        db.get = async (sql, params) => {
+            const row = await get0.call(db, sql, params);
+            if (/rundown_pictures/.test(sql) && /force_nsfw/.test(sql)) setImmediate(() => release());
+            return row;
+        };
+        try { r = await page(late); } finally { db.get = get0; release(); }
+        assert.ok(!r.body.includes('rundown-s2.jpg'), 'the copy of a head whose picture was taken down is not sent');
+        assert.ok(!r.body.includes('data-ov-stale'), 'no copy is sent');
+
+        // The picture check stalls: a kept head is built again, and the new head has the generic card, in bounded time.
+        const stalled = await episode(goose, { picture: 'https://openvibe.media/f/rundown-s3.jpg' });
+        assert.strictEqual((await page(stalled)).image, 'https://openvibe.media/f/rundown-s3.jpg', 'kept with its picture');
+        const get = db.get;
+        db.get = (sql, params) => (/rundown_pictures/.test(sql) && /force_nsfw/.test(sql) ? new Promise(() => {}) : get.call(db, sql, params));
+        try {
+            r = await page(stalled);
+            assert.strictEqual(r.image, GENERIC, 'a stalled check on a kept head gives the generic card, not a held page');
+        } finally { db.get = get; }
+    } finally {
+        release();
+        read.episode = realEpisode;
+        Date.now = realNow;
+        config.seoStale = savedStale;
+        console.warn = warn;
+        server.close();
+        pages._clearCache();
+    }
+    console.log('  ✓ the last good copy and a stalled check follow the picture');
 }
 
 console.log('rundown-episode-share-image: ok');

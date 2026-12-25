@@ -175,23 +175,111 @@
         } catch { return false; }
     }
 
-    /** Tell the frame the pointer is moving on the page (the overlay wakes from its idle fade). */
+    /**
+     * Where along one axis object-position puts the picture: `free` is the box's size less the picture's (negative when
+     * the picture overflows), `start`/`end` the axis's keywords, `spec` that axis's tokens (a keyword, an offset, or a
+     * keyword and its offset). Centred when the value cannot be read.
+     */
+    function positionOffset(spec, free, start, end) {
+        // A length, a percentage, or the calc() of their sum a browser computes an edge offset to: Chrome reports
+        // `right 10px bottom 20px` as `calc(100% - 10px) calc(100% - 20px)`.
+        const NUM = '(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?';
+        const one = new RegExp(`^([+-]?${NUM})(%|px)?$`);
+        const term = new RegExp(`\\s*([+-])?\\s*([+-]?${NUM})(%|px)\\s*`, 'y');
+        const len = (t) => {
+            const m = one.exec(t || '');
+            if (m) {
+                const n = Number(m[1]);
+                return m[2] === '%' ? free * n / 100 : (m[2] === 'px' || n === 0 ? n : null);
+            }
+            const c = /^calc\((.*)\)$/.exec(t || '');
+            if (!c) return null;
+            let sum = 0;
+            term.lastIndex = 0;
+            for (let first = true; term.lastIndex < c[1].length; first = false) {
+                const at = term.lastIndex;
+                const p = term.exec(c[1]);
+                if (!p || p.index !== at || (!first && !p[1])) return null;
+                const n = Number(p[2]) * (p[1] === '-' ? -1 : 1);
+                sum += p[3] === '%' ? free * n / 100 : n;
+            }
+            return Number.isFinite(sum) ? sum : null;
+        };
+        if (!spec.length) return free / 2;
+        if (spec.length === 1) {
+            if (spec[0] === start) return 0;
+            if (spec[0] === end) return free;
+            if (spec[0] === 'center') return free / 2;
+            const v = len(spec[0]);
+            return v === null ? free / 2 : v;
+        }
+        const v = len(spec[1]);
+        if (v === null) return free / 2;
+        if (spec[0] === start) return v;
+        if (spec[0] === end) return free - v;
+        return free / 2;
+    }
+
+    /**
+     * object-position as left and top offsets of the picture in its box (12-22, plan 84: a page that pins the picture to an
+     * edge). The computed value: one or two keywords or lengths, edge-and-offset pairs, or the calc() of a percentage and px
+     * Chrome computes an edge offset to; anything else falls back to the centre.
+     */
+    function objectPosition(pos, freeX, freeY) {
+        // Split at spaces outside parentheses, so a calc() stays one token.
+        const tokens = [];
+        let depth = 0, cur = '';
+        for (const ch of String(pos || '').trim().toLowerCase()) {
+            if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            if (/\s/.test(ch) && depth === 0) { if (cur) tokens.push(cur); cur = ''; } else cur += ch;
+        }
+        if (cur) tokens.push(cur);
+        if (!tokens.length || tokens.length > 4 || depth !== 0) return { x: freeX / 2, y: freeY / 2 };
+        const isY = (t) => t === 'top' || t === 'bottom';
+        const isX = (t) => t === 'left' || t === 'right';
+        let xs, ys;
+        if (tokens.length === 1) {
+            if (isY(tokens[0])) { xs = []; ys = tokens; } else { xs = tokens; ys = []; }
+        } else if (tokens.length === 2) {
+            if (isY(tokens[0]) || isX(tokens[1])) { xs = [tokens[1]]; ys = [tokens[0]]; } else { xs = [tokens[0]]; ys = [tokens[1]]; }
+        } else {
+            // Three or four: each edge keyword takes the offset after it, if one follows.
+            const groups = [];
+            for (const t of tokens) {
+                if (/^[a-z]+$/.test(t)) groups.push([t]);
+                else if (groups.length && groups[groups.length - 1].length === 1) groups[groups.length - 1].push(t);
+                else return { x: freeX / 2, y: freeY / 2 };
+            }
+            if (groups.length !== 2) return { x: freeX / 2, y: freeY / 2 };
+            if (isY(groups[0][0]) || isX(groups[1][0])) groups.reverse();
+            [xs, ys] = groups;
+        }
+        return { x: positionOffset(xs, freeX, 'left', 'right'), y: positionOffset(ys, freeY, 'top', 'bottom') };
+    }
+
     /**
      * Where the picture is drawn inside the frame (12-12, Maticus: on a PC the stage "hugs the top but stops short of the
      * sides and bottom"): the video element's box, the picture in it by its object-fit (contain letterboxes; cover fills the
-     * box and crops the rest; fill stretches), as a rect in the frame's own coordinates, clipped to the frame. null when
-     * there is nothing to measure.
+     * box and crops the rest; fill stretches; none keeps the stream's own pixels; scale-down is the smaller of none and
+     * contain) placed by its object-position, as a rect in the frame's own coordinates, clipped to the video's box and to the
+     * frame. null when there is nothing to measure.
      */
-    function drawnRect(vr, fr, natW, natH, fit) {
+    function drawnRect(vr, fr, natW, natH, fit, pos) {
         if (!vr || !fr || !(natW > 0) || !(natH > 0) || !(vr.width > 0) || !(vr.height > 0)) return null;
-        let x = vr.left, y = vr.top, w = vr.width, h = vr.height;
-        if (fit !== 'cover' && fit !== 'fill') {
-            const s = Math.min(vr.width / natW, vr.height / natH);
+        let w = vr.width, h = vr.height;
+        if (fit !== 'fill') {
+            const contain = Math.min(vr.width / natW, vr.height / natH);
+            const s = fit === 'cover' ? Math.max(vr.width / natW, vr.height / natH)
+                : fit === 'none' ? 1
+                    : fit === 'scale-down' ? Math.min(1, contain)
+                        : contain;
             w = natW * s; h = natH * s;
-            x = vr.left + (vr.width - w) / 2; y = vr.top + (vr.height - h) / 2;
         }
-        const x0 = Math.max(x, fr.left), y0 = Math.max(y, fr.top);
-        const x1 = Math.min(x + w, fr.left + fr.width), y1 = Math.min(y + h, fr.top + fr.height);
+        const at = objectPosition(pos, vr.width - w, vr.height - h);
+        const x = vr.left + at.x, y = vr.top + at.y;
+        const x0 = Math.max(x, vr.left, fr.left), y0 = Math.max(y, vr.top, fr.top);
+        const x1 = Math.min(x + w, vr.left + vr.width, fr.left + fr.width), y1 = Math.min(y + h, vr.top + vr.height, fr.top + fr.height);
         if (x1 - x0 < 8 || y1 - y0 < 8) return null;
         return { x: Math.round(x0 - fr.left), y: Math.round(y0 - fr.top), w: Math.round(x1 - x0), h: Math.round(y1 - y0) };
     }
@@ -209,6 +297,7 @@
         return sized && Number(canvas.width) > 0 && Number(canvas.height) > 0 ? canvas : video || null;
     }
 
+    /** Tell the frame the pointer is moving on the page (the overlay wakes from its idle fade). */
     function notifyActivity(frame, botEmbed) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !frame.contentWindow) return false;
@@ -458,8 +547,8 @@
             let rect = null;
             try {
                 if (typeof frame.getBoundingClientRect === 'function' && typeof el.getBoundingClientRect === 'function') {
-                    const fit = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el).objectFit : 'contain';
-                    rect = drawnRect(el.getBoundingClientRect(), frame.getBoundingClientRect(), w, h, fit);
+                    const style = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
+                    rect = drawnRect(el.getBoundingClientRect(), frame.getBoundingClientRect(), w, h, style ? style.objectFit : 'contain', style ? style.objectPosition : '');
                 }
             } catch { rect = null; }
             const text = `${w}x${h}${rect ? `@${rect.x},${rect.y},${rect.w},${rect.h}` : ''}`;
