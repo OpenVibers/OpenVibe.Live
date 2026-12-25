@@ -160,6 +160,8 @@ const files = {
     '/css/style.css': 'public/css/style.css',
     '/css/features/channel.css': 'public/css/features/channel.css',
     '/js/dvr-time.js': 'public/js/dvr-time.js',
+    '/js/dvr-landing.js': 'public/js/dvr-landing.js',
+    '/shared/ov-timeline.js': 'node_modules/openvibe-shared/ov-timeline.js',
     '/js/stream-player.js': 'public/js/stream-player.js',
     '/js/vendor/hls-1.7.4.min.js': 'public/js/vendor/hls-1.7.4.min.js',
     '/shared/theme-loader.css': 'node_modules/openvibe-shared/theme-loader.css',
@@ -595,6 +597,82 @@ async function verifyMountedWake(pg, width, themeName, motion) {
         const why = (s) => (s.tl ? '\n' + JSON.stringify(s.tl) : '');
         const note = (name, aimed, s) => seen.push(name + ': aimed ' + aimed.toFixed(2) + ' s, landed ' + s.currentTime.toFixed(2) + ' s');
 
+        // ── Where each seek's first frame really lands (MEDIA-04), with the switch on (localStorage ov_dvr_landing=1) ──
+        // The real public/js/dvr-landing.js and Shared's real ov-timeline measureLanding, at 390 and 1280 px: the
+        // recording keeps up with live (3 s behind), so 25, 50, 75 and 95% of the bar are all in it. Each seek's first
+        // decoded frame is measured once, on the wall clock, against where the video was sent; near live goes live
+        // and is not measured; of two clicks at once only the newer one is reported, and nothing comes late after it.
+        const landings = async () => {
+            for (const width of [390, 1280]) {
+                const lc = await browser.newContext();
+                try {
+                    const pg = await h.openPage(browser, lc, { width, height: 900 });
+                    await pg.goto(pageUrl, { maxMs: 8000 });
+                    await pg.evaluate("localStorage.setItem('ov_dvr_landing', '1'); window.__landed = []; const ci = console.info; console.info = (...a) => { if (String(a[0]).startsWith('[DVR] seek landed')) window.__landed.push({ line: a[0], landing: dvrState.landing }); ci.apply(console, a); }");
+                    await pg.evaluate('window.__read = ' + read.toString());
+                    const s = await pg.evaluate('(' + setup.toString() + ')(' + JSON.stringify(cfg) + ')', 30000);
+                    assert.strictEqual(s.active, true, width + ' px: the recording makes the bar active');
+                    const loaded = await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const ot = window.OpenVibeTimeline && typeof OpenVibeTimeline.measureLanding; if ((typeof OVDvrLanding === "object" && ot) || Date.now() - t0 > 3000) return ok({ file: typeof OVDvrLanding, ot: ot || null }); setTimeout(w, 20); })(); })', 5000);
+                    assert.strictEqual(loaded.file, 'object', width + ' px: the switch loads the measuring file');
+                    assert.strictEqual(loaded.ot, 'function', width + ' px: and Shared\'s ov-timeline with it, before the first seek');
+                    const kept = await pg.evaluate('(() => { dvrState.serverNow = ' + (START + RECORDED + 3) + '; return window.__read(); })()');
+                    assert.strictEqual(kept.pendingHidden, true, 'the recording keeps up');
+                    const total = kept.model.total;
+                    const measured = '({ landing: dvrState.landing, bar: document.getElementById("dvr-progress-bar").dataset.landing || null, sent: dvrState.playingFrom && dvrState.playingFrom.t, origin: dvrState.streamStartTime, t: document.getElementById("video-element").currentTime, isLive: dvrState.isLive, pending: OVDvrLanding.pending(), reports: window.__landed.length })';
+                    const waitLanding = () => pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { if (dvrState.landing || Date.now() - t0 > 17000) return ok(); setTimeout(w, 20); })(); })', 20000).then(() => pg.evaluate(measured));
+                    for (const f of [0.25, 0.5, 0.75, 0.95]) {
+                        const r0 = await pg.evaluate('window.__hook(); dvrState.landing = null; window.__landed.length');
+                        const before = await pg.evaluate('window.__seeks()');
+                        await click(f, pg);
+                        const st = await pg.evaluate('(' + settle.toString() + ')(' + before + ')', 30000);
+                        assert.ok(!st.timedOut, width + ' px ' + f + ': the seek finished: ' + JSON.stringify(st));
+                        const m = await waitLanding();
+                        const L = m.landing;
+                        const what = width + ' px, ' + Math.round(f * 100) + '%: ' + JSON.stringify(m);
+                        assert.ok(L, what + ': measured, the first seek too');
+                        near(m.sent, Math.min(f * total, RECORDED - T.END_MARGIN), total / kept.bar.w + 0.01, what + ': sent where the click aimed (to a pixel)');
+                        near(L.target, m.origin + (START + m.sent) * 1000, 1, what + ': measured against where it was sent, on the wall clock');
+                        assert.strictEqual(L.clock, 'wall');
+                        assert.strictEqual(L.vodId, 7074);
+                        assert.strictEqual(L.how, 'frame', what + ': a decoded frame, not the seeked fallback');
+                        assert.strictEqual(L.status, 'ok', what);
+                        assert.ok(Math.abs(L.errorMs) <= 500, what);
+                        near(L.landed, m.origin + (START + m.t) * 1000, 500, what + ': where the picture is');
+                        assert.strictEqual(L.gap, null);
+                        assert.strictEqual(m.bar, 'ok', what + ': the bar says so');
+                        assert.strictEqual(m.reports, r0 + 1, what + ': reported once');
+                        seen.push('landing ' + width + ' px ' + Math.round(f * 100) + '%: ' + L.errorMs + ' ms off after ' + L.tookMs + ' ms');
+                    }
+                    // Near live with the recording keeping up: back to live, nothing measured, nothing left waiting.
+                    await pg.evaluate('dvrState.landing = null');
+                    await click(1, pg);
+                    await pause(300);
+                    const atLive = await pg.evaluate(measured);
+                    assert.strictEqual(atLive.isLive, true, width + ' px: near live goes live');
+                    assert.strictEqual(atLive.landing, null, width + ' px: live is not a seek');
+                    assert.strictEqual(atLive.pending, false);
+                    // Two clicks at once, from live: only the newer seek is reported, and nothing late comes after it.
+                    const reports0 = await pg.evaluate('dvrState.landing = null; window.__landed.length');
+                    await click(0.25, pg);
+                    await click(0.75, pg);
+                    const aimed = await pg.evaluate('dvrState.playingFrom.t');   // where the newer click sent the video
+                    near(aimed, 0.75 * total, total / kept.bar.w + 0.01, width + ' px: the newer click is the last one sent');
+                    await pg.evaluate('new Promise((ok) => { const t0 = Date.now(); (function w() { const l = dvrState.landing; if ((l && Math.abs(l.target - (dvrState.streamStartTime + (' + START + ' + ' + aimed + ') * 1000)) <= 1) || Date.now() - t0 > 17000) return ok(); setTimeout(w, 20); })(); })', 20000);
+                    await pause(1500);
+                    const twice = await pg.evaluate('({ landing: dvrState.landing, origin: dvrState.streamStartTime, reports: window.__landed.slice(' + reports0 + ').map((r) => r.landing && r.landing.target) })');
+                    const want = twice.origin + (START + aimed) * 1000;
+                    assert.ok(twice.landing, width + ' px: the newer seek is measured: ' + JSON.stringify(twice));
+                    near(twice.landing.target, want, 1, width + ' px: the newer seek is the one standing');
+                    assert.strictEqual(twice.landing.status, 'ok', JSON.stringify(twice));
+                    near(twice.reports[twice.reports.length - 1], want, 1, width + ' px: no report came after the newer one: ' + JSON.stringify(twice.reports));
+                    assert.ok(twice.reports.length <= 2, width + ' px: one report per seek at most');
+                    await pg.evaluate('jumpToLive()');
+                    assert.deepStrictEqual(errorsOn(pg), [], width + ' px: no page errors while measuring');
+                } finally { await lc.dispose(); }
+            }
+        };
+        if (process.env.OV_DVR_LANDING_ONLY === '1') { await landings(); console.log('dvr seek landing (chrome): ' + seen.join('; ')); return; }
+
         await verifyMountedWake(p, 1280, 'vibe', 'full');
 
         // A measurement from when the playlist had 20 s: the bar shows less than there is. A click at 15% is aimed at
@@ -824,6 +902,7 @@ async function verifyMountedWake(pg, width, themeName, motion) {
         const playing = await t.evaluate('(' + plays.toString() + ')(' + (plainIn.currentTime + 0.5) + ')', 20000);
         assert.ok(playing.ok, 'and it plays on: ' + JSON.stringify(playing));
         assert.deepStrictEqual(errorsOn(t), [], 'no page errors with a plain VOD');
+        await landings();
     } finally {
         if (browser) await browser.close();
         for (const s of [page, media, mediaParts]) { s.closeAllConnections(); s.close(); }
