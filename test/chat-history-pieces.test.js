@@ -21,7 +21,16 @@ for (let i = end; i < src.length; i++) {
     if (src[i] === '{') depth++;
     else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
 }
-const _historyPieces = new Function(`${src.slice(start, end)}; return _historyPieces;`)();
+const state = src.slice(src.indexOf('const _chatDelivery = new Map();'), src.indexOf('let _fcwHistoryBuffer'));
+const parseTime = src.slice(src.indexOf('function _parseMsgTime('), src.indexOf('function _buildCrossfeedEl('));
+const _historyPieces = new Function(`
+    const chatChannelUserId = 7;
+    ${state}
+    ${parseTime}
+    function removeMessagesFromDom(ids, scope) { for (const id of ids) _chatRememberDropped(id, scope); }
+    ${src.slice(start, end)}
+    return _historyPieces;
+`)();
 
 const ts = (n) => `2026-10-17 10:${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
 const channel = Array.from({ length: 300 }, (_, i) => ({ id: `c${i}`, timestamp: ts(i * 2) }));
@@ -45,6 +54,18 @@ for (let i = 0; i + 1 < pieces.length; i++) {
 // The newest piece holds the newest rows of both feeds; the payload's other fields ride along.
 assert.ok(pieces[0].data.messages.some((m) => m.id === 'c299') && pieces[0].globalMsgs.some((m) => m.id === 'g249'));
 assert.deepStrictEqual([pieces[0].kind, pieces[0].data.channel, pieces[0].data.liveSlots], ['channel', 'goosely', [1]]);
+
+// A shared ID in different pieces is one row, even when a global mirror has the newest timestamp.
+const check = _historyPieces({
+    kind: 'channel',
+    data: { messages: [{ id: 91, timestamp: ts(1), message: 'authoritative room row' },
+        { id: '92', timestamp: ts(2), message: 'expired copy', expired: true },
+        { id: 92, timestamp: ts(5), message: 'stale copy of 92' }] },
+    globalMsgs: [{ id: '91', timestamp: ts(80), message: 'mirror of 91' },
+        { id: 92, timestamp: ts(79), message: 'other feed copy of 92' }],
+}, 1);
+assert.deepStrictEqual(check.flatMap(({ data, globalMsgs }) => [...data.messages, ...globalMsgs]).map(m => m.message),
+    ['other feed copy of 92', 'authoritative room row'], 'normalize ids, prefer primary and apply removal only to its source');
 
 // A bigger first piece (what fits on screen), then small ones.
 assert.deepStrictEqual(_historyPieces(payload, 10, 50).map(rows), [50, ...Array(50).fill(10)], '550 rows: 50, then 50 × 10');
