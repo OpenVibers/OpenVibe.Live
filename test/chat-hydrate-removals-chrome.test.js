@@ -184,8 +184,9 @@ async function reviewCell(browser, width, theme) {
         for (const id of ['se0', 'se1', 'se2']) assert.equal(await page.evaluate(evShown(id)), 0, `a cleared stream event stays gone: ${id}`);
         assert.equal(await page.evaluate(lines('room line before clear')), 0, 'a cleared system line is not put back');
         assert.equal(await page.evaluate(lines('Chat was cleared by a moderator')), 1, 'the clear notice itself survives the refresh');
-        const deadline = new Date(Date.now() + 1400).toISOString();
-        emit(9, room(635, 'a normal expiring live line', 1, { auto_delete_at: deadline }));
+        // Sent now and expiring 1.4 s later: a live line's expiry is judged against its send time (_chatLineExpired).
+        const sentAt = Date.now(), deadline = new Date(sentAt + 1400).toISOString();
+        emit(9, room(635, 'a normal expiring live line', 1, { timestamp: new Date(sentAt).toISOString(), auto_delete_at: deadline }));
         await together(page, `${visible(635)} === 1`);
         await together(page, `${visible(635)} === 0`);
         const geometry = await page.evaluate('({width:innerWidth,doc:document.scrollingElement.scrollWidth,theme:document.documentElement.dataset.theme})');

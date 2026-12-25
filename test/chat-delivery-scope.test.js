@@ -132,4 +132,17 @@ run('_renderChatHistoryData', { messages: [], events: [oldEv, newEv] }, []);
 assert.deepEqual([...messages.querySelectorAll('[data-stream-ev-id]')].map((el) => el.dataset.streamEvId), ['e2']);
 run('_chatCacheWrite', 's9', { kind: 'stream', data: { messages: [], events: [oldEv, newEv] }, globalMsgs: [] });
 assert.deepEqual(cachedRoom('s9').events.map((ev) => ev.id), ['e2'], 'a refresh after the clear does not re-cache cleared events');
-console.log('chat delivery scope: Global delete/purge/clear, room clear across pane/held/older/old and new caches, stale cache, normalized IDs, pending notice and expiry past hydration');
+// Expiry follows main's rule (_chatLineExpired): a socket row is judged by the server's own send time, so a server whose
+// clock is an hour behind this browser's still has its live row drawn, and taken down 60 s from now, not at once.
+// A fetched row with the same stamps goes by this browser's clock; an expiry that cannot be read counts as passed.
+messages.replaceChildren();
+run('_handleGlobalFeedMessage', feed(80, 'lagging server, live for a minute', { timestamp: stamp(-3600), auto_delete_at: stamp(-3540) }));
+run('_handleGlobalFeedMessage', feed(81, 'expired by the server clock', { timestamp: stamp(-3600), auto_delete_at: stamp(-3601) }));
+run('_handleGlobalFeedMessage', feed(82, 'unreadable expiry', { timestamp: stamp(0), auto_delete_at: 'soon' }));
+assert.deepEqual([80, 81, 82].map(shown), [1, 0, 0]);
+const until = Number(messages.querySelector('[data-msg-id="80"]').dataset.chatUntil) - Date.now();
+assert.ok(until > 50e3 && until <= 60e3, `the live row comes down by the server's clock (${until} ms from now)`);
+run('_renderChatHistoryData', { messages: [room(83, 'fetched, expired by this clock', { timestamp: stamp(-3600), auto_delete_at: stamp(-3540) })] },
+    [feed(84, 'fetched Global row, expired by this clock', { timestamp: stamp(-3600), auto_delete_at: stamp(-3540) })]);
+assert.deepEqual([83, 84].map(shown), [0, 0]);
+console.log('chat delivery scope: Global delete/purge/clear, room clear across pane/held/older/old and new caches, stale cache, normalized IDs, pending notice and expiry past hydration; socket rows expire by the server clock');

@@ -39,6 +39,8 @@ const section = assets.fragment('chat');
             'if(m.type==="ov-chat-token")send({type:"fixture-token",matched:m.token==="fixture-browser-test"});' +
             'if(m.type==="ov-chat-capabilities")ready=m.navigate===true;});' +
             'document.querySelector("a").onclick=e=>{if(!ready)return; e.preventDefault();send({type:"ov-chat-navigate",href:e.currentTarget.href});};' +
+            // Shared 4.508 waits for bootstrap then room hello from the current frame.
+            'send({type:"ov-chat-hello",path:"/embed/app"});' +
             'send({type:"ov-chat-hello",path:"/"});</script></body></html>');
     });
     const live = http.createServer((req, res) => {
