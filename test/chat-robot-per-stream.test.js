@@ -72,8 +72,11 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
     let roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
     let botDown = false;
     const asked = [];
+    // Something that happens while Bot is still answering (the stream ends, its slot or the channel's robot changes).
+    let whileBotAnswers = null;
     bot.runsRobot = async (robotId, subj) => {
         asked.push(subj);
+        if (whileBotAnswers) await whileBotAnswers();
         if (botDown) throw new bot.BotUnavailable('down');
         return subj === OWNER_SUBJECT && ['owner', 'mod', 'operator'].includes(roles[robotId]);
     };
@@ -207,6 +210,36 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
 
         await check('switch on: a stream that shows no robot sends nothing, not another stream\'s robot', async () => {
             await nothingSent({ stream_id: live.C }, 'slot shows none');
+        });
+
+        await check('switch on: a stream ended, a slot or channel robot changed while Bot answers sends nothing', async () => {
+            const D = await slot(1, chan.id, 'second-game', { robot_id: SHRIMP });
+            const changes = {
+                'the stream ended': async (sid) => { await db.endStream(sid); },
+                'its slot now shows none': async () => { await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: null }), D]); },
+                'its slot now shows another robot': async () => { await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: ELSE }), D]); },
+            };
+            for (const [why, change] of Object.entries(changes)) {
+                for (const command of WORDS) {
+                    await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: SHRIMP }), D]);
+                    const sid = await goLive(1, chan.id, D);
+                    whileBotAnswers = async () => { whileBotAnswers = null; await change(sid); };
+                    const { r, sent: s } = await only({ stream_id: sid, command });
+                    whileBotAnswers = null;
+                    assert.strictEqual(r.body.reason, 'no_robot', `${why}, ${command}: ${JSON.stringify(r.body)}`);
+                    assert.deepStrictEqual(s, [], `${why}, ${command}: nothing reaches a robot`);
+                    await db.endStream(sid);
+                }
+            }
+            for (const command of WORDS) {
+                whileBotAnswers = async () => { whileBotAnswers = null; await db.updateChannel(1, { bot_robot_id: null }); };
+                const { r, sent: s } = await only({ stream_id: live.A, command });
+                whileBotAnswers = null;
+                await db.updateChannel(1, { bot_robot_id: LOOI });
+                assert.strictEqual(r.body.reason, 'no_robot', `channel's robot unbound, ${command}: ${JSON.stringify(r.body)}`);
+                assert.deepStrictEqual(s, [], `channel's robot unbound, ${command}: nothing reaches a robot`);
+            }
+            assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'nothing changed: the word goes');
         });
 
         await check('switch on: another channel\'s, a malformed or an ended stream sends nothing; no stream, as before', async () => {
