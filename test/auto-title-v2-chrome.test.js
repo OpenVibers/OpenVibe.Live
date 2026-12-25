@@ -4,7 +4,7 @@
 //   - suggested titles arrive as 6–10 chips with their one-line "why" (hover title + touch tooltip),
 //     and typing a keyword refreshes them with ?keyword=;
 //   - picking a suggestion + Lock and pressing Save PUTs /auto-title with enabled, mode and seed_title;
-//   - while live the card shows the current title (with its auto mark), "Updates when the stream moves on",
+//   - while live the card shows the current title (with its auto mark), the Lock line (not "Updates…"),
 //     the latest reason ("new scene: ferris wheel") and the history list with Undo;
 //   - opening the sheet does not shift the card; controls are 44 px targets; no native select is used.
 // The API is stubbed in the page with D20's documented shapes (GET/PUT /auto-title, GET /title-suggestions).
@@ -214,7 +214,7 @@ const server = http.createServer((req, res) => {
                 assert.ok(await p.evaluate('!!document.querySelector("#gl-auto-live:not([hidden])")'), `${width}: the live auto-title card shows`);
                 assert.strictEqual(await p.evaluate('document.querySelector(".gl-auto-live-title").textContent'), 'Ferris wheel at dusk');
                 assert.strictEqual(await p.evaluate('(document.querySelector(".gl-auto-mark") || {}).textContent || ""'), 'auto', `${width}: the auto mark when the AI set it`);
-                assert.strictEqual(await p.evaluate('document.querySelector(".gl-auto-live-hint").textContent'), 'Updates when the stream moves on');
+                assert.strictEqual(await p.evaluate('document.querySelector(".gl-auto-live-hint").textContent'), 'Locked: the title stays until you change it', `${width}: a locked title does not claim it updates`);
                 assert.strictEqual(await p.evaluate('document.querySelector(".gl-auto-live-reason-v").textContent'), 'new scene: ferris wheel');
                 const hist = await p.evaluate('[...document.querySelectorAll(".gl-auto-live-history .gl-auto-history-meta")].map((n) => n.textContent)');
                 assert.ok(hist.some((x) => x.includes('new scene: ferris wheel')), `${width}: the history shows the reason (${JSON.stringify(hist)})`);
@@ -244,7 +244,7 @@ const server = http.createServer((req, res) => {
         }, { timeout: 5000 });
         await p2.evaluate('document.getElementById("gl-auto-title").click()');
         await h.eventually(async () => {
-            assert.strictEqual(await p2.evaluate('document.getElementById("gl-auto-state").textContent'), 'every 10 min', 'legacy chip shows its cadence');
+            assert.strictEqual(await p2.evaluate('document.getElementById("gl-auto-state").textContent'), 'on', 'legacy chip says on (its cadence is a check, explained in Your style)');
             assert.strictEqual(await p2.evaluate('!!document.querySelector("dialog#gl-auto-sheet")'), false, 'legacy: no v2 sheet opens');
             const puts = await p2.evaluate('window.__apiState.calls.filter((c) => c.method === "PUT" && c.path === "/streams/managed/7/auto-title")');
             assert.ok(puts.length >= 1);
