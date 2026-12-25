@@ -17,6 +17,16 @@
  *
  * A burst becomes one cue (same tag within 4 s), 1.5 to 6 seconds long. Background music (audio-events.js spans,
  * label "Music") gives one "[music]" cue where it starts, not one under every line.
+ *
+ *   fitToSpeech(cues, speech, duration, { parts }) → [{ start, end, text }]   speech: [{ start, end }], all in the video's time
+ *
+ * Moves each cue into a gap between spoken lines, the way audio descriptions are placed (descriptions.js gapStart),
+ * so "[laughter]" never covers what someone says. Only a start inside the cue's window counts: at most 1 s early (a
+ * sound is not named before it happens) and FIT_SHIFT_SEC late, so a closer gap outside it never hides one inside it.
+ * The cue keeps its length unless a 1.5 s cue could start closer to the sound, then it shrinks: a short "[laughter]"
+ * on the laugh beats a full one seconds later. A sound with no silence in its window is dropped: the speech captions
+ * carry that moment. No cue ends past `duration` (the VOD's playable end); none given, there is no end bound. `parts`
+ * ([{ start, end }], a joined recording's pieces) keeps each cue inside the piece it was heard in.
  */
 
 const clipScore = require('./clip-score');
@@ -41,6 +51,9 @@ const MERGE_GAP = 4;
 const MIN_LEN = 1.5;
 const MAX_LEN = 6;
 const MUSIC_LEN = 3;
+const FIT_SHIFT_SEC = 8;   // a sound named later than this reads as a different moment
+const FIT_EARLY_SEC = 1;
+const NEAR_SEC = 1;   // wider than descriptions.js GAP_PAD_SEC (0.35): the lines a cue's placement can see
 
 function tagOf(label) {
     const l = String(label || '').trim();
@@ -87,6 +100,51 @@ function cues(events, { spanSec = 0, bounds = null } = {}) {
         last.set(key, cue);
     });
     // Preserve source time until Live assigns each cue to its recorded part.
+    return out;
+}
+
+function fitToSpeech(cueList, speech, duration, { parts = null } = {}) {
+    const { gapStart, speechSpans } = require('./descriptions');
+    const list = (Array.isArray(cueList) ? cueList : [])
+        .filter((c) => c && c.text && Number.isFinite(Number(c.start)))
+        .map((c) => ({ start: Number(c.start), end: Number(c.end), text: c.text }))
+        .sort((a, b) => a.start - b.start);
+    // Merged spans are disjoint and in order (starts and ends both rise), so each cue looks only at the lines near its
+    // window: a long stream (thousands of sounds, twenty thousand lines) is fitted in milliseconds, not seconds on the
+    // event loop. A line wholly before the window or wholly after where the cue could end cannot change where it goes
+    // (NEAR_SEC is wider than the gap pad either side of speech), so the slice gives the same start as every line.
+    const spans = speechSpans((Array.isArray(speech) ? speech : []).slice().sort((a, b) => Number(a.start) - Number(b.start)));
+    const firstEndingAfter = (t) => { let lo = 0, hi = spans.length; while (lo < hi) { const m = (lo + hi) >> 1; if (spans[m].end > t) hi = m; else lo = m + 1; } return lo; };
+    const firstStartingFrom = (t) => { let lo = 0, hi = spans.length; while (lo < hi) { const m = (lo + hi) >> 1; if (spans[m].start >= t) hi = m; else lo = m + 1; } return lo; };
+    const total = Number(duration) > 0 ? Number(duration) : Infinity;
+    // A recording joined from parts (vod-time.js playableParts): a cue stays inside the part it was heard in, as
+    // inVodTime keeps it, never moved across a join onto another moment of the stream.
+    const pieces = Array.isArray(parts) ? parts.filter((pt) => pt && Number(pt.end) > Number(pt.start)) : null;
+    const out = [];
+    let lastEnd = 0;
+    for (const c of list) {
+        let earliest = c.start - FIT_EARLY_SEC, end = total;
+        if (pieces) {
+            const part = pieces.find((pt) => c.start >= Number(pt.start) && c.start < Number(pt.end));
+            if (!part) continue;
+            earliest = Math.max(earliest, Number(part.start));
+            end = Math.min(end, Number(part.end));
+        }
+        const want = Math.min(MAX_LEN, Math.max(MIN_LEN, Number.isFinite(c.end) ? c.end - c.start : MIN_LEN));
+        const bounds = { earliest, latest: c.start + FIT_SHIFT_SEC };
+        const near = spans.slice(firstEndingAfter(earliest - NEAR_SEC), firstStartingFrom(bounds.latest + MAX_LEN + NEAR_SEC));
+        let best = null;
+        for (const len of want > MIN_LEN ? [want, MIN_LEN] : [MIN_LEN]) {
+            const start = gapStart(c.start, len, near, end, lastEnd + (out.length ? 0.1 : 0), bounds);
+            if (start == null) continue;
+            // Strictly closer only: the full length wins a tie.
+            if (!best || Math.abs(start - c.start) < Math.abs(best.start - c.start)) best = { start, len };
+        }
+        if (!best) continue;
+        const cue = { start: Math.round(best.start * 100) / 100, end: Math.min(Math.round((best.start + best.len) * 100) / 100, end), text: c.text };
+        out.push(cue);
+        lastEnd = cue.end;
+    }
     return out;
 }
 
@@ -200,4 +258,4 @@ function fitToSegments(events, segments) {
     }
 }
 
-module.exports = { cues, tagOf, evidence, fitToSegments, TAGS };
+module.exports = { cues, fitToSpeech, tagOf, evidence, fitToSegments, TAGS };

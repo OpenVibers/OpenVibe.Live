@@ -12,7 +12,7 @@
  * Pure mapping test (the mapping is injected, so no database): `node test/vod-chapter-sync.test.js`
  */
 const assert = require('assert');
-const { inVodTime, playbackDuration, vodSegments, spansInVodTime, streamBounds } = require('../server/media-proxy/vod-time');
+const { inVodTime, playbackDuration, vodSegments, spansInVodTime, streamBounds, playableEnd } = require('../server/media-proxy/vod-time');
 const soundCaptions = require('../server/ai/sound-captions');
 const { aiStoredCues, insideSegments } = require('./helpers/ai-sound-cues');
 const recordings = require('../server/streaming/recordings');
@@ -101,14 +101,20 @@ const recordings = require('../server/streaming/recordings');
     assert.deepStrictEqual(streamBounds(tailVod, tailPart), [{ start: 100, end: 108.3 }]);
     // A closed history row shorter than the file still wins (the verified part bound is the shorter).
     assert.deepStrictEqual(vodSegments(tailVod, { part: { at: 100, end: 108, stream_id: 2795 } }), [{ start: 0, end: 8, stream: 100 }]);
+    // The fitted sounds' end bound and the speech they fit around use the same exact length: a
+    // line running past the file is speech to 8.3 s, and no fitted cue may end before or after it.
+    assert.strictEqual(playableEnd(tailVod, tailPart), 8.3, 'playable end is the exact Media length, not the rounded 8 s');
+    assert.strictEqual(playableEnd(joinedVod, { parts }), 1500, 'the joined recording\'s first VOD ends with the recording, not its own part');
+    assert.deepStrictEqual(spansInVodTime(tailVod, [{ start: 107, end: 110 }], tailPart), [{ start: 7, end: 8.3 }], 'speech clipped at the exact end');
+    assert.strictEqual(spansInVodTime({ id: 6102, stream_id: 2795 }, [{ start: 107, end: 110 }], tailPart), null, 'no bound at all: unknown speech');
     // No exact length anywhere: whole seconds, as before.
     assert.deepStrictEqual(vodSegments({ id: 6101, stream_id: 2795, duration_seconds: 8 }, tailPart), [{ start: 0, end: 8, stream: 100 }]);
 
     // Speech spans map BOTH endpoints and are cut at every cut (Live review): a line from the
     // gap into part 2 is speech at part 2's opening, on the joined and the part clock alike.
     const line = [{ start: 650, end: 665 }, { start: 590, end: 605 }];
-    assert.deepStrictEqual(spansInVodTime(joinedVod, { parts }, line), [{ start: 590, end: 600 }, { start: 600, end: 605 }]);
-    assert.deepStrictEqual(spansInVodTime(part2Vod, { part: { at: 660, end: 1560, stream_id: 2795 } }, line), [{ start: 0, end: 5 }]);
+    assert.deepStrictEqual(spansInVodTime(joinedVod, line, { parts }), [{ start: 590, end: 600 }, { start: 600, end: 605 }]);
+    assert.deepStrictEqual(spansInVodTime(part2Vod, line, { part: { at: 660, end: 1560, stream_id: 2795 } }), [{ start: 0, end: 5 }]);
 
     // What OpenVibe.AI stores never clamps (test/helpers/ai-sound-cues.js): Live must hand it only
     // events whose cues stay inside their own segment.

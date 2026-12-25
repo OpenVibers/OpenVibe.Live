@@ -44,6 +44,8 @@ console.log = () => {};
     lookups.publicVodsForStreams = async (ids) => new Map(ids.filter((id) => id === 46).map((id) => [id, { id: 9, thumbnail_url: '/t/vod-9.jpg' }]));
     const auth = require('../server/auth/auth');
     auth.optionalAuth = (req, res, next) => next();
+    // These streams have no rows; each reads as a public one (who may see a picture: thumbnail-visibility.test.js).
+    require('../server/db/database').getStreamPictureGate = async (id) => ({ id, user_id: 1, unlisted: false, slot_kind: 'normal', agent_visibility: null });
     const express = require('express');
     const app = express();
     app.use('/api/thumbnails', require('../server/media-proxy/thumbnails'));
