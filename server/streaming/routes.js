@@ -742,24 +742,28 @@ async function channelPage(req, res) {
 // One answer per channel for a minute, its three Media reads in parallel: they ran one after another on every view
 // of an offline channel (p95 0.77 s, 2026-10-17). The answer is the same for every visitor (no auth on this route).
 const POPULAR_TTL_MS = 60 * 1000;
-const _popularCache = new Map();   // user id → { at, data }
+const POPULAR_PARTIAL_MS = 10 * 1000;
+const POPULAR_AI_WAIT_MS = 1500;   // the most an AI clip's recording lookup holds the answer (then: not listed)
+const _popularCache = new Map();   // user id → { at, ttl, data }
 router.get('/channel/:username/popular', async (req, res) => {
     try {
         const user = await db.getUserByUsername(req.params.username);
         if (!user) return res.status(404).json({ error: 'Not found' });
         const hit = _popularCache.get(user.id);
-        if (hit && Date.now() - hit.at < POPULAR_TTL_MS) return res.json(hit.data);
+        if (hit && Date.now() - hit.at < hit.ttl) return res.json(hit.data);
         const media = require('../media-client');
-        const [vodRows, clipRows, ranges] = await Promise.all([
-            media.listVods({ user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.vods || (Array.isArray(r) ? r : [])).catch(() => []),
-            media.listClips({ channel_user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.clips || (Array.isArray(r) ? r : [])).catch(() => []),
-            Promise.resolve().then(() => require('../media-proxy/lookups').topContentRanges(user)).catch(() => null),
-        ]);
-        // The same rows topContentRanges keeps: finished public recordings and public clips, as their audience is now
-        // (a row shared with named people or by link can still say public in its old visibility column).
         const lookups = require('../media-proxy/lookups');
+        const track = { partial: false };
+        // The same rows topContentRanges keeps: finished public recordings and public clips, as their audience is now
+        // (a row shared with named people or by link can still say public in its old visibility column). An AI clip also
+        // follows the recording it was cut from, as the channel page's AI list does (not known: not listed).
+        const [vodRows, clips, ranges] = await Promise.all([
+            media.listVods({ user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.vods || (Array.isArray(r) ? r : [])).catch(() => []),
+            media.listClips({ channel_user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.clips || (Array.isArray(r) ? r : [])).catch(() => [])
+                .then((rows) => require('../media-proxy/recording-shown').clipsShown(rows.filter(lookups.isPublic), { waitMs: POPULAR_AI_WAIT_MS, track })).catch(() => []),
+            Promise.resolve().then(() => lookups.topContentRanges(user, { track })).catch(() => null),
+        ]);
         const vods = vodRows.filter((v) => lookups.isPublic(v) && lookups.finished(v));
-        const clips = clipRows.filter(lookups.isPublic);
         for (const v of vods) takeViews(v);
         for (const c of clips) takeViews(c);
         const data = {
@@ -772,7 +776,8 @@ router.get('/channel/:username/popular', async (req, res) => {
             ranges,
         };
         if (_popularCache.size >= 500) _popularCache.clear();
-        _popularCache.set(user.id, { at: Date.now(), data });
+        // When Media did not say whether an AI clip's recording is public, the answer left it out; keep that one 10 s.
+        _popularCache.set(user.id, { at: Date.now(), ttl: track.partial ? POPULAR_PARTIAL_MS : POPULAR_TTL_MS, data });
         res.json(data);
     } catch (err) {
         res.status(500).json({ error: 'Failed to get popular content' });
