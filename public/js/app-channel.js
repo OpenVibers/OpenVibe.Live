@@ -4153,22 +4153,57 @@ function _mediaShortError(err) {
 }
 
 // ── Queue management (streamer + channel mods) ───────────────
+// "Remove & refund" and "Skip & refund" give the viewer back what they paid before the request
+// leaves the queue (the server's plain remove and skip do not refund). A refund that did not
+// happen (the wallet did not answer, money writes are frozen) stops there: the request stays put
+// and the button can be pressed again, instead of the request going with nothing given back.
+let _mediaBusy = false;   // one queue action at a time from this page
+async function _mediaRefundFirst(id) {
+    const r = await api(`/media/queue/${id}/refund`, { method: 'POST', body: { channelUsername: currentChannelUsername } });
+    const req = (r && r.request) || {};
+    const paid = Number(req.cost) > 0 && req.currency !== 'free';
+    if (paid && !Number(req.refunded)) throw { message: 'The refund did not go through, so the request stays. Try again in a moment.' };
+    return req;
+}
 async function _mediaQueueAction(id, action) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
     const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
         if (action === 'play')        await api(`/media/queue/${id}/play`, { method: 'POST', body });
-        else if (action === 'remove') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        else if (action === 'remove') {
+            const req = await _mediaRefundFirst(id);
+            // Still in the queue (or started meanwhile): take it out. One that already ended keeps its status.
+            if (req.status === 'pending' || req.status === 'playing') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        }
         else                          await api(`/media/queue/${id}/move`, { method: 'POST', body: { ...body, direction: action } });
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Action failed'; } }
+    finally { _mediaBusy = false; }
 }
 async function _mediaAdvance(status_) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
+    const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
-        await api('/media/advance', { method: 'POST', body: { channelUsername: currentChannelUsername, status: status_ } });
+        if (status_ === 'skipped') {
+            const np = _mediaState && _mediaState.now_playing;
+            if (np && np.id) {
+                const req = await _mediaRefundFirst(np.id);
+                // Skip the one that was refunded, by its id: if it ended meanwhile, whatever plays now is left alone.
+                if (req.status === 'playing') {
+                    await api(`/media/queue/${np.id}/skip`, { method: 'POST', body });
+                    await api('/media/start', { method: 'POST', body });
+                }
+            }
+        } else {
+            await api('/media/advance', { method: 'POST', body: { ...body, status: status_ } });
+        }
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Failed to advance'; } }
+    finally { _mediaBusy = false; }
 }
 
 // ── Quote → confirm → charge ─────────────────────────────────
