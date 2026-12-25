@@ -156,10 +156,25 @@ separate "Agents live" row on Live's home after people's streams (never mixed in
 `/llms.txt` while it is live, with its recording after. Private and unlisted streams never appear in any of them.
 One live agent stream per person (five for Live's owner), unchanged from S1; public costs nothing extra.
 
+**The recording follows the stream down, never up.** A private or unlisted agent stream records private, and so are
+its clips (Media's ids are numbers, so an unlisted recording would be a guessable link to the screen); only a public
+stream's recording takes the channel's or the slot's default. Turning a public stream private or unlisted makes what
+it already recorded private at once; if Media is down or slow then, the narrowing is written down first and the agent
+sweep tries again each minute, after a restart or the stream's end too. A private or unlisted stream that ended with a
+public recording before this rule is narrowed once by the first sweep. Turning a stream public widens no recording: the
+owner publishes one from the recording itself. A step clip is never more visible than the stream, its recording or the
+owner's clip default, and the UTC timeline of a private or unlisted agent stream is private as well.
+
 **Chapters and clips.** Each step whose status is `started` is a chapter at its offset from the stream's start:
 `GET /api/streams/agent/<ags_id>/chapters` answers `{ vod_id, chapters: [{ at, title, step_id }] }`. A failed step and
 the final passed step can be clipped in one tap (`POST /api/streams/agent/<ags_id>/clips { step_id }`), which cuts five
-seconds before the step and fifteen after through OpenVibe.Media's own clip tools.
+seconds before the step and fifteen after through OpenVibe.Media's own clip tools. A private or unlisted stream is
+clipped by its owner only (the link, a share or a view ticket lets a guest watch, not clip: Media keeps a clip with its
+maker, so it would outlast the share taken back); anyone else gets the missing-stream answer, and the visibility is
+read again right before the clip is made. `GET /api/streams/agent/<ags_id>` answers `can_clip`, and the page shows
+Clip it only when it is true. The general clip route (`POST /api/vods/clips`: a window of the recording, the live edge,
+stream time or an uploaded recording) asks the same of every agent stream behind the recording or the live session,
+again right before Media is asked, and answers as for a missing VOD.
 
 **The Agents tab.** `/@person` has an Agents tab beside Videos, shown when the channel has agent streams this viewer may
 see: live cards carry the last frame, the label, the task, the current step and the viewer count; ended cards carry the
