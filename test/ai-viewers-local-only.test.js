@@ -49,6 +49,11 @@ console.warn = () => {};
         runs.push({ workflow, credential: opts.credentialSubject, input });
         return { output: { lines: [], text: 'ok' }, usage: {}, provenance: {} };
     };
+    // Viewer runs go through runOutcome (ai-run.js viewerAttempt, the refusal wait): the same stub, with its answer.
+    aiService.runOutcome = async (workflow, input, opts) => {
+        const r = await aiService.run(workflow, input, opts);
+        return { run: r, cancelled: !r, problem: null };
+    };
     llm.isEnabled = async () => true;
     llm.withinBudget = async () => true;
     ai.sharedKeyReady = async () => true;
@@ -282,6 +287,9 @@ console.warn = () => {};
         const realJpeg = llm.toVisionJpeg; const realHeaders = principal.serviceHeaders; const realFetch = global.fetch;
         const realLastOf = registry.lastOfKind; const realUsed = registry.usedReason; const realRecord = registry.record;
         const realCreatePaste = pastes.createPaste; const realDerive = db.isAiDerivationEnabled;
+        // Media says the stream's recording is public now: its live frames may go (server/ai/frame-visibility.js).
+        const mediaClient = require('../server/media-client'); const realListVods = mediaClient.listVods;
+        mediaClient.listVods = async () => ({ vods: [{ id: 1, visibility: 'public' }] });
         ai.streamMemoryEnabled = async () => true;
         ai.transcriptionEnabled = async () => true;
         require('../server/ai/timeline-job').timelineEnabled = async () => false;
@@ -389,7 +397,7 @@ console.warn = () => {};
             db.addStreamMemory = realAdd; db.getStreamMemories = realMems; db.inferStreamContentLabels = realLabels; db.updateStreamAiOverview = realOverview;
             llm.toVisionJpeg = realJpeg; principal.serviceHeaders = realHeaders; global.fetch = realFetch;
             registry.lastOfKind = realLastOf; registry.usedReason = realUsed; registry.record = realRecord;
-            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive;
+            pastes.createPaste = realCreatePaste; db.isAiDerivationEnabled = realDerive; mediaClient.listVods = realListVods;
         }
     }
 
@@ -625,7 +633,7 @@ console.warn = () => {};
 
     // ── A new remote step cannot be forgotten: every outbound call in the AI viewers is a gated step (or not wired).
     const root = path.join(__dirname, '..');
-    const OUTBOUND = /aiService\.run\(|viewerRun\(|captureMemoryNow\(|\btts:|forwardChat\(|\bfetch\(|llm\.(complete|testProvider)\(|new WebSocket\(|captureFrame\b|createServiceTokenClient|getTimeline\(|getLatestStreamMemory\(|require\('\.\.\/\.\.\/integrations\/|require\('\.\.\/(ai-service|llm|stream-vision|transcribe|timeline-job)'\)/g;
+    const OUTBOUND = /aiService\.run(Outcome)?\(|viewerRun\(|captureMemoryNow\(|\btts:|forwardChat\(|\bfetch\(|llm\.(complete|testProvider)\(|new WebSocket\(|captureFrame\b|createServiceTokenClient|getTimeline\(|getLatestStreamMemory\(|require\('\.\.\/\.\.\/integrations\/|require\('\.\.\/(ai-service|llm|stream-vision|transcribe|timeline-job)'\)/g;
     const KNOWN = {
         'server/ai/viewers/ai-run.js': 'think (allowsRunNow, the fence before the request)',
         'server/ai/viewers/director.js': 'think (viewerRun)',

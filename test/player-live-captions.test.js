@@ -58,4 +58,39 @@ push({ text: '   ', t0_ms: 0, t1_ms: 1000 });
 assert.deepEqual(attaches, [[true, { live: true }]], 'attached once, live, to the video container');
 assert.deepEqual(pushes.map((c) => [c.text, c.durMs]), [['first words', 3000], ['second', 4000], ['long span', 8000]], 'durations clamped (span, default 4 s, cap 8 s); blank text skipped');
 
-console.log('player-live-captions: pre-pin no-op, lazy live attach once, clamped pushes, blank skipped');
+// The words' language (reviews of Live #1711): each cue's verified tag rides on that cue's own card, so a screen
+// reader voices Spanish as Spanish and the Japanese line after it as Japanese. The pinned renderer repaints its
+// cards from cues it keeps without a tag (it shows the previous cue next to the current one), so a tag on the
+// shared caption region retagged the previous, other-language line. No tag or a junk one is lang="" (unknown).
+{
+    // A stand-in for the pinned renderer's live path: push keeps a copy without `lang`, every paint rebuilds the
+    // cards (the previous cue and the current one) untagged and fires the page's MutationObserver.
+    const observers = [];
+    ctx.MutationObserver = class { constructor(fn) { this.fn = fn; observers.push(this); } observe(node) { this.node = node; } };
+    const lines = { children: [] };
+    let cues = [];
+    const paint = () => {
+        lines.children = cues.slice(-2).map((c) => ({ textContent: c.text, lang: undefined }));
+        for (const o of observers) if (o.node === lines) o.fn();
+    };
+    const element = { querySelector: (sel) => (sel === '.ovc-lines' ? lines : null) };
+    ctx.window.OVCaptions = { attach() { return { element, push: (c) => { cues.push({ text: String(c.text) }); paint(); }, cues: () => cues, destroy() {} }; } };
+    setPlayer({});
+    const shown = () => lines.children.map((c) => [c.textContent, c.lang]);
+    push({ text: 'Hola a todos', t0_ms: 0, t1_ms: 2000, lang: 'es' });
+    assert.deepEqual(shown(), [['Hola a todos', 'es']], 'the first card carries its language');
+    push({ text: 'こんにちは', t0_ms: 2000, t1_ms: 4000, lang: 'JA' });
+    assert.deepEqual(shown(), [['Hola a todos', 'es'], ['こんにちは', 'ja']], 'mixed languages: the previous Spanish line stays Spanish next to the Japanese one');
+    push({ text: 'no tag at all', t0_ms: 4000, t1_ms: 6000 });
+    assert.deepEqual(shown(), [['こんにちは', 'ja'], ['no tag at all', '']], 'an untagged cue is unknown and does not retag the Japanese line');
+    push({ text: 'junk tag', t0_ms: 6000, t1_ms: 8000, lang: 'x"><img' });
+    assert.deepEqual(shown(), [['no tag at all', ''], ['junk tag', '']], 'a junk tag is unknown');
+    push({ text: 'ok', t0_ms: 8000, t1_ms: 9000, lang: 'pt-BR' });
+    push({ text: 'ok', t0_ms: 9000, t1_ms: 10000, lang: 'en' });
+    assert.deepEqual(shown(), [['ok', ''], ['ok', '']], 'one text in two languages cannot be told apart: unknown, never a guess');
+    paint();
+    assert.deepEqual(shown(), [['ok', ''], ['ok', '']], 'a later repaint is tagged again');
+    assert.strictEqual(observers.length, 1, 'one observer per caption control');
+}
+
+console.log('player-live-captions: pre-pin no-op, lazy live attach once, clamped pushes, blank skipped, each cue\'s language on its own card');

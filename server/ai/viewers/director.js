@@ -41,19 +41,22 @@ function readPlan(output, maxLines, evidence) {
 }
 
 /**
- * Plan the whole pass with a bounded, already privacy-filtered Live snapshot.
+/**
+ * Plan the whole pass with a bounded, already privacy-filtered Live snapshot: live.viewers.plan (the director's
+ * rules and plan schema are AI's; the stream context is Live's). Returns { plan, usage, model, cost, latencyMs } or null (quiet).
+ * provider: null = site AI, { credentialSubject } = own key. onOutcome receives the run's typed answer (ai-run.js viewerAttempt()).
  * carries: the senses whose text is in the context (context.viewerPlanPrefix / viewerPlanTail say, plus the moment's);
  * null = the caller does not say, which the "Nothing leaves this computer" fence counts as carrying both
  * (local-only.js allowsRunNow).
  */
-async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null }) {
+async function plan({ stableText, contextData, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, moment = null, bannedTopics = [], carries = null, onOutcome = null }) {
     const cap = limitOf(maxLines);
     if (!cap) return { plan: quietPlan('no lines allowed'), usage: { input: 0, output: 0, cached: 0 }, model: null, cost: 0, latencyMs: 0 };
     const evidence = plannerEvidence(moment, bannedTopics);
     const volatile = JSON.stringify(directorData(contextData, evidence));
     const r = await viewerRun('live.viewers.plan', {
         stable: clip(stableText, 40000), volatile: clip(volatile, 60000), max_lines: cap, temperature,
-    }, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries });
+    }, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onOutcome });
     if (!r) return null;
     return { plan: readPlan(r.output, cap, evidence), usage: r.usage, model: r.model, cost: r.cost, latencyMs: r.latencyMs };
 }
@@ -61,10 +64,10 @@ async function plan({ stableText, contextData, maxLines = 3, provider = null, ow
 /**
  * Fast path: ONE line from ONE bot answering the streamer right now (no full plan): live.viewers.reply.
  */
-async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null }) {
+async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null, onOutcome = null }) {
     const r = await viewerRun('live.viewers.reply', {
         stable: clip(stableText, 40000), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
-    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries });
+    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries, onOutcome });
     return r ? { text: r.output.text, usage: r.usage, model: r.model, cost: r.cost } : null;
 }
 

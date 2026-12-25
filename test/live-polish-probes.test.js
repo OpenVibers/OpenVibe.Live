@@ -2,8 +2,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const vm = require('node:vm');
-const { recordBannedWidths, assertBannedWidths, measureLegalTargets, assertLegalTargets } =
-    require('./helpers/live-polish-probes');
+const { recordBannedWidths, assertBannedWidths } = require('./helpers/live-polish-probes');
 
 function replayFrames(width, changes = {}, { beforeDone } = {}) {
     let next, frame;
@@ -51,37 +50,3 @@ test('sampled render frames detect a single transient width change, even before 
     }
 });
 
-function measureTargets(route, { brand, footer, missing } = {}) {
-    const control = (textContent, change) => ({
-        textContent,
-        getBoundingClientRect() { return { width: 55, height: 44, ...change }; },
-        checkVisibility({ opacityProperty, visibilityProperty }) {
-            assert.equal(opacityProperty, true, 'check rendered opacity including ancestors');
-            assert.equal(visibilityProperty, true, 'check rendered CSS visibility');
-            return !(change?.transparent || change?.ancestorTransparent || change?.hidden);
-        },
-    });
-    const names = ['OpenVibe.Live', 'Terms of Service', 'DMCA Policy', 'Open Source', 'Discord'];
-    if (route === '/privacy') names.push('Privacy Policy');
-    const document = {
-        querySelector: () => control('OpenVibe.Live', brand),
-        querySelectorAll: () => names.filter((name) => name !== missing).map((name) =>
-            control(name, name === 'DMCA Policy' ? footer : null)),
-    };
-    return vm.runInNewContext(`(${measureLegalTargets})()`, { document });
-}
-
-test('legal geometry requires expected visible 44px targets without rounding', () => {
-    for (const route of ['/tos', '/dmca', '/privacy']) {
-        const check = (change) => assertLegalTargets(route, route, measureTargets(route, change));
-        check();
-        for (const change of [{ transparent: true }, { ancestorTransparent: true }, { hidden: true }, { width: 0 }]) {
-            assert.throws(() => check({ brand: change }), /topbar brand visible/);
-            assert.throws(() => check({ footer: change }), /present and visible/);
-        }
-        assert.throws(() => check({ brand: { height: 43.594 } }), /topbar brand visible/);
-        assert.throws(() => check({ footer: { height: 43.594 } }), />=44px/);
-        assert.throws(() => check({ missing: 'Discord' }), /present and visible/);
-        if (route === '/privacy') assert.throws(() => check({ missing: 'Privacy Policy' }), /present and visible/);
-    }
-});

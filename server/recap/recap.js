@@ -6,6 +6,7 @@
  *
  *   buildRecap(streamId)     gather + (optionally) AI → { …recap } and store it
  *   getRecap(streamId)       stored recap or null
+ *   shownToEveryone(id)      may a stranger see it (its audience, and hidden-streams.js for every part)
  *   ensureRecap(streamId)    stored or freshly built
  *   start()                  job: recap + chat announcement for streams that ended recently
  *
@@ -39,15 +40,18 @@ function partDuration(s) {
  * The streams that are one broadcast: a resumed part carries streams.broadcast_id of the first stream (continuity
  * plan; db.resolveStreamBroadcastId). A row with no broadcast_id is its own single-part broadcast. Ordered earliest
  * first, so the last row is the broadcast's current/terminal part.
+ * `complete` is false when the other parts could not be read: the chain then holds only the asked-for stream, which
+ * serves the owner's own reads but may never decide what strangers see (a private first part would go unchecked;
+ * 2026-12-23 review: the headline went to channel chat that way).
  */
 async function broadcastChain(streamId) {
     const stream = await db.getStreamById(Number(streamId));
-    if (!stream) return { stream: null, chain: [] };
+    if (!stream) return { stream: null, chain: [], complete: false };
     const root = stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id)) ? Number(stream.broadcast_id) : Number(stream.id);
-    let rows = [];
+    let rows = [], complete = true;
     try {
         rows = await db.all(`SELECT * FROM streams WHERE user_id = ? AND (id = ? OR broadcast_id = ?)`, [stream.user_id, root, root]);
-    } catch { rows = []; }
+    } catch { rows = []; complete = false; }
     const chain = (Array.isArray(rows) ? rows : []).filter(s => s && Number(s.user_id) === Number(stream.user_id));
     if (!chain.some(s => Number(s.id) === Number(stream.id))) chain.push(stream);
     chain.sort((a, b) => {
@@ -55,7 +59,7 @@ async function broadcastChain(streamId) {
         if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
         return Number(a.id) - Number(b.id);
     });
-    return { stream, chain };
+    return { stream, chain, complete };
 }
 
 /** The stream id a recap for this stream is stored under: the broadcast's terminal part. */
@@ -74,8 +78,9 @@ async function broadcastDuration(streamId) {
 
 /** Everything we know about one finished stream (or its whole resumed broadcast). */
 async function gather(streamId) {
-    const { stream: requested, chain } = await broadcastChain(streamId);
-    if (!requested || !chain.length) return null;
+    const { stream: requested, chain, complete } = await broadcastChain(streamId);
+    // Parts unknown: no report now (one written from a single part would be stored as the whole broadcast's).
+    if (!requested || !chain.length || !complete) return null;
     // A broadcast with any live part is still going: no report yet.
     if (chain.some(s => Number(s.is_live) === 1)) return null;
     const stream = chain[chain.length - 1];
@@ -305,19 +310,70 @@ async function getRecap(streamId) {
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
-/** Latest recaps for a channel (for the channel page / "more nights like this"). */
+/**
+ * May a stranger see this broadcast's report? Its Rundown audience is Everyone, and no part of the broadcast is one of
+ * the streamer's hidden streams (server/media-proxy/hidden-streams.js: a recording made private, link-only, people-only
+ * or deleted, or a replay taken down). The report is written from every part, so one hidden part hides it. Anything
+ * that cannot be known (a failed read of the parts, Media silent) answers no.
+ * `exact`: `streamId` names a stored report (a stream_recaps row, recap.stream.id), and the answer is for that report
+ * alone: one the broadcast resumed past is superseded (its successor part's audience says nothing of it) and answers
+ * no. The parts are read once, so the terminal check, the hidden parts and the audience all come from the same chain
+ * (2026-12-23 review of 6f340e3e: a resume between two reads let the new public part approve an Only me report).
+ */
+async function shownToEveryone(streamId, { exact = false } = {}) {
+    try {
+        const { chain, complete: allParts } = await broadcastChain(streamId);
+        if (!allParts || !chain.length) return false;
+        const terminal = Number(chain[chain.length - 1].id);
+        if (exact && terminal !== Number(streamId)) return false;
+        const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
+        if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
+        return (await require('../rundown/visibility').effective(terminal)).audience === 'public';
+    } catch { return false; }
+}
+
+/**
+ * A reader Live let in by link or by name (a report whose audience is not Everyone) is let in only while OpenVibe.Media
+ * does not say a recording of the broadcast is stricter than Live last heard: Media may have made it Only me, or people-only,
+ * or deleted it, before the change reached Live (2026-12-24 review: a link holder still read the report). True when none
+ * of the parts is stricter than `audience`. Anything that cannot be known (a failed read of the parts, Media silent) answers no.
+ */
+async function notStricterAtMedia(streamId, audience) {
+    try {
+        const { chain, complete: allParts } = await broadcastChain(streamId);
+        if (!allParts || !chain.length) return false;
+        // Asked now, not from the 60 s kept answer: Link changed to Only me at Media a moment ago is Only me now.
+        const { audiences, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id, { fresh: true });
+        if (!complete) return false;
+        const visibility = require('../rundown/visibility');
+        return chain.every((part) => { const at = audiences.get(Number(part.id)); return !at || visibility.stricter(audience, at) === audience; });
+    } catch { return false; }
+}
+
+/** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
+ *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
+ *  wait, not one per row. */
+async function everyoneOnly(rows, limit) {
+    const list = Array.isArray(rows) ? rows : [];
+    const shown = await Promise.all(list.map((r) => shownToEveryone(r.stream_id, { exact: true })));
+    return list.filter((r, i) => shown[i]).slice(0, limit);
+}
+/** How many rows to read to find `limit` a stranger may see. */
+const lookAt = (limit) => Math.min(60, limit * 4 + 12);
+
+/** Latest recaps for a channel (for the channel page / "more nights like this"), for the streamer: see everyoneOnly. */
 async function listRecaps(userId, limit = 6) {
     return (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || []).map(r => {
         try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
     }).filter(Boolean);
 }
 
-/** Latest recaps site-wide (for discovery surfaces). */
+/** Latest recaps site-wide (for discovery surfaces): only those strangers may see. */
 async function listRecentRecaps(limit = 6, excludeUserId = null) {
     const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
-        ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, limit]) || [];
-    return rows.map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
+        ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
+    return (await everyoneOnly(rows, limit)).map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
 }
 
 /** Streams that ended recently, ran long enough, and have no recap yet. */
@@ -342,14 +398,43 @@ async function pending() {
         ORDER BY s.ended_at ASC LIMIT 6`, [`-${LOOKBACK_HOURS} hours`, `-${SETTLE_SEC} seconds`, MIN_DURATION_SEC, '-30 minutes']) || [];
 }
 
-async function announce(recap) {
+/**
+ * Reports built in the lookback that chat was not told of: the job's own when shownToEveryone could not be answered (Media
+ * silent at that tick; 2026-12-23 review: pending() skips a built report, so its announcement was lost for good) and one
+ * a reader's visit built first. Asked again every tick until told or out of the lookback; chat hears of a hidden one only
+ * once strangers may read it.
+ */
+async function unannounced() {
+    return await db.all(`SELECT r.stream_id, r.json FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+        WHERE r.announced_at IS NULL AND s.is_live = 0 AND s.ended_at >= datetime('now', ?)
+          -- A report the broadcast resumed past is superseded: the next part's audience is not this report's.
+          AND NOT EXISTS (SELECT 1 FROM streams l
+               WHERE l.user_id = s.user_id AND l.id > s.id AND l.broadcast_id = COALESCE(s.broadcast_id, s.id))
+        ORDER BY r.created_at DESC LIMIT 50`, [`-${LOOKBACK_HOURS} hours`]) || [];
+}
+
+/** Tells the channel's chat that the report is in, with its title and headline: only for a report everybody may read
+ *  (shownToEveryone, exact), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not
+ *  announced. Nor is a superseded one: once the broadcast resumed, the report written when the whole broadcast ends is
+ *  the one announced. It is marked told only when Chat took the event; an outage or a busy Chat leaves it for the next
+ *  tick (the same key, so Chat shows it once), and a refusal Chat will repeat ends the tries (2026-12-23 review).
+ *  One bounded try (`once`): the job's next tick is the retry, and it checks the audience again first. chat-client's own
+ *  backoff would hold the job up to 516 s per report while Chat is down, and every later tick skips a busy job, so
+ *  unrelated reports waited for hours (review of 851d681d, point 2). `tickState`, the job's: once Chat failed in this
+ *  tick, the rest of the tick does not ask it again. */
+async function announce(recap, tickState = null) {
     try {
+        if (tickState && tickState.chatDown) return false;
+        if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
-        await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}` });
+        const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true, once: true });
+        const taken = Boolean(out && out.ok === true);
+        if (!taken && !(out && out.terminal === true)) { if (tickState) tickState.chatDown = true; return false; }
+        if (!taken) console.warn(`[Recap] announce ${recap.stream.id}: Chat refused it (${out.reason || out.status}); not retried`);
         await db.run('UPDATE stream_recaps SET announced_at = ov_now() WHERE stream_id = ?', [recap.stream.id]);
-        return true;
+        return taken;
     } catch (e) { console.warn('[Recap] announce:', e.message); return false; }
 }
 
@@ -357,12 +442,19 @@ let _timer = null, _busy = false;
 async function tick() {
     if (_busy) return;
     _busy = true;
+    const state = { chatDown: false };   // a report built while Chat is down is told by unannounced() at a later tick
     try {
         for (const row of await pending()) {
             try {
                 const recap = await buildRecap(row.id);
-                if (recap) { await announce(recap); console.log(`[Recap] stream ${row.id} (${recap.streamer.username}): grade ${recap.write.grade}${recap.ai ? '' : ' (template)'} — ${recap.write.headline}`); }
+                if (recap) { await announce(recap, state); console.log(`[Recap] stream ${row.id} (${recap.streamer.username}): grade ${recap.write.grade}${recap.ai ? '' : ' (template)'} — ${recap.write.headline}`); }
             } catch (e) { console.warn(`[Recap] stream ${row.id}:`, e.message); }
+        }
+        for (const row of await unannounced()) {
+            let recap = null;
+            try { recap = JSON.parse(row.json); } catch { continue; }
+            if (state.chatDown) break;
+            if (recap && recap.stream && recap.write && recap.streamer) await announce(recap, state);
         }
     } finally { _busy = false; }
 }
@@ -374,5 +466,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, pending, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

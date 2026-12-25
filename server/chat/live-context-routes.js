@@ -613,6 +613,10 @@ function lineWords(queue, action) {
     return 'You are in line for the robot.';
 }
 
+// The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`). With
+// LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when the
+// channel's owner owns or runs that robot on Bot; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
+// or with no stream named, the channel's guess (chatRobotFor) as before.
 effectsRouter.post('/hardware', async (req, res) => {
     const command = String(req.body?.command || '');
     const lineWord = /^button:([a-z]+)$/.exec(command);
@@ -620,7 +624,7 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (lineAction) {
         const owner = await db.getUserById(int(req.body.streamer_user_id));
         const ch = owner ? await db.getChannelByUserId(owner.id) : null;
-        const lineRobot = ch ? await require('../bot/slot-robots').chatRobotFor(ch) : null;
+        const lineRobot = ch ? await require('../bot/slot-robots').streamRobotFor(ch, req.body.stream_id) : null;
         if (!lineRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
         let who = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
         if (!who && int(req.body.from_user_id)) who = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
@@ -648,7 +652,7 @@ effectsRouter.post('/hardware', async (req, res) => {
     const user = await db.getUserById(int(req.body.streamer_user_id));
     if (!user) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(user.id);
-    const chatRobot = channel ? await require('../bot/slot-robots').chatRobotFor(channel) : null;
+    const chatRobot = channel ? await require('../bot/slot-robots').streamRobotFor(channel, req.body.stream_id) : null;
     if (!chatRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
     let subject = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
     if (!subject && int(req.body.from_user_id)) subject = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));

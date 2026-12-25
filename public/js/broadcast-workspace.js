@@ -75,7 +75,8 @@ async function _wsLoadManagedStreams() {
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
         _wsState.channelKnown = !!ch;   // a failed read keeps {}: the AI card leaves out what it cannot know
-        _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
+        // Unknown after a failed read: the menus then say "Account default" without guessing Public.
+        _wsState.accountVis = ch ? { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' } : null;
     } catch {
         _wsState.managedStreams = [];
     }
@@ -84,9 +85,9 @@ async function _wsLoadManagedStreams() {
 const _WS_VIS_NAME = { public: 'Public', unlisted: 'Unlisted (link only)', private: 'Private' };
 /** A slot's visibility menu: "Account default (…)" first (the slot follows the account), then its own choices. */
 function _wsVisOptions(own, kind) {
-    const account = (_wsState.accountVis && _wsState.accountVis[kind]) || 'public';
+    const account = _wsState.accountVis && _WS_VIS_NAME[_wsState.accountVis[kind]];
     const mine = own || '';
-    return [['', `Account default (${_WS_VIS_NAME[account] || 'Public'})`], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
+    return [['', account ? `Account default (${account})` : 'Account default'], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
         .map(([v, label]) => `<option value="${v}" ${mine === v ? 'selected' : ''}>${esc(label)}</option>`).join('');
 }
 
@@ -1132,7 +1133,7 @@ function _glRecSummary(ms) {
     const openre = _wsState.openreRecording;
     if (openre?.protocol === 'jsmpeg' || openre?.supported === false) return 'JSMPEG: live only';
     if (openre) return { vod: 'VOD on OpenRe.Stream', clips: 'Clips only', none: 'Off on OpenRe.Stream' }[openre.mode] || 'Set on OpenRe.Stream';
-    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis && _wsState.accountVis.vod) || 'public'] || 'public';
+    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis ? _wsState.accountVis.vod || 'public' : '')] || 'follow your account';
     if (ms.slot_vod_recording_enabled === 0) return ms.slot_clip_recording_enabled === 0 ? 'Off' : 'Clips only';
     return `VODs ${vis}${ms.slot_clip_recording_enabled === 0 ? ' · no clips' : ' · clips on'}`;
 }
@@ -2352,6 +2353,8 @@ async function _glPreviewStart(key) {
         _glPv.failed = key;
         const failedBox = document.getElementById('gl-preview');
         if (failedBox) failedBox.dataset.state = 'failed';
+        // Preview was waiting for this camera: it did not open, so the button comes back now (the note says why).
+        if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
         const note = document.getElementById('gl-pv-note');
         if (note) note.textContent = err && err.name === 'NotReadableError' ? 'Another app is using the camera. Close it, then try again.'
             : 'The camera did not open. Choose another camera or turn it on again.';
@@ -2492,12 +2495,18 @@ function _glPreviewSync() {
     if (want !== _glPv.key && want !== _glPv.failed) _glPreviewStart(want);
 }
 
+/** Place the preview again: its size (a phone held sideways), then its controls clear of what is fixed over its foot. */
+function _glPreviewFit() {
+    _glPreviewSize();
+    _glPreviewLift();
+}
+
 /** A phone held sideways (broadcast.css, "A phone held sideways"): the preview is sticky in the left column. Its size comes
  *  from the real bars on the screen (12-21 review: a fixed guess let the Go Live bar cover it under a Stream health card
  *  or a slot row that wrapped, and at 1180 px a scrolled page put it behind the navbar): it sticks under the navbar (or the
  *  top of the box that scrolls it, whichever is lower) and ends above the Go Live bar wherever it sits now. Under a tall
  *  health card it is short at the top of the page and grows to its full height as the page scrolls it up to the navbar. */
-function _glPreviewFit() {
+function _glPreviewSize() {
     const pv = document.getElementById('gl-preview');
     if (!pv || !pv.style || typeof getComputedStyle !== 'function') return;
     const off = () => { pv.style.removeProperty('--gl-pv-h'); pv.style.removeProperty('--gl-pv-top'); pv.removeAttribute('data-no-room'); };
@@ -2531,6 +2540,61 @@ function _glPreviewFit() {
     pv.style.setProperty('--gl-pv-h', `${h}px`);
     // a sliver is no picture: hidden until the page scrolls it room
     pv.toggleAttribute('data-no-room', h < 48);
+}
+
+/** The preview's own controls (Flip, Lens, Mic, More) and its device chips stay where a thumb can reach them (plan 70,
+ *  12-23). On a phone held upright the Go Live bar is fixed at the bottom, and on the first screen it covered the
+ *  preview's lower edge, the controls with it (at 390x844 Flip sat 726-765 under the bar's 693-762). Now each group rides
+ *  up to the lowest edge nothing covers over its own columns: the top of whatever is fixed at the bottom there (the Go
+ *  Live bar, the app bar, the Go live dock, the Dock's bubble) or the screen's own edge (above a keyboard), never closer
+ *  than 64 px to the preview's top (its eye and "Camera on" stay clear); with no room for that they wait at its foot.
+ *  With nothing over the preview they sit at its foot as before. The lift is each group's own --gl-pv-lift (broadcast.css adds it to their bottom). */
+function _glPreviewLift() {
+    const pv = document.getElementById('gl-preview');
+    if (!pv || typeof getComputedStyle !== 'function' || typeof pv.querySelectorAll !== 'function') return;
+    const parts = [...pv.querySelectorAll('.gl-pv-controls, .gl-pv-chips')];
+    const set = (el, px) => {
+        if (!el.style || (parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0) === px) return;
+        if (px > 0) el.style.setProperty('--gl-pv-lift', `${px}px`);
+        else el.style.removeProperty('--gl-pv-lift');
+    };
+    if (!pv.isConnected || !pv.getClientRects().length) return parts.forEach((el) => set(el, 0));
+    const r = pv.getBoundingClientRect();
+    // what is fixed at the bottom of the screen now, in its lower half (a bubble moved to a top corner is not under them)
+    const covers = [];
+    for (const el of [document.getElementById('gl-go-bar'), document.querySelector('.ovnav-appbar'), document.getElementById('bcs-golive'), document.querySelector('.ovdk-pill')]) {
+        if (!el || !el.getClientRects().length) continue;
+        const css = getComputedStyle(el);
+        if (css.position !== 'fixed' || css.visibility === 'hidden') continue;
+        const b = el.getBoundingClientRect();
+        if (b.width && b.height && b.top + b.height / 2 > window.innerHeight / 2) covers.push(b);
+    }
+    const vv = window.visualViewport;
+    const screen = vv && vv.height > 0 ? vv.offsetTop + vv.height : window.innerHeight;
+    // the controls first (the actions), then the chips (readouts): a chip that would land on a control waits, hidden,
+    // until the page gives both room (a narrow card stacks the chips over the controls)
+    const placed = [];
+    for (const el of parts.sort((a, b) => Number(b.classList.contains('gl-pv-controls')) - Number(a.classList.contains('gl-pv-controls')))) {
+        if (el.classList.contains('gl-pv-chips')) el.removeAttribute('data-crowded');
+        if (!el.getClientRects().length) { set(el, 0); continue; }
+        const b = el.getBoundingClientRect();
+        const lifted = parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0;
+        let edge = screen;
+        for (const c of covers) if (c.right > b.left && c.left < b.right) edge = Math.min(edge, c.top);
+        // the most it may rise (its own height above the preview's foot, 64 px clear of the top), and what it needs; a
+        // group that cannot clear the edge stays at the foot, wholly under it: half a button over Go Live is a press on Go Live
+        const most = Math.max(0, Math.floor(r.height - 64 - (r.bottom - b.top - lifted)));
+        const need = Math.max(0, Math.ceil(r.bottom - edge));
+        const lift = need <= most ? need : 0;
+        const at = { left: b.left, right: b.right, top: b.top + lifted - lift, bottom: b.bottom + lifted - lift };
+        if (placed.some((o) => o.right > at.left && o.left < at.right && o.bottom > at.top && o.top < at.bottom)) {
+            el.setAttribute('data-crowded', '');
+            set(el, 0);
+            continue;
+        }
+        placed.push(at);
+        set(el, lift);
+    }
 }
 
 /** A field that types: the keyboard comes up for it (a list, a box to tick or a button opens none). */
@@ -2574,6 +2638,10 @@ function _glPreviewFitWatch() {
             document.addEventListener('scroll', fit, { capture: true, passive: true });
             document.addEventListener('focusin', (e) => _glKeyboardSync(e.target), true);
             document.addEventListener('focusout', (e) => _glKeyboardSync(e.relatedTarget || null), true);
+            // the preview's pop-in and a bar or a dock sliding in move them with no resize and no scroll
+            const moved = (e) => { if (e.target && typeof e.target.matches === 'function' && e.target.matches('#gl-preview, #gl-go-bar, .ovnav-appbar, #bcs-golive, .ovdk-pill')) _glPreviewLift(); };
+            document.addEventListener('animationend', moved, true);
+            document.addEventListener('transitionend', moved, true);
         }
         if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
         if (typeof MutationObserver === 'function' && document.documentElement) {
@@ -2667,6 +2735,20 @@ function _glTestType(audioOnly) {
 
 function _glTestLabel(text) { const l = document.getElementById('gl-test-label'); if (l) l.textContent = text; }
 
+/* Preview (or the recorded test) pressed before the camera was on turns it on (the press is the person's own) and opens
+   once the card has the picture. 12-12 new-account walk at 390: a phone with no camera kept "Turning on the camera…"
+   while the card already said there was none. Now a turn-on that failed (no camera, a refusal, no camera API here)
+   gives the button back at once, and the card's fix box says why; one that worked but brought no picture, after 8 s. */
+function _glTurnOnThen(what) {
+    const ask = {};
+    _glT.pending = what;
+    _glT.ask = ask;
+    _glTestLabel('Turning on the camera…');
+    const giveBack = () => { if (_glT.ask === ask && _glT.pending) { _glT.pending = false; _glTestLabel('Preview'); } };
+    Promise.resolve().then(() => requestMediaPermissions())
+        .then((on) => { if (on === false) giveBack(); else setTimeout(giveBack, 8000); }, giveBack);
+}
+
 /* ── Preview (12-15, the owner: "The preview and test features suck … it shows a cropped and not full preview and doesn't
    show you how the stream will look nor loads the streams controls and layout, instead its within this page itself …
    redo that make it nicer and more elegant and less confusing"). One button on every screen, full screen: what viewers
@@ -2683,15 +2765,12 @@ function _glPreviewOpen() {
         // Pressed before the camera was on: this press turns it on, and the preview opens once the card has the picture.
         const perm = document.getElementById('bc-perm-btn');
         if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
-            _glT.pending = 'preview';
-            _glTestLabel('Turning on the camera…');
-            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
-                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
-            }, 8000));
+            _glTurnOnThen('preview');
             return;
         }
         const note = document.getElementById('gl-pv-note');
-        if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to see how viewers see you.' : 'Allow the camera and microphone below to see how viewers see you.';
+        // A camera that was allowed but did not open keeps its own words (which camera, another app), not "Allow … below".
+        if (note && !(_glPv.failed && note.textContent)) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to see how viewers see you.' : 'Allow the camera and microphone below to see how viewers see you.';
         return;
     }
     _glViewerPreview(stream);
@@ -2929,14 +3008,10 @@ function _glTestPrivately() {
         // starts once the preview shows. If the camera cannot open, the card's fix box says why and the label comes back.
         const perm = document.getElementById('bc-perm-btn');
         if (!_glPreviewOff() && perm && perm.offsetParent !== null && typeof requestMediaPermissions === 'function' && !_glT.pending) {
-            _glT.pending = true;
-            _glTestLabel('Turning on the camera…');
-            Promise.resolve().then(() => requestMediaPermissions()).catch(() => {}).finally(() => setTimeout(() => {
-                if (_glT.pending) { _glT.pending = false; _glTestLabel('Preview'); }
-            }, 8000));
+            _glTurnOnThen(true);
             return;
         }
-        if (note) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to record a test.' : 'Allow the camera and microphone below, then record a test.';
+        if (note && !(_glPv.failed && note.textContent)) note.textContent = _glPreviewOff() ? 'Turn the preview on (the eye) to record a test.' : 'Allow the camera and microphone below, then record a test.';
         return;
     }
     const audioOnly = !stream.getVideoTracks().length;
@@ -4819,14 +4894,17 @@ function _wsRenderRestreamList(container) {
 
 /** Clear a destination's failure cooldown and immediately retry the restream. */
 async function _wsRetryRestreamDest(id) {
+    let answer = null;
     try {
         // POST /start clears the cooldown server-side and bypasses the circuit breaker for this try.
-        await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
+        answer = await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
         toast('Retrying restream…', 'success');
     } catch (err) {
         // A failed request may not even have reached the server. Never promise a queued retry.
         toast(err?.message || 'Could not start the restream. Try again or check the destination settings.', 'error');
     }
+    // The Go Live panel shows nothing read before this Start (broadcast.js).
+    if (typeof _restreamIntentFence === 'function') _restreamIntentFence(answer, id);
     try { await _wsLoadRestreamDests(_wsState.selectedId); } catch { /* */ }
 }
 
