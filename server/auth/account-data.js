@@ -177,7 +177,7 @@ async function subjectFiles(d, subjects) {
     return out;
 }
 
-/** Erase the rows of BY_SUBJECT for these subjects → { table: count }. */
+/** Erase the rows of BY_SUBJECT for these subjects → { table: count }. eraseUsers runs it inside its transaction. */
 async function eraseBySubject(d, subjects) {
     const erased = {};
     if (!subjects.length) return erased;
@@ -240,7 +240,6 @@ async function exportPart(d, userId, subjects = []) {
 
 // ── Deletion ───────────────────────────────────────────────────
 
-/** Erase Live's rows of these Live users in one transaction → { erased, retained }. */
 /**
  * The person's rows in the sharing system (openvibe-sdk/share; Live owns the share_* tables). Those rows name people by
  * canonical subject in jsonb, which the user_id scan above cannot see, so they are erased here by subject: their
@@ -266,7 +265,12 @@ async function eraseSharing(d, subjects) {
     return n;
 }
 
-async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
+/**
+ * Erase Live's rows of these Live users, and the BY_SUBJECT rows of `subjects`, in one transaction → { erased, retained }.
+ * One transaction because the subjects come from the linked accounts this erase removes: erased apart, a failure in
+ * between would leave a redelivery that can no longer find them.
+ */
+async function eraseUsers(d, userIds, { now = new Date().toISOString(), subjects = [] } = {}) {
     const erased = {};
     const retained = {};
     const bump = (o, k, n) => { if (n) o[k] = (o[k] || 0) + n; };
@@ -297,6 +301,9 @@ async function eraseUsers(d, userIds, { now = new Date().toISOString() } = {}) {
             await d.prepare(`UPDATE users SET ${keys.map((k) => `${q(k)} = ?`).join(', ')} WHERE id = ?`).run(...keys.map((k) => set[k]), uid);
             bump(erased, 'accounts', 1);
         }
+        // After the linked accounts went: a reminder set at the same moment either waited for them and is refused, or
+        // was committed first and goes here (schedules.remind locks the subject's link).
+        for (const [t, c] of Object.entries(await eraseBySubject(d, subjects))) bump(erased, t, c);
     });
     return { erased, retained };
 }
@@ -347,8 +354,7 @@ async function apply(ev, { send = networkCall } = {}) {
             for (const id of [...ids]) for (const m of (await hasColumn(d, 'users', 'merged_into') ? await d.prepare('SELECT id FROM users WHERE merged_into = ?').all(id) : [])) if (!ids.includes(m.id)) ids.push(m.id);
             // Read before the erase, which takes the linked accounts with it.
             const linked = await subjectsOf(d, ids, subjects);
-            const counts = await eraseUsers(d, ids);
-            for (const [t, c] of Object.entries(await eraseBySubject(d, linked))) counts.erased[t] = (counts.erased[t] || 0) + c;
+            const counts = await eraseUsers(d, ids, { subjects: linked });
             const sharing = await eraseSharing(d, subjects);
             if (sharing) counts.erased.shares = (counts.erased.shares || 0) + sharing;
             if (await d.prepare("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'subject_projection'").get()) {

@@ -204,6 +204,34 @@ const ulid = () => ids.ulid();
         assert.strictEqual(await deliver({ ...envelope('network.account.deleted', { deletion_id: `del_${ulid()}`, subject: XENA, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() }), source: 'media' }), 204);
         assert.strictEqual(await n('SELECT COUNT(*) AS n FROM users WHERE id = 21 AND deleted_at IS NULL'), 1, 'xena untouched');
         assert.strictEqual(await networkEvents.apply({ event_id: ids.newId('event'), event_type: 'network.account.deleted', source: 'network', payload: { deletion_id: 'x', subject: XENA } }), 'ignored:payload');
+
+        // A deletion whose reminder erase fails (a statement timeout, a restart) is redelivered. The older subject is
+        // known only from the linked accounts the same deletion removes, so both are erased together or not at all:
+        // the retry still finds her reminders under both subjects.
+        const QUINN = ids.newId('user'), QUINN_OLD = ids.newId('user'), SCD = `scd_${ulid()}`;
+        await d.prepare("INSERT INTO users (id, username, password_hash) OVERRIDING SYSTEM VALUE VALUES (24, 'quinn', '$sso$')").run();
+        await d.prepare("INSERT INTO linked_accounts (user_id, service, service_user_id, service_username, subject_id) VALUES (24, 'network', '240', 'quinn', ?), (24, 'network', '239', 'quinn', ?)").run(QUINN, QUINN_OLD);
+        await d.prepare("INSERT INTO agent_stream_schedules (id, user_id, title, task, starts_at) VALUES (?, 22, 'soon', '{}', now() + interval '1 hour')").run(SCD);
+        await d.prepare('INSERT INTO agent_schedule_reminders (schedule_id, subject_id) VALUES (?, ?), (?, ?)').run(SCD, QUINN, SCD, QUINN_OLD);
+        const delQ = envelope('network.account.deleted', { deletion_id: `del_${ulid()}`, subject: QUINN, requested_at: new Date().toISOString(), deleted_at: new Date().toISOString() });
+        const prepare = d.prepare;
+        let timeouts = 0;
+        d.prepare = function (sql, ...rest) {
+            if (!timeouts && /^DELETE FROM "agent_schedule_reminders"/.test(String(sql))) { timeouts++; throw new Error('canceling statement due to statement timeout'); }
+            return prepare.call(this, sql, ...rest);
+        };
+        try { await assert.rejects(accountData.apply(delQ, { send }), /statement timeout/); } finally { d.prepare = prepare; }
+        assert.strictEqual(timeouts, 1, 'the reminder erase was reached and failed');
+        assert.strictEqual(await accountData.apply(delQ, { send }), 'erased', 'the redelivery erases');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id IN (?, ?)', QUINN, QUINN_OLD), 0, 'her reminders go on the retry, under both subjects');
+        assert.strictEqual(sent[sent.length - 1].body.erased.agent_schedule_reminders, 2, JSON.stringify(sent[sent.length - 1].body.erased));
+
+        // A reminder whose subject the route read before the person's deletion applied is refused: a deleted person is
+        // not put back on the list. A linked person still sets theirs.
+        const schedules = require('../server/agent-streams/schedules');
+        await assert.rejects(schedules.remind(SCD, DANA), (e) => e.status === 409 && e.code === 'no_subject');
+        assert.strictEqual(await n('SELECT COUNT(*) AS n FROM agent_schedule_reminders WHERE subject_id = ?', DANA), 0, 'no reminder for a deleted subject');
+        assert.deepStrictEqual(await schedules.remind(SCD, XENA), { reminders: 1, reminded: true });
     } finally {
         server.close();
     }
