@@ -2496,12 +2496,20 @@ router.post('/managed/:id/openre-recording', requireAuth, async (req, res) => {
 // A stream's number counts up: one of a named unlisted slot is read by its streamer (or staff), or by a read that names
 // the slot (?slot=<name>), never by the number alone, which would tell its name, its PIPs and its parts. `stream` needs
 // user_id, managed_stream_id, unlisted and managed_stream_slug. GET /:id, /:id/pips, /:id/health and /:id/history.
+// A private or unlisted agent stream's session (migration 0027) is read here by its streamer (or staff) only: its own page
+// (/agent/ags_…, server/agent-streams/routes.js) lets in the others it lets in, with a link secret, a share or a view
+// ticket, and the number alone opens nothing. Nor does it open a session whose hidden slot was deleted (kept_unlisted,
+// migration 0079): no address is left that opens it, and it may have been a private agent stream's. `stream` needs
+// agent_hidden and kept_unlisted too.
 function unlistedStreamClosed(req, stream) {
-    return !!(stream && stream.unlisted && db.unlistedNamed({ slug: stream.managed_stream_slug })
-        && !(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)))
+    if (!stream) return false;
+    const mine = !!(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)));
+    if ((stream.agent_hidden || stream.kept_unlisted) && !mine) return true;
+    return !!(stream.unlisted && db.unlistedNamed({ slug: stream.managed_stream_slug }) && !mine
         && !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80)));
 }
-const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug
+const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, s.kept_unlisted, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug,
+        ${db.agentHiddenSql('ms')} AS agent_hidden
     FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ?`;
 router.get('/:id/pips', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
@@ -2509,7 +2517,7 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
     if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
     // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
     // The player's push-triggered re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
-    res.set('Cache-Control', stream.unlisted ? 'private, max-age=15' : 'public, max-age=15');
+    res.set('Cache-Control', stream.unlisted || stream.agent_hidden || stream.kept_unlisted ? 'private, max-age=15' : 'public, max-age=15');
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });
 
