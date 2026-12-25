@@ -408,7 +408,9 @@ async function _channelMeta(username, page = 1, identity) {
     const vodTotal = vr && Number.isFinite(Number(vr.total)) ? Number(vr.total) : null;
     const pages = vodTotal != null ? Math.max(1, Math.ceil(vodTotal / CHANNEL_PAGE_SIZE)) : null;
     const clips = ((cr && cr.clips) || []).filter((c) => _pub(c) && !isAiClip(c));
-    const aiClips = ((ar && ar.clips) || []).filter((c) => _pub(c) && isAiClip(c));
+    // An auto-clip follows the recording it was cut from as that recording is now (made private, shared, deleted: gone),
+    // as /moments does (content/feed.js). Media's answer waits at most LIST_WAIT_MS; no answer lists none of them.
+    const aiClips = await require('../media-proxy/recording-shown').aiClipsShown(((ar && ar.clips) || []).filter((c) => _pub(c) && isAiClip(c)), { waitMs: LIST_WAIT_MS, track });
     const taken = ((tr && tr.clips) || []).filter((c) => _pub(c) && !isAiClip(c));
     const pastes = ((pr && pr.pastes) || []).filter(_pub);
     // A page past the end has nothing on it: not a page to index, and its canonical is page 1.
