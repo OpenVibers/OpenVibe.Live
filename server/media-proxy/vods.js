@@ -1216,7 +1216,10 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         if (!vod) return res.status(404).json({ error: 'VOD not found or file missing' });
         // Clipping someone else's private VOD: the same answer as a missing one.
         if (!await access.canView(req.user, vod)) return vodNotFound(res);
-        const effStreamId = parsedStreamId || vod.stream_id || null;
+        // A recording of a stream is that stream's: who may clip it, the clip's visibility and whose clip it is all come
+        // from the stream that recorded it. The caller's stream_id used to win, so any other (or a made-up) id clipped a
+        // private agent stream's recording past the owner-only rule. It counts only for a VOD with no stream.
+        const effStreamId = vod.stream_id || parsedStreamId || null;
         const effStream = effStreamId ? await db.getStreamById(effStreamId) : null;
         if (await agentStreamClosedTo(req.user, effStream)) return vodNotFound(res);
         if (effStream && !await db.isStreamClipRecordingEnabled(effStream)) {

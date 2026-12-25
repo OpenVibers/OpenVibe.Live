@@ -828,12 +828,17 @@ router.get('/:id/chapters', auth.viewer, async (req, res) => {
 
 // One tap: a failed step, or the final passed one, becomes a clip through Media's own clip tools. Only a signed-in
 // viewer who may watch the recording can ask, and the window comes from the step (five seconds before, fifteen after).
+// A stream its owner keeps private or unlisted is clipped by its owner only, as every clip of it in media-proxy/vods.js:
+// Media keeps a clip with its maker at any visibility, so a guest's clip would outlast the share or the link taken back.
 router.post('/:id/clips', auth.viewer, async (req, res) => {
     try {
         const row = await load(req, res);
         if (!row) return;
         if (!req.viewer) return fail(res, 401, 'authentication_required', 'Sign in to clip a step');
         if (!await watchable(req, row)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
+        if (row.visibility !== 'public' && Number(req.viewer.id) !== Number(row.user_id)) {
+            return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
+        }
         if (!row.vod_id) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const window = await steps.clipWindow(row, req.body && req.body.step_id);
         const step = window.step;
@@ -843,6 +848,11 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
         if (step.status === 'passed') {
             const later = await require('../db/database').get('SELECT id FROM agent_stream_steps WHERE managed_stream_id = ? AND id > ? LIMIT 1', [row.managed_stream_id, step.id]);
             if (later) return fail(res, 409, 'not_final', 'Only the final passed step can be clipped');
+        }
+        // Read again right before the clip is made: a stream made private or unlisted meanwhile is its owner's to clip.
+        const now = await service.getByManagedStreamId(row.managed_stream_id);
+        if (!now || (now.visibility !== 'public' && Number(req.viewer.id) !== Number(now.user_id))) {
+            return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         }
         const media = require('../media-client');
         const made = await media.createClip({
