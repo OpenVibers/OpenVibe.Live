@@ -600,13 +600,18 @@ class MediaQueue {
                     return n;
                 });
             } else {
-                // Idempotent per request id, so a double-refund is a no-op server-side.
-                require('../monetization/wallet-client')
-                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`)
-                    .catch((e) => console.warn('[MediaQueue] wallet refund failed:', e.message));
+                // Keyed per request id, so a retry after a lost answer never credits twice. Only a
+                // credit the wallet confirmed marks the request refunded: an error or null (no linked
+                // Network account) leaves it unrefunded, so the refund can be pressed again later.
+                const credited = await require('../monetization/wallet-client')
+                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`);
+                if (!credited) {
+                    console.warn(`[MediaQueue] wallet refund of request ${request.id} not done: no linked wallet`);
+                    return 0;
+                }
             }
         } catch (e) {
-            console.warn('[MediaQueue] refund failed:', e.message);
+            console.warn(`[MediaQueue] refund of request ${request.id} failed:`, e.message);
             return 0;
         }
         await db.updateMediaRequest(requestId, { refunded: 1 });
