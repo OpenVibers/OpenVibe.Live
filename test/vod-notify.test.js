@@ -5,7 +5,8 @@
 //     title and length, keyed so a second vod.ready posts nothing new;
 //   - not a word for a private recording, one that is not a stream's, or one under two minutes;
 //   - not a word for an unlisted slot's recording (asked again right before the line, a failed read counts as
-//     unlisted), nor for one shared with named people only, whatever its old visibility says;
+//     unlisted), nor for one shared with named people only, whatever its old visibility says; Chat's retries of a
+//     line ask both again before each attempt (the real chat-client, only fetch stubbed);
 //   - an 18+ stream's recording goes to its channel only;
 //   - global chat hears a channel at most once in 30 minutes, and six recordings an hour in all;
 //   - a failed channel line does not stop the global one;
@@ -370,6 +371,116 @@ function recLookup(recId, firstVodId, key) {
         // A listed, public one on the same notifier still goes out (the checks are not a blanket no).
         r = await quiet.announce({ id: 1065, stream_id: 65, visibility: 'public', audience: 'public', title: 'Listed', duration_seconds: 900 });
         assert.deepStrictEqual(r.posted, ['channel', 'global']);
+    }
+
+    // ── Chat's retries are asked too: a 5xx or a timeout is retried with the same key for minutes, and each attempt
+    // checks the slot and the recording again right before it leaves (chat-client prepare). Only fetch and the service
+    // token are stubbed: the lines go through the real chat-delivery and chat-client.
+    {
+        const clientPath = require.resolve('../server/chat/chat-client'); const deliveryPath = require.resolve('../server/chat/chat-delivery');
+        const keptClient = require.cache[clientPath]; const keptDelivery = require.cache[deliveryPath];
+        const keptUrl = process.env.OV_CHAT_INTERNAL_URL;
+        delete require.cache[clientPath]; delete require.cache[deliveryPath];
+        process.env.OV_CHAT_INTERNAL_URL = 'http://chat.test';
+        const realDelivery = require('../server/chat/chat-delivery');
+        const chatClient = require('../server/chat/chat-client');
+        if (keptUrl === undefined) delete process.env.OV_CHAT_INTERNAL_URL; else process.env.OV_CHAT_INTERNAL_URL = keptUrl;
+        if (keptClient) require.cache[clientPath] = keptClient; else delete require.cache[clientPath];
+        if (keptDelivery) require.cache[deliveryPath] = keptDelivery; else delete require.cache[deliveryPath];
+        const principal = require('../server/net/network-principal');
+        const realHeaders = principal.serviceHeaders; const realConfigured = principal.configured; const realFetch = globalThis.fetch;
+        const bodies = [];
+        let answer = null;   // (body) → Chat's status for this attempt
+        principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+        principal.configured = () => true;
+        chatClient._setRetryMs([0, 0, 0]);
+        globalThis.fetch = async (url, o) => {
+            const body = JSON.parse(o.body);
+            bodies.push(body);
+            const status = answer ? await answer(body) : 200;
+            return { status, json: async () => ({ id: bodies.length }) };
+        };
+        // Chat's backoff timer is unref'd: this handle keeps the process alive while a retry waits (it never fires work).
+        const keepAlive = setInterval(() => {}, 60000);
+        const retryVods = new Map();
+        const make = () => createVodNotify({ db, deliver: (b, o) => realDelivery.message(b, o),
+            recordingOf: async (id) => retryVods.get(Number(id)) || readyVod(id), partCountOf: async () => 1, now: () => t, log: { warn() {} } });
+        try {
+            for (let i = 70; i < 75; i++) streams[i] = { id: i, user_id: 300 + i, title: `Retried ${i}`, is_nsfw: 0, is_live: 0 };
+            const kinds = () => bodies.map((b) => (b.is_global ? 'global' : 'channel'));
+
+            // Nothing changes: Chat's 503 is retried, and both lines go (the checks are not a blanket no).
+            bodies.length = 0;
+            answer = async () => { answer = null; return 503; };
+            r = await make().announce({ id: 1070, stream_id: 70, visibility: 'public', title: 'Retried', duration_seconds: 900 });
+            assert.deepStrictEqual(r.posted, ['channel', 'global']);
+            assert.deepStrictEqual(kinds(), ['channel', 'channel', 'global'], 'the channel line is retried with its key');
+            assert.strictEqual(bodies[0].key, bodies[1].key);
+
+            // Chat answers 503; the slot is made unlisted before the retry: the retry and the global line send nothing.
+            bodies.length = 0;
+            answer = async () => { answer = null; unlistedIds.add(71); return 503; };
+            r = await make().announce({ id: 1071, stream_id: 71, visibility: 'public', title: 'Unlisted before the retry', duration_seconds: 900 });
+            assert.deepStrictEqual(r.posted, [], 'made unlisted before Chat\'s retry: no line');
+            assert.deepStrictEqual(kinds(), ['channel'], 'only the attempt that left before the change');
+
+            // Chat answers 503; the recording is shared with named people only before the retry (Media's detail says so).
+            bodies.length = 0;
+            answer = async () => { answer = null; retryVods.set(1072, readyVod(1072, { visibility: 'private', is_public: false, audience: 'people' })); return 503; };
+            r = await make().announce({ id: 1072, stream_id: 72, visibility: 'public', title: 'Shared before the retry', duration_seconds: 900 });
+            assert.deepStrictEqual(r.posted, [], 'shared with named people before Chat\'s retry: no line');
+            assert.deepStrictEqual(kinds(), ['channel']);
+
+            // The channel line is taken; the slot is made unlisted while Chat answered it: the global line is not sent.
+            bodies.length = 0;
+            answer = async () => { answer = null; unlistedIds.add(73); return 200; };
+            r = await make().announce({ id: 1073, stream_id: 73, visibility: 'public', title: 'Unlisted before global', duration_seconds: 900 });
+            assert.deepStrictEqual(r.posted, ['channel'], 'made unlisted before the global line: global chat hears nothing');
+            assert.deepStrictEqual(kinds(), ['channel']);
+
+            // Media fails before the retry: the read that fails is a no.
+            bodies.length = 0;
+            let mediaDown = false;
+            const failing = createVodNotify({ db, deliver: (b, o) => realDelivery.message(b, o),
+                recordingOf: async (id) => { if (mediaDown) throw new Error('Media 502'); return readyVod(id); }, partCountOf: async () => 1, now: () => t, log: { warn() {} } });
+            answer = async () => { answer = null; mediaDown = true; return 503; };
+            r = await failing.announce({ id: 1074, stream_id: 74, visibility: 'public', title: 'Media down before the retry', duration_seconds: 900 });
+            assert.deepStrictEqual(r.posted, [], 'a failed Media read before the retry: no line');
+            assert.deepStrictEqual(kinds(), ['channel']);
+        } finally {
+            answer = null; clearInterval(keepAlive);
+            principal.serviceHeaders = realHeaders; principal.configured = realConfigured; globalThis.fetch = realFetch;
+            chatClient._setRetryMs(null);
+        }
+    }
+
+    // ── The service's own instance hands Chat's delivery the same check (vod-notify's default announce) ──
+    {
+        const realDb = require('../server/db/database');
+        const media = require('../server/media-client');
+        const delivery = require('../server/chat/chat-delivery');
+        const kept = { s: realDb.getStreamById, u: realDb.getUserById, l: realDb.isStreamUnlisted, v: media.getVod, m: delivery.message };
+        const hidden = new Set();
+        const calls = [];
+        realDb.getStreamById = async (id) => ({ id: Number(id), user_id: 401, title: 'Default', is_nsfw: 0, is_live: 0 });
+        realDb.getUserById = async () => ({ username: 'deft' });
+        realDb.isStreamUnlisted = async (id) => hidden.has(Number(id));
+        media.getVod = async (id) => ({ ...readyVod(id), recording: { id: 'med_01HZZZZZZZZZZZZZZZZZZZZZZZ', state: 'closed', vod_id: Number(id), duration_ms: 900000, parts: [{ seq: 1, vod_id: Number(id) }] } });
+        delivery.message = async (b, o) => {
+            // Chat answered 503 to the first attempt; the slot was made unlisted before the retry.
+            hidden.add(80);
+            let sent = b;
+            try { if (o && o.prepare) sent = await o.prepare(b); } catch { calls.push('withdrawn'); return null; }
+            calls.push(sent.is_global ? 'global' : 'channel');
+            return 1;
+        };
+        try {
+            r = await require('../server/media-proxy/vod-notify').announce({ id: 1080, stream_id: 80, visibility: 'public', title: 'Default', duration_seconds: 900 });
+            assert.deepStrictEqual(r.posted, [], 'the default instance passes the check to Chat\'s delivery');
+            assert.deepStrictEqual(calls, ['withdrawn', 'withdrawn']);
+        } finally {
+            realDb.getStreamById = kept.s; realDb.getUserById = kept.u; realDb.isStreamUnlisted = kept.l; media.getVod = kept.v; delivery.message = kept.m;
+        }
     }
 
     assert.deepStrictEqual([length(125), length(3600), length(59)], ['2 min', '1h 00m', '1 min']);

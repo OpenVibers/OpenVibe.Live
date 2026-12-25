@@ -15,8 +15,8 @@
  * Said once: Chat keeps each line's key (vod:link:<id>, vod:link:<id>:global), so a repair that sends vod.ready again
  * posts nothing. Not said: a recording that is not public (its share audience as well as its visibility, the rule of
  * lookups.isPublic: one shared with named people only is not public), an unlisted slot's (unlisted.js: no line in chat;
- * asked again right before the line goes, and a failed read counts as unlisted), one that is not a Live stream's, one
- * under two minutes (a test, a reconnect's sliver), or one ready more than 3 h after its stream ended (a repair's, 12-15). Global chat hears a channel at most once in 30 minutes and six recordings an hour in all;
+ * both are asked again right before each attempt to send a line, Chat's retries too, and a failed read counts as a
+ * no), one that is not a Live stream's, one under two minutes (a test, a reconnect's sliver), or one ready more than 3 h after its stream ended (a repair's, 12-15). Global chat hears a channel at most once in 30 minutes and six recordings an hour in all;
  * the channel's own chat always hears its own.
  */
 
@@ -200,9 +200,20 @@ function createVodNotify({ db, deliver, recordingOf = null, partCountOf = null, 
         const line = { user_id: null, username: 'OpenVibe.Live', message, message_type: 'system', metadata };
         // The Media reads above can take seconds: the slot may have been made unlisted meanwhile.
         if (await unlisted(data.stream_id)) return { posted: [], why: 'unlisted' };
+        // And again right before every attempt Chat's delivery makes (chat-client prepare): a 5xx or a timeout is
+        // retried with the same key for minutes, and the global line waits for the channel one. Made unlisted, private
+        // or shared with named people only meanwhile, or a read that fails: that attempt and the rest send nothing.
+        const prepare = async (body) => {
+            if (await unlisted(data.stream_id)) throw new Error('the slot is unlisted now');
+            if (link.available) {
+                const fresh = await readVod(wholeVodId);
+                if (fresh.error || !publicVod(fresh.vod)) throw new Error('the recording is not public now');
+            }
+            return body;
+        };
         const posted = [];
         try {
-            if (await deliver({ ...line, stream_id: stream.id, channel_user_id: stream.user_id, key: keyBase }) !== null) posted.push('channel');
+            if (await deliver({ ...line, stream_id: stream.id, channel_user_id: stream.user_id, key: keyBase }, { prepare }) !== null) posted.push('channel');
         } catch (e) { if (log && log.warn) log.warn(`[VodNotify] channel line for VOD ${vodId} failed: ${e.message}`); }
 
         const t = now();
@@ -211,7 +222,7 @@ function createVodNotify({ db, deliver, recordingOf = null, partCountOf = null, 
         const quiet = t - (lastGlobalByChannel.get(stream.user_id) || 0) < GLOBAL_GAP_MS;
         if (!nsfw && !quiet && globalTimes.length < GLOBAL_PER_HOUR) {
             try {
-                if (await deliver({ ...line, is_global: true, key: `${keyBase}:global` }) !== null) {
+                if (await deliver({ ...line, is_global: true, key: `${keyBase}:global` }, { prepare }) !== null) {
                     lastGlobalByChannel.set(stream.user_id, t);
                     globalTimes.push(t);
                     posted.push('global');
@@ -232,7 +243,7 @@ function announce(data) {
         try { base = String(require('../config').baseUrl || base); } catch { /* the public address */ }
         _default = createVodNotify({
             db: require('../db/database'),
-            deliver: (b) => require('../chat/chat-delivery').message(b),
+            deliver: (b, opts) => require('../chat/chat-delivery').message(b, opts),
             recordingOf: (vodId) => require('../media-client').getVod(vodId),
             base,
         });
