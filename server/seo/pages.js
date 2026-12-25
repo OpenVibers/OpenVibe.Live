@@ -794,7 +794,8 @@ async function _homeMeta() {
     // The viewer count is its own bounded read: when it stalls the stored sum stays and the stats still render.
     const statsRead = settle((async () => ({ ...await db.getHomeStats() }))());
     const viewersRead = settle((async () => await require('../streaming/viewer-totals').liveTotal())());
-    const heroRead = settle(require('../home/routes').heroMomentPicks());
+    // Only a moment whose recording is public now (or was within the outage grace) may be the page's first frame.
+    const heroRead = settle(require('../home/routes').heroShownMoments());
     let [live, homeStats, viewersNow, vods, clips, pastes] = await Promise.all([liveRead, statsRead, viewersRead, settle(_vodList(12)), settle(_clipList(12)), settle(_pasteList(12))]);
     const liveKnown = Array.isArray(live);
     live = live || []; vods = (vods || []).filter(_pub); clips = (clips || []).filter(_pub); pastes = pastes || [];
