@@ -571,17 +571,21 @@ function _rundownKey(query) {
  * card in a chat or a feed. The Rundown's generic card stays when there is none yet, when it was refused, when the
  * stream or its channel is NSFW (the cards never show those either, read.js thumbnailsFor), when that check cannot be
  * made, or when the stored address is not a web address.
+ *
+ * _pictureNow reads all of that in one query. A kept head that carries a picture asks it again on every hit
+ * (`recheck`): a stream or channel marked NSFW, a remake or a refused upgrade takes the picture down at once, not when
+ * the five minutes run out. Throws when it cannot be read; the callers read that as "no picture".
  */
-async function _episodePicture(d) {
-    const stored = d && d.episode && d.episode.picture_url;
-    if (!stored || !d.stream) return null;
-    let row;
-    try {
-        row = await db.get('SELECT s.is_nsfw, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw FROM streams s LEFT JOIN channels c ON c.user_id = s.user_id WHERE s.id = ?', [d.stream.id]);
-    } catch { return null; }
-    if (!row || Number(row.is_nsfw) || Number(row.channel_force_nsfw)) return null;
-    const url = media.publicUrl(String(stored));
+async function _pictureNow(streamId) {
+    const row = await db.get(`SELECT p.media_url, s.is_nsfw, COALESCE(c.force_nsfw, 0) AS channel_force_nsfw FROM streams s
+        LEFT JOIN channels c ON c.user_id = s.user_id LEFT JOIN rundown_pictures p ON p.stream_id = s.id AND p.status = 'done' WHERE s.id = ?`, [streamId]);
+    if (!row || !row.media_url || Number(row.is_nsfw) || Number(row.channel_force_nsfw)) return null;
+    const url = media.publicUrl(String(row.media_url));
     return url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null;
+}
+async function _episodePicture(d) {
+    if (!(d && d.episode && d.episode.picture_url && d.stream)) return null;
+    try { return await _pictureNow(d.stream.id); } catch { return null; }
 }
 async function _rundownMeta(p, query, page = 1, includeToday = true) {
     const read = require('../rundown/read');
@@ -644,7 +648,9 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
         const title = d.episode ? d.episode.title : `${who}'s stream`;
         const desc = clean((d.episode && (d.episode.logline || d.episode.recap)) || `What ${who} talked about on stream.`, 200);
         const picture = await _episodePicture(d);
-        return { ...base, ...(picture ? { image: picture } : {}), title: `${clean(title, 80)} — ${clean(who, 40)} | The Rundown`, description: desc, canonicalPath: `/rundown/e/${d.stream.id}`, robots: 'noindex,follow',
+        const streamId = d.stream.id;
+        const recheck = picture ? async () => { try { return await _pictureNow(streamId) === picture; } catch { return false; } } : undefined;
+        return { ...base, ...(picture ? { image: picture, recheck } : {}), title: `${clean(title, 80)} — ${clean(who, 40)} | The Rundown`, description: desc, canonicalPath: `/rundown/e/${d.stream.id}`, robots: 'noindex,follow',
             jsonLd: [_breadcrumb([...crumbs, { name: title, url: `/rundown/e/${d.stream.id}` }])] };
     }
     if ((m = p.match(/^\/rundown\/(?:s\/)?([A-Za-z0-9_.-]{1,64})$/))) {
@@ -1604,7 +1610,9 @@ async function middleware(req, res, next) {
         // Check for a changed index.html before trusting the page cache: a cache hit would otherwise
         // skip the check and keep serving pages that point at the previous asset versions.
         _base();
-        const cached = noStore ? null : _cacheGet(key);
+        let cached = noStore ? null : _cacheGet(key);
+        // A kept head whose share image was taken down since (_pictureNow) is built again, never sent.
+        if (cached && cached.recheck && !await cached.recheck()) { _cache.delete(key); cached = null; }
         if (cached) {
             if (!cached.html.includes('"isLiveBroadcast":true') && _train(cached) === cached.train && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
@@ -1626,7 +1634,7 @@ async function middleware(req, res, next) {
         const at = Date.now();
         const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
         const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, train, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) };
+        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, train, recheck: meta.recheck, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) };
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
             // Asked again as it is kept (send may wait): a withdrawal that landed after the read is not undone.
             if (!noStore && ttl > 0 && !(rundownPage && _rundownGeneration !== entry.generation)) _cacheSet(key, entry);

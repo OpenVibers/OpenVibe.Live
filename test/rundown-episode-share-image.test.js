@@ -7,6 +7,8 @@
  *   the NSFW check failing: the generic card, never the picture
  *   a stored address that is not a web address: the generic card
  *   an episode a stranger may not open has no head at all, picture or not
+ *   a kept head (the five-minute page cache) loses the picture at once when the stream or its channel is marked NSFW
+ *   (the admin routes), when the owner remakes it, or when that check fails: never on the next five minutes
  *
  *   node test/rundown-episode-share-image.test.js
  */
@@ -115,6 +117,64 @@ await db.run('UPDATE channels SET force_nsfw = 1 WHERE user_id = ?', [forced]);
     await db.run("UPDATE shares SET audience = 'private' WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(id)]);
     assert.strictEqual(await meta(id), null, 'Only me: no head, no picture');
     console.log('  ✓ a private episode has no head');
+}
+
+// A kept head is asked again: the stream or its channel marked NSFW, or the picture remade, after the page was kept.
+{
+    const express = require('express');
+    const admin = require('../server/admin/routes');
+    const handler = (method, path) => {
+        const layer = admin.stack.find((l) => l.route && l.route.path === path && l.route.methods[method]);
+        assert.ok(layer, `the admin route ${path} exists`);
+        const fns = layer.route.stack.map((x) => x.handle);
+        return (params, body) => new Promise((resolve, reject) => {
+            const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { resolve({ status: this.statusCode, body: b }); return this; } };
+            Promise.resolve(fns[fns.length - 1]({ params, body, user: { id: 1, role: 'admin' } }, res, reject)).catch(reject);
+        });
+    };
+    pages._clearCache();
+    const app = express();
+    app.use(pages.middleware);
+    app.use((req, res) => res.status(404).end('fallback'));
+    const server = await new Promise((r) => { const sv = app.listen(0, '127.0.0.1', () => r(sv)); });
+    // The rendered head names the generic card by its absolute address: read it back as the card's own.
+    const served = async (id) => { const u = ogImage(await (await fetch(`http://127.0.0.1:${server.address().port}/rundown/e/${id}`)).text()); return u && u.endsWith(GENERIC) ? GENERIC : u; };
+    try {
+        // Nothing changed: the kept head is served, with its picture.
+        const kept = await episode(goose, { picture: 'https://openvibe.media/f/rundown-k.jpg' });
+        assert.strictEqual(await served(kept), 'https://openvibe.media/f/rundown-k.jpg');
+        assert.strictEqual(await served(kept), 'https://openvibe.media/f/rundown-k.jpg', 'a kept head whose picture still stands keeps it');
+
+        // An admin marks the ended stream NSFW (PUT /api/admin/streams/:id/nsfw).
+        const marked = await episode(goose, { picture: 'https://openvibe.media/f/rundown-m.jpg' });
+        assert.strictEqual(await served(marked), 'https://openvibe.media/f/rundown-m.jpg', 'kept with its picture');
+        assert.strictEqual((await handler('put', '/streams/:id/nsfw')({ id: String(marked) }, { is_nsfw: true })).status, 200);
+        assert.strictEqual(await served(marked), GENERIC, 'a stream marked NSFW after its head was kept loses the picture at once');
+
+        // An admin forces the channel NSFW (PUT /api/admin/channels/:id/force-nsfw).
+        const chanUser = await mk('latechan');
+        const chanEp = await episode(chanUser, { picture: 'https://openvibe.media/f/rundown-lc.jpg' });
+        assert.strictEqual(await served(chanEp), 'https://openvibe.media/f/rundown-lc.jpg', 'kept with its picture');
+        const channelId = (await db.get('SELECT id FROM channels WHERE user_id = ?', [chanUser])).id;
+        assert.strictEqual((await handler('put', '/channels/:id/force-nsfw')({ id: String(channelId) }, { force: true })).status, 200);
+        assert.strictEqual(await served(chanEp), GENERIC, 'a channel forced NSFW after the head was kept loses the picture at once');
+
+        // The owner remakes the picture (it was wrong): the old one is not the share image while the new one is made.
+        const remade = await episode(goose, { picture: 'https://openvibe.media/f/rundown-r.jpg' });
+        assert.strictEqual(await served(remade), 'https://openvibe.media/f/rundown-r.jpg', 'kept with its picture');
+        assert.strictEqual((await require('../server/rundown/pictures').remake(remade)).status, 'pending');
+        assert.strictEqual(await served(remade), GENERIC, 'a remade picture is not the share image of the kept head');
+
+        // The check failing on a kept head is not read as "still shown".
+        const failing = await episode(goose, { picture: 'https://openvibe.media/f/rundown-ff.jpg' });
+        assert.strictEqual(await served(failing), 'https://openvibe.media/f/rundown-ff.jpg', 'kept with its picture');
+        const get = db.get;
+        db.get = async (sql, params) => (/rundown_pictures/.test(sql) && /force_nsfw/.test(sql) ? Promise.reject(new Error('db down')) : get.call(db, sql, params));
+        try {
+            assert.strictEqual(await served(failing), GENERIC, 'a failed check on a kept head keeps the generic card');
+        } finally { db.get = get; }
+    } finally { server.close(); pages._clearCache(); }
+    console.log('  ✓ a kept head loses the picture when it is taken down');
 }
 
 console.log('rundown-episode-share-image: ok');
