@@ -222,7 +222,9 @@ class MediaQueue {
                     else throw e;
                 }
                 if (charged) {
-                    await wallet.credit(r.user_id, r.cost, `Refund: ${r.title || 'media request'}`, `live:media_refund:${r.id}`);
+                    // A refund the wallet did not make (the account unlinked meanwhile) waits for the next run.
+                    const credited = await wallet.credit(r.user_id, r.cost, `Refund: ${r.title || 'media request'}`, `live:media_refund:${r.id}`);
+                    if (!credited) throw new Error('the refund found no linked OpenCoins wallet');
                 }
                 await db.updateMediaRequest(r.id, { charge_state: null, refunded: charged ? 1 : 0, status: 'failed', last_error: r.last_error || 'The OpenCoins charge could not be confirmed' });
                 settled++;
@@ -503,19 +505,10 @@ class MediaQueue {
     }
 
     async startNext(streamerId) {
-        const active = await db.getActiveMediaRequestByStreamer(streamerId);
-        if (active) return active;
-
-        const next = await db.getNextPendingMediaRequest(streamerId);
-        if (!next) return null;
-
-        await db.updateMediaRequest(next.id, {
-            status: 'playing',
-            started_at: new Date().toISOString(),
-        });
-        await db.renormalizePendingMediaRequestPositions(streamerId);
-
-        const request = await db.getMediaRequestById(next.id);
+        // The check and the start are one locked step (db.claimNextMediaRequest): of two starts at once, one starts a
+        // request and the other answers with that same request, so the channel never has two playing.
+        const { request, started } = await db.claimNextMediaRequest(streamerId);
+        if (!started) return request;
 
         // Ensure stream URL is extracted before playing
         if (!request.stream_url || request.download_status !== 'ready') {
@@ -535,13 +528,9 @@ class MediaQueue {
         const active = await db.getActiveMediaRequestByStreamer(streamerId);
         if (!active) return null;
 
-        await db.updateMediaRequest(active.id, {
-            status,
-            ended_at: new Date().toISOString(),
-            playback_position: 0,
-        });
-
-        const ended = await db.getMediaRequestById(active.id);
+        // Only while it still plays: a skip or a second advance that ended it meanwhile keeps its label and end time.
+        const ended = await db.finishPlayingMediaRequest(active.id, status, new Date().toISOString());
+        if (!ended) return null;
         await db.renormalizePendingMediaRequestPositions(streamerId);
         this.broadcastQueueUpdate(streamerId);
         return ended;
@@ -553,18 +542,17 @@ class MediaQueue {
     }
 
     async skip(streamerId, requestId) {
-        const request = await db.getMediaRequestByStreamerAndId(streamerId, requestId);
-        if (!request) throw new Error('Request not found');
-
-        const nextStatus = request.status === 'playing' ? 'skipped' : 'removed';
-        await db.updateMediaRequest(request.id, {
-            status: nextStatus,
-            ended_at: new Date().toISOString(),
-            playback_position: 0,
-        });
+        // Only a queued or playing request leaves the queue, decided in the write itself. One that already ended keeps
+        // its status and end time, also when another skip or an advance ended it between our read and our write.
+        const ended = await db.endOpenMediaRequest(streamerId, requestId, new Date().toISOString());
+        if (!ended) {
+            const request = await db.getMediaRequestByStreamerAndId(streamerId, requestId);
+            if (!request) throw new Error('Request not found');
+            return request;
+        }
         await db.renormalizePendingMediaRequestPositions(streamerId);
         this.broadcastQueueUpdate(streamerId);
-        return await db.getMediaRequestById(request.id);
+        return ended;
     }
 
     /**
@@ -600,18 +588,23 @@ class MediaQueue {
                     return n;
                 });
             } else {
-                // Idempotent per request id, so a double-refund is a no-op server-side.
-                require('../monetization/wallet-client')
-                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`)
-                    .catch((e) => console.warn('[MediaQueue] wallet refund failed:', e.message));
+                // Keyed by the request id, so a retry after a failed or lost answer credits once.
+                // No answer, a refusal or an unlinked account (null) is not a refund: the row stays
+                // unrefunded and the streamer's Refund works again once the wallet answers.
+                const credited = await require('../monetization/wallet-client')
+                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`);
+                if (!credited) {
+                    console.warn(`[MediaQueue] refund of request ${request.id} not made: no linked OpenCoins wallet`);
+                    return 0;
+                }
             }
         } catch (e) {
             console.warn('[MediaQueue] refund failed:', e.message);
             return 0;
         }
-        await db.updateMediaRequest(requestId, { refunded: 1 });
-
-        return amount;
+        // Two refunds at once both credit the one key (one effect); only the one that marks the row reports the amount.
+        const marked = await db.run('UPDATE media_requests SET refunded = 1 WHERE id = ? AND COALESCE(refunded, 0) = 0', [requestId]);
+        return marked && Number(marked.changes) === 1 ? amount : 0;
     }
 
     /**

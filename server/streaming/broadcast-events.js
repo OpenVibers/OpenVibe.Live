@@ -14,6 +14,25 @@ function broadcastKey(stream) {
     const id = positive(stream && stream.broadcast_id) ?? positive(stream && stream.id);
     return id == null ? null : `s:${id}`;
 }
+/** The durable chain key to stamp on a forwarded event (Chat attaches replay to the broadcast), else null. */
+function chainIdOf(stream) {
+    const id = stream && Number(stream.broadcast_id);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+/**
+ * The switch for stamping that key: off unless LIVE_CHAT_EVENT_CHAIN=1. Chat refuses any frame field
+ * outside its list, so a stamped frame is dropped ("Invalid stream event") until Chat accepts
+ * broadcast_id (OpenVibe.Chat #955) and is deployed. Read per call so turning it on needs no code change.
+ */
+function chainStampOn(env = process.env) { return env.LIVE_CHAT_EVENT_CHAIN === '1'; }
+/** The `stream-event` frame forwarded to Chat; carries broadcast_id only when the switch is on and the key is resolved. */
+function chatFrame(stream, event, env = process.env) {
+    const frame = { type: 'stream-event', ...event };
+    delete frame.broadcast_id;
+    const chainId = chainStampOn(env) ? chainIdOf(stream) : null;
+    if (chainId) frame.broadcast_id = chainId;
+    return frame;
+}
 const ORIENTATIONS = new Set(['portrait', 'landscape']);
 const SOURCES = new Set(['camera', 'screen', 'audio', 'app']);
 const FIELDS = ['kind', 'name', 'device', 'from_device', 'to_device', 'orientation', 'from_source', 'to_source', 'gap_s', 'timestamp'];
@@ -88,4 +107,4 @@ function allow(streamId, kind, now = Date.now()) {
 }
 function _reset() { last.clear(); }
 
-module.exports = { KINDS, DEVICES, ORIENTATIONS, SOURCES, FIELDS, LIMIT_MS, broadcastKey, normalize, allow, _reset };
+module.exports = { KINDS, DEVICES, ORIENTATIONS, SOURCES, FIELDS, LIMIT_MS, broadcastKey, chainIdOf, chainStampOn, chatFrame, normalize, allow, _reset };
