@@ -4281,6 +4281,29 @@ async function renormalizePendingMediaRequestPositions(streamerId) {
     });
 }
 
+// Starting a channel's next media request runs under one advisory transaction lock per streamer, so two starts that
+// arrive together (two /media/start presses, a skip beside the player's auto-advance) see each other: the first marks a
+// request playing, the second finds it and gets that same request back instead of starting the next one too.
+// → { request, started }: started is true only for the call that moved a pending request to playing.
+async function claimNextMediaRequest(streamerId) {
+    return await getDb().tx(async () => {
+        await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`live.media-queue:streamer:${Number(streamerId)}`]);
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const active = await getActiveMediaRequestByStreamer(streamerId);
+            if (active) return { request: active, started: false };
+            const next = await getNextPendingMediaRequest(streamerId);
+            if (!next) return { request: null, started: false };
+            // Only a row that is still pending: one removed a moment ago is passed over for the one after it.
+            const res = await run(`UPDATE media_requests SET status = 'playing', started_at = ? WHERE id = ? AND status = 'pending'`,
+                [new Date().toISOString(), next.id]);
+            if (!res.changes) continue;
+            await renormalizePendingMediaRequestPositions(streamerId);
+            return { request: await getMediaRequestById(next.id), started: true };
+        }
+        return { request: (await getActiveMediaRequestByStreamer(streamerId)) || null, started: false };
+    });
+}
+
 // ── Comments ─────────────────────────────────────────────────
 // VOD/clip comments are OpenVibe.Community threads (server/comments-client.js). The `comments`
 // table is read-only: the one-time import (OpenVibe.Community scripts/import-live-comments.js)
@@ -5043,6 +5066,7 @@ module.exports = {
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,
     findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, finishPlayingMediaRequest,
     renormalizePendingMediaRequestPositions,
+    claimNextMediaRequest,
     // Bans
     isUserBanned, isIpBanned, getIpBan, invalidateIpBanCache, forgiveBan,
     getAiChatbotConfig, upsertAiChatbotConfig,
