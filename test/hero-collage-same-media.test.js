@@ -18,12 +18,15 @@ const ctx = {
     renderHeroBackground(media, moments) { backgrounds.push({ media, moments }); },
     renderHeroCollage(media) { drawn++; collageHasCards = !!media.length; collages.push(media); },
     document: { querySelector: () => (collageHasCards ? {} : null) },
+    setTimeout() { return 0; }, clearTimeout() {},   // the AI moments' deadlines (none among these pictures)
 };
 vm.createContext(ctx);
 vm.runInContext(src.slice(start, end), ctx);
-const render = (d, cached) => vm.runInContext('_renderHeroData', ctx)(d, cached);
+// _renderHeroData(data, at, ask, cached): a kept copy is drawn with cached = true.
+const render = (d, cached) => vm.runInContext('_renderHeroData', ctx)(d, undefined, undefined, cached);
 const media = [{ kind: 'live', thumbnail: 'https://a.example/1.jpg', href: '/@a' }];
-const moment = { kind: 'moment', href: '/v/1?t=42', thumbnail: '/data/ai-moments/hero/fixture.jpg' };
+// A moment still within its deadline (expires_in, main's #1734): even so, a kept copy does not paint it.
+const moment = { kind: 'moment', href: '/v/1?t=42', thumbnail: '/data/ai-moments/hero/fixture.jpg', expires_in: 600_000 };
 render({ media: [moment, ...media], moments: [moment] }, true);
 assert.strictEqual(drawn, 1, 'the cached copy draws the ordinary collage');
 assert.equal(collages[0].length, 1, 'warm storage cannot repaint a possibly retired frame');
@@ -44,6 +47,23 @@ assert.equal(backgrounds.at(-1).moments[0].thumbnail, moment.thumbnail);
 render({ media: [], moments: [] });
 assert.equal(collages.at(-1).length, 0, 'a fresh empty response clears the previous tiles');
 assert.equal(backgrounds.at(-1).moments.length, 0);
+// A new visit withholds the earlier answer's AI frames (_withholdHeroCollageMoments), and that answer's deadline timers
+// (main's #1734) go with them: a retire firing later would draw its other moments again before this visit's answer.
+{
+    const timers = [];
+    ctx.setTimeout = (fn) => timers.push(fn);   // the id is its place + 1
+    ctx.clearTimeout = (id) => { if (id) timers[id - 1] = null; };
+    ctx._heroRenewMoments = () => {};   // the renew a minute before the deadline (not in this slice)
+    const later = { ...moment, href: '/v/2?t=7', thumbnail: '/data/ai-moments/hero/later.jpg', expires_in: 1_200_000 };
+    render({ media: [moment, later, ...media], moments: [moment, later] });
+    assert.ok(collages.at(-1).some((m) => m.kind === 'moment') && timers.some(Boolean), 'a fresh answer paints its moments and their deadlines');
+    vm.runInContext('_withholdHeroCollageMoments', ctx)();
+    assert.ok(!collages.at(-1).some((m) => m.kind === 'moment'), 'the next visit takes the frames out of the collage');
+    const drawnBefore = collages.length;
+    for (const fn of timers.filter(Boolean)) fn();
+    assert.equal(collages.length, drawnBefore, 'no deadline timer of the earlier answer is left to draw its moments again');
+    ctx.setTimeout = () => 0; ctx.clearTimeout = () => {};
+}
 const pulseStart = src.indexOf('async function loadHomePulse()');
 const pulseEnd = src.indexOf('function _renderHomePulse(', pulseStart);
 const renders = [];

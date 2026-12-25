@@ -31,7 +31,9 @@ global.fetch = (url, args) => {
 
 async function main() {
     const bytes = await sharp({create:{width:160,height:90,channels:3,background:'#ad7060'}}).jpeg().toBuffer();
-    const stream = {id:1, started_at:'2026-12-20 10:00:00'};
+    // Main's #1734: a hero moment carries when its stream ended, and is shown only within the freshness policy's 48 hours.
+    const sqlTime = ms => new Date(ms).toISOString().replace('T',' ').slice(0,19);
+    const stream = {id:1, started_at:sqlTime(Date.now() - 3 * 3600_000), ended_at:sqlTime(Date.now() - 3600_000), is_live:0};
     const vod = {id:17, stream_id:1, user_id:5, username:'fixture', title:'Catch the flying ball',
         duration_seconds:200, playback_url:'/v/clip.mp4', visibility:'public', status:'ready'};
     let present = true, allowed = true, extract = true, retireDuringExtraction = false, writes = 0;
@@ -45,6 +47,8 @@ async function main() {
     db.getState = async k => state.get(k);
     db.setState = async (k, v) => { state.set(k,v); };
     db.isAiDerivationEnabled = db.isAiDerivationEnabledStrict = async id => (allowed && id === vod.user_id) || (secondVod !== null && id === secondVod.user_id);
+    // The readers' own opt-out read (home/routes.js heroMomentPicks) follows the same switch.
+    db.getChannelsByUserIds = async ids => Object.fromEntries(await Promise.all(ids.map(async id => [id, {ai_derivation_enabled: await db.isAiDerivationEnabledStrict(Number(id)) ? 1 : 0}])));
     // Main's #1790: a hero moment shows only while Media confirms its recording public now (publicMomentOwner: Live's
     // stream_history binding, then Media's rundownSourceAuthority). The proof follows the same VOD state as getVod.
     db.get = async (sql, params = []) => sql.includes('stream_history h')
@@ -81,7 +85,11 @@ async function main() {
     history.partForVod = async () => null;
     policy.siteActivity = async () => ({});
     policy.latestStreamForUser = async () => stream;
-    policy.classifySource = () => ({ok:true});
+    // Fresh footage, with its stream's end as the verdict says it (main's #1734 stamps it on the moment).
+    policy.classifySource = ({stream: st} = {}) => {
+        const e = st && st.ended_at != null ? (typeof st.ended_at === 'number' ? st.ended_at : Date.parse(String(st.ended_at).replace(' ','T') + 'Z')) : null;
+        return {ok:true, archival:false, endedAt:e, capturedAt:null, ageHours:1};
+    };
     registry.usedReason = registry.isUsed = async () => false;
     registry.usedOffsets = async () => [];
     registry.record = async () => {};
@@ -213,6 +221,9 @@ async function main() {
             ['VOD shared with named people only', () => { sharedWithPeople = true; }, () => { sharedWithPeople = false; }],
             ['JPEG file goes missing', () => fs.unlinkSync(photoFile), () => fs.writeFileSync(photoFile, bytes)],
         ]) {
+            // The job confirms the stored set between runs (every five minutes): main's #1734 lease (at most 15 minutes
+            // past the last confirmation) is renewed while the frame is available, before this case's clock jumps.
+            await job.tick({clip:false});
             unavailable();
             try {
                 const previousBuilds = builds;
@@ -227,7 +238,9 @@ async function main() {
         secondVod = {...vod, id:18, user_id:6};
         const second = require('../server/ai/moment-frames').storeHeroFrame(secondVod.id, photoFile);
         const batch = JSON.parse(goodBatch);
-        batch.moments.push({...batch.moments[0], vodId:secondVod.id, thumbnail:second});
+        // Both confirmed now (freshUntil, main's #1734), each with its own channel, as the job stores them.
+        batch.moments[0].freshUntil = Date.now() + 15 * 60_000;
+        batch.moments.push({...batch.moments[0], vodId:secondVod.id, userId:secondVod.user_id, thumbnail:second});
         state.set('home_hero_moments', JSON.stringify(batch));
         allowed = false;
         await check('warm: a healthy sibling survives instead of the retired first frame', second, [replacement.thumbnail]);

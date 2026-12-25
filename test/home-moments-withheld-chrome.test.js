@@ -101,10 +101,12 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html' }); res.end(page);
 });
 
-const A = { title: 'Pick A', thumbnail: '/frame-a.png', href: '/vod/17?t=42', username: 'alex', display_name: 'Alex' };
-const B = { title: 'Pick B', thumbnail: '/frame-b.png', href: '/vod/18?t=9', username: 'sam', display_name: 'Sam' };
+// Each pick may be shown for ten more minutes (expires_in, main's #1734): within its deadline, so only the withholding
+// rules here decide whether it paints.
+const A = { title: 'Pick A', thumbnail: '/frame-a.png', href: '/vod/17?t=42', username: 'alex', display_name: 'Alex', expires_in: 600_000 };
+const B = { title: 'Pick B', thumbnail: '/frame-b.png', href: '/vod/18?t=9', username: 'sam', display_name: 'Sam', expires_in: 600_000 };
 const vod = { kind: 'vod', title: 'A VOD', thumbnail: '/frame-v.png', href: '/vod/30' };
-const moment = (m) => ({ kind: 'moment', title: m.title, thumbnail: m.thumbnail, href: m.href });
+const moment = (m) => ({ kind: 'moment', title: m.title, thumbnail: m.thumbnail, href: m.href, expires_in: m.expires_in });
 
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
@@ -123,7 +125,8 @@ const moment = (m) => ({ kind: 'moment', title: m.title, thumbnail: m.thumbnail,
                     const pulse = async () => p.evaluate(`(() => { const run = loadHomePulse(); const i = window.__pending.length - 1; (window.__runs = window.__runs || [])[i] = run; return i; })()`);
                     const answer = (i, body) => p.evaluate(`(async () => { window.__pending[${i}].resolve(${JSON.stringify(body)}); await window.__runs[${i}]; })()`);
                     const fail = (i) => p.evaluate(`(async () => { window.__pending[${i}].reject(new Error('offline')); await window.__runs[${i}]; })()`);
-                    const hero = (data, cached) => p.evaluate(`_renderHeroData(${JSON.stringify(data)}, ${cached ? 'true' : 'false'})`);
+                    // _renderHeroData(data, at, ask, cached): a kept copy is drawn with cached = true.
+                    const hero = (data, cached) => p.evaluate(`_renderHeroData(${JSON.stringify(data)}, undefined, undefined, ${cached ? 'true' : 'false'})`);
                     const withholdHero = () => p.evaluate('_withholdHeroCollageMoments()');
                     const keep = (d, at) => p.evaluate(`localStorage.setItem(_swrKey('/home/pulse'), JSON.stringify({ v: _SWR_SCHEMA, at: ${at}, d: ${JSON.stringify(d)} }))`);
 
@@ -183,6 +186,15 @@ const moment = (m) => ({ kind: 'moment', title: m.title, thumbnail: m.thumbnail,
                     assert.deepStrictEqual((await state()).visiblePictures, [B.thumbnail], label + ' the newer reply draws');
                     assert.equal(await p.evaluate("JSON.parse(localStorage.getItem(_swrKey('/home/pulse'))).d.moments[0].href"), B.href,
                         label + ' the older reply did not overwrite the kept copy');
+                    // A pick's deadline (main's #1734 redraw, _pulseAtDeadline) while a newer request is still out: the
+                    // picks left are drawn again, but stay withheld (no picture, no name) until that request answers.
+                    const out = await pulse();
+                    await p.evaluate(`_renderHomePulse(_pulseAtDeadline(${JSON.stringify({ moments: [B] })}, _homePulseRequest - 1))`);
+                    s = await state();
+                    assert.deepStrictEqual(s.visiblePictures, [], label + ' deadline, newer request out: the pick left shows no picture');
+                    assert.ok(s.picks.every((x) => !x.who), label + ' deadline, newer request out: nor a name');
+                    await answer(out, { moments: [B] });
+                    assert.deepStrictEqual((await state()).visiblePictures, [B.thumbnail], label + ' and the newer answer shows it again');
 
                     // Cold with a kept copy (fresh, then expired, then missing) and a failed request: no kept pick paints.
                     for (const [what, at] of [['kept', 'Date.now()'], ['expired', '0'], ['missing', null]]) {
