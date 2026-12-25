@@ -4880,6 +4880,10 @@ async function updateDonationGoal(id, userId, fields) {
     params.push(id, userId);
     return await run(`UPDATE donation_goals SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
 }
+async function countDonationGoalsUsingImage(url) {
+    const r = await get('SELECT COUNT(*) AS n FROM donation_goals WHERE image_url = ?', [url]);
+    return Number(r ? r.n : 0);
+}
 async function deleteDonationGoal(id, userId) { return await run('DELETE FROM donation_goals WHERE id = ? AND user_id = ?', [id, userId]); }
 // Apply an amount to a specific goal; flips it reached (with reached_at) when the
 // target is hit. Returns { goal, reached }.
@@ -4909,7 +4913,7 @@ module.exports = {
     getTimelineSpeechUpTo,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
-    createDonationGoal, updateDonationGoal, deleteDonationGoal, addToDonationGoal,
+    createDonationGoal, updateDonationGoal, deleteDonationGoal, countDonationGoalsUsingImage, addToDonationGoal,
     // Users
     getUserById, getChannelIdentity, getUserByUsername, getUserByStreamKey, createUser, getOrCreateAnonGameUser,
     // Managed Streams
