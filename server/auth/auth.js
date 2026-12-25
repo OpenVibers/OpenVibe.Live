@@ -225,6 +225,15 @@ function apiTokenAllows(req, scopes) {
 }
 
 /**
+ * The Network access token this request was signed in with: the one credential requireAuth (or optionalAuth) verified
+ * and resolved to req.user. A route that calls Network as the person forwards this and nothing else, never a token it
+ * reads again from the headers itself: the headers can carry a second credential (another person's cookie beside a
+ * header in another case, or the other way round) that was never checked here.
+ */
+const verifiedTokens = new WeakMap();
+const verifiedNetworkToken = (req) => (req && verifiedTokens.get(req)) || null;
+
+/**
  * Express middleware — requires valid openvibe.network JWT or API token
  * Resolves to local user via linked_accounts (auto-creates if needed).
  */
@@ -265,6 +274,7 @@ async function requireAuth(req, res, next) {
 
     req.user = user;
     req.authSource = 'network';
+    verifiedTokens.set(req, token);
     next();
 }
 
@@ -287,6 +297,7 @@ async function optionalAuth(req, res, next) {
                 if (user && !user.is_banned) {
                     req.user = user;
                     req.authSource = 'network';
+                    verifiedTokens.set(req, token);
                 }
             }
         }
@@ -438,6 +449,7 @@ module.exports = {
     startNetworkKeys,
     requireAuth,
     optionalAuth,
+    verifiedNetworkToken,
     requireAdmin,
     requireStaff,
     requireStreamer,
