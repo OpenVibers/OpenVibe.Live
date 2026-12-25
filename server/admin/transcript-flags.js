@@ -3,10 +3,10 @@
  * Flagged speech (plan §AD.11 item 3): a transcribed window whose words read as one of OpenVibe.AI's hard-floor lines.
  * AI delivers the window flagged (output.floor { rule }) instead of dropping it; media-analysis.js records it here and
  * staff review the queue (migration 0043, transcript_flags). Never the words: the recording and the second, so staff
- * open it there and judge what they hear. Each row says why it is there (migration 0085, reason): 'speech' for such a
+ * open it there and judge what they hear. Each row says why it is there (migration 0087, reason): 'speech' for such a
  * window, 'summary' when the model refused to summarise the recording (holdSummary; no second, start_sec -1): Live
  * holds that overview back from the public pages and staff decide. A VOD's or clip's summary review is held on its AI
- * state row first (migration 0086, bound to the analysis generation that owns the row) and its queue row is keyed by
+ * state row first (migration 0088, bound to the analysis generation that owns the row) and its queue row is keyed by
  * that review ('<kind>:<id>#<review>'): a replay of the same content is the same row, a clip trimmed in place gets a
  * row of its own, and a queue write that failed is written later from the hold (repairSummaryReviews). `current` says
  * whether the recording still holds that review (false once it was replaced).

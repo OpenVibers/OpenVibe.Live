@@ -1,7 +1,7 @@
 'use strict';
 // Refused transcript summaries stay in moderator review (plan new 174): when OpenVibe.AI's model refuses to summarise a
 // recording (hard floor, policy.floor_refused), media.analyze falls back to an overview that quotes the transcript.
-// Live never publishes that one: it holds the overview on the recording's AI state row (migration 0086), bound to the
+// Live never publishes that one: it holds the overview on the recording's AI state row (migration 0088), bound to the
 // analysis generation that owns the row, and queues the recording for the moderators (transcript_flags, reason
 // 'summary'). The transcript is stored and retried on its own. An ordinary summary and a valid extractive fallback are
 // published as before.

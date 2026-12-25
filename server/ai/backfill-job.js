@@ -73,7 +73,7 @@ async function tick() {
     try {
         let anyLive = false;
         try { anyLive = ((db.getLiveStreams && await db.getLiveStreams()) || []).length > 0; } catch { /* */ }
-        // A refused summary is held on its AI state row (migration 0086); a queue row its analysis could not write is
+        // A refused summary is held on its AI state row (migration 0088); a queue row its analysis could not write is
         // written here, from the hold, without analysing anything again.
         try { await require('../admin/transcript-flags').repairSummaryReviews(20); } catch (e) { console.warn('[AI backfill] summary review queue:', e.message); }
         if (remote.enabled()) {

@@ -346,6 +346,20 @@ const run = (over = {}) => ({ id: 'run_01JAB2C3D4E5F6G7H8J9K0MNPA', status: 'suc
             global.fetch = async () => { throw new TypeError('fetch failed'); };
             im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2c' });
             assert.deepStrictEqual([im.code, im.in_flight], ['ai.connection_lost', true], 'unknown is never read as nothing sent');
+            // #1612 merged with AI-ROUTE-02: a held run's payer (onSettled) reads "sent" by the same rule. A connection
+            // never made cost nothing (its hold is given back); a broken one, a timeout or no cause keeps the hold.
+            const settledBy = async (fail) => {
+                global.fetch = async () => { throw fail(); };
+                let got = null;
+                const r = await svc.structured('live.viewers.plan', { x: 1 }, { idempotencyKey: `k-held-${Math.random()}`, maxCostUsd: 0.01, onSettled: (_r, s) => { got = s; } });
+                assert.strictEqual(r, null);
+                return got;
+            };
+            assert.deepStrictEqual(await settledBy(() => cause('ECONNREFUSED')), { known: true, cost: 0 }, 'a connection never made was never billed');
+            assert.deepStrictEqual(await settledBy(() => cause('ENOTFOUND')), { known: true, cost: 0 });
+            assert.deepStrictEqual(await settledBy(() => cause('ECONNRESET')), { known: false }, 'a reset may have reached AI: the cost is unknown');
+            assert.deepStrictEqual(await settledBy(() => new TypeError('fetch failed')), { known: false }, 'no cause is not proof nothing went out');
+            assert.deepStrictEqual(await settledBy(() => new DOMException('The operation was aborted due to timeout', 'TimeoutError')), { known: false });
             global.fetch = origFetch;
             // A gateway's 5xx (no AI code) and a 2xx that cannot be read are in flight too: the same key gets the run back.
             script.next.push({ status: 502, body: null });

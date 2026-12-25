@@ -241,7 +241,11 @@ async function episodesOut(rows, voter) {
 
 // The columns are qualified: the audience joins bring a second table with the same names.
 const SEGMENT_COLS = 's.id, s.stream_id, s.user_id, s.topic_id, s.start_sec, s.title, s.what, s.take, s.quip, s.score, s.quotes_json, s.mentions, s.vod_id, s.said_at';
-const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.status = \'done\') AS picture_url';
+// The episode's own finished picture. A remake (or a retry after it) puts the row back to pending but keeps the last
+// stored picture, which stays shown until the new one replaces it; words that cannot be pictured show none. It is cut
+// from the stream's frames, so an NSFW stream or channel gets none, as with its thumbnail (thumbnailsFor).
+const EPISODE_COLS = 'r.stream_id, r.user_id, r.title, r.logline, r.recap, r.chapters_json, r.vod_id, r.minutes, r.aired_at, (SELECT p.media_url FROM rundown_pictures p WHERE p.stream_id = r.stream_id AND p.media_url IS NOT NULL AND p.status <> \'refused\''
+    + ' AND NOT EXISTS (SELECT 1 FROM streams st LEFT JOIN channels ch ON ch.user_id = st.user_id WHERE st.id = r.stream_id AND (COALESCE(st.is_nsfw, 0) <> 0 OR COALESCE(ch.force_nsfw, 0) <> 0))) AS picture_url';
 
 async function onAir() {
     const rows = await db.all(`SELECT s.id AS stream_id, s.user_id, s.title AS stream_title, s.is_nsfw, s.thumbnail_url,

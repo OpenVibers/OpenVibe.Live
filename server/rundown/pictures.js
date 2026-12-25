@@ -659,7 +659,7 @@ async function tick({ force = false, streamId = null } = {}) {
         if (!up) return { processed: 0 };
         // Claimed by moving its due time: the picture stays 'done' (and shown) while its art is asked for.
         const token = crypto.randomBytes(9).toString('hex');
-        const claimed = await db.run('UPDATE rundown_pictures SET claim_token = ?, next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND next_attempt_at = ?',
+        const claimed = await db.run("UPDATE rundown_pictures SET claim_token = ?, next_attempt_at = ?, updated_at = ov_now() WHERE stream_id = ? AND status = 'done' AND next_attempt_at = ?",
             [token, plus(CLAIM_MS), up.stream_id, up.next_attempt_at]);
         if (!Number(claimed && claimed.changes)) return { processed: 0 };
         return { processed: 1, upgrade: true, ...await process({ ...up, claim_token: token }, { upgrade: true }) };

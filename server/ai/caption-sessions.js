@@ -65,7 +65,10 @@ function wavBuffer(pcm) {
 
 function createCaptionSessions(opts) {
     const o = opts || {};
-    const transcribeDetailed = o.transcribeDetailed || ((file, t) => require('./transcribe').transcribeWavDetailed(file, { live: true, language: (t && t.language) || 'en' }));
+    // The session key is the stream id (broadcast-server.js): it is the stream's turn on the live lane, shared with the
+    // rolling transcript of the same stream, so one stream never holds two live decodes at once (12-19). Each window
+    // decodes in the session's channel language (plan 67).
+    const transcribeDetailed = o.transcribeDetailed || ((file, t) => require('./transcribe').transcribeWavDetailed(file, { live: true, streamKey: t && t.key, language: (t && t.language) || 'en' }));
     const languageFor = o.languageFor || ((owner) => require('./transcribe').speechLanguage(owner));
     const windowMs = o.windowMs > 0 ? o.windowMs : DEFAULT_WINDOW_MS;
     const windowSamples = Math.round(SAMPLE_RATE * windowMs / 1000);
@@ -135,7 +138,7 @@ function createCaptionSessions(opts) {
                     fs.mkdirSync(dir, { recursive: true });
                     file = path.join(dir, `${safeKey(key)}-s${s.id}-${job.n}.wav`);
                     fs.writeFileSync(file, wavBuffer(job.pcm));
-                    const r = await transcribeDetailed(file, { language });
+                    const r = await transcribeDetailed(file, { language, key });
                     const said = r && verifiedLang(r.language);   // what the runner decoded in, not what was asked
                     const engineMs = Date.now() - began;
                     s.stats.windowsDone++;
