@@ -362,8 +362,8 @@ function _accountWithin(read) {
 async function _channelAccount(username, identity) {
     const { ch, user } = await _accountWithin(async () => {
         const ch = await (identity ? db.getPublicChannelByUserId(identity.userId) : db.getChannelByUsername(username)) || null;
-        const id = identity ? identity.userId : ch ? ch.user_id : (await db.getUserByUsername(username) || {}).id;
-        const user = id == null ? null : await db.getUserById(id) || null;
+        // With no channel row the account row comes straight from its name (one read, not that and then its id again).
+        const user = await (identity || ch ? db.getUserById(identity ? identity.userId : ch.user_id) : db.getUserByUsername(username)) || null;
         return { ch, user };
     });
     if (identity && (!user || user.username.toLowerCase() !== username.toLowerCase()
