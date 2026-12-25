@@ -70,6 +70,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
     const calls = { switched: [], toasts: [] };
     const ticks = [];
     const els = {};
+    const active = { localStream: stream, streamData: { title: 'Test' } };
     const g = {
         window: { matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {}, innerHeight: 900 },
         document: {
@@ -81,7 +82,8 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
         setInterval: (fn) => { ticks.push(fn); return 1; },
         navigator: {}, location: { origin: 'https://openvibe.live' },
         broadcastState: { activeStreamId: 7, settings: { screenShare } },
-        getActiveStreamState: () => ({ localStream: stream, streamData: { title: 'Test' } }),
+        // One state per stream, as broadcast.js keeps it (the studio's Mic and Camera switches live on it).
+        getActiveStreamState: () => active,
         toast: (msg, kind) => calls.toasts.push([kind || 'info', msg]),
         _enumerateBroadcastVideoInputs: async () => cameras,
         _switchActiveCamera: async (id) => { calls.switched.push(id); },
