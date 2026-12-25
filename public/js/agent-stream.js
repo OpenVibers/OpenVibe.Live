@@ -250,7 +250,7 @@
                     recording.hidden = false;
                 } else recording.hidden = true;
             }
-            renderHighlights(stream, data.can_clip !== false);
+            renderHighlights(stream, !!data.can_clip);
             chaptersFor = stream.id;
         } catch { section.hidden = true; }
     }
@@ -261,8 +261,9 @@
         return `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${String(sec).padStart(2, '0')}`;
     }
 
-    // The server says whether this viewer may clip (a private or unlisted stream: its owner and staff only).
-    function renderHighlights(stream, canClip) {
+    // A private or unlisted stream is clipped by its owner only (the server refuses anyone else): guests see no Clip it.
+    // The server says whether this viewer may (can_clip, the rule of the clip route itself).
+    function renderHighlights(stream, mayClip) {
         const wrap = $('agent-highlights');
         const list = $('agent-highlight-list');
         if (!wrap || !list) return;
@@ -271,7 +272,7 @@
         const finalPassed = passed.length && (!steps.length || steps[steps.length - 1].status === 'passed') ? passed[passed.length - 1] : null;
         const wanted = [...failed, ...(finalPassed ? [finalPassed] : [])];
         list.replaceChildren();
-        if (!wanted.length || !stream.vod_id || !canClip) { wrap.hidden = true; return; }
+        if (!wanted.length || !stream.vod_id) { wrap.hidden = true; return; }
         wrap.hidden = false;
         wanted.forEach((step) => {
             const row = document.createElement('div');
@@ -305,7 +306,8 @@
                     button.textContent = (err && err.message) || 'Try again';
                 }
             });
-            row.append(badge, title, button);
+            row.append(badge, title);
+            if (mayClip) row.append(button);
             list.appendChild(row);
         });
     }

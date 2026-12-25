@@ -182,7 +182,7 @@ function viewVia(row, isOwner, previous) {
     return row.visibility === 'unlisted' ? 'link' : 'share';
 }
 
-// Who may clip a private or unlisted stream: its owner and staff (service.clipClosedTo; POST /api/vods/clips asks the same).
+// Who may clip a private or unlisted stream: its owner only (service.clipClosedTo; POST /api/vods/clips asks the same).
 const clipClosedTo = (row, viewer) => service.clipClosedTo(row, viewer);
 
 async function watchable(req, row) {
@@ -831,15 +831,16 @@ router.get('/:id/chapters', auth.viewer, async (req, res) => {
 });
 
 // One tap: a failed step, or the final passed one, becomes a clip through Media's own clip tools. Only a signed-in
-// viewer who may watch the recording can ask (on a private or unlisted stream only the owner and staff), and the
-// window comes from the step (five seconds before, fifteen after).
+// viewer who may watch the recording can ask, and the window comes from the step (five seconds before, fifteen after).
+// A stream its owner keeps private or unlisted is clipped by its owner only, as every clip of it in media-proxy/vods.js:
+// Media keeps a clip with its maker at any visibility, so a guest's clip would outlast the share or the link taken back.
 router.post('/:id/clips', auth.viewer, async (req, res) => {
     try {
         const row = await load(req, res);
         if (!row) return;
         if (!req.viewer) return fail(res, 401, 'authentication_required', 'Sign in to clip a step');
         if (!await watchable(req, row)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
-        if (clipClosedTo(row, req.viewer)) return fail(res, 403, 'clip_owner_only', 'Only the owner can clip a private or unlisted stream');
+        if (clipClosedTo(row, req.viewer)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         if (!row.vod_id) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const window = await steps.clipWindow(row, req.body && req.body.step_id);
         const step = window.step;
@@ -861,7 +862,7 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
         // The owner may have made the stream private while the step or the recording was read (Media can be slow):
         // ask again after the last read, right before Media is asked for the clip.
         const now = await service.getByManagedStreamId(row.managed_stream_id);
-        if (!now || clipClosedTo(now, req.viewer)) return fail(res, 403, 'clip_owner_only', 'Only the owner can clip a private or unlisted stream');
+        if (!now || clipClosedTo(now, req.viewer)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         if (String(now.vod_id || '') !== String(row.vod_id)) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const made = await media.createClip({
             vod_id: row.vod_id,

@@ -1,14 +1,14 @@
 'use strict';
 /**
- * Agent streams: a step clip of a private or unlisted stream is its owner's (and staff's) to make (12-24).
+ * Agent streams: a step clip of a private or unlisted stream is its owner's to make (12-24; owner only, as main's #1927).
  *
  * A clip stays its maker's at any visibility, so somebody let in by a share or a link must not make one: it would
  * outlast the share. Now:
  *
- *   - a guest of a private stream (the sharing system lets them watch) is refused with 403 clip_owner_only, and the
+ *   - a guest of a private stream (the sharing system lets them watch) gets the missing-stream answer (404), and the
  *     page's read says can_clip: false; Media is never asked;
  *   - so is a visitor holding an unlisted stream's link;
- *   - the owner clips, and so does staff who may watch;
+ *   - the owner clips; staff who may watch do not (only the owner clips);
  *   - anyone signed in who watches a public stream still clips;
  *   - a stream made private while the step was being read is refused before Media is asked;
  *   - so is one made private while Media is asked how visible its recording is (the last read before the send);
@@ -125,8 +125,8 @@ async function check(name, fn) {
             assert.strictEqual(page.data.can_clip, false);
             const before = asked.length;
             const r = await clip(closed, CAT);
-            assert.strictEqual(r.status, 403, JSON.stringify(r.data));
-            assert.strictEqual(r.data.code, 'clip_owner_only');
+            assert.strictEqual(r.status, 404, JSON.stringify(r.data));
+            assert.strictEqual(r.data.code, 'agent_stream_not_found');
             assert.strictEqual(asked.length, before, 'Media was not asked');
         });
         await check('a visitor with an unlisted stream\'s link is refused a clip', async () => {
@@ -135,8 +135,8 @@ async function check(name, fn) {
             assert.strictEqual(page.data.can_clip, false);
             const before = asked.length;
             const r = await clip(link, DAN, link.row.unlisted_secret);
-            assert.strictEqual(r.status, 403, JSON.stringify(r.data));
-            assert.strictEqual(r.data.code, 'clip_owner_only');
+            assert.strictEqual(r.status, 404, JSON.stringify(r.data));
+            assert.strictEqual(r.data.code, 'agent_stream_not_found');
             assert.strictEqual(asked.length, before, 'Media was not asked');
         });
         await check('the owner clips a private and an unlisted stream', async () => {
@@ -149,12 +149,15 @@ async function check(name, fn) {
                 assert.strictEqual(asked[asked.length - 1].vod_id, (await service.getByManagedStreamId(s.row.managed_stream_id)).vod_id);
             }
         });
-        await check('staff who may watch a private stream clips it', async () => {
+        await check('staff who may watch a private stream does not clip it (owner only)', async () => {
             const page = await call('GET', `/api/streams/agent/${closed.row.public_id}`, { as: SUE });
-            assert.strictEqual(page.data.can_clip, true);
+            assert.strictEqual(page.status, 200, JSON.stringify(page.data));
+            assert.strictEqual(page.data.can_clip, false);
+            const before = asked.length;
             const r = await clip(closed, SUE);
-            assert.strictEqual(r.status, 201, JSON.stringify(r.data));
-            assert.strictEqual(asked[asked.length - 1].user_id, SUE);
+            assert.strictEqual(r.status, 404, JSON.stringify(r.data));
+            assert.strictEqual(r.data.code, 'agent_stream_not_found');
+            assert.strictEqual(asked.length, before, 'Media was not asked');
         });
         await check('a signed-in viewer of a public stream still clips it', async () => {
             const page = await call('GET', `/api/streams/agent/${open.row.public_id}`, { as: DAN });
@@ -174,8 +177,8 @@ async function check(name, fn) {
             const before = asked.length;
             try {
                 const r = await clip(s, DAN);
-                assert.strictEqual(r.status, 403, JSON.stringify(r.data));
-                assert.strictEqual(r.data.code, 'clip_owner_only');
+                assert.strictEqual(r.status, 404, JSON.stringify(r.data));
+                assert.strictEqual(r.data.code, 'agent_stream_not_found');
                 assert.strictEqual(asked.length, before, 'Media was not asked');
             } finally { steps.clipWindow = window; }
         });
@@ -190,8 +193,8 @@ async function check(name, fn) {
             const before = asked.length;
             try {
                 const r = await clip(s, DAN);
-                assert.strictEqual(r.status, 403, JSON.stringify(r.data));
-                assert.strictEqual(r.data.code, 'clip_owner_only');
+                assert.strictEqual(r.status, 404, JSON.stringify(r.data));
+                assert.strictEqual(r.data.code, 'agent_stream_not_found');
                 assert.strictEqual(asked.length, before, 'Media was not asked for the clip');
             } finally { media.getVod = getVod; }
         });

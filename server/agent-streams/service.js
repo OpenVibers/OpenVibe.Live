@@ -518,12 +518,11 @@ async function mayView(row, { viewer = null, secret = null } = {}) {
 
 /**
  * A clip stays its maker's after a share or a link is taken back, so on a private or unlisted stream only its owner
- * and staff make one. On a public stream anyone who may watch does.
+ * makes one (the rule of media-proxy/vods.js agentStreamClosedTo). On a public stream anyone who may watch does.
  */
 function clipClosedTo(row, viewer) {
     if (!row || row.visibility === 'public') return false;
-    if (viewer && Number(viewer.id) === Number(row.user_id)) return false;
-    return !require('../auth/permissions').isStaff(viewer);
+    return !viewer || Number(viewer.id) !== Number(row.user_id);
 }
 
 /**

@@ -8,8 +8,10 @@
  * the browser's own recording uploaded). The recording is Media's, and its visibility follows the channel's default
  * (public unless the owner changed it), so Media's own visibility let anyone signed in clip it. Now, on every one of those ways:
  *
- *   - a guest of a private agent stream, and a holder of an unlisted one's link, is refused and Media is never asked;
- *   - the owner and staff still clip, and anyone signed in clips a public agent stream;
+ *   - a guest of a private agent stream, and a holder of an unlisted one's link, gets the missing-VOD answer (404) and
+ *     Media is never asked;
+ *   - the owner still clips (staff who may watch do not: only the owner clips, the rule of main's #1927), and anyone
+ *     signed in clips a public agent stream;
  *   - an ordinary (not agent) stream is not touched by the rule;
  *   - a stream made private while the clip's own settings are read is refused (the rule is asked last);
  *   - a failed read of the agent stream refuses (5xx), never a clip.
@@ -164,7 +166,7 @@ async function check(name, fn) {
         for (const [way, body] of ways(s)) {
             const before = asked.length;
             const r = await clip(as, body);
-            assert.ok(r.status === 403 || r.status === 404, `${label}, ${way}: answered ${r.status} ${JSON.stringify(r.body)}`);
+            assert.strictEqual(r.status, 404, `${label}, ${way}: answered ${r.status} ${JSON.stringify(r.body)}`);
             assert.strictEqual(asked.length, before, `${label}, ${way}: Media was asked`);
         }
     };
@@ -192,9 +194,9 @@ async function check(name, fn) {
             await refused(link, DAN, 'link holder');
             await refused(closed, DAN, 'stranger');
         });
-        await check('the owner and staff still clip a private agent stream', async () => {
+        await check('the owner still clips a private agent stream; staff who may watch it do not', async () => {
             await made(closed, ANN, 'owner');
-            await made(link, SUE, 'staff');
+            await refused(link, SUE, 'staff');
         });
         await check('anyone signed in still clips a public agent stream and an ordinary stream', async () => {
             await made(open, DAN, 'public agent stream');
@@ -220,7 +222,7 @@ async function check(name, fn) {
                     const ask = { ...body, ...(body.vod_id !== undefined ? { vod_id: s.vodId } : { stream_id: s.streamId }) };
                     const before = asked.length;
                     const r = await clip(DAN, ask);
-                    assert.strictEqual(r.status, 403, `${way}: answered ${r.status} ${JSON.stringify(r.body)}`);
+                    assert.strictEqual(r.status, 404, `${way}: answered ${r.status} ${JSON.stringify(r.body)}`);
                     assert.strictEqual(asked.length, before, `${way}: Media was asked`);
                 }
             } finally { db.resolveStreamClipVisibility = read; }
