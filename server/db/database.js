@@ -355,6 +355,20 @@ async function getRecentStreams(limit = 20) {
     `, [limit]);
 }
 
+/**
+ * What /api/thumbnails must know before it shows a stream's picture (server/media-proxy/thumbnails.js pictureAccess):
+ * whose stream it is, whether it is unlisted (its slot's switch, or kept when the slot went, migration 0079), and the
+ * kind and agent_streams.visibility of its slot. null: no such stream.
+ */
+async function getStreamPictureGate(streamId) {
+    return await get(`SELECT s.id, s.user_id, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+            COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
+        FROM streams s
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
+        WHERE s.id = ?`, [streamId]);
+}
+
 async function getStreamById(id) {
     return await get(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
@@ -2195,8 +2209,11 @@ async function getPipCandidateSlots(userId, excludeId = null) {
 
 async function deleteManagedStream(managedStreamId, userId) {
     // Unlink sessions first (don't delete them — they're historical). An unlisted slot's sessions stay unlisted
-    // (migration 0079): without the slot they would read as listed and come back onto the lists.
-    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ms.unlisted FROM managed_streams ms WHERE ms.id = ?), false),
+    // (migration 0079): without the slot they would read as listed and come back onto the lists. So do an agent slot's
+    // that was not public: without the slot (and its agent_streams row, which goes with it) nothing says it was private.
+    await run(`UPDATE streams SET kept_unlisted = streams.kept_unlisted OR COALESCE((SELECT ms.unlisted
+            OR (ms.kind = 'agent' AND COALESCE((SELECT a.visibility FROM agent_streams a WHERE a.managed_stream_id = ms.id), 'private') <> 'public')
+            FROM managed_streams ms WHERE ms.id = ?), false),
         managed_stream_id = NULL WHERE managed_stream_id = ?`, [managedStreamId, managedStreamId]);
     return await run('DELETE FROM managed_streams WHERE id = ? AND user_id = ?', [managedStreamId, userId]);
 }
@@ -4918,7 +4935,7 @@ module.exports = {
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
-    updateManagedStream, deleteManagedStream, followAccountVisibility,
+    updateManagedStream, deleteManagedStream, followAccountVisibility, getStreamPictureGate,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,
