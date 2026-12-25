@@ -19,10 +19,12 @@ const router = express.Router();
 
 // The Kick cover's one read (preview.js kickFallbackThumbnail): each live stream of the owner with what the live cards
 // gate on, joined to each enabled Kick destination of that stream's own slot (NULL slot to NULL slot, as the restream
-// manager picks them, db.getRestreamDestinationsForSlot). The stream key is compared with the running session's
+// manager picks them, db.getRestreamDestinationsForSlot), and whether anyone may see its pictures (unlisted and slot kind,
+// as db.getStreamPictureGate reads them for the thumbnail route). The stream key is compared with the running session's
 // snapshot by its SHA-256 only: this public route never holds the key itself, and neither leaves the process.
 const KICK_COVER_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.is_nsfw, s.content_labels, s.thumbnail_url,
         m.is_nsfw AS managed_nsfw, m.content_labels AS managed_labels,
+        (s.kept_unlisted OR COALESCE(m.unlisted, false)) AS unlisted, COALESCE(m.kind, 'normal') AS slot_kind,
         u.is_banned AS owner_banned, c.force_nsfw AS channel_force_nsfw,
         a.visibility AS agent_visibility, a.curtain_up AS agent_curtain_up,
         d.id AS dest_id, d.platform AS dest_platform, d.enabled AS dest_enabled, d.user_id AS dest_user_id,

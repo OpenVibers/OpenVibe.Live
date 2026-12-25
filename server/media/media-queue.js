@@ -222,7 +222,9 @@ class MediaQueue {
                     else throw e;
                 }
                 if (charged) {
-                    await wallet.credit(r.user_id, r.cost, `Refund: ${r.title || 'media request'}`, `live:media_refund:${r.id}`);
+                    // A refund the wallet did not make (the account unlinked meanwhile) waits for the next run.
+                    const credited = await wallet.credit(r.user_id, r.cost, `Refund: ${r.title || 'media request'}`, `live:media_refund:${r.id}`);
+                    if (!credited) throw new Error('the refund found no linked OpenCoins wallet');
                 }
                 await db.updateMediaRequest(r.id, { charge_state: null, refunded: charged ? 1 : 0, status: 'failed', last_error: r.last_error || 'The OpenCoins charge could not be confirmed' });
                 settled++;
@@ -600,18 +602,23 @@ class MediaQueue {
                     return n;
                 });
             } else {
-                // Idempotent per request id, so a double-refund is a no-op server-side.
-                require('../monetization/wallet-client')
-                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`)
-                    .catch((e) => console.warn('[MediaQueue] wallet refund failed:', e.message));
+                // Keyed by the request id, so a retry after a failed or lost answer credits once.
+                // No answer, a refusal or an unlinked account (null) is not a refund: the row stays
+                // unrefunded and the streamer's Refund works again once the wallet answers.
+                const credited = await require('../monetization/wallet-client')
+                    .credit(request.user_id, amount, label, `live:media_refund:${request.id}`);
+                if (!credited) {
+                    console.warn(`[MediaQueue] refund of request ${request.id} not made: no linked OpenCoins wallet`);
+                    return 0;
+                }
             }
         } catch (e) {
             console.warn('[MediaQueue] refund failed:', e.message);
             return 0;
         }
-        await db.updateMediaRequest(requestId, { refunded: 1 });
-
-        return amount;
+        // Two refunds at once both credit the one key (one effect); only the one that marks the row reports the amount.
+        const marked = await db.run('UPDATE media_requests SET refunded = 1 WHERE id = ? AND COALESCE(refunded, 0) = 0', [requestId]);
+        return marked && Number(marked.changes) === 1 ? amount : 0;
     }
 
     /**

@@ -150,7 +150,7 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
         } finally { egress.fetchText = realFetchText; }
         const dest = { id: 3, user_id: 9, platform: 'kick', channel_url: 'https://kick.com/alex', server_url: 'rtmps://ingest.kick.example/app', stream_key: 'sk_test' };
         // One row of routes.js KICK_COVER_SQL: a live stream joined to an enabled Kick destination of its own slot.
-        const row = (o = {}) => ({ id: 7, user_id: 9, managed_stream_id: 1, is_live: 1, is_nsfw: 0, managed_nsfw: 0, content_labels: null, managed_labels: null, owner_banned: 0, channel_force_nsfw: 0, agent_visibility: null, agent_curtain_up: 0, thumbnail_url: '/api/thumbnails/stream-7-123.jpg',
+        const row = (o = {}) => ({ id: 7, user_id: 9, managed_stream_id: 1, is_live: 1, is_nsfw: 0, managed_nsfw: 0, content_labels: null, managed_labels: null, owner_banned: 0, channel_force_nsfw: 0, unlisted: false, slot_kind: 'normal', agent_visibility: null, agent_curtain_up: 0, thumbnail_url: '/api/thumbnails/stream-7-123.jpg',
             dest_id: 3, dest_platform: 'kick', dest_enabled: 1, dest_user_id: 9, dest_channel_url: dest.channel_url, dest_server_url: dest.server_url, dest_key_sha256: require('crypto').createHash('sha256').update(dest.stream_key).digest('hex'), ...o });
         const sessions = (o = {}, snap = {}) => new Map([['7:3', { key: '7:3', streamId: 7, destId: 3, status: 'live', destination: { ...dest, ...snap }, ...o }]]);
         const url = 'https://kick.com/alex';
@@ -183,6 +183,11 @@ async function check(name, fn) { await fn(); passed++; console.log(`  ✓ ${name
         assert.strictEqual(fb([row({ agent_visibility: 'unlisted' })]), null, 'unlisted agent stream');
         assert.strictEqual(fb([row({ agent_visibility: 'public', agent_curtain_up: 1 })]), null, 'curtained agent stream');
         assert.strictEqual(fb([row({ agent_visibility: 'public' })]), COVER, 'a public agent stream may show its cover');
+        // Main's picture rule (#1931): a stream whose pictures only its streamer and staff may see gives a public card none.
+        assert.strictEqual(fb([row({ unlisted: true })]), null, 'unlisted slot (or a session kept unlisted)');
+        assert.strictEqual(fb([row({ unlisted: undefined })]), null, 'unknown listing: no cover');
+        assert.strictEqual(fb([row({ slot_kind: 'agent' })]), null, 'agent slot with no agent row reads as private');
+        assert.strictEqual(fb([row({ slot_kind: 'agent', agent_visibility: 'public' })]), COVER, 'agent slot, public row: cover');
         // Rule 3: missing or malformed picture -> no picture at all.
         assert.strictEqual(fb([row({ thumbnail_url: null })]), null);
         assert.strictEqual(fb([row({ thumbnail_url: 'https://evil.example/x.jpg' })]), null, 'never an arbitrary URL');

@@ -2816,42 +2816,61 @@ html[data-ov-motion="off"] #page-channel.ch-is-live.ch-bot-activity .stream-layo
 html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-face, .ch-fab-talk > b, .mobile-chat-badge) { animation: none; }
 .rs-lite #page-channel :is(.ch-fab-face, .ch-fab-talk > b) { animation: none; }
 
-/* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights. */
+/* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights, in the theme's colours
+   (light and dark), with 44 px buttons on touch. It sits above the player's bar: the DVR bar's press row (50 px with
+   its highlight steps, 54 px on touch) over the controls (54 px), measured in Chrome (test/dvr-recap-chrome.test.js).
+   Over it, it took the presses meant for the bar (on a phone the whole bar), so the viewer could not seek to take the
+   player back from the reel. */
 .dvr-recap {
     position: absolute;
     left: 12px;
-    bottom: 64px;
+    bottom: 112px;
     z-index: 15;
     max-width: min(420px, calc(100% - 24px));
     padding: 10px 12px;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(10, 15, 28, 0.9);
-    color: #e6edf7;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+    color: var(--text-primary);
     font-size: 0.82rem;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+    box-shadow: var(--shadow-lg);
     -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
 }
 .dvr-recap[hidden] { display: none; }
 .dvr-recap-title { margin: 0 0 2px; font-size: 0.88rem; font-weight: 700; }
-.dvr-recap-sub { margin: 0 0 8px; color: #b6c4da; font-size: 0.76rem; }
+.dvr-recap-sub { margin: 0 0 8px; color: var(--text-secondary); font-size: 0.76rem; }
 .dvr-recap-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .dvr-recap-actions button {
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border: 1px solid var(--border);
     border-radius: 999px;
     padding: 5px 10px;
-    background: rgba(255, 255, 255, 0.08);
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
     color: inherit;
     font: inherit;
     font-weight: 600;
     cursor: pointer;
 }
-.dvr-recap-actions button:hover { background: rgba(255, 255, 255, 0.16); }
-.dvr-recap-actions button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+.dvr-recap-actions button:hover { background: var(--bg-hover); }
+.dvr-recap-actions button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .dvr-recap-actions button:disabled { opacity: 0.65; cursor: default; }
-.dvr-recap-actions .dvr-recap-primary { background: #3b82f6; border-color: #3b82f6; }
-.dvr-recap-actions .dvr-recap-primary:hover { background: #2563eb; }
+/* The filled button's pair that reads at 4.5:1 in every theme (white on --accent is 3.68:1 in the default Vibe);
+   its hover darkens, which keeps the label at 5.4:1 or better. */
+.dvr-recap-actions .dvr-recap-primary { background: var(--accent-strong, var(--accent)); border-color: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, var(--on-accent)); }
+.dvr-recap-actions .dvr-recap-primary:hover { background: color-mix(in srgb, var(--accent-strong, var(--accent)) 88%, black); }
+@media (pointer: coarse) { .dvr-recap-actions button { min-height: 44px; padding: 8px 16px; } }
 @media (max-width: 480px) {
-    .dvr-recap { left: 8px; right: 8px; bottom: 54px; max-width: none; padding: 9px 10px; }
+    /* A phone's 16:9 player is 211 px tall at 375 px wide and 180 px at 320, 108 px of it the bar: the panel keeps
+       one line of status (it says what the recap is; the panel's label names it) over its buttons. */
+    .dvr-recap { left: 8px; right: 8px; bottom: 114px; max-width: none; padding: 7px 10px; }
+    .dvr-recap-title { display: none; }
+    .dvr-recap-sub { margin-bottom: 5px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dvr-recap-actions button { flex: 1 1 0; }
+}
+@media (max-width: 359px) {
+    /* 72 px above the bar: the status line and the buttons share one row. */
+    .dvr-recap { display: flex; align-items: center; gap: 8px; }
+    .dvr-recap-sub { flex: 1 1 auto; min-width: 0; margin: 0; }
+    .dvr-recap-actions { flex: none; flex-wrap: nowrap; }
+    .dvr-recap-actions button { flex: none; padding: 8px 12px; }
 }

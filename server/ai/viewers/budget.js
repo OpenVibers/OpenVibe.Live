@@ -42,6 +42,8 @@ async function budgetStatus(userId) {
     } else {
         reason = 'no_byo_key';
     }
+    // "Nothing leaves this computer": only a model on their own computer may think (viewers/local-only.js).
+    if (!require('./local-only').allows('think', cfg)) { active = false; reason = 'local_only'; }
     return { useShared, active, reason, spentToday, capUsd, cfg };
 }
 

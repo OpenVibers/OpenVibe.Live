@@ -269,7 +269,9 @@ function updateRsRestreamSlotUI() {
     // Status + action buttons
     html += '<div class="bc-rs-status-row">';
     if (isLive) {
-        html += `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
+        html += rsNoSound(rsSrv)
+            ? `<span class="bc-rs-status bc-rs-connecting"><i class="fa-solid fa-volume-xmark"></i> Live on RobotStreamer, no sound</span>`
+            : `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
         html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="stopRsRestream()"><i class="fa-solid fa-stop"></i> Stop</button>`;
     } else if (isStarting) {
         html += `<span class="bc-rs-status bc-rs-connecting"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Connecting…</span>`;
@@ -1318,6 +1320,8 @@ async function loadExistingStreams(excludeStreamId) {
         _bcLoadHealthSummary(healthStream ? healthStream.id : null).catch(() => {});
         window._bcMyLive = live;
         window._bcMyLoaded = true;
+        // Live on any slot from any device: the Go live AI card is for someone who has never streamed.
+        if (typeof _glAiIntroGone === 'function') _glAiIntroGone();
         _updateBroadcastTopTabs(live.length, live);
         // The slot row marks the live ones from this list (any device), so it redraws when the list changes.
         if (typeof _wsRenderSidebar === 'function') _wsRenderSidebar();
@@ -3175,18 +3179,101 @@ function _bcRememberDevice(ss, device) {
 function _bcPostBroadcastEvent(ss, event) {
     if (!ss || !ss.streamData || !event) return;
     const sid = ss.streamData.id;
+    const rememberRejected = () => {
+        if (!Array.isArray(ss._bcRejectedEvents)) ss._bcRejectedEvents = [];
+        if (!ss._bcRejectedEvents.some((e) => e.kind === event.kind && e.timestamp === event.timestamp)) ss._bcRejectedEvents.push(event);
+        if (ss._bcRejectedEvents.length > 5) ss._bcRejectedEvents.shift();
+    };
     try {
-        fetch(`/api/streams/${sid}/broadcast-event`, {
+        const req = fetch(`/api/streams/${sid}/broadcast-event`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
             body: JSON.stringify(event),
             keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') return;
+        req.then((r) => {
+            if (!r || r.ok) return;
+            if (r.status === 409) rememberRejected();
         }).catch(() => {});
     } catch { /* a card never stops the stream */ }
+}
+function _bcRetryRejectedBroadcastEvent(ss) {
+    if (!ss || !ss.streamData || !Array.isArray(ss._bcRejectedEvents) || !ss._bcRejectedEvents.length || ss._bcRetryingEvent) return;
+    ss._bcRejectedRetries = (ss._bcRejectedRetries || 0) + 1;
+    if (ss._bcRejectedRetries > 20) { ss._bcRejectedEvents = []; ss._bcRejectedRetries = 0; return; }
+    const event = ss._bcRejectedEvents[0];
+    ss._bcRetryingEvent = true;
+    const clear = () => { if (ss._bcRetryingEvent === event) ss._bcRetryingEvent = false; };
+    ss._bcRetryingEvent = event;
+    try {
+        const req = fetch(`/api/streams/${ss.streamData.id}/broadcast-event`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+            body: JSON.stringify(event),
+            keepalive: true,
+        });
+        if (!req || typeof req.then !== 'function') { clear(); return; }
+        req.then((r) => {
+            if (r && (r.ok || r.status !== 409)) {
+                ss._bcRejectedEvents.shift();
+                ss._bcRejectedRetries = 0;
+            }
+        }, () => {}).then(clear, clear);
+    } catch { clear(); /* a card never stops the stream */ }
+}
+function _bcRefreshDeviceBaseline(ss) {
+    if (!ss || !ss.streamData || !ss.streamData.id || ss._bcRefreshingDevice) return;
+    const sid = ss.streamData.id;
+    let req;
+    try {
+        req = fetch(`/api/streams/${sid}`, {
+            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+        });
+    } catch { return; }
+    if (!req || typeof req.then !== 'function') return;
+    ss._bcRefreshingDevice = req.then((r) => {
+        if (!r || !r.ok || typeof r.json !== 'function') return null;
+        return r.json();
+    }).then((data) => {
+        const row = data && (data.stream || data);
+        if (!row || !ss.streamData || Number(ss.streamData.id) !== Number(sid)) return;
+        if (row.broadcast_id != null) ss.streamData.broadcast_id = row.broadcast_id;
+        ss.streamData.broadcast_device = row.broadcast_device || null;
+        ss.streamData.broadcast_device_pending = Boolean(row.broadcast_device_pending);
+        if (!ss.streamData.broadcast_device_pending) {
+            ss._bcDevicePending = false;
+            try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+        }
+    }).catch(() => {}).then(() => { ss._bcRefreshingDevice = null; });
+}
+function _bcOnStreamLive(detail) {
+    if (!detail || typeof broadcastState === 'undefined' || !broadcastState || !broadcastState.streams) return;
+    const streamId = Number(detail.stream_id);
+    if (!Number.isFinite(streamId) || streamId <= 0 || typeof broadcastState.streams.get !== 'function') return;
+    const ss = broadcastState.streams.get(streamId);
+    if (!ss || !ss.streamData) return;
+    if (ss._bcDevicePending || ss.streamData.broadcast_device_pending) {
+        _bcRefreshDeviceBaseline(ss);
+    } else {
+        try { _bcObserveEvents(ss); } catch { /* the card is optional */ }
+    }
+    _bcRetryRejectedBroadcastEvent(ss);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('openvibe:stream-live', (e) => {
+        try { _bcOnStreamLive(e && e.detail); } catch { /* the card is optional */ }
+    });
 }
 function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
     const E = window.OVBroadcastEvents;
     if (!E || !ss || !ss.streamData || typeof WebSocket === 'undefined' || !ss.signalingWs) return;
+    if (ss.streamData.broadcast_device_pending) {
+        ss._bcDevicePending = true;
+        _bcRefreshDeviceBaseline(ss);
+        return;
+    }
+    if (ss._bcDevicePending) ss._bcDevicePending = false;
     if (!ss._bcEvents) ss._bcEvents = E.create({ limitMs: 60000 });
     const obs = { device: E.deviceClass(navigator), orientation: _bcCurrentOrientation(ss), source: _bcCurrentSource(ss) };
     if (!ss._bcEvents.snapshot()) {
@@ -3199,6 +3286,7 @@ function _bcObserveEvents(ss, { reconnectGapMs = null } = {}) {
     }
     const events = ss._bcEvents.observe(obs) || [];
     for (const ev of events) _bcPostBroadcastEvent(ss, ev);
+    _bcRetryRejectedBroadcastEvent(ss);
     if (obs.device) _bcRememberDevice(ss, obs.device);
 }
 
@@ -4553,7 +4641,9 @@ function rsDetailLine(rs) {
     const now = Date.now();
     if (rs.state === 'live') {
         bits.push(`live for ${fmtUptime(rs.uptime_ms || 0)}`);
-        if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
+        // 11-30: silence or a dead audio leg is not healthy because the video is (rs-audio-watch.js writes the note).
+        if (rsNoSound(rs) && rs.audio.note) bits.push(`<span class="bc-restream-warn">${esc(rs.audio.note)}</span>`);
+        else if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
         if (rs.rs) {
             if (rs.rs.rtt_ms != null) bits.push(`${rs.rs.rtt_ms} ms delay`);
             if (rs.rs.loss_pct != null && rs.rs.loss_pct >= 1) bits.push(`<span class="bc-restream-warn">${rs.rs.loss_pct}% loss</span>`);
@@ -4571,9 +4661,13 @@ function rsDetailLine(rs) {
     return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
 }
 
+/** Live on RobotStreamer, but the server's audio watch says no sound gets there (silent, stalled or failing). */
+function rsNoSound(rs) { return !!(rs && rs.state === 'live' && rs.audio && rs.audio.ok === false); }
+
 /** Badge class/icon/text for a server-side RS passthrough state. */
 function rsBadgeFor(rs, clientFallback) {
     if (rs) {
+        if (rsNoSound(rs)) return { cls: 'bc-restream-status-starting', icon: 'fa-solid fa-volume-xmark', text: 'Live, no sound', active: true };
         if (rs.state === 'live') return { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
         if (rs.state === 'starting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Starting…', active: true };
         if (rs.state === 'restarting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Reconnecting…', active: true };
@@ -6116,7 +6210,7 @@ function _stopViewerPlacesPoll() {
 async function _pollViewerPlaces() {
     if (!currentUser || document.hidden) return;
     try {
-        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1`);
+        const data = await api(`/streams/channel/${encodeURIComponent(currentUser.username)}?pollOnly=1&mine=1`);
         const live = (data.streams || []).filter((s) => s && s.is_live);
         // The streams this page sends; a stream from OBS (or another device) is not in it, and then all of yours count.
         const here = live.filter((s) => broadcastState.streams.has(s.id));
@@ -7697,6 +7791,10 @@ async function createBroadcastClip() {
     if (duration <= 0) { toast('End time must be after start time', 'error'); return null; }
     if (duration > 60) { toast('Clip cannot exceed 60 seconds', 'error'); return null; }
     if (_bcClipStart < 0) { toast('Invalid start time', 'error'); return null; }
+    // Who pressed Clip, taken before the request: its cut is followed, named and opened for this account only, also when the
+    // page's account changed before the answer came (ov-clip-jobs.js, clip-editor.js).
+    const by = currentUser?.id != null ? String(currentUser.id) : '';
+    const still = () => (currentUser?.id != null ? String(currentUser.id) : '') === by;
 
     // No title typed: the server names it after the stream for now, and the card below offers to name it (or the AI
     // does, from what was said and shown: server/ai/clip-title.js).
@@ -7723,17 +7821,20 @@ async function createBroadcastClip() {
         if (!res.ok) throw new Error(data.error || 'Failed to create clip');
 
         const made = data.clip || {};
-        const card = typed ? null : _offerClipName(made, duration);
+        const card = typed || !still() ? null : _offerClipName(made, duration, by);
         const name = () => (card && card.named) || typed;
         const said = (n) => (n ? `Clip "${n}"` : 'Your clip');
-        // The server cuts it (Media's clip.cut job): say when it is ready, even after a reload.
-        if (made.job_id && made.status === 'processing' && window.OVClipJobs) {
-            if (!card) toast(`${said(typed)} is saved — cutting it now…`, 'success');
-            window.OVClipJobs.follow(made.id, made.job_id, {
+        // The server still makes it (202: Media's clip.cut job; `pending`: it waits for the recording's parts first): say
+        // when it is ready, even after a reload.
+        const jobId = data.job_id || (made.status === 'processing' ? made.job_id : null);
+        const pending = data.pending === true || made.pending === true;
+        if (made.id && jobId && window.OVClipJobs) {
+            if (!card && still()) toast(pending ? `${said(typed)} is saved. It waits for the recording to be ready, which can take a while.` : `${said(typed)} is saved — cutting it now…`, pending ? 'info' : 'success');
+            window.OVClipJobs.follow(made.id, jobId, {
                 onReady: () => toast(`${said(name())} is ready`, 'success'),
                 onFailed: (msg) => toast(`${said(name())} could not be cut: ${msg}`, 'error'),
-            });
-        } else if (!card) {
+            }, undefined, by, { pending });   // the cut is this account's: a reload under another does not follow it
+        } else if (!card && still()) {
             toast(`${said(typed)} is saved`, 'success');
         }
 
@@ -7758,11 +7859,11 @@ async function createBroadcastClip() {
 /**
  * Right after a clip is made without a title (the phone studio's Clip button, the panel's Create Clip with the name
  * left empty): a card at the top offers to name it. It never blocks the stream's controls: Skip, Escape or 20 seconds
- * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. Returns the card's
- * state ({ named }) so later notices use the name.
+ * untouched close it, and a clip left unnamed is named by the AI from what was said and shown. The name is saved as `by`,
+ * the account that made the clip, or not at all. Returns the card's state ({ named }) so later notices use the name.
  */
 const CLIP_NAME_SECONDS = 20;
-function _offerClipName(clip, seconds) {
+function _offerClipName(clip, seconds, by) {
     const state = { named: '' };
     if (!clip || !clip.id) return state;
     document.getElementById('bc-clip-name')?.remove();
@@ -7813,7 +7914,7 @@ function _offerClipName(clip, seconds) {
         save.textContent = 'Saving…';
         try {
             const res = await fetch(`/api/clips/${encodeURIComponent(clip.id)}/title`, {
-                method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: name }),
+                method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-OV-Expected-Account': by }, body: JSON.stringify({ title: name }),
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(data.error || 'Could not save the name');

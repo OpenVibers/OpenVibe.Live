@@ -136,6 +136,24 @@ console.warn = () => {};
             await db.run('UPDATE users SET is_banned = 1 WHERE id = ?', [uid]);
             assert.strictEqual((await ask()).body.live.thumbnail, null, 'the live cards\' gate still applies');
         });
+        await check('(1) a stream whose pictures only its streamer and staff may see gives the public card no cover', async () => {
+            await fresh();
+            await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [slotA]);
+            try {
+                const r = await ask();
+                assert.strictEqual(r.body.live.thumbnail, null, 'an unlisted slot\'s stream: its number never reaches the page');
+                assert.strictEqual(r.cache, 'public, max-age=30');
+            } finally { await db.run('UPDATE managed_streams SET unlisted = false WHERE id = ?', [slotA]); }
+            await fresh();
+            await db.run('UPDATE streams SET kept_unlisted = true WHERE id = ?', [S]);
+            assert.strictEqual((await ask()).body.live.thumbnail, null, 'a session kept unlisted');
+            await db.run('UPDATE streams SET kept_unlisted = false WHERE id = ?', [S]);
+            await fresh();
+            await db.run("UPDATE managed_streams SET kind = 'agent' WHERE id = ?", [slotA]);
+            try {
+                assert.strictEqual((await ask()).body.live.thumbnail, null, 'an agent slot with no agent row reads as private');
+            } finally { await db.run("UPDATE managed_streams SET kind = 'normal' WHERE id = ?", [slotA]); }
+        });
         const changes = {
             stop: async () => { const s = manager.sessions.get(`${S}:${D}`); if (s) s.status = 'stopped'; manager.sessions.delete(`${S}:${D}`); },
             edit: async () => { await db.run("UPDATE restream_destinations SET channel_url = 'https://kick.com/someone' WHERE id = ?", [D]); },

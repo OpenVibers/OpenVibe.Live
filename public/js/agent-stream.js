@@ -106,7 +106,7 @@
             stateEl.textContent = 'Connecting…';
             player = AgentPlayer.create({
                 streamId: wanted,
-                viewTicket: ticket || '',
+                viewTicket: () => ticket || '', // renewed while the page is open; a reconnect joins with the current one
                 video,
                 state: stateEl,
                 curtain: $('agent-curtain'),
@@ -250,7 +250,7 @@
                     recording.hidden = false;
                 } else recording.hidden = true;
             }
-            renderHighlights(stream);
+            renderHighlights(stream, !!data.can_manage);
             chaptersFor = stream.id;
         } catch { section.hidden = true; }
     }
@@ -261,7 +261,9 @@
         return `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${String(sec).padStart(2, '0')}`;
     }
 
-    function renderHighlights(stream) {
+    // A private or unlisted stream is clipped by its owner only (the server refuses anyone else): guests see no Clip it.
+    function renderHighlights(stream, isOwner) {
+        const mayClip = isOwner || stream.visibility === 'public';
         const wrap = $('agent-highlights');
         const list = $('agent-highlight-list');
         if (!wrap || !list) return;
@@ -304,7 +306,8 @@
                     button.textContent = (err && err.message) || 'Try again';
                 }
             });
-            row.append(badge, title, button);
+            row.append(badge, title);
+            if (mayClip) row.append(button);
             list.appendChild(row);
         });
     }

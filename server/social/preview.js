@@ -232,7 +232,8 @@ function remember(key, value, ttl) {
  *      same owner, same channel, same server and key (an edited, re-keyed or reassigned destination proves nothing
  *      until its session restarts on the new row), and the channel is this card's channel;
  *   2. the stream passes the gate the live cards use: owner not banned, channel not force-nsfw, stream and slot not
- *      nsfw, no chosen 18+/nudity label (suggestions never gate), an agent stream only when public and uncurtained;
+ *      nsfw, no chosen 18+/nudity label (suggestions never gate), an agent stream only when public and uncurtained,
+ *      and anyone may see its pictures: not unlisted, not an agent slot's without a public agent row;
  *   3. its picture is its own local live capture. The URL carries `?live=1`, which the thumbnail route answers only
  *      with the stream's current live frame while it is live: never a recording's or the owner's picture
  *      (media-proxy/thumbnails.js), so an ended stream's cover goes away instead of turning into an archive.
@@ -272,6 +273,11 @@ function kickFallbackThumbnail({ url, rows, sessions } = {}) {
         if (Number(r.owner_banned) || Number(r.channel_force_nsfw)) continue;
         if (Number(r.is_nsfw) || Number(r.managed_nsfw)) continue;
         if (r.agent_visibility != null && (r.agent_visibility !== 'public' || Number(r.agent_curtain_up))) continue;
+        // Who may see its pictures (media-proxy/thumbnails.js pictureAccess): this card is public, so an unlisted stream
+        // (its slot's switch, or kept when the slot went) and an agent slot's stream without a public agent row (no row
+        // reads as private) show no cover, not even to their streamer, and their number never reaches the page.
+        if (r.unlisted == null || Number(r.unlisted)) continue;
+        if (r.slot_kind === 'agent' && r.agent_visibility !== 'public') continue;
         if (sensitiveChosen(r.content_labels) || sensitiveChosen(r.managed_labels)) continue;
         // Rule 3: its own local live capture only.
         const thumb = String(r.thumbnail_url || '');
