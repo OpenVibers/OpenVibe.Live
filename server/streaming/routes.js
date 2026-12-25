@@ -2544,9 +2544,14 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
             return res.status(403).json({ error: 'Not your managed stream' });
         }
 
+        const crypto = require('crypto');
         // OpenRestream ingests this slot: OpenRestream rotates its key (the old one stops working at once) and
         // the new one is shown here, once.
         if (openreAuthority.authorityOf(ms) === 'openre') {
+            // Live's own key for the slot is replaced too, first and never shown: Live refuses it only while the slot is
+            // on OpenRestream, a move back makes it usable again, and only a written key takes the slot off the owner's
+            // list of keys that may still be the ones exposed until 2026-09-17 (server/admin/stream-key-exposure.js).
+            await db.run('UPDATE managed_streams SET stream_key = ?, updated_at = ov_now() WHERE id = ?', [crypto.randomBytes(20).toString('hex'), msId]);
             try {
                 const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
                 return res.json(await openreAuthority.rotateFor(ms, subject));
@@ -2555,7 +2560,6 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
             }
         }
 
-        const crypto = require('crypto');
         const newKey = crypto.randomBytes(20).toString('hex');
         await db.run('UPDATE managed_streams SET stream_key = ?, updated_at = ov_now() WHERE id = ?', [newKey, msId]);
         res.json({ stream_key: newKey });
@@ -3342,10 +3346,11 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
+        // The broadcast chain key goes on only behind LIVE_CHAT_EVENT_CHAIN=1 (Chat refuses unknown fields).
         const sent = await require('../chat/chat-client').event({
             key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
             target: { kind: 'stream', id: stream.id },
-            frame: { type: 'stream-event', ...event },
+            frame: broadcastEvents.chatFrame(stream, event),
         });
         res.json({ ok: true, sent: !!sent });
     } catch (err) {

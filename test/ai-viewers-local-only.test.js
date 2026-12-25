@@ -49,6 +49,11 @@ console.warn = () => {};
         runs.push({ workflow, credential: opts.credentialSubject, input });
         return { output: { lines: [], text: 'ok' }, usage: {}, provenance: {} };
     };
+    // Viewer runs go through runOutcome (ai-run.js viewerAttempt, the refusal wait): the same stub, with its answer.
+    aiService.runOutcome = async (workflow, input, opts) => {
+        const r = await aiService.run(workflow, input, opts);
+        return { run: r, cancelled: !r, problem: null };
+    };
     llm.isEnabled = async () => true;
     llm.withinBudget = async () => true;
     ai.sharedKeyReady = async () => true;
@@ -366,9 +371,9 @@ console.warn = () => {};
             } finally { pastes.createPaste = async (p) => { pasted.push(p); return { id: 1 }; }; onPasteToken = null; onPasteAnswer = null; pasteStatus = 200; }
             // The rollup's own run: withdrawn after its timeline reads, it is not sent.
             rolled.length = 0;
-            assert.strictEqual(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, { guard: async () => false }), null);
+            assert.strictEqual(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, null, { guard: async () => false }), null);
             assert.deepStrictEqual(rolled, [], 'a withdrawn rollup does not reach OpenVibe.AI');
-            assert.ok(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, { guard: async () => true }));
+            assert.ok(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, null, { guard: async () => true }));
             assert.deepStrictEqual(rolled, ['sent'], 'a standing one does');
             // Hearing turned off while the frame is looked at: the frame is kept, no speech is taken for it.
             await setCfg({}, {});
@@ -625,7 +630,7 @@ console.warn = () => {};
 
     // ── A new remote step cannot be forgotten: every outbound call in the AI viewers is a gated step (or not wired).
     const root = path.join(__dirname, '..');
-    const OUTBOUND = /aiService\.run\(|viewerRun\(|captureMemoryNow\(|\btts:|forwardChat\(|\bfetch\(|llm\.(complete|testProvider)\(|new WebSocket\(|captureFrame\b|createServiceTokenClient|getTimeline\(|getLatestStreamMemory\(|require\('\.\.\/\.\.\/integrations\/|require\('\.\.\/(ai-service|llm|stream-vision|transcribe|timeline-job)'\)/g;
+    const OUTBOUND = /aiService\.run(Outcome)?\(|viewerRun\(|captureMemoryNow\(|\btts:|forwardChat\(|\bfetch\(|llm\.(complete|testProvider)\(|new WebSocket\(|captureFrame\b|createServiceTokenClient|getTimeline\(|getLatestStreamMemory\(|require\('\.\.\/\.\.\/integrations\/|require\('\.\.\/(ai-service|llm|stream-vision|transcribe|timeline-job)'\)/g;
     const KNOWN = {
         'server/ai/viewers/ai-run.js': 'think (allowsRunNow, the fence before the request)',
         'server/ai/viewers/director.js': 'think (viewerRun)',
