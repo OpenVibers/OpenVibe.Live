@@ -11,8 +11,9 @@
 
    It drives what broadcast.js already has (_switchActiveCamera, stopBroadcast, createBroadcastClip, …) and reads
    the page's own counters, so there is no second copy of the streaming state. Mic and camera off set
-   MediaStreamTrack.enabled = false: viewers get silence or black while the stream and its recording go on. The
-   choice is applied again every second, so a replaced track (a camera switch, a recovery) keeps it.
+   MediaStreamTrack.enabled = false: viewers get silence or black while the stream and its recording go on. Each
+   stream keeps its own choice (its state's _micOff/_camOff), applied again every second and by broadcast.js before a
+   replaced track (a camera switch, a recovery) is handed on, so a replaced track keeps it.
 
    Before going live, a phone also keeps "Go live" in reach (a bar at the bottom while the slot's own button is off
    screen). window.bcStudio (toggleMic, toggleCamera, flip, open) also serves the desktop control row. */
@@ -27,6 +28,7 @@
         choices: [], startingSince: 0, healthOpen: false, side: 'chat', usersTimer: 0,
         // Full screen (12-13, Maticus): only the picture, the chat and who is watching; forced: asked for on a bigger screen.
         clean: false, forced: false, noMicSince: 0, captionsSession: null, captionsBusy: false,
+        carried: null,   // the private test's Mic and Camera choices, waiting for the stream they go live as (carry)
     };
 
     const $ = (id) => document.getElementById(id);
@@ -107,7 +109,20 @@
     }
 
     // ── Mic, camera and light: the choice holds across replaced tracks ──
+    // The switches belong to the stream they were set on (plan 71): the studio shows the active stream's, and a stream
+    // started beside another one does not take that one's Mic off.
+    function switches() {
+        const ss = streamState();
+        if (ss) { st.micOff = !!ss._micOff; st.camOff = !!ss._camOff; }
+        return ss;
+    }
+    function setSwitch(key, off) {
+        st[key] = off;
+        const ss = streamState();
+        if (ss) ss[key === 'micOff' ? '_micOff' : '_camOff'] = off;
+    }
     function applyTracks() {
+        switches();
         const s = localStream();
         if (!s) return;
         for (const t of s.getAudioTracks()) if (t.enabled === st.micOff) t.enabled = !st.micOff;
@@ -216,9 +231,45 @@
             say('This stream has no microphone, so nobody hears you. End it, then in Go live choose "Camera & Mic" instead of "Camera Only" and go live again.', 'error');
             return;
         }
-        st.micOff = !st.micOff; applyTracks(); refresh();
+        switches(); setSwitch('micOff', !st.micOff); applyTracks(); refresh();
     }
-    function toggleCamera() { st.camOff = !st.camOff; applyTracks(); refresh(); }
+    function toggleCamera() { switches(); setSwitch('camOff', !st.camOff); applyTracks(); refresh(); }
+    /**
+     * The private test's Mic and Camera choices for the stream it goes live as (plan 71), for the slot it was made in;
+     * null forgets them. They wait here, touching no stream, until a go-live in that slot takes them (pick, at the press,
+     * then keep); a refusal, a failed start and its "Try again" keep them, and only a stream that has fully started
+     * retires them (retire). Returns the choice as held, which is what pick hands back.
+     */
+    function carry(choice) {
+        st.carried = choice ? { micOff: !!choice.micOff, camOff: !!choice.camOff, slot: choice.slot == null ? null : String(choice.slot) } : null;
+        return st.carried;
+    }
+    /** The carried choice a go-live in `slot` goes out with, read once when it is pressed, so a slot chosen or a test
+     *  opened while it waits (a save, the camera) does not rebind it. null: none for this slot. */
+    function pick(slot) {
+        const c = st.carried;
+        return c && (c.slot == null || c.slot === (slot == null ? null : String(slot))) ? c : null;
+    }
+    /**
+     * Going live, its camera opened and not yet sent anywhere: `choice` (from pick) becomes that stream's own switches
+     * (`ss`, the stream's state) and its tracks follow them at once. True when there was a choice to take.
+     */
+    function keep(ss, choice) {
+        const c = choice && typeof choice === 'object' ? choice : null;
+        if (!ss || !c) return false;
+        ss._micOff = !!c.micOff;
+        ss._camOff = !!c.camOff;
+        const s = ss.localStream;
+        if (s) {
+            for (const t of s.getAudioTracks()) t.enabled = !c.micOff;
+            for (const t of s.getVideoTracks()) t.enabled = !c.camOff;
+        }
+        return true;
+    }
+    /** The stream that took `choice` has fully started: it is used up, unless a newer test has carried its own since. */
+    function retire(choice) {
+        if (choice && st.carried === choice) st.carried = null;
+    }
     async function toggleLight() {
         const t = videoTrack();
         if (!t || !torchCapable()) return;
@@ -1410,7 +1461,7 @@
     if (NARROW.addEventListener) NARROW.addEventListener('change', tick);
     ensureReturn();
 
-    window.bcStudio = { toggleMic, toggleCamera, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
+    window.bcStudio = { toggleMic, toggleCamera, carry, pick, keep, retire, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
         // The full page's Full screen: the studio on any screen, controls hidden (12-13, Maticus).
         fullscreen: () => { st.forced = true; st.dismissedFor = null; tick(); if (st.root) setClean(true); },
         _state: st };
