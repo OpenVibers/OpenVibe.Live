@@ -99,6 +99,21 @@ function vodNotFound(res) {
 }
 
 /**
+ * Is this stream an agent stream its owner keeps to themselves (private or unlisted) and this caller is not that owner?
+ * Only the owner clips such a stream: a clip is kept by its maker at any visibility (access.ownerIds), so it would
+ * outlast a share or a link that is taken back. A slot marked agent without its agent row counts as not public. A
+ * failed read throws, so the clip is refused, never made.
+ */
+async function agentStreamClosedTo(user, stream) {
+    if (!stream || !stream.managed_stream_id) return false;
+    const slot = await db.get(
+        'SELECT ms.kind, ms.user_id, a.visibility FROM managed_streams ms LEFT JOIN agent_streams a ON a.managed_stream_id = ms.id WHERE ms.id = ?',
+        [stream.managed_stream_id]);
+    if (!slot || slot.kind !== 'agent' || slot.visibility === 'public') return false;
+    return !user || Number(slot.user_id) !== Number(user.id);
+}
+
+/**
  * Load a VOD with the app's authority and apply Live's visibility rule (./access). Resolves to
  * the row, or null after answering: 404 for missing or hidden, 502 when Media is unreachable.
  */
@@ -1084,6 +1099,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         // POST /clips — an inherited-behavior extension beyond the documented JSON body.
         if (req.file) {
             const liveStream = parsedStreamId ? await db.getStreamById(parsedStreamId) : null;
+            if (await agentStreamClosedTo(req.user, liveStream)) return vodNotFound(res);
             // An uploaded blob is filed under the stream's channel and notifies the streamer, so it has
             // to be a clip of a stream that is actually live right now. Any stream id used to work,
             // which let anyone post arbitrary video onto someone else's clips page.
@@ -1119,6 +1135,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             if (endTime - startTime > maxClipDuration) return res.status(400).json({ error: `Clips are limited to ${maxClipDuration} seconds` });
             const stream = await db.getStreamById(parsedStreamId);
             if (!stream) return res.status(404).json({ error: 'Stream not found' });
+            if (await agentStreamClosedTo(req.user, stream)) return vodNotFound(res);
             if (!await db.isStreamClipRecordingEnabled(stream)) return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
             const place = await clipPlace(stream, startTime, endTime);
             if (!place) return res.status(409).json({ error: 'This stream was not being recorded at that moment, so it cannot be clipped.', no_recording: true });
@@ -1141,6 +1158,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         if (isLiveClip && parsedStreamId && !parsedVodId) {
             const stream = await db.getStreamById(parsedStreamId);
             if (!stream) return res.status(404).json({ error: 'Stream not found' });
+            if (await agentStreamClosedTo(req.user, stream)) return vodNotFound(res);
             if (!await db.isStreamClipRecordingEnabled(stream)) return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
             const rec = recorder.getActiveRecording(parsedStreamId);
             if (!rec || !rec.vodId) {
@@ -1167,6 +1185,10 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
             clipEnd = Math.min(clipEnd, safeEdge);
             const liveStart = Math.max(0, clipEnd - dur);
             if (clipEnd - liveStart < 1) return res.status(400).json({ error: 'Not enough recorded footage yet — try again in a moment.', no_recording: true });
+            // The active recording is clipped only by someone who may see it, as the stream-time and VOD clips are.
+            let vod;
+            try { vod = await media.getVod(rec.vodId); } catch (err) { return mediaErr(res, err, 'VOD not found'); }
+            if (!vod || !await access.canView(req.user, vod)) return vodNotFound(res);
 
             const clip = await media.createClip({
                 vod_id: rec.vodId,
@@ -1196,6 +1218,7 @@ router.post('/clips', requireAuth, clipUpload.single('video'), async (req, res) 
         if (!await access.canView(req.user, vod)) return vodNotFound(res);
         const effStreamId = parsedStreamId || vod.stream_id || null;
         const effStream = effStreamId ? await db.getStreamById(effStreamId) : null;
+        if (await agentStreamClosedTo(req.user, effStream)) return vodNotFound(res);
         if (effStream && !await db.isStreamClipRecordingEnabled(effStream)) {
             return res.status(403).json({ error: 'Clipping is disabled for this stream.' });
         }
