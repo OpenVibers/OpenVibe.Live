@@ -308,6 +308,15 @@ const run = (over = {}) => ({ id: 'run_01JAB2C3D4E5F6G7H8J9K0MNPA', status: 'suc
     script.next.push({ status: 429, body: { code: 'quota.exceeded', detail: 'quota exceeded', retry_after_seconds: 3600 } });
     ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-8', explain: true });
     assert.deepStrictEqual([ex.in_flight, ex.error.code, ex.error.retry_after_seconds], [false, 'quota.exceeded', 3600]);
+    // One request keeps both records (the merge with main's runOutcome): the per-call outcome the AI viewers' refusal
+    // wait reads, and explain's own failure, each with its own shape. Only a positive Retry-After is a hint (main's rule).
+    script.next.push({ status: 429, headers: { 'Retry-After': '45' }, body: { code: 'quota.exceeded', detail: 'quota exceeded' } });
+    let both = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-9', explain: true });
+    assert.deepStrictEqual(both.problem, { status: 429, code: 'quota.exceeded', retry_after_seconds: 45 }, 'runOutcome still gets its problem');
+    assert.deepStrictEqual([both.cancelled, both.run.status, both.run.in_flight, both.run.error.code, both.run.error.retry_after_seconds], [false, 'unanswered', false, 'quota.exceeded', 45]);
+    script.next.push({ status: 503, headers: { 'Retry-After': '-5' }, body: { code: 'ai.resting', detail: 'resting' } });
+    both = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-10', explain: true });
+    assert.deepStrictEqual([both.problem.code, both.problem.retry_after_seconds, both.run.error.code, both.run.error.retry_after_seconds], ['ai.resting', null, 'ai.resting', null], 'a negative Retry-After is no hint for either');
     // Which failed requests may have reached AI: only a connection never made sent nothing.
     const cause = (code) => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) });
     assert.strictEqual(svc.mayHaveSent(cause('ECONNREFUSED')), false);
