@@ -86,7 +86,7 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 Every episode gets one picture of its own, stored in OpenVibe.Media at 1200×630: the stream's own most interesting
 moments laid as prints over a funny editorial illustration of what was talked about (the owner, 12-12: "a variety of
 frames that it deems interesting combined together with the ai image generation tools"). It is the Rundown's card in
-the feed; until it exists (or when it is refused) the stream's own thumbnail is the fallback.
+the feed; until it exists (or when it is refused) the card has no picture rather than another one standing in.
 
 - **The moments.** `server/rundown/art.js` takes up to eight seconds worth a look: the episode's best takes by score
   (a little way into each), the AI's moments (`ai_moments`), then where people clipped, two minutes apart at least; an
@@ -155,6 +155,12 @@ the feed; until it exists (or when it is refused) the stream's own thumbnail is 
   made after the chosen model failed records the route's model, or `auto (the network route)`, never the chosen model.
   The answer is resized and cropped to 1200×630 and uploaded through Live's Media client as the
   streamer's file. `GET /api/rundown/streams` carries the result as `episode.picture_url` (null until it exists).
+- **Where it shows.** Every episode card (the front page, its episodes view, the streamer's page, "More from") and
+  the top of the episode page draw `picture_url`, and only it: a stream thumbnail or the streamer's face is never
+  passed off as the episode's picture, and a picture that fails to load leaves the card without one. A remake keeps
+  the last finished picture shown until the new one is done; words re-judged as unpicturable show none, and an NSFW
+  stream or channel shows none, as with its thumbnail.
+  `test/rundown-episode-picture-chrome.test.js` checks it at 390 and 1280 px in a light and a dark theme.
 
 The owner's controls are in the admin panel (OpenVibe.Network `/admin#ai`, "The Rundown's episode pictures") and in
 Live's API, owner-only:
