@@ -354,9 +354,12 @@ const waitFor = async (pred, what, ms = 3000) => {
     app.use('/api/mod', require('../server/admin/mod-routes'));
     app.use('/api/streams', require('../server/streaming/routes'));
     const port = await listen(http.createServer(app));
+    // A fresh socket per request (Connection: close): the publication-proof step migrates a second PGlite database in
+    // this process, and on a loaded runner that outlasts the server's 5 s keep-alive, so a reused idle socket was
+    // reset under the next request (CI's ECONNRESET at 6c5591ad).
     const call = async (method, p, { token, body, headers = {} } = {}) => {
         const res = await fetch(`http://127.0.0.1:${port}${p}`, {
-            method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+            method, headers: { 'Content-Type': 'application/json', Connection: 'close', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
             body: body ? JSON.stringify(body) : undefined,
         });
         const text = await res.text();
