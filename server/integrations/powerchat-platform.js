@@ -145,7 +145,9 @@ async function destRelayEnabled(destId) {
 
 // ── chat:write ───────────────────────────────────────────────
 const _chatBuckets = new Map(); // userId → { count, resetAt }  (~120/min limit; we cap at 100)
-async function forwardChat(streamerUserId, { chatterName, externalChatterId, message, messageId, avatarUrl, avatarFallback, isModerator, isSubscriber } = {}) {
+// guard: the caller's check right before the line leaves (apiRequest awaits it before each attempt); a refusal sends
+// nothing, returns 'refused' and is not counted as a relay failure.
+async function forwardChat(streamerUserId, { chatterName, externalChatterId, message, messageId, avatarUrl, avatarFallback, isModerator, isSubscriber, guard = null } = {}) {
     if (!message || !chatterName) return;
     const conn = await _connFor(streamerUserId, 'chat:write');
     if (!conn) return;
@@ -158,7 +160,7 @@ async function forwardChat(streamerUserId, { chatterName, externalChatterId, mes
     const sentId = String(messageId || crypto.randomUUID()).slice(0, 128);
     try {
         await oauth.apiRequest(streamerUserId, {
-            method: 'POST', path: '/chat',
+            method: 'POST', path: '/chat', guard,
             // Field caps match the PowerChat schema (chatterName 1-48, externalChatterId
             // 1-128, message 1-500) — over-long values 400 with VALIDATION_ERROR.
             // messageId is REQUIRED (idempotency key): a body without it is a 400, so
@@ -182,6 +184,7 @@ async function forwardChat(streamerUserId, { chatterName, externalChatterId, mes
         _trackAccepted(streamerUserId, sentId);
         return 'accepted';
     } catch (e) {
+        if (e && e.refused) return 'refused';
         await _noteApiError(streamerUserId, 'chat:write', e);
         // This used to be silently swallowed, which meant a broken overlay relay looked
         // exactly like a working one. Log the first failure and then at most one per

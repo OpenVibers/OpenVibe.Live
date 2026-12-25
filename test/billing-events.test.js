@@ -180,8 +180,10 @@ const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H
     require('../server/overlay/overlay-alerts').emit = async () => {};
     const billing = require('../server/monetization/billing-client');
     billing.subjectFor = async (id) => (id === 3 ? SID.bob : SID.ann);
-    billing.request = async () => ({ transaction: { id: 'txn_01JAB2C3D4E5F6G7H8J9K0MNC3', metadata: { renewal: true, tier: 1 } }, subscription: { id: 'sub_1', current_period_end: null } });
+    billing.request = async () => ({ transaction: { id: 'txn_01JAB2C3D4E5F6G7H8J9K0MNC3', metadata: { renewal: true, tier: 1, cost_bits: 500 } }, subscription: { id: 'sub_1', current_period_end: null } });
     billing.api.entitlement = async () => null;
+    billing.api.tiers = async () => ({ tiers: [], default_price_cents: 500 });   // main's rule: the price is confirmed before a purchase
+    billing.api.rates = async () => ({ bits_per_usd: 100 });                     // and the Vibes it takes
     const viaRoute = await require('../server/monetization/billing-actions').subscribe({ user: await db.getUserById(2), headers: {} }, { streamer: await db.getUserById(3), provider: 'bucks' });
     assert.strictEqual(viaRoute.status, 200, JSON.stringify(viaRoute.body));
     await post(settled('subscription', { transaction_id: 'txn_01JAB2C3D4E5F6G7H8J9K0MNC3', from_subject: SID.ann, to_subject: SID.bob, provider: null, metadata: { renewal: true, tier: 1 } }));
@@ -194,7 +196,7 @@ const SID = { ann: 'usr_01JAB2C3D4E5F6G7H8J9K0MNA1', bob: 'usr_01JAB2C3D4E5F6G7H
     const routeFed = [];
     require('../server/overlay/overlay-alerts').emit = async (a) => { routeFed.push(a.naturalKey); };
     pcPlatform.forwardSubscription = (streamerId, o) => { subAlerts.push([streamerId, o]); return new Promise(() => {}); };
-    billing.request = async () => ({ transaction: { id: 'txn_01JAB2C3D4E5F6G7H8J9K0MND4', metadata: { renewal: false, tier: 1 } }, subscription: { id: 'sub_2', current_period_end: null } });
+    billing.request = async () => ({ transaction: { id: 'txn_01JAB2C3D4E5F6G7H8J9K0MND4', metadata: { renewal: false, tier: 1, cost_bits: 500 } }, subscription: { id: 'sub_2', current_period_end: null } });
     const routeReq = { user: await db.getUserById(2), headers: {} };
     const heldRoute = await held(require('../server/monetization/billing-actions').subscribe(routeReq, { streamer: await db.getUserById(3), provider: 'bucks' }), 'the subscribe route');
     assert.strictEqual(heldRoute.status, 200, JSON.stringify(heldRoute.body));

@@ -17,6 +17,9 @@ function createSendShell({ shellHtml, sendDocument, assets }) {
         if (typeof html !== 'string' || !html) return sendDocument(res, 'index.html', urlPath);
         if (!res.getHeader('Cache-Control')) assets.setNoCache(res);
         setRobotsHeader(res, html);
+        // A page whose owner said no to AI training (seo.shellHtml: a stream slot) says it in the header too.
+        const agentLayer = require('openvibe-shared/agent-layer');
+        if (agentLayer.saysNoAi(html)) agentLayer.noTraining(res);
         try { res.setHeader('Content-Security-Policy-Report-Only', assets.cspReportOnly(html)); } catch { /* the header is optional */ }
         res.type('html').send(html);
         return true;
