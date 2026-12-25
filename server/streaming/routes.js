@@ -2586,15 +2586,28 @@ function unlistedStreamClosed(req, stream) {
         && !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80)));
 }
 const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, s.kept_unlisted, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug,
-        ${db.agentHiddenSql('ms')} AS agent_hidden
+        ${db.agentHiddenSql('ms')} AS agent_hidden, ms.kind AS managed_stream_kind
     FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ?`;
+/**
+ * The gate of every read of a stream by its number (GET /:id, /:id/pips, /:id/health, /:id/history): unlistedStreamClosed
+ * above (a named unlisted slot's; a private or unlisted agent stream's, its streamer's and staff's only). → true when
+ * the answer is already sent: 404. `stream` needs STREAM_GATE_SQL's columns (db.getStreamById has them).
+ */
+function streamRefused(req, res, stream) {
+    const closed = !stream || unlistedStreamClosed(req, stream);
+    if (closed) res.set('Cache-Control', 'no-store').status(404).json({ error: 'Stream not found' });
+    return closed;
+}
 router.get('/:id/pips', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
-    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).then((r) => r || null, () => undefined) : null;   // null = no such stream, undefined = the read failed
+    if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    if (streamRefused(req, res, stream)) return;
     // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
-    // The player's push-triggered re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
-    res.set('Cache-Control', stream.unlisted || stream.agent_hidden || stream.kept_unlisted ? 'private, max-age=15' : 'public, max-age=15');
+    // So is an agent stream's, public or not: it may be made private in the next second. The player's push-triggered
+    // re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
+    res.set('Cache-Control', stream.unlisted || stream.agent_hidden || stream.kept_unlisted || stream.managed_stream_kind === 'agent'
+        ? 'private, max-age=15' : 'public, max-age=15');
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });
 
@@ -2603,8 +2616,9 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
 // the way in, which tracks the server receives, and the sound state; never a key, an address or a session id.
 router.get('/:id/health', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
-    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).then((r) => r || null, () => undefined) : null;   // null = no such stream, undefined = the read failed
+    if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    if (streamRefused(req, res, stream)) return;
     let ingest = stream.protocol || 'unknown';
     let tracks = null;
     if (stream.is_live && ['webrtc', 'browser', 'screen'].includes(stream.protocol)) {
@@ -2659,7 +2673,7 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
 router.get('/:id/history', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
-        if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        if (streamRefused(req, res, stream)) return;
         const history = require('./stream-history');
         const media = require('../media-client');
         const access = require('../media-proxy/access');
@@ -2699,8 +2713,9 @@ router.get('/:id/timeline', utcTimeline.gate, optionalAuth, utcTimeline.makeHand
 router.get('/:id', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
-        if (!stream) return res.status(404).json({ error: 'Stream not found' });
-        if (unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        if (streamRefused(req, res, stream)) return;
+        const agentSession = stream.managed_stream_kind === 'agent';
+        delete stream.managed_stream_kind;
 
         // Read the key before redacting it: the JSMPEG relay channel is addressed by the slot key,
         // and deleting it first sent slot-keyed JSMPEG streams to the account-key channel.
@@ -2763,12 +2778,23 @@ router.get('/:id', optionalAuth, async (req, res) => {
         if (req.user && Number(req.user.id) === Number(stream.user_id)) await attachBroadcastDevice(stream);
         // An unlisted or non-public agent stream's picture goes to its streamer and staff only (db.picturePublic, the
         // rule /api/thumbnails keeps): to anyone else the answer leaves thumbnail_url out, and it is never cached. Read
-        // here, after every wait above; a lookup that fails leaves it out too.
+        // after every wait above; a lookup that fails leaves it out too. Only the agent session's second look follows.
         let gate = null;
         try { gate = await db.getStreamPictureGate(stream.id); } catch { gate = null; }
         if (!db.picturePublic(gate)) {
             res.set('Cache-Control', 'private, no-store');
             if (!(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)))) delete stream.thumbnail_url;
+        }
+        // An agent session is checked again before it leaves: it may have been made private while this was read. No shared
+        // cache holds even a public one's answer, for the same reason.
+        if (agentSession) {
+            if (!/no-store/.test(res.get('Cache-Control') || '')) res.set('Cache-Control', 'private, no-cache');
+            let now;
+            try { now = await db.get(STREAM_GATE_SQL, [stream.id]); } catch (err) {
+                console.warn('[Streams] could not read stream ' + stream.id + ' again: ' + err.message);
+                return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+            }
+            if (streamRefused(req, res, now)) return;
         }
         res.json({ stream });
     } catch (err) {

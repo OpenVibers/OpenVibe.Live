@@ -1432,6 +1432,15 @@ function _chatCacheRead(room) {
         const v = JSON.parse(raw);
         if (!v || !v.data || !Array.isArray(v.data.messages)) return null;
         if (Date.now() - (v.at || 0) > 3 * 86400000) return null; // older than three days: not worth showing
+        // A kept line whose expiry has passed since (the sweep's delete came while this page was away) is neither
+        // painted nor kept: judged by this browser's clock, as the copy is only a head start the fetch then replaces.
+        const now = Date.now(), live = (rows) => (Array.isArray(rows) ? rows.filter((m) => !_chatLineExpired(m, now)) : rows);
+        const messages = live(v.data.messages), globalMsgs = live(v.globalMsgs);
+        if (messages.length !== v.data.messages.length || (Array.isArray(globalMsgs) && globalMsgs.length !== v.globalMsgs.length)) {
+            v.data.messages = messages;
+            if (Array.isArray(globalMsgs)) v.globalMsgs = globalMsgs;
+            try { localStorage.setItem(_chatCacheKey(room), JSON.stringify(v)); } catch { /* the copy is optional */ }
+        }
         return v;
     } catch { return null; }
 }
@@ -2277,6 +2286,7 @@ function handleChatMessage(msg) {
             _applyChatEmbeds(msg);
             break;
         case 'chat':
+            if (_chatLineExpired(msg)) break;   // already past its expiry: never drawn, never spoken
             addChatMessage(msg);
             // Self-mode TTS: speak every incoming chat message via browser synthesis
             // Only use broadcast TTS when viewing own channel chat
@@ -2466,6 +2476,7 @@ function handleChatMessage(msg) {
             break;
         }
         case 'tts':
+            if (_chatLineExpired(msg)) break;
             // Shown as a chat line too (people heard /tts and saw nothing); speaking below is unchanged.
             addChatMessage({ ...msg, type: 'chat', message_type: 'tts' });
             // Legacy browser-side TTS (Self TTS mode)
@@ -6341,6 +6352,7 @@ function _closeGlobalFeed() {
 function _handleGlobalFeedMessage(msg) {
     // Only process chat messages — ignore system, auth, user-count, etc.
     if (msg.type !== 'chat') return;
+    if (_chatLineExpired(msg)) return;   // Global's copy of a line already past its expiry
 
     const hasStreamChannel = !!msg.stream_channel;
 
@@ -6410,6 +6422,24 @@ function _parseMsgTime(raw) {
     const s = String(raw);
     const isUTC = s.includes('Z') || s.includes('+') || s.includes('T');
     return new Date(isUTC ? s : s.replace(' ', 'T') + 'Z');
+}
+
+/**
+ * True when a chat line's expiry (auto_delete_at) has passed, so no panel may draw it (plan card 44, CHAT-UX-02).
+ * Chat no longer pushes such a line live (OpenVibe.Chat#1030) and its history reads leave it out; this covers a Chat
+ * release from before that (a relay's late retry, Global's mirror copy) and this browser's cached copy of a room.
+ * A socket line is judged against the server's own send time (its `timestamp`), so a browser clock that runs fast
+ * never hides a live line; pass `now` to judge by another clock. No zone means UTC; an expiry that cannot be read
+ * counts as passed, as Chat reads it.
+ */
+function _chatLineExpired(msg, now) {
+    const raw = msg && msg.auto_delete_at;
+    if (raw == null || raw === '') return false;
+    const at = typeof raw === 'string' ? _parseMsgTime(raw).getTime() : NaN;
+    if (!Number.isFinite(at)) return true;
+    let ref = now != null ? Number(now) : (msg.timestamp ? _parseMsgTime(msg.timestamp).getTime() : NaN);
+    if (!Number.isFinite(ref)) ref = Date.now();
+    return !(at > ref);
 }
 
 function _buildCrossfeedEl(msg) {

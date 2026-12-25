@@ -529,6 +529,19 @@ async function mayView(row, { viewer = null, secret = null } = {}) {
 }
 
 /**
+ * The one rule for who may see an agent stream: its owner, a view ticket for it (`ticket`, the raw `wvt_`), or mayView
+ * (public; the unlisted link's secret; the sharing system for a private one). Its page (GET /api/streams/agent/:id)
+ * and its watch reads (routes.js watchable) both ask it. A session read by its number opens less: a private or
+ * unlisted one to its streamer and staff only (streaming/routes.js unlistedStreamClosed).
+ */
+async function mayWatch(row, { viewer = null, secret = null, ticket = null } = {}) {
+    if (!row) return false;
+    if (viewer && Number(viewer.id) === Number(row.user_id)) return true;
+    if (typeof ticket === 'string' && await require('./tickets').findViewById(ticket, row.managed_stream_id)) return true;
+    return await mayView(row, { viewer, secret });
+}
+
+/**
  * A clip stays its maker's after a share or a link is taken back, so on a private or unlisted stream only its owner
  * makes one (the rule of media-proxy/vods.js agentStreamClosedTo). On a public stream anyone who may watch does.
  */
@@ -575,5 +588,5 @@ module.exports = {
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
     create, update, markPublishing, end, pendingBotStops, setVisibility, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,
-    mayView, clipClosedTo, clipClosedFor, syncChatRoom, closeChatRoom,
+    mayView, mayWatch, clipClosedTo, clipClosedFor, syncChatRoom, closeChatRoom,
 };
