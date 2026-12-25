@@ -374,9 +374,9 @@ console.warn = () => {};
             } finally { pastes.createPaste = async (p) => { pasted.push(p); return { id: 1 }; }; onPasteToken = null; onPasteAnswer = null; pasteStatus = 200; }
             // The rollup's own run: withdrawn after its timeline reads, it is not sent.
             rolled.length = 0;
-            assert.strictEqual(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, { guard: async () => false }), null);
+            assert.strictEqual(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, null, { guard: async () => false }), null);
             assert.deepStrictEqual(rolled, [], 'a withdrawn rollup does not reach OpenVibe.AI');
-            assert.ok(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, { guard: async () => true }));
+            assert.ok(await realSummary([{ description: 'a' }, { description: 'b' }], stream.id + 1, null, { guard: async () => true }));
             assert.deepStrictEqual(rolled, ['sent'], 'a standing one does');
             // Hearing turned off while the frame is looked at: the frame is kept, no speech is taken for it.
             await setCfg({}, {});

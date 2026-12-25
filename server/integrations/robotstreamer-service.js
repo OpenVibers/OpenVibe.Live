@@ -31,7 +31,7 @@ async function rsFollowUps(stream, username, rawUsername, message, avatar, id, w
                 chatterName: username,
                 externalChatterId: `rs:${username}`,
                 message,
-                messageId: id ? `ov-${id}` : undefined,
+                messageId: pc.chatMessageId(id),
                 avatarUrl: avatar || undefined,
                 // Placeholder letter from the REAL name — "[RS] name"
                 // would otherwise render "[" for every RS chatter.

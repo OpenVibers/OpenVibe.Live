@@ -119,7 +119,7 @@ const part = (l, id) => l.parts.find((p) => p.id === id);
             for (const device of CATALOG.devices) {
                 const d = layoutFor(device);
                 assert.deepStrictEqual(uiLayout.validate(CATALOG, d), { ok: true, reasons: [] });
-                assert.deepStrictEqual(d.parts.map((p) => p.id), ['guide', 'chat', 'viewers', 'alerts', 'scenes']);
+                assert.deepStrictEqual(d.parts.map((p) => p.id), ['guide', 'chat', 'viewers', 'alerts', 'stream', 'scenes']);
             }
             assert.ok(CATALOG.parts.every((p) => !p.pressed), 'a card is never a command');
         });

@@ -93,7 +93,7 @@ const director = require('../server/ai/viewers/director');
             INSERT INTO linked_accounts VALUES (7,'network','owner-test');
         `);
         const args = { userId: 7, stream, settings: levels, bots, sinceChatId: 0, now, intents: [{ kind: 'viewer', text: 'PRIVATE_INTENT_TEXT' }] };
-        const stablePrefix = context.viewerPlanPrefix({ bots, settings: levels });
+        const stablePrefix = await context.viewerPlanPrefix({ bots, settings: levels });
         const stable = stablePrefix.text;
         assert.deepEqual(stablePrefix.carries, [], 'the planner prefix carries no sense (no session rollup in it)');
         assert.ok(stable.includes('little compiler') && stable.includes('likes colours') && !stable.includes('PRIVATE_OLD_MEMORY'));
