@@ -17,7 +17,7 @@ console.warn = () => {};
 (async () => {
     const db = require('../server/db/database');
     await db.initDb();
-    await db.createUser({ username: 'popstar', email: 'pop@x', password_hash: 'x', display_name: 'popstar', stream_key: 'p'.repeat(32) });
+    if (!await db.getUserByUsername('popstar')) await db.createUser({ username: 'popstar', email: 'pop@x', password_hash: 'x', display_name: 'popstar', stream_key: 'p'.repeat(32) });
 
     const media = require('../server/media-client');
     const lookups = require('../server/media-proxy/lookups');
@@ -29,7 +29,7 @@ console.warn = () => {};
         inFlight--;
         return fn(...a);
     };
-    media.listVods = slow(() => { calls.vods++; return { vods: [{ id: 1, title: 'big night' }] }; });
+    media.listVods = slow(() => { calls.vods++; return { vods: [{ id: 1, title: 'big night', visibility: 'public' }] }; });
     media.listClips = slow(() => { calls.clips++; throw new Error('Media down'); });
     lookups.topContentRanges = slow(() => { calls.ranges++; return { week: null, month: null, all: null }; });
 

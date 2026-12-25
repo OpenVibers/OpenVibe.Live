@@ -39,7 +39,8 @@ function fixture() {
     sessionStorage.setItem('ov_label_prefs', JSON.stringify({
         at: Date.now(), subject: 'viewer', prefs: { language: 'show', spoilers: 'blur', graphic: 'hide' },
     }));
-    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' : '';
+    // window.previousRelease: a tab still on the last release's app.js (no data-ov-labels-all) loads this file after a deploy.
+    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' + (window.previousRelease ? '' : ' data-ov-labels-all="' + s.label + '"') : '';
     window.api = async url => {
         if (url.includes('/chat')) return { available: true, messages: [] };
         if (url.includes('?not=') && window.nextRequest) return window.nextRequest;
@@ -54,6 +55,20 @@ function fixture() {
         loadSource(url) { this.url = url; }
         attachMedia(video) { video.engine = this; this.dispatchEvent(new Event('parsed')); }
         destroy() { this.destroyed = true; }
+    };
+    // flv.js as the OBS (RTMP) relay player: errors arrive through its own emitter, frames through the video.
+    window.flvjs = {
+        isSupported: () => true,
+        createPlayer(source) {
+            const p = new EventTarget();
+            return Object.assign(p, {
+                source,
+                on(type, fn) { p.addEventListener(type, e => fn(...(e.detail || []))); },
+                attachMediaElement(video) { video.engine = p; },
+                load() {}, pause() {}, unload() {}, detachMediaElement() {},
+                destroy() { p.destroyed = true; },
+            });
+        },
     };
     window.JSMpeg = { Player: class {
         constructor(_url, opts) { window.output = this.audioOut = opts.audio && { volume: 1 }; }
@@ -71,6 +86,27 @@ function fixture() {
 
 const app = express();
 app.get('/featured.js', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/js/home-featured.js')));
+// flv.js's script request never answers: a stalled load is the start deadline's to end. Each request that reaches the
+// server is logged, so the page can tell a fresh request from a retry that rejoined the hung one.
+const flvAsked = [];
+const flvWaiters = new Set();
+app.get('/js/vendor/flv-1.6.2.min.js', (req) => {
+    flvAsked.push(req.originalUrl);
+    for (const wake of flvWaiters) wake();
+});
+// The requests so far (then forgotten), answered once `min` have arrived or after 3 s with what there is.
+app.get('/flv-asked', (req, res) => {
+    const min = Number(req.query.min) || 0;
+    const answer = () => {
+        flvWaiters.delete(check);
+        clearTimeout(timer);
+        res.json(flvAsked.splice(0));
+    };
+    const check = () => { if (flvAsked.length >= min) answer(); };
+    const timer = setTimeout(answer, 3000);
+    flvWaiters.add(check);
+    check();
+});
 app.get('/featured.css', (_req, res) => res.sendFile(path.resolve(__dirname, '../public/css/features/featured.css')));
 for (const file of ['ov-labels.js', 'ov-labels.css']) {
     app.get('/' + file, (_req, res) => res.sendFile(path.join(path.dirname(require.resolve('openvibe-shared')), file)));
@@ -102,7 +138,7 @@ async function exercise() {
         window.nextRequest = null;
         window.nativeHls = native;
         Object.defineProperty(document, 'hidden', { configurable: true, value: false });
-        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint: { videoPort: 9710 }, preview_url: preview, label };
+        window.stream = { id: 1, username: 'fixture', title: 'Live', protocol, endpoint: { videoPort: 9710, flvUrl: '/api/streams/rtmp-proxy/1.flv' }, preview_url: preview, label };
         homeFeatured.boot(true);
         await settle();
         OVLabels.apply();
@@ -177,6 +213,17 @@ async function exercise() {
         one('.ov-labels-gate').click();
         await settle();
         await playable();
+    });
+    await run('previous release app.js: Show starts the player', async () => {
+        window.previousRelease = true;
+        try {
+            await mount(playlist, 'spoilers');
+            check(one('.hf').getAttribute('data-ov-labels-state') === 'blur', 'Shared blurs it');
+            still();
+            one('.ov-labels-gate').click();
+            await settle();
+            await playable();
+        } finally { window.previousRelease = false; }
     });
     for (const native of [false, true]) {
         const protocol = native ? 'native HLS' : 'hls.js';
@@ -288,6 +335,290 @@ async function exercise() {
             }
         });
     }
+    // Plan 68: an OBS (RTMP) card waits for the relay's first frame like HLS, retries a silent or failing relay, and
+    // releases a pending relay on every cancellation.
+    const flvError = v => v.engine.dispatchEvent(new CustomEvent('error', { detail: ['NetworkError', 'Exception'] }));
+    await run('FLV pending until the first frame', async () => {
+        await mount(null, '', false, 'rtmp');
+        const pending = video();
+        check(pending?.engine && getComputedStyle(pending).visibility === 'hidden' && !sound(), 'a pending relay is hidden and has no sound control');
+        await playable();
+    });
+    await run('FLV silent relay falls back and retries', async () => {
+        await mount(null, '', false, 'rtmp');
+        const pending = video();
+        fire(10000);
+        await settle();
+        check(!pending.isConnected && pending.engine.destroyed, 'a relay with no frame in 10 s is released');
+        still();
+        const img = one('.hf-frame');
+        fire(4000);
+        await settle();
+        const retry = video();
+        check(retry && retry !== pending && img.isConnected && getComputedStyle(retry).visibility === 'hidden', 'the retry keeps the still until its first frame');
+        await frame(retry);
+        check(!img.isConnected, 'the first frame replaces the still');
+    });
+    await run('FLV error before a frame retries', async () => {
+        await mount(null, '', false, 'rtmp');
+        flvError(video());
+        await settle();
+        still();
+        fire(4000);
+        await settle();
+        await playable();
+    });
+    await run('FLV error while playing retries', async () => {
+        await mount(null, '', false, 'rtmp');
+        await playable();
+        flvError(video());
+        await settle();
+        still();
+        fire(4000);
+        await settle();
+        await playable();
+    });
+    // 12-22 recheck of #1717: a player paused while the card was away (scrolled off, a hidden tab) resumes at the live
+    // edge, not as far behind live as the pause lasted (flv.js and HLS kept the old position for good).
+    for (const kind of ['FLV', 'hls.js', 'native HLS']) {
+        for (const cause of ['offscreen', 'hidden tab']) {
+            await run(kind + ' resume after ' + cause + ' goes to the live edge', async () => {
+                if (kind === 'FLV') await mount(null, '', false, 'rtmp');
+                else await mount(playlist, '', kind === 'native HLS');
+                const v = video();
+                await frame(v);
+                let at = 10;
+                const ranges = { length: 1, start: () => 0, end: () => 60 };
+                Object.defineProperties(v, {
+                    currentTime: { configurable: true, get: () => at, set: (t) => { at = t; } },
+                    buffered: { configurable: true, value: ranges },
+                    seekable: { configurable: true, value: ranges },
+                });
+                const away = (gone) => {
+                    if (cause === 'offscreen') { intersect(!gone); return; }
+                    Object.defineProperty(document, 'hidden', { configurable: true, value: gone });
+                    document.dispatchEvent(new Event('visibilitychange'));
+                };
+                away(true);
+                await settle();
+                away(false);
+                await settle();
+                check(video() === v && sound() === 'Unmute', 'the same player resumes');
+                check(at > 50 && at < 60, 'resumed ' + (60 - at) + ' s behind live');
+            });
+        }
+    }
+    for (const cause of ['Next', 'Hide', 'page exit', 'hidden tab', 'offscreen']) {
+        await run('FLV pending ' + cause, async () => {
+            await mount(null, '', false, 'rtmp');
+            const pending = video();
+            if (cause === 'Next') {
+                window.nextRequest = new Promise(() => {});
+                one('.hf-next').click();
+            }
+            if (cause === 'Hide') one('.hf-hide').click();
+            if (cause === 'page exit') document.dispatchEvent(new CustomEvent('ov:page', { detail: { page: 'watch' } }));
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(false);
+            await settle();
+            check(!pending.isConnected && pending.engine.destroyed, 'cancel and release the pending relay immediately');
+            await frame(pending);
+            flvError(pending);
+            await settle();
+            fire(4000);
+            await settle();
+            check(!sound() && !video(), 'a late relay event revived a cancelled card');
+            if (cause === 'hidden tab') {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            }
+            if (cause === 'offscreen') intersect(true);
+            if (['hidden tab', 'offscreen'].includes(cause)) {
+                await settle();
+                check(video() !== pending, 'a fresh relay after visibility recovery');
+                await playable();
+            }
+        });
+    }
+    // 12-22 review (2): flv.js's script load is part of the start, so a load that stalls ends at the 10 s deadline.
+    // 12-22 second review (2): the deadline retires the stalled script, and the retry asks the server again under a URL
+    // of its own (a new element for the same URL would rejoin the hung request); the retired load arriving late starts
+    // nothing.
+    await run('FLV stalled script load is retired and asked for again', async () => {
+        const flv = window.flvjs;
+        const sel = 'script[data-hf-src="/js/vendor/flv-1.6.2.min.js"]';
+        const asked = async (min) => (await fetch('/flv-asked?min=' + min)).json();
+        try {
+            delete window.flvjs;
+            await asked(0);
+            await mount(null, '', false, 'rtmp');
+            const first = one(sel);
+            check(first && !video(), 'the relay waits for flv.js');
+            fire(10000);
+            await settle();
+            check(!first.isConnected, 'the start deadline retires the stalled script');
+            still();
+            fire(4000);
+            await settle();
+            const retry = one(sel);
+            check(retry && retry !== first && document.querySelectorAll(sel).length === 1 && !video(), 'the retry loads a fresh script element');
+            const urls = await asked(2);
+            check(urls.length === 2 && urls[0] !== urls[1], 'the retry makes a request of its own, got: ' + urls.join(' '));
+            window.flvjs = flv;
+            first.dispatchEvent(new Event('load'));
+            await settle();
+            check(!video() && one('.hf-frame'), 'the retired load arriving late started nothing');
+            retry.dispatchEvent(new Event('load'));
+            await settle();
+            await playable();
+        } finally {
+            window.flvjs = flv;
+            document.querySelectorAll(sel).forEach(s => s.remove());
+        }
+    });
+    // 12-22 second review (1): a start is a frame and an accepted play(), in either order; a refusal that lands with the
+    // frame (the same checkpoint, before the card could promote it) fails the start instead of being lost.
+    const showFrame = v => {
+        Object.defineProperties(v, {
+            readyState: { configurable: true, value: 2 }, videoWidth: { configurable: true, value: 320 },
+            videoHeight: { configurable: true, value: 180 },
+        });
+        v.dispatchEvent(new Event('loadeddata'));
+    };
+    const realPlay = HTMLMediaElement.prototype.play;
+    const deferPlays = () => {
+        const plays = new Map();
+        HTMLMediaElement.prototype.play = function () { return new Promise((resolve, reject) => plays.set(this, { resolve, reject })); };
+        return plays;
+    };
+    const pending = (v, why) => check(v?.isConnected && getComputedStyle(v).visibility === 'hidden' && !sound(), why);
+    for (const kind of ['FLV', 'hls.js']) {
+        const start = () => (kind === 'FLV' ? mount(null, '', false, 'rtmp') : mount(playlist));
+        await run(kind + ' frame, then play accepted', async () => {
+            try {
+                const plays = deferPlays();
+                await start();
+                const v = video();
+                check(plays.has(v), 'the player asked to play');
+                showFrame(v);
+                await settle();
+                pending(v, 'a frame while play() is unsettled is not a start');
+                plays.get(v).resolve();
+                await settle();
+                check(video() === v && getComputedStyle(v).visibility === 'visible' && sound() === 'Unmute', 'frame and accepted play promote the player');
+            } finally {
+                HTMLMediaElement.prototype.play = realPlay;
+            }
+        });
+        await run(kind + ' play accepted, then frame', async () => {
+            try {
+                const plays = deferPlays();
+                await start();
+                const v = video();
+                plays.get(v).resolve();
+                await settle();
+                pending(v, 'an accepted play() without a frame is not a start');
+                showFrame(v);
+                await settle();
+                check(video() === v && getComputedStyle(v).visibility === 'visible' && sound() === 'Unmute', 'accepted play and frame promote the player');
+            } finally {
+                HTMLMediaElement.prototype.play = realPlay;
+            }
+        });
+        await run(kind + ' play refused with the frame', async () => {
+            try {
+                const plays = deferPlays();
+                await start();
+                const v = video();
+                showFrame(v);
+                plays.get(v).reject(new DOMException('autoplay refused', 'NotAllowedError'));
+                await settle();
+                check(!v.isConnected && v.engine.destroyed && !sound(), 'a refusal with the frame releases the start, no sound control');
+                if (kind === 'FLV') {
+                    still();
+                    HTMLMediaElement.prototype.play = realPlay;
+                    fire(4000);
+                    await settle();
+                } else {
+                    // hls.js refused: the browser's own HLS gets its turn, still a start of its own.
+                    const fallback = video();
+                    pending(fallback, 'the native HLS fallback waits for its own start');
+                    plays.get(fallback).resolve();
+                    HTMLMediaElement.prototype.play = realPlay;
+                }
+                await playable();
+            } finally {
+                HTMLMediaElement.prototype.play = realPlay;
+            }
+        });
+    }
+    // 12-22 review (3): a refused play() keeps the still (no paused frame with a sound control) and the card retries.
+    await run('FLV autoplay refusal keeps the still', async () => {
+        const proto = HTMLMediaElement.prototype;
+        const play = proto.play;
+        try {
+            proto.play = async function () { window.refused = this; throw new DOMException('autoplay refused', 'NotAllowedError'); };
+            await mount(null, '', false, 'rtmp');
+            await settle();
+            const pending = window.refused;
+            check(pending?.engine, 'the relay asked to play');
+            check(!pending?.isConnected && pending.engine.destroyed, 'a refused start is released');
+            still();
+            await frame(pending);
+            still();
+            proto.play = play;
+            fire(4000);
+            await settle();
+            await playable();
+        } finally {
+            proto.play = play;
+        }
+    });
+    // 12-22 review (4): a decoder that throws while it is built or torn down leaves nothing behind.
+    await run('FLV decoder construction failure', async () => {
+        const create = flvjs.createPlayer;
+        try {
+            flvjs.createPlayer = () => { throw new Error('decoder construction failed'); };
+            await mount(null, '', false, 'rtmp');
+            check(!one('.hf-media video'), 'no hidden video is left behind');
+            still();
+            flvjs.createPlayer = create;
+            fire(4000);
+            await settle();
+            await playable();
+        } finally {
+            flvjs.createPlayer = create;
+        }
+    });
+    for (const cause of ['Hide', 'deadline']) {
+        await run('FLV unload failure on ' + cause, async () => {
+            const create = flvjs.createPlayer;
+            try {
+                flvjs.createPlayer = (...args) => Object.assign(create(...args), {
+                    unload() { throw new Error('unload failed'); },
+                    detachMediaElement() { this.detached = true; },
+                });
+                await mount(null, '', false, 'rtmp');
+                const pending = video();
+                if (cause === 'Hide') one('.hf-hide').click();
+                else fire(10000);
+                await settle();
+                check(!pending.isConnected && pending.engine.detached && pending.engine.destroyed, 'every teardown step runs past a failing unload');
+                flvjs.createPlayer = create;
+                if (cause === 'deadline') {
+                    still();
+                    fire(4000);
+                    await settle();
+                    await playable();
+                }
+            } finally {
+                flvjs.createPlayer = create;
+            }
+        });
+    }
     // 12-21 review (3): a late playlist leaves the still as the picture until the video has a frame.
     await run('late playlist keeps the still until the first frame', async () => {
         await mount(null);
@@ -354,7 +685,7 @@ async function exercise() {
             }
         }
         assert.equal(failures.length, 0, [...new Set(failures.map(f => f.slice(f.indexOf(' ') + 1)))].join('\n'));
-        console.log('home-featured-playback-chrome: label, sound, first-frame, fallback, retry, still and cancellation matrix at 390/1280 in Paper/Vibe');
+        console.log('home-featured-playback-chrome: label, sound, first-frame, fallback, retry, still and cancellation matrix (HLS and FLV) at 390/1280 in Paper/Vibe');
     } finally {
         await browser?.close();
         server.closeAllConnections();

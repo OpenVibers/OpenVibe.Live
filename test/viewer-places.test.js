@@ -62,7 +62,7 @@ assert.match(routes, /ls\.total_viewer_count = ls\.viewer_places\.total;/);
 // ── The broadcaster: one poll of the channel's answer, merged over its streams ──
 const bc = read('public/js/broadcast.js');
 assert.ok(!/_pollRestreamViewerCounts|_startRsViewerPoll|integration\/validate', \{ method: 'POST', body: \{ robot_input: rs\.robotId/.test(bc), 'the old destination-list and RobotStreamer polls are gone');
-assert.match(bc, /api\(`\/streams\/channel\/\$\{encodeURIComponent\(currentUser\.username\)\}\?pollOnly=1`\)/);
+assert.match(bc, /api\(`\/streams\/channel\/\$\{encodeURIComponent\(currentUser\.username\)\}\?pollOnly=1&mine=1`\)/);
 const fnSrc = (src, name) => {
     const m = new RegExp(`\\n((?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\})\\n`).exec(src);
     assert.ok(m, `${name}() is there`);
@@ -147,5 +147,9 @@ assert.strictEqual(P.summary(sample), `3 on OpenVibe, ${(1400).toLocaleString()}
 assert.strictEqual(P.isOpen(), false);
 assert.ok(!/innerHTML/.test(panel), 'the panel builds nodes (destination names are the streamer\'s own text)');
 assert.match(panel, /document\.fullscreenElement \|\| document\.webkitFullscreenElement/, 'in fullscreen the panel goes inside the fullscreen player');
+
+// 12-22 (the owner, on two counters with the same mark): views are not a place people watch from. Their row has the eye, a restream's row its dot.
+assert.match(read('public/js/home-featured.js'), /rows: \[\{ name: 'Views on OpenVibe', icon: 'eye'/);
+assert.match(panel, /r\.icon \? el\('i', \{ 'data-ov-icon': r\.icon \}\) : el\('span', \{ class: 'ovp-sdot' \}\)/);
 
 console.log('✅ viewer places: one list for the channel player and the broadcaster, added up, OpenVibe first');

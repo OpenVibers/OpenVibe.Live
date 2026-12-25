@@ -123,7 +123,7 @@ Server-side recording is delegated to OpenVibe.Media:
 - **RTMP** — on publish, Live creates a VOD in Media and asks it to pull `rtmp://127.0.0.1:1935/live/<key>`.
 - **WebRTC/WHIP** — Live creates a VOD, requests RTP ingest ports from Media (UDP 12000-12199), and points mediasoup PlainRtpTransports at them.
 - **Browser MediaRecorder** — chunk uploads to `/api/vods/stream/:id/chunk` are forwarded to Media's chunks endpoints.
-- **JSMPEG** — not recorded (no Media ingest for mpeg-ts push).
+- **JSMPEG** — at the publisher's first picture or sound, Live creates a VOD and asks Media to pull `http://127.0.0.1:<relay port>/<key>/` (the relay answers that only to a loopback reader no proxy forwarded); Media encodes it to H.264/AAC.
 
 Completion arrives as `media.vod.ready` / `media.clip.ready` events over OpenVibe.Events.
 
@@ -145,7 +145,7 @@ Completion arrives as `media.vod.ready` / `media.clip.ready` events over OpenVib
 
 ### JSMPEG
 
-- `JSMPEG_VIDEO_PORT`, `JSMPEG_AUDIO_PORT`, `JSMPEG_PUBLIC_URL` (TLS relay ports 9710-9789 via nginx stream in production).
+- `JSMPEG_VIDEO_PORT`, `JSMPEG_AUDIO_PORT`, `JSMPEG_PUBLIC_URL` (TLS relay ports 9710-9789 via nginx stream in production; the relay opens the same ports on `LISTEN_HOST`, 127.0.0.1 in production, and takes the next free pair when one is held). `JSMPEG_PUBLIC_URL` is the address streamers send to and viewers' players open, so it must reach those ports directly: behind a CDN such as Cloudflare name a host that is not proxied (`https://ingest.openvibe.live`). Without it the site's own address is used.
 
 ### Optional production settings
 

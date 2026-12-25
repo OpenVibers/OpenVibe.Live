@@ -48,6 +48,12 @@ const ulid = () => ids.ulid();
     await d.prepare("INSERT INTO managed_streams (user_id, stream_key) VALUES (20, 'sk_live_secret_dana')").run();
     await d.prepare("INSERT INTO api_tokens (user_id, token_hash) VALUES (20, 'hash-secret-dana')").run();
     await d.prepare("INSERT INTO coin_transactions (user_id, stream_id, amount, type) VALUES (20, 2, 5, 'watch'), (20, 2, 3, 'chat_bonus'), (22, 1, 2, 'watch')").run();
+    // Dana moderates: a stream ban of yuri and of a guest (both with the address from their connection), an approved
+    // address on her channel. Xena once banned dana herself.
+    await d.prepare("INSERT INTO bans (stream_id, user_id, ip_address, reason, banned_by) VALUES (1, 22, '203.0.113.7', 'spam', 20), (2, 20, '198.51.100.20', 'rude', 21)").run();
+    await d.prepare("INSERT INTO bans (stream_id, ip_address, anon_id, reason, banned_by) VALUES (1, '203.0.113.8', 'anon-guest-9', 'flood', 20)").run();
+    const danaChannel = (await d.prepare('INSERT INTO channels (user_id) VALUES (20) RETURNING id').get()).id;
+    await d.prepare("INSERT INTO approved_ips (channel_id, ip_address, approved_by, source) VALUES (?, '192.0.2.5', 20, 'manual')").run(danaChannel);
 
     const app = express();
     app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
@@ -109,6 +115,16 @@ const ulid = () => ids.ulid();
         assert.ok(byName['coin_transactions.json'], 'points history is theirs to see (money history is OpenVibe.Billing\'s)');
         const text = JSON.stringify(part);
         for (const secret of ['sk_live_secret_dana', 'hash-secret-dana', '$sso$']) assert.ok(!text.includes(secret), `no ${secret}`);
+        // A moderator's export has the bans and approvals she made, without the other people's addresses.
+        const madeBans = byName['bans.json'].filter((b) => b.banned_by === 20);
+        assert.deepStrictEqual(madeBans.map((b) => b.reason).sort(), ['flood', 'spam'], 'the bans she made are in her export');
+        for (const b of madeBans) assert.ok(!('ip_address' in b) && !('anon_id' in b), `no viewer address in a ban she made: ${JSON.stringify(b)}`);
+        assert.ok(byName['approved_ips.json'].length === 1 && !('ip_address' in byName['approved_ips.json'][0]), 'no address in an approval she made');
+        for (const ip of ['203.0.113.7', '203.0.113.8', 'anon-guest-9', '192.0.2.5']) assert.ok(!text.includes(ip), `no ${ip} in the moderator's export`);
+        assert.strictEqual(byName['bans.json'].find((b) => b.user_id === 20).ip_address, '198.51.100.20', 'a ban of her keeps her own address');
+        // The banned person's own export still shows their row with their address.
+        const yuri = Object.fromEntries((await accountData.exportPart(d, 22)).files.map((f) => [f.name, f.content]));
+        assert.strictEqual(yuri['bans.json'].find((b) => b.user_id === 22).ip_address, '203.0.113.7', 'the banned person sees their own ban');
         assert.strictEqual(await accountData.apply(exp, { send }), 'unchanged', 'a redelivery sends nothing twice');
         assert.strictEqual(sent.length, 1);
         const lone = envelope('network.account.export_requested', { export_id: `exp_${ulid()}`, subject: NOBODY, requested_at: new Date().toISOString(), deadline: new Date(Date.now() + 1800000).toISOString() });
