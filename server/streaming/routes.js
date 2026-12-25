@@ -2600,7 +2600,7 @@ function streamRefused(req, res, stream) {
 }
 router.get('/:id/pips', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).catch(() => undefined) : null;
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).then((r) => r || null, () => undefined) : null;   // null = no such stream, undefined = the read failed
     if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
     if (streamRefused(req, res, stream)) return;
     // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
@@ -2616,7 +2616,7 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
 // the way in, which tracks the server receives, and the sound state; never a key, an address or a session id.
 router.get('/:id/health', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).catch(() => undefined) : null;
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).then((r) => r || null, () => undefined) : null;   // null = no such stream, undefined = the read failed
     if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
     if (streamRefused(req, res, stream)) return;
     let ingest = stream.protocol || 'unknown';
