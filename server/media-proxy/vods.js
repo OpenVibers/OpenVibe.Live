@@ -502,11 +502,38 @@ router.get('/:id/memories', optionalAuth, async (req, res) => {
     }
 });
 
+/** The VOD's sound cues fitted between its spoken lines (`?fit=speech` below): one clock mapping moves both. */
+async function soundsFitToSpeech(vod, streamId) {
+    const vodTime = require('./vod-time');
+    const soundCaptions = require('../ai/sound-captions');
+    const unknown = { cues: [], fit: 'unknown' };
+    // Speech still being written is not known speech: a VOD still recording, or audio its stream left for the
+    // transcriber (speech and sound of one segment land together, so the next segment's lines are not there yet).
+    if (vod.is_recording || vod.status === 'recording' || require('../ai/stream-audio').hasPendingAudio(Number(streamId))) return unknown;
+    let events, mapping;
+    try {
+        events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000, strict: true }) || [];
+        mapping = await vodTime.resolveMapping(vod, { strict: true });
+    } catch { return unknown; }
+    const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
+    const cues = await inVodTime(vod, soundCaptions.cues(events, { spanSec: last }), 'start', { round: false, mapping });
+    if (!cues.length) return { cues: [], fit: 'speech' };
+    const speech = await require('../ai/descriptions').vodSpeech(vod, { mapping });
+    if (speech == null) return unknown;
+    return { cues: soundCaptions.fitToSpeech(cues, speech, vodTime.playableEnd(vod, mapping), { parts: vodTime.playableParts(vod, mapping) }), fit: 'speech' };
+}
+
 /**
  * GET /api/vods/:id/sounds — what was heard in the VOD, as caption cues in its own time: "[laughter]", "[applause]",
  * "[music]" (item 151, C15; server/ai/sound-captions.js: a short list of tags, each above its own bar, nothing written
  * by a model). OpenVibe.Video puts them in the VOD's captions between the spoken lines. Empty for a stream recorded
- * before the timeline, or with nothing worth a tag.
+ * before the timeline, or with nothing worth a tag. `?fit=speech` (a caller opts in) moves each cue into a gap between
+ * the VOD's spoken lines, as its audio description is placed, and drops one with no silence near it; the answer says
+ * `fit: "speech"`. When the speech is not known (a timeline or history read failed, a line has no timing, the clock
+ * mapping cannot place it, the VOD is still recording or its audio still waits for the transcriber) it is
+ * `{ cues: [], fit: "unknown" }`, never cues fitted as if nobody spoke: ask again, or without `fit` for the cues as
+ * heard. No fitted cue ends past the VOD's playable end (vod-time.js playableEnd), nor leaves its part of a joined
+ * recording (playableParts).
  */
 router.get('/:id/sounds', optionalAuth, async (req, res) => {
     try {
@@ -514,6 +541,11 @@ router.get('/:id/sounds', optionalAuth, async (req, res) => {
         if (!vod) return;
         const streamId = vod.stream_id || null;
         if (!streamId) return res.json({ cues: [] });
+        if (req.query.fit === 'speech') {
+            const fitted = await soundsFitToSpeech(vod, streamId);
+            if (fitted.fit === 'unknown') res.set('Cache-Control', 'no-store');
+            return res.json(fitted);
+        }
         const events = await db.getTimeline(streamId, { kind: 'sound', limit: 20000 }) || [];
         const last = events.reduce((m, e) => Math.max(m, Number(e.end_sec) || Number(e.start_sec) || 0), 0);
         const cues = require('../ai/sound-captions').cues(events, { spanSec: last });
