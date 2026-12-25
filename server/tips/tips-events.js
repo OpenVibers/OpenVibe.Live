@@ -15,6 +15,13 @@
  * rest goes into channel_tips once (ref tips:<interaction id>; source powerchat for a tip on the creator's own
  * PowerChat), and a Vibes amount advances the channel's donation goal with its widget update, "Goal reached" line
  * and sound. The chat line is Tips': Live posts none. Each event acts once (inbox consumer live-tips-ready).
+ *
+ * PowerChat (LIVE_POWERCHAT_TIPS=1, off by default): a tip paid on OpenVibe.Tips (origin tips, settled by Billing),
+ * newly recorded here, also reaches the creator's PowerChat overlay, as a Vibes tip with externalId
+ * tips:<interaction id> (PowerChat dedupes a repeat) and the time it settled, under its public name. When the supporter
+ * hid the amount the overlay gets a tip alert with no amount. A tip paid on PowerChat is not sent back. Right before
+ * each attempt Live reads Tips' view again: a tip since hidden, reversed or erased, or whose amount was hidden since,
+ * is not sent, and a failed read sends nothing.
  */
 const db = require('../db/database');
 const channelTips = require('../monetization/channel-tips');
@@ -25,6 +32,7 @@ const EVENT_ID_RE = /^evt_[0-9A-HJKMNP-TV-Z]{26}$/;
 const INTERACTION_RE = /^tint_[0-9A-HJKMNP-TV-Z]{26}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TIMEOUT_MS = 5000;
+const powerchatOn = () => process.env.LIVE_POWERCHAT_TIPS === '1';
 const stats = { received: 0, applied: 0, duplicate: 0, ignored: 0, refused: 0 };
 let inbox = null;
 let tokens = null;
@@ -66,7 +74,7 @@ async function liveUser(subject) {
 }
 
 /** Apply one envelope at most once. Returns 'applied' | 'duplicate' | 'ignored:<why>'. Throws to have it redelivered. */
-async function apply(ev, { read = readInteraction } = {}) {
+async function apply(ev, { read = readInteraction, forwardTip = null } = {}) {
     if (!ev || !EVENT_ID_RE.test(String(ev.event_id || ''))) return 'ignored:envelope';
     if (ev.source !== 'tips') return 'ignored:source';
     if (ev.event_type !== 'tips.interaction.ready') return 'ignored:type';
@@ -87,19 +95,41 @@ async function apply(ev, { read = readInteraction } = {}) {
     const streamId = live && live.is_live ? live.id : null;
     const name = String(shown.supporter_name || i.supporter_name || 'Someone').slice(0, 80);
 
+    const vibes = /^vibes/i.test(String(i.currency || 'vibes'));
     let after = null;
+    let toPowerchat = false;
     const out = await ensureInbox().once(CONSUMER, `tips:${ev.event_id}`, async () => {
         const inserted = await channelTips.record({
             toUserId: creator, fromUserId: supporter, username: name, streamId, amount,
             source: i.origin === 'billing-external' ? 'powerchat' : 'tips', ref: `tips:${p.interaction_id}`,
         });
-        if (!inserted || !(amount > 0) || !/^vibes/i.test(String(i.currency || 'vibes'))) return 'recorded';
+        // Only the first record of this interaction, and only a tip paid on OpenVibe.Tips (never PowerChat's own back).
+        toPowerchat = inserted && i.origin === 'tips' && i.settlement === 'billing';
+        if (!inserted || !(amount > 0) || !vibes) return 'recorded';
         const goalResult = await require('../monetization/vibes').applyDonationToGoal(creator, amount, null);
         if (goalResult) after = () => require('../monetization/goal-announce').announceGoal({ userId: creator, streamId, goalResult, by: name, key: `tips:${p.interaction_id}:goal` });
         return 'goal';
     });
     if (out.duplicate) return 'duplicate';
     if (after) { try { await after(); } catch (e) { console.warn('[TipsEvents] goal announcement:', e.message); } }
+    if (toPowerchat && powerchatOn()) {
+        const shownAmount = (pub) => !pub.amount_hidden && Number(pub.amount) > 0;
+        const send = shownAmount(shown) && vibes ? amount : null;
+        // Tips' view again, right before each attempt: still settled, still shown, not erased, the amount still public.
+        const guard = async () => {
+            const now = await read(p.interaction_id);
+            const pub = now && now.public && typeof now.public === 'object' ? now.public : null;
+            if (!pub || pub.hidden || now.erased_at || !now.payment || now.payment.state !== 'settled') return false;
+            return send === null || shownAmount(pub);
+        };
+        try {
+            const fwd = forwardTip || require('../integrations/powerchat-platform').forwardTip;
+            await fwd(creator, {
+                amount: send, tipperName: String(shown.supporter_name || 'Someone').slice(0, 80),
+                externalId: `tips:${p.interaction_id}`, occurredAt: shown.at, guard,
+            });
+        } catch (e) { console.warn('[TipsEvents] PowerChat tip:', e.message); }
+    }
     return 'applied';
 }
 
