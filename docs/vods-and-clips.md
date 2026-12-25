@@ -145,6 +145,13 @@ Viewers can create clips from live streams:
 
 Clips are **unlisted by default** — the stream owner can publish or delete them from the dashboard.
 
+`POST /api/vods/clips` answers **201** `{ clip }` with a clip Media made at once, and **202** `{ clip, job_id, pending }`
+with one Media still has to make: a cut, or, with `pending: true`, a clip over a recording whose parts are not prepared
+yet (Media waits for them, which can take hours: OpenVibe.Media docs/recordings.md §4). Until 12-24 both were 201. The
+Clip buttons follow that job (`public/js/ov-clip-jobs.js`, `GET /api/clips/:id/job`) until the clip is ready or failed,
+across a reload too: a cut for 30 minutes, a pending clip for 6 hours. A repeat of a clip being made is the same job,
+and its streamer is told once. Cases: `test/clip-pending-job.test.js`.
+
 ### Naming a clip
 
 Naming is optional everywhere. Right after a clip is made without a name (the phone studio's **Clip** button, or the

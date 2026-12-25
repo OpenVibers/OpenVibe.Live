@@ -3059,29 +3059,26 @@ async function resolveStreamRecordingMode(stream) {
     return clipsEnabled ? 'clips' : 'none';
 }
 // Effective VOD/clip visibility for a stream: per-slot setting first, else channel, else public.
-// strict: a read that fails throws instead of answering 'public' (ai/frame-visibility.js sends no picture on it).
-async function resolveStreamVodVisibility(stream, { strict = false } = {}) {
+// An agent stream's recording and clips are never more visible than the stream (plan 319): a private or unlisted
+// agent stream records private (Media's ids are numbers, so "unlisted" there would be a guessable link to a private
+// screen), and only a public one takes the slot or channel default. A lookup that fails is private, never public;
+// strict: it throws instead (ai/frame-visibility.js sends no picture on it).
+const SLOT_VISIBILITY_SQL = (column) => `SELECT ms.${column} AS slot_visibility, ms.kind, a.visibility AS agent_visibility
+    FROM managed_streams ms LEFT JOIN agent_streams a ON a.managed_stream_id = ms.id WHERE ms.id = ?`;
+async function resolveSlotVisibility(stream, column, { strict = false } = {}) {
     try {
         if (stream && stream.managed_stream_id) {
-            const ms = await get('SELECT default_vod_visibility FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
-            if (ms && ms.default_vod_visibility) return ms.default_vod_visibility;
+            const ms = await get(SLOT_VISIBILITY_SQL(column), [stream.managed_stream_id]);
+            if (ms && ms.kind === 'agent' && ms.agent_visibility !== 'public') return 'private';
+            if (ms && ms.slot_visibility) return ms.slot_visibility;
         }
         const ch = stream && await getChannelByUserId(stream.user_id);
-        if (ch && ch.default_vod_visibility) return ch.default_vod_visibility;
-    } catch (e) { if (strict) throw e; }
+        if (ch && ch[column]) return ch[column];
+    } catch (e) { if (strict) throw e; return 'private'; }
     return 'public';
 }
-async function resolveStreamClipVisibility(stream) {
-    try {
-        if (stream && stream.managed_stream_id) {
-            const ms = await get('SELECT default_clip_visibility, slot_clip_recording_enabled FROM managed_streams WHERE id = ?', [stream.managed_stream_id]);
-            if (ms && ms.default_clip_visibility) return ms.default_clip_visibility;
-        }
-        const ch = stream && await getChannelByUserId(stream.user_id);
-        if (ch && ch.default_clip_visibility) return ch.default_clip_visibility;
-    } catch { /* fall through */ }
-    return 'public';
-}
+async function resolveStreamVodVisibility(stream, opts) { return await resolveSlotVisibility(stream, 'default_vod_visibility', opts); }
+async function resolveStreamClipVisibility(stream) { return await resolveSlotVisibility(stream, 'default_clip_visibility'); }
 // Whether clip creation is enabled for a stream's slot (per-stream toggle).
 async function isStreamClipRecordingEnabled(stream) {
     try {
@@ -4714,8 +4711,10 @@ async function setStreamAnalyticsChatTotals(streamId, chatters, messages) {
         [Math.max(0, Math.floor(Number(chatters) || 0)), Math.max(0, Math.floor(Number(messages) || 0)), streamId]);
 }
 
-async function getChannelAnalyticsSummary(userId, days) {
+/** `listedOnly`: the public read, without the streams of unlisted slots (or kept unlisted): every count, total and row. */
+async function getChannelAnalyticsSummary(userId, days, { listedOnly = false } = {}) {
     const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    const listed = listedOnly ? ` AND ${listedSql('s')}` : '';
 
     // Stream history with analytics
     const streams = await all(`
@@ -4725,7 +4724,7 @@ async function getChannelAnalyticsSummary(userId, days) {
                sa.total_watch_minutes, sa.new_followers, sa.clips_created, sa.coins_earned
         FROM streams s
         LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
-        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0
+        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0${listed}
         ORDER BY s.started_at DESC
     `, [userId, cutoff]);
 
@@ -4742,7 +4741,7 @@ async function getChannelAnalyticsSummary(userId, days) {
                SUM(sa.clips_created)::float8 as total_clips
         FROM streams s
         LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
-        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0
+        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0${listed}
     `, [userId, cutoff]);
 
     // All-time totals
@@ -4750,7 +4749,7 @@ async function getChannelAnalyticsSummary(userId, days) {
         SELECT COUNT(*) as total_streams,
                SUM(duration_seconds)::float8 as total_duration,
                MAX(peak_viewers) as peak_viewers
-        FROM streams WHERE user_id = ? AND duration_seconds > 0
+        FROM streams s WHERE s.user_id = ? AND s.duration_seconds > 0${listed}
     `, [userId]);
 
     const followerCount = (await get(
@@ -4880,6 +4879,10 @@ async function updateDonationGoal(id, userId, fields) {
     params.push(id, userId);
     return await run(`UPDATE donation_goals SET ${sets.join(', ')} WHERE id = ? AND user_id = ?`, params);
 }
+async function countDonationGoalsUsingImage(url) {
+    const r = await get('SELECT COUNT(*) AS n FROM donation_goals WHERE image_url = ?', [url]);
+    return Number(r ? r.n : 0);
+}
 async function deleteDonationGoal(id, userId) { return await run('DELETE FROM donation_goals WHERE id = ? AND user_id = ?', [id, userId]); }
 // Apply an amount to a specific goal; flips it reached (with reached_at) when the
 // target is hit. Returns { goal, reached }.
@@ -4909,7 +4912,7 @@ module.exports = {
     getTimelineSpeechUpTo,
     getDonationGoalsForWidget, getAllDonationGoals, getActiveDonationGoals, getDonationGoalById,
     recordViewerSample, getViewerTrend, getReadingSeries, getHomePulse, getActiveGoalsForUsers,
-    createDonationGoal, updateDonationGoal, deleteDonationGoal, addToDonationGoal,
+    createDonationGoal, updateDonationGoal, deleteDonationGoal, countDonationGoalsUsingImage, addToDonationGoal,
     // Users
     getUserById, getChannelIdentity, getUserByUsername, getUserByStreamKey, createUser, getOrCreateAnonGameUser,
     // Managed Streams

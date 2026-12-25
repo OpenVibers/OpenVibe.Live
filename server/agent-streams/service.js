@@ -276,7 +276,7 @@ async function create({ user, title, task, visibility = 'private', allowSites = 
  * One change to an agent stream, and its event. Runs in one transaction so the outbox row exists if and only if the
  * change committed. `field` is the `agent_streams` column list to write.
  */
-async function update(row, { set = {}, event = null }) {
+async function update(row, { set = {}, event = null, expireGuestViews = false }) {
     const names = Object.keys(set);
     if (!names.length) return;
     const env = event ? {
@@ -298,6 +298,9 @@ async function update(row, { set = {}, event = null }) {
             `UPDATE agent_streams SET ${names.map((n) => `${n} = ?`).join(', ')}, updated_at = now() WHERE managed_stream_id = ?`,
             [...names.map((n) => set[n]), row.managed_stream_id]
         );
+        // Who may watch changed: the guests' tickets stop with it, in the same commit (tickets.issueView share-locks
+        // the row, so a ticket minted against the old row is either seen here or refused there).
+        if (expireGuestViews) await require('./tickets').expireGuestViews(row.managed_stream_id);
         if (Object.prototype.hasOwnProperty.call(set, 'visibility') && set.visibility !== 'public') {
             // An agent session that was not public for the whole session is never dataset-eligible, even if made public again.
             await db.run(`UPDATE stream_dataset_eligibility SET public_whole_session = false
@@ -412,9 +415,13 @@ async function setVisibility(row, visibility) {
     const next = await update(row, {
         set: { visibility, ...(secret ? { unlisted_secret_hash: sha256(secret) } : {}) },
         event: { kind: 'visibility', extra: { visibility } },
+        expireGuestViews: true,
     });
     await sharing.setAudience(row, visibility);
     syncChatRoom(next);
+    // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
+    // Written down before Media is asked, and a slow Media never holds the owner's answer (./recording-privacy).
+    if (visibility !== 'public') await require('./recording-privacy').narrowSoon(next);
     if (secret) next.unlisted_secret = secret;
     return next;
 }
@@ -445,10 +452,10 @@ function closeChatRoom(row) {
     } catch { /* */ }
 }
 
-/** A fresh unlisted link secret: the old links stop working at once. */
+/** A fresh unlisted link secret: the old links, and the view tickets they were exchanged for, stop working at once. */
 async function rotateLink(row) {
     const secret = linkSecret();
-    const next = await update(row, { set: { unlisted_secret_hash: sha256(secret) } });
+    const next = await update(row, { set: { unlisted_secret_hash: sha256(secret) }, expireGuestViews: true });
     syncChatRoom(next);
     return secret;
 }

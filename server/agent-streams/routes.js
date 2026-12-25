@@ -172,6 +172,16 @@ router.post('/', auth.publisher, async (req, res) => {
  * Whether this request may see this stream: the owner, a valid view ticket, the unlisted link's secret, a public
  * stream, or the sharing system's answer for a private one. The same rule the page's GET /:id applies.
  */
+/**
+ * Who let this ticket's holder in: the owner, or the ticket it renews (an embed's owner-minted chain stays the owner's),
+ * else the link or the sharing system. A guest's ticket stops when the link is rotated or the visibility changes.
+ */
+function viewVia(row, isOwner, previous) {
+    if (isOwner) return 'owner';
+    if (previous && ['owner', 'link', 'share'].includes(previous.via)) return previous.via;
+    return row.visibility === 'unlisted' ? 'link' : 'share';
+}
+
 async function watchable(req, row) {
     if (req.viewer && Number(req.viewer.id) === Number(row.user_id)) return true;
     if (typeof req.query.vt === 'string' && await tickets.findViewById(req.query.vt, row.managed_stream_id)) return true;
@@ -359,12 +369,17 @@ router.get('/:id', auth.viewer, async (req, res) => {
 
         const stream = service.publicView(row);
         if (isOwner && row.visibility === 'unlisted' && row.unlisted_secret) stream.page_url = `${stream.page_url}?k=${encodeURIComponent(row.unlisted_secret)}`;
+        // A ticket presented here continues its chain: the same origin (an owner-minted embed ticket stays the owner's)
+        // and the same four-hour ceiling, never a fresh one.
         const view = (isOwner || row.visibility !== 'public')
             ? await tickets.issueView(row.managed_stream_id, {
                 subject: req.viewer ? await auth.viewerSubject(req.viewer) : null,
-                via: isOwner ? 'owner' : (row.visibility === 'unlisted' ? 'link' : 'share'),
+                via: viewVia(row, isOwner, presented),
+                renewsUntil: presented && !isOwner ? presented.renews_until : null,
+                stream: row,
             })
             : null;
+        if (!isOwner && row.visibility !== 'public' && !view) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
         const moderation = await channelModeration(row.channel_id);
         const isMod = !isOwner && !!(req.viewer && moderation.moderator_ids.includes(Number(req.viewer.id)));
         let parties = null;
@@ -830,12 +845,20 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
             if (later) return fail(res, 409, 'not_final', 'Only the final passed step can be clipped');
         }
         const media = require('../media-client');
+        // Media makes a clip public when it is sent no visibility: never more visible than the stream or its recording.
+        const publication = require('../ai/clip-publication');
+        const vodVisibility = await publication.vodVisibility({ id: row.vod_id });
+        // Asked after Media answered, right before the send: the stream may have been made private meanwhile, and a
+        // public stream's clip takes the owner's clip default as every other clip of the stream does.
+        const wanted = await require('../db/database').resolveStreamClipVisibility({ user_id: row.user_id, managed_stream_id: row.managed_stream_id });
+        const visibility = publication.visibilityFor({ vodVisibility, wanted });
         const made = await media.createClip({
             vod_id: row.vod_id,
             start_s: window.start_s,
             end_s: window.end_s,
             title: String(step.title).slice(0, 120),
             user_id: req.viewer.id,
+            visibility,
         }).catch((err) => { throw Object.assign(new Error(err.message || 'Media refused the clip'), { status: 502, code: 'clip_failed' }); });
         res.status(201).json({ clip: made });
     } catch (err) {
@@ -862,9 +885,11 @@ router.post('/:id/view-ticket', auth.viewer, async (req, res) => {
         }
         const view = await tickets.issueView(row.managed_stream_id, {
             subject: req.viewer ? await auth.viewerSubject(req.viewer) : null,
-            via: isOwner ? 'owner' : (row.visibility === 'unlisted' ? 'link' : 'share'),
+            via: viewVia(row, isOwner, previous),
             renewsUntil: previous ? previous.renews_until : null,
+            stream: row,
         });
+        if (!view) return fail(res, 403, 'view_not_allowed', 'This stream is not shared with you');
         res.json(view);
     } catch (err) {
         console.error('[AgentStream] view ticket failed:', err.message);

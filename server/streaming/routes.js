@@ -405,6 +405,9 @@ async function channelPage(req, res) {
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
             clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
             aiClips = _rows(air, 'clips').filter(isAi); aiClipsTotal = air?.total ?? aiClips.length;
+            // For everyone but the owner and staff, an auto-clip follows its source recording as it is now (private,
+            // shared or deleted: not listed), as /moments and the server-drawn channel page decide it.
+            if (!canSeeHidden) aiClips = await require('../media-proxy/recording-shown').aiClipsShown(aiClips, { waitMs: 1500 });
             // Media only stores our numeric user ids — resolve clip creator names
             // locally so cards don't render "by Unknown". One query for every clipper (it was one per clip, in turn).
             const inList = (ids) => ids.map(() => '?').join(',');
@@ -2294,9 +2297,13 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         }
         if (hasOwn(req.body, 'bot')) {
             // The robot this slot shows (12-12): 'channel' (the channel's, the default), 'none', or a Bot robot id.
-            // Like the channel's binding, Live never asks Bot here: the robot owner's switches decide what it shows.
+            // Like the channel's binding, only a robot the slot's owner owns or runs on Bot (server/bot/may-bind.js).
             const attach = require('../bot/embed').attachFromBody(req.body.bot);
             if (!attach.ok) return res.status(400).json({ error: "bot must be 'channel', 'none' or a Bot robot id (rob_…)" });
+            if (require('../bot/embed').validRobotId(req.body.bot)) {
+                const no = await require('../bot/may-bind').refusal(ms.user_id, req.body.bot);
+                if (no) return res.status(no.status).json({ error: no.error });
+            }
             fields.bot_attach = attach.value;
         }
 
