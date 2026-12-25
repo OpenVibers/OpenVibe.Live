@@ -12,8 +12,8 @@
  *   GET  /users/:id/follows                  → { streamer_ids }
  *   GET  /subscriber?user_id|subject&streamer_id → { subscriber } (an active channel subscription: sub-only chat)
  *   GET  /users/profile?username&viewer_id   → the /api/chat/user/:username/profile card
- *   GET  /streams?after_id&limit, /streams/active, /streams/:id
- *   GET  /managed-streams?after_id&limit, /channels?after_id&limit, /channels/by-user/:userId
+ *   GET  /streams?after_id&limit, /streams/active, /streams/:id (every stream; each row says unlisted 1/0)
+ *   GET  /managed-streams?after_id&limit (unlisted 1/0), /channels?after_id&limit, /channels/by-user/:userId
  *   GET  /channels/:id/policy                → { channel, settings, moderator_ids, language }
  *   GET  /channels/:id/approved-ip?ip        → { approved }
  *   GET  /bans?version                       → { version, bans } | { version, unchanged: true }
@@ -55,8 +55,12 @@ const USER_SQL = `SELECT u.id, u.username, u.display_name, u.avatar_url, u.profi
     LEFT JOIN LATERAL (SELECT ${SUBJECT_SQL} AS subject_id) linked ON TRUE
     LEFT JOIN subject_projection p ON p.subject_id = linked.subject_id`;
 // broadcast_id joins resumed stream parts into one broadcast; Chat's event chain needs it.
-const STREAM_SQL = 'SELECT id, user_id, channel_id, managed_stream_id, broadcast_id, title, is_live, started_at, ended_at, created_at FROM streams';
-const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at FROM managed_streams';
+// unlisted (1/0, migration 0078) is the slot's switch, read fresh on every row, and kept on its sessions when an unlisted
+// slot is deleted (0079): the rooms, relays and read aloud keep every stream, and Chat's public places (the count, the
+// cards, the room list, its page, llms.txt) leave out a 1.
+const STREAM_SQL = `SELECT id, user_id, channel_id, managed_stream_id, broadcast_id, title, is_live, started_at, ended_at, created_at,
+        CASE WHEN ${db.listedSql('streams')} THEN 0 ELSE 1 END AS unlisted FROM streams`;
+const MS_SQL = 'SELECT id, user_id, slug, title, sort_order, created_at, CASE WHEN unlisted THEN 1 ELSE 0 END AS unlisted FROM managed_streams';
 const CHANNEL_SQL = 'SELECT id, user_id, title, emote_sources FROM channels';
 
 /** The chat projection of a user row (no secrets: no email, password, stream key, balances). */
@@ -609,6 +613,10 @@ function lineWords(queue, action) {
     return 'You are in line for the robot.';
 }
 
+// The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`). With
+// LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when the
+// channel's owner owns or runs that robot on Bot; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
+// or with no stream named, the channel's guess (chatRobotFor) as before.
 effectsRouter.post('/hardware', async (req, res) => {
     const command = String(req.body?.command || '');
     const lineWord = /^button:([a-z]+)$/.exec(command);
@@ -616,7 +624,7 @@ effectsRouter.post('/hardware', async (req, res) => {
     if (lineAction) {
         const owner = await db.getUserById(int(req.body.streamer_user_id));
         const ch = owner ? await db.getChannelByUserId(owner.id) : null;
-        const lineRobot = ch ? await require('../bot/slot-robots').chatRobotFor(ch) : null;
+        const lineRobot = ch ? await require('../bot/slot-robots').streamRobotFor(ch, req.body.stream_id) : null;
         if (!lineRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
         let who = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
         if (!who && int(req.body.from_user_id)) who = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));
@@ -644,7 +652,7 @@ effectsRouter.post('/hardware', async (req, res) => {
     const user = await db.getUserById(int(req.body.streamer_user_id));
     if (!user) return res.json({ ok: false, reason: 'no_user' });
     const channel = await db.getChannelByUserId(user.id);
-    const chatRobot = channel ? await require('../bot/slot-robots').chatRobotFor(channel) : null;
+    const chatRobot = channel ? await require('../bot/slot-robots').streamRobotFor(channel, req.body.stream_id) : null;
     if (!chatRobot) return res.json({ ok: false, reason: 'no_robot', message: 'This channel has no robot. Its owner can bind one from OpenVibe.Bot.' });
     let subject = SUBJECT_RE.test(String(req.body.from_subject || '')) ? String(req.body.from_subject) : null;
     if (!subject && int(req.body.from_user_id)) subject = await require('../auth/identity-sync').subjectOf(int(req.body.from_user_id));

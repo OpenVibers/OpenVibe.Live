@@ -244,6 +244,8 @@ const ok = (name) => { pass++; console.log('  ok -', name); };
     // A public VOD's answer that carries the viewer's private clips (the streamer, staff) is private too, from the cache or not.
     const priv = h[0].match(/privateStreamClips\(req, vod\)[\s\S]*?res\.set\('Cache-Control', ([^;]+)\);/g) || [];
     assert(priv.length === 2 && priv.every((x) => /\.length \? cache\.htmlHeaders\(\{ private: true \}\)/.test(x)), 'an answer with private clips is never shareable (cache hit and miss)');
+    // Nor one with the streamer's own after-show report of a hidden broadcast (contextRecap's `own`), from the cache or not.
+    assert(priv.length === 2 && priv.every((x) => /rc\.own \|\| \w+\.length \? cache\.htmlHeaders\(\{ private: true \}\)/.test(x)), 'an answer with the owner\'s own report is never shareable (cache hit and miss)');
     ok('private VOD context is authorised before the cache, and never shareable');
 }
 
