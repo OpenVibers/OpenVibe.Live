@@ -10,12 +10,14 @@
  *   streamRobotFor(channel, streamId) → the robot a chat word goes to when Chat also names the stream the chatter
  *                           watches (plan card 84). Off unless LIVE_CHAT_STREAM_ROBOT=1: off, or with no stream named,
  *                           chatRobotFor's answer as before. On, a named stream must be a live (not agent) stream of
- *                           this channel, and the channel's owner must own or run the robot its slot shows on Bot
- *                           (owner, mod or operator: bot-client runsRobot, the rule binding and the agent kill switch
- *                           use, asked on every word, no cache, so a robot given away or a role taken back stops at
- *                           once); anything else (none shown, an ended or another channel's stream, a robot the owner
- *                           does not run, no Network subject) is no robot. A lookup that fails (the database,
- *                           Network's subject, Bot) throws BotUnavailable, never "none"
+ *                           this channel, and the robot its slot shows must be one the channel's owner owns or runs on
+ *                           Bot (owner, mod or operator: bot-client runsRobot, the rule binding uses, asked on every
+ *                           word, no cache, so a role taken back stops the next word and a binding made before binding
+ *                           asked Bot is covered); anything else (none shown, an ended or another channel's stream, a
+ *                           robot the owner neither owns nor runs, no Network subject) is no robot; the stream and the
+ *                           channel are read again after Bot answers, so a stream that ended or a slot or channel robot
+ *                           that changed meanwhile is no robot too. A lookup that fails (the database, Network's
+ *                           subject, Bot) throws BotUnavailable, never "none"
  *   mayTicket(channel, robotId) → whether the channel page may hand out a Drive ticket for that robot: the channel's
  *                           own, or one any of its slots shows
  */
@@ -72,24 +74,36 @@ async function ownerRuns(channel, robotId) {
     catch (err) { throw err instanceof bot.BotUnavailable ? err : new bot.BotUnavailable(String(err && err.message)); }
 }
 
+/** A failed database read, as the outage it is (BotUnavailable), so the route answers robot_unavailable. */
+async function lookup(what, read) {
+    try { return await read(); }
+    catch (err) { throw new (require('./bot-client').BotUnavailable)(`${what} lookup failed: ${err && err.message}`); }
+}
+
 /** → the robot id, or null when there is none to send to; throws BotUnavailable when a lookup it needs failed. */
 async function streamRobotFor(channel, streamId) {
     if (!channel) return null;
     if (!perStreamEnabled() || streamId === undefined || streamId === null || streamId === '') return chatRobotFor(channel);
     const id = Number(streamId);
     if (!Number.isSafeInteger(id) || id <= 0) return null;
-    let row = null;
-    try {
-        row = await db.get(`
-            SELECT ms.bot_attach FROM streams s
-            LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
-            WHERE s.id = ? AND s.user_id = ? AND s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
-        `, [id, channel.user_id]);
-    } catch (err) { throw new (require('./bot-client').BotUnavailable)(`stream lookup failed: ${err && err.message}`); }
-    if (!row) return null;
-    const robot = embed.robotFor(channel, row);
-    if (!robot) return null;
-    return await ownerRuns(channel, robot) ? robot : null;
+    const robot = await lookup('stream', () => namedSlotRobot(channel, id));
+    if (!robot || !await ownerRuns(channel, robot)) return null;
+    // Bot's answer can take up to its timeout: meanwhile the stream may have ended, its slot may show another robot or
+    // none, or the channel's robot may be unbound. Read both again, so the word goes only to the robot shown now.
+    return await lookup('stream', async () => {
+        const now = await db.getChannelByUserId(channel.user_id);
+        return now && await namedSlotRobot(now, id) === robot ? robot : null;
+    });
+}
+
+/** The robot the named live (not agent) stream of this channel shows, or null. A failed read throws. */
+async function namedSlotRobot(channel, id) {
+    const row = await db.get(`
+        SELECT ms.bot_attach FROM streams s
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        WHERE s.id = ? AND s.user_id = ? AND s.is_live = 1 AND COALESCE(ms.kind, 'normal') <> 'agent'
+    `, [id, channel.user_id]);
+    return row ? embed.robotFor(channel, row) : null;
 }
 
 async function mayTicket(channel, robotId) {

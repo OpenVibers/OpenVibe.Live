@@ -460,7 +460,10 @@ async function episode(streamId, { viewer = null, fresh = false } = {}) {
         // intersect -- exactly as effective() composes the noted state.
         const own = await visibility.ownAudience(id);
         if (own == null) return null;   // local shares lookup failed: withhold body and proof (06:42)
-        const audience = visibility.stricter(own, recheck.audience);
+        // An agent stream that is not public is Only me here, as in effective(); a failed read withholds it too.
+        const agent = await visibility.agentAudience(id);
+        if (agent == null) return null;
+        const audience = visibility.stricter(visibility.stricter(own, recheck.audience), agent);
         let members = [];
         if (audience === 'people') {
             const ownList = own === 'people' ? await visibility.memberSubjects(id) : null;

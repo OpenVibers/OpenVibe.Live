@@ -73,8 +73,11 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
     let owned = [LOOI, SHRIMP];
     let botDown = false;
     const asked = [];
+    // Something that happens while Bot is still answering (the stream ends, its slot or the channel's robot changes).
+    let whileBotAnswers = null;
     const stubRuns = async (robotId, subj) => {
         asked.push(subj);
+        if (whileBotAnswers) await whileBotAnswers();
         if (botDown) throw new bot.BotUnavailable('down');
         return subj === OWNER_SUBJECT && owned.includes(robotId);
     };
@@ -172,6 +175,49 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             botDown = true;
             try { await nothingSent({ stream_id: live.B }, 'Bot down', 'robot_unavailable'); } finally { botDown = false; }
             assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'back as soon as Bot answers');
+        });
+
+        await check('switch on: a stream ended, a slot or channel robot changed while Bot answers plays nothing (main\'s re-read)', async () => {
+            const D = await slot(1, chan.id, 'second-game', { robot_id: SHRIMP });
+            const changes = {
+                'the stream ended': async (sid) => { await db.endStream(sid); },
+                'its slot now shows none': async () => { await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: null }), D]); },
+                'its slot now shows another robot': async () => { await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: ELSE }), D]); },
+            };
+            const CLIPS = [{}, { skip: true, audio: undefined }];
+            for (const [why, change] of Object.entries(changes)) {
+                for (const extra of CLIPS) {
+                    await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: SHRIMP }), D]);
+                    const sid = await goLive(1, chan.id, D);
+                    whileBotAnswers = async () => { whileBotAnswers = null; await change(sid); };
+                    const { r, sent: s } = await only({ stream_id: sid, ...extra });
+                    whileBotAnswers = null;
+                    assert.deepStrictEqual(r.body, { ok: false, reason: 'no_robot' }, `${why}${extra.skip ? ', skip' : ''}`);
+                    assert.deepStrictEqual(s, [], `${why}${extra.skip ? ', skip' : ''}: nothing reaches a robot`);
+                    await db.endStream(sid);
+                }
+            }
+            for (const extra of CLIPS) {
+                whileBotAnswers = async () => { whileBotAnswers = null; await db.updateChannel(1, { bot_robot_id: null }); };
+                const { r, sent: s } = await only({ stream_id: live.A, ...extra });
+                whileBotAnswers = null;
+                await db.updateChannel(1, { bot_robot_id: LOOI });
+                assert.deepStrictEqual(r.body, { ok: false, reason: 'no_robot' }, `channel's robot unbound${extra.skip ? ', skip' : ''}`);
+                assert.deepStrictEqual(s, [], `channel's robot unbound${extra.skip ? ', skip' : ''}: nothing reaches a robot`);
+            }
+            // The read again after Bot answers fails: an outage, so robot_unavailable, and nothing plays.
+            const get = db.get;
+            for (const extra of CLIPS) {
+                whileBotAnswers = async () => {
+                    whileBotAnswers = null;
+                    db.get = async (sql, params) => { if (/bot_attach/.test(sql)) throw new Error('connection terminated'); return get.call(db, sql, params); };
+                };
+                let out;
+                try { out = await only({ stream_id: live.B, ...extra }); } finally { whileBotAnswers = null; db.get = get; }
+                assert.deepStrictEqual(out.r.body, { ok: false, reason: 'robot_unavailable' }, `re-read failed${extra.skip ? ', skip' : ''}`);
+                assert.deepStrictEqual(out.sent, [], `re-read failed${extra.skip ? ', skip' : ''}: nothing reaches a robot`);
+            }
+            assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'nothing changed: the clip plays');
         });
 
         await check('switch on: Bot\'s real role read over HTTP; a robot the owner runs as mod or operator plays, a viewer\'s or an unknown one does not, a 503 or an answer that is not a role is robot_unavailable', async () => {

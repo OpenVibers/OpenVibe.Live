@@ -8,11 +8,12 @@
  * POST /internal/chat-effects/hardware.
  *   - Switch off (the default): the stream is ignored, the channel's guess (chatRobotFor) as before, and Bot is not asked.
  *   - Switch on: the word, a stage vote and a line word reach only that stream's robot, and only when Bot says the
- *     owner owns or runs it, asked on every word (a robot given away or a role taken back stops at once). Anything
- *     unverified fails closed: a robot the owner does not run (a viewer's, or one Bot does not know), an
- *     owner with no Network subject, a slot that shows none, an ended, another channel's or a malformed stream all send
- *     nothing (no_robot, "This channel has no robot"). Bot unreachable or the stream lookup failing send nothing too,
- *     but as robot_unavailable ("did not answer"): an outage is not a channel without a robot. Without a stream, the
+ *     owner owns or runs it (owner, mod or operator: bot-client runsRobot, the rule binding uses), asked on every word
+ *     (a role taken back stops at once). Anything unverified fails closed: a robot the owner only views or has no role
+ *     on, an owner with no Network subject, a slot that shows none, an ended, another channel's or a malformed stream
+ *     all send nothing (no_robot, "This channel has no robot"), and so does a stream that ends or a slot or channel
+ *     robot that changes while Bot answers. Bot unreachable or the stream lookup failing send nothing too, but as
+ *     robot_unavailable ("did not answer"): an outage is not a channel without a robot. Without a stream, the
  *     channel's guess as before.
  * The real route runs behind its service-token guard on the test database; Bot's client is stubbed, so nothing reaches
  * a robot or a device.
@@ -70,17 +71,22 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         return word === '2' ? { handled: true, ok: true, message: 'You voted Algae wafer.' } : { handled: false };
     };
     bot.queue = async (robotId, subject, action) => { sent.push([robotId, 'queue', action]); return { queue: { active: false, position: 1 } }; };
-    // Whether the owner owns or runs a robot on Bot (bot-client runsRobot), asked now: the robots they run, or Bot down.
-    const realRunsRobot = bot.runsRobot;
-    let owned = [LOOI, SHRIMP];
+    // Bot's answer to "does this person own or run this robot" (runsRobot: owner, mod or operator), from the roles the
+    // owner holds now, or Bot down. robotsOf is not the rule: it would only list robots they own.
+    let roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
     let botDown = false;
     const asked = [];
+    // Something that happens while Bot is still answering (the stream ends, its slot or the channel's robot changes).
+    let whileBotAnswers = null;
+    const realRunsRobot = bot.runsRobot;
     const stubRuns = async (robotId, subj) => {
         asked.push(subj);
+        if (whileBotAnswers) await whileBotAnswers();
         if (botDown) throw new bot.BotUnavailable('down');
-        return subj === OWNER_SUBJECT && owned.includes(robotId);
+        return subj === OWNER_SUBJECT && ['owner', 'mod', 'operator'].includes(roles[robotId]);
     };
     bot.runsRobot = stubRuns;
+    bot.robotsOf = async () => { throw new Error('robotsOf must not decide who may drive'); };
 
     const slot = async (userId, channelId, slug, bot_attach) => {
         const id = Number((await db.createManagedStream({ user_id: userId, channel_id: channelId, slug, title: slug, protocol: 'webrtc', stream_key: slug.padEnd(40, 'k') })).lastInsertRowid);
@@ -171,19 +177,32 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             assert.deepStrictEqual(s, [[SHRIMP, 'queue', 'join']]);
         });
 
-        await check('switch on: a slot robot the owner does not run sends nothing (fails closed)', async () => {
-            owned = [LOOI];
-            await nothingSent({ stream_id: live.B }, 'SHRIMP not run by the owner');
-            owned = [SHRIMP];
+        await check('switch on: a slot robot the owner does not own sends nothing (fails closed)', async () => {
+            roles = { [LOOI]: 'owner' };
+            await nothingSent({ stream_id: live.B }, 'no role on SHRIMP');
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'viewer' };
+            await nothingSent({ stream_id: live.B }, 'only a viewer of SHRIMP');
+            roles = { [SHRIMP]: 'owner' };
             await nothingSent({ stream_id: live.A }, 'even the channel\'s bound robot must be one the owner runs');
-            owned = [LOOI, SHRIMP];
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
         });
 
-        await check('switch on: a robot the owner stops running stops on the next word (no cache)', async () => {
+        await check('switch on: a slot robot the owner runs as mod or operator gets the word (the binding rule)', async () => {
+            for (const role of ['mod', 'operator']) {
+                roles = { [LOOI]: 'owner', [SHRIMP]: role };
+                const { r, sent: s } = await only({ stream_id: live.B });
+                assert.strictEqual(r.body.ok, true, `${role}: ${JSON.stringify(r.body)}`);
+                assert.deepStrictEqual(s, [[SHRIMP, 'drive', { throttle: 0.6 }]], `${role}: the game stream's robot`);
+                assert.deepStrictEqual((await only({ stream_id: live.B, command: 'button:2' })).sent, [[SHRIMP, 'stage', '2']], `${role}: stage`);
+            }
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
+        });
+
+        await check('switch on: a role taken back stops on the next word (no cache)', async () => {
             assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP]);
-            owned = [LOOI];
+            roles = { [LOOI]: 'owner' };
             await nothingSent({ stream_id: live.B }, 'revoked');
-            owned = [LOOI, SHRIMP];
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
             assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'given back');
         });
 
@@ -227,12 +246,23 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             }
         });
 
-        await check('switch on: Bot unreachable or the stream lookup failing sends nothing, as robot_unavailable', async () => {
+        await check('switch on: Bot unreachable or a stream lookup failing sends nothing, as robot_unavailable', async () => {
             botDown = true;
             try { await nothingSent({ stream_id: live.B }, 'Bot down', 'robot_unavailable'); } finally { botDown = false; }
             const get = db.get;
             db.get = async (sql, params) => { if (/bot_attach/.test(sql)) throw new Error('connection terminated'); return get.call(db, sql, params); };
             try { await nothingSent({ stream_id: live.B }, 'stream lookup failed', 'robot_unavailable'); } finally { db.get = get; }
+            // The read again after Bot answers fails: an outage too, not "none".
+            for (const command of WORDS) {
+                whileBotAnswers = async () => {
+                    whileBotAnswers = null;
+                    db.get = async (sql, params) => { if (/bot_attach/.test(sql)) throw new Error('connection terminated'); return get.call(db, sql, params); };
+                };
+                let out;
+                try { out = await only({ stream_id: live.B, command }); } finally { whileBotAnswers = null; db.get = get; }
+                assert.strictEqual(out.r.body.reason, 'robot_unavailable', `re-read failed, ${command}: ${JSON.stringify(out.r.body)}`);
+                assert.deepStrictEqual(out.sent, [], `re-read failed, ${command}: nothing reaches a robot`);
+            }
             assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'back once both answer');
         });
 
@@ -244,6 +274,36 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
 
         await check('switch on: a stream that shows no robot sends nothing, not another stream\'s robot', async () => {
             await nothingSent({ stream_id: live.C }, 'slot shows none');
+        });
+
+        await check('switch on: a stream ended, a slot or channel robot changed while Bot answers sends nothing', async () => {
+            const D = await slot(1, chan.id, 'second-game', { robot_id: SHRIMP });
+            const changes = {
+                'the stream ended': async (sid) => { await db.endStream(sid); },
+                'its slot now shows none': async () => { await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: null }), D]); },
+                'its slot now shows another robot': async () => { await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: ELSE }), D]); },
+            };
+            for (const [why, change] of Object.entries(changes)) {
+                for (const command of WORDS) {
+                    await db.run('UPDATE managed_streams SET bot_attach = ? WHERE id = ?', [JSON.stringify({ robot_id: SHRIMP }), D]);
+                    const sid = await goLive(1, chan.id, D);
+                    whileBotAnswers = async () => { whileBotAnswers = null; await change(sid); };
+                    const { r, sent: s } = await only({ stream_id: sid, command });
+                    whileBotAnswers = null;
+                    assert.strictEqual(r.body.reason, 'no_robot', `${why}, ${command}: ${JSON.stringify(r.body)}`);
+                    assert.deepStrictEqual(s, [], `${why}, ${command}: nothing reaches a robot`);
+                    await db.endStream(sid);
+                }
+            }
+            for (const command of WORDS) {
+                whileBotAnswers = async () => { whileBotAnswers = null; await db.updateChannel(1, { bot_robot_id: null }); };
+                const { r, sent: s } = await only({ stream_id: live.A, command });
+                whileBotAnswers = null;
+                await db.updateChannel(1, { bot_robot_id: LOOI });
+                assert.strictEqual(r.body.reason, 'no_robot', `channel's robot unbound, ${command}: ${JSON.stringify(r.body)}`);
+                assert.deepStrictEqual(s, [], `channel's robot unbound, ${command}: nothing reaches a robot`);
+            }
+            assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'nothing changed: the word goes');
         });
 
         await check('switch on: another channel\'s, a malformed or an ended stream sends nothing; no stream, as before', async () => {

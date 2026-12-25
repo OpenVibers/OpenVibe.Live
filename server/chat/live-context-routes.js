@@ -625,7 +625,7 @@ const ROBOT_UNAVAILABLE = { ok: false, reason: 'robot_unavailable', message: 'Th
 
 // The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`). With
 // LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when the
-// channel owner owns or runs it on Bot; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
+// channel's owner owns or runs that robot on Bot; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
 // or with no stream named, the channel's guess (chatRobotFor) as before.
 effectsRouter.post('/hardware', async (req, res) => {
     const command = String(req.body?.command || '');

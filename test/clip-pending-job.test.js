@@ -60,6 +60,15 @@ async function check(name, fn) {
     // ── Media stand-in: a recording in parts (VOD 600 is part 1) ──
     const media = require('../server/media-client');
     media.getVod = async (id) => ({ id: Number(id), user_id: 3, stream_id: streamId, title: 'Show', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 900 });
+    // The stream's joined recording: a clip in recording time is checked over every part it covers (Media failing that
+    // read is an error, never "no join"), so the stand-in answers it as Media would.
+    media.getRecording = async (key) => {
+        if (key !== `stream:${streamId}`) throw new media.MediaApiError('Recording not found', 404, { error: 'Recording not found' });
+        return { key, state: 'open', vod_id: 600, duration_ms: 900000, parts: [
+            { vod_id: 600, start_ms: 0, duration_ms: 600000, gap_before_ms: 0, stream_offset_ms: 0 },
+            { vod_id: 601, start_ms: 600000, duration_ms: 300000, gap_before_ms: 0, stream_offset_ms: 600000 },
+        ] };
+    };
     let answer = null;            // what Media's POST /clips answers next: a body, or an error to throw
     const asked = [];
     media.createClip = async (body) => { asked.push(body); if (answer instanceof Error) throw answer; return structuredClone(answer); };
@@ -228,6 +237,7 @@ async function check(name, fn) {
             const log = [];
             const w = {
                 streamRef: { id: streamId }, CLIP_BUFFER_SECONDS: 30, localStorage: { getItem: () => 't' }, _clipCutHandlers: {},
+                _clipPlayhead: () => null,   // watching live: no rewound playhead
                 toast: (m, kind) => log.push(['toast', kind]), openClipTrimEditor: (id) => log.push(['editor', id]),
                 fetch: async () => ({ ok: true, status: 202, json: async () => body }), setTimeout, clearTimeout,
             };
