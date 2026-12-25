@@ -53,8 +53,7 @@ const { parseHTML } = require('linkedom');
         { vodId: 15, title: 'No owner', thumbnail: 'https://img.example/e.jpg', username: 'oldcarl', offset: 2 },
     ] }));
     const credits = async () => (await home.heroMoments()).map((m) => m.display_name);
-    // A private recording's moment is not shown at all (home-moments-withdrawn.test.js); 15 has no binding, so it stays unnamed.
-    assert.deepEqual(await credits(), [null], 'private VODs grant no current name for stored or legacy owners');
+    assert.deepEqual(await credits(), [], 'a private recording\'s moments are not shown, so they name nobody');
     assert.equal(details, 0, 'public credits never call the VOD detail handler');
     visibility = 'public';
     const moments = await home.heroMoments();
@@ -63,22 +62,21 @@ const { parseHTML } = require('linkedom');
         ['plainbob', 'plainbob'],           // no name set: the username
         ['renamedcarl', 'Carl Now'],        // renamed: the credit follows the person, not the old handle's new holder
         ['alexdn', 'Alex D'],               // an older pick: its owner from its recording
-        [null, null],                       // owner unknown: nobody is credited (never the handle's current holder)
-    ], 'every AI Moment names its owner as they set it');
+    ], 'every AI Moment names its owner as they set it (one with no known recording is not shown)');
 
     const authority = media.rundownSourceAuthority;
-    for (const proof of [{ exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }]) {
+    for (const proof of [{ exists: true, visibility: 'link' }, { exists: true, visibility: 'people' }, { visibility: 'public' }]) {
         media.rundownSourceAuthority = async () => proof;
-        assert.deepEqual(await credits(), [null], 'only a confirmed public recording names its owner');
+        assert.deepEqual(await credits(), [], 'only a confirmed public recording is shown and names its owner');
     }
-    media.rundownSourceAuthority = async () => ({ visibility: 'public' });
-    assert.deepEqual(await credits(), Array(5).fill(null), 'only a confirmed public recording names its owner');
+    media.rundownSourceAuthority = authority;
+    assert.equal((await credits()).length, 4);
     media.rundownSourceAuthority = async () => null;
     const outage = await home.heroMoments();
-    assert.ok(outage.slice(0, 4).every((m) => m.display_name === null && m.credit_status === 'unavailable'));
+    assert.equal(outage.length, 4, 'an outage keeps recently confirmed moments');
+    assert.ok(outage.every((m) => m.display_name === null && m.credit_status === 'unavailable'));
     media.rundownSourceAuthority = async () => ({ exists: false, visibility: null });
-    const absent = await home.heroMoments();
-    assert.deepEqual(absent.map((m) => m.title), ['No owner'], 'a deleted recording takes its moment off the home');
+    assert.deepEqual(await home.heroMoments(), [], 'a recording Media says is gone is not shown');
     media.rundownSourceAuthority = authority;
     assert.deepEqual(await credits(), moments.map((m) => m.display_name));
     await db.run('UPDATE streams SET user_id = 7704 WHERE id = ?', [streams.get(11)]);

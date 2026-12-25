@@ -93,8 +93,12 @@ const hang = () => new Promise(() => {});
     meta = await render();
     assert.equal(meta.homeStats.viewersNow, 9, 'a count that answers replaces the stored sum');
 
-    // 7. The hero's first frame comes from the stored picks (main's rule since #1661), not from the credited moments:
-    //    a stalled credit lookup must neither drop the preloaded frame nor mark the page partial.
+    // 7. The hero's first frame comes from the stored picks whose recording Media confirms public, not from the credited
+    //    moments: a stalled credit lookup must neither drop the preloaded frame nor mark the page partial.
+    const owner = (await db.run("INSERT INTO users (username, password_hash) VALUES ('ssr-frame-owner', 'x') RETURNING id")).lastInsertRowid;
+    const stream = Number((await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid);
+    await db.run("INSERT INTO stream_history (stream_id, vod_id, kind, at_sec, end_sec) VALUES (?, 22, 'part', 0, 10)", [stream]);
+    media.rundownSourceAuthority = async (streamId, vodId) => (streamId === stream && vodId === 22 ? { exists: true, visibility: 'public' } : null);
     const getState = db.getState;
     db.getState = async (key) => key === 'home_hero_moments'
         ? JSON.stringify({ moments: [{ vodId: 22, title: 'Workshop moment', thumbnail: 'https://img.example/frame.jpg' }] })

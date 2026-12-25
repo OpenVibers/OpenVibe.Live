@@ -7,10 +7,11 @@
     },
     "chatUI": {
       "deps": ["chatAiMark"],
-      "_comment": "The chat UI: the socket, the messages, the panels. Only the pages that have chat ask for it (the routes below name it); the part of chat every page needs is public/js/chat-core.js. A channel page (/@, /stream/) loads it on the channel's first initChat (a stub), after the channel has drawn: 673 KB of chat compiled before the first picture made a phone's largest paint wait (12-15); its stylesheets are the channel's, so the panel is styled from the first paint.",
+      "_comment": "The chat UI: the socket, the messages, the panels. Only the pages that have chat ask for it (the routes below name it); the part of chat every page needs is public/js/chat-core.js. A channel page (/@, /stream/) loads it on the channel's first initChat (a stub), after the channel has drawn: 673 KB of chat compiled before the first picture made a phone's largest paint wait (12-15); its stylesheets are the channel's, so the panel is styled from the first paint. The shared box's look (/shared/ov-composer.css) is here too: the runtime runs the scripts only once their stylesheets have loaded, so the box is styled when composer.js mounts it (Ask 23, 12-23: added by ov-composer.js itself, it came after the mount and the box showed bare native buttons, twice its height, for about a second). A channel page, which runs chat later (soon), prefetches it with chat's scripts, so it is in the cache when chat starts.",
       "css": [
         "/css/chat-shared.css",
-        "/css/i18n-star.css"
+        "/css/i18n-star.css",
+        "/shared/ov-composer.css"
       ],
       "js": [
         "/js/chat-shared.js",
@@ -125,7 +126,10 @@
         "/js/ov-mini-player.js",
         "/js/ov-playback-life.js",
         "/js/dvr-time.js",
+        "/shared/ov-stream-player.js",
         "/js/stream-player.js",
+        "/js/stream-offers.js",
+        "/js/clip-editor.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
         "/js/stream-pip.js"
@@ -287,7 +291,13 @@
         "/css/tv.css"
       ],
       "js": [
-        "/js/tv-nav.js"
+        "/js/tv-nav.js",
+        "/js/tv-handoff.js"
+      ]
+    },
+    "tv-qr": {
+      "js": [
+        "/shared/ov-qr.js"
       ]
     },
     "guide": {
@@ -385,6 +395,9 @@
       ]
     },
     "money": {
+      "css": [
+        "/css/features/money.css"
+      ],
       "js": [
         "/js/vibes.js",
         "/js/opencoins.js"
@@ -428,6 +441,7 @@
         "onOfflineTypeChange",
         "openDashObsOverlay",
         "regenerateDashStreamKey",
+        "removeAiClipsAlreadyMade",
         "saveAiDerivationSetting",
         "saveRecordingVisibility",
         "saveBotEmbedSetting",
@@ -459,6 +473,7 @@
         "/shared/kit.css"
       ],
       "js": [
+        "/shared/kit.js",
         "/js/recap.js"
       ]
     },

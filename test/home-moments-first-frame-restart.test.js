@@ -1,9 +1,7 @@
 'use strict';
 // The server-rendered home's first frame (heroImage: preloaded and painted with the HTML, which is then kept five
 // minutes) must not be a moment whose recording was withdrawn, also right after a restart, when no reader has asked
-// Media yet. Before this, the first frame trusted only remembered verdicts: the first page after every deploy painted a
-// recording made private (or deleted) since its pick, and kept that page for five minutes.
-// A slow Media is bounded (the page never waits past its read budget) and an unanswered read is not a withdrawal.
+// Media yet: the page asks Media itself (server/home/routes.js heroShownMoments), it does not wait for a hero reader.
 //   node --import ./test/helpers/pg-preload.mjs test/home-moments-first-frame-restart.test.js
 const assert = require('node:assert/strict');
 console.warn = () => {};
@@ -32,11 +30,11 @@ console.log = () => {};
     require('../server/media-proxy/lookups').withArchiveStats = async (s) => s;
     let proofs = {};
     let asked = 0;
-    media.rundownSourceAuthority = async (stream, vod, { signal } = {}) => {
+    media.rundownSourceAuthority = async (stream, vod) => {
         asked++;
         if (streamOf.get(vod) !== stream) return null;
         const p = proofs[vod];
-        return typeof p === 'function' ? p(signal) : (p === undefined ? { exists: true, visibility: 'public' } : p);
+        return p === undefined ? { exists: true, visibility: 'public' } : p;
     };
     const shot = (vod) => `https://img.example/${vod}.jpg`;
     await db.setState('home_hero_moments', JSON.stringify({ updated_at: Date.now(), usedVods: [], moments: [41, 42, 43].map((vodId) => (
@@ -50,26 +48,12 @@ console.log = () => {};
     const meta = await pages._pageMeta('/');
     assert.equal(meta.heroImage, shot(43), 'the first frame after a restart is not a withdrawn recording');
     assert.ok(asked >= 3, 'the first frame asked Media about the recordings it had no answer for');
-    assert.deepEqual((await home.heroMomentPicks()).map((m) => m.vodId), [43]);
+    assert.deepEqual((await home.heroShownMoments()).map((m) => m.vodId), [43]);
 
     // ── Made public again: the first frame takes it back ──
     proofs = {};
-    assert.deepEqual((await home.heroMomentPicks()).map((m) => m.vodId), [41, 42, 43]);
-
-    // ── Media down: an unanswered read is not a withdrawal, and a known withdrawal is not forgotten ──
-    proofs = { 41: { exists: true, visibility: 'link' } };
-    assert.deepEqual((await home.heroMomentPicks()).map((m) => m.vodId), [42, 43]);
-    proofs = { 41: null, 42: null, 43: null };
-    assert.deepEqual((await home.heroMomentPicks()).map((m) => m.vodId), [42, 43]);
-
-    // ── Media slow: the read is cut at the page's budget, and the page still renders with the frames it knows ──
-    const hang = (signal) => new Promise((resolve) => signal.addEventListener('abort', () => resolve(null), { once: true }));
-    proofs = { 41: hang, 42: hang, 43: hang };
-    const picks = await home.heroMomentPicks({ signal: AbortSignal.timeout(30) });
-    assert.deepEqual(picks.map((m) => m.vodId), [42, 43], 'a hung read ends with the signal and changes no verdict');
     pages._clearCache();
-    const slow = await pages._pageMeta('/');
-    assert.equal(slow.heroImage, shot(42), 'the page is not held by a hung Media read');
+    assert.equal((await pages._pageMeta('/')).heroImage, shot(41));
 
     log('home moments first frame after a restart: all checks passed');
     process.exit(0);

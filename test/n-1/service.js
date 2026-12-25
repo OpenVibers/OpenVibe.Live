@@ -35,6 +35,9 @@ const RETIRED_PATHS = /^\/api\/(controls|onvif)(\/|$)/;
 // where every other service looks down, so this release answers them 503 "unavailable"; the recorded N-1 answered from
 // Live's old columns. In production both releases read them from Billing.
 const BILLING_READS = /^\/api\/funds\/(balance|history)$/;
+// Live's own Terms page moved to /terms on 12-24 (openvibe-shared/legal): an N-1 tab's link to /tos answers a 301 there,
+// which a browser follows (server/web/legal-pages.js, test/legal-pages.test.js). /privacy and /dmca keep their address.
+const MOVED_PAGES = /^\/tos$/;
 
 function freePort() {
     return new Promise((resolve) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
@@ -86,7 +89,7 @@ module.exports = {
         { name: 'navigator.sendBeacon', method: 'POST' },
     ],
     strip: ['API', 'location.origin', 'window.location.origin'],
-    keep: (pathname) => !CHAT_PATHS.test(pathname) && !RETIRED_PATHS.test(pathname) && !BILLING_READS.test(pathname),
+    keep: (pathname) => !CHAT_PATHS.test(pathname) && !RETIRED_PATHS.test(pathname) && !BILLING_READS.test(pathname) && !MOVED_PAGES.test(pathname),
     /** Pages an open tab may hold: the shell (its scripts, styles and links) and a server-rendered channel. */
     crawl: ['/', '/@n1star'],
     origins: ['https://openvibe.live'],

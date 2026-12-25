@@ -15,3 +15,41 @@
     box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 30%, transparent) !important;
 }
 :root.ov-tv :where(a[href], button, input, select, textarea, summary, [tabindex]) { scroll-margin: 15vh 5vw; }
+
+/* The phone handoff (js/tv-handoff.js): a button in the corner, and a dialog with this page as a QR code. The code
+   draws its own white ground, so it reads in dark and light themes alike.
+   The corner is shared: Global Chat's button (style.css .floating-chat-fab: 52 px, 20 px from the right and bottom,
+   above everything at z-index 9998) sat over the right end of Phone, so a press there opened chat. Phone stands to its
+   left now. And the page ends a strip lower in TV mode, so its last row (the footer's links) scrolls up clear of both
+   buttons instead of staying under them where the remote's focus could not be seen or pressed. On a phone's width
+   Shared's app bar (z-index 9990) holds the bottom edge: --ovnav-appbar-h is set only while it shows, and the corner
+   stands on it (the strip then also covers style.css's own room for the bar). */
+:root.ov-tv {
+    --ov-tv-corner-y: calc(var(--ovnav-appbar-h, 0px) + max(1rem, 3vh));
+    --ov-tv-corner-h: max(44px, 2.75rem);
+    --ov-tv-corner-x: calc(20px + 52px + max(.75rem, 1vw));
+}
+:root.ov-tv body { padding-bottom: calc(var(--ov-tv-corner-y) + var(--ov-tv-corner-h) + 1rem); }
+:root.ov-tv .ov-tv-handoff-btn {
+    position: fixed; right: var(--ov-tv-corner-x); bottom: var(--ov-tv-corner-y); z-index: 900;
+    display: inline-flex; align-items: center; gap: .5rem; box-sizing: border-box; min-width: 44px; height: var(--ov-tv-corner-h);
+    padding: 0 1rem; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-card); color: var(--text-primary);
+    font: inherit; font-weight: 700; line-height: 1; white-space: nowrap; cursor: pointer;
+}
+:root.ov-tv .ov-tv-handoff-btn[hidden] { display: none; }
+:root.ov-tv .ov-tv-handoff {
+    /* margin: auto centres it: style.css's reset (*, *::before, *::after { margin: 0 }) pinned it to the top left. */
+    box-sizing: border-box; margin: auto; width: min(26rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow: auto;
+    padding: 1.5rem; border: 1px solid var(--border); border-radius: 1rem;
+    background: var(--bg-card); color: var(--text-primary); text-align: center;
+}
+:root.ov-tv .ov-tv-handoff::backdrop { background: color-mix(in srgb, var(--bg-primary) 80%, transparent); }
+:root.ov-tv .ov-tv-handoff-h { margin: 0 0 1rem; font-size: 1.25rem; }
+:root.ov-tv .ov-tv-handoff-art { display: grid; place-items: center; width: min(16rem, 100%); aspect-ratio: 1; margin: 0 auto; color: var(--text-muted); }
+:root.ov-tv .ov-tv-handoff-art svg { display: block; width: 100%; height: 100%; border-radius: .5rem; }
+:root.ov-tv .ov-tv-handoff-link { margin: 1rem 0 .25rem; font-weight: 700; overflow-wrap: anywhere; }
+:root.ov-tv .ov-tv-handoff-note { margin: 0 0 1rem; color: var(--text-muted); }
+:root.ov-tv .ov-tv-handoff-close {
+    min-width: 44px; min-height: 44px; padding: .5rem 1.5rem; border: 1px solid var(--border); border-radius: .75rem;
+    background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, var(--on-accent)); font: inherit; font-weight: 700; cursor: pointer;
+}
