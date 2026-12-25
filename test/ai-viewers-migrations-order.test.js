@@ -22,7 +22,8 @@ const SCENES = ['stream_memories_source', 'channels_ai_derivation_generation'];
 const quiet = { log() {}, warn() {}, error() {} };
 
 (async () => {
-    const all = fs.readdirSync(DIR).filter((f) => f.endsWith('.sql')).sort();
+    // Up to ours only (the scene moments' 0088 is the last): a migration added later numbers after them and is that change's own to prove.
+    const all = fs.readdirSync(DIR).filter((f) => f.endsWith('.sql') && f < '0089').sort();
     const ours = all.filter((f) => OURS.some((n) => f.endsWith(`_${n}.sql`)));
     assert.deepStrictEqual(ours, ['0085_channel_ai_config_vision_unset.sql', '0086_ai_usage_run_holds.sql'], 'the two AI viewers migrations, in order');
     const scenes = all.filter((f) => SCENES.some((n) => f.endsWith(`_${n}.sql`)));
@@ -44,7 +45,8 @@ const quiet = { log() {}, warn() {}, error() {} };
     try {
         await db.migrate({ dir: prod, log: quiet });
         // This release: ours are pending and apply, nothing is refused.
-        const out = await db.migrate({ dir: DIR, log: quiet });
+        for (const f of pending) fs.copyFileSync(path.join(DIR, f), path.join(prod, f));
+        const out = await db.migrate({ dir: prod, log: quiet });
         assert.deepStrictEqual(out.applied.map((m) => m.id), ['0085', '0086', '0087', '0088'], 'all four apply after main\'s migrations');
         assert.deepStrictEqual(out.held, [], 'nothing held');
         const [vision] = await db.many("SELECT column_default FROM information_schema.columns WHERE table_name = 'channel_ai_config' AND column_name = 'vision_enabled'");

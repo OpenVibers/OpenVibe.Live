@@ -136,15 +136,11 @@ async function heroMedia() {
         }
     } catch { /* */ }
     // AI "crazy moments" — daily-rotated standout frames from the AI memory data, deep-linking
-    // to the exact VOD timestamp (populated by ai-moments-job).
+    // to the exact VOD timestamp (populated by ai-moments-job). Only the picks that may show now (heroMomentPicks); this
+    // collage is kept for a while (heroPayload), so the answer checks its moments again when it is sent (_withLiveMoments).
     try {
-        const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-        for (const m of (hm.moments || [])) {
-            if (!m || !m.vodId) continue;
-            items.push({
-                kind: 'moment', title: m.title || 'AI Moment', thumbnail: _loadableShot(m.thumbnail, m.pasteSlug),
-                href: videoUrl('vod', m.vodId, m.offset || 0),
-            });
+        for (const m of await heroMomentPicks()) {
+            items.push({ kind: 'moment', title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0), expires_in: m.expires_in });
         }
     } catch { /* */ }
     // The front page keeps its titles clean (owner, 2026-10-31: profanity is fine everywhere but the home page); an item
@@ -176,11 +172,23 @@ async function publicMomentOwner(vodId, signal) {
     } catch { return undefined; }
 }
 
-async function heroMomentPicks() {
+/**
+ * The stored AI picks that may be shown at this instant, read from the stored set at every call, never from a kept copy:
+ * a moment the job confirmed (ai-moments-job.js stamps freshUntil: the freshness policy's deadline, 48 hours after its
+ * stream ended, and at most 15 minutes past its last confirmation that the VOD and its paste are still up), whose channel
+ * has not turned the AI off since (read now). A moment without freshUntil has no known age and is not shown. Each
+ * carries expires_in (ms from `now`). Throws when the set or the opt-out cannot be read: its callers then show nothing.
+ */
+async function heroMomentPicks({ now = Date.now() } = {}) {
     const hm = JSON.parse(await db.getState('home_hero_moments') || '{}');
-    return (hm.moments || [])
-        .map(m => (m && m.vodId ? { ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug) } : null))
-        .filter(m => m && m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
+    const due = (Array.isArray(hm && hm.moments) ? hm.moments : [])
+        .filter((m) => m && m.vodId && m.userId != null && Number.isFinite(Number(m.freshUntil)) && Number(m.freshUntil) > now);
+    if (!due.length) return [];
+    const channels = await db.getChannelsByUserIds(due.map((m) => Number(m.userId)));
+    const optedIn = (m) => { const c = channels[Number(m.userId)]; return !c || c.ai_derivation_enabled == null || Number(c.ai_derivation_enabled) !== 0; };
+    return due.filter(optedIn)
+        .map(m => ({ ...m, thumbnail: _loadableShot(m.thumbnail, m.pasteSlug), expires_in: Number(m.freshUntil) - now }))
+        .filter(m => m.thumbnail && require('./front-page-text').frontPageOk(m.title || ''));
 }
 
 // Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
@@ -192,12 +200,13 @@ const HERO_PUBLIC_GRACE_MS = 15 * 60_000;
 const _heroAnswers = new Map();
 
 /**
- * The stored picks that may be shown now, each with its proof: `owner` is the recording's owner when Media says it is
- * public at this instant, or undefined when Media could not say and it was public within the grace. A recording that
- * is private, link-only, people-only or gone (owner null) drops out at once. One proof per recording.
+ * The stored picks that may be shown now (heroMomentPicks: the job's freshUntil, the channel's opt-out), each with its
+ * proof: `owner` is the recording's owner when Media says it is public at this instant, or undefined when Media could
+ * not say and it was public within the grace. A recording that is private, link-only, people-only or gone (owner null)
+ * drops out at once. One proof per recording.
  */
 async function heroShownMoments({ now = Date.now() } = {}) {
-    const list = await heroMomentPicks();
+    const list = await heroMomentPicks({ now });
     const ids = [...new Set(list.map((m) => Number(m.vodId)))];
     const signal = AbortSignal.timeout(3000);
     const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
@@ -219,25 +228,44 @@ async function heroShownMoments({ now = Date.now() } = {}) {
     });
 }
 
+/** The hero's first frame for the server-rendered home (seo/pages.js): the same moments as heroMoments, without waiting on names. */
+async function heroFrames() {
+    try { return (await heroShownMoments()).filter((m) => Number(m.freshUntil) > Date.now()); } catch { return []; }
+}
+
+// The full set of AI "crazy moment" frames (not subject to the collage shuffle/slice) — used for the full-bleed hero
+// BACKGROUND that cross-fades through them, credited only from a public proof (heroShownMoments). expires_in is counted
+// from when the answer is put together (after the proofs), so a page drawn from it retires each moment on time
+// (app-home.js).
 async function heroMoments() {
     try {
         const list = await heroShownMoments();
         const owners = list.map((m) => m.owner);
         const people = await db.getPeopleByIds(owners.filter((id) => id != null)).catch(() => null);
+        const sent = Date.now();
         return list.map((m) => {
             const owner = m.owner;
             const who = people?.get(owner);
             return { title: m.title || 'AI Moment', thumbnail: m.thumbnail, href: videoUrl('vod', m.vodId, m.offset || 0),
                 username: who?.username || null, display_name: who?.display_name || null,
-                ...(owner === undefined || !people ? { credit_status: 'unavailable' } : {}) };
-        });
+                ...(owner === undefined || !people ? { credit_status: 'unavailable' } : {}),
+                expires_in: Number(m.freshUntil) - sent };
+        }).filter((m) => m.expires_in > 0);
     } catch { return []; }
 }
 
-/** A kept hero collage with only the AI moments shown now (heroMoments): one dropped since it was built leaves it too. */
-function _collageNow(media, moments) {
-    const shown = new Set(moments.map((m) => m.href));
-    return Array.isArray(media) ? media.filter((it) => !it || it.kind !== 'moment' || shown.has(it.href)) : media;
+/**
+ * A kept hero or pulse answer with its AI moments as they are now (heroMoments): a moment that left the stored set,
+ * ran out, was opted out or whose recording is no longer public since the answer was built leaves the background and
+ * the collage, an emptied set is empty, and every moment's expires_in is counted from this answer.
+ */
+function _withLiveMoments(payload, moments) {
+    const live = new Map(moments.map((m) => [m.href, m]));
+    const media = Array.isArray(payload.media)
+        ? payload.media.filter((it) => !it || it.kind !== 'moment' || live.has(it.href))
+            .map((it) => (it && it.kind === 'moment' ? { ...it, expires_in: live.get(it.href).expires_in } : it))
+        : payload.media;
+    return { ...payload, media, moments };
 }
 
 const { publicOk } = require('../ai/hero-copy');
@@ -556,7 +584,7 @@ async function buildHero(timing) {
     let a = Date.now();
     // 24h viewer trend for the hero sparkline (sampled every 5 min by the sampler).
     try { stats.viewerTrend = await db.getViewerTrend(24, 48); } catch { stats.viewerTrend = []; }
-    const payload = { stats, media: mediaItems };
+    const payload = { stats, media: mediaItems };   // the moments are read when the answer is sent (_withLiveMoments)
     if (timing) { timing.local = Date.now() - a; timing.total = Date.now() - t0; }
     return payload;
 }
@@ -587,7 +615,7 @@ router.get('/hero', async (req, res) => {
         // Where the time went when it was built, visible in devtools and to curl -I. Durations only, no data.
         res.set('Server-Timing', [...Object.entries(hit.timing).map(([k, v]) => `${k};dur=${v}`), `age;dur=${Date.now() - hit.at}`].join(', '));
         const stats = { ...hit.payload.stats, ...chatCounts };
-        res.json({ ...hit.payload, media: _collageNow(hit.payload.media, moments), stats, slogans, moments });
+        res.json({ ..._withLiveMoments(hit.payload, moments), stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -792,6 +820,7 @@ async function buildPulse() {
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
     pulse.dailyFinished = Number(quest && quest.quest && quest.quest.finished_today) || 0;
+    // pulse.moments: read when the pulse is sent (GET /pulse), not kept with it.
     pulse.latestUpdate = _latestUpdate();
     // Each person named here with their network subject, so their name wears what they have equipped (12-15).
     await require('../auth/identity-sync').attachSubjects([pulse.topStreamer, pulse.topFan, pulse.busiestChat, pulse.liveNow, pulse.justWrapped, pulse.newChannels && pulse.newChannels.newest,
@@ -1083,6 +1112,7 @@ module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
+module.exports.heroFrames = heroFrames;
 module.exports.heroShownMoments = heroShownMoments;
 module.exports._heroAnswers = _heroAnswers;
 module.exports.heroPayload = heroPayload;
