@@ -29,7 +29,6 @@ const frames = require('./frames');
 const steps = require('./steps');
 const voice = require('./voice');
 const schedules = require('./schedules');
-const permissions = require('../auth/permissions');
 
 const router = express.Router();
 
@@ -183,15 +182,8 @@ function viewVia(row, isOwner, previous) {
     return row.visibility === 'unlisted' ? 'link' : 'share';
 }
 
-/**
- * A clip stays its maker's after a share or a link is taken back, so on a private or unlisted stream only its owner
- * and staff make one. On a public stream anyone who may watch does.
- */
-function clipClosedTo(row, viewer) {
-    if (row.visibility === 'public') return false;
-    if (viewer && Number(viewer.id) === Number(row.user_id)) return false;
-    return !permissions.isStaff(viewer);
-}
+// Who may clip a private or unlisted stream: its owner and staff (service.clipClosedTo; POST /api/vods/clips asks the same).
+const clipClosedTo = (row, viewer) => service.clipClosedTo(row, viewer);
 
 async function watchable(req, row) {
     if (req.viewer && Number(req.viewer.id) === Number(row.user_id)) return true;
