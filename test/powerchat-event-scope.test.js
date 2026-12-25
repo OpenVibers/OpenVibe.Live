@@ -28,6 +28,8 @@ stub(path.join(__dirname, '../server/db/database'), {
     updatePowerchatTokens: async () => {},
     getStreamById: async () => null, getLiveStreamsByUserId: async () => [],
     isActiveSubscriber: async () => false, get: async () => null,
+    // live-context-routes builds its stream query from this at load; the stubbed get never runs it.
+    listedSql: (alias) => `(${alias}.listed)`,
 });
 stub(path.join(__dirname, '../server/config'), { baseUrl: 'https://openvibe.live' });
 stub(path.join(__dirname, '../server/admin/site-config'), {});
