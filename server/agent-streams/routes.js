@@ -29,6 +29,7 @@ const frames = require('./frames');
 const steps = require('./steps');
 const voice = require('./voice');
 const schedules = require('./schedules');
+const permissions = require('../auth/permissions');
 
 const router = express.Router();
 
@@ -180,6 +181,16 @@ function viewVia(row, isOwner, previous) {
     if (isOwner) return 'owner';
     if (previous && ['owner', 'link', 'share'].includes(previous.via)) return previous.via;
     return row.visibility === 'unlisted' ? 'link' : 'share';
+}
+
+/**
+ * A clip stays its maker's after a share or a link is taken back, so on a private or unlisted stream only its owner
+ * and staff make one. On a public stream anyone who may watch does.
+ */
+function clipClosedTo(row, viewer) {
+    if (row.visibility === 'public') return false;
+    if (viewer && Number(viewer.id) === Number(row.user_id)) return false;
+    return !permissions.isStaff(viewer);
 }
 
 async function watchable(req, row) {
@@ -393,6 +404,7 @@ router.get('/:id', auth.viewer, async (req, res) => {
             live_stream_id: row.live_session_id ? Number(row.live_session_id) : null,
             can_manage: isOwner,
             can_moderate: isOwner || isMod,
+            can_clip: !clipClosedTo(row, req.viewer),
             paused: !!Number(row.paused),
             paused_by: row.paused_by || null,
             paused_by_role: row.paused_by_role || null,
@@ -827,13 +839,15 @@ router.get('/:id/chapters', auth.viewer, async (req, res) => {
 });
 
 // One tap: a failed step, or the final passed one, becomes a clip through Media's own clip tools. Only a signed-in
-// viewer who may watch the recording can ask, and the window comes from the step (five seconds before, fifteen after).
+// viewer who may watch the recording can ask (on a private or unlisted stream only the owner and staff), and the
+// window comes from the step (five seconds before, fifteen after).
 router.post('/:id/clips', auth.viewer, async (req, res) => {
     try {
         const row = await load(req, res);
         if (!row) return;
         if (!req.viewer) return fail(res, 401, 'authentication_required', 'Sign in to clip a step');
         if (!await watchable(req, row)) return fail(res, 404, 'agent_stream_not_found', 'No such agent stream');
+        if (clipClosedTo(row, req.viewer)) return fail(res, 403, 'clip_owner_only', 'Only the owner can clip a private or unlisted stream');
         if (!row.vod_id) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const window = await steps.clipWindow(row, req.body && req.body.step_id);
         const step = window.step;
@@ -844,6 +858,10 @@ router.post('/:id/clips', auth.viewer, async (req, res) => {
             const later = await require('../db/database').get('SELECT id FROM agent_stream_steps WHERE managed_stream_id = ? AND id > ? LIMIT 1', [row.managed_stream_id, step.id]);
             if (later) return fail(res, 409, 'not_final', 'Only the final passed step can be clipped');
         }
+        // The owner may have made the stream private while the step was read: ask again right before Media is asked.
+        const now = await service.getByManagedStreamId(row.managed_stream_id);
+        if (!now || clipClosedTo(now, req.viewer)) return fail(res, 403, 'clip_owner_only', 'Only the owner can clip a private or unlisted stream');
+        if (String(now.vod_id || '') !== String(row.vod_id)) return fail(res, 409, 'no_recording', 'This stream has no recording to clip');
         const media = require('../media-client');
         const made = await media.createClip({
             vod_id: row.vod_id,

@@ -159,7 +159,9 @@ One live agent stream per person (five for Live's owner), unchanged from S1; pub
 **Chapters and clips.** Each step whose status is `started` is a chapter at its offset from the stream's start:
 `GET /api/streams/agent/<ags_id>/chapters` answers `{ vod_id, chapters: [{ at, title, step_id }] }`. A failed step and
 the final passed step can be clipped in one tap (`POST /api/streams/agent/<ags_id>/clips { step_id }`), which cuts five
-seconds before the step and fifteen after through OpenVibe.Media's own clip tools.
+seconds before the step and fifteen after through OpenVibe.Media's own clip tools. Anyone who may watch a public stream can clip it; on a
+private or unlisted stream only its owner (and staff) can, so a guest let in by a share or a link sees no Clip button
+and the call answers 403 `clip_owner_only`. The page reads `can_clip` from `GET /api/streams/agent/<ags_id>`.
 
 **The Agents tab.** `/@person` has an Agents tab beside Videos, shown when the channel has agent streams this viewer may
 see: live cards carry the last frame, the label, the task, the current step and the viewer count; ended cards carry the
