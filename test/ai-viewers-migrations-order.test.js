@@ -3,7 +3,7 @@
  * The AI viewers' two migrations (#1612) number after every migration main has run. openvibe-sdk/db's migrate refuses a
  * file numbered below one already applied ("number new migrations after the last one") and two files with one number,
  * so a database migrated through main's 0081 (0081_deleted_hidden_slot_sessions_kept, #1949) must still take them:
- * 0082_channel_ai_config_vision_unset (was 0080) and 0083_ai_usage_run_holds (was 0081).
+ * 0083_channel_ai_config_vision_unset (was 0080) and 0084_ai_usage_run_holds (was 0081).
  *
  *   node test/ai-viewers-migrations-order.test.js
  */
@@ -20,7 +20,7 @@ const quiet = { log() {}, warn() {}, error() {} };
 (async () => {
     const all = fs.readdirSync(DIR).filter((f) => f.endsWith('.sql')).sort();
     const ours = all.filter((f) => OURS.some((n) => f.endsWith(`_${n}.sql`)));
-    assert.deepStrictEqual(ours, ['0082_channel_ai_config_vision_unset.sql', '0083_ai_usage_run_holds.sql'], 'the two AI viewers migrations, in order');
+    assert.deepStrictEqual(ours, ['0083_channel_ai_config_vision_unset.sql', '0084_ai_usage_run_holds.sql'], 'the two AI viewers migrations, in order');
     const before = all.filter((f) => !ours.includes(f));
     assert.ok(before.includes('0081_deleted_hidden_slot_sessions_kept.sql'), "main's 0081 is among the ones already run");
     const ids = all.map((f) => f.slice(0, 4));
@@ -34,7 +34,7 @@ const quiet = { log() {}, warn() {}, error() {} };
         await db.migrate({ dir: prod, log: quiet });
         // This release: ours are pending and apply, nothing is refused.
         const out = await db.migrate({ dir: DIR, log: quiet });
-        assert.deepStrictEqual(out.applied.map((m) => m.id), ['0082', '0083'], 'both apply after main\'s migrations');
+        assert.deepStrictEqual(out.applied.map((m) => m.id), ['0083', '0084'], 'both apply after main\'s migrations');
         assert.deepStrictEqual(out.held, [], 'nothing held');
         const [vision] = await db.many("SELECT column_default FROM information_schema.columns WHERE table_name = 'channel_ai_config' AND column_name = 'vision_enabled'");
         assert.strictEqual(vision.column_default, null, 'vision_enabled has no default: a row that never chose holds NULL');

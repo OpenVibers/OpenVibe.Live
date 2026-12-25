@@ -1483,7 +1483,7 @@ async function recordAiUsage({ kind, model, input_tokens = 0, output_tokens = 0,
         [kind || null, model || null, input_tokens || 0, output_tokens || 0, cached_tokens || 0, cost_usd || 0, owner_user_id || null, source || null, role || null, provider || null, latency_ms == null ? null : Math.round(latency_ms)]);
 }
 /**
- * Hold one run's ceiling in ai_usage before the run is sent (migration 0083): cost_usd = the ceiling, so every daily-cap
+ * Hold one run's ceiling in ai_usage before the run is sent (migration 0084): cost_usd = the ceiling, so every daily-cap
  * read counts it, across a restart too, until settleAiUsageHold puts the known cost in its place. → the row id.
  */
 async function holdAiUsage({ kind, owner_user_id = null, source = null, role = null, provider = null, run_key, cost_ceiling_usd }) {
@@ -2579,9 +2579,15 @@ async function getHomePulse() {
             WHERE u.created_at >= datetime('now','-7 days') AND ${person} ORDER BY u.created_at DESC LIMIT 1`)),
         // Watch hours and the busiest hour count people, not AI: viewer_samples.viewers is the total (people + AI)
         // and ai_viewers its AI part, so the human part is viewers - ai_viewers (Task CO review).
-        safe(() => get(`SELECT ROUND(SUM(CASE WHEN sampled_at >= datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS hours,
-                ROUND(SUM(CASE WHEN sampled_at < datetime('now','-7 days') THEN GREATEST(viewers - COALESCE(ai_viewers, 0), 0) ELSE 0 END) * 5 / 60.0, 1) AS before
-            FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days')`)),
+        // Each five-minute slot counts once, its samples averaged, for the hours as for the coverage (W3-USAGE-02 review):
+        // a restart samples again inside a slot already sampled, and that repeat is the same five minutes, not five more,
+        // so two weeks alike never read "up 3%" because one had more restarts.
+        safe(() => get(`SELECT ROUND(SUM(v) FILTER (WHERE this) * 5 / 60.0, 1) AS hours,
+                ROUND(SUM(v) FILTER (WHERE NOT this) * 5 / 60.0, 1) AS before,
+                COUNT(*) FILTER (WHERE this) AS samples, COUNT(*) FILTER (WHERE NOT this) AS samples_before
+            FROM (SELECT floor(extract(epoch FROM ov_ts(sampled_at)) / 300) AS slot, sampled_at >= datetime('now','-7 days') AS this,
+                    AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0)) AS v
+                FROM viewer_samples WHERE sampled_at >= datetime('now','-14 days') GROUP BY 1, 2) slots`)),
         safe(() => get(`SELECT extract(hour FROM ov_ts(sampled_at))::int AS hour, ROUND(AVG(GREATEST(viewers - COALESCE(ai_viewers, 0), 0))::numeric, 1)::float8 AS viewers
             FROM viewer_samples WHERE sampled_at >= datetime('now','-7 days') AND viewers - COALESCE(ai_viewers, 0) > 0
             GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 1`)),
@@ -2632,7 +2638,14 @@ async function getHomePulse() {
     ]);
     return { liveChannels, topStreamer, topFan, goals, latestTip, newestFollow, topSupporters, topEarners, streamsDay, justWrapped, followsDay, newChannels,
         newPeople: newPeople && Number(newPeople.week) > 0 ? { count: Number(newPeople.week), before: Number(newPeople.before) || 0, newest: newestPerson || null } : null,
-        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours), before: Number(watched.before) || 0 } : null,
+        // The two weeks are compared only when the sampler covered each of them (W3-USAGE-02 review): an outage in either
+        // week is fewer samples, not fewer viewers, so a day missing would read as "down 14%" and two weeks of one
+        // sampled hour each would still compare. Otherwise before is null, never a guess; a fully sampled week with
+        // nobody watching is a measured zero and stays 0. This week's hours are the count only when it was covered
+        // (complete); a week the sampler missed part of is a floor, its missing slots unknown, not nobody watching.
+        watchedWeek: watched && Number(watched.hours) > 0 ? { hours: Number(watched.hours),
+            before: sampledWeek(watched.samples) && sampledWeek(watched.samples_before) ? Number(watched.before) || 0 : null,
+            complete: sampledWeek(watched.samples) } : null,
         busiestHour: busiestHour && Number(busiestHour.viewers) > 0 ? { hour_utc: Number(busiestHour.hour), viewers: Number(busiestHour.viewers) } : null,
         longestStream: longestStream && Number(longestStream.seconds) > 0 ? longestStream : null,
         mostDaysLive: mostDays || null,
@@ -2640,6 +2653,13 @@ async function getHomePulse() {
         mostFollowedNewChannel: newChannelStar && Number(newChannelStar.follows) > 0 ? { ...newChannelStar, follows: Number(newChannelStar.follows) } : null,
         newPeaks: peakCounts && Number(peakCounts.week) > 0 ? { count: Number(peakCounts.week), before: Number(peakCounts.before) || 0, best: peakBest || null } : null };
 }
+
+// The viewer sampler writes one row every five minutes, 2016 a week; a week with fewer than 98 % of them (about 40
+// minutes missing) is not covered well enough to compare with another (getHomePulse's watchedWeek). Coverage is the
+// distinct five-minute slots with a row, not the rows: a restart samples again at once, so 1,728 slots and 288
+// repeats are 2,016 rows but a week missing a day.
+const WEEK_SAMPLES = 7 * 24 * 12;
+const sampledWeek = (n) => Number(n) >= 0.98 * WEEK_SAMPLES;
 
 // Nearest active goal per streamer (for Recently Online cards) — one query.
 async function getActiveGoalsForUsers(userIds) {

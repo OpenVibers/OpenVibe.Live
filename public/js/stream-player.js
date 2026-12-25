@@ -4,9 +4,7 @@
 
 let player = null;
 let playerType = null;
-// Bumped on every destroyPlayer(); WebRTC session closures capture the value at
-// setup and bail if it changes, so a torn-down stream can't reconnect/clobber the
-// player that replaced it (fixes "stuck loading" on fast stream switches).
+// _playerGen guard
 let _playerGen = 0;
 
 // mediasoup-client for SFU viewer consumption
@@ -1321,7 +1319,7 @@ function initPlayer(stream) {
             initJSMPEG(endpoint, stream);
             break;
         case 'webrtc':
-            initWebRTC(stream);
+            window.OVLiveStreamOffers?.start(stream) || initWebRTC(stream);
             break;
         case 'rtmp':
             initHLS(endpoint, stream);
@@ -1552,7 +1550,7 @@ function _attachJsmpegLife(jp) {
 }
 
 /* ── WebRTC (Browser Broadcast via Signaling Relay) ───────────── */
-async function initWebRTC(stream) {
+async function initWebRTC(stream, options = {}) {
     const video = document.getElementById('video-element');
     const placeholder = document.querySelector('.video-placeholder');
     streamRef = stream; // set module-level ref for clip recording
@@ -1600,13 +1598,13 @@ async function initWebRTC(stream) {
         // viewer signaling: the same sfu-viewer-* messages, and Live's token never travels there.
         const openreSignal = stream.endpoint && /^wss:\/\/[a-z0-9.-]+(:\d+)?\/w\/ses_[0-9A-Z]{26}$/.test(String(stream.endpoint.signalingUrl || ''))
             ? stream.endpoint.signalingUrl : null;
-        const wsUrl = openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
+        const offeredUrl = typeof options.signalingUrl === 'string' ? options.signalingUrl : null;
+        const wsUrl = offeredUrl || openreSignal || `${protocol}://${host}${portSuffix}/ws/broadcast?streamId=${streamRef.id}&role=viewer&token=${token}`;
 
-        // The page's head may have opened this very socket already (_takeEarlySocket): the session takes it, with what
-        // the server said meanwhile (below, once the handlers are on).
-        const early = _takeEarlySocket(wsUrl);
+        const handed = offeredUrl && options.socket?.ws && options.socket.url === wsUrl ? options.socket : null;
+        const early = handed || _takeEarlySocket(wsUrl);
         const ws = _guardSocket(early ? early.ws : new WebSocket(wsUrl));
-        player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _serverIceServers: null, _viewerRestarts: 0 };
+        player = { ws, video, myPeerId: null, watchSent: false, _wsUrl: wsUrl, _offeredUrl: offeredUrl, _serverIceServers: null, _viewerRestarts: 0 };
         const _myGen = _playerGen; // this session's generation; stale once destroyPlayer bumps it
         let _broadcasterDisconnectTimer = null;
         let _viewerReconnectTimer = null;
@@ -2489,10 +2487,11 @@ async function handleSfuViewerReady(msg, ws, video, updateStatus, scheduleRewatc
                     try { player?._viewerHealth?.stop(); } catch { /* */ }
                     try { if (player?.ws) player.ws.close(); } catch { /* */ }
                     try { if (player?._sfuRecvTransport) player._sfuRecvTransport.close(); } catch { /* */ }
+                    const offeredUrl = player?._offeredUrl || null;
                     player = null;
                     _playerGen++;          // the old session's callbacks must not act any more
                     _sfuViewerSetupInProgress = false;
-                    if (stream) initWebRTC(stream);
+                    if (stream) initWebRTC(stream, offeredUrl ? { signalingUrl: offeredUrl } : undefined);
                 },
             }));
             if (!health) return;
@@ -5049,6 +5048,7 @@ function _renderLiveCaption(msg) {
 }
 
 function destroyPlayer() {
+    try { window.OVLiveStreamOffers?.stop(); } catch {}
     if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
     { const ovV = document.getElementById('video-element'); if (ovV) ovV.removeAttribute('data-ov-view'); }
