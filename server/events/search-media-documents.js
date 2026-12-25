@@ -119,8 +119,15 @@ async function documentFor(kind, row) {
 
 const hashOf = (doc) => crypto.createHash('sha256').update(JSON.stringify(doc)).digest('hex').slice(0, 32);
 
-/** Send one item's document or tombstone when it changed. `row` null: gone. → 'sent' | 'tombstone' | 'unchanged' | 'skipped' */
-async function publish(kind, id, row, { now = Date.now() } = {}) {
+/**
+ * Send one item's document or tombstone when it changed. `row` null: gone. → 'sent' | 'tombstone' | 'unchanged' | 'skipped'
+ *
+ * A row that would bring back a document Search was told to drop is read from Media again first: a listing page read
+ * before a recording was made private or shared with named people (and a slow read) must not undo the tombstone the
+ * change already sent, and a read that fails revives nothing. The write is a compare-and-set on the revision, so two
+ * sends of one item at once never share a revision; the one that lost looks again.
+ */
+async function publish(kind, id, row, { now = Date.now(), media = null, confirmed = false, tries = 0 } = {}) {
     if (!streamEvents.status().enabled || !KINDS.includes(kind)) return 'skipped';
     const mediaId = Number(id);
     if (!Number.isSafeInteger(mediaId) || mediaId < 1) return 'skipped';
@@ -130,17 +137,32 @@ async function publish(kind, id, row, { now = Date.now() } = {}) {
     if (doc.deleted && (!prev || prev.deleted)) { stats.unchanged++; return 'unchanged'; }   // never sent, or already gone
     const hash = doc.deleted ? 'deleted' : hashOf(doc);
     if (prev && prev.hash === hash) { stats.unchanged++; return 'unchanged'; }
+    if (!doc.deleted && prev && prev.deleted && !confirmed) {
+        let fresh;
+        try {
+            fresh = await fetchOne(kind, mediaId, media || mediaClient());
+        } catch (err) {
+            if (err && (err.status === 404 || err.status === 410)) fresh = null;
+            else { stats.lastError = `${kind} ${mediaId}: ${err && err.message}`; return 'skipped'; }
+        }
+        return await publish(kind, mediaId, fresh && (fresh.vod || fresh.clip || fresh), { now, media, confirmed: true, tries });
+    }
     const revision = (prev ? prev.revision : 0) + 1;
     const sid = String(mediaId);
-    await d.tx(async () => {
+    const won = await d.tx(async () => {
+        const claimed = prev
+            ? await d.prepare(`UPDATE search_media_pushes SET hash = ?, revision = ?, deleted = ?, pushed_at = ov_now()
+                   WHERE kind = ? AND media_id = ? AND revision = ? RETURNING revision`).get(hash, revision, doc.deleted ? 1 : 0, kind, mediaId, prev.revision)
+            : await d.prepare(`INSERT INTO search_media_pushes (kind, media_id, hash, revision, deleted, pushed_at) VALUES (?, ?, ?, ?, ?, ov_now())
+                   ON CONFLICT(kind, media_id) DO NOTHING RETURNING revision`).get(kind, mediaId, hash, revision, doc.deleted ? 1 : 0);
+        if (!claimed) return false;   // another send of this item took the revision first
         await streamEvents.enqueue(doc.deleted
             ? { event_type: 'live.index_document.deleted', actor: { type: 'service', id: 'live' }, subject: { type: kind, id: sid, revision }, visibility: 'internal', priority: 'low', payload: { type: kind, id: sid, revision } }
             : { event_type: 'live.index_document.upserted', actor: { type: 'service', id: 'live' }, subject: { type: kind, id: sid, revision }, visibility: 'internal', priority: 'low',
                 payload: { ...doc, revision, updated_at: new Date(now).toISOString() } });
-        await d.prepare(`INSERT INTO search_media_pushes (kind, media_id, hash, revision, deleted, pushed_at) VALUES (?, ?, ?, ?, ?, ov_now())
-                   ON CONFLICT(kind, media_id) DO UPDATE SET hash = excluded.hash, revision = excluded.revision, deleted = excluded.deleted, pushed_at = excluded.pushed_at`)
-            .run(kind, mediaId, hash, revision, doc.deleted ? 1 : 0);
+        return true;
     });
+    if (!won) return tries < 3 ? await publish(kind, mediaId, row, { now, media, confirmed, tries: tries + 1 }) : 'skipped';
     streamEvents.kick();
     if (doc.deleted) { stats.tombstones++; return 'tombstone'; }
     stats.sent++;
@@ -161,7 +183,7 @@ async function touch(kind, id, { media = mediaClient(), now = Date.now() } = {})
         if (err && err.status === 404) row = null;
         else { stats.lastError = `${kind} ${id}: ${err && err.message}`; return 'skipped'; }
     }
-    return await publish(kind, id, row && (row.vod || row.clip || row), { now });
+    return await publish(kind, id, row && (row.vod || row.clip || row), { now, media });
 }
 
 /** Fire-and-forget touch for route and event hooks: never throws, never delays the caller. */
@@ -186,7 +208,7 @@ async function scan({ media = mediaClient(), now = Date.now(), limit = 50 } = {}
     for (const kind of KINDS) {
         try {
             const { rows } = await listPage(kind, 0, media, limit);
-            for (const row of rows) { await publish(kind, row.id, row, { now }); n++; }
+            for (const row of rows) { await publish(kind, row.id, row, { now, media }); n++; }
         } catch (err) { stats.lastError = `${kind} scan: ${err.message}`; }
     }
     return n;
@@ -202,7 +224,7 @@ async function refresh({ media = mediaClient(), now = Date.now(), maxPages = 100
         try {
             for (let page = 0, offset = 0; page < maxPages; page++, offset += PAGE) {
                 const { rows, hasMore } = await listPage(kind, offset, media);
-                for (const row of rows) { seen.add(Number(row.id)); await publish(kind, row.id, row, { now }); n++; }
+                for (const row of rows) { seen.add(Number(row.id)); await publish(kind, row.id, row, { now, media }); n++; }
                 if (!hasMore || !rows.length) { complete = true; break; }
             }
         } catch (err) { stats.lastError = `${kind} refresh: ${err.message}`; }
