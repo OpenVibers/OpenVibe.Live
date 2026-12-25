@@ -367,6 +367,20 @@ async function getRecentStreams(limit = 20) {
     `, [limit]);
 }
 
+/**
+ * What /api/thumbnails must know before it shows a stream's picture (server/media-proxy/thumbnails.js pictureAccess):
+ * whose stream it is, whether it is unlisted (its slot's switch, or kept when the slot went, migration 0079), and the
+ * kind and agent_streams.visibility of its slot. null: no such stream.
+ */
+async function getStreamPictureGate(streamId) {
+    return await get(`SELECT s.id, s.user_id, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+            COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
+        FROM streams s
+        LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
+        LEFT JOIN agent_streams a ON a.managed_stream_id = s.managed_stream_id
+        WHERE s.id = ?`, [streamId]);
+}
+
 async function getStreamById(id) {
     return await get(`
         SELECT s.*, (SELECT min(l.subject_id) FROM linked_accounts l
@@ -4934,7 +4948,7 @@ module.exports = {
     // Managed Streams
     createManagedStream, getManagedStreamById, getManagedStreamsByUserId,
     getManagedStreamBySlug, getManagedStreamByStreamKey, getManagedStreamByIdOrSlug,
-    updateManagedStream, deleteManagedStream, followAccountVisibility,
+    updateManagedStream, deleteManagedStream, followAccountVisibility, getStreamPictureGate,
     setLiveStreamsContentLabels, inferStreamContentLabels,
     getManagedStreamBroadcastSettings, updateManagedStreamBroadcastSettings,
     getBroadcastDevice, setBroadcastDevice, setBroadcastDeviceIfActive, isActiveBroadcastPart, withBroadcastLifecycle, withActiveBroadcastPart, reuseRtmpStreamIfActive,

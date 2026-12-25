@@ -15,7 +15,7 @@ const fs = require('fs');
 const { pipeline } = require('stream');
 const multer = require('multer');
 const db = require('../db/database');
-const { can } = require('../auth/permissions');
+const { can, isStaff } = require('../auth/permissions');
 const media = require('../media-client');
 const access = require('./access');
 const liveThumbs = require('./live-thumbs');
@@ -151,10 +151,51 @@ function _generateRedirect(kind) {
 router.get('/generate/vod/:id', _generateRedirect('vod'));
 router.get('/generate/clip/:id', _generateRedirect('clip'));
 
+// ── Who may see a stream's pictures ──────────────────────────
+// A stream's number counts up, so its pictures (stream-<id>-live.jpg, first-<id>.jpg, stream-<id>-<ts>.jpg) are shown
+// by that number only for a stream anyone may find: not an unlisted one (its slot's switch, or kept when the slot went),
+// and not an agent slot's whose agent_streams.visibility is not 'public' (no row reads as private). Its streamer and
+// staff still see them, never cached. → 'public' | 'own' (not public, this reader's) | null (missing to this reader).
+// A failed lookup throws: the caller answers no picture, never the picture.
+async function pictureAccess(req, streamId) {
+    const s = await db.getStreamPictureGate(streamId);
+    if (!s) return null;
+    const agent = s.slot_kind === 'agent' || s.agent_visibility != null;
+    if (!s.unlisted && !(agent && s.agent_visibility !== 'public')) return 'public';
+    // Signed in only when it matters: optionalAuth reads the request and always calls next().
+    if (!req.user) await new Promise((resolve) => optionalAuth(req, {}, resolve));
+    const u = req.user;
+    if (u && (Number(u.id) === Number(s.user_id) || isStaff(u))) return 'own';
+    return null;
+}
+/** The stream a picture's file name belongs to, or null (first-<id>.jpg, stream-<id>-live.jpg, stream-<id>-<ts>.<ext>). */
+function pictureStreamId(filename) {
+    const m = /^first-(\d{1,12})\.jpg$/.exec(filename) || /^stream-(\d{1,12})-/.exec(filename);
+    const id = m ? Number(m[1]) : 0;
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 // ── Serve a thumbnail ────────────────────────────────────────
 // Live thumbnails come from local disk; everything else 302s to openvibe.media.
 router.get('/:filename', async (req, res) => {
     const filename = path.basename(req.params.filename);
+    const sid = pictureStreamId(filename);
+    let access = 'public';
+    if (sid) {
+        try { access = await pictureAccess(req, sid); } catch (err) {
+            console.warn(`[Thumbnails] Could not tell who may see stream ${sid}'s picture: ${err.message}`);
+            res.set('Cache-Control', 'no-store');
+            return res.status(503).json({ error: 'Try again' });
+        }
+        if (!access) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No thumbnail' }); }
+    } else if (filename.startsWith('stream-') || filename.startsWith('first-')) {
+        res.set('Cache-Control', 'no-cache');
+        return res.status(404).json({ error: 'No live thumbnail' });
+    }
+    // A picture that is not public is this reader's alone: no cache keeps it.
+    const cache = (value) => (access === 'public' ? value : 'private, no-store');
+    // Checked again after a slow wait (Media, up to 1.5 s): made private or unlisted meanwhile, no picture.
+    const stillShown = async () => { try { return !!await pictureAccess(req, sid); } catch { return false; } };
     // stream-<id>-live.jpg: whatever that stream's live thumbnail is now (each capture gets a new
     // file name). The broadcaster's RTMP/JSMPEG preview polls it (public/js/broadcast.js
     // startRtmpPreview). Never cached; 404 when there is none, so the preview stays hidden rather
@@ -163,10 +204,10 @@ router.get('/:filename', async (req, res) => {
     if (alias) {
         const current = await liveThumbs.getStreamThumbnailState(Number(alias[1]));
         if (current.exists) {
-            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(current.filePath).size, 'Cache-Control': 'no-cache' });
+            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(current.filePath).size, 'Cache-Control': cache('no-cache') });
             return pipeline(fs.createReadStream(current.filePath), res, () => {});
         }
-        res.set('Cache-Control', 'no-cache');
+        res.set('Cache-Control', cache('no-cache'));
         // The fallback frame for a WebRTC stream is a Media thumbnail URL (server/index.js).
         if (/^https:\/\//.test(current.thumbUrl || '')) return res.redirect(302, current.thumbUrl);
         return res.status(404).json({ error: 'No live thumbnail' });
@@ -179,10 +220,10 @@ router.get('/:filename', async (req, res) => {
         const id = Number(first[1]);
         const file = liveThumbs.firstThumbPath(id);
         if (fs.existsSync(file)) {
-            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': 'public, max-age=86400' });
+            res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': fs.statSync(file).size, 'Cache-Control': cache('public, max-age=86400') });
             return pipeline(fs.createReadStream(file), res, () => {});
         }
-        res.set('Cache-Control', 'no-cache');
+        res.set('Cache-Control', cache('no-cache'));
         try {
             const current = await liveThumbs.getStreamThumbnailState(id);
             if (current.exists) return res.redirect(302, current.thumbUrl);
@@ -190,23 +231,23 @@ router.get('/:filename', async (req, res) => {
         try {
             const vod = (await require('./lookups').publicVodsForStreams([id], { budgetMs: 1500 })).get(id);
             const pic = vod && vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null;
-            if (/^https:\/\//.test(pic || '')) return res.redirect(302, pic);
+            if (/^https:\/\//.test(pic || '') && await stillShown()) return res.redirect(302, pic);
         } catch { /* Media slow or down */ }
         return res.status(404).json({ error: 'No first frame yet' });
     }
     const localPath = path.join(liveThumbs.THUMB_DIR, filename);
-    if (fs.existsSync(localPath)) {
+    if (sid && fs.existsSync(localPath)) {
         const stat = fs.statSync(localPath);
         res.writeHead(200, {
             'Content-Type': filename.endsWith('.png') ? 'image/png' : 'image/jpeg',
             'Content-Length': stat.size,
-            'Cache-Control': 'public, max-age=30',
+            'Cache-Control': cache('public, max-age=30'),
         });
         return pipeline(fs.createReadStream(localPath), res, () => {});
     }
     const named = /^stream-(\d+)-\d+\.(?:jpg|png)$/.exec(filename);
     if (named || filename.startsWith('stream-')) {
-        res.set('Cache-Control', 'no-cache');
+        res.set('Cache-Control', cache('no-cache'));
         // A live thumbnail is replaced every ~2 minutes and the old file deleted at once (live-thumbs.js _replaceThumb),
         // but pages still name it: the network home, which keeps its list for a minute and is cached in browsers, share
         // cards, a channel list loaded a minute ago. The old name answers with the stream's current frame.
@@ -217,11 +258,13 @@ router.get('/:filename', async (req, res) => {
             // An ended stream with a public recording: its recording's picture (11-28: the chat page's go-live cards and
             // other kept lists named thumbnails of streams long over, so every visit fetched four 404s and Run's page
             // check failed /chat). Media is asked once per stream every five minutes (lookups.publicVodsForStreams).
+            let recordingPic = null;
             try {
                 const vod = (await require('./lookups').publicVodsForStreams([Number(named[1])], { budgetMs: 1500 })).get(Number(named[1]));
-                const pic = vod && vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null;
-                if (/^https:\/\//.test(pic || '')) { res.set('Cache-Control', 'public, max-age=300'); return res.redirect(302, pic); }
+                recordingPic = vod && vod.thumbnail_url ? media.publicUrl(vod.thumbnail_url) : null;
             } catch { /* Media slow or down: the page's own fallback, as below */ }
+            if (!await stillShown()) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No thumbnail' }); }
+            if (/^https:\/\//.test(recordingPic || '')) { res.set('Cache-Control', cache('public, max-age=300')); return res.redirect(302, recordingPic); }
             // An ended stream with no recording to show (its streamer deleted it, or none was made): the streamer's own
             // picture, which is what the page's fallback would draw, without a 404 in every visitor's console (11-28:
             // stream 3083 kept Run's /chat check failing after #1052). A live stream with no frame yet keeps the 404.
@@ -230,7 +273,7 @@ router.get('/:filename', async (req, res) => {
                 if (s && !s.is_live) {
                     const u = await db.getUserById(s.user_id);
                     const pic = u && u.avatar_url;
-                    if (/^https:\/\//.test(pic || '')) { res.set('Cache-Control', 'public, max-age=300'); return res.redirect(302, pic); }
+                    if (/^https:\/\//.test(pic || '')) { res.set('Cache-Control', cache('public, max-age=300')); return res.redirect(302, pic); }
                 }
             } catch { /* the page's own fallback, as below */ }
         }

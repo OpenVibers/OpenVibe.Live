@@ -1577,6 +1577,35 @@ function replayPartSeconds(part) {
     const n = Number(part.duration_seconds ?? part.duration);
     return Number.isFinite(n) && n > 0 ? n : 0;
 }
+const RECENT_OVERVIEW_BUDGET_MS = 3000;
+/**
+ * user id → the overview row a card may show, or null for none stored. A streamer missing from the map shows no line
+ * at all: their overview is withheld (a hidden stream, Media not answering in time, a failed read) or they hid it.
+ */
+async function recentOverviews(streamers) {
+    const out = new Map();
+    const ids = [...new Set(streamers.map(s => s.user_id).filter(Boolean))];
+    if (!ids.length) return out;
+    const hidden = require('../media-proxy/hidden-streams');
+    await Promise.all(ids.map(async (uid) => {
+        let timer;
+        const late = new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), RECENT_OVERVIEW_BUDGET_MS); });
+        try {
+            const ov = await Promise.race([hidden.overviewFor(uid), late]);
+            if (ov) out.set(uid, ov);
+            else if (ov === null && !(await db.getStreamerOverview(uid))) out.set(uid, null);
+        } catch { /* withheld */ } finally { clearTimeout(timer); }
+    }));
+    // The switch is read last, after the waits above, so one flipped meanwhile still counts.
+    try {
+        const rows = await db.all(`SELECT user_id, ai_overview_pref, hide_ai_overview FROM channels WHERE user_id IN (${ids.map(() => '?').join(',')})`, ids);
+        for (const c of rows) if (c.ai_overview_pref === 'hide' || Number(c.hide_ai_overview)) out.delete(c.user_id);
+    } catch (err) {
+        console.warn('[Streaming] recently-online overview settings failed:', err.message);
+        out.clear();
+    }
+    return out;
+}
 router.get('/recently-online', async (req, res) => {
     try {
         const limit = Math.min(Math.max(parseInt(req.query.limit || '20', 10), 1), 100);
@@ -1752,11 +1781,18 @@ router.get('/recently-online', async (req, res) => {
                 }
             }
         }
+        // The card's overview is the one the channel page shows: what hiddenStreams.overviewFor allows (nothing while
+        // it may tell of a stream that is hidden now), and nothing when the streamer hid their AI overview.
+        const allowed = await recentOverviews(streamers);
         // Every card carries the same numbers, present or null, and its line in the one channel shape
         // (stored lines the job has not rewritten yet are shaped here).
         const { shapeChannelLine, humanLine } = require('../ai/channel-line');
         for (const s of streamers) {
             if (!s.recent_facts) { s.recent_facts = { streams: [] }; for (const k of RECENT_FACT_KEYS) s.recent_facts[k] = null; }
+            const ov = allowed.get(s.user_id);
+            s.ai_overview = ov === undefined ? null : (ov && ov.overview) || null;
+            s.ai_overview_short = ov === undefined ? null : (ov && ov.overview_short) || null;
+            if (ov === undefined) continue;
             try {
                 // The AI's own line when it is stored (ask 363), else the overview in the one shape.
                 const names = { username: s.username, displayName: s.display_name };
