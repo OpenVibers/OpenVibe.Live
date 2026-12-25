@@ -175,27 +175,129 @@
         } catch { return false; }
     }
 
-    /** Tell the frame the pointer is moving on the page (the overlay wakes from its idle fade). */
+    /**
+     * Where along one axis object-position puts the picture: `free` is the box's size less the picture's (negative when
+     * the picture overflows), `start`/`end` the axis's keywords, `spec` that axis's tokens (a keyword, an offset, or a
+     * keyword and its offset). Centred when the value cannot be read.
+     */
+    function positionOffset(spec, free, start, end) {
+        // A length, a percentage, or the calc() of their sum a browser computes an edge offset to: Chrome reports
+        // `right 10px bottom 20px` as `calc(100% - 10px) calc(100% - 20px)`.
+        const NUM = '(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?';
+        const one = new RegExp(`^([+-]?${NUM})(%|px)?$`);
+        const term = new RegExp(`\\s*([+-])?\\s*([+-]?${NUM})(%|px)\\s*`, 'y');
+        const len = (t) => {
+            const m = one.exec(t || '');
+            if (m) {
+                const n = Number(m[1]);
+                return m[2] === '%' ? free * n / 100 : (m[2] === 'px' || n === 0 ? n : null);
+            }
+            const c = /^calc\((.*)\)$/.exec(t || '');
+            if (!c) return null;
+            let sum = 0;
+            term.lastIndex = 0;
+            for (let first = true; term.lastIndex < c[1].length; first = false) {
+                const at = term.lastIndex;
+                const p = term.exec(c[1]);
+                if (!p || p.index !== at || (!first && !p[1])) return null;
+                const n = Number(p[2]) * (p[1] === '-' ? -1 : 1);
+                sum += p[3] === '%' ? free * n / 100 : n;
+            }
+            return Number.isFinite(sum) ? sum : null;
+        };
+        if (!spec.length) return free / 2;
+        if (spec.length === 1) {
+            if (spec[0] === start) return 0;
+            if (spec[0] === end) return free;
+            if (spec[0] === 'center') return free / 2;
+            const v = len(spec[0]);
+            return v === null ? free / 2 : v;
+        }
+        const v = len(spec[1]);
+        if (v === null) return free / 2;
+        if (spec[0] === start) return v;
+        if (spec[0] === end) return free - v;
+        return free / 2;
+    }
+
+    /**
+     * object-position as left and top offsets of the picture in its box (12-22, plan 84: a page that pins the picture to an
+     * edge). The computed value: one or two keywords or lengths, edge-and-offset pairs, or the calc() of a percentage and px
+     * Chrome computes an edge offset to; anything else falls back to the centre.
+     */
+    function objectPosition(pos, freeX, freeY) {
+        // Split at spaces outside parentheses, so a calc() stays one token.
+        const tokens = [];
+        let depth = 0, cur = '';
+        for (const ch of String(pos || '').trim().toLowerCase()) {
+            if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            if (/\s/.test(ch) && depth === 0) { if (cur) tokens.push(cur); cur = ''; } else cur += ch;
+        }
+        if (cur) tokens.push(cur);
+        if (!tokens.length || tokens.length > 4 || depth !== 0) return { x: freeX / 2, y: freeY / 2 };
+        const isY = (t) => t === 'top' || t === 'bottom';
+        const isX = (t) => t === 'left' || t === 'right';
+        let xs, ys;
+        if (tokens.length === 1) {
+            if (isY(tokens[0])) { xs = []; ys = tokens; } else { xs = tokens; ys = []; }
+        } else if (tokens.length === 2) {
+            if (isY(tokens[0]) || isX(tokens[1])) { xs = [tokens[1]]; ys = [tokens[0]]; } else { xs = [tokens[0]]; ys = [tokens[1]]; }
+        } else {
+            // Three or four: each edge keyword takes the offset after it, if one follows.
+            const groups = [];
+            for (const t of tokens) {
+                if (/^[a-z]+$/.test(t)) groups.push([t]);
+                else if (groups.length && groups[groups.length - 1].length === 1) groups[groups.length - 1].push(t);
+                else return { x: freeX / 2, y: freeY / 2 };
+            }
+            if (groups.length !== 2) return { x: freeX / 2, y: freeY / 2 };
+            if (isY(groups[0][0]) || isX(groups[1][0])) groups.reverse();
+            [xs, ys] = groups;
+        }
+        return { x: positionOffset(xs, freeX, 'left', 'right'), y: positionOffset(ys, freeY, 'top', 'bottom') };
+    }
+
     /**
      * Where the picture is drawn inside the frame (12-12, Maticus: on a PC the stage "hugs the top but stops short of the
      * sides and bottom"): the video element's box, the picture in it by its object-fit (contain letterboxes; cover fills the
-     * box and crops the rest; fill stretches), as a rect in the frame's own coordinates, clipped to the frame. null when
-     * there is nothing to measure.
+     * box and crops the rest; fill stretches; none keeps the stream's own pixels; scale-down is the smaller of none and
+     * contain) placed by its object-position, as a rect in the frame's own coordinates, clipped to the video's box and to the
+     * frame. null when there is nothing to measure.
      */
-    function drawnRect(vr, fr, natW, natH, fit) {
+    function drawnRect(vr, fr, natW, natH, fit, pos) {
         if (!vr || !fr || !(natW > 0) || !(natH > 0) || !(vr.width > 0) || !(vr.height > 0)) return null;
-        let x = vr.left, y = vr.top, w = vr.width, h = vr.height;
-        if (fit !== 'cover' && fit !== 'fill') {
-            const s = Math.min(vr.width / natW, vr.height / natH);
+        let w = vr.width, h = vr.height;
+        if (fit !== 'fill') {
+            const contain = Math.min(vr.width / natW, vr.height / natH);
+            const s = fit === 'cover' ? Math.max(vr.width / natW, vr.height / natH)
+                : fit === 'none' ? 1
+                    : fit === 'scale-down' ? Math.min(1, contain)
+                        : contain;
             w = natW * s; h = natH * s;
-            x = vr.left + (vr.width - w) / 2; y = vr.top + (vr.height - h) / 2;
         }
-        const x0 = Math.max(x, fr.left), y0 = Math.max(y, fr.top);
-        const x1 = Math.min(x + w, fr.left + fr.width), y1 = Math.min(y + h, fr.top + fr.height);
+        const at = objectPosition(pos, vr.width - w, vr.height - h);
+        const x = vr.left + at.x, y = vr.top + at.y;
+        const x0 = Math.max(x, vr.left, fr.left), y0 = Math.max(y, vr.top, fr.top);
+        const x1 = Math.min(x + w, vr.left + vr.width, fr.left + fr.width), y1 = Math.min(y + h, vr.top + vr.height, fr.top + fr.height);
         if (x1 - x0 < 8 || y1 - y0 < 8) return null;
         return { x: Math.round(x0 - fr.left), y: Math.round(y0 - fr.top), w: Math.round(x1 - x0), h: Math.round(y1 - y0) };
     }
 
+    /**
+     * The element that shows the stream's picture (12-23, plan 84: a JSMPEG stream told the stage nothing while live, and
+     * the drawn rect only once a viewer rewound to the recording): the <video> while it has a picture (WebRTC, HLS, FLV,
+     * and every recording the DVR plays), else the JSMPEG canvas while it is shown and its decoder has sized it (a canvas
+     * no decoder sized is the browser's empty 300x150, not the stream). The same choice as player-shape.js's.
+     */
+    function shownPicture(video, canvas) {
+        if (video && Number(video.videoWidth) > 0) return video;
+        if (!canvas || (canvas.style && canvas.style.display === 'none')) return video || null;
+        const sized = typeof canvas.hasAttribute === 'function' && canvas.hasAttribute('width') && canvas.hasAttribute('height');
+        return sized && Number(canvas.width) > 0 && Number(canvas.height) > 0 ? canvas : video || null;
+    }
+
+    /** Tell the frame the pointer is moving on the page (the overlay wakes from its idle fade). */
     function notifyActivity(frame, botEmbed) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !frame.contentWindow) return false;
@@ -233,7 +335,7 @@
         } catch { return null; }
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, win = typeof window !== 'undefined' ? window : null }) {
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, canvas = null, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -412,23 +514,41 @@
         // The stream's own shape (12-03, the stage): the frame over the player lays a game on the video, and a stream that
         // is not 16:9 would put every tap off. Sent when the frame loads and whenever the video's size changes.
         let videoEl = null;
+        let canvasEl = null;
+        let canvasWatch = null;
         let shapeSent = '';
         const sendShape = () => {
             const v = typeof video === 'function' ? video() : video;
             if (v !== videoEl) {
-                if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
+                if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); videoEl.removeEventListener('transitionend', sendShape); }
                 videoEl = v || null;
-                if (videoEl && typeof videoEl.addEventListener === 'function') { videoEl.addEventListener('loadedmetadata', sendShape); videoEl.addEventListener('resize', sendShape); }
+                // transitionend: a surface is revealed from scale(1.03) (channel.css .is-revealed); its box is measured
+                // again once it has settled, not 2 s later.
+                if (videoEl && typeof videoEl.addEventListener === 'function') { videoEl.addEventListener('loadedmetadata', sendShape); videoEl.addEventListener('resize', sendShape); videoEl.addEventListener('transitionend', sendShape); }
             }
-            const w = videoEl ? Number(videoEl.videoWidth) : 0;
-            const h = videoEl ? Number(videoEl.videoHeight) : 0;
+            // A JSMPEG stream draws its live picture on a canvas (12-23, plan 84): its decoder sets the canvas's size, so a
+            // new picture size or the canvas shown again is said at once, as a video's own events do.
+            const c = typeof canvas === 'function' ? canvas() : canvas;
+            if (c !== canvasEl) {
+                if (canvasWatch) { canvasWatch.disconnect(); canvasWatch = null; }
+                if (canvasEl && typeof canvasEl.removeEventListener === 'function') canvasEl.removeEventListener('transitionend', sendShape);
+                canvasEl = c || null;
+                if (canvasEl && typeof canvasEl.addEventListener === 'function') canvasEl.addEventListener('transitionend', sendShape);
+                const MO = win.MutationObserver || (typeof MutationObserver === 'function' ? MutationObserver : null);
+                if (canvasEl && typeof MO === 'function') {
+                    try { canvasWatch = new MO(sendShape); canvasWatch.observe(canvasEl, { attributes: true, attributeFilter: ['width', 'height', 'style'] }); } catch { canvasWatch = null; }
+                }
+            }
+            const el = shownPicture(videoEl, canvasEl);
+            const w = !el ? 0 : el === canvasEl ? Number(el.width) : Number(el.videoWidth);
+            const h = !el ? 0 : el === canvasEl ? Number(el.height) : Number(el.videoHeight);
             if (!(w > 0 && h > 0)) return;
             // The picture as drawn (12-12): the stage lays its play area on exactly that, not a guess from the shape.
             let rect = null;
             try {
-                if (typeof frame.getBoundingClientRect === 'function' && typeof videoEl.getBoundingClientRect === 'function') {
-                    const fit = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(videoEl).objectFit : 'contain';
-                    rect = drawnRect(videoEl.getBoundingClientRect(), frame.getBoundingClientRect(), w, h, fit);
+                if (typeof frame.getBoundingClientRect === 'function' && typeof el.getBoundingClientRect === 'function') {
+                    const style = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
+                    rect = drawnRect(el.getBoundingClientRect(), frame.getBoundingClientRect(), w, h, style ? style.objectFit : 'contain', style ? style.objectPosition : '');
                 }
             } catch { rect = null; }
             const text = `${w}x${h}${rect ? `@${rect.x},${rect.y},${rect.w},${rect.h}` : ''}`;
@@ -461,7 +581,9 @@
             if (shapeTimer && typeof win.clearInterval === 'function') win.clearInterval(shapeTimer);
             if (typeof win.removeEventListener === 'function') win.removeEventListener('resize', onWinResize);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', shapeLoad);
-            if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); }
+            if (videoEl && typeof videoEl.removeEventListener === 'function') { videoEl.removeEventListener('loadedmetadata', sendShape); videoEl.removeEventListener('resize', sendShape); videoEl.removeEventListener('transitionend', sendShape); }
+            if (canvasWatch) { canvasWatch.disconnect(); canvasWatch = null; }
+            if (canvasEl && typeof canvasEl.removeEventListener === 'function') canvasEl.removeEventListener('transitionend', sendShape);
             if (typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onLoad);
             if (typeof win.removeEventListener === 'function') {
                 win.removeEventListener('ov:theme', onTheme);
@@ -470,5 +592,5 @@
         };
     }
 
-    return { drawnRect, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
+    return { drawnRect, shownPicture, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
 });

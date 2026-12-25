@@ -35,22 +35,26 @@ const VODS = {
             { vod_id: 109, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
     110: { id: 110, app_id: 'live', user_id: 3, stream_id: 508, title: 'Still recording', visibility: 'public', is_public: 1, status: 'recording', is_recording: 1, duration_seconds: 30 },
     111: { id: 111, app_id: 'live', user_id: 3, stream_id: 509, title: 'Tail pending', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
-    // Descriptions on videos recorded in parts: VOD 112 is the second part of its stream (stream 600-660 s), VOD 114 a
+    // A spoken line that ends where it starts (a one-token sentence the transcriber gave no duration).
+    112: { id: 112, app_id: 'live', user_id: 3, stream_id: 510, title: 'One instant', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 30 },
+    // Descriptions on videos recorded in parts: VOD 116 is the second part of its stream (stream 600-660 s), VOD 118 a
     // recording joined from two parts (stream 0-50 s, then 70-110 s after a reconnect).
-    112: { id: 112, app_id: 'live', user_id: 3, stream_id: 510, title: 'Part two', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
-    114: { id: 114, app_id: 'live', user_id: 3, stream_id: 511, title: 'Joined, described', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 90,
-        recording: { id: 'rec-114', vod_id: 114, hls_url: 'joined-114.m3u8', parts: [
-            { vod_id: 114, start_ms: 0, duration_ms: 50000, stream_offset_ms: 0 },
-            { vod_id: 115, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
+    116: { id: 116, app_id: 'live', user_id: 3, stream_id: 514, title: 'Part two', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 60 },
+    118: { id: 118, app_id: 'live', user_id: 3, stream_id: 515, title: 'Joined, described', visibility: 'public', is_public: 1, status: 'ready', duration_seconds: 90,
+        recording: { id: 'rec-118', vod_id: 118, hls_url: 'joined-118.m3u8', parts: [
+            { vod_id: 118, start_ms: 0, duration_ms: 50000, stream_offset_ms: 0 },
+            { vod_id: 119, start_ms: 50000, duration_ms: 40000, stream_offset_ms: 70000 }] } },
 };
 const CLIPS = {
     200: { id: 200, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Public clip', visibility: 'public', is_public: 1, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
     201: { id: 201, app_id: 'live', user_id: 3, stream_id: 500, vod_id: 100, title: 'Private clip', visibility: 'private', is_public: 0, status: 'ready', start_time: 3, end_time: 15, duration_seconds: 12 },
     // A clip over a spoken line with no end (stream 506), and a clip late in a stream whose timeline holds 20000 sound
-    // rows before it (stream 512).
+    // rows before it (stream 516).
     202: { id: 202, app_id: 'live', user_id: 3, stream_id: 506, title: 'No end, clipped', visibility: 'public', is_public: 1, status: 'ready', start_time: 0, end_time: 20, duration_seconds: 20 },
-    203: { id: 203, app_id: 'live', user_id: 3, stream_id: 512, title: 'Late in a long stream', visibility: 'public', is_public: 1, status: 'ready', start_time: 1000, end_time: 1012, duration_seconds: 12 },
-    204: { id: 204, app_id: 'live', user_id: 3, stream_id: 513, title: 'After 20000 lines', visibility: 'public', is_public: 1, status: 'ready', start_time: 1000, end_time: 1012, duration_seconds: 12 },
+    203: { id: 203, app_id: 'live', user_id: 3, stream_id: 516, title: 'Late in a long stream', visibility: 'public', is_public: 1, status: 'ready', start_time: 1000, end_time: 1012, duration_seconds: 12 },
+    204: { id: 204, app_id: 'live', user_id: 3, stream_id: 517, title: 'After 20000 lines', visibility: 'public', is_public: 1, status: 'ready', start_time: 1000, end_time: 1012, duration_seconds: 12 },
+    // A clip over the line that ends where it starts (stream 510).
+    205: { id: 205, app_id: 'live', user_id: 3, stream_id: 510, title: 'One instant, clipped', visibility: 'public', is_public: 1, status: 'ready', start_time: 0, end_time: 20, duration_seconds: 20 },
 };
 
 function cuesOf(vtt) {
@@ -78,7 +82,7 @@ function cuesOf(vtt) {
     const alice = 3;
     for (const [id, title] of [[500, 'Described stream'], [501, 'Explicit stream'], [502, 'Two views'], [503, 'Re-pointed'],
         [504, 'Nobody speaks'], [505, 'History only'], [506, 'No end'], [507, 'Joined'], [508, 'Still recording'], [509, 'Tail pending'],
-        [510, 'Part two'], [511, 'Joined, described'], [512, 'Long stream'], [513, 'Talkative stream']]) {
+        [510, 'One instant'], [514, 'Part two'], [515, 'Joined, described'], [516, 'Long stream'], [517, 'Talkative stream']]) {
         await raw.prepare(`INSERT INTO streams (id, user_id, title, category, protocol, is_live, started_at) OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'irl', 'rtmp', 1, ov_now())`)
             .run(id, alice, title);
     }
@@ -128,6 +132,10 @@ function cuesOf(vtt) {
         { stream_id: 508, user_id: alice, kind: 'sound', start_sec: 9, end_sec: 9.5, label: 'Laughter', confidence: 0.9 },
         { stream_id: 509, user_id: alice, kind: 'speech', start_sec: 0, end_sec: 9.8, text: 'Hold on, one second.' },
         { stream_id: 509, user_id: alice, kind: 'sound', start_sec: 9, end_sec: 9.5, label: 'Laughter', confidence: 0.9 },
+        // VOD 112: a laugh during the first line, then "Yes." said at 5.5 s with no duration (Parakeet's t0 = t1).
+        { stream_id: 510, user_id: alice, kind: 'speech', start_sec: 0, end_sec: 4, text: 'So that is the plan.' },
+        { stream_id: 510, user_id: alice, kind: 'speech', start_sec: 5.5, end_sec: 5.5, text: 'Yes.' },
+        { stream_id: 510, user_id: alice, kind: 'sound', start_sec: 2, end_sec: 3, label: 'Laughter', confidence: 0.9 },
     ]);
 
     // ── The cue builder on its own: gaps, no overlap, dedupe, and the explicit fail-closed rule ──
@@ -308,24 +316,36 @@ function cuesOf(vtt) {
     const drained = await fitOf(111);
     assert.deepStrictEqual([drained.fit, drained.cues], ['speech', [{ start: 10.15, end: 11.65, text: '[laughter]' }]], 'transcribed to the end: fitted');
 
+    // fit-zero-length-line: a line whose end equals its start is speech, not unknown timing. Such a line comes from
+    // the real transcriber (a one-token Parakeet sentence with t0 = t1), and one of them used to make the whole VOD
+    // answer "unknown" for good. It is the shortest line speechSpans knows (0.2 s), an obstacle like any other: the
+    // laugh at 2 s does not fit between 4.35 s and 5.15 s, so it waits until 6.05 s, never over "Yes." at 5.5 s.
+    const { parseParakeet } = require('../server/ai/transcribe');
+    assert.deepStrictEqual(parseParakeet('  [ 0] id=    1 frame=  0 dur_idx= 0 dur_val= 0 p=0.9 plog=-1 t0= 550 t1= 550 word_start=true "\u2581Yes."'),
+        [{ start: 5.5, end: 5.5, text: 'Yes.' }], 'the transcriber writes such lines');
+    assert.deepStrictEqual(await vodSpeech(VODS[112]), [{ start: 0, end: 4 }, { start: 5.5, end: 5.7 }], 'an instant line is 0.2 s of speech');
+    const instant = await fitOf(112);
+    assert.deepStrictEqual([instant.fit, instant.cues], ['speech', [{ start: 6.05, end: 7.55, text: '[laughter]' }]], 'fitted around the instant line');
+    assert.ok(!/no-store/.test(String(instant.headers['cache-control'] || '')), 'a fitted answer, not an unknown one');
+
     // ── Descriptions in a video recorded in parts: both ends of each spoken line move into the VOD's time ──
     await db.addTimelineEvents([
-        // VOD 112 (its part is stream 600-660 s): lines at 0-4 s and 8-20 s of the VOD.
-        { stream_id: 510, user_id: alice, vod_id: 112, kind: 'speech', start_sec: 600, end_sec: 604, text: 'Welcome back.' },
-        { stream_id: 510, user_id: alice, vod_id: 112, kind: 'speech', start_sec: 608, end_sec: 620, text: 'Now the second half of the build.' },
-        // VOD 114: the last line of part 1 runs to its end; part 2 opens in silence and speaks from 60 s of the VOD.
-        { stream_id: 511, user_id: alice, kind: 'speech', start_sec: 30, end_sec: 49.9, text: 'See you after the break.' },
-        { stream_id: 511, user_id: alice, kind: 'speech', start_sec: 80, end_sec: 84, text: 'We are back.' },
+        // VOD 116 (its part is stream 600-660 s): lines at 0-4 s and 8-20 s of the VOD.
+        { stream_id: 514, user_id: alice, vod_id: 116, kind: 'speech', start_sec: 600, end_sec: 604, text: 'Welcome back.' },
+        { stream_id: 514, user_id: alice, vod_id: 116, kind: 'speech', start_sec: 608, end_sec: 620, text: 'Now the second half of the build.' },
+        // VOD 118: the last line of part 1 runs to its end; part 2 opens in silence and speaks from 60 s of the VOD.
+        { stream_id: 515, user_id: alice, kind: 'speech', start_sec: 30, end_sec: 49.9, text: 'See you after the break.' },
+        { stream_id: 515, user_id: alice, kind: 'speech', start_sec: 80, end_sec: 84, text: 'We are back.' },
     ]);
     await db.run(`INSERT INTO stream_history (stream_id, kind, at_sec, end_sec, vod_id, detail) VALUES (?, 'part', ?, ?, ?, ?)`,
-        [510, 600, 660, 112, JSON.stringify({ part: 2 })]);
-    await db.addStreamMemory({ stream_id: 510, user_id: alice, offset_seconds: 605, description: 'A person in a red coat opens a blue door.' });
-    await db.addStreamMemory({ stream_id: 510, user_id: alice, offset_seconds: 610, description: 'A dog sleeps on the sofa.' });
-    await db.addStreamMemory({ stream_id: 511, user_id: alice, offset_seconds: 40, description: 'The streamer waves goodbye.' });
-    await db.addStreamMemory({ stream_id: 511, user_id: alice, offset_seconds: 75, description: 'A cat walks past the camera.' });
+        [514, 600, 660, 116, JSON.stringify({ part: 2 })]);
+    await db.addStreamMemory({ stream_id: 514, user_id: alice, offset_seconds: 605, description: 'A person in a red coat opens a blue door.' });
+    await db.addStreamMemory({ stream_id: 514, user_id: alice, offset_seconds: 610, description: 'A dog sleeps on the sofa.' });
+    await db.addStreamMemory({ stream_id: 515, user_id: alice, offset_seconds: 40, description: 'The streamer waves goodbye.' });
+    await db.addStreamMemory({ stream_id: 515, user_id: alice, offset_seconds: 75, description: 'A cat walks past the camera.' });
     // Each line's end used to stay in stream time (0-604 s, 8-620 s), so the speech covered the whole 60 s video and the
     // VOD had no description at all. Now the door is told in the silence after 4 s, the dog after the line ends at 20 s.
-    const part2 = await get('/api/vods/112/descriptions.vtt');
+    const part2 = await get('/api/vods/116/descriptions.vtt');
     assert.strictEqual(part2.status, 200, 'a later part of a stream is described');
     const part2Cues = cuesOf(part2.body);
     assert.deepStrictEqual(part2Cues.map((c) => [c.text.split(' ').slice(0, 3).join(' '), c.start]), [['A person in', 4.496], ['A dog sleeps', 20.35]]);
@@ -334,7 +354,7 @@ function cuesOf(vtt) {
     }
     // A joined recording: the goodbye (part 1, during its last line) used to be moved to 50.25 s, into part 2, over a
     // scene twenty seconds and a reconnect later. With no silence left in part 1 it is dropped; part 2's cat is told.
-    const joinedVtt = await get('/api/vods/114/descriptions.vtt');
+    const joinedVtt = await get('/api/vods/118/descriptions.vtt');
     assert.strictEqual(joinedVtt.status, 200);
     assert.deepStrictEqual(cuesOf(joinedVtt.body).map((c) => [c.text, c.start]), [['A cat walks past the camera.', 55]], 'no description crosses a join');
 
@@ -378,19 +398,29 @@ function cuesOf(vtt) {
     // A clip late in a long stream: 20000 sound rows before it used to fill the read's cap, so its own speech (stream
     // 1000-1006 s) was never seen and the lamp was told at 1 s, over the streamer. Now only speech is read.
     await db.run(`INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, label, confidence)
-        SELECT 512, 3, 'sound', g * 0.04, g * 0.04 + 0.02, 'Music', 0.5 FROM generate_series(0, 19999) AS g`);
-    await db.addTimelineEvents([{ stream_id: 512, user_id: alice, kind: 'speech', start_sec: 1000, end_sec: 1006, text: 'Let me show you the lamp.' }]);
-    await db.addStreamMemory({ stream_id: 512, user_id: alice, offset_seconds: 1001, description: 'A lamp turns on.' });
+        SELECT 516, 3, 'sound', g * 0.04, g * 0.04 + 0.02, 'Music', 0.5 FROM generate_series(0, 19999) AS g`);
+    await db.addTimelineEvents([{ stream_id: 516, user_id: alice, kind: 'speech', start_sec: 1000, end_sec: 1006, text: 'Let me show you the lamp.' }]);
+    await db.addStreamMemory({ stream_id: 516, user_id: alice, offset_seconds: 1001, description: 'A lamp turns on.' });
     const late = await get('/api/clips/203/descriptions.vtt');
     assert.strictEqual(late.status, 200);
     assert.deepStrictEqual(cuesOf(late.body).map((c) => [c.text, c.start]), [['A lamp turns on.', 6.35]], 'told after the line ends, not over it');
     // 20000 spoken lines before the clip: the read reaches its cap before the clip's own line, so that line is not
     // known. No track, rather than the lamp told at 1 s over the streamer.
     await db.run(`INSERT INTO stream_timeline_events (stream_id, user_id, kind, start_sec, end_sec, text)
-        SELECT 513, 3, 'speech', g * 0.04, g * 0.04 + 0.02, 'word' FROM generate_series(0, 19999) AS g`);
-    await db.addTimelineEvents([{ stream_id: 513, user_id: alice, kind: 'speech', start_sec: 1000, end_sec: 1006, text: 'Let me show you the lamp.' }]);
-    await db.addStreamMemory({ stream_id: 513, user_id: alice, offset_seconds: 1001, description: 'A lamp turns on.' });
+        SELECT 517, 3, 'speech', g * 0.04, g * 0.04 + 0.02, 'word' FROM generate_series(0, 19999) AS g`);
+    await db.addTimelineEvents([{ stream_id: 517, user_id: alice, kind: 'speech', start_sec: 1000, end_sec: 1006, text: 'Let me show you the lamp.' }]);
+    await db.addStreamMemory({ stream_id: 517, user_id: alice, offset_seconds: 1001, description: 'A lamp turns on.' });
     assert.strictEqual((await get('/api/clips/204/descriptions.vtt')).status, 404, 'speech past the read cap is not known: no track');
+
+    // A line that ends where it starts ("Yes." at 5.5 s, stream 510) is the shortest spoken line, not speech that is
+    // not known, on the descriptions track as on the sound captions: the VOD and a clip over it are described, the
+    // wave told after it (6.05 s), never over it. The clip path used to answer 404 for such a line.
+    await db.addStreamMemory({ stream_id: 510, user_id: alice, offset_seconds: 5, description: 'A hand waves.' });
+    for (const url of ['/api/vods/112/descriptions.vtt', '/api/clips/205/descriptions.vtt']) {
+        const told = await get(url);
+        assert.strictEqual(told.status, 200, `${url}: an instant line is speech, not unknown`);
+        assert.deepStrictEqual(cuesOf(told.body).map((c) => [c.text, c.start]), [['A hand waves.', 6.05]], `${url}: told after the instant line`);
+    }
 
     server.close();
     console.log('audio description: all checks passed');

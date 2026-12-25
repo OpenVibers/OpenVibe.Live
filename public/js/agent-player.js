@@ -6,7 +6,8 @@
  * third-party iframe.
  *
  * A private or unlisted agent stream is joined with a view ticket (`?vt=wvt_…`); the socket refuses the join without
- * one, and this player only ever has what the page was allowed to mint.
+ * one, and this player only ever has what the page was allowed to mint. A ticket lasts ten minutes and the page renews
+ * it, so `viewTicket` may be a function: every new connection (a reconnect, a catch-up) joins with the page's current one.
  */
 /* global window, document, WebSocket, MediaStream */
 (function () {
@@ -21,7 +22,7 @@
     }
 
     function create(options) {
-        const { streamId, viewTicket = '', video, state: stateEl, curtain: curtainEl, viewers: viewersEl, onViewers } = options;
+        const { streamId, viewTicket: ticketOption = '', video, state: stateEl, curtain: curtainEl, viewers: viewersEl, onViewers } = options;
         const setState = (text) => { if (stateEl) { stateEl.textContent = text; stateEl.hidden = !text; } };
         let ws = null;
         let closed = false;
@@ -249,6 +250,7 @@
         function connect() {
             if (closed) return;
             const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+            const viewTicket = String((typeof ticketOption === 'function' ? ticketOption() : ticketOption) || '');
             const vt = viewTicket ? `&vt=${encodeURIComponent(viewTicket)}` : '';
             const socket = ws = new WebSocket(`${proto}://${window.location.host}/ws/broadcast?streamId=${encodeURIComponent(streamId)}&role=viewer${vt}`);
             if (catchUp) armCatchUp(socket); // includes a replacement socket that never opens
@@ -259,6 +261,12 @@
             // Replies are not tagged with request IDs. Never overlap setups on this socket:
             // a second READY cannot steal the one pending transport or consumer response.
             let settingUp = false;
+            let movedWhileSettingUp = false;
+            const watchAgain = () => {
+                movedWhileSettingUp = false;
+                clearTimeout(watchTimer);
+                send({ type: 'watch' });
+            };
             const retryWatch = delay => {
                 if (catchUp) return armCatchUp(socket, delay);
                 if (settingUp) return;
@@ -283,7 +291,9 @@
                                 && generation === setupGeneration;
                             stopFrameWatch();
                             setup(msg.rtpCapabilities, msg.producers, socket, currentSetup).then(() => {
-                                if (currentSetup()) settingUp = false;
+                                if (!currentSetup()) return;
+                                settingUp = false;
+                                if (movedWhileSettingUp) watchAgain(); // it set up the producers that just went
                             }, (err) => {
                                 if (!currentSetup()) return;
                                 console.warn('[AgentPlayer] setup failed:', err && err.message);
@@ -305,6 +315,12 @@
                     case 'sfu-source-unavailable':
                         armCatchUp(socket, 1000);
                         setState('Waiting for video…');
+                        break;
+                    case 'sfu-source-moved':
+                        // The desk reconnected and produces anew; this viewer is on the old, dead producers. Watch
+                        // again for the current ones (the site's player does the same), never in the middle of a setup.
+                        if (settingUp) movedWhileSettingUp = true;
+                        else watchAgain();
                         break;
                     case 'curtain':
                         curtainUp = !!msg.up;
@@ -340,13 +356,16 @@
                 closeTransport();
                 if (catchUp) {
                     clearTimeout(catchUp.timer);
-                    if (catchUp.connections >= 3) {
-                        stopCatchUp(); setState('Stream not available'); return;
+                    if (catchUp.connections < 3) {
+                        const job = catchUp;
+                        job.timer = setTimeout(() => { if (!closed && job === catchUp) connect(); },
+                            1000 * ++job.connections);
+                        return;
                     }
-                    const job = catchUp;
-                    job.timer = setTimeout(() => { if (!closed && job === catchUp) connect(); },
-                        1000 * ++job.connections);
-                    return;
+                    // Three fresh connections showed no picture (the source is gone for now, the
+                    // curtain is up, the tab is hidden). Fall back to the ordinary reconnect, which
+                    // waits for video, instead of ending a viewer who had a picture a minute ago.
+                    stopCatchUp();
                 }
                 if (closed) return;
                 if (retries >= 8) { setState('Stream not available'); return; }
