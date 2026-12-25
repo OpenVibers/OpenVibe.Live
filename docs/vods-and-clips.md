@@ -45,7 +45,7 @@ OpenVibe.Live automatically records your streams as VODs (Video on Demand).
 |----------|-----------------|--------|
 | **WebRTC (Browser, WHIP)** | Server-side: the SFU forwards the broadcaster's video and audio as RTP to OpenVibe.Media, which copies them | WebM (VP8 + Opus), MP4 (H.264 + AAC) from phones |
 | **RTMP** | Server-side: OpenVibe.Media pulls the local RTMP endpoint and copies it | MP4 (H.264 + AAC) |
-| **JSMPEG** | Server-side: from the publisher's first picture or sound, OpenVibe.Media pulls the relay's MPEG-TS from 127.0.0.1 and encodes it (MPEG-1 cannot be copied into something a browser plays) | MP4 (H.264 + AAC) |
+| **JSMPEG** | Server-side: from the publisher's first picture or sound, OpenVibe.Media pulls the relay's MPEG-TS from 127.0.0.1 (the relay keeps the first 10 s of each publish for it while recording is on, so the replay starts with the stream; turned on mid-stream, the replay starts from then) and encodes it (MPEG-1 cannot be copied into something a browser plays) | MP4 (H.264 + AAC) |
 
 A browser produces its audio a moment after its video. The recorder waits up to 5 s for it (`VOD_AUDIO_WAIT_MS`):
 VOD 5986 (2026-10-25) was recorded silent because the recorder asked for the audio in the same instant the video
@@ -139,7 +139,10 @@ how the history is used:
   part before recorded. The joined recording is used only when the clipper may see every part the window covers, and the
   clip is never more visible than the most hidden of them (Media takes a recording clip's visibility as sent). A VOD
   clip sent in recording time (`vod_id` with `recording_time: 1`) follows the same rule. A Media failure while reading the
-  recording or a part answers that error: it never counts as "no join" and cuts nothing. A join Media has not prepared yet answers 409 `pending: true`. A rewound player that cannot tell
+  recording or a part answers that error: it never counts as "no join" and cuts nothing. A join Media has not prepared
+  yet is Media's to wait for: 202 `{ clip, job_id, pending: true }` as on every way a clip is made (below), and the Clip
+  button follows that job; Media refusing the window (409) stays an error. A closed agent stream is clipped by its owner
+  only, asked again right before Media is, over every VOD the clip covers. A rewound player that cannot tell
   where it is in the stream sends `playhead: "unknown"` and gets 409 `playhead_unknown: true`, not a live-edge clip.
 - **Transcripts, the Rundown, Vibe's voice clips and AI moments** move stream-time lines into the VOD's own time. The
   speech capture's offsets are stream time across a capture restart (they used to fall behind by every gap).
@@ -153,6 +156,13 @@ Viewers can create clips from live streams:
 3. The clip is saved from the server-side recording
 
 Clips are **unlisted by default** — the stream owner can publish or delete them from the dashboard.
+
+`POST /api/vods/clips` answers **201** `{ clip }` with a clip Media made at once, and **202** `{ clip, job_id, pending }`
+with one Media still has to make: a cut, or, with `pending: true`, a clip over a recording whose parts are not prepared
+yet (Media waits for them, which can take hours: OpenVibe.Media docs/recordings.md §4). Until 12-24 both were 201. The
+Clip buttons follow that job (`public/js/ov-clip-jobs.js`, `GET /api/clips/:id/job`) until the clip is ready or failed,
+across a reload too: a cut for 30 minutes, a pending clip for 6 hours. A repeat of a clip being made is the same job,
+and its streamer is told once. Cases: `test/clip-pending-job.test.js`.
 
 ### Naming a clip
 
@@ -285,7 +295,7 @@ Two jobs turn stream moments into content: `server/ai/ai-moments-job.js` (image 
 
 Go-live used to default every stream to `irl`, so every AI prompt (AI viewers, streamer overviews, VOD overviews, the Arena, sound detection) assumed everyone is an IRL streamer. Now the category selector defaults to **Auto** (stored as `NULL`), and the stream-memory rollup — the same summarise call that already runs — returns `{ overview, category, tags }` with `category` from the fixed taxonomy (`outdoors, travel, building, music, gaming, robot, desktop, irl, other`). It is stored on `streams.ai_category` / `streams.ai_tags` and the channel inherits the latest read (`channels.ai_category`).
 
-Everything reads the effective value: listing queries return `COALESCE(ai_category, category) AS category` (the self-selected value is still there as `chosen_category`), `stream_category` on VODs/clips, the AI viewers' session block ("judged from the stream itself"), streamer overviews, sound detection and the Arena all prefer `ai_category`. A streamer can still pick a category manually; the AI read wins once it exists.
+Everything reads the shown value, and the streamer's pick wins (12-23, the owner: "your category wins"): listing queries return the pick when there is one and `ai_category` otherwise `AS category`, with `chosen_category` (what was set) and `category_inferred` (true when the AI's read is shown); `stream_category` on VODs/clips, the channel page's `shown_category`, recaps, the home's star and similar people, the AI viewers' session block ("self-selected" or "judged from the stream itself"), streamer overviews and sound detection follow the same rule, from one place: [server/streaming/category.js](../server/streaming/category.js). No pick means empty, Auto, `unset`, `none` or `other`, and the old `irl` default on a row made before the Auto choice shipped (2026-08-29); then the AI's read shows. Go Live copies a slot's or channel's pick into the new stream and never an untouched one. Choosing Auto (or Other) again later gives the AI's read back. An `irl` really picked on a slot made before 2026-08-29 still reads as the old default: pick it again on a new slot if it must win.
 
 ## Live reads nothing from the frozen tables
 

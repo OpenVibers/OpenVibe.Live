@@ -7,7 +7,10 @@
  *   - inside one part, that part's clip in its own time (an earlier part too, not the one recording now);
  *   - across a reconnect, the stream's joined Media recording in recording time (recording_time), so the clip crosses
  *     the join and keeps the recording's scope (its first part's VOD, the stream's clip visibility, its access check);
- *   - a join Media has not prepared yet answers 409 pending: true, never a shorter or a live clip;
+ *   - a join Media has not prepared yet is Media's to wait for: its processing clip with `pending: true` is passed on
+ *     as 202 { clip, job_id, pending } (main's rule for every clip way, sendMadeClip), and the player follows that job;
+ *     Media refusing (409) stays an error; never a shorter or a live clip in its place;
+ *   - a closed agent stream is clipped by its owner only, asked again right before Media is (agentClipRefused);
  *   - with the switch off, nothing changes: the live edge, as before.
  * The real router runs on the test database, Media and the recorder stubbed in-process, sign-in by `x-test-user`.
  *
@@ -84,14 +87,16 @@ async function check(name, fn) {
     const missing = (what) => new media.MediaApiError(`${what} not found`, 404, { error: `${what} not found` });
     let joined = true;
     let notReady = false;
+    let pendingJoin = false;
     let made = [];
     media.getVod = async (id) => { const v = VODS[Number(id)]; if (!v) throw missing('VOD'); return { ...v }; };
     media.getRecording = async (key) => { if (!joined || key !== RECORDING.key) throw missing('Recording'); return JSON.parse(JSON.stringify(RECORDING)); };
     media.createClip = async (body) => {
         made.push(body);
         if (notReady && body.recording_time) {
-            throw new media.MediaApiError('not ready', 409, { error: 'This recording is still being prepared; a clip across its parts works in a few minutes.', code: 'media.recording.not_ready' });
+            throw new media.MediaApiError('not ready', 409, { error: 'This recording is still being prepared', code: 'media.recording.not_ready' });
         }
+        if (pendingJoin && body.recording_time) return { id: 950, status: 'processing', pending: true, code: 'media.recording.pending', job_id: 'mjob_01REWOUNDPENDINGAAAAAAAAAA' };
         return { id: 900 + made.length, status: 'ready' };
     };
 
@@ -155,16 +160,51 @@ async function check(name, fn) {
         assert.strictEqual(r.json.recording_time, true);
     });
 
-    await check('a join Media has not prepared stays pending: no shorter or live clip instead', async () => {
+    await check('a join Media has not prepared stays pending: 202 with its job, no shorter or live clip instead', async () => {
+        pendingJoin = true;
+        try {
+            const r = await clip(620);
+            assert.strictEqual(r.status, 202, `→ ${r.status} ${r.text}`);
+            assert.deepStrictEqual([r.json.job_id, r.json.pending, r.json.clip.id, r.json.recording_time, Number(r.json.vod_id)],
+                ['mjob_01REWOUNDPENDINGAAAAAAAAAA', true, 950, true, 7001], r.text);
+            assert.strictEqual(made.length, 1, 'one attempt, nothing cut in its place');
+        } finally { pendingJoin = false; }
+    });
+
+    await check('pending-is-202-refusal-is-error: Media refusing a join (409) is an error, never pending', async () => {
         notReady = true;
         try {
             const r = await clip(620);
             assert.strictEqual(r.status, 409, `→ ${r.status} ${r.text}`);
-            assert.strictEqual(r.json.pending, true);
             assert.strictEqual(r.json.code, 'media.recording.not_ready');
+            assert.ok(!r.json.pending && !r.json.clip && !r.json.job_id, `a refusal is not a clip to wait for: ${r.text}`);
             assert.ok(!r.json.no_recording, 'the player must not fall back to its live-edge buffer');
             assert.strictEqual(made.length, 1, 'one attempt, nothing cut in its place');
         } finally { notReady = false; }
+    });
+
+    // main's owner-only rule for a private or unlisted agent stream: every clip way asks it again right before Media
+    // is asked (agentClipRefused). The rewound way did not, so a guest whose stream closed meanwhile still got a clip.
+    await check('agent-owner-only-rewound: a closed agent stream refuses the rewound clip right before Media, over every VOD it covers', async () => {
+        const agents = require('../server/agent-streams/service');
+        const clipClosedFor = agents.clipClosedFor;
+        const asked = [];
+        agents.clipClosedFor = async (user, ids) => { asked.push(ids); return true; };
+        try {
+            let r = await clip(620);
+            assert.strictEqual(r.status, 404, `rewound across the join → ${r.status} ${r.text}`);
+            assert.strictEqual(made.length, 0, 'nothing cut');
+            assert.ok(asked.length === 1, 'asked once');
+            const vids = asked[0].vodIds.map(Number);
+            assert.ok(vids.includes(7001) && vids.includes(7002), `every VOD the recording clip covers: ${JSON.stringify(asked[0])}`);
+            assert.ok(asked[0].streamIds.map(Number).includes(streamId));
+            asked.length = 0; made = [];
+            r = await call('POST', '/api/vods/clips', nextViewer(), { vod_id: 7001, recording_time: 1, start_time: 590, end_time: 615 });
+            assert.strictEqual(r.status, 404, `VOD clip in recording time → ${r.status} ${r.text}`);
+            assert.strictEqual(made.length, 0, 'nothing cut');
+            const vv = asked[0].vodIds.map(Number);
+            assert.ok(vv.includes(7001) && vv.includes(7002), `the recording's parts too: ${JSON.stringify(asked[0])}`);
+        } finally { agents.clipClosedFor = clipClosedFor; }
     });
 
     await check('no joined recording yet: the part holding the playhead, its recorded seconds only', async () => {
@@ -381,7 +421,28 @@ async function check(name, fn) {
         assert.strictEqual(run(), 'unknown', 'no playable time: unknown');
         const attempt = src.match(/async function _serverLiveClipAttempt[\s\S]*?\n\}/);
         assert.ok(attempt && /_clipPlayhead\(\)/.test(attempt[0]) && /\{ playhead \}/.test(attempt[0]), 'the request must carry the playhead');
-        assert.ok(/data\.pending/.test(attempt[0]), 'a pending join must be told, not retried as a live clip');
+    });
+
+    await check('the player follows a rewound clip Media still waits for (202 pending), and opens no editor', async () => {
+        const attempt = src.match(/async function _serverLiveClipAttempt[\s\S]*?\n\}/)[0];
+        const playheadFn = src.match(/function _clipPlayhead\(\) \{[\s\S]*?\n\}/)[0];
+        const follower = src.slice(src.indexOf('function _followClipCut('), src.indexOf('\n', src.indexOf('function _followClipCut(')));
+        const log = [];
+        let sent = null;
+        const w = {
+            streamRef: { id: streamId }, CLIP_BUFFER_SECONDS: 30, localStorage: { getItem: () => 't' }, _clipCutHandlers: {},
+            dvrState: { active: true, isLive: false, playingPart: null, activeAt: 610 }, Number, Math,
+            document: { getElementById: () => ({ currentTime: 10 }) },
+            toast: (m, kind) => log.push(['toast', kind]), openClipTrimEditor: (id) => log.push(['editor', id]),
+            fetch: async (u, o) => { sent = JSON.parse(o.body); return { ok: true, status: 202, json: async () => ({ clip: { id: 950, status: 'processing', pending: true, job_id: 'mjob_X' }, job_id: 'mjob_X', pending: true, recording_time: true }) }; },
+            setTimeout, clearTimeout,
+        };
+        w.window = w;
+        w.OVClipJobs = { follow: (id, job, h, kind, by, opts) => log.push(['follow', id, job, by, !!(opts && opts.pending)]) };
+        vm.runInNewContext(`${playheadFn}\n${attempt}\n${follower}\nthis.press = _serverLiveClipAttempt;`, w);
+        assert.strictEqual(await w.press(false, '25'), 'ok');
+        assert.strictEqual(sent.playhead, 620, 'the rewound playhead is sent');
+        assert.deepStrictEqual(log.filter((e) => e[0] !== 'toast'), [['follow', 950, 'mjob_X', '25', true]], JSON.stringify(log));
     });
 
     quiet(failures ? `\n${failures} check(s) failed\n` : '\nall checks passed\n');

@@ -39,7 +39,8 @@ function fixture() {
     sessionStorage.setItem('ov_label_prefs', JSON.stringify({
         at: Date.now(), subject: 'viewer', prefs: { language: 'show', spoilers: 'blur', graphic: 'hide' },
     }));
-    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' : '';
+    // window.previousRelease: a tab still on the last release's app.js (no data-ov-labels-all) loads this file after a deploy.
+    window.ovLabelsAttr = s => s.label ? ' data-ov-labels="' + s.label + '"' + (window.previousRelease ? '' : ' data-ov-labels-all="' + s.label + '"') : '';
     window.api = async url => {
         if (url.includes('/chat')) return { available: true, messages: [] };
         if (url.includes('?not=') && window.nextRequest) return window.nextRequest;
@@ -213,6 +214,17 @@ async function exercise() {
         await settle();
         await playable();
     });
+    await run('previous release app.js: Show starts the player', async () => {
+        window.previousRelease = true;
+        try {
+            await mount(playlist, 'spoilers');
+            check(one('.hf').getAttribute('data-ov-labels-state') === 'blur', 'Shared blurs it');
+            still();
+            one('.ov-labels-gate').click();
+            await settle();
+            await playable();
+        } finally { window.previousRelease = false; }
+    });
     for (const native of [false, true]) {
         const protocol = native ? 'native HLS' : 'hls.js';
         await run(protocol + ' pending first frame', async () => {
@@ -366,6 +378,36 @@ async function exercise() {
         await settle();
         await playable();
     });
+    // 12-22 recheck of #1717: a player paused while the card was away (scrolled off, a hidden tab) resumes at the live
+    // edge, not as far behind live as the pause lasted (flv.js and HLS kept the old position for good).
+    for (const kind of ['FLV', 'hls.js', 'native HLS']) {
+        for (const cause of ['offscreen', 'hidden tab']) {
+            await run(kind + ' resume after ' + cause + ' goes to the live edge', async () => {
+                if (kind === 'FLV') await mount(null, '', false, 'rtmp');
+                else await mount(playlist, '', kind === 'native HLS');
+                const v = video();
+                await frame(v);
+                let at = 10;
+                const ranges = { length: 1, start: () => 0, end: () => 60 };
+                Object.defineProperties(v, {
+                    currentTime: { configurable: true, get: () => at, set: (t) => { at = t; } },
+                    buffered: { configurable: true, value: ranges },
+                    seekable: { configurable: true, value: ranges },
+                });
+                const away = (gone) => {
+                    if (cause === 'offscreen') { intersect(!gone); return; }
+                    Object.defineProperty(document, 'hidden', { configurable: true, value: gone });
+                    document.dispatchEvent(new Event('visibilitychange'));
+                };
+                away(true);
+                await settle();
+                away(false);
+                await settle();
+                check(video() === v && sound() === 'Unmute', 'the same player resumes');
+                check(at > 50 && at < 60, 'resumed ' + (60 - at) + ' s behind live');
+            });
+        }
+    }
     for (const cause of ['Next', 'Hide', 'page exit', 'hidden tab', 'offscreen']) {
         await run('FLV pending ' + cause, async () => {
             await mount(null, '', false, 'rtmp');
