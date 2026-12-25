@@ -68,7 +68,7 @@ const ARCHIVE_PUBLIC_SQL = `CASE WHEN
                    WHERE os.stream_id = s.id AND os.managed_stream_id = s.managed_stream_id
                      AND os.state IN ('live', 'ended', 'failed') AND ov_ts(os.confirmed_at) IS NOT NULL)
         -- The ingest's first-media stamp, even in the second the stream started (an RTMP publish stamps both).
-        -- Migration 0058 copied started_at into older rows: 0080 marks that copy, and a copy is not evidence.
+        -- Migration 0058 copied started_at into older rows: 0082 marks that copy, and a copy is not evidence.
         OR (s.media_seen_at IS NOT NULL AND s.media_seen_copied IS FALSE)
         -- Older streams keep their history when Live's own audio capture heard them: timeline-job writes
         -- speech and sound rows only from the stream's media, decoded on the server.

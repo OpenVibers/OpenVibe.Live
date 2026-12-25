@@ -438,7 +438,7 @@ const waitFor = async (pred, what, ms = 3000) => {
         })).lastInsertRowid);
         const pendingId = await createOrdinary('Waiting for first media');
         // publication-proof: a stamp equal to the start is the ingest's (an RTMP publish stamps both in one second)
-        // unless migration 0058 copied it; 0080 tells the two apart from 0058's ledger time.
+        // unless migration 0058 copied it; 0082 tells the two apart from 0058's ledger time.
         const sameSecondId = await createOrdinary('Media in the first second');
         await db.run('UPDATE streams SET media_seen_at = started_at WHERE id = ?', [sameSecondId]);
         // Streams from before 0058 (production applied it 12-17): its copy is no evidence, Live's own audio capture is.
@@ -452,12 +452,26 @@ const waitFor = async (pred, what, ms = 3000) => {
         const legacyHeardId = await createLegacy('Old stream Live heard');
         const legacySoundId = await createLegacy('Old stream with only sound');
         const legacyTitledId = await createLegacy('Old placeholder with a title edit');
-        const migration0080 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0080_stream_media_seen_copied.sql'), 'utf8')
+        const migrationsDir = path.join(__dirname, '..', 'migrations');
+        const copiedFile = fs.readdirSync(migrationsDir).find((f) => /^\d{4,}_stream_media_seen_copied\.sql$/.test(f));
+        // The ledger production has when this release boots: every other migration applied (main's 0081 among them). The
+        // SDK's runner refuses a file numbered below an applied one, so this migration must come after all of them.
+        {
+            const before = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-chatctx-mig-'));
+            for (const f of fs.readdirSync(migrationsDir)) if (f.endsWith('.sql') && f !== copiedFile) fs.copyFileSync(path.join(migrationsDir, f), path.join(before, f));
+            const { createTestDb } = require('openvibe-sdk/testing');
+            const prod = await createTestDb({ migrations: before, store: 'pglite', service: 'live', max: 1 });
+            try {
+                const out = await prod.db.migrate({ dir: migrationsDir, log: {} });
+                assert.deepStrictEqual(out.applied.map((m) => `${m.id}_${m.name}.sql`), [copiedFile], 'the chat archive migration applies on top of every migration already run');
+            } finally { await prod.close(); fs.rmSync(before, { recursive: true, force: true }); }
+        }
+        const migrationCopied = fs.readFileSync(path.join(migrationsDir, copiedFile), 'utf8')
             .replace(/^--.*$/gm, '').split(';').map((q) => q.trim()).filter(Boolean);
-        for (const q of migration0080) await db.run(q);
+        for (const q of migrationCopied) await db.run(q);
         const copied = await db.all('SELECT id, media_seen_copied FROM streams WHERE id IN (?, ?, ?)', [streamId, sameSecondId, legacyId]);
         assert.deepStrictEqual(Object.fromEntries(copied.map((r) => [Number(r.id), r.media_seen_copied])),
-            { [streamId]: false, [sameSecondId]: false, [legacyId]: true }, '0080 marks only the rows 0058 copied');
+            { [streamId]: false, [sameSecondId]: false, [legacyId]: true }, '0082 marks only the rows 0058 copied');
         await db.addTimelineEvents([
             { stream_id: legacyHeardId, kind: 'speech', start_sec: 12, end_sec: 14, text: 'hello chat' },
             { stream_id: legacySoundId, kind: 'sound', start_sec: 30, label: 'Music' },
