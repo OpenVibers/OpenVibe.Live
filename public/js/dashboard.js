@@ -11,7 +11,7 @@ let activeStreams = [];
    (so the dashboard paints instantly and only does the work you look at). Other
    modules (e.g. moderation) register their loader on window._dashTabLoaders. */
 const _DASH_TAB_CARDS = {
-    home:       ['dash-card-profile', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
+    home:       ['dash-card-views-share', 'dash-card-profile', 'dash-card-schedule', 'dash-card-ai-derivation', 'dash-card-offline'],
     chatai:     ['dash-card-vibe', 'dash-aibot-card', 'dash-bench-stream', 'dash-card-chatlogs'],
     // 12-16 (the owner: "their own overlays tab"): everything you add to OBS or a phone app as a browser source.
     overlays:   ['dash-card-ovl-guide', 'dash-card-overlay', 'dash-card-viewers', 'dash-card-alerts', 'dash-card-scenes'],
@@ -102,7 +102,7 @@ window.switchDashTab = switchDashTab;
 
 // Per-tab loaders (guarded so a missing fn never breaks the tab).
 function _call(name) { try { if (typeof window[name] === 'function') window[name](); } catch (e) { console.warn('[dash]', name, e); } }
-window._dashTabLoaders.home = () => { _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadAiRemovalStatus'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
+window._dashTabLoaders.home = () => { _call('loadDashViewsCard'); _call('loadSettingsProfile'); _call('loadAiDerivationSetting'); _call('loadAiRemovalStatus'); _call('loadRecordingVisibility'); _call('loadSettingsOffline'); _call('loadDashFunds'); };
 window._dashTabLoaders.chatai = () => { _call('loadAiViewers'); loadDashVibe(); };
 window._dashTabLoaders.overlays = () => { _call('updateDashObsOverlayUrl'); _call('updateDashScenes'); };
 
@@ -281,6 +281,51 @@ async function loadDashSchedule() {
         if (e.status === 'live') { const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'Live'; li.append(b); }
         list.append(li);
     }
+}
+
+/* The share card (plan card 56): Report's rounded card for the creator's last 30 days, from GET /api/v1/views/card
+   (LIVE_DASHBOARD_SHARE_CARD, off: { card: null } and the card stays hidden). Only rounded words arrive ("12K+",
+   "Under 10"). A late answer paints nothing: another load began, the account changed, or the dashboard was left.
+   DOM nodes only; the Share button is the kit's, opened by the shared sheet, and sends Report's signed-out page. */
+let _dashViewsCardRun = 0;
+function _dashViewsCardHide() {
+    _dashViewsCardRun++;
+    const card = document.getElementById('dash-card-views-share');
+    if (card) card.hidden = true;
+}
+window.addEventListener('openvibe-auth-changed', _dashViewsCardHide);
+async function loadDashViewsCard() {
+    _dashViewsCardHide();
+    const run = _dashViewsCardRun;
+    const card = document.getElementById('dash-card-views-share');
+    const me = currentUser && currentUser.id;
+    if (!card || me == null) return;
+    let data = null;
+    try { data = await api('/v1/views/card'); } catch { data = null; }
+    if (run !== _dashViewsCardRun || !card.isConnected || !currentUser || currentUser.id !== me) return;
+    const c = data && data.card;
+    if (!c || !Array.isArray(c.figures) || !c.figures.length || !c.share) return;
+    const text = (v) => String(v == null ? '' : v);
+    document.getElementById('dash-vcard-who').textContent = text(c.who);
+    document.getElementById('dash-vcard-period').textContent = text(c.period);
+    const dl = document.getElementById('dash-vcard-figures');
+    dl.replaceChildren(...c.figures.map((f) => {
+        const row = document.createElement('div');
+        const dt = document.createElement('dt');
+        const dd = document.createElement('dd');
+        dt.textContent = text(f.label);
+        dd.textContent = text(f.value);
+        row.append(dt, dd);
+        return row;
+    }));
+    const actions = document.getElementById('dash-vcard-actions');
+    const report = document.getElementById('dash-vcard-report');
+    if (/^https:\/\/openvibe\.report\//.test(text(c.report_url))) report.href = c.report_url;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = shareButtonHtml({ url: text(c.share.url), title: text(c.share.title), text: text(c.share.text) });
+    actions.querySelectorAll('[data-ov-share-sheet]').forEach((b) => b.remove());
+    actions.prepend(tpl.content);
+    card.hidden = false;
 }
 
 async function loadDashboard() {

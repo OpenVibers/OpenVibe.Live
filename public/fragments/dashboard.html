@@ -571,6 +571,14 @@
                     <div id="dash-redemptions-list"></div>
                 </div>
 
+                <!-- Share card (plan card 56): Report's rounded card for your last 30 days; hidden until it has one (LIVE_DASHBOARD_SHARE_CARD) -->
+                <section class="dash-card dash-card-wide dash-vcard" id="dash-card-views-share" aria-labelledby="dash-vcard-h" hidden>
+                    <h3 id="dash-vcard-h"><i class="fa-solid fa-chart-line"></i> Share card</h3>
+                    <figure class="dash-vcard-fig"><figcaption><b id="dash-vcard-who"></b><span id="dash-vcard-period"></span></figcaption><dl id="dash-vcard-figures"></dl></figure>
+                    <div class="dash-schedule-actions" id="dash-vcard-actions"><a class="btn btn-outline btn-small" id="dash-vcard-report" href="https://openvibe.report/views?days=30" target="_blank" rel="noopener">See all on OpenVibe.Report</a></div>
+                    <p class="muted dash-vcard-note">Rounded down, with no viewer names. Nothing is sent until you press Share.</p>
+                </section>
+
                 <!-- Profile / Account (migrated from /settings) -->
                 <!-- Schedule (OpenVibe.Today): the next streams on this channel, and where to plan one -->
                 <!-- Wide like the Profile cards beside it (UI note #472, 12-11: a third of the column on a desktop). -->
