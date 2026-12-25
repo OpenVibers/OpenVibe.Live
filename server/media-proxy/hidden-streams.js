@@ -11,6 +11,7 @@
  *                         Media did not answer: show nothing. `audiences` is what Media says each stream's recordings are
  *                         now (the strictest of its parts), for readers Live lets in by link or by name.
  *   overviewFor(userId) → the stored AI overview of the person, or null while it may still tell of a stream that is hidden now
+ *   overviewShown(userId) → overviewFor, or null too when the streamer set their AI overview to hide (hidesOverview)
  *   isHidden(streamId)  → true when nothing of that stream may be shown to everybody (also when it cannot be known)
  *
  * Hidden: its slot is unlisted (migration 0078), live or over; the replay was taken down, or a recording Live or Media knows of is not public now (private, link, people) or
@@ -135,6 +136,20 @@ async function overviewFor(userId) {
     return null;
 }
 
+/** The streamer's channel row says their AI overview is hidden: either switch the channel settings write. */
+const hidesOverview = (ch) => !!ch && (ch.ai_overview_pref === 'hide' || Number(ch.hide_ai_overview) > 0);
+
+/**
+ * The overview a public reader may show of this person: overviewFor's, and nothing when the streamer hid it. The switch
+ * is read after overviewFor's wait on Media, so one flipped meanwhile still counts; a read that fails throws (never "shown").
+ */
+async function overviewShown(userId) {
+    const row = await overviewFor(userId);
+    if (!row) return null;
+    const ch = await db.get('SELECT ai_overview_pref, hide_ai_overview FROM channels WHERE user_id = ?', [userId]);
+    return hidesOverview(ch) ? null : row;
+}
+
 /**
  * Express: a picture under /data/ai-moments/<stream>/<offset>.jpg leaves with its stream. Only that exact shape passes:
  * the static server after it decodes the path and resolves `..` inside its root, so `/71/../72/20.jpg` (or `%2e%2e`,
@@ -151,4 +166,4 @@ async function pictureGate(req, res, next) {
 /** A person's streams changed who may see them (the unlisted switch): the next reader asks again. */
 const forget = (userId) => { kept.delete(Number(userId)); };
 
-module.exports = { forUser, isHidden, overviewFor, pictureGate, forget, _reset: () => { kept.clear(); askedAgain.clear(); } };
+module.exports = { forUser, isHidden, overviewFor, overviewShown, hidesOverview, pictureGate, forget, _reset: () => { kept.clear(); askedAgain.clear(); } };

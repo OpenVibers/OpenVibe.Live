@@ -1002,6 +1002,8 @@ router.put('/channel', requireAuth, async (req, res) => {
 
         if (Object.keys(fields).length > 0) {
             await db.updateChannel(req.user.id, fields);
+            // The server-rendered channel page keeps a copy a minute: an AI overview just hidden leaves it now.
+            if ('hide_ai_overview' in fields || 'ai_overview_pref' in fields) require('../seo/pages').invalidateChannels();
         }
         // The account's recording visibility for every slot at once (12-05, the owner: "change this globally for your
         // account … rather than just per stream slot"): apply_to_slots clears each slot's own choice, so all follow it.
@@ -1084,6 +1086,7 @@ router.put('/channel/:username/about', requireAuth, async (req, res) => {
             const p = String(req.body.ai_overview_pref || 'auto').trim();
             if (['auto', 'show', 'hide'].includes(p)) await db.updateChannel(channel.user_id, { ai_overview_pref: p });
         }
+        if (hasOwn(req.body, 'hide_ai_overview') || hasOwn(req.body, 'ai_overview_pref')) require('../seo/pages').invalidateChannels();
 
         const updated = await db.getChannelByUsername(req.params.username);
         // getChannelByUsername joins users and selects u.stream_key. This endpoint is reachable by
@@ -1619,7 +1622,7 @@ async function recentOverviews(streamers) {
     // The switch is read last, after the waits above, so one flipped meanwhile still counts.
     try {
         const rows = await db.all(`SELECT user_id, ai_overview_pref, hide_ai_overview FROM channels WHERE user_id IN (${ids.map(() => '?').join(',')})`, ids);
-        for (const c of rows) if (c.ai_overview_pref === 'hide' || Number(c.hide_ai_overview)) out.delete(c.user_id);
+        for (const c of rows) if (hidden.hidesOverview(c)) out.delete(c.user_id);
     } catch (err) {
         console.warn('[Streaming] recently-online overview settings failed:', err.message);
         out.clear();
