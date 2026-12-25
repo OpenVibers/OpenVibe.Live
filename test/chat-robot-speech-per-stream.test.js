@@ -1,14 +1,16 @@
 /**
  * Chat TTS plays on the robot over the stream the line was said on (plan card 84 GAMES-01), the same choice as the chat
- * words at /hardware: only behind LIVE_CHAT_STREAM_ROBOT=1 and only to a robot OpenVibe.Bot lists as the channel owner's.
+ * words at /hardware: only behind LIVE_CHAT_STREAM_ROBOT=1 and only to a robot the channel's owner owns or runs on
+ * OpenVibe.Bot (owner, mod or operator: the rule binding uses, server/bot/may-bind.js).
  *
  * One channel, three live streams: slot A follows the channel's robot (LOOI), slot B shows its own game robot (SHRIMP),
  * slot C shows none; a second channel has its own live stream. OpenVibe.Chat names the stream (`stream_id`) at
  * POST /internal/chat-effects/robot-speech with a clip, or with `skip: true` when a Mod skips or clears it.
- *   - Switch off (the default): the stream is ignored, the channel's robot as before, and Bot's list is not read.
+ *   - Switch off (the default): the stream is ignored, the channel's robot as before, and Bot is not asked.
  *   - Switch on: a clip and a skip reach only that stream's robot; two streams' clips at once each reach their own. A
- *     slot that shows none, another channel's, a malformed or an ended stream and a robot the owner does not own send
- *     nothing (no_robot). Bot unreachable, answering 503 or something other than its list, the stream lookup or the
+ *     slot that shows none, another channel's, a malformed or an ended stream and a robot the owner does not run (a
+ *     viewer of it, or one Bot does not know) send nothing (no_robot); one they run as mod or operator plays. Bot
+ *     unreachable, answering 503 or something other than a role, the stream lookup or the
  *     owner's Network subject lookup failing also send nothing, but as robot_unavailable: Chat stays quiet 20 s on that,
  *     two minutes on no_robot, so an outage must not read as "no robot". With no stream named, the channel's robot.
  * The real route runs behind its service-token guard on the test database; Bot's client is stubbed, so nothing reaches
@@ -66,15 +68,17 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         sent.push([robotId, subject, body.skip ? 'skip' : body.id]);
         return { robot_id: robotId, result: 'sent' };
     };
-    const realRobotsOf = bot.robotsOf;
+    // Whether the owner owns or runs a robot on Bot (bot-client runsRobot), asked now: the robots they run, or Bot down.
+    const realRunsRobot = bot.runsRobot;
     let owned = [LOOI, SHRIMP];
     let botDown = false;
     const asked = [];
-    bot.robotsOf = async (subj) => {
+    const stubRuns = async (robotId, subj) => {
         asked.push(subj);
         if (botDown) throw new bot.BotUnavailable('down');
-        return subj === OWNER_SUBJECT ? owned.map((id) => ({ id, name: id, online: true })) : [];
+        return subj === OWNER_SUBJECT && owned.includes(robotId);
     };
+    bot.runsRobot = stubRuns;
 
     const slot = async (userId, channelId, slug, bot_attach) => {
         const id = Number((await db.createManagedStream({ user_id: userId, channel_id: channelId, slug, title: slug, protocol: 'webrtc', stream_key: slug.padEnd(40, 'k') })).lastInsertRowid);
@@ -125,7 +129,7 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
     const OFF = () => { delete process.env.LIVE_CHAT_STREAM_ROBOT; };
 
     try {
-        await check('switch off (the default): the named stream is ignored, the channel\'s robot as before, Bot\'s list not read', async () => {
+        await check('switch off (the default): the named stream is ignored, the channel\'s robot as before, Bot not asked', async () => {
             OFF();
             asked.length = 0;
             assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [LOOI]);
@@ -142,7 +146,7 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             assert.deepStrictEqual(s, [[SHRIMP, OWNER_SUBJECT, 'tts-game1']], 'the game stream\'s robot, not the channel\'s');
             ({ r, sent: s } = await only({ stream_id: String(live.A), tts_key: 'main1' }));
             assert.deepStrictEqual(s, [[LOOI, OWNER_SUBJECT, 'tts-main1']], 'the stream that follows the channel: the channel\'s robot');
-            assert.deepStrictEqual(asked, [OWNER_SUBJECT, OWNER_SUBJECT], 'Bot\'s list read for the owner on every clip');
+            assert.deepStrictEqual(asked, [OWNER_SUBJECT, OWNER_SUBJECT], 'Bot asked for the owner on every clip');
         });
 
         await check('switch on: a Mod\'s skip stops the clip on that stream\'s robot only', async () => {
@@ -157,11 +161,11 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             assert.deepStrictEqual(sent.map((x) => `${x[0]} ${x[2]}`).sort(), [`${LOOI} tts-both-a`, `${SHRIMP} tts-both-b`]);
         });
 
-        await check('switch on: a robot the owner does not own plays nothing (no_robot)', async () => {
+        await check('switch on: a robot the owner does not run plays nothing (no_robot)', async () => {
             owned = [LOOI];
-            await nothingSent({ stream_id: live.B }, 'SHRIMP not the owner\'s');
+            await nothingSent({ stream_id: live.B }, 'SHRIMP not run by the owner');
             owned = [LOOI, SHRIMP];
-            assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'back as soon as it is the owner\'s again');
+            assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'back as soon as the owner runs it again');
         });
 
         await check('switch on: Bot unreachable plays nothing, as robot_unavailable (not no_robot, which Chat keeps 2 min)', async () => {
@@ -170,40 +174,52 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'back as soon as Bot answers');
         });
 
-        await check('switch on: Bot\'s real list read over HTTP; a 503 or an answer that is not its list is robot_unavailable', async () => {
-            // A stand-in for Network's token endpoint and Bot's GET /api/v1/robots?owner=, answering as `mode` says.
-            let mode = 'list';
-            const owners = [];
+        await check('switch on: Bot\'s real role read over HTTP; a robot the owner runs as mod or operator plays, a viewer\'s or an unknown one does not, a 503 or an answer that is not a role is robot_unavailable', async () => {
+            // A stand-in for Network's token endpoint and Bot's GET /api/v1/robots/:id/role?subject=, answering as `mode`
+            // says. Bot's list of the owner's own robots is empty: SHRIMP is someone else's that the owner runs.
+            let mode = 'role';
+            let role = 'owner';
+            const askedRole = [];
             const stub = http.createServer((req, res) => {
                 res.setHeader('content-type', 'application/json');
                 if (req.url === '/oauth/token') return res.end(JSON.stringify({ access_token: 'live-bot-token', token_type: 'Bearer', expires_in: 300 }));
-                owners.push(new URL(req.url, 'http://x').searchParams.get('owner'));
+                const url = new URL(req.url, 'http://x');
+                if (url.pathname === '/api/v1/robots') return res.end(JSON.stringify({ robots: [] }));
+                const m = /^\/api\/v1\/robots\/([^/]+)\/role$/.exec(url.pathname);
+                if (!m) { res.statusCode = 404; return res.end('{}'); }
+                askedRole.push([decodeURIComponent(m[1]), url.searchParams.get('subject')]);
                 if (mode === '503') { res.statusCode = 503; return res.end('{}'); }
+                if (mode === '404') { res.statusCode = 404; return res.end(JSON.stringify({ error: 'bot.robot_not_found' })); }
                 if (mode === 'html') { res.setHeader('content-type', 'text/html'); return res.end('<html>maintenance</html>'); }
                 if (mode === 'other') return res.end(JSON.stringify({ error: 'later' }));
-                return res.end(JSON.stringify({ robots: mode === 'none' ? [] : [{ id: LOOI }, { id: SHRIMP }] }));
+                return res.end(JSON.stringify({ role }));
             }).listen(0, '127.0.0.1');
             if (!stub.listening) await new Promise((r) => stub.once('listening', r));
             const stubUrl = `http://127.0.0.1:${stub.address().port}`;
             const ENV = ['OV_OAUTH_CLIENT_SECRET', 'OV_NETWORK_INTERNAL_URL', 'LIVE_BOT_INTERNAL_URL'];
             const saved = ENV.map((k) => process.env[k]);
             Object.assign(process.env, { OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_NETWORK_INTERNAL_URL: stubUrl, LIVE_BOT_INTERNAL_URL: stubUrl });
-            bot.robotsOf = realRobotsOf;
+            bot.runsRobot = realRunsRobot;
             try {
-                assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'Bot lists SHRIMP as the owner\'s');
-                assert.deepStrictEqual(owners, [OWNER_SUBJECT]);
+                assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], 'Bot says the owner owns SHRIMP');
+                assert.deepStrictEqual(askedRole, [[SHRIMP, OWNER_SUBJECT]], 'Bot asked the owner\'s role on the slot\'s robot');
+                for (const r of ['mod', 'operator']) {
+                    role = r;
+                    assert.deepStrictEqual((await only({ stream_id: live.B })).robots, [SHRIMP], `the owner is its ${r}: it plays`);
+                    assert.deepStrictEqual((await only({ stream_id: live.B, skip: true, audio: undefined })).robots, [SHRIMP], `the owner is its ${r}: a skip stops it`);
+                }
+                role = 'viewer';
+                await nothingSent({ stream_id: live.B }, 'the owner only views SHRIMP');
+                role = null;
+                await nothingSent({ stream_id: live.B }, 'the owner holds no role on SHRIMP');
+                mode = '404';
+                await nothingSent({ stream_id: live.B }, 'Bot does not know SHRIMP');
                 for (const m of ['503', 'html', 'other']) {
                     mode = m;
                     await nothingSent({ stream_id: live.B }, `Bot answered ${m}`, 'robot_unavailable');
                 }
-                mode = 'none';
-                await nothingSent({ stream_id: live.B }, 'Bot lists no robot of the owner\'s');
             } finally {
-                bot.robotsOf = async (subj) => {
-                    asked.push(subj);
-                    if (botDown) throw new bot.BotUnavailable('down');
-                    return subj === OWNER_SUBJECT ? owned.map((id) => ({ id, name: id, online: true })) : [];
-                };
+                bot.runsRobot = stubRuns;
                 ENV.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
                 stub.close();
             }

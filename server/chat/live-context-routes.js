@@ -624,8 +624,8 @@ async function wordRobot(channel, streamId) {
 const ROBOT_UNAVAILABLE = { ok: false, reason: 'robot_unavailable', message: 'The robot service did not answer. Try again in a moment.' };
 
 // The robot is the one over the video the chatter watches (plan card 84): Chat may name that stream (`stream_id`). With
-// LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when Bot
-// lists that robot as the channel owner's; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
+// LIVE_CHAT_STREAM_ROBOT=1 (off by default) a named stream sends only to the robot its slot shows, and only when the
+// channel owner owns or runs it on Bot; anything else is no_robot (server/bot/slot-robots.js streamRobotFor). Off,
 // or with no stream named, the channel's guess (chatRobotFor) as before.
 effectsRouter.post('/hardware', async (req, res) => {
     const command = String(req.body?.command || '');
@@ -715,7 +715,7 @@ effectsRouter.post('/hardware', async (req, res) => {
 // remembers for a while. `{ skip: true }`: a Mod skipped or cleared the channel's TTS, and the robot stops its clip too.
 // The robot is the one over the stream the line was said on (plan card 84), the same choice as /hardware: with
 // LIVE_CHAT_STREAM_ROBOT=1 (off by default) a `stream_id` from Chat plays the clip, or stops it, only on the robot that
-// live stream's slot shows, and only when Bot lists it as the owner's; anything else is no_robot, and a lookup that failed
+// live stream's slot shows, and only when the owner owns or runs it on Bot; anything else is no_robot, a lookup that failed
 // robot_unavailable. Off, or with no stream named, the channel's robot as before (server/bot/slot-robots.js streamRobotFor).
 const ROBOT_SPEECH_MAX = 1000 * 1024;
 effectsRouter.post('/robot-speech', async (req, res) => {

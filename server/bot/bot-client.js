@@ -160,8 +160,8 @@ async function robotsOf(subject) {
     } catch (err) { note(err); throw new BotUnavailable(err.message); }
     if (res.status === 401) { tokens.invalidate && tokens.invalidate(); }
     if (!res.ok) throw new BotUnavailable(`answered ${res.status}`);
-    // An answer that is not Bot's list (a proxy's page, a cut body) is not "no robots": callers that decide on it
-    // (slot-robots ownerOwns) must hear that Bot did not answer.
+    // An answer that is not Bot's list (a proxy's page, a cut body) is not "no robots": a caller must hear that Bot
+    // did not answer (Go live's picker shows Bot as unreachable).
     const out = await res.json().catch(() => null);
     if (!out || !Array.isArray(out.robots)) throw new BotUnavailable('answered something other than a robot list');
     return out.robots.filter((r) => r && typeof r.id === 'string')
