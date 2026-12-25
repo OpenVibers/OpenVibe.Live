@@ -208,6 +208,8 @@ async function check(name, fn) {
     const chan = await db.getChannelByUserId(1);
     const moderation = require('../server/chat/moderation-client');
     moderation.getChannelModeration = async () => ({ settings: {}, moderator_ids: [] });
+    // The owner runs every robot here: whether they may bind one is bot-embed-binding.test.js's.
+    require('../server/bot/may-bind').refusal = async () => null;
 
     const express = require('express');
     const app = express();
@@ -481,6 +483,88 @@ async function check(name, fn) {
             const shape = sent.filter(([m]) => m.type === 'ov-bot-video').pop();
             assert.ok(shape, 'a shape was sent');
             assert.strictEqual(JSON.stringify(shape[0].rect), JSON.stringify({ x: 0, y: 40, w: 1280, h: 720 }));
+            stop();
+        });
+
+        await check('drawnRect: portrait streams at 390 px, object-fit none and scale-down, and object-position (plan 84, 12-22)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const at = (w, h, natW, natH, fit, pos) => BotEmbed.drawnRect(R(0, 0, w, h), R(0, 0, w, h), natW, natH, fit, pos);
+            // A portrait phone stream in the 390 px phone player: a slim column in the middle, the stage plays on it alone.
+            assert.deepStrictEqual(at(390, 219, 1080, 1920, 'contain'), { x: 133, y: 0, w: 123, h: 219 });
+            assert.deepStrictEqual(at(390, 219, 1080, 1920, 'contain', '0% 50%'), { x: 0, y: 0, w: 123, h: 219 }, 'pinned left');
+            assert.deepStrictEqual(at(390, 693, 1080, 1920, 'contain'), { x: 0, y: 0, w: 390, h: 693 }, 'a portrait player fits it');
+            // scale-down: shrinks like contain, never grows past the stream's own pixels.
+            assert.deepStrictEqual(at(390, 219, 640, 360, 'scale-down'), { x: 0, y: 0, w: 389, h: 219 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'scale-down'), { x: 320, y: 180, w: 640, h: 360 });
+            // none: the stream's own pixels, placed by object-position; what overflows is cut by the video's box.
+            assert.deepStrictEqual(at(1280, 720, 1920, 1080, 'none'), { x: 0, y: 0, w: 1280, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'left top'), { x: 0, y: 0, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'right 10px bottom 20px'), { x: 630, y: 340, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'top 20px left'), { x: 0, y: 20, w: 640, h: 360 });
+            // object-position on contain: percentages, one keyword, one length; calc() falls back to the centre.
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', '100% 50%'), { x: 320, y: 0, w: 960, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', '40px'), { x: 40, y: 0, w: 960, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'bottom'), { x: 160, y: 0, w: 960, h: 720 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'calc(1em + 10%) 0%'), { x: 160, y: 0, w: 960, h: 720 }, 'a calc() it cannot read: centred');
+            // cover still fills the box wherever it is pinned.
+            assert.deepStrictEqual(at(1280, 720, 1920, 1080, 'cover', '0% 0%'), { x: 0, y: 0, w: 1280, h: 720 });
+        });
+
+        await check('drawnRect: object-position as Chrome computes it, edge offsets turned to calc() (plan 84, 12-22)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const at = (w, h, natW, natH, fit, pos) => BotEmbed.drawnRect(R(0, 0, w, h), R(0, 0, w, h), natW, natH, fit, pos);
+            // `right 10px bottom 20px` reaches getComputedStyle() as this in Chrome 159: the picture sits 10 px from the right.
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% - 10px) calc(100% - 20px)'), { x: 630, y: 340, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 1440, 1080, 'contain', 'calc(10% + 5px) 0%'), { x: 37, y: 0, w: 960, h: 720 });
+            // `right -10px bottom 0`, `calc(-5px - 10%)` and `right 10.5px top 3%`, each as Chrome computes it.
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% + 10px) 100%'), { x: 650, y: 360, w: 630, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(-10% - 5px) 0px'), { x: 0, y: 0, w: 571, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% - 10.5px) 3%'), { x: 630, y: 11, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(1e-07% + 100px) 0px'), { x: 100, y: 0, w: 640, h: 360 });
+            // cover that fits exactly, moved 10 px left by a calc(): the box's last 10 px are bare.
+            assert.deepStrictEqual(at(1280, 720, 1920, 1080, 'cover', 'calc(100% - 10px) 50%'), { x: 0, y: 0, w: 1270, h: 720 });
+            // Unbalanced or unknown: the centre.
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% - 10px 50%'), { x: 320, y: 180, w: 640, h: 360 });
+            assert.deepStrictEqual(at(1280, 720, 640, 360, 'none', 'calc(100% 10px) 50%'), { x: 320, y: 180, w: 640, h: 360 });
+        });
+
+        await check('listen(): a 1280 px window made smaller sends the portrait picture\'s new rect at once, by its object-position (plan 84, 12-22)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const winHandlers = {};
+            const win = {
+                addEventListener: (t, f) => { winHandlers[t] = f; }, removeEventListener: () => {}, setInterval: () => 1, clearInterval: () => {},
+                getComputedStyle: () => ({ objectFit: 'contain', objectPosition: 'left top' }),
+            };
+            const sent = [];
+            const panel = { postMessage: (m, origin) => sent.push([m, origin]) };
+            let box = R(0, 0, 1280, 720);
+            const frame = { contentWindow: panel, style: {}, closest: () => null, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const video = { videoWidth: 1080, videoHeight: 1920, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), video: () => video });
+            const rects = () => sent.filter(([m]) => m.type === 'ov-bot-video').map(([m]) => JSON.stringify(m.rect));
+            assert.deepStrictEqual(rects(), [JSON.stringify({ x: 0, y: 0, w: 405, h: 720 })]);
+            box = R(0, 0, 1000, 563);
+            winHandlers.resize();
+            assert.deepStrictEqual(rects().slice(1), [JSON.stringify({ x: 0, y: 0, w: 317, h: 563 })], 'the new size, pinned to the corner');
+            winHandlers.resize();
+            assert.strictEqual(rects().length, 2, 'the same rect is not sent again');
+            stop();
+        });
+
+        await check('listen(): a JSMPEG stream\'s live canvas is placed by its own object-fit and object-position (plan 84, 12-23)', async () => {
+            const R = (left, top, width, height) => ({ left, top, width, height });
+            const box = R(0, 0, 1280, 720);
+            const win = {
+                addEventListener: () => {}, removeEventListener: () => {}, setInterval: () => 1, clearInterval: () => {},
+                getComputedStyle: (el) => (el.id === 'video-canvas' ? { objectFit: 'none', objectPosition: 'calc(100% - 10px) calc(100% - 20px)' } : { objectFit: 'contain', objectPosition: '50% 50%' }),
+            };
+            const sent = [];
+            const frame = { contentWindow: { postMessage: (m, origin) => sent.push([m, origin]) }, style: {}, closest: () => null, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const video = { id: 'video-element', videoWidth: 0, videoHeight: 0, style: { display: 'none' }, addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => R(0, 0, 0, 0) };
+            const canvas = { id: 'video-canvas', width: 640, height: 360, style: { display: 'block' }, hasAttribute: (n) => n === 'width' || n === 'height', addEventListener: () => {}, removeEventListener: () => {}, getBoundingClientRect: () => box };
+            const stop = BotEmbed.listen({ frame, botEmbed: SIM, win, requestTicket: async () => ({}), video: () => video, canvas: () => canvas });
+            const shapes = sent.filter(([m]) => m.type === 'ov-bot-video').map(([m]) => ({ width: m.width, height: m.height, rect: m.rect }));
+            assert.deepStrictEqual(shapes, [{ width: 640, height: 360, rect: { x: 630, y: 340, w: 640, h: 360 } }], 'the canvas pinned 10 px from the right, 20 px from the bottom');
             stop();
         });
 

@@ -16,12 +16,13 @@ const clip = (t, n) => String(t == null ? '' : t).slice(0, n);
 /**
  * Plan a pass: live.viewers.plan (the director's rules and plan schema are AI's; the stream context is Live's).
  * Returns { plan, usage, model, cost, latencyMs } or null (quiet).
- * @param {object} args { stableText, volatileText, maxLines, provider (null = site AI, { credentialSubject } = own key), ownerUserId, temperature }
+ * @param {object} args { stableText, volatileText, maxLines, provider (null = site AI, { credentialSubject } = own key), ownerUserId, temperature,
+ *   guard, onOutcome (receives the run's typed answer, ai-run.js viewerAttempt()) }
  */
 // carries: the senses whose text is in the context (context.stablePrefix / volatileTail say); null = the caller does not
 // say, which the "Nothing leaves this computer" fence counts as carrying both (local-only.js allowsRunNow).
 // prepareVolatile(fence): the volatile text rebuilt right before the POST (null = send nothing); it awaits fence last.
-async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, carries = null, prepareVolatile = null }) {
+async function plan({ stableText, volatileText, maxLines = 3, provider = null, ownerUserId = null, temperature = 0.9, guard = null, carries = null, onOutcome = null, prepareVolatile = null }) {
     const input = {
         stable: clip(stableText, 40000), volatile: clip(volatileText, 60000), max_lines: Math.max(1, Math.min(12, Math.round(maxLines) || 3)), temperature,
     };
@@ -29,7 +30,7 @@ async function plan({ stableText, volatileText, maxLines = 3, provider = null, o
         const text = await prepareVolatile(fence);
         return text == null ? null : { ...input, volatile: clip(text, 60000) };
     });
-    const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, prepareInput });
+    const r = await viewerRun('live.viewers.plan', input, { provider, ownerUserId, kind: 'ai_viewers_director', role: 'director', guard, carries, onOutcome, prepareInput });
     if (!r) return null;
     const p = r.output || {};
     const lines = Array.isArray(p.lines) ? p.lines.filter(l => l && typeof l === 'object' && typeof l.text === 'string' && l.bot) : [];
@@ -39,10 +40,10 @@ async function plan({ stableText, volatileText, maxLines = 3, provider = null, o
 /**
  * Fast path: ONE line from ONE bot answering the streamer right now (no full plan): live.viewers.reply.
  */
-async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null }) {
+async function quickReply({ stableText, situationText, bot, streamerLine, maxWords = 18, provider = null, ownerUserId = null, guard = null, carries = null, onOutcome = null }) {
     const r = await viewerRun('live.viewers.reply', {
         stable: clip(stableText, 40000), situation: clip(situationText, 20000), bot: clip(bot.username, 80), streamer_line: clip(streamerLine, 400), max_words: Math.max(1, Math.min(80, Math.round(maxWords) || 18)),
-    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries });
+    }, { provider, ownerUserId, kind: 'ai_viewers_reply', role: 'chat', guard, carries, onOutcome });
     return r ? { text: r.output.text, usage: r.usage, model: r.model, cost: r.cost } : null;
 }
 

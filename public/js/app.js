@@ -1129,6 +1129,10 @@ function browseAsGuest() { logout(); try { toast('Browsing as a guest — Sign i
 function logout() {
     _setSsoHint('guest');
     try { window.OpenVibeSSO && window.OpenVibeSSO.preventSilent(); } catch { /* */ }
+    // The small player's video in this tab (Shared's mini.js, plan 216) goes too: the navbar's own sign-out forgets it,
+    // but on Live the navbar hands sign-out to this function instead.
+    try { if (window.OpenVibeMini) window.OpenVibeMini.close(); } catch { /* */ }
+    try { sessionStorage.removeItem('ov-mini'); } catch { /* */ }
     // Clear server-side cookies via API
     fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
         .then(res => { if (res.ok) _signalLiveSessionChange(); }).catch(() => {});
@@ -1735,7 +1739,7 @@ function routeFromURL() {
         window.location.replace('/dmca');
         return;
     } else if (segments[0] === 'tos' || segments[0] === 'terms') {
-        window.location.replace('/tos');
+        window.location.replace('/terms');
         return;
     } else if (segments[0] === 'privacy') {
         window.location.replace('/privacy');
@@ -3173,13 +3177,57 @@ function ovLabelsOf(item) {
     if (item && (item.is_nsfw === true || Number(item.is_nsfw) === 1)) list.push('18+');
     return [...new Set(list)].filter((l) => Object.prototype.hasOwnProperty.call(OV_LABEL_NAMES, l));
 }
-function ovIsMine(item) {
-    try { return !!(currentUser && item && item.username && String(currentUser.username).toLowerCase() === String(item.username).toLowerCase()); } catch { return false; }
+/**
+ * Who posted it, as Live decides it: '@name', lower-cased, or '' without one. Kept in Live's own data-ov-labels-by,
+ * never in Shared's data-ov-labels-owner: Live's navbar runs auth: 'external', so ov-labels.js keeps the name it saw
+ * when it loaded and an owner mark it can read would keep the last person's 18+ things ungated after a sign-out.
+ */
+function ovOwnerMark(user) {
+    const name = user && typeof user.username === 'string' ? user.username.trim().toLowerCase() : '';
+    return name ? `@${name}` : '';
 }
-/** ' data-ov-labels="…"' for a card or player (empty for none, or for the viewer's own). */
+function ovIsMine(item) {
+    try { const me = ovOwnerMark(currentUser); return !!me && me === ovOwnerMark(item); } catch { return false; }
+}
+/**
+ * ' data-ov-labels="…"' for a card or player (empty for none). The full list and the poster's exact @name ride along
+ * (data-ov-labels-all, data-ov-labels-by), so a sign-in, sign-out or switch after the card was drawn re-decides
+ * whose it is (ovSyncLabelOwners); the attribute Shared and the 18+ blur act on is left off for the viewer's own.
+ */
 function ovLabelsAttr(item) {
     const labels = ovLabelsOf(item);
-    return labels.length && !ovIsMine(item) ? ` data-ov-labels="${esc(labels.join(','))}"` : '';
+    if (!labels.length) return '';
+    const all = esc(labels.join(','));
+    const owner = ovOwnerMark(item);
+    return `${ovIsMine(item) ? '' : ` data-ov-labels="${all}"`} data-ov-labels-all="${all}"${owner ? ` data-ov-labels-by="${esc(owner)}"` : ''}`;
+}
+/** Unmarked (the viewer's own, or no labels now): the label and every cover Shared put on it (Show, the 18+ gate) come off. */
+function ovUnmarkLabels(el) {
+    el.removeAttribute('data-ov-labels');
+    el.removeAttribute('data-ov-labels-state');
+    el.removeAttribute('data-ov-gate-opened');
+    if (el.hasAttribute('data-ov-gate')) {
+        // ov-labels.js added 'adult' for the 18+ label; a gate the page set for another reason stays.
+        el.setAttribute('data-ov-gate', String(el.getAttribute('data-ov-gate')).split(',').map((k) => k.trim()).filter((k) => k && k !== 'adult').join(','));
+        if (window.OVGate && typeof window.OVGate.apply === 'function') window.OVGate.apply(el);
+    }
+    const media = el.querySelector('[data-ov-labels-media]') || el;
+    media.classList.remove('ov-labels-cover', 'ov-gate-wait');
+    const gate = media.querySelector(':scope > .ov-labels-gate');
+    if (gate) gate.remove();
+}
+/** After the account changes: mark again what is no longer the viewer's own, release what now is. */
+function ovSyncLabelOwners(scope) {
+    const base = scope && scope.querySelectorAll ? scope : document;
+    const me = ovOwnerMark(currentUser);
+    for (const el of base.querySelectorAll('[data-ov-labels-all]')) {
+        const mine = !!me && el.getAttribute('data-ov-labels-by') === me;
+        if (mine) { if (el.hasAttribute('data-ov-labels')) ovUnmarkLabels(el); continue; }
+        if (el.hasAttribute('data-ov-labels')) continue;
+        el.setAttribute('data-ov-labels', el.getAttribute('data-ov-labels-all'));
+        if (el.hasAttribute('data-ov-labels-opened')) el.setAttribute('data-ov-gate-opened', '');
+    }
+    if (window.OVLabels && typeof window.OVLabels.apply === 'function') window.OVLabels.apply(base);
 }
 /** The chips, in words; 18+ in the warning colour. */
 function ovLabelChips(item) {
@@ -3190,10 +3238,16 @@ function ovLabelChips(item) {
 /** Mark (or unmark) an element already on the page, such as the channel's player. */
 function ovMarkLabels(el, item, { opened = false } = {}) {
     if (!el) return;
-    const labels = ovIsMine(item) ? [] : ovLabelsOf(item);
-    if (labels.length) el.setAttribute('data-ov-labels', labels.join(','));
-    else { el.removeAttribute('data-ov-labels'); el.removeAttribute('data-ov-labels-state'); }
+    const labels = ovLabelsOf(item);
+    const owner = ovOwnerMark(item);
+    if (labels.length) el.setAttribute('data-ov-labels-all', labels.join(',')); else el.removeAttribute('data-ov-labels-all');
+    if (labels.length && owner) el.setAttribute('data-ov-labels-by', owner); else el.removeAttribute('data-ov-labels-by');
     // The thing's own page (the channel's player): hide covers it rather than emptying the page (openvibe-shared 4.94.0).
     el.toggleAttribute('data-ov-labels-opened', Boolean(opened && labels.length));
+    if (labels.length && !ovIsMine(item)) el.setAttribute('data-ov-labels', labels.join(','));
+    else if (el.hasAttribute('data-ov-labels')) ovUnmarkLabels(el);
+    else el.removeAttribute('data-ov-labels-state');
     if (window.OVLabels && typeof window.OVLabels.apply === 'function') window.OVLabels.apply(el);
 }
+// A sign-in after the page was drawn (a silent one, a refreshed token), a sign-out or a switch: whose is it now.
+window.addEventListener('openvibe-auth-changed', () => { try { ovSyncLabelOwners(); } catch { /* labels are a courtesy */ } });

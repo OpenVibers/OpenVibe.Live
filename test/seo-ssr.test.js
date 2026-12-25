@@ -291,12 +291,14 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     });
 
     await check('the legal pages name themselves canonical and carry share tags', () => {
-        for (const name of ['tos', 'privacy', 'dmca']) {
-            const html = fs.readFileSync(path.join(__dirname, '..', 'public', `${name}.html`), 'utf8');
-            assert.ok(html.includes(`<link rel="canonical" href="https://openvibe.live/${name}">`), name);
-            assert.ok(html.includes(`<meta property="og:url" content="https://openvibe.live/${name}">`), name);
-            assert.ok(/<meta property="og:title" content="[^"]+">/.test(html) && html.includes('<meta property="og:image" content="https://openvibe.live/shared/social/live.jpg">'), name);
-            assert.ok(!/for the OpenVibe\b/.test(html.slice(0, html.indexOf('</head>'))), `${name}: "for the OpenVibe" reads wrong`);
+        // Since 12-24 they are openvibe-shared's (server/web/legal-pages.js); test/legal-pages.test.js reads them over HTTP.
+        const { SITE, withLookBoot } = require('../server/web/legal-pages'), legal = require('openvibe-shared/legal');
+        for (const kind of ['terms', 'privacy', 'dmca']) {
+            const html = withLookBoot(legal.page(kind, SITE)), head = html.slice(0, html.indexOf('</head>'));
+            assert.ok(head.includes(`<link rel="canonical" href="https://openvibe.live/${kind}">`), `${kind}: canonical`);
+            assert.ok(head.includes(`<meta property="og:url" content="https://openvibe.live/${kind}">`), `${kind}: og:url`);
+            assert.ok(/<meta property="og:title" content="[^"]+">/.test(head) && /<meta property="og:image" content="https:\/\/[^"]+">/.test(head), `${kind}: title and picture`);
+            assert.ok(!/for the OpenVibe\b/.test(head), `${kind}: "for the OpenVibe" reads wrong`);
         }
     });
 
@@ -376,9 +378,20 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('the home page paints its first hero frame with the HTML (preloaded, on the first layer)', async () => {
         const pages = require('../server/seo/pages');
         const frame = 'https://openvibe.media/o/med_01HEROFRAME';
+        // Only a recording Media confirms public gives the page its first frame (server/home/routes.js heroShownMoments).
+        const media = require('../server/media-client');
+        const authority = media.rundownSourceAuthority;
+        const owner = (await db.run("INSERT INTO users (username, password_hash) VALUES ('hero-frame-owner', 'x') RETURNING id")).lastInsertRowid;
+        const stream = Number((await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid);
+        await db.run("INSERT INTO stream_history (stream_id, vod_id, kind, at_sec, end_sec) VALUES (?, 100, 'part', 0, 10)", [stream]);
+        let audience = 'public';
+        media.rundownSourceAuthority = async (streamId, vodId) => (streamId === stream && vodId === 100 ? { exists: true, visibility: audience } : null);
         await db.setState('home_hero_moments', JSON.stringify({ moments: [{ vodId: 100, offset: 5, title: 'x', thumbnail: frame }] }));
         const meta = await pages._pageMeta('/');
         assert.strictEqual(meta.heroImage, frame);
+        audience = 'private';
+        assert.strictEqual((await pages._pageMeta('/')).heroImage, null, 'a recording made private is not the first frame');
+        audience = 'public';
         const html = pages.render(meta, '/');
         assert.ok(head(html).includes(`<link rel="preload" as="image" href="${frame}" fetchpriority="high">`), 'preloaded in the head');
         assert.ok(html.includes(`<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`), 'the first layer shows it');
@@ -387,6 +400,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.strictEqual((await pages._pageMeta('/')).heroImage, null);
         await db.setState('home_hero_moments', '{}');
         assert.ok(!pages.render(await pages._pageMeta('/'), '/').includes('rel="preload" as="image"'), 'no frame, no preload');
+        media.rundownSourceAuthority = authority;
     });
 
     await check('no other shell page claims the home page as canonical; a slot names its channel', async () => {

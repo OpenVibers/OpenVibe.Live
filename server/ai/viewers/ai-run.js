@@ -15,31 +15,68 @@ const aiService = require('../ai-service');
 const llm = require('../llm');
 const localOnly = require('./local-only');
 
-/** → { output, usage: { input, output, cached }, model, cost, latencyMs } or null (quiet). */
-async function viewerRun(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null, prepareInput = null }) {
+/**
+ * One viewer run, with what happened to it (each call gets its own answer; nothing is read from shared state):
+ *   { kind: 'ok', result }          AI answered with a usable output; result = { output, usage, model, cost, latencyMs }
+ *   { kind: 'quiet' }               AI took and finished the run but gave nothing usable (stub provider, no output)
+ *   { kind: 'skipped', reason }     nothing was sent: no own key in AI, AI off, the site's AI off or over budget, the
+ *                                   worker stopped/paused (or was fenced), or "Nothing leaves this computer" refused it
+ *   { kind: 'refused', status, code, retryAfterMs }
+ *                                   AI was asked and said no (429 quota, 503 resting, a failed run) or could not be
+ *                                   reached; retryAfterMs is AI's own Retry-After for THIS request, or null
+ */
+async function viewerAttempt(workflow, input, { provider = null, ownerUserId = null, kind, role, guard = null, carries = null, prepareInput = null }) {
     const own = provider ? provider.credentialSubject : null;
-    if (provider && !own) return null;
-    if (!aiService.enabled()) return null;
-    if (!own && !(await llm.isEnabled() && await llm.withinBudget())) return null;
+    if (provider && !own) return { kind: 'skipped', reason: 'no_key' };
+    if (!aiService.enabled()) return { kind: 'skipped', reason: 'ai_off' };
+    if (!own && !(await llm.isEnabled() && await llm.withinBudget())) return { kind: 'skipped', reason: 'site_ai_off_or_budget' };
     // The site's AI never runs a job while the switch is on, whatever the worker's older snapshot chose; nor does a
     // prompt that took in speech or frame text before the switch went on, even on their own computer.
-    const fence = async () => (!guard || await guard()) && await localOnly.allowsRunNow(ownerUserId, !!own, carries);
+    const local = () => localOnly.allowsRunNow(ownerUserId, !!own, carries);
+    const fence = async () => (!guard || await guard()) && await local();
     // Final admission for stop/Kill fences after the budget preflight awaits: never start a provider request for a
     // worker that stopped while preflight was in flight.
-    if (!await fence()) return null;
+    if (guard && !await guard()) return { kind: 'skipped', reason: 'stopped' };
+    if (!await local()) return { kind: 'skipped', reason: 'local_only' };
     const started = Date.now();
     // prepareInput builds time-sensitive input after the fence above passed; it gets the fence and must await it as its
     // last step (after its own reads), so the switch is read right before the request even when preparing took a while.
+    // A prepareInput that answers null sends nothing: the run is skipped (cancelled), never counted as AI refusing it.
     const prepare = prepareInput && (() => prepareInput(fence));
-    const r = await aiService.run(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence, prepareInput: prepare });
+    const { run: r, cancelled, problem } = await aiService.runOutcome(workflow, input, { attribution: aiService.ownerRef(ownerUserId), credentialSubject: own || null, waitMs: 60000, guard: fence, prepareInput: prepare });
+    if (cancelled && !r) return { kind: 'skipped', reason: 'stopped' };
     await aiService.meter(r, { kind, role, ownerUserId, source: 'ai_viewers', provider: own ? 'byo' : 'openvibe-ai' });
+    if (!r) return refusedFrom(problem);
+    if (!['succeeded', 'cached'].includes(r.status)) {
+        const err = r.error && typeof r.error === 'object' ? r.error : {};
+        return refusedFrom({ status: 0, code: err.code || `run.${r.status || 'unfinished'}`, retry_after_seconds: err.retry_after_seconds });
+    }
     const output = aiService.usable(r);
-    if (!output) return null;
+    if (!output) return { kind: 'quiet' };
     return {
-        output,
-        usage: { input: (r.usage && r.usage.tokens_in) || 0, output: (r.usage && r.usage.tokens_out) || 0, cached: 0 },
-        model: (r.provenance && r.provenance.model) || null, cost: (r.usage && r.usage.cost_usd) || 0, latencyMs: Date.now() - started,
+        kind: 'ok',
+        result: {
+            output,
+            usage: { input: (r.usage && r.usage.tokens_in) || 0, output: (r.usage && r.usage.tokens_out) || 0, cached: 0 },
+            model: (r.provenance && r.provenance.model) || null, cost: (r.usage && r.usage.cost_usd) || 0, latencyMs: Date.now() - started,
+        },
     };
 }
 
-module.exports = { viewerRun };
+function refusedFrom(problem) {
+    const p = problem && typeof problem === 'object' ? problem : {};
+    const secs = Number(p.retry_after_seconds);
+    return { kind: 'refused', status: Number(p.status) || 0, code: String(p.code || 'ai.no_answer').slice(0, 80), retryAfterMs: secs > 0 ? secs * 1000 : null };   // a huge hint stays huge (refusal.js caps it)
+}
+
+/**
+ * → { output, usage: { input, output, cached }, model, cost, latencyMs } or null (quiet). `onOutcome(attempt)`, when
+ * given, receives viewerAttempt()'s typed answer for this run (the engine's refusal wait reads it).
+ */
+async function viewerRun(workflow, input, opts = {}) {
+    const attempt = await viewerAttempt(workflow, input, opts);
+    if (typeof opts.onOutcome === 'function') { try { opts.onOutcome(attempt); } catch { /* the caller's bookkeeping never breaks a run */ } }
+    return attempt.kind === 'ok' ? attempt.result : null;
+}
+
+module.exports = { viewerRun, viewerAttempt };

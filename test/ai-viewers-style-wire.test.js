@@ -7,7 +7,7 @@ const http = require('node:http');
 const uid = 4001, sid = 4401, slot = 4501;
 const title = 'style fixture';
 const heading = 'Channel style (from real chat):';
-let chatRows, chatStatus, gateChat, beforeBudget, beforeHeaders, mutateFirstPost;
+let chatRows, chatStatus, gateChat, beforeBudget, beforeHeaders, mutateFirstPost, refuseRun;
 let localOnlyOn = false; // "Nothing leaves this computer" (local-only.js), saved on the channel's AI config
 let aiHeaders = 0;
 const posts = [], chatQueries = [];
@@ -39,6 +39,10 @@ const mock = http.createServer(async (req, res) => {
         const body = JSON.parse(raw);
         assert.equal(body.workflow, 'live.viewers.plan');
         posts.push(body.input.volatile);
+        if (refuseRun) {   // AI refuses this run (quota), with its own Retry-After
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '120' });
+            return res.end(JSON.stringify({ code: 'quota.exceeded', detail: 'fixture quota' }));
+        }
         if (mutateFirstPost && posts.length === 1) {
             await mutateFirstPost();
             return asJson(res, 401, { code: 'token.expired' });
@@ -110,7 +114,8 @@ const mock = http.createServer(async (req, res) => {
             posts.length = chatQueries.length = schedules.length = 0;
             chatRows = eligible();
             chatStatus = 200;
-            gateChat = beforeBudget = beforeHeaders = mutateFirstPost = null;
+            gateChat = beforeBudget = beforeHeaders = mutateFirstPost = refuseRun = null;
+            worker.refusal = null;   // the AI refusal wait (refusal.js), made fresh by the engine
             worker.lastVolatileHash = null;
             worker.intents = [];
             engine.channelControl.delete(uid);
@@ -397,6 +402,29 @@ const mock = http.createServer(async (req, res) => {
         await tick();
         assert.match(posts[1], /are you still there\?/);
         assert.equal(worker.intents.length, 0, 'only the tick that included the mention consumes it');
+        // Main's AI refusal wait (#1715) and this dispatch-time style read, together.
+        // A pass the style read withdraws (the stream ended during the scoped Chat read) sent nothing: AI did not refuse
+        // it, so it starts no refusal wait and the streamer's next pass is not held back.
+        await reset();
+        gateChat = async () => { await stop(); };
+        await tick();
+        assert.equal(posts.length, 0, 'a stream that ended during the style read gets no plan');
+        assert.equal(engine._refusal(worker).remainingMs(), 0, 'a withdrawn dispatch is not counted as AI refusing it');
+        // AI refuses the styled plan while a mention arrives during the style read: the mention stays queued, and the
+        // early pass it asks for waits out AI's Retry-After instead of sending a new billable request 2.5 s later.
+        await reset();
+        refuseRun = true;
+        gateChat = async () => {
+            if (chatQueries.length === 1) engine.onChatEvent(sid, { username: 'ordinaryviewer', userId: 778, message: '@fixturebot one more?' });
+        };
+        await tick();
+        assert.equal(posts.length, 1, 'the styled plan was sent once and refused');
+        assert.equal(engine._refusal(worker).remainingMs() > 110_000, true, "AI's Retry-After 120 starts the wait");
+        assert.equal(worker.intents.filter(i => !i.soft).length, 1, 'the mention is kept for after the wait');
+        // (the mention itself arms main's 2.5 s nudge, which the wait then skips; the pass's own next tick is the last one)
+        assert.ok(schedules.at(-1) > 110_000, `the early pass waits out the refusal (${schedules.join(', ')})`);
+        await reset();
+
         console.log('viewer style wire: paid Preview/live parity, scope, publication/consent/budget/headers/Chat/retry and ordinary mentions');
     } finally {
         await new Promise(resolve => mock.close(resolve));
