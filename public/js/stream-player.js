@@ -3258,7 +3258,10 @@ async function _pollDvrParts(streamId) {
         && (dvrState.epoch === undefined || dvrState.epoch === epoch)
         && (gen == null || typeof _playerGen !== 'number' || _playerGen === gen);
     let h = null;
-    try { h = await api(`/streams/${streamId}/history`); } catch { return; }
+    // The slot's name (?slot=): a named unlisted stream's history answers only a read that names it.
+    const sd = typeof currentStreamData !== 'undefined' ? currentStreamData : null;
+    const ask = sd && Number(sd.id) === Number(streamId) && sd.managed_stream_slug ? `?slot=${encodeURIComponent(sd.managed_stream_slug)}` : '';
+    try { h = await api(`/streams/${streamId}/history${ask}`); } catch { return; }
     if (!alive()) return;
     const parts = Array.isArray(h && h.parts) ? h.parts.filter((p) => Number.isFinite(p.at)) : [];
     // The server's stream start (its verified wall clock) and elapsed clock; never the browser's start estimate.
@@ -4119,6 +4122,9 @@ function switchToDVR(targetTime, part = null) {
 
     // Ensure the video element is visible (JSMPEG normally hides it)
     video.style.display = 'block';
+    // A JSMPEG stream reveals its canvas, never the <video> (_revealPlayerSurface): without this the recording played
+    // unseen (opacity 0, blurred) in a box scaled 1.03, and the stage measured that box, not the one live is drawn in.
+    if (playerType === 'jsmpeg') video.classList.add('is-revealed');
 
     // Let go of the live picture when leaving it, and only then: setting srcObject again while the recording's own
     // source plays closes hls.js's MediaSource, which starts over, and goes back to where it was before the click when
@@ -4249,6 +4255,7 @@ function jumpToLive() {
         video.removeAttribute('src');
         video.srcObject = null;
         video.style.display = 'none';
+        video.classList.remove('is-revealed');   // the canvas is the picture again (switchToDVR revealed the video)
         if (canvas) canvas.style.display = 'block';
         if (player && player.play) player.play();
     } else if (playerType === 'hls') {
@@ -5273,8 +5280,11 @@ async function _streamHealthRows() {
     if (!sid) return [];
     if (!_statsHealth || _statsHealth.id !== sid || Date.now() - _statsHealth.at > 10000) {
         _statsHealth = { id: sid, at: Date.now(), data: _statsHealth && _statsHealth.id === sid ? _statsHealth.data : null };
+        // The slot's name (?slot=): a named unlisted stream's health answers only a read that names it.
+        const sd = typeof currentStreamData !== 'undefined' ? currentStreamData : null;
+        const ask = sd && Number(sd.id) === Number(sid) && sd.managed_stream_slug ? `?slot=${encodeURIComponent(sd.managed_stream_slug)}` : '';
         try {
-            const r = await fetch(`/api/streams/${encodeURIComponent(sid)}/health`, { credentials: 'same-origin' });
+            const r = await fetch(`/api/streams/${encodeURIComponent(sid)}/health${ask}`, { credentials: 'same-origin' });
             if (r.ok) _statsHealth.data = await r.json();
         } catch { /* the last answer stands */ }
     }
