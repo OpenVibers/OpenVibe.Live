@@ -1737,7 +1737,8 @@ async function middleware(req, res, next) {
     let noStore = req.liveIdentity || req.liveLocalProfile || (p === '/rundown' && page === 1);
     // A Rundown page stops being Everyone's the moment a hide, an opt-out or a stricter audience lands
     // (invalidateRundown): only this server can drop its copy then, so no shared cache (Cloudflare, a proxy) is
-    // allowed to keep one; the reader's own browser may, for the same few minutes.
+    // allowed to keep one; the reader's own browser asks again before every use (max-age=0), since a take its streamer
+    // deletes the next moment may be on the page.
     const rundownPage = p === '/rundown' || p.startsWith('/rundown/');
     // A channel page read while its AI overview was hidden (invalidateChannels ran in between) is treated the same way.
     const channelPage = p.startsWith('/@');
@@ -1774,7 +1775,7 @@ async function middleware(req, res, next) {
         setRobotsHeader(res, html);
         if (train !== undefined && train !== true) require('openvibe-shared/agent-layer').noTraining(res);
         if (unavailable) res.status(503).set('Retry-After', '30');
-        res.set('Cache-Control', staleAt || noStore || p === '/' || unavailable ? 'no-store' : `${rundownPage ? 'private' : 'public'}, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        res.set('Cache-Control', staleAt || noStore || p === '/' || unavailable ? 'no-store' : (rundownPage ? 'private, max-age=0, must-revalidate' : `public, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`));
         if (staleAt) res.set('Age', String(Math.max(0, Math.floor((now - staleAt) / 1000))));
         res.set('Link', link);
         res.set('Vary', 'Accept');
