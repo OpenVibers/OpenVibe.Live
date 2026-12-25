@@ -7,7 +7,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createCaptionSessions, wavBuffer, sanitizeCue, makeCueRateLimiter } = require('../server/ai/caption-sessions');
+const { createCaptionSessions, wavBuffer, sanitizeCue, makeCueRateLimiter, partialMsFrom } = require('../server/ai/caption-sessions');
 
 const tick = (ms) => new Promise((r) => setTimeout(r, ms || 30));
 const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kHz
@@ -151,5 +151,125 @@ const seg320 = () => Buffer.alloc(10240, 7);   // 5120 samples = 320 ms at 16 kH
         assert.strictEqual(cues.length, 0, 'discarded work on replacement delivers no cue');
     }
 
-    console.log('caption-sessions: wav header, windowing + rebased cues, temp cleanup, order/shape refusal, blocked-runner drops, end flush, drill refusal');
+    // Partial lines (plan 67, AI-MEDIA-01): off by default; when on, one `final: false` line per
+    // window goes out before that window's finals, stamped at the window start.
+    {
+        assert.deepEqual([undefined, '', 'x', 0, 100, 640, '640', 1999, 2000, 640.5].map((v) => partialMsFrom(v, 2000)),
+            [0, 0, 0, 0, 0, 640, 640, 1999, 0, 0], 'the switch: off unless a whole number from 320 up to below the window');
+
+        const runs = [];   // [kind, release(result)] in the order the runner was asked
+        const sessionsWith = (partialMs) => createCaptionSessions({
+            dir, log: { warn() {} }, partialMs,
+            transcribeDetailed: (file) => new Promise((resolve) => runs.push([/-partial\.wav$/.test(file) ? 'partial' : 'final', resolve, fs.statSync(file).size])),
+        });
+        const feeder = (sessions, key, onCue) => { let seq = 0; return (n, t0) => { for (let i = 0; i < n; i++) sessions.feed(key, { seq: ++seq, t0_ms: t0 + i * 320, pcm16: seg320() }, onCue); }; };
+
+        // Off (no option): a window's first 1.6 s never reaches the runner.
+        {
+            const sessions = sessionsWith(undefined);
+            feeder(sessions, 'p0', () => {})(5, 0);
+            await tick();
+            assert.strictEqual(runs.length, 0, 'partial lines are off by default');
+            sessions.end('p0', { discard: true });
+        }
+
+        // On: the partial line, then the final one, stamps in order.
+        {
+            runs.length = 0;
+            const sessions = sessionsWith(640);
+            const cues = [];
+            const feed = feeder(sessions, 'p1', (c) => cues.push(c));
+            feed(1, 5000);
+            assert.strictEqual(runs.length, 0, 'not before 640 ms are heard');
+            feed(1, 5320);
+            assert.deepEqual(runs.map((r) => r[0]), ['partial'], 'the window so far goes to the runner once 640 ms are heard');
+            assert.strictEqual(runs[0][2], 44 + 2 * 10240, 'the partial hears the audio so far');
+            feed(5, 5640);   // the window fills while the partial still runs: its final waits behind it
+            assert.deepEqual(runs.map((r) => r[0]), ['partial'], 'the final waits for the running partial (one runner)');
+            runs[0][1]({ ok: true, segments: [{ start: 0.2, end: 0.5, text: 'hello' }, { start: 0.5, end: 9, text: ' every' }] });
+            await tick();
+            assert.strictEqual(cues.length, 1, 'the partial line went out');
+            assert.deepEqual(cues[0], { text: 'hello every', final: false, engine: 'server', t0_ms: 5000, t1_ms: 5640, engineMs: cues[0].engineMs },
+                'one partial line: joined text, window-start stamp, end clamped to what was heard');
+            assert.deepEqual(runs.map((r) => r[0]), ['partial', 'final'], 'then the final ran');
+            runs[1][1]({ ok: true, segments: [{ start: 0.1, end: 0.6, text: 'hello' }, { start: 0.6, end: 1.9, text: 'everyone here' }] });
+            await tick();
+            assert.deepEqual(cues.map((c) => [c.final, c.text]), [[false, 'hello every'], [true, 'hello'], [true, 'everyone here']], 'partial first, then the finals');
+            const t0s = cues.map((c) => c.t0_ms);
+            assert.deepEqual(t0s, [...t0s].sort((x, y) => x - y), `timing stamps in the same order as the cues (${t0s})`);
+
+            // The next window gets its own single partial, never a second one for the same window.
+            feed(2, 7240);
+            assert.deepEqual(runs.map((r) => r[0]), ['partial', 'final', 'partial'], 'the next window has its own partial');
+            runs[2][1]({ ok: true, segments: [{ start: 0, end: 0.6, text: 'next' }] });
+            await tick();
+            feed(3, 7880);
+            await tick();
+            assert.strictEqual(runs.length, 3, 'one partial per window, however long it fills');
+            assert.strictEqual(cues[3].t0_ms, 7240, 'the next partial is stamped at its window start');
+            assert.ok(cues[3].t0_ms >= cues[2].t0_ms, 'and not before the last final');
+            const st = sessions.stats('p1');
+            assert.deepEqual([st.partials, st.failures, st.dropped], [2, 0, 0], 'partials counted apart from windows');
+            sessions.end('p1', { discard: true });
+        }
+
+        // Busy runner: no partial queues behind a final; a failed partial is no failed window.
+        {
+            runs.length = 0;
+            const sessions = sessionsWith(640);
+            const cues = [];
+            const feed = feeder(sessions, 'p2', (c) => cues.push(c));
+            feed(2, 0);                         // window 0's partial runs (held)
+            feed(5, 640);                       // window 0 fills: its final waits
+            feed(3, 2240);                      // 960 ms of window 1 heard while busy
+            assert.deepEqual(runs.map((r) => r[0]), ['partial'], 'no partial for window 1 while the runner is busy');
+            assert.strictEqual(sessions.stats('p2').queued, 1, 'only the final waits in the queue');
+            runs[0][1]({ ok: false, error: 'engine down' });   // window 0's partial fails
+            await tick();
+            assert.deepEqual(runs.map((r) => r[0]), ['partial', 'final'], 'the final still runs after a failed partial');
+            runs[1][1]({ ok: true, segments: [{ start: 0, end: 1, text: 'one' }] });
+            await tick();
+            feed(1, 3200);                      // idle now: window 1 gets its partial
+            assert.deepEqual(runs.map((r) => r[0]), ['partial', 'final', 'partial'], 'the partial once the runner is idle');
+            runs[2][1]({ ok: true, segments: [{ start: 0, end: 1, text: 'tw' }] });
+            await tick();
+            feed(3, 3520);                      // window 1 fills
+            runs[3][1]({ ok: true, segments: [{ start: 0, end: 1, text: 'two' }] });
+            await tick();
+            assert.deepEqual(cues.map((c) => [c.final, c.text]), [[true, 'one'], [false, 'tw'], [true, 'two']], 'a failed partial sends nothing and the final still lands');
+            const st = sessions.stats('p2');
+            assert.deepEqual([st.failures, st.partials, st.partialsSkipped, st.dropped], [0, 1, 1, 0], 'a failed partial is not a failed window');
+            sessions.end('p2', { discard: true });
+        }
+
+        // Late: a partial that answers after Off (discard) or after a restart sends nothing.
+        {
+            runs.length = 0;
+            const sessions = sessionsWith(640);
+            const cues = [];
+            feeder(sessions, 'p3', (c) => cues.push(c))(2, 0);
+            sessions.end('p3', { discard: true });
+            const fresh = [];
+            feeder(sessions, 'p3', (c) => fresh.push(c))(1, 0);
+            runs[0][1]({ ok: true, segments: [{ start: 0, end: 0.5, text: 'too late' }] });
+            await tick();
+            assert.deepEqual([cues.length, fresh.length], [0, 0], 'a late partial reaches neither the old nor the new session');
+            sessions.end('p3', { discard: true });
+        }
+
+        // The switch is read per segment: turned off mid-stream, no more partials.
+        {
+            runs.length = 0;
+            let ms = 640;
+            const sessions = sessionsWith(() => ms);
+            const feed = feeder(sessions, 'p4', () => {});
+            ms = 0;
+            feed(4, 0);
+            assert.strictEqual(runs.length, 0, 'switched off: no partial');
+            sessions.end('p4', { discard: true });
+        }
+        assert.strictEqual(fs.readdirSync(dir).length, 0, 'partial temp files are deleted too');
+    }
+
+    console.log('caption-sessions: wav header, windowing + rebased cues, temp cleanup, order/shape refusal, blocked-runner drops, end flush, drill refusal, partial then final lines');
 })().catch((e) => { console.error(e); process.exit(1); });

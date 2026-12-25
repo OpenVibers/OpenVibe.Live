@@ -233,7 +233,9 @@
             opts.capture((pcm, t0_ms, t1_ms) => { if (!stopped) { try { transport.sendSegment(pcm, t0_ms, t1_ms); } catch { /* socket rebuilding */ } } });
             const off = typeof transport.onCue === 'function' ? transport.onCue((cue) => {
                 if (stopped || !cue || !cue.text) return;
-                const out = { text: String(cue.text), final: true, engine: 'server', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 };
+                // final (plan 67): a partial line says `final: false` and its final follows; a cue
+                // that says nothing (an older server) is a final.
+                const out = { text: String(cue.text), final: cue.final !== false, engine: 'server', t0_ms: +cue.t0_ms || 0, t1_ms: +cue.t1_ms || 0 };
                 if (typeof cue.engineMs === 'number' && Number.isFinite(cue.engineMs)) out.engineMs = cue.engineMs;
                 // lang (plan 67, AI-MEDIA-01): the language the server decoded the words in, kept
                 // only as a plain tag ('es', 'pt-br'); anything else is left off (unknown).
