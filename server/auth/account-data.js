@@ -109,6 +109,18 @@ const liveUserOf = async (d, subject) => {
 
 // ── Export ─────────────────────────────────────────────────────
 
+// Rows a moderator is on (bans.banned_by, approved_ips.approved_by) also hold the other person's address. Those columns
+// go to the person the row is about (its user_id) and to nobody else: approved_ips has no user_id, so never.
+// (ip_log reaches a person only by its user_id, so it already holds only their own addresses.)
+const ADDRESS_COLS = new Map([['bans', ['ip_address', 'anon_id']], ['approved_ips', ['ip_address']]]);
+function ownAddressOnly(table, row, userId) {
+    const cols = ADDRESS_COLS.get(table);
+    if (!cols || (row.user_id != null && String(row.user_id) === String(userId))) return row;
+    const out = { ...row };
+    for (const c of cols) delete out[c];
+    return out;
+}
+
 /** Live's part for one person → network.account-export-part@1 (without the subject). */
 async function exportPart(d, userId) {
     if (!userId) return { files: [], note: 'No Live account.' };
@@ -128,7 +140,7 @@ async function exportPart(d, userId) {
         const where = cols.map((c) => `${q(c.col)} = ?`).join(' OR ');
         const rows = await d.prepare(`SELECT ${keep.map(q).join(', ')} FROM ${q(t)} WHERE ${where} ORDER BY ctid DESC LIMIT ${ROW_LIMIT + 1}`).all(...cols.map(() => userId));
         if (!rows.length) continue;
-        const content = rows.slice(0, ROW_LIMIT);
+        const content = rows.slice(0, ROW_LIMIT).map((r) => ownAddressOnly(t, r, userId));
         const size = JSON.stringify(content).length;
         if (bytes + size > PART_BUDGET) { truncated.push(`${t}.json`); continue; }
         bytes += size;

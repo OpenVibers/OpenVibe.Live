@@ -424,6 +424,9 @@ async function setVisibility(row, visibility) {
     require('../media-proxy/hidden-streams').forget(row.user_id);
     try { await require('../events/search-documents').publish(row.user_id); } catch (e) { console.warn('[AgentStream] search:', e.message); }
     syncChatRoom(next);
+    // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
+    // Written down before Media is asked, and a slow Media never holds the owner's answer (./recording-privacy).
+    if (visibility !== 'public') await require('./recording-privacy').narrowSoon(next);
     if (secret) next.unlisted_secret = secret;
     return next;
 }
