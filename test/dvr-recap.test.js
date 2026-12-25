@@ -496,7 +496,10 @@ assert.ok(read('public/js/stream-player.js').includes("new CustomEvent('ov-live:
     let gate = null;
     const scriptLoads = () => new Promise((resolve) => { gate = resolve; });
     let apiAnswers = {};
+    // The clip recorder's source watch (stream-player.js): leaving live pauses the rolling clip buffer.
+    let clipSuspends = 0;
     Object.assign(ctx, {
+        _clipSourceWatch: { suspend: () => { clipSuspends++; }, resume() {}, stop() {} },
         playerType: 'webrtc', player: null, Hls: FakeHls, Date, Promise,
         loadExternalScriptOnce: () => scriptLoads(),
         api: (p) => (p in apiAnswers ? apiAnswers[p]() : Promise.reject(new Error('no answer for ' + p))),
@@ -545,6 +548,7 @@ assert.ok(read('public/js/stream-player.js').includes("new CustomEvent('ov-live:
     assert.strictEqual(Math.round(api._dvrRecapWatchedMs()), Math.round(nowMs), 'at live, the watched moment is the live edge');
     await seek(100);
     assert.deepStrictEqual({ ...dvrState.playingFrom }, { src: H1, t: 100, vodId: 11 }, 'the player records the source it gave the video');
+    assert.strictEqual(clipSuspends, 1, 'leaving live pauses the live clip buffer');
     assert.strictEqual(api._dvrRecapWatchedMs(), S(110), 'rewound, the watched moment is the playhead: its recording\'s start (10 s) + 100 s');
     video.currentTime = 9999;
     assert.strictEqual(Math.round(api._dvrRecapWatchedMs()), Math.round(nowMs), 'never later than the verified live moment');
