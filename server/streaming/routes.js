@@ -455,7 +455,10 @@ async function channelPage(req, res) {
         const allSlots = await db.getManagedStreamsByUserId(channel.user_id) || [];
         const managedStreams = allSlots.filter((ms) => !ms.unlisted || ownAsk || db.unlistedSlotOpens(ms, slotRef, { byNumber: ownRead }));
         const hiddenSlots = new Set(allSlots.filter((ms) => !managedStreams.includes(ms)).map((ms) => Number(ms.id)));
-        const history = pollOnly ? [] : (await db.getStreamsByUserId(channel.user_id, 16).catch(() => [])).filter((s) => !hiddenSlots.has(Number(s.managed_stream_id)));
+        // Its last session and recent starts: never a private or unlisted agent stream's (it has its own page), nor a
+        // session kept unlisted after its hidden slot was deleted, but for the streamer's own ask.
+        const history = pollOnly ? [] : (await db.getStreamsByUserId(channel.user_id, 16).catch(() => []))
+            .filter((s) => !hiddenSlots.has(Number(s.managed_stream_id)) && (ownAsk || (!s.agent_hidden && !s.kept_unlisted)));
         const lastSession = history.find((s) => !s.is_live && s.ended_at);
         const lastVod = lastSession && vods.find((v) => Number(v.stream_id) === Number(lastSession.id));
 
@@ -1858,6 +1861,11 @@ router.get('/channel/:username/resolve/:ref', optionalAuth, async (req, res) => 
             && !db.unlistedSlotOpens(managed, ref)) {
             return res.status(404).json({ error: 'Managed stream not found' });
         }
+        // A private or unlisted agent stream's slot is its own page's (/agent/ags_…): its number tells nobody else its title.
+        if (managed.kind === 'agent' && await db.isSlotHidden(managed.id)
+            && !(req.user && (Number(req.user.id) === Number(managed.user_id) || require('../auth/permissions').isStaff(req.user)))) {
+            return res.status(404).json({ error: 'Managed stream not found' });
+        }
 
         // Find a live session linked to this managed stream
         const liveStreams = await db.getLiveStreamsByUserId(channel.user_id);
@@ -2390,6 +2398,8 @@ router.put('/managed/:id/pips', requireAuth, async (req, res) => {
             if (owner && owner.is_banned) return res.status(404).json({ error: 'That stream slot does not exist' });
             // Another account's unlisted slot (migration 0078): its number counts up, so it is as if there were none.
             if (owner && slot.unlisted) return res.status(404).json({ error: 'That stream slot does not exist' });
+            // So is another account's private or unlisted agent stream: its title and its stream are its own page's.
+            if (owner && await db.isSlotHidden(slot.id)) return res.status(404).json({ error: 'That stream slot does not exist' });
             if (Number(slot.is_nsfw) && !Number(ms.is_nsfw)) return res.status(400).json({ error: 'An 18+ stream can only be shown over another 18+ stream' });
             p.source_msid = src;
         }

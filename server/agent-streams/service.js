@@ -423,6 +423,13 @@ async function setVisibility(row, visibility) {
     // that said "live" with the title stayed until the daily refresh (as streaming/unlisted.js does for a slot).
     require('../media-proxy/hidden-streams').forget(row.user_id);
     try { await require('../events/search-documents').publish(row.user_id); } catch (e) { console.warn('[AgentStream] search:', e.message); }
+    // Made private or unlisted on air: the sites that heard "started" while it was public hear "ended" now, though it
+    // goes on (as streaming/unlisted.js does for a slot); a start never told is told no end (stream-events envelopeFor).
+    if (row.visibility === 'public' && visibility !== 'public') {
+        for (const s of await db.all('SELECT id FROM streams WHERE managed_stream_id = ? AND is_live = 1', [row.managed_stream_id])) {
+            try { await require('../events/stream-events').leave(s.id); } catch (e) { console.warn('[AgentStream] leave event:', e.message); }
+        }
+    }
     syncChatRoom(next);
     // What was recorded goes private with the stream; a stream made public never widens its recording (plan 319).
     // Written down before Media is asked, and a slow Media never holds the owner's answer (./recording-privacy).
