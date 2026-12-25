@@ -26,6 +26,18 @@ const SKIP_LOG_EVERY_MS = 5 * 60 * 1000;
 const STREAMER_QUIET_MS = 8000;   // after answering the streamer, hold ambient chatter briefly
 
 function clip(str, n) { return (str || '').toString().replace(/\s+/g, ' ').trim().slice(0, n); }
+const LOG_REASON_MAX = 300;   // database.addAiViewerLog keeps this much of a reason
+/**
+ * A director pass's receipt: its reason, then the pass's novelty counts and interval factor (plan card 68), so an
+ * operator can watch the backoff in the activity feed and the admin log before turning ai_viewers_novelty_backoff
+ * on. The reason is shortened so a long director note never cuts the counts off.
+ */
+function passReason(base, pass) {
+    if (!pass) return base;
+    const wait = pass.on ? `director waits ${pass.factor}x` : `backoff off, would wait ${pass.would}x`;
+    const counts = `novelty: ${pass.dropped} of ${pass.checked} line(s) not new, ${wait}`;
+    return `${clip(base, LOG_REASON_MAX - counts.length - 3)} · ${counts}`;
+}
 function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim(); }
 
 class AiViewersEngineV3 {
@@ -764,10 +776,11 @@ class AiViewersEngineV3 {
             w.stats.ticks++;
             if (!res) { await poster.log(w, { event: 'error', reason: 'director call failed or provider quiet' }); w.intents.unshift(...consumed.filter(i => !i.soft)); return; }
             w.stats.cost += res.cost || 0;
-            const accepted = await this._acceptPlan(w, res.plan, bots, consumed);
+            const receipt = {};
+            const accepted = await this._acceptPlan(w, res.plan, bots, consumed, receipt);
             if (!await this._stillOwned(w)) return;
             await poster.log(w, {
-                event: 'tick', reason: res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`),
+                event: 'tick', reason: passReason(res.plan.notes || (res.plan.skip ? 'director: skip' : `planned ${accepted} line(s)`), receipt.pass),
                 text: accepted ? res.plan.lines.slice(0, accepted).map(l => `${l.bot} to ${l.target}${l.reply_to ? '@' + l.reply_to : ''}`).join(', ') : null,
                 tokens_in: res.usage.input, tokens_cached: res.usage.cached, tokens_out: res.usage.output, cost_usd: res.cost, model: res.model,
             });
@@ -787,8 +800,11 @@ class AiViewersEngineV3 {
         if (Date.now() - w.lastSkipLogAt > SKIP_LOG_EVERY_MS) { w.lastSkipLogAt = Date.now(); await poster.log(w, { event: 'skip', reason }); }
     }
 
-    /** Validate + enqueue a plan. Returns the number of accepted lines. */
-    async _acceptPlan(w, plan, bots, consumed) {
+    /**
+     * Validate + enqueue a plan. Returns the number of accepted lines. When the plan reaches the scheduler as a
+     * director pass, receipt.pass gets that pass's own counts and factors (nothing for a skip or an empty plan).
+     */
+    async _acceptPlan(w, plan, bots, consumed, receipt = {}) {
         if (!plan || plan.skip || !plan.lines.length) return 0;
         const s = w.settings;
         const byName = new Map(bots.map(b => [b.username.toLowerCase(), b]));
@@ -822,6 +838,7 @@ class AiViewersEngineV3 {
         const passed = out.length || repeats;
         const accepted = passed ? w.scheduler.enqueue(out, { pass: true, repeats }) : [];
         const factor = passed ? w.scheduler.intervalFactor() : 1;
+        if (passed && w.scheduler.lastPass) receipt.pass = { ...w.scheduler.lastPass, factor, would: w.scheduler.backoffFactor(), on: w.noveltyBackoff === true };
         if (factor > 1 && w.scheduler.lastPassLowNovelty()) {
             const p = w.scheduler.lastPass;
             await poster.log(w, { event: 'info', reason: `${p.dropped} of ${p.checked} planned line(s) were not new; the director now waits ${factor}x longer` });
