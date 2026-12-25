@@ -405,6 +405,9 @@ async function channelPage(req, res) {
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
             clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
             aiClips = _rows(air, 'clips').filter(isAi); aiClipsTotal = air?.total ?? aiClips.length;
+            // For everyone but the owner and staff, an auto-clip follows its source recording as it is now (private,
+            // shared or deleted: not listed), as /moments and the server-drawn channel page decide it.
+            if (!canSeeHidden) aiClips = await require('../media-proxy/recording-shown').aiClipsShown(aiClips, { waitMs: 1500 });
             // Media only stores our numeric user ids — resolve clip creator names
             // locally so cards don't render "by Unknown". One query for every clipper (it was one per clip, in turn).
             const inList = (ids) => ids.map(() => '?').join(',');
