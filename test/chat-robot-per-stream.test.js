@@ -131,7 +131,8 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
 
     const ON = () => { process.env.LIVE_CHAT_STREAM_ROBOT = '1'; };
     const OFF = () => { delete process.env.LIVE_CHAT_STREAM_ROBOT; };
-    const WORDS = ['forward', 'button:2', 'button:drive'];
+    // head_up and button:lookleft are camera words (server/bot/chat-look.js): they follow the same robot and fail closed alike.
+    const WORDS = ['forward', 'button:2', 'button:drive', 'head_up', 'button:lookleft'];
     const nothingSent = async (body, why, reason = 'no_robot') => {
         for (const command of WORDS) {
             const { r, sent: s } = await only({ ...body, command });
@@ -175,6 +176,17 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
             const { r, sent: s } = await only({ stream_id: live.B, command: 'button:drive' });
             assert.strictEqual(r.body.result, 'join', JSON.stringify(r.body));
             assert.deepStrictEqual(s, [[SHRIMP, 'queue', 'join']]);
+        });
+
+        await check('switch on: a camera word points the head of that stream\'s robot only', async () => {
+            let { r, sent: s } = await only({ stream_id: live.B, command: 'head_up' });
+            assert.deepStrictEqual(r.body, { ok: true, result: 'ack' });
+            assert.deepStrictEqual(s, [[SHRIMP, 'actuator', { name: 'head', value: 1 }]], 'the game stream\'s robot, not the channel\'s');
+            ({ r, sent: s } = await only({ stream_id: live.B, command: 'button:lookleft' }));
+            assert.deepStrictEqual(r.body, { ok: true, result: 'ack' });
+            assert.deepStrictEqual(s, [[SHRIMP, 'stage', 'lookleft'], [SHRIMP, 'actuator', { name: 'pan', value: -1 }]], 'its stage first, then its head');
+            ({ sent: s } = await only({ stream_id: live.A, command: 'button:lookleft' }));
+            assert.deepStrictEqual(s, [[LOOI, 'stage', 'lookleft'], [LOOI, 'actuator', { name: 'pan', value: -1 }]], 'the other stream: the channel\'s robot');
         });
 
         await check('switch on: a slot robot the owner does not own sends nothing (fails closed)', async () => {
@@ -233,7 +245,9 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
                     for (const command of WORDS) {
                         const { r: res, sent: s } = await only({ stream_id: live.B, command });
                         assert.notStrictEqual(res.body.reason, 'no_robot', `the owner is its ${r}, ${command}: ${JSON.stringify(res.body)}`);
-                        assert.deepStrictEqual(s.map((x) => x[0]), [SHRIMP], `the owner is its ${r}, ${command}: SHRIMP takes it`);
+                        // A camera word that came as button:<word> asks SHRIMP's stage first, then points its head: two sends, both SHRIMP's.
+                        assert.ok(s.length > 0, `the owner is its ${r}, ${command}: something is sent`);
+                        assert.deepStrictEqual([...new Set(s.map((x) => x[0]))], [SHRIMP], `the owner is its ${r}, ${command}: SHRIMP takes it`);
                     }
                 }
                 assert.deepStrictEqual(askedRole[0], [SHRIMP, OWNER_SUBJECT], 'Bot asked the owner\'s role on the slot\'s robot');
