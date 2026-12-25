@@ -270,6 +270,129 @@ const run = (over = {}) => ({ id: 'run_01JAB2C3D4E5F6G7H8J9K0MNPA', status: 'suc
     assert.deepStrictEqual(inline, { data_url: 'data:image/jpeg;base64,AAAA', max_width: 768 });
     assert.strictEqual(await svc.imageInput('https://evil.example/x.png', { toVisionJpeg: async () => null }), null, 'other URLs are not forwarded');
 
+    // 7. AI-ROUTE-02: explain keeps AI's own status, code and words when there is no run to give, whatever they say,
+    //    and says when the work may still be running under its key (the Rundown picture job asks it again, uncounted).
+    script.next.push({ status: 429, headers: { 'Retry-After': '30' }, body: { code: 'quota.exceeded', detail: 'quota exceeded' } });
+    let ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-1', explain: true });
+    assert.deepStrictEqual([ex.status, ex.phase, ex.in_flight, ex.error.status, ex.error.code, ex.error.retry_after_seconds], ['unanswered', 'create', false, 429, 'quota.exceeded', 30]);
+    script.next.push({ status: 403, body: { code: 'policy.floor_refused', detail: '{"rule":"minors"}' } });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-2', explain: true });
+    assert.deepStrictEqual([ex.error.status, ex.error.code, ex.error.detail], [403, 'policy.floor_refused', '{"rule":"minors"}'], 'a typed refusal keeps its status and code');
+    // The run was made and its poll failed: the same work, still running, under its id.
+    script.next.push({ status: 202, body: { run: run({ status: 'running', output: null }) } });
+    script.next.push({ status: 500, body: { code: 'internal', detail: 'poll broke' } });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-3', waitMs: 5000, explain: true });
+    assert.deepStrictEqual([ex.id, ex.status, ex.phase, ex.in_flight, ex.error.status, ex.error.code], [run().id, 'unanswered', 'poll', true, 500, 'internal']);
+    // Nothing reached AI: no answer, nothing in flight.
+    const savedUrl = process.env.OV_AI_INTERNAL_URL;
+    process.env.OV_AI_INTERNAL_URL = 'http://127.0.0.1:1';
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-4', explain: true });
+    assert.deepStrictEqual([ex.status, ex.in_flight, ex.error.status, ex.error.code], ['unanswered', false, 0, 'ai.unreachable']);
+    // Without explain nothing changes for the other callers: still null.
+    assert.strictEqual(await svc.run('ai.image', { prompt: 'p' }), null);
+    process.env.OV_AI_INTERNAL_URL = savedUrl;
+    // Review C1: an answer that does not say what happened leaves the work possibly made under its key: in flight.
+    // A gateway's 5xx without AI's own code:
+    script.next.push({ status: 502, body: null });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-5', explain: true });
+    assert.deepStrictEqual([ex.status, ex.phase, ex.in_flight, ex.error.status], ['unanswered', 'create', true, 502], 'a gateway 5xx is not an answer');
+    // AI's own 5xx code is an answer: the run ended as it says.
+    script.next.push({ status: 503, body: { code: 'ai.resting', detail: 'resting' } });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-6', explain: true });
+    assert.deepStrictEqual([ex.in_flight, ex.error.code], [false, 'ai.resting']);
+    // A 2xx without a run in it:
+    script.next.push({ status: 200, body: { nothing: true } });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-7', explain: true });
+    assert.deepStrictEqual([ex.in_flight, ex.error.code], [true, 'run.missing'], 'an answer without its run may still have made it');
+    // AI's quota answer keeps its Retry-After from the body too.
+    script.next.push({ status: 429, body: { code: 'quota.exceeded', detail: 'quota exceeded', retry_after_seconds: 3600 } });
+    ex = await svc.run('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-8', explain: true });
+    assert.deepStrictEqual([ex.in_flight, ex.error.code, ex.error.retry_after_seconds], [false, 'quota.exceeded', 3600]);
+    // One request keeps both records (the merge with main's runOutcome): the per-call outcome the AI viewers' refusal
+    // wait reads, and explain's own failure, each with its own shape. Only a positive Retry-After is a hint (main's rule).
+    script.next.push({ status: 429, headers: { 'Retry-After': '45' }, body: { code: 'quota.exceeded', detail: 'quota exceeded' } });
+    let both = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-9', explain: true });
+    assert.deepStrictEqual(both.problem, { status: 429, code: 'quota.exceeded', retry_after_seconds: 45 }, 'runOutcome still gets its problem');
+    assert.deepStrictEqual([both.cancelled, both.run.status, both.run.in_flight, both.run.error.code, both.run.error.retry_after_seconds], [false, 'unanswered', false, 'quota.exceeded', 45]);
+    script.next.push({ status: 503, headers: { 'Retry-After': '-5' }, body: { code: 'ai.resting', detail: 'resting' } });
+    both = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-10', explain: true });
+    assert.deepStrictEqual([both.problem.code, both.problem.retry_after_seconds, both.run.error.code, both.run.error.retry_after_seconds], ['ai.resting', null, 'ai.resting', null], 'a negative Retry-After is no hint for either');
+    // explain next to prepareInput (the AI viewers' dispatch-time input, merged with AI-ROUTE-02): a withdrawn input
+    // sends nothing, is cancelled for runOutcome and says so for explain, never an uncertain run.missing in flight.
+    {
+        const before = calls.length;
+        let prepared = 0;
+        const withdrawn = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-11', explain: true, prepareInput: async () => { prepared++; return null; } });
+        assert.strictEqual(calls.length, before, 'a withdrawn input sends no request');
+        assert.deepStrictEqual([prepared, withdrawn.cancelled, withdrawn.problem], [1, true, null], 'a withdrawn input is cancelled, not a refusal');
+        assert.deepStrictEqual([withdrawn.run.status, withdrawn.run.in_flight, withdrawn.run.error.code, withdrawn.run.error.sent, withdrawn.run.error.uncertain], ['unanswered', false, 'ai.stopped', false, false], 'explain says nothing was sent');
+        // The input is built fresh on the 401 retry, and an answer's failure still fills both records.
+        script.next.push({ status: 401, body: { code: 'auth.invalid' } });
+        script.next.push({ status: 429, headers: { 'Retry-After': '20' }, body: { code: 'quota.exceeded', detail: 'quota exceeded' } });
+        const retried = await svc.runOutcome('ai.image', { prompt: 'p' }, { idempotencyKey: 'k-explain-12', explain: true, prepareInput: async () => ({ prompt: `fresh-${++prepared}` }) });
+        assert.deepStrictEqual(calls.slice(before).map((c) => c.body.input.prompt), ['fresh-2', 'fresh-3'], 'each send carries the input built right before it');
+        assert.deepStrictEqual(retried.problem, { status: 429, code: 'quota.exceeded', retry_after_seconds: 20 });
+        assert.deepStrictEqual([retried.cancelled, retried.run.error.code, retried.run.error.retry_after_seconds], [false, 'quota.exceeded', 20]);
+    }
+    // Which failed requests may have reached AI: only a connection never made sent nothing.
+    const cause = (code) => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(code), { code }) });
+    assert.strictEqual(svc.mayHaveSent(cause('ECONNREFUSED')), false);
+    assert.strictEqual(svc.mayHaveSent(cause('ENOTFOUND')), false);
+    assert.strictEqual(svc.mayHaveSent(cause('ECONNRESET')), true, 'a reset may come after the request went out');
+    assert.strictEqual(svc.mayHaveSent(cause('UND_ERR_SOCKET')), true);
+    assert.strictEqual(svc.mayHaveSent(new TypeError('fetch failed')), true, 'no cause is not proof nothing went out');
+    // A cost is what AI reported, never a missing number read as 0.
+    assert.deepStrictEqual([svc.reportedCost(0), svc.reportedCost('0.04'), svc.reportedCost(null), svc.reportedCost(undefined), svc.reportedCost('x'), svc.reportedCost(-1)], [0, 0.04, null, null, null, null]);
+    {
+        // The image route: a request that timed out, and AI's answer for a run still running after its wait, are in flight.
+        const principal = require('../server/net/network-principal');
+        const origHeaders = principal.serviceHeaders;
+        const origFetch = global.fetch;
+        principal.serviceHeaders = async () => ({ Authorization: 'Bearer test' });
+        try {
+            global.fetch = async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+            let im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-1' });
+            assert.deepStrictEqual([im.ok, im.status, im.code, im.in_flight], [false, 0, 'ai.timeout', true], 'a timed-out ask may still be running');
+            global.fetch = async () => { throw cause('ECONNREFUSED'); };
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2' });
+            assert.deepStrictEqual([im.code, im.in_flight], ['ai.unreachable', false], 'a connection never made sent nothing');
+            // Review C1: a connection that broke after it was made may have sent the ask: in flight, the key kept.
+            global.fetch = async () => { throw cause('ECONNRESET'); };
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2b' });
+            assert.deepStrictEqual([im.code, im.in_flight], ['ai.connection_lost', true]);
+            global.fetch = async () => { throw new TypeError('fetch failed'); };
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2c' });
+            assert.deepStrictEqual([im.code, im.in_flight], ['ai.connection_lost', true], 'unknown is never read as nothing sent');
+            global.fetch = origFetch;
+            // A gateway's 5xx (no AI code) and a 2xx that cannot be read are in flight too: the same key gets the run back.
+            script.next.push({ status: 502, body: null });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2d' });
+            assert.deepStrictEqual([im.status, im.in_flight], [502, true]);
+            script.next.push({ status: 200, body: { id: 'x' } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2e' });
+            assert.deepStrictEqual([im.ok, im.status, im.in_flight], [false, 200, true], 'a 2xx without its images was made, and may be paid');
+            // Review C2: a picture whose answer reports no cost says so; a reported 0 is a measured 0.
+            script.next.push({ status: 200, body: { id: 'img_1', data: [{ b64_json: 'AAAA' }], x_openvibe: { run_id: 'run_img_1' } } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2f' });
+            assert.deepStrictEqual([im.ok, im.cost_usd, im.cost_measured, im.run_id], [true, 0, false, 'run_img_1'], 'no cost reported is not a free picture');
+            script.next.push({ status: 200, body: { id: 'img_2', data: [{ b64_json: 'AAAA' }], x_openvibe: { run_id: 'run_img_2', cost_usd: 0 } } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2g' });
+            assert.deepStrictEqual([im.cost_usd, im.cost_measured], [0, true]);
+            script.next.push({ status: 200, body: { id: 'img_3', data: [{}], x_openvibe: { run_id: 'run_img_3', cost_usd: 0.03 } } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-2h' });
+            assert.deepStrictEqual([im.ok, im.code, im.cost_usd, im.cost_measured, im.ran], [false, 'output.invalid', 0.03, true, true], 'a run with no picture keeps what it cost');
+            script.next.push({ status: 503, body: { error: { message: 'Image provider unavailable', code: 'run.failed' } } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-3' });
+            assert.deepStrictEqual([im.status, im.code, im.in_flight], [503, 'run.failed', true]);
+            script.next.push({ status: 503, body: { error: { message: 'Your request was rejected by the safety system.', code: 'provider.http' } } });
+            im = await svc.image({ prompt: 'p', idempotencyKey: 'k-img-4' });
+            assert.deepStrictEqual([im.status, im.code, im.in_flight], [503, 'provider.http', false], 'an ended run keeps its status and code');
+        } finally {
+            global.fetch = origFetch;
+            principal.serviceHeaders = origHeaders;
+        }
+    }
+
     network.close();
     ai.close();
     console.log('ai service client: all checks passed');
