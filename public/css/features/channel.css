@@ -1478,6 +1478,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 .ch-social-livethumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .ch-social-livethumb span { position: absolute; right: 8px; bottom: 8px; font-size: .75rem; font-weight: 800; padding: 2px 7px; border-radius: 5px; background: rgba(0,0,0,.72); color: #fff; }
 .ch-social-livetitle { margin: 0; font-size: 0.82rem; font-weight: 700; }
+/* A live card with no cover (none yet, or it failed to load): the viewer count on its own line (channel-socials.js fill). */
+.ch-social-livemeta { margin: 0; font-size: .75rem; font-weight: 800; color: var(--text-secondary); }
+.ch-social-livemeta i { color: var(--sc); }
 .ch-social-items { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .ch-social-items a { display: flex; gap: 8px; align-items: flex-start; padding: 7px 8px; border-radius: 9px; background: var(--bg-secondary); color: var(--text-secondary); text-decoration: none; font-size: 0.8rem; line-height: 1.4; }
 .ch-social-items a:hover { color: var(--text-primary); }
@@ -1511,6 +1514,7 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     border: 1px solid color-mix(in srgb, var(--r) 55%, transparent); color: var(--text-secondary); font-size: .78rem; font-weight: 800;
     transition: transform var(--ov-dur-2, .15s) var(--ov-ease-out, ease), border-color var(--ov-dur-2, .15s); }
 .ch-social-tile img { width: 72%; height: 72%; object-fit: contain; display: block; }
+.ch-social-tile .ch-social-tile-emoji { font-size: 1.6em; line-height: 1; }
 .ch-social-tile:hover, .ch-social-tile:focus-visible { transform: translateY(calc(-2px * var(--ov-move, 1))); border-color: var(--r); }
 .ch-social-tile[data-rarity="uncommon"] { --r: #22c55e; }
 .ch-social-tile[data-rarity="rare"] { --r: #3b82f6; }
@@ -1618,6 +1622,14 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 .ch-about-card-title { font-size: 0.88rem; font-weight: 650; line-height: 1.3; color: var(--text-primary);
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .ch-about-card-meta { font-size: 0.75rem; color: var(--text-muted); }
+.ch-about-card-thumbwrap { display: block; text-decoration: none; color: inherit; }
+.ch-about-parts { display: flex; flex-direction: column; border-top: 1px solid var(--border); margin-top: 2px; }
+.ch-about-part { display: flex; align-items: center; gap: 8px; padding: 5px 2px; min-height: 44px; box-sizing: border-box; font-size: 0.78rem; color: var(--text-secondary);
+    text-decoration: none; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
+.ch-about-part:last-child { border-bottom: 0; }
+.ch-about-part:hover { color: var(--text-primary); }
+.ch-about-part-n { font-weight: 700; color: var(--text-muted); flex: none; }
+.ch-about-part-d { margin-left: auto; color: var(--text-muted); flex: none; font-variant-numeric: tabular-nums; }
 
 /* The channel page ends where its content ends: a full-viewport minimum left a screen of empty space above the footer
    whenever the open tab was short. */
@@ -2514,7 +2526,7 @@ html[data-ov-motion="off"] #page-channel .ch-rec-dot { animation: none; }
 #page-channel .ch-ib .ch-ib-caret { display: none; font-size: .75rem; opacity: .7; }
 @media (min-width: 760px) {
     #page-channel .ch-ib:has(.ch-ib-t, .sel-all-label) { display: inline-flex; width: auto; padding: 0 12px 0 10px; font-size: .82rem; font-weight: 650; }
-    #page-channel .ch-ib .ch-ib-t, #page-channel .ch-ib .sel-all-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; max-width: 16ch; text-overflow: ellipsis; white-space: nowrap; }
+    #page-channel .ch-ib .ch-ib-t, #page-channel .ch-ib .sel-all-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; max-width: 24ch; text-overflow: ellipsis; white-space: nowrap; }
     #page-channel .ch-ib .ch-ib-t { overflow: hidden; }
     #page-channel .ch-ib-pick .ch-ib-caret { display: inline-block; margin-left: -1px; }
     #page-channel .ch-ib-pick.is-on::after { top: 5px; right: 5px; }
@@ -2813,42 +2825,61 @@ html[data-ov-motion="off"] #page-channel.ch-is-live.ch-bot-activity .stream-layo
 html[data-ov-motion=off] #page-channel :is(.ch-fab, .ch-chat-reopen, .ch-fab-face, .ch-fab-talk > b, .mobile-chat-badge) { animation: none; }
 .rs-lite #page-channel :is(.ch-fab-face, .ch-fab-talk > b) { animation: none; }
 
-/* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights. */
+/* While you were away return recap (plan-dvr §5): a compact overlay of the missed highlights, in the theme's colours
+   (light and dark), with 44 px buttons on touch. It sits above the player's bar: the DVR bar's press row (50 px with
+   its highlight steps, 54 px on touch) over the controls (54 px), measured in Chrome (test/dvr-recap-chrome.test.js).
+   Over it, it took the presses meant for the bar (on a phone the whole bar), so the viewer could not seek to take the
+   player back from the reel. */
 .dvr-recap {
     position: absolute;
     left: 12px;
-    bottom: 64px;
+    bottom: 112px;
     z-index: 15;
     max-width: min(420px, calc(100% - 24px));
     padding: 10px 12px;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(10, 15, 28, 0.9);
-    color: #e6edf7;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-card) 92%, transparent);
+    color: var(--text-primary);
     font-size: 0.82rem;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+    box-shadow: var(--shadow-lg);
     -webkit-backdrop-filter: blur(8px);
     backdrop-filter: blur(8px);
 }
 .dvr-recap[hidden] { display: none; }
 .dvr-recap-title { margin: 0 0 2px; font-size: 0.88rem; font-weight: 700; }
-.dvr-recap-sub { margin: 0 0 8px; color: #b6c4da; font-size: 0.76rem; }
+.dvr-recap-sub { margin: 0 0 8px; color: var(--text-secondary); font-size: 0.76rem; }
 .dvr-recap-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .dvr-recap-actions button {
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border: 1px solid var(--border);
     border-radius: 999px;
     padding: 5px 10px;
-    background: rgba(255, 255, 255, 0.08);
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
     color: inherit;
     font: inherit;
     font-weight: 600;
     cursor: pointer;
 }
-.dvr-recap-actions button:hover { background: rgba(255, 255, 255, 0.16); }
-.dvr-recap-actions button:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+.dvr-recap-actions button:hover { background: var(--bg-hover); }
+.dvr-recap-actions button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .dvr-recap-actions button:disabled { opacity: 0.65; cursor: default; }
-.dvr-recap-actions .dvr-recap-primary { background: #3b82f6; border-color: #3b82f6; }
-.dvr-recap-actions .dvr-recap-primary:hover { background: #2563eb; }
+/* The filled button's pair that reads at 4.5:1 in every theme (white on --accent is 3.68:1 in the default Vibe);
+   its hover darkens, which keeps the label at 5.4:1 or better. */
+.dvr-recap-actions .dvr-recap-primary { background: var(--accent-strong, var(--accent)); border-color: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, var(--on-accent)); }
+.dvr-recap-actions .dvr-recap-primary:hover { background: color-mix(in srgb, var(--accent-strong, var(--accent)) 88%, black); }
+@media (pointer: coarse) { .dvr-recap-actions button { min-height: 44px; padding: 8px 16px; } }
 @media (max-width: 480px) {
-    .dvr-recap { left: 8px; right: 8px; bottom: 54px; max-width: none; padding: 9px 10px; }
+    /* A phone's 16:9 player is 211 px tall at 375 px wide and 180 px at 320, 108 px of it the bar: the panel keeps
+       one line of status (it says what the recap is; the panel's label names it) over its buttons. */
+    .dvr-recap { left: 8px; right: 8px; bottom: 114px; max-width: none; padding: 7px 10px; }
+    .dvr-recap-title { display: none; }
+    .dvr-recap-sub { margin-bottom: 5px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dvr-recap-actions button { flex: 1 1 0; }
+}
+@media (max-width: 359px) {
+    /* 72 px above the bar: the status line and the buttons share one row. */
+    .dvr-recap { display: flex; align-items: center; gap: 8px; }
+    .dvr-recap-sub { flex: 1 1 auto; min-width: 0; margin: 0; }
+    .dvr-recap-actions { flex: none; flex-wrap: nowrap; }
+    .dvr-recap-actions button { flex: none; padding: 8px 12px; }
 }
