@@ -2753,6 +2753,15 @@ router.get('/:id', optionalAuth, async (req, res) => {
 
         // The owner's fresh studio session needs the last device to emit a switch card on another device.
         if (req.user && Number(req.user.id) === Number(stream.user_id)) await attachBroadcastDevice(stream);
+        // An unlisted or non-public agent stream's picture goes to its streamer and staff only (db.picturePublic, the
+        // rule /api/thumbnails keeps): to anyone else the answer leaves thumbnail_url out, and it is never cached. Read
+        // here, after every wait above; a lookup that fails leaves it out too.
+        let gate = null;
+        try { gate = await db.getStreamPictureGate(stream.id); } catch { gate = null; }
+        if (!db.picturePublic(gate)) {
+            res.set('Cache-Control', 'private, no-store');
+            if (!(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)))) delete stream.thumbnail_url;
+        }
         res.json({ stream });
     } catch (err) {
         console.error('[Streams] Get error:', err.message);
