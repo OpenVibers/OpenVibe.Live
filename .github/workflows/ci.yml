@@ -12,6 +12,7 @@ jobs:
     with:
       syntax-dirs: server scripts public/js
       contracts-service: live
+      test: OV_REQUIRE_MINI_CHAT_BROWSER=1 npm test
       # These regressions must run rather than skip missing tools (private-frames-stay: no frame of a private
       # recording reaches an outside AI provider, on a real ffmpeg).
       extra: |
