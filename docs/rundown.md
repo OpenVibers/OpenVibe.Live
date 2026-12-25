@@ -63,7 +63,7 @@ delete, an episode or recording made non-public (the Share sheet, "Apply to all 
 Live's own VOD pages, a recording Media's ready event seeds private) and a deleted VOD each drop the Rundown pages
 rendered for anonymous readers, and once more when the change commits if it was made inside a transaction, so none keeps
 the words in its description; a page read while one of those landed is read again, and never
-kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control private; the first page no-store),
+kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control `private, max-age=0, must-revalidate`; the first page no-store),
 since only Live can drop its copy at once. A finished row keeps no input, and goes with its topic.
 
 ## What is kept, and what never is
@@ -79,7 +79,7 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 - **Kind, not cruel.** The prompts forbid mocking anyone's race, religion, sexuality, gender or disability, sexual content about anyone, threats and self-harm jokes. Describing people is fine (2026-10-31). Swearing is fine.
 - **Names and pronouns.** Names are written exactly as given, and people are called by their name or "they".
 - **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`); an answer the AI was still writing when they opted out is dropped, and a take stored after the opt-out is stored `out`. Coming back restores it, never anything staff took down.
-- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic). Hiding an episode hides its takes too (a topic page written from one is cleared, and a take the desk stores later for that stream is stored hidden). No page, list or topic page shows an item whose streamer keeps themself out or whose episode staff hid, whatever the item's own status: that covers a take stored `live` while the opt-out or the hide landed, and takes of episodes hidden before this rule.
+- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic). Hiding an episode hides its takes too (a topic page written from one is cleared, and a take the desk stores later for that stream is stored hidden). No page, list or topic page shows an item whose streamer keeps themself out or whose episode staff hid, whatever the item's own status: that covers a take stored `live` while the opt-out or the hide landed, and takes of episodes hidden before this rule. A hidden episode's takes leave the day page and its summaries with it, for everyone.
 
 ## Pictures
 
@@ -221,7 +221,20 @@ The streamer can delete their own items. Each delete asks first, in the page (a 
 | **All my Rundown** | **Delete my Rundown** in Your Rundown | every take and episode of theirs, and the after-show reports, plus an offer to also "Keep me out" from now on (`keep_out`) |
 
 - **Deleted is deleted.** The rows are removed, not hidden. Topics recount and a topic left with nothing is removed, its page cleared. The sharing row goes with the episode.
-- **The receipt:** "Deleted 1 episode and 12 takes".
+- **The day's summaries go too.** "Today's rundown" card and the day's cited summary are stored per day, and each
+  lists every take it was written from (`take_ids`, `source_ids`). One is stored and served only while all of those
+  takes are still public, so a take deleted (or made private) while the AI was writing leaves nothing behind,
+  whichever finished first. A delete marks each day of its takes before the rows go and again after, then drops a summary that read a
+  deleted take (or one from before summaries listed their takes); one that never read it stays, and so does a clean
+  one written meanwhile. If that clean-up fails, the delete still succeeds, the summary is not served, and the day's
+  mark stays until the Today job's next check (every 5 minutes) finishes it; a deleted VOD whose write-up could not be
+  dropped is retried the same way. Today's card is written again at the next check from what is left; a past day keeps
+  no card (`server/rundown/today.js` `markWithdrawn`, `forgetTakes`, `retryPending`).
+- **No stale copies.** A delete empties the cached Rundown pages at once, and so does every other withdrawal (staff
+  hiding, an opt-out, a recording made private, an episode's audience changed from My Rundown or the Share sheet). No other cache may keep a copy without
+  asking again: the other Rundown pages say `Cache-Control: private, max-age=0, must-revalidate`, and `/rundown` itself and
+  `GET /api/rundown/day/:date` say `no-store`.
+- **The receipt:** "Deleted 1 episode and 12 takes", and "…, and cleared the summary of 1 day" when a summary went.
 - **The VOD stays.** Deleting a write-up never touches the recording.
 - **The desk does not write that stream up again** unless the streamer asks: `POST /api/rundown/restore` ("Write this stream up again") lets the desk read that stream once more.
 - **Staff hiding** (`status 'hidden'`) stays as it is, for moderation.
@@ -260,13 +273,14 @@ workflow from up to 30 of the day's takes (sampled across the day when there are
 The job checks every 5 minutes, writes the first card once the day has a visible take, and after that rewrites
 it at most every 30 minutes and only when a take newer than the stored card has arrived; it starts nothing under
 `LIVE_DRILL`. The stored words go through the same public-text filter as the rest of the Rundown and a card that
-fails the explicit-content check is never stored or served. `null` means no card yet (too few takes, AI off, or the
-job has not run). The page's server render shows the same card (kit markup, `server/rundown/today.js:ssrHtml`).
+fails the explicit-content check is never stored or served, nor is one whose takes are not all still public (see
+Deleting). `null` means no card yet (too few takes, AI off, or the job has not run). The page's server render shows the same card (kit markup, `server/rundown/today.js:ssrHtml`).
 
 The older `summary` (sentences with citations) is owner-switch controlled by the owner-only site setting
-`ai_rundown_day_summary_enabled` (default off), is cached per UTC day, refreshes at most hourly while that day is
+`ai_rundown_day_summary_enabled` (default off), is written from the day's public takes only (it is cached once for
+everyone), is cached per UTC day while every take it read is still public, refreshes at most hourly while that day is
 live and remains fixed after it ends. Days with fewer than three visible takes return `summary.status:
-"too_few_takes"`. Each generated sentence carries `take_ids`; sentences without valid take citations or which fail
+"too_few_takes"`. Each generated sentence carries `take_ids`, each one of the (at most 30) takes the model read and `source_ids` lists; sentences without valid take citations or which fail
 the existing explicit-content check are omitted; each sentence also includes `channel_ids` for channel links. When
 `today` is ready the page draws that card in place of the sentences; the sentences remain as the fallback.
 
