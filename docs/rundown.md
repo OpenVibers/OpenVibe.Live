@@ -41,8 +41,30 @@ at the door is the ordinary call at once. A topic with an open batch is not due 
 take, an episode, all of a streamer's Rundown or a VOD cancels the kept work of the topics it touched (its input blanked
 at once); the next tick asks AI to cancel the run (a run not yet handed to a provider is never charged), meters it only
 if it was charged anyway, and never applies it or sends it again. An answer written from a take that is gone since (by
-any path) is dropped, and the page is written again from what is left. A finished row keeps no input, and goes with its
-topic.
+any path), that staff hid, whose streamer keeps themself out, or whose episode or recording is no longer Everyone, is
+dropped and never sent again as a fallback; every run POST (the batch ask, the ordinary call after a refused batch, the
+fallback) and its one 401 retry asks first, so a take withdrawn while a POST was out is not sent by the next one. The
+page is written again from what is left. Hiding a take or keeping yourself out also cancels the topic's kept work and
+clears its page, as a delete does; the topic is then due again from the takes left. A page is shown only while every
+take it was written from is still Everyone, so an episode or recording made non-public after its page was written takes
+the page down at once (the topic and its public takes stay). A streamer who keeps themself out while the desk writes
+their stream keeps nothing: no take, no episode, no announcement (asked again right before the title goes to global
+chat). Only an episode everyone may read is announced: its own setting (the streamer's default audience until its share
+is registered, so a fresh "Only me" episode never is) and its recording's, asked of Media itself, fresh, right before
+every announcement, since a recording made private a moment ago may have its event still on the way (private, unknown or
+Media unreachable: not announced). A page's text and its record of the takes it was written from change together, in one transaction; a rewrite
+that brings no page only marks its takes handled, so a page with no record stays shown only while every take on its
+topic is public. Records saved before 12-23 (when a failed rewrite could leave the old page under the record of the takes
+it had just sent) are all marked handled and unknown by migration 0077, so those pages follow the same rule until the
+desk writes them again. A search matches a topic against its page's words only while that page is shown, and against
+its name alone otherwise: the text is chosen before the match, so a negated word ("-word") cannot leave a topic out by
+words nobody may read either. A hide, an opt-out, a
+delete, an episode or recording made non-public (the Share sheet, "Apply to all my existing episodes", Media's event,
+Live's own VOD pages, a recording Media's ready event seeds private) and a deleted VOD each drop the Rundown pages
+rendered for anonymous readers, and once more when the change commits if it was made inside a transaction, so none keeps
+the words in its description; a page read while one of those landed is read again, and never
+kept. No shared cache may keep a Rundown page or its Markdown twin (Cache-Control private; the first page no-store),
+since only Live can drop its copy at once. A finished row keeps no input, and goes with its topic.
 
 ## What is kept, and what never is
 
@@ -56,8 +78,8 @@ Speech-to-text hears a stream's whole audio track. On 2026-10-18 the Arena's "qu
 - **Nothing that places a person.** The prompts forbid writing or quoting where anyone is, lives or will be (named places, events, schools, towns, time zones), their school, workplace or family. After the AI, `filters.privateDetail` drops any segment, quote, quip, episode text or topic page that names a time zone, a school, a street address, a phone number or an email address. When someone seems to be under 18, the desk is kind: no roasting and nothing about school.
 - **Kind, not cruel.** The prompts forbid mocking anyone's race, religion, sexuality, gender or disability, sexual content about anyone, threats and self-harm jokes. Describing people is fine (2026-10-31). Swearing is fine.
 - **Names and pronouns.** Names are written exactly as given, and people are called by their name or "they".
-- **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`). Coming back restores it, never anything staff took down.
-- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic).
+- **Opting out.** A streamer can keep themselves out ("Keep me out of The Rundown" on their page, `PUT /api/rundown/opt-out`; the Arena's opt-outs carry over). The desk stops reading their streams, and what was written about them is set aside (status `out`); an answer the AI was still writing when they opted out is dropped, and a take stored after the opt-out is stored `out`. Coming back restores it, never anything staff took down.
+- **Staff** take an item down with `POST /api/rundown/hide {type, id}` (segment, episode or topic). Hiding an episode hides its takes too (a topic page written from one is cleared, and a take the desk stores later for that stream is stored hidden). No page, list or topic page shows an item whose streamer keeps themself out or whose episode staff hid, whatever the item's own status: that covers a take stored `live` while the opt-out or the hide landed, and takes of episodes hidden before this rule.
 
 ## Pictures
 
@@ -87,16 +109,51 @@ the feed; until it exists (or when it is refused) the card has no picture rather
   it writes an episode; a second write never makes a second picture, and an episode deleted with its write-up takes
   its row with it.
 - **Due-based, not a loop.** `server/rundown/pictures.js` runs every minute and claims at most one due row. A network
-  failure waits 15 minutes, then 30, 60, 120 and is final after four attempts; the same `Idempotency-Key` is reused
-  while a picture is retried, so a storage failure never pays the provider twice. A provider's safety refusal is
-  final at once. A worker that dies after claiming a row releases it after five minutes.
-- **The month's cap.** `rundown_picture_monthly_cap_usd` is checked before each request against the USD that finished
-  pictures cost this UTC month; a cap that is reached leaves the row pending until the next month. The cap is also
-  sent as the run's ceiling, so the provider cannot be asked for more than is left.
+  failure waits 15 minutes, then 30, 60, 120 and is final after four attempts. A worker that dies after claiming a row
+  releases it after five minutes.
+- **What a failure means** is read from its code and HTTP status first and its words last, and the row's error keeps
+  both (`… [policy.floor_refused 503]`). A refusal by code (`policy.floor_refused`, OpenAI's `moderation_blocked` …) or
+  a provider's safety refusal is final at once and is never asked of another route. Waits are not tries: the month's
+  cap, a daily allowance (the next UTC day; AI's `image.daily_cap` too), any other spent allowance or rate limit (its
+  `Retry-After`, or 15 minutes; AI's windowed `429 quota.exceeded` is one of these, not the month's cap), another
+  picture's ask still open under the cap (two minutes) and work still running.
+- **One key per piece of work** (migration `0083`). Each new ask gets a new `Idempotency-Key`; the row keeps it only
+  while that work is not over. Work whose end is not known is in flight: a run still running after its wait, a poll
+  that failed, a request that timed out or whose connection broke after it was made, a gateway's 5xx without AI's own
+  code, a 2xx that cannot be read, an exception after the ask went out. Only an answer that says what happened, or a
+  connection that was never made, is not. In-flight work is asked again with the same key two minutes later,
+  uncounted, for up to an hour; after that each ask is a counted try, but still under the same key: one run per key,
+  so asking again can only find the work, never buy a second one. A picture that was paid for but not stored is asked
+  again under its key too, so it is never bought twice. A key whose work ended (refused, failed, unanswered) is never
+  asked again: OpenVibe.AI keeps a run per key for good, failed ones too.
+  Each claim carries a token every write checks, so a result that comes back after an owner's remake or a desk rewrite
+  never lands on the newer row; a remake while work is still running answers 409 until it ends.
+- **The month's cap.** Live's own ledger is the cap's only authority: OpenVibe.AI binds `max_cost_usd` only to a
+  Balance hold, and a Live service run has no payer, so nothing on AI's side stops a run at what is left.
+  `rundown_picture_charges` has one row per piece of work (its idempotency key, the named ask and the network route's
+  together), written before the ask goes out, under one lock: `open` at what is left of the cap (its `ceiling_usd`,
+  also sent as `max_cost_usd` to the chosen model and to the network route alike, and again unchanged on every replay).
+  Under a cap only one ask is open at a time, so no two workers or processes spend the same remainder, and the cap can
+  be passed only by the one ask that was open when it was reached. When the work ends the row becomes `measured`:
+  what AI reported it cost (a picture's `cost_usd`, a run that ended without a picture but reported a cost, 0 for an
+  ask AI refused or failed, whose routes charge no failed run). A picture made with no cost reported, and work given
+  up on before its end was known (the row failed, remade or deleted, its art out of tries), becomes `unmeasured` and
+  stays counted at its ceiling; a later reported cost replaces that once. The month counts all three, so a picture
+  whose storing failed, or a row later remade or deleted, still counts, and a replay is never counted twice. A cap that
+  is reached leaves the row pending (or a picture waiting for its art) until the next month without using a try; the
+  row's own work in flight is still asked again, under its key and ceiling. What the previous release adds to a done
+  row's cost during a deploy (it books no charge) counts too: the row's cost over its stream's measured charges.
+- **Words taken back are not sent.** Right before each ask (under the ledger's lock, and again before the network
+  route after a named ask failed) the job checks that the episode is still live (not deleted, taken down by staff or
+  kept out by its streamer) and the row still its claim's; if not, nothing is sent and the row fails as gone (at once,
+  or on its next turn).
 - **AI and Media.** The image is asked for through OpenVibe.AI's Exchange-compatible `POST /v1/images/generations`
   (model, size, `Idempotency-Key`), which routes the model the owner chose. When that route is not configured on the
   network yet, the job falls back once to the ordinary `ai.image` workflow; a later `AI_IMAGE_MODEL` turns it on
-  without a Live deploy. The answer is resized and cropped to 1200×630 and uploaded through Live's Media client as the
+  without a Live deploy. A picture that route did not make has the route's own reason as its error: a refusal is final,
+  a daily allowance or cap is waited out, and an answer from the test stub or with no image is not a picture. A picture
+  made after the chosen model failed records the route's model, or `auto (the network route)`, never the chosen model.
+  The answer is resized and cropped to 1200×630 and uploaded through Live's Media client as the
   streamer's file. `GET /api/rundown/streams` carries the result as `episode.picture_url` (null until it exists).
 - **Where it shows.** Every episode card (the front page, its episodes view, the streamer's page, "More from") and
   the top of the episode page draw `picture_url`, and only it: a stream thumbnail or the streamer's face is never
@@ -110,7 +167,7 @@ Live's API, owner-only:
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/api/admin/rundown` | `settings`, this month's `spend` (`usd`, `cap_usd`, `remaining_usd`, `pictures`) and the recent pictures with their status, cost and error |
+| GET | `/api/admin/rundown` | `settings`, this month's `spend` (`usd`, `cap_usd`, `remaining_usd`, `pictures`, and of `usd`: `measured_usd`, `open_usd`, `unmeasured_usd`) and the recent pictures with their status, cost and error |
 | PUT | `/api/admin/rundown/settings` | `{settings: {enabled, model, size, style, monthly_cap_usd}}`; validated before one configuration revision is written; an empty cap means no cap |
 | POST | `/api/admin/rundown/episodes/:streamId/remake` | "Remake this episode's picture": a fresh attempt (a refusal is re-judged), started at once in the background |
 
@@ -120,7 +177,7 @@ A streamer decides who sees their Rundown with the same Share sheet the rest of 
 
 - **One setting per episode, not per take.** An episode is registered in the sharing system when the desk writes it up (`kind rundown-episode`, service `live`, the stream id as its resource), and its Share sheet changes it afterwards. **A segment follows its episode:** the pages read the episode's setting, never a second one. The share row goes when the episode is deleted (see [Deleting](#deleting)).
 - **The default** is in **Your Rundown**, the box at the top of the streamer's own Rundown page (`/rundown/<username>#mine`; the line under the Rundown's title links to it when signed in) (`GET|PUT /api/rundown/settings`, `server/rundown/settings.js`): Everyone until the streamer changes it. It applies to the write-ups made from then on. **Apply…** beside it (one confirmation) moves every live episode the streamer already has to the chosen audience, through the sharing system's own update; an episode that already has its own setting keeps it until they ask for that. Specific people is never applied in bulk: it needs a list per episode, and the Share sheet stays the place for it.
-- **Each episode has its own Share sheet.** That is the only place its setting is changed (`/api/v1/<kind>/<id>/share`, the network's own share API, `server/rundown/sharing.js` and `shareRouterFor` in `server/index.js`); there is no second Rundown-only control. On their own episode the streamer sees **Who sees it** (and, when the recording is stricter, that the episode follows it and where to change that), **Share** and **Delete episode**; the episode and streamer reads answer `mine`, so these never wait for the page's signed-in state. An episode written up before the sharing system had no share row, so its owner's first visit registers it as Everyone, which it already was.
+- **Each episode has its own Share sheet.** That is the only place its setting is changed (`/api/v1/<kind>/<id>/share`, the network's own share API, `server/rundown/sharing.js` and `shareRouterFor` in `server/index.js`); there is no second Rundown-only control. On their own episode the streamer sees **Who sees it** (and, when the recording is stricter, that the episode follows it and where to change that), **Share** and **Delete episode**; the episode and streamer reads answer `mine`, so these never wait for the page's signed-in state. An episode with no share row (written up before the sharing system, or its registration failed) has its streamer's default audience everywhere it is read, never Everyone by default, and its owner's first visit registers it with that audience, which it already had.
 - **Keep me out** stays and is stronger: it means Only me for everything and no new write-ups at all while it is on. Coming back restores the write-ups, never anything staff took down.
 - **The streamer sees all their own items everywhere**, each non-public one marked with a small chip ("Only me", "Link", "3 people").
 - **A take that names another streamer** never reaches that streamer's page and never notifies them while it is not Everyone.
@@ -132,6 +189,7 @@ The pages that put many people's items together show Everyone items and nothing 
 - the front page and stream by stream, the topics index, topic pages, trending, who's been talking, the streamer list, and the "more from the streamer" on an episode page;
 - the counts ("789 takes", "4 streamers") count Everyone items only;
 - a topic whose takes are all non-public disappears from those pages, and its page answers 404;
+- a topic's page (headline and summary) is written from its Everyone takes only: a take of a non-public episode or recording, or of a streamer who keeps themself out, is never sent to AI for it (a topic with none left has no page);
 - **the after-show report follows the same setting** (`/recap/:streamId`, `server/recap/routes.js`): a list of reports shows Everyone ones plus the streamer's own, and `GET /api/recap/:streamId` answers 404 to a reader the episode is not shared with.
 
 Who may open one episode: Everyone and Anyone with the link are open to anybody; Specific people is the people on the list; Only me is the streamer.
@@ -148,6 +206,7 @@ An episode is the write-up of one stream, and its VOD is that same stream. They 
   - Live's own VOD pages apply it in the same request (`server/media-proxy/vods.js`, including bulk);
   - a change made elsewhere (MediaHub, openvibe.video) arrives as Media's `media.object.visibility_changed` event (`server/media-proxy/outcomes.js`);
   - until that event lands, the episode page re-checks through `media-client` when it is opened, cached 60 s.
+- **A stream recorded in parts** has one VOD audience, the strictest of the parts its takes came from (as Media closes a recording when any part is not public). A re-check asks Media about every part; one part's change tightens it at once but never widens it alone: a widening keeps the stricter audience and asks Media about every part. A person taken off one part's list loses access at once, even when Media cannot be asked about the others; a person added waits until every part says so. When only some parts answer, their answers still tighten what is kept (a part that says Specific people is never read as Everyone) and never widen it, and the episode page claims no fresh read. A re-check that another change overtook while Media was asked only tightens too.
 - **Media's words** map onto the four: `public` → Everyone, `unlisted` → Anyone with the link, `private` → Only me. Media has no Specific people, so a VOD's people list is Live's own, and the two lists are intersected.
 - **Segments with no VOD** (nothing was recorded) follow the episode alone. **A deleted VOD** removes its write-ups (Live #605, unchanged).
 
@@ -257,7 +316,7 @@ Migration `0010_rundown.sql`:
 Migration `0030_rundown_audiences.sql` (expand only, 2026-11-06) holds what the sharing system does not know:
 
 - `rundown_visibility`: per stream, what the recording decides as the last thing Live heard about it (`vod_audience`, and `vod_members` for Specific people, which Media has no notion of). A stream with no row is Everyone.
-- `rundown_prefs`: the streamer's default audience for new write-ups. No row is Everyone.
+- `rundown_prefs`: the streamer's default audience for new write-ups, and the audience of their episodes that have no share row yet. No row is Everyone.
 - `rundown_deleted`: a write-up the streamer deleted; the desk never writes that stream up again on its own.
 
 An episode's own setting is not here: it is the sharing system's share row (`kind rundown-episode`, service `live`, `resource_id` the stream id), in the SDK's `shares` and `share_members` tables (Live's migration `0027`). `scripts/rundown-vod-backfill.js` fills `rundown_visibility` from Media for every stream already written up.
@@ -281,7 +340,7 @@ When an episode is written within 6 hours of its stream ending, it is announced 
 | `ai_timeline_enabled` | `false` | the speech-to-text the desk reads: must be on |
 | `RUNDOWN_TOPIC_BATCH` (environment) | off | `on` queues topic page rewrites in OpenVibe.AI's batch class (above) |
 
-Tests: `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
+Tests: `test/rundown-topic-batch.test.js` (topic pages in the batch class: off by default, the kept run id across a restart, one apply, one fallback on expiry or deadline and metered once across a restart, a refused batch, deletes cancelling kept work, a run AI no longer knows, finished rows keeping no input) and `test/rundown.test.js` (filters, the desk on a stubbed AI, topics, episodes, opt-outs, the API and the redirects) and `test/rundown-pictures.test.js` (the picture request and its recorded answers, the 1200×630 upload, one per episode and the reused idempotency key, explicit and minor refusals, the monthly cap, back-off, typed refusals and waits, work still running, the claim fence, paid work counted once, every ask booked before it goes out and one open at a time, unknown outcomes kept under their key, measured and unmeasured costs, and the owner-only settings and remake) and `test/rundown-audiences.test.js` (the four audiences and who may see each, the gathered pages and their counts, a non-public take never reaching the streamer it names, the recording's rule, and deleting). `test/recap-audience.test.js` covers the after-show report's setting.
 
 ## The bar: search and filters
 

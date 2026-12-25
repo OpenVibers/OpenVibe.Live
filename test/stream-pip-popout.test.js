@@ -53,7 +53,7 @@ function dom() {
     return { document, make: (parent) => new Element(parent) };
 }
 
-async function host() {
+async function host(more = {}) {
     const { document, make } = dom();
     const video = make(document.body), chat = make(document.body);
     video.main = make(video); video.main.muted = false;
@@ -75,12 +75,13 @@ async function host() {
         console: { warn() {} },
         setTimeout: add(timeouts), setInterval: add(intervals),
         clearTimeout: (id) => timeouts.delete(id), clearInterval: (id) => intervals.delete(id),
-        window: { open(url) {
+        // A real event target, as in a browser: the page's live feed reaches the PiPs as window events (#1628).
+        window: Object.assign(new EventTarget(), { open(url) {
             if (shouldBlock) return null;
             const item = { url, closed: false, focused: 0, close() { this.closed = true; }, focus() { this.focused++; } };
             windows.push(item); return item;
-        } },
-        fetch() { const req = defer(); requests.push(req); return req.promise; },
+        } }),
+        fetch(url, opts) { const req = defer(); Object.assign(req, { url, opts }); requests.push(req); return req.promise; },
         flvjs: { isSupported: () => true, Events: { ERROR: 'error' }, createPlayer(cfg) {
             const item = { id: Number(/\/([0-9]+)\.flv/.exec(cfg.url)[1]), destroyed: false, attachMediaElement() {},
                 load() {}, on(_event, fn) { this.error = fn; }, destroy() { this.destroyed = true; } };
@@ -91,13 +92,14 @@ async function host() {
     const api = context.window.streamPip;
     const source = (id, more = {}) => ({ live: id !== null, stream_id: id, source_msid: 222, slug: 'main-camera',
         username: 'camera-fixture', protocol: 'rtmp', muted: true, ...more });
-    await api.attach({ id: 555, managed_stream_id: 777, pip_overlays: [source(900)] });
+    await api.attach({ id: 555, managed_stream_id: 777, pip_overlays: [source(900)], ...more });
     const box = () => video.overlay;
     const button = () => box().querySelector('[data-act="popout"]');
     const open = () => { button().focus(); api.act(222, 'popout'); return windows.at(-1); };
     const answer = async (request, pips) => { request.resolve(reply({ pips })); await flush(); };
     const poll = async (pips) => { run(intervals, 30000); await answer(requests.at(-1), pips); };
-    return { api, box, button, chat, document, open, poll, players, video, requests, source,
+    const push = (name, detail) => context.window.dispatchEvent(new CustomEvent(`openvibe:${name}`, { detail }));
+    return { api, box, button, chat, document, open, poll, players, video, requests, source, push,
         time: (ms) => run(timeouts, ms), next: (ms) => run(intervals, ms), has: (ms) => !!find(timeouts, ms),
         setBlocked: (blocked) => { shouldBlock = blocked; }, lastWindow: () => windows.at(-1), answer };
 }
@@ -230,6 +232,55 @@ const cases = [
         offline.closed = true; o.next(500); o.document.fire('visibilitychange');
         assert.deepEqual(o.players.map((p) => p.id), [900]);
         assert.equal(o.box(), null);
+    }],
+    ['live-feed pushes while popped out re-read the list at once, but never start a session behind the window (#1628 x #1630)', async () => {
+        const h = await host();
+        assert.ok(h.time(250), 'attach queues its catch-up read');
+        await h.answer(h.requests.at(-1), [h.source(900)]);
+        const win = h.open();
+        assert.equal(h.players[0].destroyed, true, 'the popped box hands its session to the window');
+        const reads = h.requests.length;
+        h.push('stream-ended', { managed_id: 222 });
+        assert.ok(h.time(250), 'a push for the source re-reads the list at once');
+        assert.equal(h.requests.length, reads + 1);
+        await h.answer(h.requests.at(-1), [h.source(null)]);
+        assert.equal(win.closed, false, 'the configured source going offline leaves its window open');
+        assert.ok(h.box(), 'and keeps the popped box');
+        h.push('stream-live', { managed_id: 222 });
+        assert.ok(h.time(250));
+        await h.answer(h.requests.at(-1), [h.source(903)]);
+        h.push('pips-changed', { managed_id: 777 });
+        assert.ok(h.time(250), 'a Go Live edit of the host slot re-reads the list at once');
+        await h.answer(h.requests.at(-1), [h.source(903)]);
+        assert.deepEqual(h.players.map((p) => p.id), [900], 'no in-page session behind the open window');
+        win.closed = true; h.next(500);
+        assert.deepEqual(h.players.map((p) => p.id), [900, 903], 'closing the window resumes exactly one session, on the new stream');
+        h.push('pips-changed', { managed_id: 4242 });
+        assert.equal(h.has(250), false, 'a push for an unrelated slot does not re-read');
+        h.api.detach();
+        h.push('pips-changed', { managed_id: 777 });
+        assert.equal(h.has(250), false, 'a detached page stops listening');
+    }],
+    ['a push re-read revalidates past the 15 s cache, the 30 s poll does not, and every read names an unlisted slot (#1628 x #1888)', async () => {
+        const h = await host({ managed_stream_slug: 'hidden-k3x9' });
+        assert.ok(h.time(250), 'attach queues its catch-up read');
+        const first = h.requests.at(-1);
+        assert.equal(first.url, '/api/streams/555/pips?slot=hidden-k3x9', 'the read names the slot, as main\'s gate needs');
+        assert.equal(first.opts.cache, 'no-cache', 'the catch-up read revalidates');
+        await h.answer(first, [h.source(900)]);
+        h.push('pips-changed', { managed_id: 777 });
+        assert.ok(h.time(250), 'a Go Live edit re-reads at once');
+        const pushed = h.requests.at(-1);
+        assert.equal(pushed.opts.cache, 'no-cache', 'and that read does not take the copy cached before the edit');
+        assert.equal(pushed.url, '/api/streams/555/pips?slot=hidden-k3x9');
+        await h.answer(pushed, [h.source(900)]);
+        h.next(30000);
+        const timed = h.requests.at(-1);
+        assert.notEqual(timed, pushed, 'the 30 s poll reads');
+        assert.equal(timed.opts.cache, undefined, 'the plain poll keeps the shared cache main serves (public max-age=15)');
+        const listed = await host();
+        assert.ok(listed.time(250));
+        assert.equal(listed.requests.at(-1).url, '/api/streams/555/pips', 'a listed slot reads by number, as before');
     }],
     ['a blocked note survives live/error/retry updates and reveals the current state at expiry', async () => {
         const h = await host(), box = h.box();
