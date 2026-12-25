@@ -143,6 +143,22 @@ async function check(name, fn) {
         assert.deepStrictEqual(ids(owner.json.clips), [201, 202]);
     });
 
+    await check('an empty row in Media\'s list of clips of the channel is dropped, for a visitor, a stranger and the streamer alike', async () => {
+        const listClips = media.listClips;
+        media.listClips = async (q = {}) => {
+            const out = await listClips(q);
+            return q.channel_user_id != null ? { ...out, clips: [null, ...out.clips] } : out;
+        };
+        try {
+            for (const who of [null, 5, 3]) {
+                const r = await call('/api/streams/channel/carol', who);
+                assert.strictEqual(r.status, 200, `viewer ${who}: the channel page still answers`);
+                assert.ok(r.json.clipsOfStreams.every(Boolean), `viewer ${who}: no empty card`);
+                assert.ok(r.json.clipsOfStreams.some((c) => c.id === 202), `viewer ${who}: the public clips are still listed`);
+            }
+        } finally { media.listClips = listClips; }
+    });
+
     server.close();
     console.log = quiet;
     if (failures) { console.error(`${failures} check(s) failed`); process.exit(1); }

@@ -416,7 +416,8 @@ async function channelPage(req, res) {
                 aiClips = aiClips.filter(mediaLookups.isPublic);
             }
             const staffView = can(req.user, 'staff.content.view_private');
-            clipsOfStreams = clipsOfStreams.filter((c) => staffView || mediaLookups.isPublic(c) || (req.user && Number(c.user_id) === Number(req.user.id)));
+            // A row Media sent empty is no clip: it is dropped here, not read (reading it answered a signed-in viewer 500).
+            clipsOfStreams = clipsOfStreams.filter((c) => !!c && (staffView || mediaLookups.isPublic(c) || (!!req.user && Number(c.user_id) === Number(req.user.id))));
             // For everyone but the owner and staff, an auto-clip follows its source recording as it is now (private,
             // shared or deleted: not listed), as /moments and the server-drawn channel page decide it.
             if (!canSeeHidden) aiClips = await require('../media-proxy/recording-shown').aiClipsShown(aiClips, { waitMs: 1500 });
