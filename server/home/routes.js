@@ -695,6 +695,12 @@ router.get('/pulse', async (req, res) => {
         res.status(500).json({ error: 'Failed to load pulse' });
     }
 });
+// A count an upstream answered (a whole number, zero included), else null: unknown is never turned into zero, and an
+// answer that is no count (negative, fractional, true or false) is no answer, as in chat-reads and media-client.
+const known = (v) => {
+    const n = v == null || v === '' || typeof v === 'boolean' ? NaN : Number(v);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
 function pulsePayload() {
     const age = Date.now() - _pulseCache.at;
     if (_pulseCache.data && age < 30_000) return _pulseCache.data;
@@ -707,6 +713,9 @@ function pulsePayload() {
 async function buildPulse() {
     const pulse = await db.getHomePulse();
     const channels = pulse.liveChannels || [];
+    // A count no place confirmed is a floor until the totals say otherwise (W3-USAGE-02 review: with the totals read
+    // failing, the stored native count was shown as the exact number).
+    for (const c of channels) c.viewer_count_complete = false;
     if (channels.length) {
         // Every place counted, as on the live cards and in the studio (viewer-totals.js); the busiest first.
         try {
@@ -726,14 +735,31 @@ async function buildPulse() {
     pulse.liveNow = channels[0] || null;
     pulse.busiestChat = null;
     if (channels.length) {
+        // Each channel's chat is a positive count, a zero or unknown, and only Chat's own answers count
+        // (knownWindowStats; W3-USAGE-02 review). Every channel is measured over one common window that Chat confirmed
+        // for all of them: the last minute when Chat answered it for every channel and one had messages, else the last
+        // hour when Chat answered that for every channel. One channel's last minute is never ranked against another's
+        // last hour, and the hour's card carries its actual count (40 messages, not a rate rounded to "1 a minute").
+        // A channel Chat did not answer for might be the busiest, so then there is no card; nor is there when every
+        // chat was quiet.
         const reads = require('../chat/chat-reads');
-        const recent = await Promise.all(channels.map(async (c) => {
-            const minute = await reads.windowStats({ since: Date.now() - 60_000, streamId: c.stream_id }).catch(() => null);
-            if (Number(minute && minute.messages) > 0) return { ...c, messages_per_minute: Number(minute.messages), window: 'now' };
-            const hour = await reads.windowStats({ since: Date.now() - 3600_000, streamId: c.stream_id }).catch(() => null);
-            return { ...c, messages_per_minute: Math.round(Number(hour && hour.messages || 0) / 60), window: 'last hour' };
-        }));
-        pulse.busiestChat = recent.sort((a, b) => b.messages_per_minute - a.messages_per_minute)[0] || null;
+        const at = Date.now();
+        const over = (ms) => Promise.all(channels.map((c) => reads.knownWindowStats({ since: at - ms, streamId: c.stream_id }).catch(() => null)));
+        const confirmed = (counts) => counts.every((x) => x && Number.isSafeInteger(x.messages) && x.messages >= 0);
+        let window = null, counts = await over(60_000);
+        if (confirmed(counts) && counts.some((x) => x.messages > 0)) window = 'now';
+        else {
+            counts = await over(3600_000);
+            if (confirmed(counts)) window = 'last hour';
+        }
+        if (window) {
+            let top = 0;
+            for (let i = 1; i < counts.length; i++) if (counts[i].messages > counts[top].messages) top = i;
+            const messages = counts[top].messages;
+            // messages_per_minute stays for a page from before `messages` (N-1): the minute's count, or the hour's rate
+            // to a tenth, never rounded to a whole minute.
+            if (messages > 0) pulse.busiestChat = { ...channels[top], messages, messages_per_minute: window === 'now' ? messages : Math.round(messages / 6) / 10, window };
+        }
     }
     delete pulse.liveChannels;
     // The last day's chat across the site (Chat's own numbers; outside chat mode they are zero and there is no card).
@@ -747,7 +773,8 @@ async function buildPulse() {
         require('../chat/chat-reads').firstChats({ since: chattersNow - 7 * 86400000, until: chattersNow }).catch(() => null),
         require('../chat/chat-reads').firstChats({ since: chattersNow - 14 * 86400000, until: chattersNow - 7 * 86400000 }).catch(() => null),
     ]);
-    pulse.firstChattersWeek = firstsWeek && firstsBefore ? { count: Number(firstsWeek.firsts) || 0, before: Number(firstsBefore.firsts) || 0 } : null;
+    // The week before unanswered keeps the card with before null: no comparison, never a zero.
+    pulse.firstChattersWeek = firstsWeek ? { count: Number(firstsWeek.firsts) || 0, before: known(firstsBefore && firstsBefore.firsts) } : null;
     // Clips made this week (12-16, the owner: "more cool metrics to this"): Media's daily clip series for this app,
     // the last seven days beside the seven before it. Media not answering is no card, never a zero (frozen tables
     // are never read; test/frozen-tables.test.js).
@@ -755,7 +782,7 @@ async function buildPulse() {
     if (!require('../drill').enabled) {
         try {
             const series = await media.request('GET', '/stats/series/clips?days=7', { timeoutMs: 4000 });
-            if (series && Number.isFinite(Number(series.total))) pulse.clipsWeek = { count: Number(series.total), before: Number(series.prev_total) || 0 };
+            if (series && known(series.total) != null) pulse.clipsWeek = { count: known(series.total), before: known(series.prev_total) };
         } catch { /* no card */ }
     }
     // Watching now (12-16, the owner: people watching now across all sites): Media's liveNow total over the last
@@ -784,8 +811,11 @@ async function buildPulse() {
             media.viewNetworkPeople({ days: 7, offsetDays: 0 }).catch(() => null),
             media.viewNetworkPeople({ days: 7, offsetDays: 7 }).catch(() => null),
         ]);
-        if (peopleWeek && peopleBefore) pulse.returningViewers = { count: peopleWeek.returning, before: peopleBefore.returning, fresh: peopleWeek.new };
+        if (peopleWeek && known(peopleWeek.returning) != null) pulse.returningViewers = { count: peopleWeek.returning, before: peopleBefore ? known(peopleBefore.returning) : null, fresh: peopleWeek.new };
     }
+    // Every `before` above is a count its source answered, or null (W3-USAGE-02 review). A pulse without this mark, built
+    // before that (a page's stored copy, a cached response), may carry an unknown as 0, so the page compares no week in it.
+    pulse.priorsVerified = true;
     const firsts = Array.isArray(pulse.newChannels) ? pulse.newChannels : [];
     pulse.newChannels = firsts.length ? { count: firsts.length, newest: firsts[0] } : null;
     const quest = await require('./daily-quest').readDailyQuest();
@@ -1077,6 +1107,7 @@ async function startViewerSampler() {
 module.exports = router;
 module.exports.startViewerSampler = startViewerSampler;
 module.exports.FALLBACK_AUDIENCES = FALLBACK_AUDIENCES;
+module.exports._buildPulse = buildPulse;
 module.exports.FALLBACK_QUIPS = FALLBACK_QUIPS;
 module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
