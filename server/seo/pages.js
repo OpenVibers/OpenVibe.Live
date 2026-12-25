@@ -533,6 +533,8 @@ async function _channelMeta(username, page = 1, identity) {
         canonicalPath, image, ogType: 'profile',
         robots: noindex ? 'noindex,follow' : 'index,follow',
         jsonLd: ld, snapshot: body, askText,
+        // It says who is live (the byline, the description, on every page of it): never sent as a stale copy.
+        saysLive: live.length > 0,
         // A live channel's player library starts downloading with the page, not after the stream's data has come back
         // and the player has started (2026-11-19: a live picture took 8-10 s at p75; the library was the last step).
         playerPreload: page === 1 && liveNow && !acct.banned ? (PLAYER_PRELOAD[liveNow.protocol] ? liveNow.protocol : null) : null,
@@ -706,7 +708,8 @@ async function _rundownMeta(p, query, page = 1, includeToday = true) {
     return null;
 }
 
-// A head built from a stream's words is kept no longer than hidden-streams.js keeps its answer.
+// A head built from a stream's words is kept no longer than hidden-streams.js keeps its answer. It is never sent as a
+// last good copy (noStaleCopy): when Media or the database does not answer, nothing says the stream is still everyone's.
 const HIDDEN_CHECK_MS = 60_000;
 
 // After-show report: /recap/:streamId
@@ -742,7 +745,7 @@ async function _recapMeta(streamId) {
     return {
         title: `${title} — ${ai ? 'AI recap of ' : ''}${name}'s stream${ai ? '' : ' report'} | ${SITE_NAME}`, description: desc,
         canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article',
-        robots: ai ? AI_ROBOTS : 'index,follow', cacheTtlMs: HIDDEN_CHECK_MS,
+        robots: ai ? AI_ROBOTS : 'index,follow', cacheTtlMs: HIDDEN_CHECK_MS, noStaleCopy: true,
         ...(aiTraining.enabled() ? _owner(await aiTraining.subjectOf(r.streamer.id)) : {}),
         jsonLd: [article, _breadcrumb([{ name: 'Home', url: '/' }, { name, url: `/@${r.streamer.username}` }, { name: ai ? 'AI recap' : 'Report', url: selfPath }])],
         snapshot,
@@ -868,7 +871,7 @@ async function _homeMeta() {
         ...lists,
     ];
     // The hero's first AI-moment frame is put in when the page is sent (_homeHeroFrame), never kept with this cached page.
-    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, homeStats, liveNow: liveKnown ? live.length : null, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
+    return { title, description, canonicalPath: '/', image: DEFAULT_OG_IMAGE, ogType: 'website', robots: 'index,follow', jsonLd, snapshot, homeStats, liveNow: liveKnown ? live.length : null, saysLive: live.length > 0, cacheTtlMs: track.partial ? SHORT_CACHE_MS : undefined };
 }
 
 /** The site glossary from the network term registry (plan-link-graph-1218 piece 7): indexable, with DefinedTerm JSON-LD. */
@@ -1096,7 +1099,7 @@ async function _aiPasteMeta(p, slug) {
     });
     return {
         title: `${title} — AI note from ${from} | ${SITE_NAME}`, description: desc,
-        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS, cacheTtlMs: HIDDEN_CHECK_MS,
+        canonicalPath: source ? source.path : selfPath, ogUrlPath: selfPath, image, ogType: 'article', robots: AI_ROBOTS, cacheTtlMs: HIDDEN_CHECK_MS, noStaleCopy: true,
         jsonLd: [ld, _breadcrumb([{ name: 'Home', url: '/' }, { name: 'AI Moments', url: '/moments' }, { name: title, url: selfPath }])],
         snapshot,
     };
@@ -1544,9 +1547,79 @@ const _cache = new Map(); // path (with ?page=N) -> rendered page and its cache 
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const CACHE_MAX = 500;
 function _cacheGet(key) { const e = _cache.get(key); return e && (Date.now() - e.at) < e.ttl ? e : null; }
+// path -> when the latest render that found nothing there (deleted, private, banned) started. Kept apart from _cache so
+// a run of unknown paths never pushes real pages out; bounded like it.
+const _gone = new Map();
 function _cacheSet(key, entry) {
+    // A render that started earlier read older data: its result never replaces the copy of one that started later
+    // (a stalled render can finish after a newer one has been cached), nor comes back after a render that started
+    // later (or at the same moment) found the page gone.
+    const held = _cache.get(key);
+    if (held && held.startedAt > entry.startedAt) return;
+    const goneAt = _gone.get(key);
+    if (goneAt !== undefined && goneAt >= entry.startedAt) return;
+    _gone.delete(key);
     if (_cache.size >= CACHE_MAX) { const first = _cache.keys().next().value; _cache.delete(first); }
     _cache.set(key, entry);
+}
+/** A render that started at `startedAt` found nothing to show: the copy it would have replaced is dropped with it. */
+function _cacheDrop(key, startedAt) {
+    const held = _cache.get(key);
+    if (held && held.startedAt > startedAt) return;
+    if (held) _cache.delete(key);
+    const goneAt = _gone.get(key);
+    if (goneAt !== undefined && goneAt >= startedAt) return;
+    _gone.delete(key);
+    if (_gone.size >= CACHE_MAX) _gone.delete(_gone.keys().next().value);
+    _gone.set(key, startedAt);
+}
+
+// ── The last good copy (plan card 79 OPS-06; off unless LIVE_SEO_STALE=1, config.seoStale) ──
+// An expired entry stays in _cache until it is replaced or pushed out. When a fresh render throws or has not answered
+// after afterMs, a signed-out visitor gets that copy (at most maxAgeMs old), marked stale and not cached, rather than
+// the empty app page or an endless wait. A page that answered "not found" or "private" is never replaced by a copy
+// (that answer drops it, _cacheDrop, and no render that started before it puts it back), and a copy that says a
+// stream is live is never sent (it may have ended): the live JSON-LD, or the home's Live now and a channel's byline
+// (meta.saysLive). Nor is a copy about a person whose AI training answer changed since it was rendered (_train, the
+// kept page's rule): its robots meta would say the old answer. Nor is a page built from a stream's words, which is kept
+// only HIDDEN_CHECK_MS (meta.noStaleCopy: a recap, an AI note); and a channel whose account read failed answers 503
+// (ChannelAccountTimeout), copy or not.
+// setTimeout fires at once for a delay past 2^31-1 ms, so a larger afterMs is as invalid as NaN.
+const _MAX_TIMER_MS = 2 ** 31 - 1;
+const _okMs = (n, min, max) => typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max;
+/** The switch's settings, or null when it is off or a bound is not a usable number (an unset or garbled env var). */
+function _staleSettings() {
+    const s = config && config.seoStale;
+    if (!s || s.enabled !== true) return null;
+    if (!_okMs(s.afterMs, 0, _MAX_TIMER_MS) || !_okMs(s.maxAgeMs, 1, Number.MAX_SAFE_INTEGER)) return null;
+    return s;
+}
+/** When a cached copy's data was read: the start of its render (a late render read its data that long ago). */
+const _copyTime = (e) => (e.startedAt ?? e.at);
+/** True when a copy read at `time` is still within maxAgeMs now; false for a time that is not a valid past instant. */
+function _youngEnough(time, s) {
+    const age = Date.now() - time;
+    return typeof time === 'number' && Number.isFinite(age) && age >= 0 && age <= s.maxAgeMs;
+}
+function _staleCopy(key, s) {
+    const e = _cache.get(key);
+    if (!e || !e.html || e.saysLive || e.noStaleCopy || !_youngEnough(_copyTime(e), s) || e.html.includes('"isLiveBroadcast":true') || _train(e) !== e.train) return null;
+    return e;
+}
+/**
+ * Marks a copy stale: a <meta name="ov-stale"> in the head, and a note at the top of the page's first <main> (the
+ * no-JS snapshot's, the standalone channel list's, or any other), or right after <body> when it has none, so a reader
+ * without JavaScript sees it whatever the page's markup.
+ */
+function _markStale(html, at) {
+    const when = new Date(at);
+    const note = `<p role="status" data-ov-stale>This is a saved copy from ${when.toISOString().slice(0, 16).replace('T', ' ')} UTC. Some parts may be out of date.</p>`;
+    html = html.replace(/<\/head>/i, `    <meta name="ov-stale" content="${when.toISOString()}">\n</head>`);
+    const body = /<body\b[^>]*>/i.exec(html);
+    const from = body ? body.index + body[0].length : 0;
+    const main = /<main\b[^>]*>/i.exec(html.slice(from));
+    const cut = main ? from + main.index + main[0].length : (body ? from : -1);
+    return cut === -1 ? html : html.slice(0, cut) + note + html.slice(cut);
 }
 
 const SEO_ROUTE_RE = /^\/(?:$|content$|moments$|vods$|clips$|pastes$|rundown(?:\/(?:topics|s\/[A-Za-z0-9_.-]{1,64}|t\/[a-z0-9-]{1,80}|e\/\d{1,12}|[A-Za-z0-9_.-]{1,64}))?$|chat$|search$|documentation$|updates$|glossary$|vod\/\d+$|clip\/\d+$|recap\/\d+$|p\/[A-Za-z0-9_-]+$|@[A-Za-z0-9_]{3,24}$)/;
@@ -1652,7 +1725,8 @@ async function middleware(req, res, next) {
     let homeBuilt = null;
     const homeBuild = homeCopy ? Promise.resolve().then(() => require('../home/routes').heroPayload()).then((built) => { homeBuilt = built; return built; }, () => null) : null;
     const homeBoard = homeCopy ? _within(homeBuild, HOME_BOARD_WAIT.ms) : null;
-    const send = async ({ html, ttl, homeStats, train, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl) => {
+    const staleSettings = noStore ? null : _staleSettings();
+    const send = async ({ html, ttl, homeStats, train, cacheExpiresAt = Infinity, registryExpiresAt = Infinity }, maxAgeMs = ttl, staleAt = 0) => {
         const link = seo.linkHeaderTags(abs(key), `${baseUrl()}/llms.txt`).header;
         // Keep the home shell cached independently of the current copy, clock and Chat counts.
         if (homeCopy) {
@@ -1664,15 +1738,19 @@ async function middleware(req, res, next) {
             const frame = await homeFrame;
             html = _homeHeroFrame(html, frame === _TIMED_OUT ? null : frame);
         }
+        if (staleAt) html = _markStale(html, staleAt);
         const csp = assets.cspReportOnly(html);
         // Rendering (or preparing a cached page) may have crossed the glossary's
         // hard deadline. Zeroing max-age alone still sends the expired body.
         const now = Date.now();
         if (now >= registryExpiresAt) return false;
+        // A copy may cross maxAgeMs while the render or the home's extras are awaited: it is not sent then.
+        if (staleAt && !(staleSettings && _youngEnough(staleAt, staleSettings))) return false;
         const remaining = Math.min(maxAgeMs, cacheExpiresAt - now, registryExpiresAt - now);
         setRobotsHeader(res, html);
         if (train !== undefined && train !== true) require('openvibe-shared/agent-layer').noTraining(res);
-        res.set('Cache-Control', noStore || p === '/' ? 'no-store' : `${rundownPage ? 'private' : 'public'}, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        res.set('Cache-Control', staleAt || noStore || p === '/' ? 'no-store' : `${rundownPage ? 'private' : 'public'}, max-age=${Math.max(0, Math.floor(remaining / 1000))}, must-revalidate`);
+        if (staleAt) res.set('Age', String(Math.max(0, Math.floor((now - staleAt) / 1000))));
         res.set('Link', link);
         res.set('Vary', 'Accept');
         res.set('Content-Security-Policy-Report-Only', csp);
@@ -1688,27 +1766,68 @@ async function middleware(req, res, next) {
             if (!cached.html.includes('"isLiveBroadcast":true') && _train(cached) === cached.train && await send(cached, cached.ttl - (Date.now() - cached.at))) return;
             _cache.delete(key);
         }
-        // A Rundown page whose words were withdrawn while it was read (invalidateRundown ran in between) may carry
-        // them: it is read again, once, and one still raced is sent to this reader alone and never kept.
-        let meta, html, generation, train, raced = false;
-        for (let attempt = 0; attempt < 2; attempt++) {
-            generation = gen();
-            meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
-            if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
-            train = _train(meta);
-            html = render(p === '/' ? { ...meta, homeStats: null } : train === undefined ? meta : { ...meta, train }, p);
-            if (!html) return next();
-            raced = (rundownPage || channelPage) && generation !== gen();
-            if (!raced) break;
+        const stale = staleSettings ? _staleCopy(key, staleSettings) : null;
+        // Asked again as it is kept (send or the late refill may wait): a Rundown withdrawal or a channel's hidden AI
+        // overview (invalidateChannels) that landed after the read is not undone, and a page read while one landed is
+        // never kept.
+        const keepable = (entry) => !noStore && entry.ttl > 0 && !entry.raced && !((rundownPage || channelPage) && gen() !== entry.generation);
+        const rendering = (async () => {
+            const startedAt = Date.now();
+            // A Rundown page whose words were withdrawn while it was read (invalidateRundown ran in between) may carry
+            // them: it is read again, once, and one still raced is sent to this reader alone and never kept.
+            let meta, html, generation, train, raced = false;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                generation = gen();
+                meta = await _pageMeta(p, { page, query: req.query, identity: req.liveIdentity });
+                // Deleted, private or banned now: its copy is never sent again (a later stall or failure would). Only a
+                // signed-out render says so: a signed-in visitor's answers for their own account (another's channel is
+                // null to them) and the public copy is not theirs to drop.
+                if (!meta) { if (!noStore) _cacheDrop(key, startedAt); return { meta: null }; }
+                train = _train(meta);
+                html = render(p === '/' ? { ...meta, homeStats: null } : train === undefined ? meta : { ...meta, train }, p);
+                if (!html) return { meta, entry: null };
+                raced = (rundownPage || channelPage) && generation !== gen();
+                if (!raced) break;
+            }
+            const at = Date.now();
+            const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
+            const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
+            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, raced, saysLive: meta.saysLive === true, noStaleCopy: meta.noStaleCopy === true, train, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) } };
+        })();
+        let done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
+        if (stale && (done === _TIMED_OUT || done == null)) {
+            // A channel whose account read failed: main's 503 "try again", never a copy (it would say the account is
+            // there and not banned on a read that did not answer) and never the app page.
+            if (done == null) {
+                const failure = await rendering.then(() => null, (err) => err);
+                if (failure instanceof ChannelAccountTimeout) return await sendChannelUnavailable(req, res, p);
+            }
+            // The render keeps going; when it finishes it refills the cache (unless a later render already did, or a
+            // Rundown withdrawal landed since it read), so the next visitor gets a fresh page.
+            const refill = () => rendering.then((r) => { if (r && r.entry && keepable(r.entry)) _cacheSet(key, r.entry); }, () => {});
+            // While this request waited, another may have cached a newer page, and the copy may have aged past
+            // maxAgeMs: what is sent is read from the cache now, never the entry looked at before the wait.
+            const newer = _cacheGet(key);
+            if (newer && !newer.html.includes('"isLiveBroadcast":true') && _train(newer) === newer.train && await send(newer, newer.ttl - (Date.now() - newer.at))) { refill(); return; }
+            const copy = _staleCopy(key, staleSettings);
+            if (copy && await send(copy, 0, _copyTime(copy))) {
+                refill();
+                console.warn('[SEO] render', done === _TIMED_OUT ? 'too slow' : 'failed', 'for', p, '- sent the copy from', new Date(_copyTime(copy)).toISOString());
+                return;
+            }
+            // No copy young enough any more: as if there had been none (a failed render reaches the app page, a slow
+            // one is awaited).
+            if (done == null) return next();
+            done = await rendering;
         }
-        if (raced) noStore = true;
-        const at = Date.now();
-        const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
-        const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-        const entry = { html, at, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, train, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) };
+        const { meta, entry } = done;
+        if (!meta) return next(); // unknown, private or not found: the SPA fallback answers (404 when it names nothing)
+        if (!entry) return next();
+        if (entry.raced) noStore = true;
+        const { html, at, ttl } = entry;
         if (await send(entry, html.includes('"isLiveBroadcast":true') ? 0 : ttl)) {
             // Asked again as it is kept (send may wait): a withdrawal that landed after the read is not undone.
-            if (!noStore && ttl > 0 && !((rundownPage || channelPage) && gen() !== entry.generation)) _cacheSet(key, entry);
+            if (keepable(entry)) _cacheSet(key, entry);
             return;
         }
         // Only glossary metadata carries a hard deadline. If it expired during
@@ -1744,10 +1863,11 @@ function invalidateChannels() {
     for (const key of _cache.keys()) if (key.startsWith('/@')) _cache.delete(key);
 }
 // The Rundown's pages (/rundown, its topics, episodes and streamers): staff hid something or a streamer kept
-// themself out (server/rundown/read.js), so a kept page may still carry the words in its description.
+// themself out (server/rundown/read.js), so a kept page may still carry the words in its description. Its last good
+// copy is in _cache too, so a withdrawal drops that as well.
 let _rundownGeneration = 0;   // counts withdrawals: a render that started before one is not kept after it
 function invalidateRundown() {
     _rundownGeneration++;
     for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
 }
-module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };

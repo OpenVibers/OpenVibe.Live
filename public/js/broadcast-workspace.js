@@ -4894,14 +4894,17 @@ function _wsRenderRestreamList(container) {
 
 /** Clear a destination's failure cooldown and immediately retry the restream. */
 async function _wsRetryRestreamDest(id) {
+    let answer = null;
     try {
         // POST /start clears the cooldown server-side and bypasses the circuit breaker for this try.
-        await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
+        answer = await api(`/restream/destinations/${id}/start`, { method: 'POST', body: {} });
         toast('Retrying restream…', 'success');
     } catch (err) {
         // A failed request may not even have reached the server. Never promise a queued retry.
         toast(err?.message || 'Could not start the restream. Try again or check the destination settings.', 'error');
     }
+    // The Go Live panel shows nothing read before this Start (broadcast.js).
+    if (typeof _restreamIntentFence === 'function') _restreamIntentFence(answer, id);
     try { await _wsLoadRestreamDests(_wsState.selectedId); } catch { /* */ }
 }
 
