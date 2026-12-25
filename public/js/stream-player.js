@@ -5032,7 +5032,20 @@ function _renderLiveCaption(msg) {
         if (!player._ovCaptions) return;
     }
     const span = (+msg.t1_ms || 0) - (+msg.t0_ms || 0);
-    try { player._ovCaptions.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 }); } catch { /* captions never break playback */ }
+    // The words' language (what the server decoded in) on each cue's own card, so a screen reader voices it in
+    // that language: the renderer repaints its cards untagged, so each paint is tagged from the cue it shows.
+    // No valid tag, or one text in two languages, is lang="" (unknown), never a neighbour's tag.
+    const lang = typeof msg.lang === 'string' && /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(msg.lang) ? msg.lang.toLowerCase() : '';
+    try {
+        const cap = player._ovCaptions;
+        cap.push({ text, durMs: span > 0 ? Math.max(1500, Math.min(8000, span)) : 4000 });
+        const cues = cap.cues();
+        cues[cues.length - 1].lang = lang;
+        const lines = cap.element.querySelector('.ovc-lines');
+        const tag = () => { for (const card of lines.children) { let l; for (const c of cap.cues()) if (c.text === card.textContent) l = l === undefined || l === c.lang ? c.lang : ''; card.lang = l || ''; } };
+        if (!cap._ovLang) (cap._ovLang = new MutationObserver(tag)).observe(lines, { childList: true });
+        tag();
+    } catch { /* captions never break playback */ }
 }
 
 function destroyPlayer() {
