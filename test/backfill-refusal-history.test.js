@@ -1,0 +1,155 @@
+/**
+ * Plan 316: every historical backfill run keeps its refusals as counts per reason (auto_clip_backfill.runs), and the
+ * clip audit (scripts/diagnostics/clip-audit-live.sql, sections 7 and 8) counts weak and duplicate refusals per day
+ * and per reason from them, so an operator needs no logs.
+ *
+ *   - A state from the release before the list (lastRejected only) starts the list with that run.
+ *   - Two real runs, each with one weak and one duplicate refusal, are counted apart.
+ *   - A run stored beside this one while it worked (the CLI beside the timer) is kept, and so are its skips.
+ *   - A state read that fails leaves the run for later: nothing is cut and nothing is overwritten.
+ *   - The list keeps the last 120 runs; a broken list does not break the audit.
+ *
+ *   node test/backfill-refusal-history.test.js
+ */
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const db = require('../server/db/database');
+console.warn = () => {};
+
+(async () => {
+    await db.initDb();
+    const raw = db.getDb();
+    const media = require('../server/media-client');
+    const registry = require('../server/ai/moment-registry');
+    const aiService = require('../server/ai/ai-service');
+    const thumbs = require('../server/media-proxy/live-thumbs');
+    const autoClip = require('../server/ai/auto-clip-job');
+    const moments = require('../server/ai/ai-moments-job');
+
+    // The audit file's queries, one by one (its read-only transaction and timeout are test/clip-audit-sql.test.js's).
+    const sql = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'diagnostics', 'clip-audit-live.sql'), 'utf8');
+    const audit = async () => {
+        const out = [];
+        const statements = sql.split('\n').filter((l) => l.trim() && !/^\s*--/.test(l)).join('\n').split(';').map((s) => s.trim()).filter(Boolean);
+        for (const stmt of statements) if (/^\s*(select|with)\b/i.test(stmt)) out.push(...await db.all(stmt));
+        return out;
+    };
+    const day = async (ms) => (await db.get("SELECT to_char(to_timestamp(? / 1000.0), 'YYYY-MM-DD') AS d", [Number(ms)])).d;
+    const state = async () => JSON.parse(await db.getState('auto_clip_backfill'));
+
+    const HOUR = 3600_000;
+    const now = Math.floor(Date.now() / 1000) * 1000;
+    const text = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+    if (!await db.getUserById(3)) {
+        await raw.prepare(`INSERT INTO users (id, username, display_name, email, password_hash, role, created_at) OVERRIDING SYSTEM VALUE
+                           VALUES (3, 'alice', 'alice', 'alice@x', 'x', 'streamer', '2025-01-01 00:00:00')`).run();
+        await db.ensureChannel(3);
+    }
+    const ch = await db.getChannelByUserId(3);
+    const mkStream = async () => {
+        const id = Number((await db.createStream({ user_id: 3, channel_id: ch.id, title: 'stream', protocol: 'rtmp' })).lastInsertRowid);
+        await db.run('UPDATE streams SET started_at = ?, is_live = 0, ended_at = ? WHERE id = ?', [text(now - 3 * HOUR), text(now - HOUR), id]);
+        await db.addStreamMemory({ stream_id: id, user_id: 3, offset_seconds: 60, description: 'a scene' });
+        return id;
+    };
+    await db.setState('auto_clip_log', '[]');
+    await registry._clear();
+    registry._reset();
+    require('../server/ai/clip-policy')._resetArchiveReservation();
+    await db.run(`INSERT INTO analytics_events (service, event_type, is_bot, created_at) VALUES ('live', 'pageview', 0, ?)`, [text(now - HOUR)]);
+
+    const vod = (id, streamId) => ({ id, stream_id: streamId, user_id: 3, title: `VOD ${id}`, visibility: 'public', is_public: true, view_count: 5, duration_seconds: 600, status: 'ready' });
+    let listed = [];
+    media.listVods = async () => ({ vods: listed });
+    media.getVod = async (id) => ({ id, visibility: 'public', playback_url: `/vods/${id}.mp4` });
+    media.publicUrl = (u) => `http://media.test${u}`;
+    thumbs.extractFrameToFile = async () => false;
+    aiService.structured = async () => null;
+    const cut = [];
+    media.createClip = async (body) => { cut.push(body); return { id: 9900 + cut.length }; };
+
+    const strong = { picked_by: 'ai', spike: { peak: 0, avg: 0 }, chatters: null, sounds: [{ label: 'Laughter', confidence: 0.8 }], speechWords: 30 };
+    const thin = { picked_by: 'ai', spike: { peak: 0, avg: 0 }, chatters: null, sounds: [], speechWords: 30 };
+    const spill = { desc: 'The streamer knocks a full bowl of cereal across the keyboard and the milk floods the desk', speech: 'no no no the milk is in the keyboard I cannot believe it' };
+    const picks = {
+        903: { offset: 300, title: 'Cereal Disaster', ...spill, evidence: strong },
+        902: { offset: 240, title: 'Cereal Disaster Again', ...spill, evidence: strong },
+        901: { offset: 180, title: 'Lunch Plans', desc: 'A person sits at a garden table and explains what they will cook for dinner tonight', speech: 'so tonight I think pasta with a lemon sauce', evidence: thin },
+        905: { offset: 200, title: 'More Cereal', ...spill, evidence: strong },
+        904: { offset: 120, title: 'Shopping', desc: 'Someone reads a shopping list aloud in a quiet hallway by the door', speech: 'eggs bread and some milk please', evidence: thin },
+    };
+    let during = null;
+    moments.findBestMoment = async (v) => { if (during) { const f = during; during = null; await f(); } return { ...picks[v.vod_id], rows: [], lines: {} }; };
+
+    // A state the release before this one wrote: one run, its reasons by VOD id, no runs list.
+    const earlier = now - 2 * 24 * HOUR;
+    await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: earlier, lastMade: 0, lastRejected: { weak: [700, 701] }, skip: [700, 701] }));
+
+    // Run 1: a good moment, its repeat and a weak one.
+    listed = [vod(903, await mkStream()), vod(902, await mkStream()), vod(901, await mkStream())];
+    assert.strictEqual(await autoClip.backfillVodClips({ limit: 3, force: true }), 1, 'run 1 cuts the good moment');
+    let s = await state();
+    assert.strictEqual(s.runs.length, 2, 'the earlier run starts the list, then run 1');
+    assert.deepStrictEqual(s.runs[0], { at: earlier, made: 0, rejected: { weak: 2 } }, 'the earlier run is kept as counts');
+    assert.strictEqual(s.runs[1].made, 1);
+    assert.deepStrictEqual(s.runs[1].rejected, { duplicate: 1, weak: 1 }, 'run 1 counts a weak and a duplicate refusal apart');
+    assert.ok(!JSON.stringify(s.runs).includes('902') && !JSON.stringify(s.runs).includes('700'), 'the list keeps counts, not VOD ids');
+
+    // Run 2: another weak one and another repeat, while a second run stores its own result in the middle.
+    const beside = now - 1000;
+    during = async () => {
+        const mid = await state();
+        await db.setState('auto_clip_backfill', JSON.stringify({ ...mid, updated_at: beside, runs: [...mid.runs, { at: beside, made: 0, rejected: { no_moment: 1 } }], skip: [...mid.skip, 999] }));
+    };
+    listed = [vod(905, await mkStream()), vod(904, await mkStream())];
+    assert.strictEqual(await autoClip.backfillVodClips({ limit: 3, force: true }), 0, 'run 2 cuts nothing');
+    s = await state();
+    assert.deepStrictEqual(s.runs.map((r) => r.rejected), [{ weak: 2 }, { duplicate: 1, weak: 1 }, { no_moment: 1 }, { duplicate: 1, weak: 1 }],
+        'the run stored beside it is kept');
+    assert.ok(s.skip.includes(999) && s.skip.includes(904) && s.skip.includes(905), 'and so are its skips');
+
+    // The audit counts them per day and per reason.
+    const [today, before] = [await day(s.runs[3].at), await day(earlier)];
+    const rows = await audit();
+    const perDay = rows.filter((r) => r.section === 'auto_clip_backfill_runs_per_day').map((r) => ({ bucket: r.bucket, runs: Number(r.runs), clips: Number(r.clips), weak: Number(r.weak), duplicate: Number(r.duplicate), other: Number(r.other_refused) }));
+    const expectDay = today === await day(s.runs[1].at) && today === await day(beside)
+        ? [{ bucket: before, runs: 1, clips: 0, weak: 2, duplicate: 0, other: 0 }, { bucket: today, runs: 3, clips: 1, weak: 2, duplicate: 2, other: 1 }]
+        : null;   // the runs straddled midnight: only the totals below are checked
+    if (expectDay) assert.deepStrictEqual(perDay, expectDay, 'weak and duplicate refusals per day, apart');
+    assert.deepStrictEqual(perDay.reduce((a, r) => [a[0] + r.runs, a[1] + r.weak, a[2] + r.duplicate, a[3] + r.other], [0, 0, 0, 0]), [4, 4, 2, 1]);
+    const byReason = Object.fromEntries(rows.filter((r) => r.section === 'auto_clip_backfill_refusals_by_reason').map((r) => [r.reason, [Number(r.refusals), Number(r.runs)]]));
+    assert.deepStrictEqual(byReason, { duplicate: [2, 2], no_moment: [1, 1], weak: [4, 3] }, 'refusals and runs per reason');
+
+    // A state read that fails: the run waits, nothing is cut, nothing is overwritten.
+    const kept = await db.getState('auto_clip_backfill');
+    const getState = db.getState;
+    db.getState = async (k) => { if (k === 'auto_clip_backfill') throw new Error('connection reset'); return getState(k); };
+    listed = [vod(906, await mkStream())];
+    picks[906] = { offset: 90, title: 'Cat', desc: 'A cat jumps onto the drum kit and knocks the cymbal over', speech: 'the cat is playing drums now', evidence: strong };
+    const cutBefore = cut.length;
+    try { assert.strictEqual(await autoClip.backfillVodClips({ limit: 3, force: true }), 0); } finally { db.getState = getState; }
+    assert.strictEqual(cut.length, cutBefore, 'no clip is cut on a state that could not be read');
+    assert.strictEqual(await db.getState('auto_clip_backfill'), kept, 'the stored runs and skips are untouched');
+
+    // The list is bounded, and a broken list does not break the audit.
+    const many = Array.from({ length: 130 }, (_, i) => ({ at: now - (130 - i) * HOUR, made: 0, rejected: { weak: 1 } }));
+    await db.setState('auto_clip_backfill', JSON.stringify({ updated_at: now - HOUR, runs: many, skip: [] }));
+    listed = [];
+    await autoClip.backfillVodClips({ limit: 3, force: true });
+    s = await state();
+    assert.strictEqual(s.runs.length, autoClip._internals.BACKFILL_RUNS_KEPT, 'the last 120 runs are kept');
+    assert.strictEqual(s.runs[0].at, many[11].at, 'the oldest go first');
+    assert.deepStrictEqual(s.runs[s.runs.length - 1].rejected, {}, 'a run that refused nothing is still counted as a run');
+    await db.setState('auto_clip_backfill', JSON.stringify({ runs: [{ at: 'x' }, { at: now, rejected: [1] }, { at: now, made: 'two', rejected: { weak: 'many', duplicate: 1 } }] }));
+    const broken = await audit();
+    const brokenDay = broken.filter((r) => r.section === 'auto_clip_backfill_runs_per_day');
+    assert.deepStrictEqual(brokenDay.map((r) => [Number(r.runs), Number(r.clips), Number(r.weak), Number(r.duplicate)]), [[2, 0, 0, 1]], 'unreadable fields count as nothing');
+    await db.setState('auto_clip_backfill', JSON.stringify({ runs: 'none' }));
+    assert.strictEqual((await audit()).filter((r) => /^auto_clip_backfill_/.test(r.section)).length, 0, 'a list that is not a list gives no rows');
+
+    await db.run("DELETE FROM app_state WHERE key IN ('auto_clip_backfill', 'auto_clip_log')");
+    registry._reset();
+    console.log('backfill refusal history: all checks passed');
+})().catch((e) => { console.error(e); process.exit(1); });
