@@ -47,7 +47,7 @@
 .pc-manual { font-size: 0.82rem; color: var(--text-muted, #999); display: flex; align-items: center; gap: 8px; justify-content: center; flex-wrap: wrap; }
 .pc-copy-btn {
     background: color-mix(in srgb, var(--text-primary, #fff) 6%, transparent); border: 1px solid var(--border); color: var(--text-secondary);
-    border-radius: 6px; padding: 3px 9px; font-size: 0.78rem; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    border-radius: 6px; padding: 3px 9px; font-size: 0.78rem; cursor: pointer; display: inline-flex; align-items: center; min-height: 44px; gap: 5px;
     transition: background var(--ov-dur-2, .15s), border-color var(--ov-dur-2, .15s);
 }
 .pc-copy-btn:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); color: var(--text-primary); }
@@ -60,6 +60,12 @@
 #aiv-byo-fields > label, #aiv-node-fields > label:not(.vibe-switch) { display: flex; flex-direction: column; gap: 4px; font-size: 0.85rem; }
 #aiv-byo-fields > label > span:first-child, #aiv-node-fields > label:not(.vibe-switch) > span:first-child { font-weight: 600; }
 #aiv-node-fields > p { margin: 0; }
+/* What still leaves when the computer answers, and "Nothing leaves this computer" (local-only.js words). */
+.aiv-local { display: grid; gap: 8px; max-width: 640px; }
+.aiv-local[hidden] { display: none; }
+.aiv-local p { margin: 0; font-size: 0.85rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+.aiv-local-switch { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; }
+.aiv-local-rests:not([hidden]) { color: var(--text-primary); padding-left: 10px; border-left: 3px solid var(--accent); }
 .ai-bot-row { display: flex; gap: 16px; flex-wrap: wrap; }
 #dash-pastes-list.pastes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 14px; }
 .dash-bucks-badge {
@@ -626,3 +632,12 @@
 /* One column at a reading width: every card in the tab the same width, settings beside the preview where it fits. */
 #dash-grid-overlays { grid-template-columns: minmax(0, 1fr); max-width: 1100px; }
 @media (min-width: 900px) { #dash-grid-overlays .dash-ovl-side { max-width: 620px; } }
+/* The share card (plan card 56): Report's rounded card, three figures that shrink to fit a 390 px screen. */
+.dash-vcard-fig { margin: 0 0 14px; padding: 16px; max-width: 520px; border-radius: 18px; background: var(--bg-secondary); border: 1px solid var(--border); }
+.dash-vcard-fig figcaption { display: grid; gap: 2px; margin-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
+.dash-vcard-fig figcaption b { font-size: 1.1rem; color: var(--text-primary); }
+.dash-vcard-fig figcaption span, .dash-vcard-fig dt { font-size: .82rem; color: var(--text-muted); }
+.dash-vcard-fig dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.dash-vcard-fig dl > div { min-width: 0; overflow-wrap: anywhere; }
+.dash-vcard-fig dd { margin: 2px 0 0; font-size: clamp(1.15rem, 5vw, 1.55rem); font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
+.dash-vcard-note { margin: 10px 0 0; font-size: .85rem; }

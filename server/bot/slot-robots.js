@@ -10,10 +10,11 @@
  *   streamRobotFor(channel, streamId) → the robot a chat word goes to when Chat also names the stream the chatter
  *                           watches (plan card 84). Off unless LIVE_CHAT_STREAM_ROBOT=1: off, or with no stream named,
  *                           chatRobotFor's answer as before. On, a named stream must be a live (not agent) stream of
- *                           this channel, and the robot its slot shows must be one Bot lists as the channel owner's own
- *                           (robotsOf, asked on every word, no cache); anything else (none shown, an ended or another
- *                           channel's stream, a robot the owner does not own, no Network subject, Bot unreachable)
- *                           is no robot: a slot's robot id is typed in, never checked with Bot when it is saved
+ *                           this channel, and the robot its slot shows must be one the channel's owner owns or runs on
+ *                           Bot (owner, mod or operator: bot-client runsRobot, the rule binding uses, asked on every
+ *                           word, no cache, so a role taken back stops the next word and a binding made before binding
+ *                           asked Bot is covered); anything else (none shown, an ended or another channel's stream, a
+ *                           robot the owner neither owns nor runs, no Network subject, Bot unreachable) is no robot
  *   mayTicket(channel, robotId) → whether the channel page may hand out a Drive ticket for that robot: the channel's
  *                           own, or one any of its slots shows
  */
@@ -54,16 +55,15 @@ function perStreamEnabled() {
 }
 
 /**
- * Whether Bot lists this robot as one the channel's owner owns, asked now (a robot given away or removed stops at once).
- * No Network subject, Bot unreachable or refusing, a malformed answer: false.
+ * Whether the channel's owner owns or runs this robot on Bot (owner, mod or operator), asked now: the same rule as
+ * binding (may-bind.js) and the agent-stream stop (kill.js). No Network subject, Bot unreachable or refusing: false.
  */
-async function ownerOwns(channel, robotId) {
+async function ownerRuns(channel, robotId) {
     if (!embed.validRobotId(robotId)) return false;
     try {
         const subject = await require('../auth/identity-sync').subjectOf(channel.user_id);
         if (!subject) return false;
-        const robots = await require('./bot-client').robotsOf(subject);
-        return Array.isArray(robots) && robots.some((r) => r && r.id === robotId);
+        return (await require('./bot-client').runsRobot(robotId, subject)) === true;
     } catch { return false; }
 }
 
@@ -83,7 +83,7 @@ async function streamRobotFor(channel, streamId) {
     if (!row) return null;
     const robot = embed.robotFor(channel, row);
     if (!robot) return null;
-    return await ownerOwns(channel, robot) ? robot : null;
+    return await ownerRuns(channel, robot) ? robot : null;
 }
 
 async function mayTicket(channel, robotId) {

@@ -6,6 +6,7 @@
  *
  *   buildRecap(streamId)     gather + (optionally) AI → { …recap } and store it
  *   getRecap(streamId)       stored recap or null
+ *   shownToEveryone(id)      may a stranger see it (its audience, and hidden-streams.js for every part)
  *   ensureRecap(streamId)    stored or freshly built
  *   start()                  job: recap + chat announcement for streams that ended recently
  *
@@ -26,49 +27,146 @@ const sqlTs = (ms) => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
 const parseTs = (s) => { if (!s) return NaN; const t = Date.parse(String(s).replace(' ', 'T') + (String(s).endsWith('Z') ? '' : 'Z')); return t; };
 const safe = async (fn, dflt) => { try { const v = await fn(); return v == null ? dflt : v; } catch { return dflt; } };
 function fmtDur(sec) { sec = Math.max(0, Math.round(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60); return h ? `${h}h ${m}m` : `${m}m`; }
+const inSql = (ids) => ids.map(() => '?').join(',');
+/** One part's own recorded length: its stored duration, else its wall-clock span. */
+function partDuration(s) {
+    const explicit = Number(s && s.duration_seconds) || 0;
+    if (explicit > 0) return explicit;
+    const a = parseTs(s && s.started_at), b = parseTs(s && s.ended_at);
+    return Number.isFinite(a) && Number.isFinite(b) ? Math.max(0, Math.round((b - a) / 1000)) : 0;
+}
 
-/** Everything we know about one finished stream. */
+/**
+ * The streams that are one broadcast: a resumed part carries streams.broadcast_id of the first stream (continuity
+ * plan; db.resolveStreamBroadcastId). A row with no broadcast_id is its own single-part broadcast. Ordered earliest
+ * first, so the last row is the broadcast's current/terminal part.
+ * `complete` is false when the other parts could not be read: the chain then holds only the asked-for stream, which
+ * serves the owner's own reads but may never decide what strangers see (a private first part would go unchecked;
+ * 2026-12-23 review: the headline went to channel chat that way).
+ */
+async function broadcastChain(streamId) {
+    const stream = await db.getStreamById(Number(streamId));
+    if (!stream) return { stream: null, chain: [], complete: false };
+    const root = stream.broadcast_id != null && Number.isFinite(Number(stream.broadcast_id)) ? Number(stream.broadcast_id) : Number(stream.id);
+    let rows = [], complete = true;
+    try {
+        rows = await db.all(`SELECT * FROM streams WHERE user_id = ? AND (id = ? OR broadcast_id = ?)`, [stream.user_id, root, root]);
+    } catch { rows = []; complete = false; }
+    const chain = (Array.isArray(rows) ? rows : []).filter(s => s && Number(s.user_id) === Number(stream.user_id));
+    if (!chain.some(s => Number(s.id) === Number(stream.id))) chain.push(stream);
+    chain.sort((a, b) => {
+        const ta = parseTs(a.started_at), tb = parseTs(b.started_at);
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return Number(a.id) - Number(b.id);
+    });
+    return { stream, chain, complete };
+}
+
+/** The stream id a recap for this stream is stored under: the broadcast's terminal part. */
+async function terminalId(streamId) {
+    const { chain } = await broadcastChain(streamId);
+    return chain.length ? Number(chain[chain.length - 1].id) : Number(streamId);
+}
+
+/** The whole broadcast's recorded seconds (every resumed part summed); used for the 8-minute report floor. */
+async function broadcastDuration(streamId) {
+    const { chain } = await broadcastChain(streamId);
+    if (!chain.length) return 0;
+    if (chain.length === 1) return partDuration(chain[0]);
+    return chain.reduce((n, s) => n + partDuration(s), 0);
+}
+
+/** Everything we know about one finished stream (or its whole resumed broadcast). */
 async function gather(streamId) {
-    const stream = await db.getStreamById(streamId);
-    if (!stream || stream.is_live) return null;
+    const { stream: requested, chain, complete } = await broadcastChain(streamId);
+    // Parts unknown: no report now (one written from a single part would be stored as the whole broadcast's).
+    if (!requested || !chain.length || !complete) return null;
+    // A broadcast with any live part is still going: no report yet.
+    if (chain.some(s => Number(s.is_live) === 1)) return null;
+    const stream = chain[chain.length - 1];
+    const first = chain[0];
+    const ids = chain.map(s => Number(s.id));
+    const multi = ids.length > 1;
     const user = await db.getUserById(stream.user_id);
     if (!user) return null;
-    const startMs = parseTs(stream.started_at);
-    const endMs = parseTs(stream.ended_at) || (startMs + (stream.duration_seconds || 0) * 1000);
-    const durationSec = Number(stream.duration_seconds) || Math.max(0, Math.round((endMs - startMs) / 1000));
+    const startMs = parseTs(first.started_at);
+    const endOf = (s) => {
+        const e = parseTs(s.ended_at);
+        if (Number.isFinite(e)) return e;
+        const a = parseTs(s.started_at);
+        return Number.isFinite(a) ? a + (Number(s.duration_seconds) || 0) * 1000 : NaN;
+    };
+    let endMs = Number.isFinite(startMs) ? startMs : parseTs(stream.started_at);
+    for (const s of chain) { const e = endOf(s); if (Number.isFinite(e)) endMs = Number.isFinite(endMs) ? Math.max(endMs, e) : e; }
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+    const durationSec = multi
+        ? (chain.reduce((n, s) => n + partDuration(s), 0) || Math.max(0, Math.round((endMs - startMs) / 1000)))
+        : (Number(stream.duration_seconds) || Math.max(0, Math.round((endMs - startMs) / 1000)));
     const start = sqlTs(startMs), end = sqlTs(endMs);
+    const deltaOf = (s) => {
+        const a = parseTs(s.started_at);
+        return Number.isFinite(a) ? (a - startMs) / 1000 : 0;
+    };
+    const deltaByStream = new Map(chain.map(s => [Number(s.id), deltaOf(s)]));
 
-    // Viewer curve (sampled every ~minute by the chat server while live).
-    const curve = await safe(async () => await db.all(`SELECT recorded_at AS t, viewer_count AS v, COALESCE(chat_messages_5m, 0) AS c FROM viewer_snapshots WHERE stream_id = ? ORDER BY recorded_at ASC`, [streamId]), []);
+    // Viewer curve (sampled every ~minute by the chat server while live), across every part of the broadcast.
+    const curve = await safe(async () => await db.all(`SELECT recorded_at AS t, viewer_count AS v, COALESCE(chat_messages_5m, 0) AS c FROM viewer_snapshots WHERE stream_id IN (${inSql(ids)}) ORDER BY recorded_at ASC`, ids), []);
     const viewersAvg = curve.length ? Math.round(curve.reduce((n, p) => n + Number(p.v || 0), 0) / curve.length * 10) / 10 : null;
     const peakAt = curve.length ? curve.reduce((best, p) => (Number(p.v) > Number(best.v) ? p : best), curve[0]) : null;
 
-    // Chat: totals and top chatters from OpenVibe.Chat (Live's own tables when Live runs chat).
-    const chat = (await chatReads.streamStats(streamId)) || { messages: 0, chatters: 0, sounds: 0 };
-    const topChatters = ((await chatReads.topChatters({ streamId, limit: 5 })) || [])
+    // Chat: totals and top chatters from OpenVibe.Chat (Live's own tables when Live runs chat). A resumed broadcast
+    // reports one window of the channel's conversation so repeat chatters count once and sounds sum across parts.
+    let chat = { messages: 0, chatters: 0, sounds: 0 };
+    let topChatters = [];
+    if (!multi) {
+        chat = (await chatReads.streamStats(stream.id)) || chat;
+        topChatters = ((await chatReads.topChatters({ streamId: stream.id, limit: 5 })) || []);
+    } else {
+        const per = await Promise.all(ids.map(async (id) => {
+            try { return (await chatReads.streamStats(id)) || null; } catch { return null; }
+        }));
+        const sum = per.reduce((o, s) => ({
+            messages: o.messages + Number(s?.messages || 0),
+            chatters: o.chatters + Number(s?.chatters || 0),
+            sounds: o.sounds + Number(s?.sounds || 0),
+        }), { messages: 0, chatters: 0, sounds: 0 });
+        chat = sum;
+        if (typeof chatReads.windowStats === 'function') {
+            try {
+                const w = await chatReads.windowStats({ since: startMs, until: endMs, channelUserId: stream.user_id });
+                if (w) chat = { messages: Number(w.messages) || sum.messages, chatters: Number(w.chatters) || 0, sounds: sum.sounds };
+            } catch { /* keep the summed per-part stats */ }
+        }
+        if (typeof chatReads.topChatters === 'function') {
+            try { topChatters = (await chatReads.topChatters({ since: startMs, until: endMs, channelUserId: stream.user_id, limit: 5 })) || []; }
+            catch { topChatters = []; }
+        }
+    }
+    topChatters = topChatters
         .filter(r => r.username && (r.user_id == null || Number(r.user_id) !== Number(stream.user_id)))
         .slice(0, 5);
     const busiest = curve.length ? curve.reduce((best, p) => (Number(p.c) > Number(best.c) ? p : best), curve[0]) : null;
 
-    // The Rundown's best takes on this stream (server/rundown), each with its quote when it has one.
-    const takes = await safe(async () => (await db.all(`SELECT s.title, s.quotes_json, s.start_sec, s.vod_id, t.title AS topic, t.slug FROM rundown_segments s
-        LEFT JOIN rundown_topics t ON t.id = s.topic_id WHERE s.stream_id = ? AND s.status = 'live' ORDER BY s.score DESC, s.start_sec ASC LIMIT 4`, [streamId])).map((s) => {
+    // The Rundown's best takes on this broadcast (server/rundown), each with its quote when it has one.
+    const takes = await safe(async () => (await db.all(`SELECT s.title, s.quotes_json, s.start_sec, s.vod_id, s.stream_id, t.title AS topic, t.slug FROM rundown_segments s
+        LEFT JOIN rundown_topics t ON t.id = s.topic_id WHERE s.stream_id IN (${inSql(ids)}) AND s.status = 'live' ORDER BY s.score DESC, s.start_sec ASC LIMIT 4`, ids)).map((s) => {
         let q = null; try { q = JSON.parse(s.quotes_json || '[]')[0] || null; } catch { q = null; }
-        return { title: s.title, text: q ? q.text : null, en: q ? q.en || null : null, sec: q ? Number(q.sec) || 0 : Number(s.start_sec) || 0, vod_id: s.vod_id || null, topic: s.topic || null, slug: s.slug || null };
+        const skew = Number(deltaByStream.get(Number(s.stream_id)) || 0);
+        return { title: s.title, text: q ? q.text : null, en: q ? q.en || null : null, sec: (q ? Number(q.sec) || 0 : Number(s.start_sec) || 0) + skew, vod_id: s.vod_id || null, topic: s.topic || null, slug: s.slug || null };
     }), []);
 
     // Money + love.
     // Tips from channel_tips: on-site Vibes, PowerChat and OpenVibe.Tips (a hidden amount counts as a tip, adds nothing).
     const { SUPPORTER_KEY } = require('../monetization/channel-tips');
-    const tips = await safe(async () => await db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0)::bigint AS total FROM channel_tips WHERE (stream_id = ?) OR (to_user_id = ? AND created_at BETWEEN ? AND ?)`, [streamId, stream.user_id, start, end]), { n: 0, total: 0 });
+    const tips = await safe(async () => await db.get(`SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0)::bigint AS total FROM channel_tips WHERE (stream_id IN (${inSql(ids)})) OR (to_user_id = ? AND created_at BETWEEN ? AND ?)`, [...ids, stream.user_id, start, end]), { n: 0, total: 0 });
     const topTipper = await safe(async () => await db.get(`SELECT MAX(u.username) AS username, MAX(COALESCE(u.display_name, u.username, t.username)) AS display_name, SUM(t.amount)::bigint AS total
         FROM channel_tips t LEFT JOIN users u ON u.id = t.from_user_id
-        WHERE t.amount IS NOT NULL AND ((t.stream_id = ?) OR (t.to_user_id = ? AND t.created_at BETWEEN ? AND ?)) GROUP BY ${SUPPORTER_KEY} ORDER BY total DESC LIMIT 1`, [streamId, stream.user_id, start, end]), null);
+        WHERE t.amount IS NOT NULL AND ((t.stream_id IN (${inSql(ids)})) OR (t.to_user_id = ? AND t.created_at BETWEEN ? AND ?)) GROUP BY ${SUPPORTER_KEY} ORDER BY total DESC LIMIT 1`, [...ids, stream.user_id, start, end]), null);
     const follows = await safe(async () => (await db.get(`SELECT COUNT(*) AS n FROM follows WHERE streamer_id = ? AND created_at BETWEEN ? AND ?`, [stream.user_id, start, end])).n, 0);
     const followersNow = await safe(async () => await db.getFollowerCount(stream.user_id), null);
 
     // What was said (for the model): a slice of the transcript, English when we have it.
-    const speech = await safe(async () => await db.all(`SELECT COALESCE(text_en, text) AS t, start_sec AS s FROM stream_timeline_events WHERE stream_id = ? AND kind = 'speech' ORDER BY start_sec ASC`, [streamId]), []);
+    const speech = await safe(async () => await db.all(`SELECT COALESCE(text_en, text) AS t, start_sec AS s FROM stream_timeline_events WHERE stream_id IN (${inSql(ids)}) AND kind = 'speech' ORDER BY start_sec ASC`, ids), []);
     const speechSample = (() => {
         if (!speech.length) return '';
         const pick = [];
@@ -77,32 +175,71 @@ async function gather(streamId) {
         return pick.join(' ').replace(/\s+/g, ' ').slice(0, 1600);
     })();
 
-    // Stream health: interruption count, total and longest gaps and causes across recording parts.
+    // Stream health: interruption count, total and longest gaps and causes across recording parts. For a resumed
+    // broadcast each part's history is shifted onto the first part's clock, so the gap between the last part before
+    // the restart and the first part after it is one more interruption (counted once, with its real length).
     const health = await safe(async () => {
         const history = require('../streaming/stream-history');
         const streamHealth = require('../streaming/stream-health');
-        const [h, events] = await Promise.all([history.forStream(streamId, { strict: true }), history.healthForStream(streamId, { strict: true })]);
+        let h, events;
+        if (!multi) {
+            [h, events] = await Promise.all([history.forStream(stream.id, { strict: true }), history.healthForStream(stream.id, { strict: true })]);
+        } else {
+            const per = await Promise.all(chain.map(async (part) => {
+                const delta = deltaOf(part);
+                const [ph, pe] = await Promise.all([
+                    history.forStream(Number(part.id), { strict: true }),
+                    history.healthForStream(Number(part.id), { strict: true }),
+                ]);
+                return { delta, ph, pe };
+            }));
+            if (per.some(x => !x.ph || x.ph.complete !== true || !x.pe || x.pe.complete !== true)) return null;
+            h = {
+                complete: true,
+                parts: per.flatMap(x => (x.ph.parts || []).map(p => ({ ...p, at: Number(p.at) + x.delta, end: p.end == null ? null : Number(p.end) + x.delta }))),
+                reconnects: per.flatMap(x => (x.ph.reconnects || []).map(r => ({ ...r, at: Number(r.at) + x.delta }))),
+                shapes: per.flatMap(x => (x.ph.shapes || []).map(sh => ({ ...sh, at: Number(sh.at) + x.delta }))),
+            };
+            events = per.flatMap(x => (x.pe || []).map(e => ({ ...e, ...(Number.isFinite(Number(e.at)) ? { at: Number(e.at) + x.delta } : {}) })));
+            Object.defineProperty(h, 'complete', { value: true, enumerable: false, configurable: true });
+            Object.defineProperty(events, 'complete', { value: true, enumerable: false, configurable: true });
+        }
         if (!h || h.complete !== true || !events || events.complete !== true) return null;
-        const summary = streamHealth.summarize(stream, { reconnects: h.reconnects || [], shapes: h.shapes || [], events: events || [], parts: h.parts || [] });
+        const summaryStream = multi ? { ...stream, started_at: first.started_at } : stream;
+        const summary = streamHealth.summarize(summaryStream, { reconnects: h.reconnects || [], shapes: h.shapes || [], events: events || [], parts: h.parts || [] });
         const i = summary && summary.interruptions;
         return i ? { count: i.count, total_s: i.total_s, longest_s: i.longest_s, causes: i.causes } : null;
     }, null);
 
-    // Media: the VOD + clips of this stream.
+    // Media: the VOD and clips of this broadcast (one recording may span every part; collect across parts too).
     let vod = null, clips = [];
     try {
         const media = require('../media-client');
-        const out = await media.listVods({ stream_id: streamId, limit: 3 }).catch(() => null);
-        const vods = (out?.vods || []).filter(v => v.status === 'ready' && (v.duration_seconds || v.duration));
+        const outs = await Promise.all(ids.map(id => media.listVods({ stream_id: id, limit: 3 }).catch(() => null)));
+        const seenV = new Set();
+        const vods = [];
+        for (const out of outs) for (const v of (out?.vods || [])) {
+            if (!v || v.status !== 'ready' || !(v.duration_seconds || v.duration) || seenV.has(v.id)) continue;
+            seenV.add(v.id); vods.push(v);
+        }
         if (vods.length) { const v = vods.sort((a, b) => (b.duration_seconds || b.duration || 0) - (a.duration_seconds || a.duration || 0))[0]; vod = { id: v.id, watch_id: v.watch_id || null, thumbnail_url: v.thumbnail_url || null, duration_seconds: v.duration_seconds || v.duration || 0 }; }
-        const co = await media.listClips({ stream_id: streamId, limit: 12 }).catch(() => null);
-        clips = (co?.clips || (Array.isArray(co) ? co : [])).filter(c => c && (c.is_public == null || Number(c.is_public) === 1))
-            .sort((a, b) => viewTotal(b) - viewTotal(a)).slice(0, 6)
+        const cOuts = await Promise.all(ids.map(id => media.listClips({ stream_id: id, limit: 12 }).catch(() => null)));
+        const seenC = new Set();
+        const clipRows = [];
+        for (const co of cOuts) for (const c of (co?.clips || (Array.isArray(co) ? co : []))) {
+            if (!c || seenC.has(c.id) || !(c.is_public == null || Number(c.is_public) === 1)) continue;
+            seenC.add(c.id); clipRows.push(c);
+        }
+        clips = clipRows.sort((a, b) => viewTotal(b) - viewTotal(a)).slice(0, 6)
             .map(c => ({ id: c.id, title: c.title || 'Clip', thumbnail_url: c.thumbnail_url || null, duration_seconds: c.duration_seconds || c.duration || 0, view_count: viewTotal(c), by: c.display_name || c.username || null }));
     } catch { /* Media down — the report still ships */ }
 
+    // The category comes off the terminal part's listing row: it carries the SQL answer of server/streaming/category.js,
+    // slot and channel included, which the chain's raw streams rows cannot (an old slot's copied 'irl' is no pick).
+    const shownRow = Number(stream.id) === Number(requested.id) ? requested : ((await db.getStreamById(Number(stream.id))) || stream);
+    const peakViewers = Math.max(...chain.map(s => Number(s.peak_viewers) || 0), peakAt ? Number(peakAt.v) || 0 : 0);
     return {
-        stream: { id: stream.id, title: stream.title || 'Untitled stream', category: stream.ai_category || stream.category || null, protocol: stream.protocol || null, started_at: stream.started_at, ended_at: stream.ended_at || end, duration_seconds: durationSec, peak_viewers: Math.max(Number(stream.peak_viewers) || 0, peakAt ? Number(peakAt.v) || 0 : 0), ai_overview: stream.ai_overview_short || stream.ai_overview || null },
+        stream: { id: stream.id, title: stream.title || first.title || 'Untitled stream', category: require('../streaming/category').shownCategory(shownRow).category, protocol: stream.protocol || null, started_at: multi ? first.started_at : stream.started_at, ended_at: stream.ended_at || end, duration_seconds: durationSec, peak_viewers: peakViewers, ai_overview: (multi ? (stream.ai_overview_short || stream.ai_overview || first.ai_overview_short || first.ai_overview) : (stream.ai_overview_short || stream.ai_overview)) || null },
         streamer: { id: user.id, username: user.username, display_name: user.display_name || user.username, avatar_url: user.avatar_url || null, profile_color: user.profile_color || null },
         viewers: { avg: viewersAvg, peak_at: peakAt ? peakAt.t : null, curve: curve.map(p => [p.t, Number(p.v) || 0, Number(p.c) || 0]) },
         chat: { messages: Number(chat.messages) || 0, chatters: Number(chat.chatters) || 0, top: topChatters.map(r => ({ username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url || null, profile_color: r.profile_color || null, n: Number(r.count) })), busiest_at: busiest && Number(busiest.c) > 0 ? busiest.t : null, busiest_n: busiest ? Number(busiest.c) : 0, sounds: Number(chat.sounds) || 0 },
@@ -150,6 +287,8 @@ async function aiWriteup(g) {
 async function buildRecap(streamId, { ai = true } = {}) {
     const g = await gather(streamId);
     if (!g) return null;
+    // One report per broadcast: it is stored under the broadcast's terminal stream, whichever part asked.
+    const reportId = g.stream.id;
     // A channel that turned AI Moments off gets the stats report only (no model, not an AI Moment).
     let derivationOn = true;
     try { derivationOn = await db.isAiDerivationEnabled(g.streamer.id); } catch { /* default on */ }
@@ -158,31 +297,83 @@ async function buildRecap(streamId, { ai = true } = {}) {
     if (!write) write = templateWriteup(g);
     const recap = { ...g, write, ai: usedAi, generated_at: new Date().toISOString() };
     await db.run(`INSERT INTO stream_recaps (stream_id, user_id, json, ai, created_at) VALUES (?, ?, ?, ?, ov_now())
-            ON CONFLICT(stream_id) DO UPDATE SET json = excluded.json, ai = excluded.ai, created_at = ov_now()`, [streamId, g.streamer.id, JSON.stringify(recap), usedAi ? 1 : 0]);
+            ON CONFLICT(stream_id) DO UPDATE SET json = excluded.json, ai = excluded.ai, created_at = ov_now()`, [reportId, g.streamer.id, JSON.stringify(recap), usedAi ? 1 : 0]);
     return recap;
 }
 
 async function getRecap(streamId) {
-    const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [streamId]);
+    const id = await terminalId(streamId);
+    const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [id]);
     if (!row) return null;
     try { return JSON.parse(row.json); } catch { return null; }
 }
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
-/** Latest recaps for a channel (for the channel page / "more nights like this"). */
+/**
+ * May a stranger see this broadcast's report? Its Rundown audience is Everyone, and no part of the broadcast is one of
+ * the streamer's hidden streams (server/media-proxy/hidden-streams.js: a recording made private, link-only, people-only
+ * or deleted, or a replay taken down). The report is written from every part, so one hidden part hides it. Anything
+ * that cannot be known (a failed read of the parts, Media silent) answers no.
+ * `exact`: `streamId` names a stored report (a stream_recaps row, recap.stream.id), and the answer is for that report
+ * alone: one the broadcast resumed past is superseded (its successor part's audience says nothing of it) and answers
+ * no. The parts are read once, so the terminal check, the hidden parts and the audience all come from the same chain
+ * (2026-12-23 review of 6f340e3e: a resume between two reads let the new public part approve an Only me report).
+ */
+async function shownToEveryone(streamId, { exact = false } = {}) {
+    try {
+        const { chain, complete: allParts } = await broadcastChain(streamId);
+        if (!allParts || !chain.length) return false;
+        const terminal = Number(chain[chain.length - 1].id);
+        if (exact && terminal !== Number(streamId)) return false;
+        const { hidden, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id);
+        if (!complete || chain.some((s) => hidden.has(Number(s.id)))) return false;
+        return (await require('../rundown/visibility').effective(terminal)).audience === 'public';
+    } catch { return false; }
+}
+
+/**
+ * A reader Live let in by link or by name (a report whose audience is not Everyone) is let in only while OpenVibe.Media
+ * does not say a recording of the broadcast is stricter than Live last heard: Media may have made it Only me, or people-only,
+ * or deleted it, before the change reached Live (2026-12-24 review: a link holder still read the report). True when none
+ * of the parts is stricter than `audience`. Anything that cannot be known (a failed read of the parts, Media silent) answers no.
+ */
+async function notStricterAtMedia(streamId, audience) {
+    try {
+        const { chain, complete: allParts } = await broadcastChain(streamId);
+        if (!allParts || !chain.length) return false;
+        // Asked now, not from the 60 s kept answer: Link changed to Only me at Media a moment ago is Only me now.
+        const { audiences, complete } = await require('../media-proxy/hidden-streams').forUser(chain[0].user_id, { fresh: true });
+        if (!complete) return false;
+        const visibility = require('../rundown/visibility');
+        return chain.every((part) => { const at = audiences.get(Number(part.id)); return !at || visibility.stricter(audience, at) === audience; });
+    } catch { return false; }
+}
+
+/** The first `limit` of `rows` (each a stored report, with its stream_id) a stranger may see; hidden and superseded ones
+ *  do not use up the limit. Asked all at once (hidden-streams.js asks Media once per streamer), so a slow Media costs one
+ *  wait, not one per row. */
+async function everyoneOnly(rows, limit) {
+    const list = Array.isArray(rows) ? rows : [];
+    const shown = await Promise.all(list.map((r) => shownToEveryone(r.stream_id, { exact: true })));
+    return list.filter((r, i) => shown[i]).slice(0, limit);
+}
+/** How many rows to read to find `limit` a stranger may see. */
+const lookAt = (limit) => Math.min(60, limit * 4 + 12);
+
+/** Latest recaps for a channel (for the channel page / "more nights like this"), for the streamer: see everyoneOnly. */
 async function listRecaps(userId, limit = 6) {
     return (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || []).map(r => {
         try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
     }).filter(Boolean);
 }
 
-/** Latest recaps site-wide (for discovery surfaces). */
+/** Latest recaps site-wide (for discovery surfaces): only those strangers may see. */
 async function listRecentRecaps(limit = 6, excludeUserId = null) {
     const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
-        ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, limit]) || [];
-    return rows.map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
+        ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
+    return (await everyoneOnly(rows, limit)).map(r => { try { const j = JSON.parse(r.json); return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
 }
 
 /** Streams that ended recently, ran long enough, and have no recap yet. */
@@ -190,19 +381,60 @@ async function pending() {
     return await db.all(`SELECT s.id FROM streams s
         WHERE s.is_live = 0 AND s.ended_at IS NOT NULL
           AND s.ended_at >= datetime('now', ?) AND s.ended_at <= datetime('now', ?)
-          AND COALESCE(s.duration_seconds, (julianday(s.ended_at) - julianday(s.started_at)) * 86400) >= ?
+          AND GREATEST(
+              COALESCE(s.duration_seconds, (julianday(s.ended_at) - julianday(s.started_at)) * 86400),
+              COALESCE((SELECT SUM(COALESCE(p.duration_seconds, (julianday(p.ended_at) - julianday(p.started_at)) * 86400))
+                        FROM streams p
+                        WHERE p.user_id = s.user_id
+                          AND (p.id = COALESCE(s.broadcast_id, s.id) OR p.broadcast_id = COALESCE(s.broadcast_id, s.id))), 0)
+          ) >= ?
+          -- Unexpected ends wait for the 30-minute resume grace; an explicit streamer/staff end is terminal now.
+          AND (COALESCE(s.deliberate_end, 0) = 1 OR s.end_reason IN ('streamer', 'staff')
+               OR s.ended_at <= datetime('now', ?))
+          -- One report per broadcast: only the latest part of a resumed chain is eligible.
+          AND NOT EXISTS (SELECT 1 FROM streams l
+               WHERE l.user_id = s.user_id AND l.id > s.id AND l.broadcast_id = COALESCE(s.broadcast_id, s.id))
           AND NOT EXISTS (SELECT 1 FROM stream_recaps r WHERE r.stream_id = s.id)
-        ORDER BY s.ended_at ASC LIMIT 6`, [`-${LOOKBACK_HOURS} hours`, `-${SETTLE_SEC} seconds`, MIN_DURATION_SEC]) || [];
+        ORDER BY s.ended_at ASC LIMIT 6`, [`-${LOOKBACK_HOURS} hours`, `-${SETTLE_SEC} seconds`, MIN_DURATION_SEC, '-30 minutes']) || [];
 }
 
-async function announce(recap) {
+/**
+ * Reports built in the lookback that chat was not told of: the job's own when shownToEveryone could not be answered (Media
+ * silent at that tick; 2026-12-23 review: pending() skips a built report, so its announcement was lost for good) and one
+ * a reader's visit built first. Asked again every tick until told or out of the lookback; chat hears of a hidden one only
+ * once strangers may read it.
+ */
+async function unannounced() {
+    return await db.all(`SELECT r.stream_id, r.json FROM stream_recaps r JOIN streams s ON s.id = r.stream_id
+        WHERE r.announced_at IS NULL AND s.is_live = 0 AND s.ended_at >= datetime('now', ?)
+          -- A report the broadcast resumed past is superseded: the next part's audience is not this report's.
+          AND NOT EXISTS (SELECT 1 FROM streams l
+               WHERE l.user_id = s.user_id AND l.id > s.id AND l.broadcast_id = COALESCE(s.broadcast_id, s.id))
+        ORDER BY r.created_at DESC LIMIT 50`, [`-${LOOKBACK_HOURS} hours`]) || [];
+}
+
+/** Tells the channel's chat that the report is in, with its title and headline: only for a report everybody may read
+ *  (shownToEveryone, exact), since anybody reads that chat. A hidden one, or one that cannot be checked now, is not
+ *  announced. Nor is a superseded one: once the broadcast resumed, the report written when the whole broadcast ends is
+ *  the one announced. It is marked told only when Chat took the event; an outage or a busy Chat leaves it for the next
+ *  tick (the same key, so Chat shows it once), and a refusal Chat will repeat ends the tries (2026-12-23 review).
+ *  One bounded try (`once`): the job's next tick is the retry, and it checks the audience again first. chat-client's own
+ *  backoff would hold the job up to 516 s per report while Chat is down, and every later tick skips a busy job, so
+ *  unrelated reports waited for hours (review of 851d681d, point 2). `tickState`, the job's: once Chat failed in this
+ *  tick, the rest of the tick does not ask it again. */
+async function announce(recap, tickState = null) {
     try {
+        if (tickState && tickState.chatDown) return false;
+        if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
         const delivery = require('../chat/chat-delivery');
         const g = recap.write.grade;
         const frame = { type: 'system', message: `📋 After-show report for "${recap.stream.title}" is in — grade ${g}: ${recap.write.headline}. Read it: /recap/${recap.stream.id}` };
-        await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}` });
+        const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true, once: true });
+        const taken = Boolean(out && out.ok === true);
+        if (!taken && !(out && out.terminal === true)) { if (tickState) tickState.chatDown = true; return false; }
+        if (!taken) console.warn(`[Recap] announce ${recap.stream.id}: Chat refused it (${out.reason || out.status}); not retried`);
         await db.run('UPDATE stream_recaps SET announced_at = ov_now() WHERE stream_id = ?', [recap.stream.id]);
-        return true;
+        return taken;
     } catch (e) { console.warn('[Recap] announce:', e.message); return false; }
 }
 
@@ -210,12 +442,19 @@ let _timer = null, _busy = false;
 async function tick() {
     if (_busy) return;
     _busy = true;
+    const state = { chatDown: false };   // a report built while Chat is down is told by unannounced() at a later tick
     try {
         for (const row of await pending()) {
             try {
                 const recap = await buildRecap(row.id);
-                if (recap) { await announce(recap); console.log(`[Recap] stream ${row.id} (${recap.streamer.username}): grade ${recap.write.grade}${recap.ai ? '' : ' (template)'} — ${recap.write.headline}`); }
+                if (recap) { await announce(recap, state); console.log(`[Recap] stream ${row.id} (${recap.streamer.username}): grade ${recap.write.grade}${recap.ai ? '' : ' (template)'} — ${recap.write.headline}`); }
             } catch (e) { console.warn(`[Recap] stream ${row.id}:`, e.message); }
+        }
+        for (const row of await unannounced()) {
+            let recap = null;
+            try { recap = JSON.parse(row.json); } catch { continue; }
+            if (state.chatDown) break;
+            if (recap && recap.stream && recap.write && recap.streamer) await announce(recap, state);
         }
     } finally { _busy = false; }
 }
@@ -227,4 +466,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, pending, announce, start, tick, gather, templateWriteup, MIN_DURATION_SEC };
+module.exports = { buildRecap, getRecap, ensureRecap, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+    terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

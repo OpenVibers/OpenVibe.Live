@@ -59,7 +59,9 @@ function runEarly({ pathname = '/@maticus', storage = {}, cookie = '', channel =
         assert.ok(vods > 0 && clips > 0, 'app-channel.js page sizes');
         assert.ok(CHANNEL_EARLY.includes(`'?vodLimit=${vods}&vodOffset=0&clipLimit=${clips}&clipOffset=0'`), 'the channel path with the same sizes');
         assert.match(appChannel, /const channelKey = _channelRecordKey\(username\);/);
-        assert.match(appChannel, /const channelApi = `\/streams\/channel\/\$\{channelKey\}\?vodLimit=\$\{CHANNEL_VODS_PAGE_SIZE\}&vodOffset=\$\{channelVodOffset\}&clipLimit=\$\{CHANNEL_CLIPS_PAGE_SIZE\}&clipOffset=\$\{channelClipOffset\}\$\{initialVodExtra\}`;/);
+        assert.match(appChannel, /const channelApi = `\/streams\/channel\/\$\{channelKey\}\?vodLimit=\$\{CHANNEL_VODS_PAGE_SIZE\}&vodOffset=\$\{channelVodOffset\}&clipLimit=\$\{CHANNEL_CLIPS_PAGE_SIZE\}&clipOffset=\$\{channelClipOffset\}\$\{initialVodExtra\}\$\{slotAsk\}`;/);
+        // The slot is added only when this is not a fresh visit's ask (the head asked that one without it).
+        assert.match(appChannel, /const slotAsk = initialVodExtra \? '' : /);
         assert.match(appChannel, /const popularPath = `\/streams\/channel\/\$\{encodeURIComponent\(username\)\}\/popular`;/);
         assert.match(appChannel, /const earlyChannel = isNewChannel \? _takeEarly\(channelApi\) : null;/);
     });

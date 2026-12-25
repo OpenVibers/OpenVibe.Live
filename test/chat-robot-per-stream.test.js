@@ -1,16 +1,16 @@
 /**
  * A chat word goes to the robot over the stream the chatter watches (plan card 84 GAMES-01), only behind
- * LIVE_CHAT_STREAM_ROBOT=1 and only to a robot OpenVibe.Bot lists as the channel owner's.
+ * LIVE_CHAT_STREAM_ROBOT=1 and only to a robot the channel's owner owns or runs on OpenVibe.Bot.
  *
  * One channel, two live streams: slot A follows the channel's robot (LOOI), slot B shows its own game robot (SHRIMP),
  * and slot C shows none. OpenVibe.Chat names the stream the chatter is on (`stream_id`) at
  * POST /internal/chat-effects/hardware.
  *   - Switch off (the default): the stream is ignored, the channel's guess (chatRobotFor) as before, and Bot is not asked.
- *   - Switch on: the word, a stage vote and a line word reach only that stream's robot, and only when Bot's list of the
- *     owner's robots holds it, asked on every word (a robot dropped from the list stops at once). A slot's robot id is
- *     typed in and never checked when saved, so anything unverified fails closed: a robot the owner does not own, Bot
- *     unreachable, an owner with no Network subject, a slot that shows none, an ended, another channel's or a malformed
- *     stream all send nothing. Without a stream, the channel's guess as before.
+ *   - Switch on: the word, a stage vote and a line word reach only that stream's robot, and only when Bot says the
+ *     owner owns or runs it (owner, mod or operator: bot-client runsRobot, the rule binding uses), asked on every word
+ *     (a role taken back stops at once). Anything unverified fails closed: a robot the owner only views or has no role
+ *     on, Bot unreachable, an owner with no Network subject, a slot that shows none, an ended, another channel's or a
+ *     malformed stream all send nothing. Without a stream, the channel's guess as before.
  * The real route runs behind its service-token guard on the test database; Bot's client is stubbed, so nothing reaches
  * a robot or a device.
  *
@@ -67,15 +67,17 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         return word === '2' ? { handled: true, ok: true, message: 'You voted Algae wafer.' } : { handled: false };
     };
     bot.queue = async (robotId, subject, action) => { sent.push([robotId, 'queue', action]); return { queue: { active: false, position: 1 } }; };
-    // Bot's list of a person's own robots: what the owner holds now, or Bot down.
-    let owned = [LOOI, SHRIMP];
+    // Bot's answer to "does this person own or run this robot" (runsRobot: owner, mod or operator), from the roles the
+    // owner holds now, or Bot down. robotsOf is not the rule: it would only list robots they own.
+    let roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
     let botDown = false;
     const asked = [];
-    bot.robotsOf = async (subj) => {
+    bot.runsRobot = async (robotId, subj) => {
         asked.push(subj);
         if (botDown) throw new bot.BotUnavailable('down');
-        return subj === OWNER_SUBJECT ? owned.map((id) => ({ id, name: id, online: true })) : [];
+        return subj === OWNER_SUBJECT && ['owner', 'mod', 'operator'].includes(roles[robotId]);
     };
+    bot.robotsOf = async () => { throw new Error('robotsOf must not decide who may drive'); };
 
     const slot = async (userId, channelId, slug, bot_attach) => {
         const id = Number((await db.createManagedStream({ user_id: userId, channel_id: channelId, slug, title: slug, protocol: 'webrtc', stream_key: slug.padEnd(40, 'k') })).lastInsertRowid);
@@ -166,18 +168,31 @@ const WRITE = serviceAuth.signServiceToken({ iss: ISS, sub: 'svc:chat', actor_ty
         });
 
         await check('switch on: a slot robot the owner does not own sends nothing (fails closed)', async () => {
-            owned = [LOOI];
-            await nothingSent({ stream_id: live.B }, 'SHRIMP not the owner\'s');
-            owned = [SHRIMP];
-            await nothingSent({ stream_id: live.A }, 'even the channel\'s bound robot must be the owner\'s');
-            owned = [LOOI, SHRIMP];
+            roles = { [LOOI]: 'owner' };
+            await nothingSent({ stream_id: live.B }, 'no role on SHRIMP');
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'viewer' };
+            await nothingSent({ stream_id: live.B }, 'only a viewer of SHRIMP');
+            roles = { [SHRIMP]: 'owner' };
+            await nothingSent({ stream_id: live.A }, 'even the channel\'s bound robot must be one the owner runs');
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
         });
 
-        await check('switch on: a robot dropped from the owner\'s list stops on the next word (no cache)', async () => {
+        await check('switch on: a slot robot the owner runs as mod or operator gets the word (the binding rule)', async () => {
+            for (const role of ['mod', 'operator']) {
+                roles = { [LOOI]: 'owner', [SHRIMP]: role };
+                const { r, sent: s } = await only({ stream_id: live.B });
+                assert.strictEqual(r.body.ok, true, `${role}: ${JSON.stringify(r.body)}`);
+                assert.deepStrictEqual(s, [[SHRIMP, 'drive', { throttle: 0.6 }]], `${role}: the game stream's robot`);
+                assert.deepStrictEqual((await only({ stream_id: live.B, command: 'button:2' })).sent, [[SHRIMP, 'stage', '2']], `${role}: stage`);
+            }
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
+        });
+
+        await check('switch on: a role taken back stops on the next word (no cache)', async () => {
             assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP]);
-            owned = [LOOI];
+            roles = { [LOOI]: 'owner' };
             await nothingSent({ stream_id: live.B }, 'revoked');
-            owned = [LOOI, SHRIMP];
+            roles = { [LOOI]: 'owner', [SHRIMP]: 'owner' };
             assert.deepStrictEqual((await only({ stream_id: live.B })).sent.map((x) => x[0]), [SHRIMP], 'given back');
         });
 

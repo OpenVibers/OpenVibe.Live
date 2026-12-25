@@ -13,12 +13,10 @@ const fragment = fs.readFileSync(path.join(__dirname, '../public/fragments/home.
 assert.doesNotMatch(fragment.match(/<div class="hero-stats"[^>]*>[^]*?<\/div>/)[0], /ovsk-bar/, 'the hero never ships stat skeletons');
 assert.ok(fragment.includes('id="hero-tagline-static">' + authored));
 assert.match(fragment, /id="hero-tagline-generated" hidden><span class="hero-activity" id="hero-activity">Live streaming<\/span> for /);
-// 12-18: the OpenVibe row sits under the headline (the owner: "expand beyond Live"), and the AI headline stays above it
-// (the owner, 14:38: the authored sentence alone is "lame, not generated").
-// 12-19 (the owner): the words are the sites' own names by their domain (AI Experts, Bot, Chat, Codes …; Agents stays for now), as chips
-const NET = ['AI Experts', 'Agents', 'Bot', 'Chat', 'Codes', 'Community', 'Compare', 'Games', 'Live', 'Video', 'Services', 'Exchange', '50 more'];
-assert.match(fragment, /<p class="hero-net" aria-label="OpenVibe is more than Live">/);
-assert.match(fragment, /<b class="hn-here" aria-current="page" style="--c:#ff4d6d">Live<i class="hn-sheen" aria-hidden="true"><\/i><\/b>/, 'Live is marked as the site you are on');
+// 12-21 (the owner: "take on the app style view that all the other domains have"): the site names and the five tiles are one
+// row of apps now, drawn by the server (server/web/home-app-row.js); test/home-app-row.test.js checks what is in it.
+const APPS = ['Chat', 'Games', 'Tools', 'Build & Mod'];
+assert.match(fragment, /<div class="hero-apps" id="hero-apps"><\/div>/);
 if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) {
     console.log('hero-ai-headline: skipped (no Chrome)');
     process.exit(0);
@@ -36,7 +34,7 @@ const invalid = { slogans: { ...ready.slogans, audiences: [{ bad: true }, '  '],
 const localized = '古いラジオの修理や手作りの望遠鏡で夜空を観ながら仲間と週末の小さな発見を分かち合う人たち';
 const wideAudience = (localized + localized).slice(0, 60);
 const wideQuip = (localized + '。').repeat(4).slice(0, 120);
-const wideActivity = localized.replaceAll('。', '').slice(0, 31);
+const wideActivity = (localized + localized).replaceAll('。', '').slice(0, 60);
 const chatStats = `(() => ['weeklyActive', 'chatMessages'].map(key => {
     const number = document.querySelector('#hero-stats .hero-stat-strip [data-stat="' + key + '"] .hero-stat-num');
     return [number.querySelector('.ovnum-sr')?.textContent ?? number.textContent, number.getAttribute('aria-label')];
@@ -129,7 +127,7 @@ const read = `(() => {
     const h = document.querySelector('#page-home .hero-tagline');
     const s = document.querySelector('#hero-tagline-static');
     const g = document.querySelector('#hero-tagline-generated');
-    const n = document.querySelector('#page-home .hero-net');
+    const n = document.querySelector('#page-home .ov-app-row');
     const q = document.querySelector('#hero-quip');
     const p = document.querySelector('#hero-copy-pause');
     const t = document.querySelector('#hero-slogan-timer');
@@ -156,10 +154,10 @@ const read = `(() => {
         shimmer: getComputedStyle(h, '::after').content,
         controlsHeight: t.parentElement.getBoundingClientRect().height,
         text: h.innerText.replace(/\\s+/g, ' ').trim(), fallback: display(s), generated: display(g),
-        net: n ? [...n.children].map(e => e.textContent.trim()) : [], netHrefs: n ? [...n.querySelectorAll('a')].map(a => a.href) : [],
-        netFits: n ? n.scrollWidth <= n.clientWidth + 1 && n.getBoundingClientRect().right <= innerWidth : false,
-        netHere: n ? (n.querySelector('[aria-current="page"]') || {}).textContent : null,
-        netTapTargets: n ? [...n.querySelectorAll('a')].every(a => {
+        apps: n ? [...n.querySelectorAll('.ov-row-name')].map(e => e.textContent.trim()) : [],
+        appLinks: n ? [...n.querySelectorAll('a[href]')].map(a => a.href) : [],
+        appsFit: n ? n.getBoundingClientRect().left >= -1 && n.getBoundingClientRect().right <= document.documentElement.clientWidth + 1 && document.documentElement.scrollWidth <= document.documentElement.clientWidth : false,
+        appTapTargets: n ? [...n.querySelectorAll('a[href]')].every(a => {
             const r = a.getBoundingClientRect();
             return r.width >= 44 && r.height >= 44;
         }) : false,
@@ -249,6 +247,8 @@ const read = `(() => {
         });
         const combo = async (width, height, scheme) => {
             await resetPage(width, height);
+            // A classic scrollbar takes room from the page, and a row as wide as the window then sticks out (12-21).
+            await page.send('Emulation.setScrollbarsHidden', { hidden: width < 700 });
             // Fail only the two deferred assets at the request stage. Checking populated rules below
             // distinguishes applied CSS from empty stylesheet objects left by a failed link.
             blockRequests = [];
@@ -272,10 +272,9 @@ const read = `(() => {
                 assert.strictEqual(found.shimmer, 'none', label + ': no headline shimmer');
                 assert.strictEqual(found.generated, generated, label);
                 assert.strictEqual(found.authoredAria, generated ? 'true' : null, label);
-                assert.deepStrictEqual(found.net, NET, label + ': the OpenVibe row');
-                assert.strictEqual(found.netHere, 'Live', label + ': Live marked as here');
-                assert.ok(found.netFits, label + ': the row fits the width');
-                assert.ok(found.netHrefs.length === 12 && found.netHrefs.every(u => /^https:\/\/openvibe\.[a-z]+\/(#network)?$/.test(u)), label + ': each word opens its site');
+                for (const name of APPS) assert.ok(found.apps.includes(name), label + ': the row of apps has ' + name);
+                assert.ok(found.appsFit, label + ': the row runs edge to edge and the page does not scroll sideways');
+                assert.ok(found.appLinks.length >= 12 && found.appLinks.every(u => /^https?:/.test(u)), label + ': each app opens something');
                 assert.ok(found.noLive && found.fits && found.buttonVisible, width + 'px ' + scheme + ' ' + label + ': no live announcements, clipping or hidden Go live button (' + JSON.stringify({ noLive: found.noLive, fits: found.fits, buttonVisible: found.buttonVisible, buttonTop: found.buttonTop, height: found.height }) + ')');
                 const words = ax.nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name?.value).join(' ');
                 assert.strictEqual(words.includes(authored), !generated, label + ': canonical label in accessibility tree');
@@ -292,7 +291,7 @@ const read = `(() => {
                     return state;
                 }, { timeout: 6000 });
                 compare(phone.buttonUncovered && phone.buttonBottom <= phone.appBarTop, true, scheme + ': first-paint Go Live is above the real appbar (' + phone.buttonBottom + ' vs ' + phone.appBarTop + ')');
-                assert.ok(phone.netTapTargets, scheme + ': network links have 44px touch targets before deferred CSS');
+                assert.ok(phone.appTapTargets, scheme + ': the apps have 44px touch targets before deferred CSS');
                 // Mobile browser chrome can leave a shorter usable viewport than the screen height.
                 // Exercise the real Shared appbar without injecting an overlay or changing the page's CSS.
                 await page.send('Emulation.setDeviceMetricsOverride', { width, height: 780, deviceScaleFactor: 1, mobile: true });
@@ -489,12 +488,15 @@ const read = `(() => {
         await db.setSetting('ai_enabled', 'true');
         const revision = Date.now();
         const audiences = ['cedar radio makers', 'fire tower lookouts', 'velvet drum makers', 'coastal field reporters'];
-        await db.setState('home_hero_slogans', JSON.stringify({ updated_at: revision, audiences }));
+        const activities = ["Maker's radio repairs", 'Baker’s café sessions'];
+        await db.setState('home_hero_slogans', JSON.stringify({ updated_at: revision, audiences, activities }));
         await resetPage(390, 844);
         const seededPage = page;
         await openHome('light');
         const seededAudience = await seededPage.evaluate("document.getElementById('hero-rotate').textContent");
         assert.ok(audiences.includes(seededAudience), 'first paint shows the server revision');
+        assert.strictEqual(await seededPage.evaluate("document.getElementById('hero-activity').textContent"),
+            require('../public/js/home-hero-copy').activity(activities, seededAudience), 'first paint keeps the actual saved activity');
         await seededPage.evaluate('heroFixture.initial(' + JSON.stringify({ ...ready, stats: { weeklyActive: null, chatMessages: 0 } }) + ')');
         await h.eventually(async () => assert.strictEqual(await seededPage.evaluate('_heroSloganView.loading'), false), { timeout: 6000 });
         assert.deepEqual(await seededPage.evaluate("[document.getElementById('hero-rotate').textContent, _heroSloganView.updatedAt]"), [seededAudience, revision]);
