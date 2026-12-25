@@ -35,9 +35,11 @@ async function main() {
     const vod = {id:17, stream_id:1, user_id:5, username:'fixture', title:'Catch the flying ball',
         duration_seconds:200, playback_url:'/v/clip.mp4', visibility:'public', status:'ready'};
     let present = true, allowed = true, extract = true, retireDuringExtraction = false, writes = 0;
-    let secondVod = null;
+    let secondVod = null, sharedWithPeople = false;
     media.listVods = async () => ({vods:[vod]});
-    media.getVod = async id => Number(id) === vod.id ? (present ? {...vod} : null) : secondVod;
+    // sharedWithPeople: Media still answers visibility 'public' for a recording share.v1 gives to named people only
+    // (main's #1944): its frame is off the hero like a withdrawn one.
+    media.getVod = async id => Number(id) === vod.id ? (present ? {...vod, ...(sharedWithPeople ? {audience:'people'} : {})} : null) : secondVod;
     media.publicUrl = uri => 'http://127.0.0.1:9' + uri;
     media.vodPlaybackUrl = () => 'http://127.0.0.1:9/v/fallback.mp4';
     db.getState = async k => state.get(k);
@@ -199,6 +201,7 @@ async function main() {
         for (const [label, unavailable, restore] of [
             ['owner opts out', () => { allowed = false; }, () => { allowed = true; }],
             ['VOD withdrawn', () => { present = false; }, () => { present = true; }],
+            ['VOD shared with named people only', () => { sharedWithPeople = true; }, () => { sharedWithPeople = false; }],
             ['JPEG file goes missing', () => fs.unlinkSync(photoFile), () => fs.writeFileSync(photoFile, bytes)],
         ]) {
             unavailable();

@@ -3907,7 +3907,9 @@ async function _fillBioTranslation() {
    `language` comes from /api/streams/channel/:username ({ code, name, flag, translate }).
    Non-English channels get a chip ("🇯🇵 Japanese stream · chat auto-translated") and,
    while live, a captions panel under the player fed by /api/chat-ai/live-captions. */
-let _chLang = null, _captionsTimer = null, _captionsAfter = 0;
+// _captionsRun names the panel's current run: a reply that comes back after the viewer left for another channel (or
+// the captions stopped, or the same channel started again) belongs to a run that is over and touches nothing.
+let _chLang = null, _captionsTimer = null, _captionsAfter = 0, _captionsRun = 0;
 function _applyChannelLanguage(language, ch, isLive) {
     _chLang = language || null;
     // One chip in the live info bar, one in the offline header — whichever is showing.
@@ -3941,11 +3943,19 @@ function _startCaptions(username, displayName, isLive) {
         </div>
         <div class="ch-captions-lines" id="ch-captions-lines"><div class="ch-captions-wait">Listening… lines land a few seconds behind live.</div></div>`;
     panel.style.display = 'none'; // revealed once the server says captions are available
+    const run = _captionsRun;
+    let asking = false;
     const tick = async () => {
+        if (run !== _captionsRun) return;
         const onPage = document.getElementById('page-channel')?.classList.contains('active');
         if (!onPage || currentChannelUsername !== username) { _stopCaptions(); return; }
+        if (asking) return;     // one question at a time: a slow reply and the next tick would both add its lines
+        asking = true;
         let d = null;
-        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { return; }
+        try { d = await api(`/chat-ai/live-captions/${encodeURIComponent(username)}?after=${_captionsAfter}`); } catch { d = undefined; } finally { asking = false; }
+        // Checked again after the wait: the viewer may be on another channel by now, whose panel this is.
+        if (run !== _captionsRun || currentChannelUsername !== username || !document.getElementById('page-channel')?.classList.contains('active')) return;
+        if (d === undefined) return;
         if (!d || !d.available || !d.live) { panel.style.display = 'none'; return; }
         panel.style.display = '';
         const lines = d.lines || [];
@@ -3979,7 +3989,7 @@ function _startCaptions(username, displayName, isLive) {
     void tick();
     _captionsTimer = setInterval(tick, 6000);
 }
-function _stopCaptions() { if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
+function _stopCaptions() { _captionsRun++; if (_captionsTimer) { clearInterval(_captionsTimer); _captionsTimer = null; } }
 function toggleCaptionsPanel() { document.getElementById('ch-captions')?.classList.toggle('collapsed'); }
 
 // An image-only panel link needs a name for screen readers: the panel's title, else where it goes.
@@ -4143,22 +4153,57 @@ function _mediaShortError(err) {
 }
 
 // ── Queue management (streamer + channel mods) ───────────────
+// "Remove & refund" and "Skip & refund" give the viewer back what they paid before the request
+// leaves the queue (the server's plain remove and skip do not refund). A refund that did not
+// happen (the wallet did not answer, money writes are frozen) stops there: the request stays put
+// and the button can be pressed again, instead of the request going with nothing given back.
+let _mediaBusy = false;   // one queue action at a time from this page
+async function _mediaRefundFirst(id) {
+    const r = await api(`/media/queue/${id}/refund`, { method: 'POST', body: { channelUsername: currentChannelUsername } });
+    const req = (r && r.request) || {};
+    const paid = Number(req.cost) > 0 && req.currency !== 'free';
+    if (paid && !Number(req.refunded)) throw { message: 'The refund did not go through, so the request stays. Try again in a moment.' };
+    return req;
+}
 async function _mediaQueueAction(id, action) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
     const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
         if (action === 'play')        await api(`/media/queue/${id}/play`, { method: 'POST', body });
-        else if (action === 'remove') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        else if (action === 'remove') {
+            const req = await _mediaRefundFirst(id);
+            // Still in the queue (or started meanwhile): take it out. One that already ended keeps its status.
+            if (req.status === 'pending' || req.status === 'playing') await api(`/media/queue/${id}`, { method: 'DELETE', body });
+        }
         else                          await api(`/media/queue/${id}/move`, { method: 'POST', body: { ...body, direction: action } });
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Action failed'; } }
+    finally { _mediaBusy = false; }
 }
 async function _mediaAdvance(status_) {
+    if (_mediaBusy) return;
+    _mediaBusy = true;
+    const body = { channelUsername: currentChannelUsername };
     const status = document.getElementById('ch-media-status');
     try {
-        await api('/media/advance', { method: 'POST', body: { channelUsername: currentChannelUsername, status: status_ } });
+        if (status_ === 'skipped') {
+            const np = _mediaState && _mediaState.now_playing;
+            if (np && np.id) {
+                const req = await _mediaRefundFirst(np.id);
+                // Skip the one that was refunded, by its id: if it ended meanwhile, whatever plays now is left alone.
+                if (req.status === 'playing') {
+                    await api(`/media/queue/${np.id}/skip`, { method: 'POST', body });
+                    await api('/media/start', { method: 'POST', body });
+                }
+            }
+        } else {
+            await api('/media/advance', { method: 'POST', body: { ...body, status: status_ } });
+        }
         loadChannelMedia(currentChannelUsername);
     } catch (err) { if (status) { status.className = 'ch-media-status err'; status.textContent = err.message || 'Failed to advance'; } }
+    finally { _mediaBusy = false; }
 }
 
 // ── Quote → confirm → charge ─────────────────────────────────

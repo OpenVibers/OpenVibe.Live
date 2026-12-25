@@ -21,6 +21,8 @@ async function currentPublicVod(media, id, timeoutMs = 4000) {
     try {
         const vod = await media.getVod(id, { signal: AbortSignal.timeout(timeoutMs), headers: { 'Cache-Control': 'no-cache' } });
         if (!vod || Number(vod.id) !== id || [1, '1', true].includes(vod.is_recording) || vod.status === 'recording') return null;
+        // lookups.isPublic also leaves out a recording share.v1 gives to named people only (Media still says 'public').
+        if (!require('../media-proxy/lookups').isPublic(vod)) return null;
         return (vod.visibility != null ? vod.visibility === 'public' : [1, '1', true].includes(vod.is_public)) ? vod : null;
     } catch { return null; }
 }

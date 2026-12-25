@@ -390,6 +390,8 @@ router.post('/queue/:id/refund', requireAuth, async (req, res) => {
         if (!(await canManageChannel(req.user, request.streamer_id))) {
             return res.status(403).json({ error: 'Only the channel owner or its mods can issue refunds' });
         }
+        // Played to the end is paid for: a press from a page that still shows it gives nothing back.
+        if (request.status === 'played') return res.status(409).json({ error: 'It already played to the end, so there is nothing to refund.' });
         const amount = await mediaQueue.refund(request.id);
         res.json({ refunded: amount, request: await db.getMediaRequestById(request.id) });
     } catch (err) {

@@ -2,8 +2,9 @@
  * A recording made private takes what the AI made from it out of AI Moments, and gives it back once it is public again
  * (server/media-proxy/recording-shown.js, used by server/content/feed.js). The rows themselves never change: Media
  * still lists the auto-clip as public and Community the frames, as rows written before the recording turned private
- * do. Checked on GET /api/content/moments (the /moments page, the home's Moments row) and on the server-rendered
- * /moments page, with the clock moved past the 60 s an answer is kept.
+ * do. Checked on GET /api/content/moments (the /moments page, the home's Moments row), on the server-rendered
+ * /moments page and on the streamer's server-rendered channel page /@dana (its AI Moments list, and so its .md twin),
+ * with the clock moved past the 60 s an answer is kept.
  *
  *   node test/moments-private-recording.test.js
  */
@@ -100,6 +101,7 @@ Date.now = () => realNow() + offset;
 const later = () => { offset += 61_000; seo._clearCache(); };
 const keys = async () => (await get('/api/content/moments?limit=30')).items.map((i) => i.key).sort();
 const ssr = async () => { seo._clearCache(); return JSON.stringify(await seo._pageMeta('/moments')); };
+const channelPage = async () => { seo._clearCache(); return JSON.stringify(await seo._pageMeta('/@dana')); };
 const SHOWN = ['clip:31', 'paste:caught-live', 'paste:from-vod', 'paste:old-frame', `recap:${streamId}`].sort();
 
 let failures = 0;
@@ -113,6 +115,8 @@ await check('a public recording: its auto-clip, frames and recap are in Moments 
     assert.deepStrictEqual(await keys(), SHOWN);
     const page = await ssr();
     for (const word of ['SECRET AUTO CLIP', 'SECRET FRAME', 'SECRET LIVE FRAME', 'SECRET RECAP']) assert.ok(page.includes(word), `${word} on /moments`);
+    const channel = await channelPage();
+    assert.ok(channel.includes('AI Moments') && channel.includes('SECRET AUTO CLIP'), 'the auto-clip under AI Moments on /@dana');
 });
 
 await check('a stream with no known recording, or whose replay was taken down, shows no frame', async () => {
@@ -128,10 +132,13 @@ for (const [word, visibility] of [['private', 'private'], ['link-only', 'link'],
         assert.deepStrictEqual(await keys(), [], `nothing of a ${word} recording`);
         const page = await ssr();
         assert.ok(!/SECRET/.test(page), `the server-rendered /moments page names nothing of a ${word} recording`);
+        const channel = await channelPage();
+        assert.ok(!channel.includes('SECRET AUTO CLIP') && !channel.includes('/clip/31'), `/@dana lists no auto-clip of a ${word} recording`);
         NOW[21] = { visibility: 'public' };
         later();
         assert.deepStrictEqual(await keys(), SHOWN);
         assert.ok((await ssr()).includes('SECRET FRAME'));
+        assert.ok((await channelPage()).includes('SECRET AUTO CLIP'), `/@dana lists the auto-clip again once its recording is public`);
     });
 }
 
@@ -148,6 +155,9 @@ await check('Media unable to answer is not a yes: closed, and back once it answe
     mediaDown = true;
     later();
     assert.deepStrictEqual(await keys(), []);
+    const channel = await seo._pageMeta('/@dana');
+    assert.ok(channel && !JSON.stringify(channel).includes('SECRET AUTO CLIP'), 'the channel page still answers, without the auto-clip');
+    assert.ok(channel.cacheTtlMs < 60_000, 'and is kept only briefly');
     mediaDown = false;
     offset += 11_000;   // an error is kept 10 s
     assert.deepStrictEqual(await keys(), SHOWN);

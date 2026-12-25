@@ -291,6 +291,41 @@ function parseParakeet(stderr, offsetSec = 0) {
     return out;
 }
 
+/** parakeet-cli's tokens as timed words ({ t0, t1, text }, seconds + offsetSec), for joining pieces that overlap. */
+function parakeetWords(stderr, offsetSec = 0) {
+    const out = [];
+    for (const line of String(stderr || '').split('\n')) {
+        const m = TOKEN_LINE.exec(line);
+        if (!m || /^<.*>$/.test(m[4])) continue;
+        const t0 = offsetSec + Number(m[1]) / 100, t1 = offsetSec + Number(m[2]) / 100;
+        const piece = m[4].replace(/\u2581/g, ' ');
+        const last = out[out.length - 1];
+        if (last && m[3] !== 'true') { last.text += piece; last.t1 = Math.max(last.t1, t1); } else out.push({ t0, t1, text: piece.trim() });
+    }
+    return out.filter((w) => w.text);
+}
+
+/** Timed words back into lines, by parseParakeet's rules (. ? ! ends one, as does a 1.5 s pause or 20 s), cleaned. */
+function phrasesOfWords(words) {
+    const out = [];
+    let cur = null;
+    const close = () => {
+        if (!cur) return;
+        const text = cur.text.replace(FILLER_RE, '$1').replace(/\s+([,.!?])/g, '$1').replace(/\s+/g, ' ').replace(/^[,\s]+/, '').trim();
+        if (text) out.push({ start: cur.t0, end: cur.t1, text });
+        cur = null;
+    };
+    for (const w of words || []) {
+        if (cur && (w.t0 - cur.t1 > 1.5 || w.t0 - cur.t0 > 20)) close();
+        if (!cur) cur = { t0: w.t0, t1: w.t1, text: '' };
+        cur.text += ` ${w.text}`;
+        cur.t1 = Math.max(cur.t1, w.t1);
+        if (/[.!?]["')\]]?$/.test(w.text)) close();
+    }
+    close();
+    return _cleanSegments(out);
+}
+
 // Parakeet's memory and time grow faster than the audio: measured on this box, 10 s took 0.74 GB, 60 s 1.1 GB and a
 // 300 s VOD window 3.1 GB in 154 s. Anything longer than CHUNK_MAX_SEC is cut into CHUNK_SEC pieces (PCM, cut exactly,
 // so each piece's times only shift by its start) and decoded one after another.
@@ -340,10 +375,12 @@ async function _parakeetOnce(wavPath, opts = {}) {
     if (live && parakeetAvailable() && wavPath) {
         const remote = require('./asr-run').asrRun();
         if (remote.configured()) {
-            const r = await remote.decode(wavPath, { timeoutMs: Math.min(opts.timeoutMs || 15000, 15000) });
+            const r = await remote.decode(wavPath, { timeoutMs: Math.min(opts.timeoutMs || 15000, 15000), language: opts.language });
             if (r.ok) {
                 const segments = _cleanSegments(parseParakeet(r.stderr, offsetSec));
-                return { text: _joinSegments(segments), segments, ok: true, engine: 'parakeet', on: 'node' };
+                const out = { text: _joinSegments(segments), segments, ok: true, engine: 'parakeet', on: 'node', cached: !!r.cached };
+                if (opts.words) out.words = parakeetWords(r.stderr, offsetSec);
+                return out;
             }
             // The node missed and this host may not decode (LIVE_ASR_LOCAL_FALLBACK=off): this segment is a gap.
             if (remote.localFallback && !remote.localFallback()) return { text: '', segments: [], ok: false, error: r.error || 'the shared node did not decode', on: 'node' };
@@ -352,7 +389,7 @@ async function _parakeetOnce(wavPath, opts = {}) {
     return _parakeetLocal(wavPath, opts);
 }
 
-function _parakeetLocal(wavPath, { timeoutMs = 180000, offsetSec = 0, live = false } = {}) {
+function _parakeetLocal(wavPath, { timeoutMs = 180000, offsetSec = 0, live = false, words = false } = {}) {
     return new Promise((resolve) => {
         if (!parakeetAvailable() || !wavPath || !fs.existsSync(wavPath)) return resolve({ text: '', segments: [], ok: false, error: 'parakeet unavailable' });
         const args = ['-t', String(_threads(live)), '-ps', '-np', '-m', PARAKEET_MODEL, '-f', wavPath];
@@ -367,8 +404,9 @@ function _parakeetLocal(wavPath, { timeoutMs = 180000, offsetSec = 0, live = fal
         const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* */ } finish({ text: '', segments: [], ok: false, error: 'timeout' }); }, timeoutMs);
         ff.on('close', (code) => {
             if (code !== 0) return finish({ text: '', segments: [], ok: false, error: `parakeet exited ${code}` });
-            const segments = _cleanSegments(parseParakeet(Buffer.concat(chunks).toString('utf8'), offsetSec));
-            finish({ text: _joinSegments(segments), segments, ok: true, engine: 'parakeet' });
+            const stderr = Buffer.concat(chunks).toString('utf8');
+            const segments = _cleanSegments(parseParakeet(stderr, offsetSec));
+            finish({ text: _joinSegments(segments), segments, ok: true, engine: 'parakeet', ...(words ? { words: parakeetWords(stderr, offsetSec) } : {}) });
         });
         ff.on('error', (e) => finish({ text: '', segments: [], ok: false, error: e.message }));
     });
@@ -520,4 +558,4 @@ function describe() {
 
 function isLowPower() { return _lowPower; }
 
-module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parseParakeet, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };
+module.exports = { _isNoise, speechLanguage, available, describe, engineFor, parseParakeet, parakeetWords, phrasesOfWords, laneStatus, multilingualModel, transcribeWav, transcribeWavDetailed, transcribeMedia, transcribeMediaDetailed, killActive, setLowPower, isLowPower };

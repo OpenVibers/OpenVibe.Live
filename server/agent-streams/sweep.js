@@ -8,6 +8,7 @@
  *     silent without closing its transport.)
  *   - Expired tickets are pruned after a day.
  *   - The sharing system's queued deliveries (events to Network) are flushed.
+ *   - A private or unlisted stream's recordings are made private, again after Media missed it (./recording-privacy).
  *
  * One minute is enough: the desk renews at three hours, and a dead stream staying up for at most a minute costs nothing.
  */
@@ -53,6 +54,9 @@ async function sweep() {
         const out = await require('./schedules').startDue();
         if (out.missed || out.waiting) console.warn(`[AgentStream] schedules: ${out.missed} missed, ${out.waiting} waiting for Go`);
     } catch (err) { console.warn('[AgentStream] schedule sweep failed:', err.message); }
+
+    // Plan 319: a private or unlisted stream's recording is private, and a narrowing Media missed is tried again.
+    try { await require('./recording-privacy').sweep(); } catch (err) { console.warn('[AgentStream] recording privacy:', err.message); }
 
     try { await tickets.prune(); } catch (err) { console.warn('[AgentStream] ticket prune failed:', err.message); }
     try {
