@@ -387,6 +387,7 @@ async function channelPage(req, res) {
         // TODO(contract): list filters (user_id/include_private/managed_stream_id/
         // channel_user_id/order) follow the inherited query shapes.
         const media = require('../media-client');
+        const mediaLookups = require('../media-proxy/lookups');
         const _rows = (r, k) => (r && r[k]) || (Array.isArray(r) ? r : []);
         let vods = [], vodTotal = 0, clips = [], clipTotal = 0, clipsOfStreams = [], clipsOfTotal = 0, aiClips = [], aiClipsTotal = 0;
         if (!pollOnly) {
@@ -405,6 +406,17 @@ async function channelPage(req, res) {
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
             clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
             aiClips = _rows(air, 'clips').filter(isAi); aiClipsTotal = air?.total ?? aiClips.length;
+            // Media's include_private=0 reads the old visibility column; a row shared with named people or by link can
+            // still say public there. Everyone but the owner and staff gets what everyone may see: finished public
+            // recordings and public clips (lookups.isPublic reads the current audience). Clips others took of this
+            // channel are not the owner's to see either, unless they took them or are staff.
+            if (!canSeeHidden) {
+                vods = vods.filter((v) => mediaLookups.isPublic(v) && mediaLookups.finished(v));
+                clips = clips.filter(mediaLookups.isPublic);
+                aiClips = aiClips.filter(mediaLookups.isPublic);
+            }
+            const staffView = can(req.user, 'staff.content.view_private');
+            clipsOfStreams = clipsOfStreams.filter((c) => staffView || mediaLookups.isPublic(c) || (req.user && Number(c.user_id) === Number(req.user.id)));
             // For everyone but the owner and staff, an auto-clip follows its source recording as it is now (private,
             // shared or deleted: not listed), as /moments and the server-drawn channel page decide it.
             if (!canSeeHidden) aiClips = await require('../media-proxy/recording-shown').aiClipsShown(aiClips, { waitMs: 1500 });
@@ -734,11 +746,16 @@ router.get('/channel/:username/popular', async (req, res) => {
         const hit = _popularCache.get(user.id);
         if (hit && Date.now() - hit.at < POPULAR_TTL_MS) return res.json(hit.data);
         const media = require('../media-client');
-        const [vods, clips, ranges] = await Promise.all([
+        const [vodRows, clipRows, ranges] = await Promise.all([
             media.listVods({ user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.vods || (Array.isArray(r) ? r : [])).catch(() => []),
             media.listClips({ channel_user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.clips || (Array.isArray(r) ? r : [])).catch(() => []),
             Promise.resolve().then(() => require('../media-proxy/lookups').topContentRanges(user)).catch(() => null),
         ]);
+        // The same rows topContentRanges keeps: finished public recordings and public clips, as their audience is now
+        // (a row shared with named people or by link can still say public in its old visibility column).
+        const lookups = require('../media-proxy/lookups');
+        const vods = vodRows.filter((v) => lookups.isPublic(v) && lookups.finished(v));
+        const clips = clipRows.filter(lookups.isPublic);
         for (const v of vods) takeViews(v);
         for (const c of clips) takeViews(c);
         const data = {
@@ -783,7 +800,9 @@ router.get('/channel/:username/clips-taken', optionalAuth, async (req, res) => {
             auto_generated: 0,   // the auto-clip job cuts in the streamer's name; those clips are not ones they took
             limit, offset, ...(isOwner ? { real: 1 } : {}),
         }).catch(() => null);
-        const clips = (await Promise.all((r?.clips || (Array.isArray(r) ? r : [])).map(async c => {
+        // As the channel page's own lists: a clip shared with named people or by link is the owner's and staff's only.
+        const isPublicNow = require('../media-proxy/lookups').isPublic;
+        const clips = (await Promise.all((r?.clips || (Array.isArray(r) ? r : [])).filter((c) => canSeeHidden || isPublicNow(c)).map(async c => {
             // Overlay Live-owned source-streamer fields (Media only stores our id).
             const streamer = c.channel_user_id != null ? await db.getUserById(c.channel_user_id) : null;
             if (streamer) {
