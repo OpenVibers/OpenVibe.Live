@@ -4714,8 +4714,10 @@ async function setStreamAnalyticsChatTotals(streamId, chatters, messages) {
         [Math.max(0, Math.floor(Number(chatters) || 0)), Math.max(0, Math.floor(Number(messages) || 0)), streamId]);
 }
 
-async function getChannelAnalyticsSummary(userId, days) {
+/** `listedOnly`: the public read, without the streams of unlisted slots (or kept unlisted): every count, total and row. */
+async function getChannelAnalyticsSummary(userId, days, { listedOnly = false } = {}) {
     const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    const listed = listedOnly ? ` AND ${listedSql('s')}` : '';
 
     // Stream history with analytics
     const streams = await all(`
@@ -4725,7 +4727,7 @@ async function getChannelAnalyticsSummary(userId, days) {
                sa.total_watch_minutes, sa.new_followers, sa.clips_created, sa.coins_earned
         FROM streams s
         LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
-        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0
+        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0${listed}
         ORDER BY s.started_at DESC
     `, [userId, cutoff]);
 
@@ -4742,7 +4744,7 @@ async function getChannelAnalyticsSummary(userId, days) {
                SUM(sa.clips_created)::float8 as total_clips
         FROM streams s
         LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
-        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0
+        WHERE s.user_id = ? AND s.started_at >= ? AND s.duration_seconds > 0${listed}
     `, [userId, cutoff]);
 
     // All-time totals
@@ -4750,7 +4752,7 @@ async function getChannelAnalyticsSummary(userId, days) {
         SELECT COUNT(*) as total_streams,
                SUM(duration_seconds)::float8 as total_duration,
                MAX(peak_viewers) as peak_viewers
-        FROM streams WHERE user_id = ? AND duration_seconds > 0
+        FROM streams s WHERE s.user_id = ? AND s.duration_seconds > 0${listed}
     `, [userId]);
 
     const followerCount = (await get(
