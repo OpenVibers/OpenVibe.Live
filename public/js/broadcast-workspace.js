@@ -75,7 +75,8 @@ async function _wsLoadManagedStreams() {
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
         _wsState.channelKnown = !!ch;   // a failed read keeps {}: the AI card leaves out what it cannot know
-        _wsState.accountVis = { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' };
+        // Unknown after a failed read: the menus then say "Account default" without guessing Public.
+        _wsState.accountVis = ch ? { vod: c.default_vod_visibility || 'public', clip: c.default_clip_visibility || 'public' } : null;
     } catch {
         _wsState.managedStreams = [];
     }
@@ -84,9 +85,9 @@ async function _wsLoadManagedStreams() {
 const _WS_VIS_NAME = { public: 'Public', unlisted: 'Unlisted (link only)', private: 'Private' };
 /** A slot's visibility menu: "Account default (…)" first (the slot follows the account), then its own choices. */
 function _wsVisOptions(own, kind) {
-    const account = (_wsState.accountVis && _wsState.accountVis[kind]) || 'public';
+    const account = _wsState.accountVis && _WS_VIS_NAME[_wsState.accountVis[kind]];
     const mine = own || '';
-    return [['', `Account default (${_WS_VIS_NAME[account] || 'Public'})`], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
+    return [['', account ? `Account default (${account})` : 'Account default'], ['public', 'Public'], ['unlisted', 'Unlisted (link only)'], ['private', 'Private']]
         .map(([v, label]) => `<option value="${v}" ${mine === v ? 'selected' : ''}>${esc(label)}</option>`).join('');
 }
 
@@ -114,6 +115,7 @@ function _wsRenderSidebar() {
                 <i class="fa-solid fa-${_glMethodIcon(method, ms.browser_mode)}" aria-hidden="true"></i>
                 <span class="gl-slot-name">${esc(ms.title || 'Untitled')}</span>
                 ${isLive ? '<span class="gl-slot-live"><span class="gl-slot-live-dot" aria-hidden="true"></span>Live</span>' : ''}
+                ${ms.unlisted ? '<span class="gl-unlisted-chip">Unlisted</span>' : ''}
             </button>`;
     }).join('') + add;
 }
@@ -314,8 +316,9 @@ function _wsRenderPanel() {
     // Determine browser submode from managed stream or profile
     const browserMode = ms.browser_mode || p.browserMode || 'camera';
 
+    // An unlisted slot's address is its name only (its number counts up): none to show until the save names it.
     const link = currentUser?.username
-        ? `OpenVibe.Live${channelPath(_glAddressName(currentUser), ms.slug || ms.id)}`
+        ? (ms.slug || !ms.unlisted ? `OpenVibe.Live${channelPath(_glAddressName(currentUser), ms.slug || ms.id)}` : '')
         : (ms.slug ? `OpenVibe.Live/${ms.slug}` : `Stream #${ms.id}`);
     const isBrowser = method === 'browser';
     const endpoint = `            <div class="bc-ws-endpoint-section">
@@ -354,6 +357,7 @@ function _wsRenderPanel() {
             <div class="bc-ws-live-banner">
                 <div class="bc-ws-live-banner-left">
                     <span class="bc-live-badge"><i class="fa-solid fa-circle"></i> LIVE</span>
+                    <span class="gl-unlisted-chip" id="gl-live-unlisted" ${ms.unlisted ? '' : 'hidden'}>Unlisted</span>
                     <div class="bc-ws-uptime-wrap">
                         <i class="fa-solid fa-clock"></i>
                         <span id="bc-ws-uptime">${liveSessionId ? _wsFormatUptime(liveSessionData?.startedAt) : ''}</span>
@@ -811,11 +815,11 @@ function _wsRenderPanel() {
                 <!-- Chat Overlay -->
                 <details class="gl-fold">
                     <summary><i class="fa-solid fa-closed-captioning" aria-hidden="true"></i><span class="bc-sum-title">Chat overlay</span><small class="bc-sum-val">An OBS browser source</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
-                    <div class="bc-ws-slot-settings-inner gl-ov" data-ov-base="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                    <div class="bc-ws-slot-settings-inner gl-ov" data-ov-base="${esc(_glOverlayBase(ms))}">
                         <p class="gl-ov-lede">A browser source for OBS: this slot's chat, restream chat included, over your stream.</p>
                         <div class="gl-ov-url">
                             <input type="text" readonly id="bc-ws-overlay-url" aria-label="Chat overlay address"
-                                value="${esc(window.location.origin)}/overlay/chat/${esc(currentUser?.username || '')}/${ms.slug || ms.id}">
+                                value="${esc(_glOverlayBase(ms))}" placeholder="Making your link\u2026">
                             <button type="button" class="gl-ov-btn" onclick="_wsCopyOverlayUrl()" title="Copy the address" aria-label="Copy the address"><i class="fa-solid fa-copy" aria-hidden="true"></i></button>
                             <button type="button" class="gl-ov-btn" onclick="_wsPreviewOverlay()" title="Open it" aria-label="Open the overlay"><i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></button>
                         </div>
@@ -903,8 +907,14 @@ function _wsRenderPanel() {
                                         onchange="_wsSlotSettingChanged()">
                                     Unlisted
                                 </label>
+                                <div class="gl-unlisted-link" id="gl-unlisted-link" ${ms.unlisted ? '' : 'hidden'}>
+                                    <code id="gl-unlisted-url">${esc(_glUnlistedLink(ms) || 'Making your link\u2026')}</code>
+                                    <button type="button" class="btn btn-small" id="gl-unlisted-copy" onclick="_glCopyUnlistedLink()" ${_glUnlistedLink(ms) ? '' : 'disabled'}>
+                                        <i class="fa-solid fa-copy" aria-hidden="true"></i> Copy link
+                                    </button>
+                                </div>
                                 <p class="muted" style="font-size:0.78rem;margin:4px 0 0">
-                                    Only people with the link can watch: <strong>${esc(location.host)}/@${esc((currentUser && currentUser.username) || '')}/${esc(ms.slug || String(ms.id))}</strong>. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
+                                    Only people with the link can watch. It stays off the front page, your channel page and search, nobody is notified, and the AI takes a break (no titles, descriptions, transcript, moments or AI viewers). Restreams and chat keep going.
                                 </p>
                             </div>
                         </div>
@@ -1123,12 +1133,47 @@ function _glRecSummary(ms) {
     const openre = _wsState.openreRecording;
     if (openre?.protocol === 'jsmpeg' || openre?.supported === false) return 'JSMPEG: live only';
     if (openre) return { vod: 'VOD on OpenRe.Stream', clips: 'Clips only', none: 'Off on OpenRe.Stream' }[openre.mode] || 'Set on OpenRe.Stream';
-    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis && _wsState.accountVis.vod) || 'public'] || 'public';
+    const vis = { public: 'public', unlisted: 'unlisted', private: 'private' }[ms.default_vod_visibility || (_wsState.accountVis ? _wsState.accountVis.vod || 'public' : '')] || 'follow your account';
     if (ms.slot_vod_recording_enabled === 0) return ms.slot_clip_recording_enabled === 0 ? 'Off' : 'Clips only';
     return `VODs ${vis}${ms.slot_clip_recording_enabled === 0 ? ' · no clips' : ' · clips on'}`;
 }
 
 function _glListedSummary(ms) { return ms.unlisted ? 'Unlisted, link only' : 'Everybody'; }
+
+/** The link an unlisted slot is watched at: by its saved name only. Its number counts up, so it is never the link
+ *  offered; a slot turned unlisted gets a name nobody can guess when it is saved (db.updateManagedStream). */
+function _glUnlistedLink(ms) {
+    const name = String((ms && ms.slug) || '').trim();
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : '';
+    if (!ms || !ms.unlisted || !name || !user || typeof channelPath !== 'function') return '';
+    return `${location.origin}${channelPath(user, name)}`;
+}
+
+function _glSyncUnlisted(ms) {
+    const box = document.getElementById('gl-unlisted-link');
+    if (box) box.hidden = !ms.unlisted;
+    const link = _glUnlistedLink(ms);
+    const url = document.getElementById('gl-unlisted-url');
+    if (url) url.textContent = link || 'Making your link\u2026';
+    const copy = document.getElementById('gl-unlisted-copy');
+    if (copy) copy.disabled = !link;
+    const chip = document.getElementById('gl-live-unlisted');
+    if (chip) chip.hidden = !ms.unlisted;
+}
+
+/** The chat overlay's address for OBS: the slot by its saved name, else its number. An unlisted slot opens by its name
+ *  only once it has one (the number counts up), so until the save names it there is no address to give OBS. */
+function _glOverlayBase(ms) {
+    const name = String((ms && ms.slug) || '').trim();
+    const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? currentUser.username : '';
+    if (!ms || (ms.unlisted && !name)) return '';
+    return `${location.origin}/overlay/chat/${encodeURIComponent(user)}/${encodeURIComponent(name || String(ms.id))}`;
+}
+
+function _glCopyUnlistedLink() {
+    const link = _glUnlistedLink(_wsState.selectedMs);
+    if (link) _wsCopyText(link, 'Link copied');
+}
 
 function _glWeatherSummary(ms) {
     if (ms.weather_detail === 'off') return 'Off';
@@ -1147,6 +1192,10 @@ function _glSyncSummaries() {
     if (howIcon) howIcon.className = `fa-solid fa-${_glMethodIcon(method, mode)}`;
     set('gl-rec-sum', _glRecSummary(ms));
     set('gl-listed-sum', _glListedSummary(ms));
+    _glSyncUnlisted(ms);
+    // The chat overlay's address follows the saved slot: unlisted, its number would leave OBS waiting for chat.
+    const ov = document.querySelector('.gl-ov');
+    if (ov) { ov.dataset.ovBase = _glOverlayBase(ms); _glOverlayUrl(); }
     set('gl-weather-sum', _glWeatherSummary(ms));
     const pc = document.getElementById('bc-ws-powerchat-relay');
     if (pc) set('gl-pc-sum', pc.checked ? 'Relaying chat' : 'Not relaying');
@@ -1155,10 +1204,11 @@ function _glSyncSummaries() {
     const slug = (document.getElementById('bc-slug')?.value ?? ms.slug ?? '').trim().toLowerCase();
     const user = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) ? _glAddressName(currentUser) : '';
     if (user && typeof channelPath === 'function') {
-        const words = `OpenVibe.Live${channelPath(user, slug || ms.id)}`;
+        // Unlisted with no name yet: no address (its number would not open it once the save names it).
+        const words = slug || !ms.unlisted ? `OpenVibe.Live${channelPath(user, slug || ms.id)}` : '';
         set('gl-link', esc(words));
         const a = document.getElementById('gl-link');
-        if (a && a.tagName === 'A') a.href = `https://${words}`;
+        if (a && a.tagName === 'A') { if (words) a.href = `https://${words}`; else a.removeAttribute('href'); }
     }
 }
 
@@ -1222,7 +1272,7 @@ function _glAutoTitlePaint() {
     btn.setAttribute('aria-checked', _glAuto.enabled ? 'true' : 'false');
     btn.classList.toggle('is-on', !!_glAuto.enabled);
     if (state) state.textContent = _glAuto.enabled
-        ? (_glAuto.v2 === true ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : `every ${_glAuto.every_minutes || 10} min`)
+        ? (_glAuto.v2 === true ? (_glAuto.mode === 'lock' ? 'locked' : 'auto') : 'on')
         : 'off';
     // With Auto title on there is no title to type (12-15, the owner of the Go Live page, the title box circled: "no input
     // on auto title, pure vibes"): the AI names the stream when it goes live and keeps it named. Off, the box is back with
@@ -1231,6 +1281,9 @@ function _glAutoTitlePaint() {
     if (row) row.classList.toggle('is-auto', !!_glAuto.enabled);
     const field = document.getElementById('bc-title');
     if (field) field.disabled = !!_glAuto.enabled;
+    // An open "Your style" panel follows the state too (turned on or off while it is open, or a save the server refused).
+    const offNote = document.querySelector('#gl-ideas .gl-auto-off-note');
+    if (offNote) offNote.hidden = !!_glAuto.enabled;
     _glAutoLivePaint();
 }
 
@@ -1311,15 +1364,23 @@ function _glAutoLivePaint() {
     const box = document.getElementById('gl-auto-live');
     if (!box) return;
     const live = !!(_glAuto && _glAuto.v2 === true && _glAuto.msId && _wsState.selectedMs && _wsState.selectedMs.id === _glAuto.msId && _wsIsManagedStreamLive(_glAuto.msId));
-    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); return; }
+    if (!live || !_glAuto.enabled) { box.hidden = true; box.replaceChildren(); delete box.dataset.paintKey; return; }
+    const hist0 = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    // A repaint with nothing new (the 15 s poll) leaves the card as it is, so a focused Undo keeps its focus.
+    const key = JSON.stringify([_glAutoCurrentTitle(), _glAuto.mode, hist0.slice(0, 8).map((h) => (h ? [h.title, h.source, h.at, h.reason] : null))]);
+    if (!box.hidden && box.dataset.paintKey === key && box.childNodes.length) return;
+    const had = document.activeElement && box.contains(document.activeElement) && document.activeElement.classList.contains('gl-auto-undo')
+        ? document.activeElement.dataset.title : null;
     box.hidden = false;
+    box.replaceChildren();   // a repaint (the 15 s poll, a mode change) replaces the card, never stacks a second copy
+    box.dataset.paintKey = key;
     const make = (tag, cls, text) => {
         const n = document.createElement(tag);
         if (cls) n.className = cls;
         if (text != null) n.textContent = text;
         return n;
     };
-    const hist = Array.isArray(_glAuto.history) ? _glAuto.history : [];
+    const hist = hist0;
     const title = _glAutoCurrentTitle() || 'Untitled stream';
     const latest = hist[0] || null;
     const aiSet = !!(latest && latest.title === title && (latest.source === 'auto' || latest.source === 'start'));
@@ -1330,7 +1391,8 @@ function _glAutoLivePaint() {
     head.appendChild(titleWrap);
     head.appendChild(make('span', 'gl-auto-live-mode', _glAuto.mode === 'lock' ? 'Lock' : 'Auto'));
     box.appendChild(head);
-    box.appendChild(make('p', 'gl-auto-live-hint', 'Updates when the stream moves on'));
+    // Lock keeps the title (docs/auto-title-v2.md: a locked slot supersedes the AI), so only Auto says it updates.
+    box.appendChild(make('p', 'gl-auto-live-hint', _glAuto.mode === 'lock' ? 'Locked: the title stays until you change it' : 'Updates when the stream moves on'));
     const reason = hist.find((h) => h && h.reason);
     if (reason) {
         const p = make('p', 'gl-auto-live-reason');
@@ -1363,11 +1425,17 @@ function _glAutoLivePaint() {
             const ic = document.createElement('i');
             ic.className = 'ovk-i'; ic.setAttribute('data-ov-icon', 'undo'); ic.setAttribute('aria-hidden', 'true');
             undo.append(ic, document.createTextNode('Undo'));
+            undo.dataset.title = String(h.title);
             undo.addEventListener('click', () => _glAutoTitleUndo(h.title));
             li.appendChild(undo);
             list.appendChild(li);
         });
         if (list.childNodes.length) box.appendChild(list);
+    }
+    // A changed card: the focus goes back to the same title's Undo when it is still listed.
+    if (had != null) {
+        const again = [...box.querySelectorAll('.gl-auto-undo')].find((b) => b.dataset.title === had);
+        if (again) again.focus({ preventScroll: true });
     }
 }
 
@@ -1417,6 +1485,23 @@ async function _glAutoTitleSave(patch) {
     return r;
 }
 
+/** One history line's small print, from only the parts the server really sent: an old row without a source or a
+ * time shows neither (never "null" or a 1970 date). */
+function _glAutoHistoryMeta(h, words) {
+    const bits = [];
+    const src = h && typeof h.source === 'string' ? (words[h.source] || '') : '';
+    if (src) bits.push(src);
+    const d = h && h.at ? new Date(h.at) : null;
+    if (d && Number.isFinite(d.getTime()) && d.getTime() > 0) bits.push(d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
+    return bits.join(' · ');
+}
+
+/** What the legacy writer really does (server/streaming/auto-title.js runFor): it checks on a timer and changes the
+ * title only when the stream moved on; the streamer's own edit holds for two checks; past titles are style examples. */
+function _glAutoLegacyCheckLine(min) {
+    return `Every ${min} min it checks what you say, what the camera shows and your chat. It changes the title only when the stream moved on, and waits two checks after you edit the title yourself.`;
+}
+
 function _glAutoTitleLegacyHow() {
     const box = document.getElementById('gl-ideas');
     const how = document.getElementById('gl-auto-how');
@@ -1426,23 +1511,39 @@ function _glAutoTitleLegacyHow() {
     if (how) how.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (!open) return;
     const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids.filter(Boolean)); return n; };
-    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions });
-    const every = el('select', { id: 'gl-auto-every', 'aria-label': 'How often' });
-    [5, 10, 15, 30, 60].forEach((m) => every.append(el('option', { value: String(m), textContent: `every ${m} min`, selected: m === _glAuto.every_minutes })));
-    const save = el('button', { type: 'button', className: 'ovk-btn', textContent: 'Save' });
+    const area = el('textarea', { id: 'gl-auto-instructions', rows: 3, maxLength: 600, placeholder: 'How your titles should sound, e.g. "short and funny, always say what game", "Polish", "no emoji"', value: _glAuto.instructions || '' });
+    const every = el('select', { id: 'gl-auto-every' });
+    const cur = Number(_glAuto.every_minutes) || 10;
+    const mins = [5, 10, 15, 30, 60].includes(cur) ? [5, 10, 15, 30, 60] : [5, 10, 15, 30, 60, cur].sort((a, b) => a - b);
+    mins.forEach((m) => every.append(el('option', { value: String(m), textContent: `${m} min`, selected: m === cur })));
+    const checkLine = el('p', { className: 'gl-ideas-note gl-auto-check', textContent: _glAutoLegacyCheckLine(cur) });
+    every.addEventListener('change', () => { checkLine.textContent = _glAutoLegacyCheckLine(Number(every.value) || cur); });
+    const offLine = el('p', { className: 'gl-ideas-note gl-auto-off-note', textContent: 'Auto title is off. Save keeps these for when you turn it on.', hidden: !!_glAuto.enabled });
+    const save = el('button', { type: 'button', className: 'ovk-btn gl-auto-legacy-save', textContent: 'Save style' });
+    const slotId = _glAuto.msId;
     save.onclick = async () => {
-        try { await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) }); toast('Saved: Auto title writes your next title this way', 'success'); }
-        catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
+        try {
+            const r = await _glAutoTitleSave({ instructions: area.value, every_minutes: Number(every.value) });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            // The words follow what the server confirmed, not what this panel last showed.
+            offLine.hidden = !!r.enabled;
+            toast(r.enabled ? 'Saved: the next check uses this style.' : 'Saved. Auto title is still off.', 'success');
+        } catch (err) { toast((err && err.message) || 'Could not save', 'error'); }
     };
-    const when = (iso) => { try { return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch { return ''; } };
     const words = { streamer: 'you', start: 'Auto title, at the start', auto: 'Auto title' };
-    const list = el('ol', { className: 'gl-auto-history' }, ...(_glAuto.history || []).slice(0, 8).map((h) => el('li', {}, el('b', { textContent: h.title }), el('small', { textContent: ` · ${words[h.source] || h.source} · ${when(h.at)}` }))));
+    const hist = (_glAuto.history || []).filter((h) => h && typeof h.title === 'string' && h.title.trim()).slice(0, 8);
+    const list = el('ol', { className: 'gl-auto-history' }, ...hist.map((h) => {
+        const meta = _glAutoHistoryMeta(h, words);
+        return el('li', {}, el('b', { textContent: h.title }), meta ? el('small', { textContent: ` · ${meta}` }) : null);
+    }));
     box.replaceChildren(
         el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-instructions', textContent: 'Your style, in your words' }), area,
-        el('div', { className: 'gl-auto-row' }, every, save),
-        el('p', { className: 'gl-ideas-note', textContent: 'It reads what you say, what the camera shows and your chat, and writes in the style of your past titles. When you go live it starts from those titles.' }),
-        (_glAuto.history || []).length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
-        (_glAuto.history || []).length ? list : null,
+        el('div', { className: 'gl-auto-row' }, el('label', { className: 'gl-auto-k', htmlFor: 'gl-auto-every', textContent: 'Check every' }), every, save),
+        checkLine,
+        el('p', { className: 'gl-ideas-note gl-auto-style-note', textContent: 'Your past titles show it your style. It writes a new title from them, not a copy of an old one.' }),
+        offLine,
+        hist.length ? el('p', { className: 'gl-auto-k', textContent: 'Titles this slot has had' }) : null,
+        hist.length ? list : null,
     );
 }
 
@@ -1451,10 +1552,14 @@ async function _glAutoTitleToggle(btn) {
     if (!_glAuto || !_glAuto.msId || (btn && btn.getAttribute('aria-busy') === 'true')) return;
     if (_glAuto.v2 !== true) {
         if (btn) btn.setAttribute('aria-busy', 'true');
+        const slotId = _glAuto.msId;
+        const want = !_glAuto.enabled;
         try {
-            await _glAutoTitleSave({ enabled: !_glAuto.enabled });
-            toast(_glAuto.enabled
-                ? `Auto title is on: the AI names your stream in your style when you go live, then keeps the name up to date every ${_glAuto.every_minutes || 10} minutes.`
+            const r = await _glAutoTitleSave({ enabled: want });
+            if (!r || !_glAuto || _glAuto.msId !== slotId) return;   // another slot was picked meanwhile
+            if (!!r.enabled !== want) toast(`Auto title is still ${r.enabled ? 'on' : 'off'}: it did not change.`, 'error');
+            else toast(r.enabled
+                ? `Auto title is on: it names your stream when you go live, then checks every ${r.every_minutes || 10} min and changes the title only when the stream moved on.`
                 : 'Auto title is off: write your own title.', 'info');
         } catch (err) { toast((err && err.message) || 'Could not change Auto title', 'error'); }
         finally { if (btn) btn.removeAttribute('aria-busy'); }
@@ -1476,7 +1581,7 @@ async function _glAutoTitleToggle(btn) {
             || !_wsState.selectedMs || _wsState.selectedMs.id !== slotId) return;
         _glAutoMerge(r);
         _glAutoTitlePaint();
-        toast('Auto title is off: write your own title.', 'info');
+        toast(_glAuto.enabled ? 'Auto title is still on: it did not change.' : 'Auto title is off: write your own title.', _glAuto.enabled ? 'error' : 'info');
     } catch (err) {
         if (seq === _glAutoLoadSeq && _glAuto === owner && _wsState.selectedMs && _wsState.selectedMs.id === slotId) {
             toast((err && err.message) || 'Could not change Auto title', 'error');
@@ -1715,7 +1820,9 @@ async function _glAutoSaveSheet(state) {
         _glAutoMerge(r);
         _glAutoTitlePaint();
         state.close();
-        toast(mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.', 'success');
+        // The words follow the state the server confirmed (merged above), not the one this sheet asked for.
+        toast(!_glAuto.enabled ? 'Saved. Auto title is still off.'
+            : (_glAuto.mode === 'lock' ? 'Saved: this title is locked.' : 'Saved: Auto title updates when the stream moves on.'), 'success');
     } catch (err) {
         state.errBox.hidden = false;
         state.errBox.textContent = err && err.status === 409
@@ -1835,7 +1942,9 @@ function _glOverlayUrl() {
     if (size !== '32') q.set('fontsize', size);
     if (bg) q.set('bg', '0b0f17b3');
     if (!outline) q.set('shadow', '0');
-    input.value = box.dataset.ovBase + (q.toString() ? `?${q}` : '');
+    const base = box.dataset.ovBase || '';
+    input.value = base ? base + (q.toString() ? `?${q}` : '') : '';
+    box.querySelectorAll('.gl-ov-url .gl-ov-btn').forEach((b) => { b.disabled = !base; });
     const mv = document.getElementById('gl-ov-max-v'); if (mv) mv.textContent = max;
     const sv = document.getElementById('gl-ov-size-v'); if (sv) sv.textContent = `${size} px`;
 }
@@ -2384,12 +2493,18 @@ function _glPreviewSync() {
     if (want !== _glPv.key && want !== _glPv.failed) _glPreviewStart(want);
 }
 
+/** Place the preview again: its size (a phone held sideways), then its controls clear of what is fixed over its foot. */
+function _glPreviewFit() {
+    _glPreviewSize();
+    _glPreviewLift();
+}
+
 /** A phone held sideways (broadcast.css, "A phone held sideways"): the preview is sticky in the left column. Its size comes
  *  from the real bars on the screen (12-21 review: a fixed guess let the Go Live bar cover it under a Stream health card
  *  or a slot row that wrapped, and at 1180 px a scrolled page put it behind the navbar): it sticks under the navbar (or the
  *  top of the box that scrolls it, whichever is lower) and ends above the Go Live bar wherever it sits now. Under a tall
  *  health card it is short at the top of the page and grows to its full height as the page scrolls it up to the navbar. */
-function _glPreviewFit() {
+function _glPreviewSize() {
     const pv = document.getElementById('gl-preview');
     if (!pv || !pv.style || typeof getComputedStyle !== 'function') return;
     const off = () => { pv.style.removeProperty('--gl-pv-h'); pv.style.removeProperty('--gl-pv-top'); pv.removeAttribute('data-no-room'); };
@@ -2423,6 +2538,61 @@ function _glPreviewFit() {
     pv.style.setProperty('--gl-pv-h', `${h}px`);
     // a sliver is no picture: hidden until the page scrolls it room
     pv.toggleAttribute('data-no-room', h < 48);
+}
+
+/** The preview's own controls (Flip, Lens, Mic, More) and its device chips stay where a thumb can reach them (plan 70,
+ *  12-23). On a phone held upright the Go Live bar is fixed at the bottom, and on the first screen it covered the
+ *  preview's lower edge, the controls with it (at 390x844 Flip sat 726-765 under the bar's 693-762). Now each group rides
+ *  up to the lowest edge nothing covers over its own columns: the top of whatever is fixed at the bottom there (the Go
+ *  Live bar, the app bar, the Go live dock, the Dock's bubble) or the screen's own edge (above a keyboard), never closer
+ *  than 64 px to the preview's top (its eye and "Camera on" stay clear); with no room for that they wait at its foot.
+ *  With nothing over the preview they sit at its foot as before. The lift is each group's own --gl-pv-lift (broadcast.css adds it to their bottom). */
+function _glPreviewLift() {
+    const pv = document.getElementById('gl-preview');
+    if (!pv || typeof getComputedStyle !== 'function' || typeof pv.querySelectorAll !== 'function') return;
+    const parts = [...pv.querySelectorAll('.gl-pv-controls, .gl-pv-chips')];
+    const set = (el, px) => {
+        if (!el.style || (parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0) === px) return;
+        if (px > 0) el.style.setProperty('--gl-pv-lift', `${px}px`);
+        else el.style.removeProperty('--gl-pv-lift');
+    };
+    if (!pv.isConnected || !pv.getClientRects().length) return parts.forEach((el) => set(el, 0));
+    const r = pv.getBoundingClientRect();
+    // what is fixed at the bottom of the screen now, in its lower half (a bubble moved to a top corner is not under them)
+    const covers = [];
+    for (const el of [document.getElementById('gl-go-bar'), document.querySelector('.ovnav-appbar'), document.getElementById('bcs-golive'), document.querySelector('.ovdk-pill')]) {
+        if (!el || !el.getClientRects().length) continue;
+        const css = getComputedStyle(el);
+        if (css.position !== 'fixed' || css.visibility === 'hidden') continue;
+        const b = el.getBoundingClientRect();
+        if (b.width && b.height && b.top + b.height / 2 > window.innerHeight / 2) covers.push(b);
+    }
+    const vv = window.visualViewport;
+    const screen = vv && vv.height > 0 ? vv.offsetTop + vv.height : window.innerHeight;
+    // the controls first (the actions), then the chips (readouts): a chip that would land on a control waits, hidden,
+    // until the page gives both room (a narrow card stacks the chips over the controls)
+    const placed = [];
+    for (const el of parts.sort((a, b) => Number(b.classList.contains('gl-pv-controls')) - Number(a.classList.contains('gl-pv-controls')))) {
+        if (el.classList.contains('gl-pv-chips')) el.removeAttribute('data-crowded');
+        if (!el.getClientRects().length) { set(el, 0); continue; }
+        const b = el.getBoundingClientRect();
+        const lifted = parseFloat(el.style.getPropertyValue('--gl-pv-lift')) || 0;
+        let edge = screen;
+        for (const c of covers) if (c.right > b.left && c.left < b.right) edge = Math.min(edge, c.top);
+        // the most it may rise (its own height above the preview's foot, 64 px clear of the top), and what it needs; a
+        // group that cannot clear the edge stays at the foot, wholly under it: half a button over Go Live is a press on Go Live
+        const most = Math.max(0, Math.floor(r.height - 64 - (r.bottom - b.top - lifted)));
+        const need = Math.max(0, Math.ceil(r.bottom - edge));
+        const lift = need <= most ? need : 0;
+        const at = { left: b.left, right: b.right, top: b.top + lifted - lift, bottom: b.bottom + lifted - lift };
+        if (placed.some((o) => o.right > at.left && o.left < at.right && o.bottom > at.top && o.top < at.bottom)) {
+            el.setAttribute('data-crowded', '');
+            set(el, 0);
+            continue;
+        }
+        placed.push(at);
+        set(el, lift);
+    }
 }
 
 /** A field that types: the keyboard comes up for it (a list, a box to tick or a button opens none). */
@@ -2466,6 +2636,10 @@ function _glPreviewFitWatch() {
             document.addEventListener('scroll', fit, { capture: true, passive: true });
             document.addEventListener('focusin', (e) => _glKeyboardSync(e.target), true);
             document.addEventListener('focusout', (e) => _glKeyboardSync(e.relatedTarget || null), true);
+            // the preview's pop-in and a bar or a dock sliding in move them with no resize and no scroll
+            const moved = (e) => { if (e.target && typeof e.target.matches === 'function' && e.target.matches('#gl-preview, #gl-go-bar, .ovnav-appbar, #bcs-golive, .ovdk-pill')) _glPreviewLift(); };
+            document.addEventListener('animationend', moved, true);
+            document.addEventListener('transitionend', moved, true);
         }
         if (typeof ResizeObserver === 'function') w.ro = new ResizeObserver(fit);
         if (typeof MutationObserver === 'function' && document.documentElement) {
@@ -3144,7 +3318,8 @@ function _wsOpenPopoutChat() {
     // right window before going live too (never global chat).
     const liveSessionId = _wsGetLiveSessionId(ms.id) || null;
     const username = (typeof currentUser !== 'undefined' && currentUser && currentUser.username) || null;
-    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username); return; }
+    // An unlisted slot's name goes along: the pop-out finds a named unlisted stream by it, never by its number.
+    if (typeof popoutChat === 'function' && (username || liveSessionId)) { popoutChat('stream', liveSessionId, username, ms.unlisted ? (ms.slug || null) : null); return; }
     if (!username) return;
     window.open(`/popout/${encodeURIComponent(username)}`, `openvibe_chat_chan-${username}`, 'width=400,height=600,menubar=no,toolbar=no,resizable=yes');
 }
@@ -3864,6 +4039,9 @@ async function _wsSaveAll() {
 
         // Update local state
         if (updated.managed_stream) {
+            // The name the server gave an unlisted slot goes in the name box, so the next save sends it back.
+            const slugBox = document.getElementById('bc-slug');
+            if (slugBox && !slugBox.value.trim() && updated.managed_stream.slug) slugBox.value = updated.managed_stream.slug;
             _wsState.selectedMs = { ..._wsState.selectedMs, ...updated.managed_stream };
             const idx = _wsState.managedStreams.findIndex(m => m.id === _wsState.selectedId);
             if (idx !== -1) _wsState.managedStreams[idx] = { ..._wsState.managedStreams[idx], ...updated.managed_stream };
@@ -5432,12 +5610,12 @@ function _wsRestreamPlatformChanged() {
 
 function _wsCopyOverlayUrl() {
     const input = document.getElementById('bc-ws-overlay-url');
-    if (!input) return;
+    if (!input || !input.value) return;
     copyWords(input.value).then((ok) => { if (ok) toast('Overlay URL copied!', 'success'); else prompt('Copy manually:', input.value); });
 }
 
 function _wsPreviewOverlay() {
     const input = document.getElementById('bc-ws-overlay-url');
-    if (!input) return;
+    if (!input || !input.value) return;
     window.open(input.value, '_blank', 'noopener');
 }

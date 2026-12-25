@@ -6,10 +6,19 @@
  * when the row was written. The recording can turn private later. So each place that shows such a row asks here,
  * and this asks OpenVibe.Media what the recording's audience is now.
  *
- *   vodsShown(ids)          → Set of the VOD ids that are public now
+ *   vodsShown(ids, { unknown }) → Set of the VOD ids that are public now; `unknown`, a Set, is given the ids Media
+ *                             could not be asked about (an error, a timeout or an empty answer; a 404 is an answer,
+ *                             deleted), for a caller that may not act on "not shown" alone
  *   vodShown(id)            → true when that one VOD is public now
+ *   aiClipsShown(clips, { waitMs, track }) → the AI clips (auto-clips) whose source recording (vod_id) is public now,
+ *                             in order; none at all when the answers do not come within waitMs (a page that lists them
+ *                             must not wait on Media past its own budget). `track.partial` is set when Media did not
+ *                             answer for one of them, so the caller keeps that page briefly
+ *   clipsShown(clips, { waitMs, track }) → a mixed list with each AI clip held to aiClipsShown and people's clips kept,
+ *                             in order (a list of both kinds, such as a channel's most-watched clips)
  *   streamShown(id, extra)  → true when the stream's replay was not taken down and every recording part Live knows of
- *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now
+ *                             (stream_history, plus the VOD ids in `extra` for rows from before it) is public now,
+ *                             and hidden-streams.js does not count it among the streamer's hidden streams
  *
  * Closed when unknown: private, link-only, people-only, deleted, an error, a timeout or a stream with no known
  * recording all answer "not shown". Each answer is kept 60 s (an error 10 s), and the same lookup made twice at
@@ -36,9 +45,14 @@ function ask(id) {
     const hit = kept.get(id);
     if (hit && Date.now() - hit.at < hit.ttl) return hit.promise;
     const entry = { at: Date.now(), ttl: KEEP_MS, promise: null };
+    // null: not known (vodsShown counts it not shown, and names it in `unknown`). A 200 with no recording in it (its body
+    // never came) is not known either. Media's 404 is an answer: Live's key sees every recording of its own, private ones
+    // too, so the id is gone (deleted), as final as "private" (2026-12-24 review: read as unknown, it left the overview
+    // job never stamping a streamer whose one public note pointed at a deleted recording).
+    const unknownNow = () => { entry.ttl = KEEP_ERROR_MS; return null; };
     entry.promise = media.getVod(id, { timeoutMs: LOOKUP_MS }).then(
-        (v) => !!v && vodIdOf(v.id) === id && isPublic(v),
-        () => { entry.ttl = KEEP_ERROR_MS; return false; },
+        (v) => (v && vodIdOf(v.id) === id ? isPublic(v) : unknownNow()),
+        (err) => (err && (err.status === 404 || err.status === 410) ? false : unknownNow()),
     );
     kept.delete(id);
     kept.set(id, entry);
@@ -46,7 +60,7 @@ function ask(id) {
     return entry.promise;
 }
 
-async function vodsShown(ids) {
+async function vodsShown(ids, { unknown = null } = {}) {
     const list = [...new Set((Array.isArray(ids) ? ids : []).map(vodIdOf))];
     const shown = new Set();
     if (list.includes(null)) list.splice(list.indexOf(null), 1);
@@ -54,7 +68,9 @@ async function vodsShown(ids) {
     await Promise.all(Array.from({ length: Math.min(AT_ONCE, list.length) }, async () => {
         while (next < list.length) {
             const id = list[next++];
-            if (await ask(id)) shown.add(id);
+            const answer = await ask(id);
+            if (answer) shown.add(id);
+            else if (answer === null && unknown) unknown.add(id);
         }
     }));
     return shown;
@@ -77,9 +93,32 @@ async function streamShown(streamId, extra = []) {
     } catch { return false; }
     if (!ids.length) return false;
     const shown = await vodsShown(ids);
-    return ids.every((n) => shown.has(n));
+    // Media may know a recording of this stream that Live's history does not (hidden-streams.js asks it for all of them).
+    return ids.every((n) => shown.has(n)) && !(await require('./hidden-streams').isHidden(sid).catch(() => true));
+}
+
+async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null } = {}) {
+    const rows = Array.isArray(clips) ? clips : [];
+    if (!rows.length) return [];
+    const unknown = new Set();
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, waitMs, null); });
+    const shown = await Promise.race([vodsShown(rows.map((c) => c && c.vod_id), { unknown }).catch(() => null), late]).finally(() => clearTimeout(timer));
+    if (track && (!shown || unknown.size)) track.partial = true;
+    if (!shown) return [];
+    return rows.filter((c) => c && shown.has(vodIdOf(c.vod_id)));
+}
+
+const isAiClip = (c) => !!(c && (c.auto_generated === true || Number(c.auto_generated) === 1));
+
+async function clipsShown(clips, opts = {}) {
+    const rows = (Array.isArray(clips) ? clips : []).filter(Boolean);
+    const ai = rows.filter(isAiClip);
+    if (!ai.length) return rows;
+    const shown = new Set(await aiClipsShown(ai, opts));
+    return rows.filter((c) => !isAiClip(c) || shown.has(c));
 }
 
 function _reset() { kept.clear(); }
 
-module.exports = { vodsShown, vodShown, streamShown, KEEP_MS, _reset };
+module.exports = { vodsShown, vodShown, streamShown, aiClipsShown, clipsShown, KEEP_MS, _reset };

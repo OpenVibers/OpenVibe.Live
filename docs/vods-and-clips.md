@@ -132,6 +132,18 @@ how the history is used:
 - **Clips from the go-live studio**: the clip panel's marks are stream time; the server cuts the part that recorded the
   moment, in that part's time (`POST /api/vods/clips` with `stream_id`, `stream_time: true`, `start_time`, `end_time`).
   Stream 2795's studio sent those times to part 1 and Media refused them ("Start time exceeds video duration").
+- **Clips from a rewound player** (`LIVE_DVR_PLAYHEAD_CLIPS=1`, off by default): the Clip button sends the playhead
+  (`playhead`, stream seconds) with `live: true`, and the clip ends there, not at the live edge. Inside one part it is
+  that part's clip in its own time. A window that reaches back across a reconnect goes to the stream's joined Media
+  recording (`recording_time`), so it crosses the join; one that ends at, or just after, a part's start keeps what the
+  part before recorded. The joined recording is used only when the clipper may see every part the window covers, and the
+  clip is never more visible than the most hidden of them (Media takes a recording clip's visibility as sent). A VOD
+  clip sent in recording time (`vod_id` with `recording_time: 1`) follows the same rule. A Media failure while reading the
+  recording or a part answers that error: it never counts as "no join" and cuts nothing. A join Media has not prepared
+  yet is Media's to wait for: 202 `{ clip, job_id, pending: true }` as on every way a clip is made (below), and the Clip
+  button follows that job; Media refusing the window (409) stays an error. A closed agent stream is clipped by its owner
+  only, asked again right before Media is, over every VOD the clip covers. A rewound player that cannot tell
+  where it is in the stream sends `playhead: "unknown"` and gets 409 `playhead_unknown: true`, not a live-edge clip.
 - **Transcripts, the Rundown, Vibe's voice clips and AI moments** move stream-time lines into the VOD's own time. The
   speech capture's offsets are stream time across a capture restart (they used to fall behind by every gap).
 - **The rewind** above.
@@ -144,6 +156,13 @@ Viewers can create clips from live streams:
 3. The clip is saved from the server-side recording
 
 Clips are **unlisted by default** — the stream owner can publish or delete them from the dashboard.
+
+`POST /api/vods/clips` answers **201** `{ clip }` with a clip Media made at once, and **202** `{ clip, job_id, pending }`
+with one Media still has to make: a cut, or, with `pending: true`, a clip over a recording whose parts are not prepared
+yet (Media waits for them, which can take hours: OpenVibe.Media docs/recordings.md §4). Until 12-24 both were 201. The
+Clip buttons follow that job (`public/js/ov-clip-jobs.js`, `GET /api/clips/:id/job`) until the clip is ready or failed,
+across a reload too: a cut for 30 minutes, a pending clip for 6 hours. A repeat of a clip being made is the same job,
+and its streamer is told once. Cases: `test/clip-pending-job.test.js`.
 
 ### Naming a clip
 

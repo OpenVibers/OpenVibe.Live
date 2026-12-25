@@ -71,7 +71,8 @@ const gate = async () => {
     if (mediaMode === 'down') throw new media.MediaApiError('Media unreachable', 0);
 };
 media.listVods = async (q = {}) => {
-    asked.push({ kind: 'vods', ...q });
+    // server/media-proxy/hidden-streams.js asks for a streamer's private recordings to know what to leave out.
+    asked.push({ kind: q.include_recording && q.user_id ? 'hidden-streams' : 'vods', ...q });
     await gate();
     const leaky = mediaMode === 'ignore-filters';
     const rows = order(VODS.filter((v) => leaky || ((q.include_private || v.is_public) && since(v, q))), q);
@@ -215,7 +216,7 @@ server.on('listening', async () => {
     await check('privacy: nothing asks for hidden items; answers carry only the public card fields', async () => {
         await get('/api/content/feed?limit=30');
         await get('/api/content/moments?limit=30');
-        assert.ok(asked.every((a) => !a.include_private && !a.include_unlisted), 'no include_private/include_unlisted upstream');
+        assert.ok(asked.filter((a) => a.kind !== 'hidden-streams').every((a) => !a.include_private && !a.include_unlisted), 'no include_private/include_unlisted upstream');
         assert.ok(communityCalls.every((c) => !c.query.include_unlisted && !c.act.staff && c.act.liveUserId == null), 'Community is read as nobody in particular');
         const r = await get('/api/content/feed?limit=30');
         assert.deepStrictEqual(findSecrets(r.json), []);
