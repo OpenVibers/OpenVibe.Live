@@ -561,7 +561,7 @@ function _resetCaches() {
 }
 
 module.exports = {
-    isPublic,
+    isPublic, finished,
     publicPartsForStreams, publicVodsForStreams, attachPublicVods, publicVodIdsByStream, vodsForManagedStream, userVods, vodCounts,
     userClips, countClipsTaken, streamClips, clipStartTimes, refreshStreamClipCount, topContentRanges,
     userPastes, countUserPastes, userPastesForAi, publicPastesForAi, sameRead, avatarPastes,
