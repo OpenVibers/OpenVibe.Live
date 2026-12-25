@@ -196,27 +196,63 @@ async function heroMomentFrames() {
     return moments.filter((_, i) => current[i]);
 }
 
+// Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
+// outage keeps showing a moment for at most HERO_PUBLIC_GRACE_MS after its last public answer, never longer: a recording
+// made private while Media cannot be asked still leaves the Home hero within 15 minutes. A recording never confirmed
+// public (an unknown or unbound one) is not shown at all. An answer to an older ask that lands late does not replace a
+// newer one: a slow "public" cannot bring back a moment a later ask was told is private.
+const HERO_PUBLIC_GRACE_MS = 15 * 60_000;
+const _heroAnswers = new Map();
+
+/**
+ * The stored picks that may be shown now, each with its proof: `owner` is the recording's owner when Media says it is
+ * public at this instant, or undefined when Media could not say and it was public within the grace. A recording that
+ * is private, link-only, people-only or gone (owner null) drops out at once. One proof per recording.
+ */
+async function heroShownMoments({ now = Date.now() } = {}) {
+    // The selected frame must still be current (heroMomentFrames, read through the exports so tests can stall it), and
+    // then Media must confirm each recording public.
+    const list = await module.exports.heroMomentFrames();
+    const ids = [...new Set(list.map((m) => Number(m.vodId)))];
+    const signal = AbortSignal.timeout(3000);
+    const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+    for (const [id, owner] of proofs) {
+        if (!owner && owner !== null) continue;   // no answer: the last one stands
+        const last = _heroAnswers.get(id);
+        if (!last || now >= last.at) _heroAnswers.set(id, { at: now, public: Boolean(owner) });
+    }
+    for (const [id, last] of _heroAnswers) {
+        if ((last.public && !proofs.has(id)) || now - last.at > HERO_PUBLIC_GRACE_MS) _heroAnswers.delete(id);
+    }
+    return list.flatMap((m) => {
+        const owner = proofs.get(Number(m.vodId));
+        const last = _heroAnswers.get(Number(m.vodId));
+        // Shown only while Media's newest answer is public: a private one from a later ask wins over this ask's own.
+        if (owner === null || !last?.public) return [];
+        // A stored owner must match the recording's: otherwise the moment shows, crediting nobody.
+        return [{ ...m, owner: owner && m.userId != null && Number(m.userId) !== owner ? undefined : owner }];
+    });
+}
+
 async function heroMoments() {
     try {
-        const list = await heroMomentFrames();
-        // One fresh proof per source, even when several moments share a recording.
-        const ids = [...new Set(list.map((m) => Number(m.vodId)))];
-        const signal = AbortSignal.timeout(3000);
-        const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
-        const owners = list.map((m) => {
-            const owner = proofs.get(Number(m.vodId));
-            if (owner && m.userId != null && Number(m.userId) !== owner) return undefined;
-            return owner;
-        });
+        const list = await heroShownMoments();
+        const owners = list.map((m) => m.owner);
         const people = await db.getPeopleByIds(owners.filter((id) => id != null)).catch(() => null);
-        return list.map((m, i) => {
-            const owner = owners[i];
+        return list.map((m) => {
+            const owner = m.owner;
             const who = people?.get(owner);
             return { ...momentCard(m),
                 username: who?.username || null, display_name: who?.display_name || null,
-                ...(owner === undefined || (owner != null && !people) ? { credit_status: 'unavailable' } : {}) };
+                ...(owner === undefined || !people ? { credit_status: 'unavailable' } : {}) };
         });
     } catch { return []; }
+}
+
+/** A kept hero collage with only the AI moments shown now (heroMoments): one dropped since it was built leaves it too. */
+function _collageNow(media, moments) {
+    const shown = new Set(moments.map((m) => m.href));
+    return Array.isArray(media) ? media.filter((it) => !it || it.kind !== 'moment' || shown.has(it.href)) : media;
 }
 
 const { publicOk } = require('../ai/hero-copy');
@@ -393,10 +429,15 @@ router.get('/featured', async (req, res) => {
         // Playback endpoint for the two protocols the home page can play itself; no keys travel.
         if (pick.protocol === 'rtmp') stream.endpoint = { flvUrl: `/api/streams/rtmp-proxy/${pick.id}.flv` };
         else if (pick.protocol === 'jsmpeg') {
+            // 12-23 (#1754 review): the relay's public address, as the channel page gets it (streaming/offers.js
+            // endpointFor): the page's own host with the port is dropped behind a CDN. A stream the relay holds no channel
+            // for (a restart forgot it) has no relay to play: the card's old guess, port 9710, is another stream's.
             try {
                 const key = pick.managed_stream_key || (await db.getUserById(pick.user_id))?.stream_key;
-                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key) || {};
-                stream.endpoint = { videoPort: info.videoPort || info.video_port || info.wsPort || null };
+                const info = require('../streaming/jsmpeg-relay').getChannelInfo(key);
+                const videoPort = Number(info && (info.videoPort || info.video_port || info.wsPort)) || 0;
+                const wsUrl = videoPort ? require('../streaming/offers').jsmpegWsUrl(require('../config').jsmpeg?.publicUrl, videoPort) : null;
+                stream.endpoint = videoPort ? { videoPort, ...(wsUrl ? { wsUrl } : {}) } : null;
             } catch { stream.endpoint = null; }
         } else stream.endpoint = null;
         let moment = null;
@@ -575,7 +616,8 @@ router.get('/hero', async (req, res) => {
                 0, ...cards.map(item => ({ ...item, kind: 'moment' })));
             media = media.slice(0, 28);
         }
-        res.json({ ...old, media, moments, stats, slogans });
+        // Then only the moments shown now (main's #1790): one dropped since the collage was built leaves it too.
+        res.json({ ...old, media: _collageNow(media, moments), moments, stats, slogans });
     } catch (err) {
         console.error('[Home] hero error:', err.message);
         res.status(500).json({ error: 'Failed to load hero' });
@@ -1041,6 +1083,8 @@ module.exports.heroSlogans = heroSlogans;
 module.exports.heroMoments = heroMoments;
 module.exports.heroMomentPicks = heroMomentPicks;
 module.exports.heroMomentFrames = heroMomentFrames;
+module.exports.heroShownMoments = heroShownMoments;
+module.exports._heroAnswers = _heroAnswers;
 module.exports.heroPayload = heroPayload;
 
 // Warm the hero caches once boot has finished (~6s on production). Every deploy restarts the process with empty caches, and

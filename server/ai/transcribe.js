@@ -459,10 +459,25 @@ function _transcribeWavInner(wavPath, { timeoutMs = 180000, offsetSec = 0, live 
                 text: it.text || '',
             }));
             const segments = _cleanSegments(segsRaw);
-            finish({ text: _joinSegments(segments), segments, ok: true });
+            // `language` is the one whisper says it decoded in (its JSON's result.language: the forced -l, or the
+            // language it detected for -l auto), never the one a caller asked for: a Spanish channel with no
+            // multilingual model decodes in English and says en. A run that does not say leaves it off (unknown).
+            const said = _decodedLanguage(parsed, lang);
+            finish({ text: _joinSegments(segments), segments, ok: true, ...(said ? { language: said } : {}) });
         });
         ff.on('error', (e) => finish({ text: '', segments: [], ok: false, error: e.message }));
     });
+}
+
+/**
+ * The language whisper's JSON says it decoded in (`result.language`), as a lower-case tag, or null. With a forced
+ * `-l`, a report of any other language is a contradiction and says nothing; with `-l auto` the detected one stands.
+ */
+function _decodedLanguage(parsed, forced) {
+    const l = parsed && parsed.result && parsed.result.language;
+    if (typeof l !== 'string' || !/^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i.test(l) || l.toLowerCase() === 'auto') return null;
+    const f = String(forced || 'auto').toLowerCase();
+    return f === 'auto' || f === l.toLowerCase() ? l.toLowerCase() : null;
 }
 
 /** Backward-compatible plain-text transcription of a WAV. */
@@ -531,7 +546,9 @@ async function transcribeWavDetailed(wavPath, opts = {}) {
         if (engineFor(opts && opts.language) === 'parakeet') {
             const r = await _parakeetInner(wavPath, opts);
             if (!await allowed()) return cancelled();
-            // A Parakeet failure (a crash, a bad model file) must not leave a hole: whisper takes the same audio.
+            // Parakeet is given no language (it detects one of its own and does not say which), so its result claims
+            // none: the language it was picked for is a request, not what it decoded in. A failure must not leave a
+            // hole: whisper takes the same audio, and its result says which language it decoded in.
             if (r.ok || !whisperAvailable()) return r;
             console.warn(`[Transcribe] parakeet failed (${r.error}); whisper takes this audio`);
             if (!await allowed()) return cancelled();

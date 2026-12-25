@@ -558,7 +558,15 @@ function _getUserMediaWithTimeout(constraints, timeoutMs = 15000) {
  */
 // Live's own last step in the camera help: there is always the screen (OVCapture.explain's { instead }).
 const GL_SCREEN_INSTEAD = 'Or go live with your screen instead: "Use a screen or an app instead" below.';
-async function requestMediaPermissions() {
+// One ask at a time (12-23): a second press while the browser is still asking (Turn on camera beside Preview, a click
+// and a touch) shares the first's answer instead of opening the camera twice. The answer: true when the camera (or the
+// microphone) is on, false when it is not (the card's fix box says why).
+let _bcPermAsk = null;
+function requestMediaPermissions() {
+    if (!_bcPermAsk) _bcPermAsk = _bcAskMediaPermissions().finally(() => { _bcPermAsk = null; });
+    return _bcPermAsk;
+}
+async function _bcAskMediaPermissions() {
     console.log('[Broadcast] requestMediaPermissions() called');
     const permReq = document.getElementById('bc-perm-request');
     const devSelects = document.getElementById('bc-device-selects');
@@ -580,7 +588,7 @@ async function requestMediaPermissions() {
         console.warn('[Broadcast] Camera/mic API not available');
         _glShowFix(OVCapture.explain({ name: 'NoApi' }, permMode, { instead: GL_SCREEN_INSTEAD }));
         if (btn) { btn.disabled = false; btn.innerHTML = btnOrigText; }
-        return;
+        return false;
     }
     let failed = false;
 
@@ -638,6 +646,7 @@ async function requestMediaPermissions() {
             btn.innerHTML = failed ? '<i class="fa-solid fa-rotate-right" aria-hidden="true"></i><span id="bc-perm-btn-text">Try again</span>' : btnOrigText;
         }
     }
+    return !failed;
 }
 
 function _populateCreateDeviceDropdowns(devices) {

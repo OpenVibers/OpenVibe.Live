@@ -45,7 +45,16 @@ async function main() {
     db.getState = async k => state.get(k);
     db.setState = async (k, v) => { state.set(k,v); };
     db.isAiDerivationEnabled = db.isAiDerivationEnabledStrict = async id => (allowed && id === vod.user_id) || (secondVod !== null && id === secondVod.user_id);
-    db.get = async sql => sql.includes('COUNT') ? {c:1} : stream;
+    // Main's #1790: a hero moment shows only while Media confirms its recording public now (publicMomentOwner: Live's
+    // stream_history binding, then Media's rundownSourceAuthority). The proof follows the same VOD state as getVod.
+    db.get = async (sql, params = []) => sql.includes('stream_history h')
+        ? (Number(params[0]) === vod.id || Number(params[0]) === secondVod?.id ? {stream_id:stream.id, user_id:Number(params[0]) === vod.id ? vod.user_id : secondVod.user_id} : null)
+        : sql.includes('COUNT') ? {c:1} : stream;
+    media.rundownSourceAuthority = async (_streamId, vodId) => {
+        const v = await media.getVod(vodId);
+        if (!v) return {exists:false, visibility:null};
+        return {exists:true, visibility: v.audience === 'people' ? 'people' : (v.visibility || 'private')};
+    };
     db.getVodAiState = async () => ({ai_overview_short:'A performer catches a flying ball just in time.'});
     db.getStreamMemories = async () => [{offset_seconds:42, description:'Catching the flying ball with both hands'}];
     db.getStreamTranscriptSegments = db.getTimeline = async () => [];
