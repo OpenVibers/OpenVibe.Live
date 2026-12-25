@@ -14,10 +14,21 @@
 const express = require('express');
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
-const { can } = require('../auth/permissions');
+const { can, isStaff } = require('../auth/permissions');
 const { optionalAuth } = require('../auth/auth');
 
 const router = express.Router();
+
+// Unlisted streams (migration 0078) are on no public list, so not on these either: the channel's summary, history and
+// counts leave them out (db.listedSql) for everybody but the streamer and staff, and one stream's figures and chart
+// open to them, or to a read that names its slot (?slot=<name>, or its number while it has no name). Stricter than
+// the stream routes' unlistedStreamClosed: a stream's number alone opens none of these, named slot or not.
+const seesAll = (req, userId) => !!(req.user && (Number(req.user.id) === Number(userId) || isStaff(req.user)));
+function unlistedClosed(req, stream) {
+    if (!stream.unlisted || seesAll(req, stream.user_id)) return false;
+    if (!stream.managed_stream_id) return true;
+    return !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80));
+}
 
 // ── Public: Channel summary stats ────────────────────────────
 // Anyone can see aggregate stats for a channel
@@ -27,8 +38,10 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
 
         const days = Math.min(parseInt(req.query.days) || 30, 365);
+        const listedOnly = !seesAll(req, channel.user_id);
         // WS-E task 6: from Network's creator analytics when ANALYTICS_SOURCE=network, else (or on any failure) Live's tables.
-        const data = (await require('../analytics/network-analytics').summaryFor(channel.user_id, days)) || await db.getChannelAnalyticsSummary(channel.user_id, days);
+        const data = (await require('../analytics/network-analytics').summaryFor(channel.user_id, days, { listedOnly }))
+            || await db.getChannelAnalyticsSummary(channel.user_id, days, { listedOnly });
 
         // Public view — return summary + stream list (no revenue data)
         res.json({
@@ -59,7 +72,7 @@ router.get('/channel/:username', optionalAuth, async (req, res) => {
 });
 
 // ── Public: Stream history with stats ────────────────────────
-router.get('/channel/:username/streams', async (req, res) => {
+router.get('/channel/:username/streams', optionalAuth, async (req, res) => {
     try {
         const channel = await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
@@ -67,6 +80,7 @@ router.get('/channel/:username/streams', async (req, res) => {
         const page = Math.max(1, parseInt(req.query.page) || 1);
         const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
         const offset = (page - 1) * limit;
+        const listed = seesAll(req, channel.user_id) ? '' : ` AND ${db.listedSql('s')}`;
 
         const streams = await db.all(`
             SELECT s.id, s.title, s.category, s.started_at, s.ended_at, s.duration_seconds,
@@ -74,13 +88,13 @@ router.get('/channel/:username/streams', async (req, res) => {
                    sa.avg_viewers, sa.ai_avg_viewers, sa.unique_chatters, sa.total_messages, sa.clips_created
             FROM streams s
             LEFT JOIN stream_analytics sa ON sa.stream_id = s.id
-            WHERE s.user_id = ? AND s.duration_seconds > 0
+            WHERE s.user_id = ? AND s.duration_seconds > 0${listed}
             ORDER BY s.started_at DESC
             LIMIT ? OFFSET ?
         `, [channel.user_id, limit, offset]);
 
         const countRow = await db.get(
-            'SELECT COUNT(*) as cnt FROM streams WHERE user_id = ? AND duration_seconds > 0',
+            `SELECT COUNT(*) as cnt FROM streams s WHERE s.user_id = ? AND s.duration_seconds > 0${listed}`,
             [channel.user_id]
         );
 
@@ -98,13 +112,13 @@ router.get('/channel/:username/streams', async (req, res) => {
 });
 
 // ── Public: Single stream analytics with viewer chart ────────
-router.get('/stream/:id', async (req, res) => {
+router.get('/stream/:id', optionalAuth, async (req, res) => {
     try {
         const streamId = parseInt(req.params.id);
         if (!streamId) return res.status(400).json({ error: 'Invalid stream ID' });
 
         const stream = await db.getStreamById(streamId);
-        if (!stream) return res.status(404).json({ error: 'Stream not found' });
+        if (!stream || unlistedClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
 
         // Get or compute analytics
         let analytics = await db.getStreamAnalytics(streamId);
@@ -118,6 +132,10 @@ router.get('/stream/:id', async (req, res) => {
 
         // Get the user info for display
         const user = await db.getUserById(stream.user_id);
+        // Made unlisted while these were read: the answer follows the switch as it is now.
+        if (!seesAll(req, stream.user_id) && unlistedClosed(req, (await db.getStreamById(streamId)) || { unlisted: true })) {
+            return res.status(404).json({ error: 'Stream not found' });
+        }
 
         res.json({
             stream: {
