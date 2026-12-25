@@ -77,8 +77,8 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
     media.listVods = async (q) => {
         mediaCalls.vods.push(Number(q.stream_id));
         return Number(q.stream_id) === A
-            ? { vods: [{ id: 700, watch_id: 'w700', status: 'ready', duration_seconds: 1800, thumbnail_url: null }, { id: 999, status: 'processing', duration_seconds: 0 }] }
-            : { vods: [{ id: 701, watch_id: 'w701', status: 'ready', duration_seconds: 3000, thumbnail_url: null }, { id: 700, watch_id: 'w700', status: 'ready', duration_seconds: 1800, thumbnail_url: null }] };
+            ? { vods: [{ id: 700, watch_id: 'w700', visibility: 'public', status: 'ready', duration_seconds: 1800, thumbnail_url: null }, { id: 999, status: 'processing', duration_seconds: 0 }] }
+            : { vods: [{ id: 701, watch_id: 'w701', visibility: 'public', status: 'ready', duration_seconds: 3000, thumbnail_url: null }, { id: 700, watch_id: 'w700', visibility: 'public', status: 'ready', duration_seconds: 1800, thumbnail_url: null }] };
     };
     media.listClips = async (q) => {
         mediaCalls.clips.push(Number(q.stream_id));

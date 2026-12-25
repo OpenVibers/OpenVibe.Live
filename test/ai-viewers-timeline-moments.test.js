@@ -870,11 +870,12 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
                 if (controller.holdReadiness && controller.readinessStage === 'timelineEnabled') return await readinessValue('true');
                 return 'true';
             },
-            async getLiveStreams() {
+            async getListedStreams() {
                 controller.liveCalls += 1;
                 return controller.liveStreams;
             },
             async getTimelineVodId() { return null; },
+            async isStreamUnlisted() { return false; },
             addTimelineEvents(rows, opts) { return controller.store.addTimelineEvents(rows, opts); },
         });
         installStub(stubPaths.ai, {

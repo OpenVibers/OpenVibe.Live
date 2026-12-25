@@ -21,6 +21,8 @@ const db = require('../server/db/database');
     require('../server/chat/chat-reads').windowStatsPeek = async () => ({ messages: 0 });
     require('../server/chat/chat-reads').windowStats = async () => ({ messages: 0 });
     require('../server/home/daily-quest').readDailyQuest = async () => null;
+    // Nothing here was recorded: OpenVibe.Media says so (the recap links ask server/media-proxy/hidden-streams.js).
+    require('../server/media-client').listVods = async () => ({ vods: [] });
 
     const ago = (min) => new Date(Date.now() - min * 60000).toISOString().replace('T', ' ').slice(0, 19);
     const mk = async (username) => {

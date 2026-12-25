@@ -8,6 +8,7 @@ const http = require('http');
 (async () => {
     let calls = 0;
     let status = 200;
+    let peopleBefore = { total: 9, new: 5, returning: 4 };
     const seen = [];
     const media = http.createServer((req, res) => {
         calls += 1;
@@ -16,7 +17,7 @@ const http = require('http');
             res.setHeader('content-type', 'application/json');
             const q = new URL(req.url, 'http://x').searchParams;
             if (q.get('people') === '1') {
-                const people = q.get('offset_days') === '7' ? { total: 9, new: 5, returning: 4 } : { total: 12, new: 7, returning: 5 };
+                const people = q.get('offset_days') === '7' ? peopleBefore : { total: 12, new: 7, returning: 5 };
                 return res.end(JSON.stringify({ people }));
             }
             return res.end(JSON.stringify({ totals: { live_now: 7 }, live_busiest: { service: 'live', kind: 'stream', item_id: '7', live_now: 3 } }));
@@ -57,6 +58,15 @@ const http = require('http');
         { count: 7, busiest: { service: 'live', kind: 'stream', item_id: '7', live_now: 3 } }, 'watching now: the public site total and its busiest item');
     assert.deepStrictEqual(await mediaClient.viewNetworkPeople(), { total: 12, new: 7, returning: 5 }, 'network people: this week');
     assert.deepStrictEqual(await mediaClient.viewNetworkPeople({ offsetDays: 7 }), { total: 9, new: 5, returning: 4 }, 'network people: the week before');
+    // W3-USAGE-02 review (2): a count Media left out or sent as null is no answer, never a zero ("none last week").
+    peopleBefore = { total: 9, new: 5 };
+    assert.deepStrictEqual(await mediaClient.viewNetworkPeople({ offsetDays: 7 }), { total: 9, new: 5, returning: null }, 'a missing returning count is null');
+    peopleBefore = { total: 9, new: null, returning: null };
+    assert.deepStrictEqual(await mediaClient.viewNetworkPeople({ offsetDays: 7 }), { total: 9, new: null, returning: null }, 'null counts stay null');
+    peopleBefore = { total: 9, new: 0, returning: 0 };
+    assert.deepStrictEqual(await mediaClient.viewNetworkPeople({ offsetDays: 7 }), { total: 9, new: 0, returning: 0 }, 'a measured zero stays zero');
+    peopleBefore = { total: null, new: 1, returning: 1 };
+    assert.strictEqual(await mediaClient.viewNetworkPeople({ offsetDays: 7 }), null, 'no total is no split');
 
     await new Promise((r) => media.close(r));
     console.log('views-counts: ok');
