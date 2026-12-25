@@ -77,16 +77,31 @@ function reportedCost(v) {
     return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, why = null, { runNotFound = false } = {}) {
-    // `why` (optional) keeps the status and AI's own code and words when the answer is null, whatever they say (AI-ROUTE-02).
-    // `uncertain`: the request reached AI (or may have) and its outcome is not known: no answer came back, a gateway
-    // answered 5xx without AI's own code, or a 2xx answer could not be read.
-    const note = (o) => { if (why) Object.assign(why, { status: 0, code: '', detail: '', retry_after_seconds: null, sent: false, uncertain: false }, o); };
+/**
+ * `outcome` (optional, per call): filled with what happened to THIS request, so a caller never has to read the
+ * module-wide lastProblem() that any other run (another stream, another feature) may have overwritten meanwhile:
+ *   { cancelled: true }                                      the guard stopped it; nothing was sent
+ *   { problem: { status, code, retry_after_seconds } }       AI refused or could not be reached
+ *
+ * `why` (optional, AI-ROUTE-02): keeps the status and AI's own code and words when the answer is null, whatever they
+ * say, and whether the request reached AI: { status, code, detail, retry_after_seconds, sent, uncertain }.
+ * `uncertain`: the request reached AI (or may have) and its outcome is not known: no answer came back, a gateway
+ * answered 5xx without AI's own code, or a 2xx answer could not be read.
+ */
+function _retryAfterSeconds(res) { const n = Number(res && res.headers && res.headers.get('retry-after')); return n > 0 ? n : null; }   // a huge one is kept (the caller caps it)
+async function _fetchJson(method, path, body, timeoutMs, retried = false, guard = null, { runNotFound = false, outcome = null, why = null } = {}) {
+    const note = (o) => { if (outcome) Object.assign(outcome, o); };
+    const explain = (o) => { if (why) Object.assign(why, { status: 0, code: '', detail: '', retry_after_seconds: null, sent: false, uncertain: false }, o); };
     let headers;
-    try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) { warn(`no service token for ${AUDIENCE}: ${e.message}`); note({ code: 'ai.no_token', detail: e.message }); return null; }
+    try { headers = await principal.serviceHeaders(AUDIENCE); } catch (e) {
+        warn(`no service token for ${AUDIENCE}: ${e.message}`);
+        note({ problem: { status: 0, code: 'ai.no_token', retry_after_seconds: null } });
+        explain({ code: 'ai.no_token', detail: e.message });
+        return null;
+    }
     // Final admission after token resolution: a stop/Kill while service headers were resolving must not send the
     // billable run POST (nor its 401 retry).
-    if (guard && !await guard()) { note({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
+    if (guard && !await guard()) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
     let res;
     try {
         res = await fetch(`${baseUrl()}${path}`, {
@@ -97,40 +112,47 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
         });
     } catch (e) {
         warn(`${method} ${path} failed: ${e.message}`);
+        note({ problem: { status: 0, code: 'ai.unreachable', retry_after_seconds: null } });
         // A timeout or a broken connection: the request may have gone out and nobody knows how it ended. Only a
         // connection that was never made sent nothing (mayHaveSent).
         const timedOut = !!e && (e.name === 'TimeoutError' || e.name === 'AbortError');
         const sent = timedOut || mayHaveSent(e);
-        note({ code: timedOut ? 'ai.timeout' : sent ? 'ai.connection_lost' : 'ai.unreachable', detail: String(e && e.message || e).slice(0, 300), sent, uncertain: sent });
+        explain({ code: timedOut ? 'ai.timeout' : sent ? 'ai.connection_lost' : 'ai.unreachable', detail: String(e && e.message || e).slice(0, 300), sent, uncertain: sent });
         return null;
     }
     const json = await res.json().catch(() => null);
     if (res.status === 401 && !retried) {                     // stale/rotated token: fetch a new one once
-        if (guard && !await guard()) { note({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
+        if (guard && !await guard()) { note({ cancelled: true }); explain({ code: 'ai.stopped', detail: 'stopped before the request was sent' }); return null; }
         principal.invalidate(AUDIENCE);
-        return await _fetchJson(method, path, body, timeoutMs, true, guard, why, { runNotFound });
+        return await _fetchJson(method, path, body, timeoutMs, true, guard, { runNotFound, outcome, why });
     }
     // AI's own answer that it has no such run (run.not_found), for a caller that keeps run ids: not an outage.
     if (runNotFound && res.status === 404 && json && json.code === 'run.not_found') return { runNotFound: true };
-    const answered = () => note({
+    const answered = () => explain({
         status: res.status, sent: true,
         code: String((json && json.code) || (res.status === 429 ? 'quota.exceeded' : `http.${res.status}`)).slice(0, 80),
         detail: String((json && (json.detail || json.message)) || `HTTP ${res.status}`).slice(0, 400),
-        retry_after_seconds: Number(res.headers.get('retry-after')) || Number(json && json.retry_after_seconds) || null,
+        retry_after_seconds: _retryAfterSeconds(res) || Number(json && json.retry_after_seconds) || null,
         // A 5xx without AI's own code came from a gateway in front of it: the run may exist.
         uncertain: res.status >= 500 && !(json && json.code),
     });
-    if (res.status === 429) { warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`); answered(); return null; }
+    if (res.status === 429) {
+        warn(`quota: ${(json && json.detail) || 'refused'} (retry after ${res.headers.get('retry-after') || '?'}s)`);
+        note({ problem: { status: 429, code: (json && json.code) || 'quota.exceeded', retry_after_seconds: _retryAfterSeconds(res) } });
+        answered();
+        return null;
+    }
     if (!res.ok && res.status !== 202) {
         // AI is resting (ai.resting): keep its sentence so a product can show it instead of "could not answer".
         if (res.status === 503 && json && json.code === 'ai.resting') _lastProblem = { ...RESTING, retry_after_seconds: Number(res.headers.get('retry-after')) || null };
         // The code and AI's own detail (it names the workflow a 403 refused, 11-15: nine namespace_denied a day, unnamed).
         warn(`${method} ${path} returned ${res.status} ${(json && json.code) || ''}${json && json.detail ? `: ${String(json.detail).slice(0, 160)}` : ''}`);
+        note({ problem: { status: res.status, code: (json && json.code) || `http.${res.status}`, retry_after_seconds: _retryAfterSeconds(res) } });
         answered();
         return null;
     }
     // A 2xx whose body could not be read: AI took the request, and what it made is not known.
-    if (json === null) note({ status: res.status, sent: true, code: 'ai.unreadable', detail: `HTTP ${res.status} with a body that is not JSON`, uncertain: true });
+    if (json === null) explain({ status: res.status, sent: true, code: 'ai.unreadable', detail: `HTTP ${res.status} with a body that is not JSON`, uncertain: true });
     return json;
 }
 
@@ -148,8 +170,21 @@ async function _fetchJson(method, path, body, timeoutMs, retried = false, guard 
  * Only an answer that says what happened (AI's own code, a 4xx) or a connection never made is not in flight. A run
  * still queued or running at the deadline comes back as it is, as before.
  */
-async function run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false } = {}) {
-    if (!enabled()) return null;
+async function run(workflow, input, opts = {}) { return await _run(workflow, input, opts, null); }
+
+/**
+ * run(), plus what happened to this one run: { run, cancelled, problem }. `problem` ({ status, code,
+ * retry_after_seconds }) is set when AI refused the request (429, 503, …) or could not be reached; `cancelled` when the
+ * guard stopped it before anything was sent. Unlike lastProblem() it belongs to this call alone.
+ */
+async function runOutcome(workflow, input, opts = {}) {
+    const outcome = { cancelled: false, problem: null };
+    const r = await _run(workflow, input, opts, outcome);
+    return { run: r, cancelled: !!outcome.cancelled, problem: outcome.problem || null };
+}
+
+async function _run(workflow, input, { target, attribution, idempotencyKey, waitMs = 60000, pollMs = 0, credentialSubject = null, task = null, guard = null, options = null, explain = false } = {}, outcome = null) {
+    if (!enabled()) { if (outcome) outcome.cancelled = true; return null; }
     _lastProblem = null;
     const wait = Math.max(0, Math.min(60000, waitMs));
     const why = explain ? {} : null;
@@ -159,9 +194,10 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
         task: task || undefined,
         credential: credentialSubject ? { subject: credentialSubject } : undefined,
         options: options || undefined,
-    }, wait + 15000, false, guard, why);
+    }, wait + 15000, false, guard, { outcome, why });
     let r = created && created.run;
     if (!r) {
+        if (outcome && !outcome.cancelled && !outcome.problem) outcome.problem = { status: 0, code: 'run.missing', retry_after_seconds: null };
         if (!explain) return null;
         const error = why && why.code ? why : { status: 502, code: 'run.missing', detail: 'AI answered without a run', retry_after_seconds: null, sent: true, uncertain: true };
         return { id: null, status: 'unanswered', phase: 'create', in_flight: !!(error.sent && (!error.status || error.uncertain)), error };
@@ -172,8 +208,9 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
     while (!TERMINAL.has(r.status) && Date.now() < deadline) {
         await new Promise(res => setTimeout(res, 1000));
         const pollWhy = explain ? {} : null;
-        const again = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(r.id)}`, null, 15000, false, null, pollWhy);
+        const again = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(r.id)}`, null, 15000, false, null, { outcome, why: pollWhy });
         if (!again || !again.run) {
+            if (outcome && !outcome.problem) outcome.problem = { status: 0, code: 'run.lost', retry_after_seconds: null };
             if (!explain) return null;
             // The run exists and was not seen to end: it is still the caller's work, under the same key.
             return { id: r.id, status: 'unanswered', phase: 'poll', in_flight: true, last_status: r.status, error: pollWhy && pollWhy.code ? pollWhy : { status: 502, code: 'run.missing', detail: 'AI answered without the run', retry_after_seconds: null, sent: true } };
@@ -190,7 +227,7 @@ async function run(workflow, input, { target, attribution, idempotencyKey, waitM
  */
 async function getRun(runId) {
     if (!enabled() || !runId) return null;
-    const json = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(runId)}`, null, 15000, false, null, null, { runNotFound: true });
+    const json = await _fetchJson('GET', `/api/v1/runs/${encodeURIComponent(runId)}`, null, 15000, false, null, { runNotFound: true });
     if (json && json.runNotFound) return { id: String(runId), status: 'not_found' };
     return (json && json.run) || null;
 }
@@ -202,7 +239,7 @@ async function getRun(runId) {
  */
 async function cancelRun(runId) {
     if (!enabled() || !runId) return null;
-    const json = await _fetchJson('POST', `/api/v1/runs/${encodeURIComponent(runId)}/cancel`, null, 15000, false, null, null, { runNotFound: true });
+    const json = await _fetchJson('POST', `/api/v1/runs/${encodeURIComponent(runId)}/cancel`, null, 15000, false, null, { runNotFound: true });
     if (json && json.runNotFound) return { id: String(runId), status: 'not_found' };
     return (json && json.run) || null;
 }
@@ -404,5 +441,5 @@ async function complete(o = {}, { toVisionJpeg } = {}) {
 }
 
 module.exports = {
-    refusalRule, enabled, run, getRun, cancelRun, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE,
+    refusalRule, enabled, run, runOutcome, getRun, cancelRun, postAudioRoute, structured, complete, image, usable, meter, imageInput, ownerRef, workflowFor, setRecorder, lastProblem, KIND_TO_WORKFLOW, AUDIENCE,
     mayHaveSent, reportedCost };
