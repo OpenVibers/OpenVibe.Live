@@ -3,7 +3,8 @@
 // and seamless"): every catalog issue draws as one title, one line and one button, inside the screen at 390 (touch) and
 // 1280 in dark and light; the button does the real thing (relink → _wsConnectPlatform, edit → _wsEditRestreamDest,
 // retry → _wsRetryRestreamDest, open → the platform's page in a new tab, then coming back re-checks at once); and the
-// go-live badge line (broadcast.js restreamDetailLine) draws a failed restream's issue instead of raw text.
+// go-live badge line (broadcast.js restreamDetailLine) draws a failed restream's issue instead of raw text, and counts an
+// automatic retry down on the server's clock (_restreamClockSkewMs), not this browser's.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -20,10 +21,16 @@ const start = src.indexOf('function restreamDetailLine(st)');
 const end = src.indexOf('\n}\n', start) + 3;
 assert.ok(start > 0 && end > start, 'restreamDetailLine is in broadcast.js');
 const detailFn = src.slice(start, end);
+// The page's own declaration of the clock it reads, lifted too: the fixture supplies what restreamDetailLine depends on.
+const skewDecl = src.match(/^let _restreamClockSkewMs = 0;$/m);
+assert.ok(skewDecl, 'broadcast.js declares _restreamClockSkewMs');
+// The server's clock runs an hour ahead of this browser's; its retry is 30 s away on the server's clock.
+const SKEW_MS = 3600000;
+const autoRetry = issues.forStatus(issues.issue('ingest_unreachable', 'custom'), { status: 'error', restartScheduled: true });
 
 const page = (theme) => `<!doctype html><html lang="en" data-theme="${theme}" data-theme-mode="${theme}" class="${theme === 'light' ? 'theme-light' : ''}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/broadcast.css"><title>Issues</title>${theme === 'light' ? '<style>:root{--bg-primary:#f6f7fb;--bg-card:#fff;--text-primary:#14161c;--text-secondary:#4a5060;--text-muted:#5f6675;color-scheme:light}body{background:#f6f7fb!important;color:#14161c}</style>' : ''}</head><body style="padding:16px">
-<div id="out" style="max-width:640px"></div><div id="badge"></div>
+<div id="out" style="max-width:640px"></div><div id="badge"></div><div id="retry"></div>
 <script>
 window.calls = [];
 window._wsConnectPlatform = (p) => calls.push('relink:' + p);
@@ -33,11 +40,14 @@ window._wsLoadOAuthStatus = () => calls.push('recheck-oauth');
 window.pollRestreamStatus = () => calls.push('recheck-status');
 const esc = (s) => String(s);
 function fmtUptime() { return '1m'; }
+${skewDecl[0]}
 </script>
 <script src="/js/restream-issue.js"></script>
 <script>${detailFn}</script>
 <script>
 document.getElementById('out').innerHTML = ${JSON.stringify(list)}.map((x) => ovRestreamIssue.html(x.issue, { destId: x.id })).join('');
+_restreamClockSkewMs = ${SKEW_MS};
+document.getElementById('retry').innerHTML = restreamDetailLine({ status: 'error', destId: 8, issue: ${JSON.stringify(autoRetry)}, nextRestartAt: Date.now() + ${SKEW_MS} + 30000, restartAttempts: 1 });
 document.getElementById('badge').innerHTML = restreamDetailLine({ status: 'failed', destId: 7, lastError: 'raw ffmpeg text with live_abc123', issue: ${JSON.stringify(issues.fromFfmpeg('Error opening output rtmps://live.twitch.tv/app/live_abc123: Input/output error', 'twitch'))} });
 </script></body></html>`;
 
@@ -71,7 +81,8 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
                 return { cards: cards.length, sw: document.documentElement.scrollWidth, minAct: Math.min(...acts.map((r) => r.height)),
                     out: cards.filter((c) => c.getBoundingClientRect().right > innerWidth + 0.5).length,
                     titleInk: ink(document.querySelector('.ovri-t')), bg: getComputedStyle(document.body).backgroundColor,
-                    badge: document.querySelector('#badge').innerText, badgeCode: (document.querySelector('#badge .ovri') || {}).dataset?.code };
+                    badge: document.querySelector('#badge').innerText, badgeCode: (document.querySelector('#badge .ovri') || {}).dataset?.code,
+                    retry: (document.querySelector('#retry .ovri-auto') || {}).textContent || '' };
             })())`));
             assert.strictEqual(m.cards, issues.CODES.length, `${w}/${theme}: every issue drawn`);
             assert.ok(m.sw <= w, `${w}/${theme}: no sideways scroll (${m.sw} > ${w})`);
@@ -79,6 +90,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             const coarse = await p.evaluate("matchMedia('(pointer: coarse)').matches");
             assert.ok(m.minAct >= (coarse ? 44 : 36) - 0.5, `${w}/${theme}: buttons ${m.minAct}px (44 on a touch screen; coarse=${coarse})`);
             assert.strictEqual(m.badgeCode, 'key_rejected', `${w}/${theme}: the go-live line draws the issue`);
+            assert.ok(/Trying again in (29|30)s/.test(m.retry), `${w}/${theme}: the retry counts down on the server's clock (${m.retry})`);
             assert.ok(/didn't accept the stream key/.test(m.badge) && !/live_abc123|ffmpeg/i.test(m.badge), `${w}/${theme}: plain words, no raw text or key (${m.badge})`);
             if (w === 390 && theme === 'dark') {
                 // The buttons do the real thing.
@@ -99,7 +111,7 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await p.close();
             await ctx.dispose();
         }
-        console.log(`restream-issue-chrome: ${issues.CODES.length} issues drawn at 390/1280 dark/light inside the screen, buttons act, back from the platform re-checks, the go-live line shows plain words`);
+        console.log(`restream-issue-chrome: ${issues.CODES.length} issues drawn at 390/1280 dark/light inside the screen, buttons act, back from the platform re-checks, the go-live line shows plain words and counts down on the server's clock`);
     } finally {
         await browser.close().catch(() => {});
         server.close();

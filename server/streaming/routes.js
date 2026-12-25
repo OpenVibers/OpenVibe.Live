@@ -403,6 +403,31 @@ async function channelPage(req, res) {
                 media.listClips({ channel_user_id: channel.user_id, auto_generated: 1, limit: aiClipsLimit, offset: aiClipsOffset, ...ownerReal }).catch(() => null),
             ]);
             vods = _rows(vr, 'vods'); vodTotal = vr?.total ?? vods.length;
+            // A multi-part recording is listed once, by its first part, with a recording summary
+            // (parts count, whole duration). About groups parts under one item, so attach the
+            // authorized recording metadata — every part row — for the multi-part recordings in
+            // this page, and read each first part at whole length (review FIX Live#1625):
+            // duration, links and playback come from the recording from the start, never from
+            // title guessing. Bounded to the page; a failed lookup leaves the summary only.
+            vods.forEach((v) => media.wholeVideo(v));
+            const multiPart = vods.filter((v) => v && v.recording && Number(v.recording.parts) > 1 && v.stream_id != null).slice(0, 12);
+            await Promise.all(multiPart.map(async (v) => {
+                const rec = v.recording || {};
+                const recId = Number(rec.recording_id != null ? rec.recording_id : rec.id);
+                const advertised = Number(rec.parts) || 0;
+                try {
+                    const r = await media.listVods({ stream_id: v.stream_id, user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, order: 'oldest', include_parts: 1, limit: 200, ...ownerReal }, { timeoutMs: 4000 });
+                    const rows = _rows(r, 'vods').filter((pp) => {
+                        if (!pp || Number(pp.stream_id) !== Number(v.stream_id)) return false;
+                        if (!Number.isFinite(recId)) return true;
+                        const pr = pp.recording || {};
+                        const rid = Number(pr.recording_id != null ? pr.recording_id : pr.id);
+                        return Number.isFinite(rid) && rid === recId;
+                    });
+                    if (rows.length > 1) v.recording_parts = rows.map((pp) => ({ ...pp }));
+                    if (advertised > rows.length) { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
+                } catch { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
+            }));
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
             clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
             aiClips = _rows(air, 'clips').filter(isAi); aiClipsTotal = air?.total ?? aiClips.length;
@@ -2586,15 +2611,28 @@ function unlistedStreamClosed(req, stream) {
         && !db.unlistedSlotOpens({ id: stream.managed_stream_id, slug: stream.managed_stream_slug }, String(req.query.slot || '').slice(0, 80)));
 }
 const STREAM_GATE_SQL = `SELECT s.id, s.user_id, s.managed_stream_id, s.is_live, s.protocol, s.kept_unlisted, COALESCE(ms.unlisted, false) AS unlisted, ms.slug AS managed_stream_slug,
-        ${db.agentHiddenSql('ms')} AS agent_hidden
+        ${db.agentHiddenSql('ms')} AS agent_hidden, ms.kind AS managed_stream_kind
     FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ?`;
+/**
+ * The gate of every read of a stream by its number (GET /:id, /:id/pips, /:id/health, /:id/history): unlistedStreamClosed
+ * above (a named unlisted slot's; a private or unlisted agent stream's, its streamer's and staff's only). → true when
+ * the answer is already sent: 404. `stream` needs STREAM_GATE_SQL's columns (db.getStreamById has them).
+ */
+function streamRefused(req, res, stream) {
+    const closed = !stream || unlistedStreamClosed(req, stream);
+    if (closed) res.set('Cache-Control', 'no-store').status(404).json({ error: 'Stream not found' });
+    return closed;
+}
 router.get('/:id/pips', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
-    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).then((r) => r || null, () => undefined) : null;   // null = no such stream, undefined = the read failed
+    if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    if (streamRefused(req, res, stream)) return;
     // An unlisted stream's answer is for this reader only: a shared cache must not hand it to a read without the name.
-    // The player's push-triggered re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
-    res.set('Cache-Control', stream.unlisted || stream.agent_hidden || stream.kept_unlisted ? 'private, max-age=15' : 'public, max-age=15');
+    // So is an agent stream's, public or not: it may be made private in the next second. The player's push-triggered
+    // re-reads revalidate (stream-pip.js poll(fresh)), so 15 s never delays a change (M7-PIP).
+    res.set('Cache-Control', stream.unlisted || stream.agent_hidden || stream.kept_unlisted || stream.managed_stream_kind === 'agent'
+        ? 'private, max-age=15' : 'public, max-age=15');
     res.json({ pips: (await attachPips({ managed_stream_id: stream.is_live ? stream.managed_stream_id : null })).pip_overlays });
 });
 
@@ -2603,8 +2641,9 @@ router.get('/:id/pips', optionalAuth, async (req, res) => {
 // the way in, which tracks the server receives, and the sound state; never a key, an address or a session id.
 router.get('/:id/health', optionalAuth, async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]) : null;
-    if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+    const stream = Number.isFinite(id) ? await db.get(STREAM_GATE_SQL, [id]).then((r) => r || null, () => undefined) : null;   // null = no such stream, undefined = the read failed
+    if (stream === undefined) return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+    if (streamRefused(req, res, stream)) return;
     let ingest = stream.protocol || 'unknown';
     let tracks = null;
     if (stream.is_live && ['webrtc', 'browser', 'screen'].includes(stream.protocol)) {
@@ -2659,7 +2698,7 @@ router.get('/:id/health-summary', requireAuth, async (req, res) => {
 router.get('/:id/history', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
-        if (!stream || unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        if (streamRefused(req, res, stream)) return;
         const history = require('./stream-history');
         const media = require('../media-client');
         const access = require('../media-proxy/access');
@@ -2699,8 +2738,9 @@ router.get('/:id/timeline', utcTimeline.gate, optionalAuth, utcTimeline.makeHand
 router.get('/:id', optionalAuth, async (req, res) => {
     try {
         const stream = await db.getStreamById(req.params.id);
-        if (!stream) return res.status(404).json({ error: 'Stream not found' });
-        if (unlistedStreamClosed(req, stream)) return res.status(404).json({ error: 'Stream not found' });
+        if (streamRefused(req, res, stream)) return;
+        const agentSession = stream.managed_stream_kind === 'agent';
+        delete stream.managed_stream_kind;
 
         // Read the key before redacting it: the JSMPEG relay channel is addressed by the slot key,
         // and deleting it first sent slot-keyed JSMPEG streams to the account-key channel.
@@ -2763,12 +2803,23 @@ router.get('/:id', optionalAuth, async (req, res) => {
         if (req.user && Number(req.user.id) === Number(stream.user_id)) await attachBroadcastDevice(stream);
         // An unlisted or non-public agent stream's picture goes to its streamer and staff only (db.picturePublic, the
         // rule /api/thumbnails keeps): to anyone else the answer leaves thumbnail_url out, and it is never cached. Read
-        // here, after every wait above; a lookup that fails leaves it out too.
+        // after every wait above; a lookup that fails leaves it out too. Only the agent session's second look follows.
         let gate = null;
         try { gate = await db.getStreamPictureGate(stream.id); } catch { gate = null; }
         if (!db.picturePublic(gate)) {
             res.set('Cache-Control', 'private, no-store');
             if (!(req.user && (Number(req.user.id) === Number(stream.user_id) || require('../auth/permissions').isStaff(req.user)))) delete stream.thumbnail_url;
+        }
+        // An agent session is checked again before it leaves: it may have been made private while this was read. No shared
+        // cache holds even a public one's answer, for the same reason.
+        if (agentSession) {
+            if (!/no-store/.test(res.get('Cache-Control') || '')) res.set('Cache-Control', 'private, no-cache');
+            let now;
+            try { now = await db.get(STREAM_GATE_SQL, [stream.id]); } catch (err) {
+                console.warn('[Streams] could not read stream ' + stream.id + ' again: ' + err.message);
+                return res.set('Cache-Control', 'no-store').status(503).json({ error: 'Try again' });
+            }
+            if (streamRefused(req, res, now)) return;
         }
         res.json({ stream });
     } catch (err) {
@@ -3291,10 +3342,11 @@ router.post('/:id/broadcast-event', requireAuth, async (req, res) => {
         // The switch record's time is the server's, never the browser's clock.
         const at = Date.now();
         event.timestamp = new Date(at).toISOString();
+        // The broadcast chain key goes on only behind LIVE_CHAT_EVENT_CHAIN=1 (Chat refuses unknown fields).
         const sent = await require('../chat/chat-client').event({
             key: `live:stream-event:${stream.id}:${event.kind}:${Math.floor(at / 1000)}`,
             target: { kind: 'stream', id: stream.id },
-            frame: { type: 'stream-event', ...event },
+            frame: broadcastEvents.chatFrame(stream, event),
         });
         res.json({ ok: true, sent: !!sent });
     } catch (err) {

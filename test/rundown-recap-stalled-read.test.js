@@ -5,9 +5,10 @@
  * Each of /rundown/t/<slug>, /rundown/e/<id>, /rundown/<name> and /recap/<id> waited with no limit on one read of Live's
  * database (read.topic, read.episode, read.streamer, recap.getRecap), so a stalled pool held the page and its Markdown
  * twin for as long as it hung. A read that threw was "not found". Here the reads hang, then fail, then answer late. Each
- * page must come back fast as a 503 with its navigation, heading and links, kept nowhere. Its twin must be a 503 too. Two
- * requests at once must share one read, and a late answer must not be kept as the next request's answer. A read that
- * answers "nothing" is still not found.
+ * page must come back fast as a 503 with its navigation, heading and links, kept nowhere. Its twin must be a 503 too. A
+ * read is never handed to a request that came after it started (main's page cache rule, #1748: a later render reads
+ * what is there now), but once it has hung past its limit no second read is started for that page while it hangs, and
+ * a late answer must not be kept as the next request's answer. A read that answers "nothing" is still not found.
  *
  *   node test/rundown-recap-stalled-read.test.js
  */
@@ -91,7 +92,8 @@ async function run() {
             assert.match(headTwin.headers['content-type'] || '', /^text\/markdown/, `${label}: HEAD ${path}.md is the Markdown twin`);
         };
 
-        // Hung reads: every page answers fast. Two requests at once (and the twins behind them) share one read.
+        // Hung reads: every page answers fast. Two requests at once each read for themselves (neither is handed a read
+        // that started before it); once those have hung past the limit, the page, its twins and its HEAD start no more.
         pages._clearCache();
         const [a, b] = await Promise.all([
             server.request('GET', '/rundown/t/fridges', { timeoutMs: 6000 }),
@@ -99,14 +101,19 @@ async function run() {
         ]);
         assert.equal(a.status, 503);
         assert.equal(b.status, 503);
-        assert.equal(calls.topic, 1, 'two requests at once made one read');
+        assert.equal(calls.topic, 2, 'two requests at once each made their own read');
         for (const [path, , what, heading] of routes) await unavailable(path, what, heading, 'hung');
-        for (const name of Object.keys(calls)) assert.equal(calls[name], 1, `the hung ${name} read is still the only one`);
+        for (const name of Object.keys(calls)) assert.equal(calls[name], name === 'topic' ? 2 : 1, `the hung ${name} read is still the only one`);
+        const again = Date.now();
+        const later = await server.request('GET', '/rundown/t/fridges', { timeoutMs: 6000 });
+        assert.equal(later.status, 503);
+        assert.ok(Date.now() - again < 1000, 'a page whose read has hung past its limit is unavailable at once');
+        assert.equal(calls.topic, 2, 'and starts no read of its own');
 
         // A withdrawal that lands while a Rundown read hangs: main reads a raced page again, but a page whose read hung
         // carries no words to withdraw, so it is not read and waited for a second time.
         await unavailable('/rundown/t/withdrawn', 'this topic', 'The Rundown', 'withdrawn while hung');
-        assert.equal(calls.topic, 2, 'the hung topic read raced by a withdrawal made one read of its own');
+        assert.equal(calls.topic, 3, 'the hung topic read raced by a withdrawal made one read of its own');
 
         // A read that fails is unavailable, not "not found".
         mode = 'fail';

@@ -129,12 +129,12 @@ const jpeg = (n) => Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer
                 assert.strictEqual(r.cache, 'private, no-store', `${s.sid} to ${who}: not cached`);
             }
         }
-        // Made private while the answer was built: no picture.
+        // Made private while the answer was built: the session is looked at again before it leaves, so nothing goes out.
         onViewCounts = async () => { await db.run("UPDATE agent_streams SET visibility = 'private' WHERE managed_stream_id = ?", [agentPublic.msId]); };
         const during = await get(picture(agentPublic.sid));
         onViewCounts = async () => {};
-        assert.strictEqual(during.status, 200, 'it passed the gate before it was made private');
-        assert.ok(!('thumbnail_url' in during.body.stream), 'made private during the read: no thumbnail_url');
+        assert.strictEqual(during.status, 404, 'made private during the read: closed, though it passed the first gate');
+        assert.ok(!during.body.stream, 'made private during the read: no stream, so no picture');
         await db.run("UPDATE agent_streams SET visibility = 'public' WHERE managed_stream_id = ?", [agentPublic.msId]);
         // A lookup that fails leaves it out.
         db.getStreamPictureGate = async () => { throw new Error('pool exhausted'); };
