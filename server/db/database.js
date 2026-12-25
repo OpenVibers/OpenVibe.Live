@@ -4248,6 +4248,21 @@ async function updateMediaRequest(id, fields = {}) {
     return await run(`UPDATE media_requests SET ${sets.join(', ')} WHERE id = ?`, vals);
 }
 
+// Ending a request is one statement that carries its own status condition: a call that read the request a moment
+// ago cannot relabel it after another call ended it (played → skipped would make it refundable). → the ended row, or
+// null when it was no longer pending or playing.
+async function endOpenMediaRequest(streamerId, id, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = CASE WHEN status = 'playing' THEN 'skipped' ELSE 'removed' END,
+        ended_at = ?, playback_position = 0 WHERE streamer_id = ? AND id = ? AND status IN ('pending', 'playing') RETURNING *`, [endedAt, streamerId, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
+async function finishPlayingMediaRequest(id, status, endedAt) {
+    const r = await run(`UPDATE media_requests SET status = ?, ended_at = ?, playback_position = 0 WHERE id = ? AND status = 'playing' RETURNING *`,
+        [status, endedAt, id]);
+    return (r && r.rows && r.rows[0]) || null;
+}
+
 async function renormalizePendingMediaRequestPositions(streamerId) {
     const rows = await all(`SELECT id FROM media_requests WHERE streamer_id = ? AND status = 'pending' ORDER BY queue_position ASC, requested_at ASC, id ASC`, [streamerId]);
     await getDb().tx(async () => {
@@ -5015,7 +5030,7 @@ module.exports = {
     getActiveMediaRequestByStreamer, getNextPendingMediaRequest,
     getPendingMediaRequestsByStreamer, getRecentMediaRequestsByStreamer,
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,
-    findActiveMediaRequestByCanonicalUrl, updateMediaRequest,
+    findActiveMediaRequestByCanonicalUrl, updateMediaRequest, endOpenMediaRequest, finishPlayingMediaRequest,
     renormalizePendingMediaRequestPositions,
     // Bans
     isUserBanned, isIpBanned, getIpBan, invalidateIpBanCache, forgiveBan,
