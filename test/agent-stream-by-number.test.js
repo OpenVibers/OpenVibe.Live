@@ -6,6 +6,7 @@
 //   - an agent slot without its agent_streams row is its owner's only;
 //   - made private while the answer was being put together: checked again, 404;
 //   - who may read it cannot be told (the lookup fails): 503, never the stream;
+//   - the same for its analytics (GET /api/analytics/stream/<id>, which told anybody the title);
 //   - a normal stream is unchanged;
 //   - setVisibility forgets the kept hidden-streams answer and sends Search the channel's document at once.
 //   node test/agent-stream-by-number.test.js
@@ -62,12 +63,15 @@ async function check(name, fn) {
     const app = express();
     app.use(express.json());
     app.use('/api/streams', require('../server/streaming/routes'));
+    app.use('/api/analytics', require('../server/streaming/analytics-routes'));
     const server = await new Promise((r) => { const s = http.createServer(app).listen(0, '127.0.0.1', () => r(s)); });
     const call = async (p, as = null) => {
         const r = await fetch(`http://127.0.0.1:${server.address().port}/api${p}`, { headers: as ? { 'x-test-user': String(as) } : {} });
         return { status: r.status, text: await r.text() };
     };
-    const reads = (id, q = '') => [`/streams/${id}${q}`, `/streams/${id}/pips${q}`, `/streams/${id}/health${q}`, `/streams/${id}/history${q}`];
+    // The stream's analytics (GET /api/analytics/stream/:id: its title, times and viewer chart) is a read by its number too.
+    const reads = (id, q = '') => [`/streams/${id}${q}`, `/streams/${id}/pips${q}`, `/streams/${id}/health${q}`, `/streams/${id}/history${q}`,
+        `/analytics/stream/${id}${q}`];
     const refused = async (id, as, q = '') => {
         for (const p of reads(id, q)) {
             const r = await call(p, as);
@@ -112,6 +116,15 @@ async function check(name, fn) {
             assert.strictEqual(r.status, 404);
             assert.ok(!r.text.includes(TITLE));
             await refused(sid, null);
+        });
+        await check('its analytics, made private while they were read: 404, no title', async () => {
+            await service.setVisibility(await service.getByPublicId(agent.public_id), 'public');
+            const snapshots = db.getViewerSnapshots;
+            db.getViewerSnapshots = async (id) => { await service.setVisibility(await service.getByPublicId(agent.public_id), 'private'); return snapshots(id); };
+            let r;
+            try { r = await call(`/analytics/stream/${sid}`); } finally { db.getViewerSnapshots = snapshots; }
+            assert.strictEqual(r.status, 404);
+            assert.ok(!r.text.includes(TITLE));
         });
         await check('setVisibility forgets the kept hidden streams and tells Search at once', async () => {
             forgot.length = 0; told.length = 0;
