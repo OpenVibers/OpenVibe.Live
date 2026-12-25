@@ -403,6 +403,31 @@ async function channelPage(req, res) {
                 media.listClips({ channel_user_id: channel.user_id, auto_generated: 1, limit: aiClipsLimit, offset: aiClipsOffset, ...ownerReal }).catch(() => null),
             ]);
             vods = _rows(vr, 'vods'); vodTotal = vr?.total ?? vods.length;
+            // A multi-part recording is listed once, by its first part, with a recording summary
+            // (parts count, whole duration). About groups parts under one item, so attach the
+            // authorized recording metadata — every part row — for the multi-part recordings in
+            // this page, and read each first part at whole length (review FIX Live#1625):
+            // duration, links and playback come from the recording from the start, never from
+            // title guessing. Bounded to the page; a failed lookup leaves the summary only.
+            vods.forEach((v) => media.wholeVideo(v));
+            const multiPart = vods.filter((v) => v && v.recording && Number(v.recording.parts) > 1 && v.stream_id != null).slice(0, 12);
+            await Promise.all(multiPart.map(async (v) => {
+                const rec = v.recording || {};
+                const recId = Number(rec.recording_id != null ? rec.recording_id : rec.id);
+                const advertised = Number(rec.parts) || 0;
+                try {
+                    const r = await media.listVods({ stream_id: v.stream_id, user_id: channel.user_id, include_private: canSeeHidden ? 1 : 0, order: 'oldest', include_parts: 1, limit: 200, ...ownerReal }, { timeoutMs: 4000 });
+                    const rows = _rows(r, 'vods').filter((pp) => {
+                        if (!pp || Number(pp.stream_id) !== Number(v.stream_id)) return false;
+                        if (!Number.isFinite(recId)) return true;
+                        const pr = pp.recording || {};
+                        const rid = Number(pr.recording_id != null ? pr.recording_id : pr.id);
+                        return Number.isFinite(rid) && rid === recId;
+                    });
+                    if (rows.length > 1) v.recording_parts = rows.map((pp) => ({ ...pp }));
+                    if (advertised > rows.length) { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
+                } catch { v.recording_parts_partial = true; v.recording = { ...rec, partial: true }; }
+            }));
             clips = _rows(cr, 'clips').filter((c) => !isAi(c)); clipTotal = cr?.total ?? clips.length;
             clipsOfStreams = _rows(cor, 'clips').filter((c) => !isAi(c)); clipsOfTotal = cor?.total ?? clipsOfStreams.length;
             aiClips = _rows(air, 'clips').filter(isAi); aiClipsTotal = air?.total ?? aiClips.length;
