@@ -1528,6 +1528,15 @@ function _chatCacheRead(room) {
         const v = JSON.parse(raw);
         if (!v || !v.data || !Array.isArray(v.data.messages)) return null;
         if (Date.now() - (v.at || 0) > 3 * 86400000) return null; // older than three days: not worth showing
+        // A kept line whose expiry has passed since (the sweep's delete came while this page was away) is neither
+        // painted nor kept: judged by this browser's clock, as the copy is only a head start the fetch then replaces.
+        const now = Date.now(), live = (rows) => (Array.isArray(rows) ? rows.filter((m) => !_chatLineExpired(m, now)) : rows);
+        const messages = live(v.data.messages), globalMsgs = live(v.globalMsgs);
+        if (messages.length !== v.data.messages.length || (Array.isArray(globalMsgs) && globalMsgs.length !== v.globalMsgs.length)) {
+            v.data.messages = messages;
+            if (Array.isArray(globalMsgs)) v.globalMsgs = globalMsgs;
+            try { localStorage.setItem(_chatCacheKey(room), JSON.stringify(v)); } catch { /* the copy is optional */ }
+        }
         return v;
     } catch { return null; }
 }
@@ -2376,6 +2385,7 @@ function handleChatMessage(msg) {
             _applyDecorUpdated(msg);
             break;
         case 'chat':
+            if (_chatLineExpired(msg)) break;   // already past its expiry: never drawn, never spoken
             addChatMessage(msg);
             // Self-mode TTS: speak every incoming chat message via browser synthesis
             // Only use broadcast TTS when viewing own channel chat
@@ -2565,6 +2575,7 @@ function handleChatMessage(msg) {
             break;
         }
         case 'tts':
+            if (_chatLineExpired(msg)) break;
             // Shown as a chat line too (people heard /tts and saw nothing); speaking below is unchanged.
             addChatMessage({ ...msg, type: 'chat', message_type: 'tts' });
             // Legacy browser-side TTS (Self TTS mode)
@@ -6443,6 +6454,7 @@ function _handleGlobalFeedMessage(msg) {
     if (msg.type === 'decor-updated') { _applyDecorUpdated(msg); return; }
     // Only process chat messages — ignore system, auth, user-count, etc.
     if (msg.type !== 'chat') return;
+    if (_chatLineExpired(msg)) return;   // Global's copy of a line already past its expiry
 
     const hasStreamChannel = !!msg.stream_channel;
 
@@ -6512,6 +6524,24 @@ function _parseMsgTime(raw) {
     const s = String(raw);
     const isUTC = s.includes('Z') || s.includes('+') || s.includes('T');
     return new Date(isUTC ? s : s.replace(' ', 'T') + 'Z');
+}
+
+/**
+ * True when a chat line's expiry (auto_delete_at) has passed, so no panel may draw it (plan card 44, CHAT-UX-02).
+ * Chat no longer pushes such a line live (OpenVibe.Chat#1030) and its history reads leave it out; this covers a Chat
+ * release from before that (a relay's late retry, Global's mirror copy) and this browser's cached copy of a room.
+ * A socket line is judged against the server's own send time (its `timestamp`), so a browser clock that runs fast
+ * never hides a live line; pass `now` to judge by another clock. No zone means UTC; an expiry that cannot be read
+ * counts as passed, as Chat reads it.
+ */
+function _chatLineExpired(msg, now) {
+    const raw = msg && msg.auto_delete_at;
+    if (raw == null || raw === '') return false;
+    const at = typeof raw === 'string' ? _parseMsgTime(raw).getTime() : NaN;
+    if (!Number.isFinite(at)) return true;
+    let ref = now != null ? Number(now) : (msg.timestamp ? _parseMsgTime(msg.timestamp).getTime() : NaN);
+    if (!Number.isFinite(ref)) ref = Date.now();
+    return !(at > ref);
 }
 
 function _buildCrossfeedEl(msg) {
@@ -8119,24 +8149,44 @@ function toggleChatUsers(btn) {
 }
 
 /**
+ * Where a "who's here" row links and which picture it shows (plan 06 ID-02). Chat's list carries each person's
+ * subject; their username is the one they joined with, so after a rename /@old is someone else's, or nobody's.
+ * A known subject links /u/<subject> (the app's router looks it up in place, openChannelBySubject; a full load is sent
+ * on by the server's channelGuard) and swaps a picture addressed by the old name for the one by subject. No subject:
+ * the row stays as it was.
+ */
+function chatUserRowRefs(u) {
+    const subject = u && typeof u.subject === 'string' && OV_NAME_SUBJECT.test(u.subject) ? u.subject : null;
+    let avatar = (u && u.avatar_url) || null;
+    if (subject && avatar && /^https:\/\/openvibe\.network\/avatar\/(?!u\/)[^/?#]+(?:[?#].*)?$/.test(avatar)) {
+        avatar = `https://openvibe.network/avatar/u/${subject}?s=64`;
+    }
+    return { href: subject ? `/u/${subject}` : `/@${(u && u.username) || ''}`, avatar };
+}
+
+/**
  * Render the users list into all open panels, and hand it to the popout's own panel.
  */
 function renderChatUsersList(users) {
     if (!users) return;
+    // Every reader of the list (these panels, the popout's own, the @-mention suggestions) gets the picture by subject.
+    users = { ...users, logged: (Array.isArray(users.logged) ? users.logged : []).map((u) => ({ ...u, avatar_url: chatUserRowRefs(u).avatar })) };
     _chatUsersData = users;
-    const { logged = [], anonCount = 0 } = users;
+    const { logged, anonCount = 0 } = users;
     const total = logged.length + anonCount;
 
     // Build the shared list markup once, reused by on-page panels and the popout.
     let listHtml = '<div class="chat-users-list">';
     for (const u of logged) {
+        const ref = chatUserRowRefs(u);   // the link; u.avatar_url is already the picture by subject (above)
         const avatar = u.avatar_url
             // A picture that fails twice (the resized copy, then the original) becomes the plain avatar, never the
             // browser's broken-image mark (12-10, Maticus: Alfio's row showed one for days).
             ? `<img src="${esc(ovImgW(u.avatar_url, 64))}" data-full="${esc(u.avatar_url)}" class="chat-users-avatar" alt="" loading="lazy" onerror="${OV_IMG_RETRY}this.onerror=null;this.outerHTML='&lt;div class=&quot;chat-users-avatar chat-users-avatar-default&quot;&gt;&lt;i class=&quot;fa-solid fa-user&quot;&gt;&lt;/i&gt;&lt;/div&gt;'">`
             : `<div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user"></i></div>`;
         const badge = getBadgeHTML(u.role);
-        listHtml += `<div class="chat-users-row"><a href="/@${esc(u.username)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
+        // An in-app move for /u/<subject> too (the router resolves it): a page load would end a call or a browser broadcast.
+        listHtml += `<div class="chat-users-row"><a href="${esc(ref.href)}" class="chat-users-link" onclick="if(typeof handleLinkClick==='function') handleLinkClick(event, this.getAttribute('href'))">${avatar}<span class="chat-users-name"${chatNameAttrs(u, u.username)}>${esc(u.display_name)}</span>${badge}</a></div>`;
     }
     if (anonCount > 0) {
         listHtml += `<div class="chat-users-row chat-users-anon"><div class="chat-users-avatar chat-users-avatar-default"><i class="fa-solid fa-user-secret"></i></div><span class="chat-users-name">${anonCount} anonymous viewer${anonCount !== 1 ? 's' : ''}</span></div>`;

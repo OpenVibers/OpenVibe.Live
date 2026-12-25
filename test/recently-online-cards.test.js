@@ -54,8 +54,8 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
     await stream(liv, livSlot, { live: true, startedAgo: 10, thumb: '/api/thumbnails/stream-9104-live.jpg' });
     await stream(probe, probeSlot, { startedAgo: 400, endedAgo: 350, thumb: '/api/thumbnails/stream-9105-probe.jpg' });
 
-    // A stored card line in the old shape (name first, colon, two sentences).
-    await db.run("INSERT INTO streamer_overviews (user_id, overview, overview_short, model, sources, generated_at) VALUES (?, ?, ?, 'x', '{}', ov_now())",
+    // A stored card line in the old shape (name first, colon, two sentences), written from public pastes only.
+    await db.run(`INSERT INTO streamer_overviews (user_id, overview, overview_short, model, sources, generated_at) VALUES (?, ?, ?, 'x', '{"public_pastes":true}', ov_now())`,
         [pic, 'picasso streams late-night Rust raids with the whole crew: zergs, door-camping and betrayals. The chat runs the raid targets.', 'picasso streams late-night Rust raids with the whole crew: zergs, door-camping and betrayals.']);
 
     // The stored old-shape line is refreshed by the job that rewrites stored overviews (no AI call).
@@ -65,6 +65,8 @@ const KEYS = ['streams_this_week', 'hours_this_week', 'usual_time', 'days_in_a_r
     // Media: the slot's newest recording (VOD 9) is the newer stream's. The older stream was recorded in two parts
     // (a reconnect), the first with no picture yet; the loose stream has none, and Media says so.
     const media = require('../server/media-client');
+    // Every recording of these streamers is public (media-proxy/hidden-streams.js asks before a card shows its overview).
+    media.listVods = async () => ({ vods: [], total: 0 });
     media.request = async (method, p) => {
         assert.strictEqual(p, '/vods/latest-thumbs');
         return { thumbs: { [picSlot]: { vod_id: 9, thumbnail_url: '/t/vod-9-new.jpg', audio_only: true } } };

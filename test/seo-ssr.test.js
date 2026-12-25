@@ -378,9 +378,20 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
     await check('the home page paints its first hero frame with the HTML (preloaded, on the first layer)', async () => {
         const pages = require('../server/seo/pages');
         const frame = 'https://openvibe.media/o/med_01HEROFRAME';
+        // Only a recording Media confirms public gives the page its first frame (server/home/routes.js heroShownMoments).
+        const media = require('../server/media-client');
+        const authority = media.rundownSourceAuthority;
+        const owner = (await db.run("INSERT INTO users (username, password_hash) VALUES ('hero-frame-owner', 'x') RETURNING id")).lastInsertRowid;
+        const stream = Number((await db.run('INSERT INTO streams (user_id) VALUES (?) RETURNING id', [owner])).lastInsertRowid);
+        await db.run("INSERT INTO stream_history (stream_id, vod_id, kind, at_sec, end_sec) VALUES (?, 100, 'part', 0, 10)", [stream]);
+        let audience = 'public';
+        media.rundownSourceAuthority = async (streamId, vodId) => (streamId === stream && vodId === 100 ? { exists: true, visibility: audience } : null);
         await db.setState('home_hero_moments', JSON.stringify({ moments: [{ vodId: 100, offset: 5, title: 'x', thumbnail: frame }] }));
         const meta = await pages._pageMeta('/');
         assert.strictEqual(meta.heroImage, frame);
+        audience = 'private';
+        assert.strictEqual((await pages._pageMeta('/')).heroImage, null, 'a recording made private is not the first frame');
+        audience = 'public';
         const html = pages.render(meta, '/');
         assert.ok(head(html).includes(`<link rel="preload" as="image" href="${frame}" fetchpriority="high">`), 'preloaded in the head');
         assert.ok(html.includes(`<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`), 'the first layer shows it');
@@ -389,6 +400,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         assert.strictEqual((await pages._pageMeta('/')).heroImage, null);
         await db.setState('home_hero_moments', '{}');
         assert.ok(!pages.render(await pages._pageMeta('/'), '/').includes('rel="preload" as="image"'), 'no frame, no preload');
+        media.rundownSourceAuthority = authority;
     });
 
     await check('no other shell page claims the home page as canonical; a slot names its channel', async () => {
