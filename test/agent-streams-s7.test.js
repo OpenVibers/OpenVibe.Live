@@ -287,6 +287,12 @@ async function check(name, fn) {
             delete process.env.LIVE_BOT_EMBED;
         }
     });
+    // Bot's answer to "does the channel's owner run this robot" (bot-client runsRobot): ann runs rob_sim123 and
+    // rob_scenario1 and rob_matrix1. Whether a robot that is not theirs is stopped is bot-embed-binding.test.js's.
+    const botClient = require('../server/bot/bot-client');
+    const runsAsked = [];
+    botClient.runsRobot = async (robotId, subject) => { runsAsked.push([robotId, subject]); return subject === SID.ann && ['rob_sim123', 'rob_scenario1', 'rob_matrix1'].includes(robotId); };
+
     await check('the kill switch reaches the robot through Bot', async () => {
         process.env.BOT_KILL_URL = 'https://bot.test';
         process.env.BOT_KILL_SECRET = 'kill-secret';
@@ -302,6 +308,8 @@ async function check(name, fn) {
             assert.strictEqual(calls[0].url, 'https://bot.test/internal/robots/rob_sim123/stop');
             assert.strictEqual(calls[0].opts.headers['X-OV-Bot-Kill'], 'kill-secret');
             assert.strictEqual(JSON.parse(calls[0].opts.body).reason, 'agent_stream_ended');
+            assert.strictEqual(JSON.parse(calls[0].opts.body).subject, SID.ann, 'the stop names the channel\'s owner');
+            assert.deepStrictEqual(runsAsked.at(-1), ['rob_sim123', SID.ann]);
         } finally {
             await raw.prepare('UPDATE channels SET bot_robot_id = NULL WHERE id = ?').run(channel.id);
             delete process.env.BOT_KILL_URL;
@@ -427,6 +435,7 @@ async function check(name, fn) {
             assert.strictEqual(botHits[0].secret, 'scenario-secret');
             assert.strictEqual(botHits[0].body.reason, 'agent_stream_ended');
             assert.strictEqual(botHits[0].body.stream_id, streamId, 'the stop names this stream');
+            assert.strictEqual(botHits[0].body.subject, SID.ann, 'and the channel\'s owner, who runs the robot');
             const after = await call('GET', `/api/streams/agent/schedules/${sc.id}`, { as: 1 });
             assert.strictEqual(after.data.schedule.state, 'ended');
             const endedView = await call('GET', `/api/streams/agent/${streamId}`, { as: 2 });
