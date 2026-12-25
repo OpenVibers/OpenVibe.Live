@@ -101,23 +101,44 @@ async function role(robotId, subject) {
     const key = `${robotId}|${subject}`;
     const hit = _roles.get(key);
     if (hit && Date.now() - hit.at < ROLE_TTL_MS) return hit.role;
-    if (drill()) return null;
+    try { return await roleNow(robotId, subject); } catch { return null; }
+}
+
+/**
+ * The role a person holds on a robot, asked of Bot now (no cache): 'owner' | 'mod' | 'operator' | 'viewer' | null (none,
+ * or no such robot). A lookup that failed (Bot unreachable, refusing Live, not configured, a drill) throws
+ * BotUnavailable: it is never read as "no role" nor as "allowed".
+ */
+async function roleNow(robotId, subject) {
+    if (!robotId || !subject) return null;
+    if (drill()) throw new BotUnavailable('restore drill: nothing is sent');
     const tokens = serviceTokens();
-    if (!tokens) return null;
+    if (!tokens) throw new BotUnavailable('OV_OAUTH_CLIENT_SECRET is not set');
     let res;
     try {
         res = await fetch(`${baseUrl()}/api/v1/robots/${encodeURIComponent(robotId)}/role?subject=${encodeURIComponent(subject)}`, {
             headers: { Accept: 'application/json', Authorization: `Bearer ${await tokens.getToken()}` },
             signal: AbortSignal.timeout(TIMEOUT_MS),
         });
-    } catch (err) { note(err); return null; }
-    if (res.status === 401) { tokens.invalidate && tokens.invalidate(); return null; }
-    if (!res.ok) return null;
-    const out = await res.json().catch(() => ({}));
-    const value = out && typeof out.role === 'string' ? out.role : null;
-    _roles.set(key, { role: value, at: Date.now() });
+    } catch (err) { note(err); throw new BotUnavailable(err.message); }
+    if (res.status === 401) { tokens.invalidate && tokens.invalidate(); }
+    const out = await res.json().catch(() => null);
+    let value;
+    if (res.status === 404) value = null; // bot.robot_not_found: nobody holds a role on it
+    else if (!res.ok || !out || typeof out !== 'object' || !('role' in out)) throw new BotUnavailable(`answered ${res.status}`);
+    else value = typeof out.role === 'string' ? out.role : null;
+    _roles.set(`${robotId}|${subject}`, { role: value, at: Date.now() });
     if (_roles.size > 5000) _roles.clear();
     return value;
+}
+
+// The roles that may put a robot on a channel or a stream, and whose channel's agent stream ending stops it: its
+// owner, and the people the owner lets run it (Bot's GRANT_ROLES). A viewer or a stranger may not.
+const RUNS_ROBOT = new Set(['owner', 'mod', 'operator']);
+
+/** Whether this person owns or operates the robot, asked now. Throws BotUnavailable when Bot cannot say. */
+async function runsRobot(robotId, subject) {
+    return RUNS_ROBOT.has(await roleNow(robotId, subject));
 }
 
 /**
@@ -147,4 +168,4 @@ async function robotsOf(subject) {
         .map((r) => ({ id: r.id, name: typeof r.name === 'string' ? r.name.slice(0, 80) : null, online: !!(r.online || r.connected) }));
 }
 
-module.exports = { command, controlTicket, speech, queue, stageChat, stageRelay, role, robotsOf, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };
+module.exports = { command, controlTicket, speech, queue, stageChat, stageRelay, role, roleNow, runsRobot, robotsOf, BotRefusal, BotUnavailable, AUDIENCE, _resetRoles: () => _roles.clear() };

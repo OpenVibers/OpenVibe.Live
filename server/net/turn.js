@@ -58,7 +58,9 @@ function normalizeTurnsUrl(raw) {
     const authority = m[2];
     const query = m[3] || '';
     if (!isUsableTurnAuthority(authority) || !isUsableTurnQuery(query)) return '';
-    return 'turns:' + authority + query;
+    // Firefox refuses an upper-case transport (?transport=TCP) and with it the whole list, where Chromium
+    // takes it: the value goes out in lower case, the one form every browser takes.
+    return 'turns:' + authority + query.toLowerCase();
 }
 
 /** A TURN authority a browser accepts: host[:port]. Chromium refuses the whole list for a port that
@@ -91,7 +93,8 @@ function isUsableTurnAuthority(authority) {
 
 /** A TURN URL may carry one transport parameter. Chromium refuses any other key, a repeated
  * transport or an empty value ("is not a valid stun or turn URL"), and it reads the key and the
- * value with different care: the key is exact, the value is not. */
+ * value with different care: the key is exact, the value is not (Firefox's value is exact: see
+ * normalizeTurnsUrl). */
 function isUsableTurnQuery(query) {
     if (!query) return true;
     const m = /^([^=]+)=(.*)$/.exec(query.replace(/^\?/, ''));
@@ -113,7 +116,10 @@ function turnEntries(url, tag, tlsUrl = process.env.TURN_TLS_URL) {
     const configuredTcp = query.getAll('transport').length === 1 && query.get('transport').toLowerCase() === 'tcp';
     query.set('transport', 'tcp');
     const tcp = `${base}?${query}`;
-    const urls = configuredTcp ? [url] : [url, tcp];
+    // The configured URL is handed out as written, except for its transport value: Firefox refuses an upper-case
+    // one (?transport=TCP or UDP) and with it the whole list, where Chromium takes it (see normalizeTurnsUrl).
+    const primary = url.replace(/([?&]transport=)(tcp|udp)(?=[&#]|$)/gi, (m, key, value) => key + value.toLowerCase());
+    const urls = configuredTcp ? [primary] : [primary, tcp];
     const tlsValue = String(tlsUrl || '').trim();
     const tls = normalizeTurnsUrl(tlsValue);
     if (!tls && tlsValue) {

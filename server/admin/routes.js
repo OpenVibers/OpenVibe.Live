@@ -477,7 +477,7 @@ router.get('/settings', async (req, res) => {
 router.get('/ai/usage', async (req, res) => {
     try {
         const days = Math.min(365, Math.max(1, parseInt(req.query.days, 10) || 30));
-        res.json({ days, usage: await db.getAiUsageSummary(days) });
+        res.json({ days, usage: await db.getAiUsageSummary(days), budget: await require('../ai/llm').budgetToday() });
     } catch (err) {
         res.status(500).json({ error: 'Failed to get AI usage' });
     }
